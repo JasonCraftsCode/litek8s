@@ -145,7 +145,7 @@ if [ -n "$PAIRS" ]; then
       "PERF_SECS=${PERF_SECS-3}" "PERF_RUNS=${PERF_RUNS-3}" "PERF_CONC=${PERF_CONC-32}" \
       "PERF_OBJECTS=${PERF_OBJECTS-1000}" "PERF_REPLICAS=${PERF_REPLICAS-100}" \
       "PERF_MEMORY=${PERF_MEMORY-0}" "PERF_TOLERANCE=$PERF_TOLERANCE" \
-      'build_command=cargo rustc --profile bench --bench api_load --message-format=json -- --remap-path-prefix=$PWD=$PWD' \
+      'build_command=cargo rustc --profile bench --bench api_load --message-format=json -- --remap-path-prefix=CHECKOUT=CHECKOUT' \
       'base_command=api-load-base --bench --save-baseline' \
       'head_command=api-load-head --bench'
     tool_versions base "$BASE"

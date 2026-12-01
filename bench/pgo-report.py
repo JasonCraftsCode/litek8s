@@ -98,7 +98,13 @@ if has_worker and not args.paired:
         sizes = ", ".join(f"{role} {value/1024:.3f} MiB" for role, value in zip(roles, measurements))
         print(f"\nPGO {phase} PSS order: {'observed' if observed else 'failed'} ({sizes}).")
 
-print(f"\n| Executable size (bytes) | {before_label} | {after_label} | Change |")
-print("|---|---:|---:|---:|")
 before, after = (args.build_dir.joinpath(name).stat().st_size for name in (baseline, candidate))
-print(f"| File size | {before} | {after} | {after-before:+d} |")
+if args.paired:
+    print("\n| Executable size (bytes) | Base | Head | Change |")
+    print("|---|---:|---:|---:|")
+    print(f"| File size | {before} | {after} | {after-before:+d} |")
+else:
+    print("\n| Executable size | Stock | PGO | Change |")
+    print("|---|---:|---:|---:|")
+    before, after = before / 1024**2, after / 1024**2
+    print(f"| File size (MiB) | {before:.3f} | {after:.3f} | {after-before:+.3f} |")

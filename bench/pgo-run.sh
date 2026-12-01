@@ -144,7 +144,13 @@ if [[ "${args[0]}" == agent ]]; then
     # The workload waits for the worker Node's Ready condition.
     exit 0
 fi
-for _ in $(seq 1 600); do
+polls=120
+poll_interval=1
+if [[ "$stage" =~ ^(base|head)$ ]]; then
+    polls=600
+    poll_interval=0.2
+fi
+for _ in $(seq 1 "$polls"); do
     if [[ -f "$dir/kubeconfig" ]]; then
         sudo install -m 0600 -o bench -g bench "$dir/kubeconfig" "$dir/client.kubeconfig"
         if "$guest/kubectl" --kubeconfig="$dir/client.kubeconfig" --request-timeout=1s get --raw /readyz >/dev/null 2>&1; then
@@ -166,7 +172,7 @@ for _ in $(seq 1 600); do
         fi
     fi
     sudo systemctl is-active --quiet "$unit" || break
-    sleep 0.2
+    sleep "$poll_interval"
 done
 echo "$vm failed to become ready" >&2
 exit 1
