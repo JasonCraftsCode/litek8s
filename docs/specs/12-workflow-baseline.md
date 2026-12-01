@@ -37,9 +37,11 @@ compat/run.sh --tiers L0,L1,L2,L3 --target "$profile" --out "$report_dir/compat"
 
 Run `down` after retaining the evidence even when a check fails. Each harness uses three sparse overlays, 2 vCPUs per VM, and an SSH tunnel bound to loopback. Each VM has 3 GiB RAM, with 4 GiB for the upstream control plane. A dedicated directory can reuse a read-only guest image by symlink under `images/`. Override `SPEC12_SSH_BASE`, `SPEC12_API_PORT`, and `BENCH_LAN_PORT` with unused ports when multiple runs overlap. Run performance checks with other guests and build workloads idle.
 
+The fixture records which harness owns its scratch directory and saves the API's `kube-system` UID at startup. Restart hooks verify that UID through the active context before reaching the VM. Run `python3 bench/test-spec12-baseline.py` to exercise these checks, profile validation, and benchmark validation without starting guests.
+
 The upstream harness verifies the add-on manifests by SHA-256. Its smoke test confirms cross-node traffic, policy, persistent storage, and node and Pod measurements before the workflow suite. Metrics Server uses the kubelets' self-signed serving certificates through the private VM network with TLS verification disabled for that scrape. [Reference harness](../../bench/spec12-upstream.sh) · [Add-on configuration](../../bench/node/spec12-upstream/kustomization.yaml)
 
-`run.json` records the measured profile, fixture commit, clients, server version, selected components, and checksums of the workflow catalog and results. Bundled runs verify WAL storage, crun on all nodes, built-in networking and policy, and the default local-path StorageClass. Reference runs verify the upstream kube-apiserver release commit and the kubelet version on each node. `corpus/results.jsonl` and the case logs retain passes, failures, and timeouts. Rescore a complete run with `python3 compat/workflow-coverage.py score "$report_dir/workflows"`. The compatibility corpus and Kubernetes conformance have separate results.
+`run.json` records the measured profile, fixture commit, clients, server version, selected components, and checksums of the workflow catalog and results. Bundled runs verify WAL storage, crun on all nodes, built-in networking and policy, the default local-path StorageClass, and the default disabled HPA controller. Reference runs verify the upstream kube-apiserver release commit and the kubelet version on each node. `corpus/results.jsonl` and the case logs retain passes, failures, and timeouts. Rescore a complete run with `python3 compat/workflow-coverage.py score "$report_dir/workflows"`. The compatibility corpus and Kubernetes conformance have separate results.
 
 ## Reproduce paired performance checks
 
@@ -51,7 +53,7 @@ export LITEK8S_RELEASE=1
 /path/to/fixtures/bench/perf-compare.sh --pairs 3 <base-sha>
 ```
 
-The driver retains the raw trials and reports native-unit medians, ranges, and changes for API throughput and p99, including write-to-watch latency. Preserve the scenario knobs when comparing with these ranges. [API performance method](../../bench/PERF.md)
+The driver verifies positive sample counts and the comparison schema before using a trial. It retains the raw trials and reports native-unit medians, ranges, and changes for API throughput and p99, including write-to-watch latency. Preserve the scenario knobs when comparing with these ranges. [API performance method](../../bench/PERF.md)
 
 Use the real-Pod harness to measure a single WAL control plane with its own local crun node. Place the two Linux binaries in an otherwise empty build directory as `base` and `head`, and link `stock` to `base` for image warming. For base against base, both names can refer to one binary. Each trial starts with fresh data directories and a warm image cache.
 
