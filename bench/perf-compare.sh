@@ -67,13 +67,43 @@ summary() {
 
 run_bench() (
   cd "$1" || exit
-  output="$2"
-  shift 2
+  side="$2"
+  output="$WORK/$side-$3.txt"
+  shift 3
   if [ -n "$PAIRS" ]; then
-    cargo bench --bench api_load "$@" 2>&1 | tee "$output"
+    "$WORK/api-load-$side" --bench "$@" 2>&1 | tee "$output"
   else
-    cargo bench --bench api_load "$@" >"$output"
+    if [ "$#" -gt 0 ]; then
+      cargo bench --bench api_load -- "$@" >"$output"
+    else
+      cargo bench --bench api_load >"$output"
+    fi
   fi
+)
+
+build_bench() (
+  cd "$1" || exit
+  side="$2"
+  log="$WORK/build-$side.jsonl"
+  cargo bench --bench api_load --no-run --message-format=json >"$log"
+  executable="$(python3 - "$log" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as log:
+    artifacts = []
+    for line in log:
+        event = json.loads(line)
+        if event["reason"] == "compiler-artifact" and event["executable"]:
+            target = event["target"]
+            if target["name"] == "api_load" and "bench" in target["kind"]:
+                artifacts.append(event["executable"])
+if len(artifacts) != 1:
+    sys.exit(f"Expected one api_load benchmark executable, found {artifacts}")
+print(artifacts[0])
+PY
+)"
+  cp "$executable" "$WORK/api-load-$side"
 )
 
 tool_versions() (
@@ -111,16 +141,22 @@ if [ -n "$PAIRS" ]; then
       "PERF_SECS=${PERF_SECS-3}" "PERF_RUNS=${PERF_RUNS-3}" "PERF_CONC=${PERF_CONC-32}" \
       "PERF_OBJECTS=${PERF_OBJECTS-1000}" "PERF_REPLICAS=${PERF_REPLICAS-100}" \
       "PERF_MEMORY=${PERF_MEMORY-0}" "PERF_TOLERANCE=$PERF_TOLERANCE" \
-      'base_command=cargo bench --bench api_load -- --save-baseline' \
-      'head_command=cargo bench --bench api_load'
+      'build_command=cargo bench --bench api_load --no-run --message-format=json' \
+      'base_command=api-load-base --bench --save-baseline' \
+      'head_command=api-load-head --bench'
     tool_versions base "$BASE"
     tool_versions head "$ROOT"
   } >"$WORK/metadata.txt"
 fi
 
 echo "perf-compare: building $BASE_REF ($base_sha) and this checkout ($head_sha)"
-(cd "$BASE" && cargo bench --bench api_load --no-run)
-(cd "$ROOT" && cargo bench --bench api_load --no-run)
+if [ -n "$PAIRS" ]; then
+  build_bench "$BASE" base
+  build_bench "$ROOT" head
+else
+  (cd "$BASE" && cargo bench --bench api_load --no-run)
+  (cd "$ROOT" && cargo bench --bench api_load --no-run)
+fi
 
 summary "### API server speed: \`$head_sha\` vs base \`$base_sha\`" ""
 for attempt in $(seq 1 "$ATTEMPTS"); do
@@ -129,7 +165,7 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
     PERF_BASELINE="$WORK/base-$attempt.json"
   fi
   rm -f "$PERF_BASELINE"
-  run_bench "$BASE" "$WORK/base-$attempt.txt" -- --save-baseline
+  run_bench "$BASE" base "$attempt" --save-baseline
   if [ -n "$PAIRS" ] && [ ! -s "$PERF_BASELINE" ]; then
     echo "perf-compare: base did not save measurements to $PERF_BASELINE" >&2
     exit 1
@@ -138,7 +174,7 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
   regressions="$WORK/regressed-$attempt"
   rm -f "$regressions"
   status=0
-  PERF_REGRESSIONS="$regressions" run_bench "$ROOT" "$WORK/head-$attempt.txt" || status=$?
+  PERF_REGRESSIONS="$regressions" run_bench "$ROOT" head "$attempt" || status=$?
   if [ -z "$PAIRS" ]; then
     cat "$WORK/head-$attempt.txt"
   fi
