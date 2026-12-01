@@ -1,0 +1,133 @@
+[
+  {
+    "id": "deployment",
+    "name": "Deploy, scale, and roll back with kubectl",
+    "weight": 14,
+    "required": true,
+    "cases": [
+      "deploy_ready",
+      "deploy_scale",
+      "deploy_rollout_undo"
+    ],
+    "rationale": "Routine service changes are frequent in development and edge operations. Failed apply or rollback blocks delivery."
+  },
+  {
+    "id": "services",
+    "name": "Service routing and DNS",
+    "weight": 15,
+    "required": true,
+    "cases": [
+      "svc_clusterip",
+      "svc_dns",
+      "svc_endpoints",
+      "svc_nodeport",
+      "multi_service_spreads"
+    ],
+    "rationale": "Stable addressing, discovery, and backend updates are required for most networked workloads."
+  },
+  {
+    "id": "persistence",
+    "name": "Local PVC persistence",
+    "weight": 16,
+    "required": true,
+    "cases": [
+      "workflow_pvc_recovery"
+    ],
+    "rationale": "Node-local storage is typical on small clusters and data loss is difficult to recover from. Require claim binding and intact data after Pod, agent, and server replacement."
+  },
+  {
+    "id": "helm",
+    "name": "Helm install, upgrade, rollback, and uninstall",
+    "weight": 14,
+    "required": false,
+    "cases": [
+      "workflow_helm"
+    ],
+    "rationale": "Helm is a common packaging and upgrade path for third-party services and small production apps."
+  },
+  {
+    "id": "isolation",
+    "name": "Pod and namespace network isolation",
+    "weight": 8,
+    "required": false,
+    "cases": [
+      "netpol_ingress_pods",
+      "netpol_namespaces",
+      "netpol_egress_dns"
+    ],
+    "rationale": "Workloads sharing a small cluster need traffic restrictions with working DNS. Isolation changes less often than application deploys."
+  },
+  {
+    "id": "batch",
+    "name": "Jobs and CronJobs",
+    "weight": 8,
+    "required": false,
+    "cases": [
+      "job_complete",
+      "cronjob_schedules"
+    ],
+    "rationale": "One-off tasks and periodic maintenance are common alongside services and stateful workloads."
+  },
+  {
+    "id": "hpa_cpu",
+    "name": "CPU autoscaling",
+    "weight": 5,
+    "required": false,
+    "cases": [
+      "workflow_hpa_cpu"
+    ],
+    "rationale": "CPU is a common load signal when small production services need automatic scaling."
+  },
+  {
+    "id": "hpa_memory",
+    "name": "Memory autoscaling",
+    "weight": 3,
+    "required": false,
+    "cases": [
+      "workflow_hpa_memory"
+    ],
+    "rationale": "Fewer workloads scale on memory, but memory-sensitive edge services need separate qualification."
+  },
+  {
+    "id": "placement",
+    "name": "Place a workload across nodes",
+    "weight": 5,
+    "required": false,
+    "cases": [
+      "workflow_placement",
+      "multi_pod_to_pod"
+    ],
+    "rationale": "Multi-node clusters need usable placement and cross-node traffic even without special scheduling rules."
+  },
+  {
+    "id": "topology",
+    "name": "Enforce topology spread",
+    "weight": 4,
+    "required": false,
+    "cases": [
+      "workflow_topology"
+    ],
+    "rationale": "Explicit failure domains limit correlated outages on the subset of clusters with multiple zones."
+  },
+  {
+    "id": "affinity",
+    "name": "Enforce Pod affinity and anti-affinity",
+    "weight": 3,
+    "required": false,
+    "cases": [
+      "workflow_affinity"
+    ],
+    "rationale": "Some charts place dependent or redundant Pods together or apart. Fewer target clusters use these rules than ordinary replica placement."
+  },
+  {
+    "id": "recovery",
+    "name": "Recover a service after Pod failure",
+    "weight": 5,
+    "required": false,
+    "cases": [
+      "restart_on_crash",
+      "workflow_pod_recovery"
+    ],
+    "rationale": "Runtime crashes and Pod replacement are routine failures. Ready backends must resume traffic without manual deployment."
+  }
+]
