@@ -70,11 +70,10 @@ def run(args, workflows):
         raise ValueError("restart hook must be an executable file")
     output = args.output.resolve()
     output.mkdir(parents=True)
-    env = {
-        **os.environ,
-        "KUBECONFIG": str(kubeconfig),
-        "SPEC12_RESTART_HOOK": str(hook),
-    }
+    # Helm accepts its own server and context overrides on top of KUBECONFIG.
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("HELM_KUBE") and key != "HELM_DRIVER"}
+    env.update(KUBECONFIG=str(kubeconfig), SPEC12_RESTART_HOOK=str(hook))
     kubectl = ["kubectl", "--request-timeout=10s"]
     versions = json.loads(command([*kubectl, "version", "-o", "json"], env))
     helm = command(["helm", "version", "--template", "{{.Version}}"], env)

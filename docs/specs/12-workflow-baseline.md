@@ -69,17 +69,19 @@ The implementation base was `443bb63212035c61f27aa44ff36a53c9ce8d9557`. It advan
 
 The bundled profile earned **85/100**. Deployment, Services and DNS, and PVC integrity all passed. The PVC case verified 32 KiB of data by SHA-256 after replacing the writer Pod, restarting its worker agent, and restarting the API server. The missed weights were CPU HPA (5), memory HPA (3), hard topology spread (4), and required Pod affinity and anti-affinity (3).
 
-The pinned k3s reference earned **100/100**, with all 23 weighted cases passing. Its default metrics components drove both CPU and memory HPA up and down. The bundled L0–L3 corpus also passed all 85 cases.
+The pinned k3s reference earned **100/100**, with all 23 weighted cases passing. Its default metrics components drove both CPU and memory HPA up and down. The bundled L0–L3 corpus also passed all 85 cases. The post-review fixtures reproduced both weighted scores on `9167918`, including bound PVC remounts after each restart and client-side apply for the Deployment rollout.
+
+The supplemental reference L0–L3 run passed 84/85. It reproduced the base fixture's Job restart-policy message mismatch. Kubernetes v1.33.13 rejects explicit `Always` with a required-value error. The corpus expects an unsupported-value error. [Pinned Job validation](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/apis/batch/validation/validation.go#L278-L285)
 
 - `workflow_hpa_cpu` and `workflow_hpa_memory` reported that the bundled profile has the built-in HPA controller disabled.
 - `workflow_topology` bound the fourth Pod even though its requested skew allowed only one matching Pod per domain.
 - `workflow_affinity` bound Pods that should have stayed pending under required affinity and anti-affinity rules with a peer-namespace selector.
 
-All 825 tests passed on the base and fixture candidate using Rust 1.99.0 and `cargo-nextest` 0.9.140 on arm64 macOS; six tests were skipped. The weighted suites ran using `a0d3446a22e7e8a550de39777cca1fe382d84df0`. The compatibility runner completed repeated immediate exits and killed descendant processes on case timeout in an isolated test. Helm lint, Bash syntax, ShellCheck, Python compilation, and Git whitespace checks passed.
+All 825 tests passed on the base and fixture candidate using Rust 1.99.0 and `cargo-nextest` 0.9.140 on arm64 macOS. Six tests were skipped. The initial weighted suites ran using `a0d3446a22e7e8a550de39777cca1fe382d84df0`. The compatibility runner completed repeated immediate exits and terminated descendant processes on success, failure, timeout, and interruption in isolated checks. Helm lint, Bash syntax, ShellCheck, Python compilation, and Git whitespace checks passed.
 
 ### Linux performance
 
-The real-Pod benchmark uses a 2-vCPU, 2-GiB Linux guest. The two invocations used `bench/pgo-run.sh pair "$build_dir" base-jitter` and `bench/pgo-run.sh pair "$build_dir" candidate`. All runs used the same immutable 56,432,104-byte release binary, SHA-256 `f91b6bb5c38ccd51100d7ef59e59b107b250268329db21bf5d55b7c3ccfefb76`, because the change does not modify product Rust sources or build flags.
+The real-Pod benchmark uses a 2-vCPU, 2-GiB Linux guest. The two invocations used `bench/pgo-run.sh pair "$build_dir" base-jitter` and `bench/pgo-run.sh pair "$build_dir" candidate`. Both revisions use identical Rust sources and release flags. All runs used the same 56,432,104-byte release binary, SHA-256 `f91b6bb5c38ccd51100d7ef59e59b107b250268329db21bf5d55b7c3ccfefb76`.
 
 | Single-node measurement | Base vs base, observed range | Candidate pass, observed range |
 | --- | ---: | ---: |
@@ -101,4 +103,4 @@ API measurements used a separate 8-vCPU Linux guest and three pairs with `PERF_S
 
 The three API comparisons against fixture revision `a78e71f1` passed the same gate. Median GET throughput moved from 295,619 to 299,354 ops/s and p99 from 0.184 to 0.183 ms. Median write-to-watch p99 moved from 0.173 to 0.162 ms. The load-average warnings include recent compilation and benchmark runs on the measurement guest. Samples are an initial repeatability estimate.
 
-The local evidence under `target/spec12/` includes `bundled-coverage/` and `reference-verified/` with case logs, `bundled-compat-verified/`, `nextest-base.log`, `nextest-head.log`, both footprint reports and raw trials under `footprint/results/`, and the paired API logs and archived JSON.
+The local evidence under `target/spec12/` includes `bundled-post-review/` and `reference-post-review/` with case logs, `bundled-compat-verified/`, `nextest-base.log`, `nextest-post-review.log`, both footprint reports and raw trials under `footprint/results/`, and `api-pairs.tar.gz`. The paired reports reproduced the original summaries and rejected omission of a required scenario after review.
