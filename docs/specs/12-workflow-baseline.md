@@ -76,11 +76,15 @@ The bundled profile earned **85/100**. Deployment, Services and DNS, and PVC int
 
 The bundled L0–L3 corpus passed all 85 cases. The post-review bundled fixture reproduced the weighted score on `9167918`, including bound PVC remounts after each restart and client-side apply for the Deployment rollout.
 
+Upstream Kubernetes earned **100/100**, passing all 23 scored cases on fixture revision `a4af5eef85434059bedb2acfbd148fb28390fb22`, and passed all 85 L0–L3 compatibility cases. The API server and kubectl both reported release commit `c029d48d28322ad0369aabdcf8b656fd3195cd30`. The CPU and memory HPAs each scaled out under load and back in when it stopped. The PVC checksum survived both a changed worker kubelet PID and a replacement API server container.
+
+The original `invalid_job_restart` compatibility case reproduced a message mismatch against upstream. Both servers reject the invalid setting and identify the allowed policies. The revised case checks that behavior and the field path. [Pinned Job validation](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/apis/batch/validation/validation.go#L278-L285)
+
 - `workflow_hpa_cpu` and `workflow_hpa_memory` reported that the bundled profile has the built-in HPA controller disabled.
 - `workflow_topology` bound the fourth Pod even though its requested skew allowed only one matching Pod per domain.
 - `workflow_affinity` bound Pods that should have stayed pending under required affinity and anti-affinity rules with a peer-namespace selector.
 
-All 825 tests passed on the base and fixture candidate using Rust 1.99.0 and `cargo-nextest` 0.9.140 on arm64 macOS. Six tests were skipped. The initial weighted suites ran using `a0d3446a22e7e8a550de39777cca1fe382d84df0`. The compatibility runner completed repeated immediate exits and terminated descendant processes on success, failure, timeout, and interruption in isolated checks. Helm lint, Bash syntax, ShellCheck, Python compilation, and Git whitespace checks passed.
+All 825 tests passed on the base and fixture candidate using Rust 1.99.0 and `cargo-nextest` 0.9.140 on arm64 macOS. Six tests were skipped. One run marked the service account token binding test as leaky. It passed three isolated reruns without that annotation. The compatibility runner completed repeated immediate exits and terminated descendant processes on success, failure, timeout, and interruption in isolated checks. Helm lint, Bash syntax, ShellCheck, Python compilation, and Git whitespace checks passed.
 
 ### Linux performance
 
@@ -106,4 +110,4 @@ API measurements used a separate 8-vCPU Linux guest and three pairs with `PERF_S
 
 The three API comparisons against fixture revision `a78e71f1` passed the same gate. Median GET throughput moved from 295,619 to 299,354 ops/s and p99 from 0.184 to 0.183 ms. Median write-to-watch p99 moved from 0.173 to 0.162 ms. The load-average warnings include recent compilation and benchmark runs on the measurement guest. Samples are an initial repeatability estimate.
 
-The local evidence under `target/spec12/` includes `bundled-post-review/` with case logs, `bundled-compat-post-review/`, `nextest-base.log`, `nextest-post-review.log`, both footprint reports and raw trials under `footprint/results/`, and `api-pairs.tar.gz`. The paired reports reproduced the original summaries and rejected omission of a required scenario after review.
+The local evidence under `target/spec12/` includes `bundled-upstream-comparison/` and `upstream-coverage/` with case logs, `upstream-up.log`, `upstream-package-versions.txt`, `upstream-components.json`, both L0–L3 compatibility matrices, the nextest logs, both footprint reports and raw trials under `footprint/results/`, and `api-pairs.tar.gz`. The paired reports reproduced the original summaries and rejected omission of a required scenario after review.

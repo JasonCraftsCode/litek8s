@@ -376,6 +376,12 @@ cmd_server() {
   log "Replaced kube-apiserver on lk1 ($before to $(apiserver_id))"
 }
 
+require_active_cluster() {
+  [[ -d "$STATE" && -f "$KUBECONFIG_OUT" ]] || die 'Run up first'
+  [[ -z "${KUBECONFIG:-}" || "$KUBECONFIG" -ef "$KUBECONFIG_OUT" ]] ||
+    die "Restart requires this reference cluster's kubeconfig and BENCH_WORK"
+}
+
 for node in "${NODES[@]}"; do
   external="BENCH_HOST_$node"
   [[ -z "${!external:-}" ]] || die "$external is set; this reference cluster requires local VMs"
@@ -388,12 +394,12 @@ case "${1:-}" in
   down) [[ $# == 1 ]] || die 'Usage: spec12-upstream.sh down'; cmd_down ;;
   agent)
     [[ $# == 2 && "$2" =~ ^lk[123]$ ]] || die 'Usage: spec12-upstream.sh agent lk1|lk2|lk3'
-    [[ -d "$STATE" && -f "$KUBECONFIG_OUT" ]] || die 'Run up first'
+    require_active_cluster
     cmd_agent "$2"
     ;;
   server)
     [[ $# == 1 ]] || die 'Usage: spec12-upstream.sh server'
-    [[ -d "$STATE" && -f "$KUBECONFIG_OUT" ]] || die 'Run up first'
+    require_active_cluster
     cmd_server
     ;;
   *) sed -n '2,12p' "$0" >&2; exit 2 ;;
