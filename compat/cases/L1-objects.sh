@@ -413,7 +413,8 @@ EOF2
 case_def invalid_job_restart L1 30 "job pods must restart OnFailure or Never"
 t_invalid_job_restart() {
     use_ns
-    expect_invalid 'spec.template.spec.restartPolicy: Unsupported value: "Always": supported values: "OnFailure", "Never"' <<'EOF2'
+    # Kubernetes also uses Required for Always, the PodSpec default.
+    expect_invalid 'spec.template.spec.restartPolicy:' 'values: "OnFailure", "Never"' <<'EOF2'
 apiVersion: batch/v1
 kind: Job
 metadata: {name: always}
