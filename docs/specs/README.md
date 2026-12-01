@@ -54,6 +54,7 @@ La idea es que cada sesión futura pueda arrancar desde aquí sin re-descubrir e
 ### Integraciones opcionales de Kubernetes
 
 11. [`11-kubernetes-integrations.md`](11-kubernetes-integrations.md) — etcd, CRI, CNI, CSI, autoescalado y supervisión de despliegues con rollback.
+12. [`12-kubernetes-workflow-coverage.md`](12-kubernetes-workflow-coverage.md) — cobertura del 80% con componentes internos, integración externa, validación y revisión por pieza.
 
 ### P3 — extensiones futuras
 
@@ -109,3 +110,4 @@ Razón:
 - `docs/specs/09-pod-certificates.md`
 - `docs/specs/10-buildkit-facade.md`
 - `docs/specs/11-kubernetes-integrations.md`
+- `docs/specs/12-kubernetes-workflow-coverage.md`
