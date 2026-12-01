@@ -40,6 +40,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 
+use super::cni;
 use super::runtime::{
     ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_POD_UID, LABEL_TMPFS, LogOptions, MachineInfo, MountSource, PodRuntime, RuntimeContainer,
     SandboxInfo, SandboxSpec,
@@ -83,6 +84,8 @@ struct SandboxMeta {
     /// started with the first container that needs it.
     #[serde(default)]
     pause_pid: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cni: Option<cni::Attachment>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,7 +107,8 @@ struct Inner {
     crun: PathBuf,
     state_root: PathBuf,
     images: Arc<image::ImageStore>,
-    ipam: Mutex<net::Ipam>,
+    ipam: Option<Mutex<net::Ipam>>,
+    cni: Option<cni::Network>,
     subnet: net::Subnet,
     /// MTU of pod interfaces (lower on the WireGuard overlay).
     mtu: u32,
@@ -200,7 +204,7 @@ impl CrunPods {
     /// Set up the runtime under `node_dir`: directories, the bridge for the
     /// node's `pod_cidr` (a block of `cluster_cidr`) and its rules, and
     /// watches on containers that kept running while the agent was away.
-    pub async fn new(node_dir: &Path, pod_cidr: &str, cluster_cidr: &str, mtu: u32) -> Result<Self> {
+    pub(super) async fn new(node_dir: &Path, pod_cidr: &str, cluster_cidr: &str, mtu: u32, cni: Option<cni::Network>) -> Result<Self> {
         available().map_err(anyhow::Error::msg)?;
         let root = node_dir.join("crun");
         for d in ["containers", "sandboxes", "volumes"] {
@@ -213,18 +217,22 @@ impl CrunPods {
         sys::ensure_shared_dir(Path::new(net::NETNS_DIR))?;
         sys::ensure_shared_dir(&run.join("ipc"))?;
         let subnet = net::Subnet::parse(pod_cidr)?;
-        let cluster = net::Subnet::parse(cluster_cidr)?;
-        run_quiet("sh", &["-c", &net::bridge_commands(&subnet)], None).await.context("failed to set up the pod bridge")?;
+        let ipam = if cni.is_some() {
+            None
+        } else {
+            let cluster = net::Subnet::parse(cluster_cidr)?;
+            run_quiet("sh", &["-c", &net::bridge_commands(&subnet)], None).await.context("failed to set up the pod bridge")?;
+            // Pods must reach the node's Services through the IPv4 policy
+            // hooks, including on IPv6-enabled hosts.
+            let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", net::BRIDGE), "1");
+            let filter = tokio::process::Command::new("iptables-save").args(["-t", "filter"]).output().await.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+            let legacy_netpol = filter.lines().any(|l| l.starts_with(&format!(":{} ", crate::kube::agent::netpol::CHAIN)));
+            run_quiet("iptables-restore", &["--noflush"], Some(&net::base_rules(&subnet, &cluster, legacy_netpol))).await?;
+            run_quiet("sh", &["-c", crate::kube::agent::netpol::HOOKS], None).await?;
+            run_quiet("sh", &["-c", net::HOOKS], None).await?;
+            Some(Mutex::new(net::Ipam::open(&root.join("ipam"), subnet)?))
+        };
         let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", "1");
-        // The node does not answer IPv6 on the bridge (every interface has
-        // a link-local address, and the rules below are IPv4): pods would
-        // reach its services there around their NetworkPolicies.
-        let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", net::BRIDGE), "1");
-        let filter = tokio::process::Command::new("iptables-save").args(["-t", "filter"]).output().await.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-        let legacy_netpol = filter.lines().any(|l| l.starts_with(&format!(":{} ", crate::kube::agent::netpol::CHAIN)));
-        run_quiet("iptables-restore", &["--noflush"], Some(&net::base_rules(&subnet, &cluster, legacy_netpol))).await?;
-        run_quiet("sh", &["-c", crate::kube::agent::netpol::HOOKS], None).await?;
-        run_quiet("sh", &["-c", net::HOOKS], None).await?;
         let apparmor = apparmor::load(&root).await;
         let (exits_tx, exits_rx) = mpsc::unbounded_channel();
         let pods = Self {
@@ -232,7 +240,8 @@ impl CrunPods {
                 crun: find_crun().context("crun not found")?,
                 state_root: run.join("crun"),
                 images: Arc::new(image::ImageStore::open(&root.join("images"))?),
-                ipam: Mutex::new(net::Ipam::open(&root.join("ipam"), subnet)?),
+                ipam,
+                cni,
                 subnet,
                 mtu,
                 exits_tx,
@@ -243,14 +252,18 @@ impl CrunPods {
                 root,
             }),
         };
-        let live: HashSet<String> = pods.sandboxes().into_iter().map(|s| s.id).collect();
-        pods.inner.ipam.lock().unwrap().release_unless(&live);
+        if let Some(ipam) = &pods.inner.ipam {
+            let live: HashSet<String> = pods.sandboxes().into_iter().map(|s| s.id).collect();
+            ipam.lock().unwrap().release_unless(&live);
+        }
         for meta in pods.containers() {
             if let Some(pid) = pods.shim_pid(&meta.id) {
                 pods.watch_exit(meta.id.clone(), pid);
             }
         }
-        let _ = pods.sync_hostports().await;
+        if pods.inner.cni.is_none() {
+            let _ = pods.sync_hostports().await;
+        }
         let gc = pods.clone();
         tokio::spawn(async move {
             loop {
@@ -338,6 +351,7 @@ impl CrunPods {
 
     fn sandbox_running(meta: &SandboxMeta) -> bool {
         !meta.stopped
+            && meta.cni.as_ref().is_none_or(|attachment| attachment.complete && meta.ip.is_some())
             && meta.netns.as_ref().is_none_or(|n| sys::is_ns_file(Path::new(n)))
             && sys::is_ns_file(Path::new(&meta.ipc))
             && meta.pause_pid.is_none_or(|p| pid_alive(p, "crun-pause"))
@@ -430,28 +444,44 @@ impl CrunPods {
 
     /// Release what a sandbox holds on the node (namespaces, address,
     /// shared memory); its directory stays until it is removed.
-    async fn stop_sandbox(&self, meta: &mut SandboxMeta) {
+    async fn stop_sandbox(&self, meta: &mut SandboxMeta) -> Result<()> {
         if let Some(pid) = meta.pause_pid.take().filter(|p| pid_alive(*p, "crun-pause")) {
             // Ends the shared PID namespace (and anything left in it).
             // SAFETY: signalling a process we started.
             unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        if let Some(attachment) = &meta.cni {
+            meta.stopped = true;
+            write_json(&self.sandbox_dir(&meta.id).join("meta.json"), meta)?;
+            attachment.delete().await?;
+            meta.cni = None;
         }
         if let Some(n) = &meta.netns {
             sys::remove_ns_file(Path::new(n));
         }
         sys::remove_ns_file(Path::new(&meta.ipc));
         sys::unmount(&self.sandbox_dir(&meta.id).join("shm"));
-        self.inner.ipam.lock().unwrap().release(&meta.id);
+        if let Some(ipam) = &self.inner.ipam {
+            ipam.lock().unwrap().release(&meta.id);
+        }
         let had_ports = !meta.host_ports.is_empty() && !meta.stopped;
         meta.stopped = true;
         let _ = write_json(&self.sandbox_dir(&meta.id).join("meta.json"), meta);
-        if had_ports {
+        if had_ports && self.inner.cni.is_none() {
             let _ = self.sync_hostports().await;
+        }
+        Ok(())
+    }
+
+    fn gateway_ip(&self) -> String {
+        match &self.inner.cni {
+            Some(network) => network.host_ip().to_owned(),
+            None => self.inner.subnet.gateway().to_string(),
         }
     }
 
     fn pod_files(&self, spec: &SandboxSpec, dir: &Path, ip: Option<&str>) -> Result<()> {
-        let gateway = self.inner.subnet.gateway().to_string();
+        let gateway = self.gateway_ip();
         let mut hosts = String::new();
         if spec.host_network {
             hosts.push_str(&std::fs::read_to_string("/etc/hosts").unwrap_or_default());
@@ -550,12 +580,9 @@ impl CrunPods {
         Ok(out)
     }
 
-    async fn create_container(&self, id: &str, dir: &Path, sandbox: &SandboxMeta, spec: &ContainerSpec, pid: spec::PidNamespace) -> Result<ContainerMeta> {
-        // The agent pulled it, but image GC may have removed it since.
-        let image = match self.inner.images.get(&spec.image) {
-            Some(image) => image,
-            None => self.inner.images.pull(&spec.image, false).await?,
-        };
+    fn create_container(&self, id: &str, dir: &Path, sandbox: &SandboxMeta, spec: &ContainerSpec, pid: spec::PidNamespace) -> Result<ContainerMeta> {
+        // If GC removed the image, the worker retries with the Pod's pull policy.
+        let image = self.inner.images.get(&spec.image).context("image is no longer in the local store")?;
         for d in ["upper", "work", "rootfs"] {
             std::fs::create_dir_all(dir.join(d))?;
         }
@@ -722,25 +749,36 @@ impl PodRuntime for CrunPods {
         "crun"
     }
 
+    fn validate_pod(&self, pod: &Value) -> Result<()> {
+        if self.inner.cni.is_some() {
+            let sysctls = pod.pointer("/spec/securityContext/sysctls").and_then(Value::as_array);
+            anyhow::ensure!(!sysctls.into_iter().flatten().any(|sysctl| {
+                sysctl["name"].as_str().is_some_and(|name| name.replace('/', ".").starts_with("net.ipv6."))
+            }), "the crun CNI profile supports only IPv4 Pod networking");
+        }
+        Ok(())
+    }
+
     fn writes_pod_files(&self) -> bool {
         true
     }
 
     fn network_policy(&self, _node: &str) -> Option<crate::kube::agent::netpol::Target> {
-        Some(crate::kube::agent::netpol::Target::Node)
+        self.inner.cni.is_none().then_some(crate::kube::agent::netpol::Target::Node)
+    }
+
+    fn reports_runtime_health(&self) -> bool {
+        self.inner.cni.is_some()
+    }
+
+    async fn runtime_health(&self) -> Result<()> {
+        match &self.inner.cni {
+            Some(network) => network.health(),
+            None => Ok(()),
+        }
     }
 
     async fn machine(&self) -> Result<MachineInfo> {
-        let mem_kb: i64 = std::fs::read_to_string("/proc/meminfo")
-            .unwrap_or_default()
-            .lines()
-            .find_map(|l| l.strip_prefix("MemTotal:")?.trim().trim_end_matches("kB").trim().parse().ok())
-            .unwrap_or(0);
-        let os = std::fs::read_to_string("/etc/os-release")
-            .unwrap_or_default()
-            .lines()
-            .find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string()))
-            .unwrap_or_else(|| "Linux".into());
         let version = tokio::process::Command::new(&self.inner.crun)
             .arg("--version")
             .output()
@@ -749,14 +787,11 @@ impl PodRuntime for CrunPods {
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .and_then(|s| s.lines().next().map(|l| l.trim_start_matches("crun version ").trim().to_string()))
             .unwrap_or_default();
-        Ok(MachineInfo {
-            cpus: std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1),
-            memory: mem_kb * 1024,
-            arch: image::host_platform().0.to_string(),
-            kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string(),
-            os,
-            runtime_version: format!("crun://{version}"),
-        })
+        Ok(super::runtime::linux_machine_info(format!("crun://{version}")))
+    }
+
+    async fn has_image(&self, image: &str) -> Result<bool> {
+        Ok(self.inner.images.get(image).is_some())
     }
 
     async fn pull_image(&self, image: &str, always: bool, auth: Option<(String, String)>) -> Result<()> {
@@ -818,7 +853,10 @@ impl PodRuntime for CrunPods {
 
     async fn run_sandbox(&self, spec: &SandboxSpec) -> Result<SandboxInfo> {
         for old in self.sandboxes().into_iter().filter(|s| s.name == spec.name) {
-            let _ = self.remove(&old.id).await;
+            let removed = self.remove(&old.id).await;
+            if self.inner.cni.is_some() {
+                removed?;
+            }
         }
         let id = image::random_hex(16);
         let short = &id[..12];
@@ -845,17 +883,30 @@ impl PodRuntime for CrunPods {
                 .collect(),
             stopped: false,
             pause_pid: None,
+            cni: None,
         };
+        if let (Some(network), Some(namespace)) = (&self.inner.cni, &meta.netns) {
+            meta.cni = Some(network.attachment(&id, PathBuf::from(namespace), spec)?);
+        }
         write_json(&dir.join("meta.json"), &meta)?;
         let result = async {
             sys::mount_tmpfs(&dir.join("shm"), "mode=1777,size=65536k")?;
-            let ip = if spec.host_network { None } else { Some(self.inner.ipam.lock().unwrap().allocate(&id)?) };
+            let mut ip = match &self.inner.ipam {
+                Some(ipam) if !spec.host_network => Some(ipam.lock().unwrap().allocate(&id)?),
+                _ => None,
+            };
             let host_if = format!("lk{short}");
-            let batch = ip.map(|ip| net::pod_link_commands(&host_if, ip, &self.inner.subnet, self.inner.mtu));
+            let batch = if meta.cni.is_some() { Some("link set lo up\n".into()) } else { ip.map(|ip| net::pod_link_commands(&host_if, ip, &self.inner.subnet, self.inner.mtu)) };
             let defaults = if spec.host_network { Vec::new() } else { net::default_pod_sysctls(&spec.sysctls) };
             sys::create_namespaces(meta.netns.as_ref().map(PathBuf::from), PathBuf::from(&meta.ipc), batch, spec.sysctls.clone(), defaults)?;
             if ip.is_some() {
                 sys::bridge_attach(net::BRIDGE, &host_if)?;
+            }
+            if let (Some(network), Some(mut attachment)) = (&self.inner.cni, meta.cni.take()) {
+                ip = Some(network.add(&mut attachment, |attachment| {
+                    meta.cni = Some(attachment.clone());
+                    write_json(&dir.join("meta.json"), &meta)
+                }).await?);
             }
             meta.ip = ip.map(|i| i.to_string());
             self.pod_files(spec, &dir, meta.ip.as_deref())?;
@@ -867,14 +918,18 @@ impl PodRuntime for CrunPods {
             let _ = self.remove(&id).await;
             return Err(e.context("failed to set up the pod sandbox"));
         }
-        if !spec.host_ports.is_empty() {
+        if !spec.host_ports.is_empty() && self.inner.cni.is_none() {
             self.sync_hostports().await?;
         }
         Ok(SandboxInfo { id, ip: meta.ip })
     }
 
     async fn sandbox_ip(&self, id: &str) -> Result<Option<String>> {
-        Ok(self.sandbox_meta(id).and_then(|m| m.ip))
+        let Some(meta) = self.sandbox_meta(id) else { return Ok(None) };
+        if let Some(attachment) = &meta.cni {
+            attachment.check().await?;
+        }
+        Ok(meta.ip)
     }
 
     async fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<String>, subdirs: Vec<String>) -> Result<()> {
@@ -913,7 +968,7 @@ impl PodRuntime for CrunPods {
         let id = image::random_hex(16);
         let dir = self.container_dir(&id);
         std::fs::create_dir_all(&dir)?;
-        let meta = match self.create_container(&id, &dir, &sandbox, spec, pid).await {
+        let meta = match self.create_container(&id, &dir, &sandbox, spec, pid) {
             Ok(m) => m,
             Err(e) => {
                 sys::unmount(&dir.join("rootfs"));
@@ -984,7 +1039,7 @@ impl PodRuntime for CrunPods {
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
         if let Some(mut meta) = self.sandbox_meta(id) {
             if !meta.stopped {
-                self.stop_sandbox(&mut meta).await;
+                self.stop_sandbox(&mut meta).await?;
             }
             return Ok(());
         }
@@ -1001,7 +1056,7 @@ impl PodRuntime for CrunPods {
 
     async fn remove(&self, id: &str) -> Result<()> {
         if let Some(mut meta) = self.sandbox_meta(id) {
-            self.stop_sandbox(&mut meta).await;
+            self.stop_sandbox(&mut meta).await?;
             let pod_uid = meta.labels.get(LABEL_POD_UID).cloned().unwrap_or_else(|| meta.id.clone());
             let _ = std::fs::remove_dir(Self::cgroup_dir(&format!("/litek8s/pod{}", pod_uid.replace('-', "_"))));
             let _ = std::fs::remove_dir_all(self.sandbox_dir(id));
@@ -1225,11 +1280,11 @@ impl PodRuntime for CrunPods {
     }
 
     async fn apply_service_rules(&self, rules: &str) -> Result<()> {
-        super::runtime::apply_rules_on_host(rules).await
+        super::runtime::apply_rules_on_host(rules, self.inner.cni.as_ref().map(|_| self.inner.subnet)).await
     }
 
     async fn host_gateway_ip(&self) -> Result<String> {
-        Ok(self.inner.subnet.gateway().to_string())
+        Ok(self.gateway_ip())
     }
 
     fn exits(&self) -> BoxStream<'static, String> {
@@ -1245,7 +1300,7 @@ impl PodRuntime for CrunPods {
 
     fn sandbox_netdev(&self, sandbox: &str) -> Option<String> {
         let meta = self.sandbox_meta(sandbox)?;
-        (!meta.host_network && !meta.stopped && sandbox.len() >= 12).then(|| format!("lk{}", &sandbox[..12]))
+        (!meta.host_network && !meta.stopped && meta.cni.is_none() && sandbox.len() >= 12).then(|| format!("lk{}", &sandbox[..12]))
     }
 
     fn log_files(&self, id: &str) -> Vec<PathBuf> {

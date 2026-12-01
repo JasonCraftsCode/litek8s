@@ -90,6 +90,8 @@ pub struct DevConfig {
     pub publish: Publish,
     #[serde(skip_serializing_if = "DockerSettings::is_empty")]
     pub docker: DockerSettings,
+    #[serde(skip_serializing_if = "crate::integrations::DevIntegrations::is_default")]
+    pub integrations: crate::integrations::DevIntegrations,
 }
 
 fn is_default_publish(p: &Publish) -> bool {
@@ -272,7 +274,7 @@ mod tests {
         std::fs::create_dir(&share).unwrap();
         let docker = DevConfig::parse("docker:\n  projects:\n    shop: {memory: 2Gi, cpus: 1.5}\n  defaults: {memory: 1Gi}\n").unwrap().docker;
         assert_eq!(docker.projects["shop"].memory, Some(crate::docker::budget::Memory(2 << 30)));
-        let c = DevConfig { cpus: Some(1), memory: Some(2048), disk: Some(128), shares: vec![share.clone()], port: Some(7443), publish: Publish::All, docker };
+        let c = DevConfig { cpus: Some(1), memory: Some(2048), disk: Some(128), shares: vec![share.clone()], port: Some(7443), publish: Publish::All, docker, integrations: Default::default() };
         let path = dir.path().join("config.yaml");
         c.save_to(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

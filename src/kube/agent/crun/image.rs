@@ -465,6 +465,7 @@ impl ImageStore {
 
     /// Pull `image` unless it is here (`always`: check the registry for a
     /// newer version of the tag, cheaply with a HEAD).
+    #[cfg(test)]
     pub async fn pull(&self, image: &str, always: bool) -> Result<Image> {
         self.pull_with(image, &PullOptions { always, ..Default::default() }).await
     }

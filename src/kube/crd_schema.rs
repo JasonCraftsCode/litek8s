@@ -1019,6 +1019,31 @@ mod tests {
     }
 
     #[test]
+    fn admits_agentgateway_quantity_rules_and_enforces_frame_size() {
+        let schema = json!({
+            "type": "object", "properties": {
+                "http2FrameSize": {
+                    "x-kubernetes-int-or-string": true,
+                    "anyOf": [{"type": "integer"}, {"type": "string"}],
+                    "maxLength": 32,
+                    "x-kubernetes-validations": [
+                        {"rule": "!quantity(string(self)).isLessThan(quantity('16384'))"},
+                        {"rule": "!quantity(string(self)).isGreaterThan(quantity('1677215'))"}
+                    ]
+                }
+            }
+        });
+        assert_eq!(validate_crd(&crd(schema.clone()), None), Vec::<String>::new());
+        for size in [json!(16384), json!("16Ki")] {
+            assert!(validate(&json!({"http2FrameSize": size}), None, &schema).is_empty());
+        }
+        for size in [json!("1Ki"), json!(1677216)] {
+            let errors = validate(&json!({"http2FrameSize": size}), None, &schema);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+        }
+    }
+
+    #[test]
     fn crd_rule_checks() {
         let errs = validate_crd(
             &crd(json!({"type": "object", "x-kubernetes-validations": [
@@ -1147,6 +1172,18 @@ fn cost_probe() {
 mod runtime_cost_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn quantity_parsing_charges_the_runtime_budget() {
+        let input = "0".repeat(1024);
+        let mut env = cel::eval::Env { cost_limit: 10, ..Default::default() };
+        env.vars.insert("self".into(), Val::Str(input));
+        for source in ["quantity(self)", "isQuantity(self)"] {
+            env.cost.set(0);
+            let program = cel::parse::parse(source).unwrap();
+            assert_eq!(program.eval(&env).unwrap_err(), cel::eval::COST_EXCEEDED);
+        }
+    }
 
     #[test]
     fn runtime_cost_limit() {

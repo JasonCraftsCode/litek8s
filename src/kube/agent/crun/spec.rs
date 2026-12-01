@@ -637,6 +637,12 @@ pub(crate) fn config(p: &BundleParams) -> Result<Value> {
         "cgroupsPath": p.cgroups_path,
         "resources": resources(spec),
     });
+    use crate::kube::agent::runtime::Propagation;
+    if p.mounts.iter().any(|mount| mount.propagation == Propagation::Bidirectional) {
+        linux["rootfsPropagation"] = json!("rshared");
+    } else if p.mounts.iter().any(|mount| mount.propagation == Propagation::HostToContainer) {
+        linux["rootfsPropagation"] = json!("rslave");
+    }
     if spec.privileged {
         // Every device node of the host, as Docker's --privileged gives
         // (kubelets in k3d/kind nodes read /dev/kmsg, loop devices, fuse, tun).

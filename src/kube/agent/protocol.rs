@@ -46,15 +46,24 @@ pub enum Message {
         features: Vec<String>,
     },
     PodStatus { namespace: String, name: String, uid: String, status: Value },
-    /// A pod marked for graceful deletion has stopped on this node: the
-    /// server may now remove the object.
-    PodTerminated { namespace: String, name: String, uid: String },
+    /// A Pod has stopped. The agent separately confirms CSI mount removal.
+    PodTerminated {
+        namespace: String,
+        name: String,
+        uid: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        csi_released: bool,
+    },
     /// Look up an object a pod needs (configmaps, secrets, claims, volumes)
     /// or mint a service account token (`resource: "token"`).
     Get { id: u64, resource: String, namespace: String, name: String },
+    /// The registered CSI drivers and their topology on this node.
+    CsiNode { drivers: Vec<super::csi::DriverReport> },
     /// Sent every few seconds: renews the node's Lease. The server answers
     /// each with `HeartbeatAck`, so both ends notice a dead connection.
     Heartbeat,
+    /// Selected runtimes report dependency health independently of the Lease.
+    RuntimeHeartbeat { ready: bool },
     /// A batch of samples (see `crate::obs::node`): series not sent on this
     /// connection before come with their labels, then only by id.
     Metrics {
@@ -94,9 +103,12 @@ pub enum Message {
         node: String,
         api_host: String,
         api_port: u16,
-        /// Cluster DNS answers on port 53 at `api_host`.
+        /// Cluster DNS answers on port 53.
         #[serde(default)]
         cluster_dns: bool,
+        /// A specific DNS listener address. Otherwise pods use `api_host`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cluster_dns_ip: Option<std::net::IpAddr>,
         /// Observability is on: send metrics this often, keep the log
         /// archive this way. Absent: send none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +122,8 @@ pub enum Message {
         /// Send `PodEvent`s (the agent announced `pod-events`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pod_events: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        csi_enabled: bool,
     },
     HeartbeatAck,
     /// The other nodes of the pod overlay (all of them, each time), with

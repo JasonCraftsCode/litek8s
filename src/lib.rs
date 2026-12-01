@@ -5,6 +5,7 @@ pub mod config;
 pub mod dev;
 pub mod docker;
 pub mod install;
+pub mod integrations;
 pub mod kube;
 pub mod mcp;
 pub mod obs;

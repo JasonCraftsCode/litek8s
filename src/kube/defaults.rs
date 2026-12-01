@@ -348,7 +348,6 @@ pub fn pvc(obj: &mut Value, old: Option<&Value>) {
     let spec = obj_entry(obj, "spec");
     set_default(spec, "volumeMode", json!("Filesystem"));
     if old.is_none() {
-        set_default(spec, "storageClassName", json!(DEFAULT_STORAGE_CLASS));
         obj["status"] = json!({"phase": "Pending"});
     }
 }

@@ -11,14 +11,17 @@
 //! loop settles instead of feeding on its own events.
 
 mod cronjob;
+pub(crate) mod csi;
 mod daemonset;
 mod deployment;
 mod gc;
 mod history;
+pub(crate) mod hpa;
 mod job;
 mod misc;
 mod node_lifecycle;
 mod replicaset;
+pub(crate) mod rollout;
 mod scheduler;
 mod statefulset;
 pub(crate) mod util;
@@ -39,6 +42,8 @@ pub use node_lifecycle::NodeLifecycle;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Kind {
     Deployment,
+    Hpa,
+    Rollout,
     ReplicaSet,
     ReplicationController,
     StatefulSet,
@@ -53,6 +58,8 @@ pub(crate) enum Kind {
     Namespace,
     /// Reclaim the volume of a deleted claim.
     VolumeClaim,
+    CsiClaim,
+    CsiVolume,
     /// Node health: heartbeats, taints, evictions.
     Node,
     /// Delete Events older than the event TTL (as kube-apiserver does).
@@ -108,6 +115,7 @@ pub(crate) struct Manager {
     gc_scan: Option<tokio::task::JoinHandle<Vec<(String, String)>>>,
     /// Another resync came while it ran: scan again when it is done.
     gc_rescan: bool,
+    hpa: hpa::Controller,
 }
 
 /// Run the controllers until the store goes away.
@@ -123,6 +131,7 @@ pub async fn run(api: Arc<ApiState>) {
         pending: HashMap::new(),
         gc_scan: None,
         gc_rescan: false,
+        hpa: Default::default(),
     };
     loop {
         // Read before subscribing: an event between the two is seen twice at
@@ -134,8 +143,12 @@ pub async fn run(api: Arc<ApiState>) {
         };
         manager.resync();
         'feed: loop {
-            manager.process();
-            let next_timer = manager.timers.keys().next().copied();
+            let next_timer = if manager.api.storage_ready() {
+                manager.process();
+                manager.timers.keys().next().copied()
+            } else {
+                Some(Instant::now() + Duration::from_secs(1))
+            };
             let mut scanned = None;
             let received = tokio::select! {
                 r = live.recv() => Some(r),
@@ -152,7 +165,7 @@ pub async fn run(api: Arc<ApiState>) {
             match received {
                 Some(Ok(event)) => manager.observe_at(&event, &mut last_rv),
                 Some(Err(RecvError::Lagged(_))) => lagged = true,
-                Some(Err(RecvError::Closed)) => return,
+                Some(Err(RecvError::Closed)) => break 'feed,
                 None => {}
             }
             // Batch whatever else is already queued before reconciling.
@@ -161,7 +174,7 @@ pub async fn run(api: Arc<ApiState>) {
                     Ok(event) => manager.observe_at(&event, &mut last_rv),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Lagged(_)) => lagged = true,
-                    Err(TryRecvError::Closed) => return,
+                    Err(TryRecvError::Closed) => break 'feed,
                 }
             }
             // Fell behind the live feed (a burst of writes): catch up from
@@ -256,6 +269,25 @@ impl Manager {
         for key in store.keys_of_resource("", "namespaces") {
             self.enqueue(Kind::Namespace, "", &key.name);
         }
+        if api.integrations().hpa_controller == crate::integrations::HpaController::Builtin {
+            for key in store.keys_of_resource("autoscaling", "horizontalpodautoscalers") {
+                self.enqueue(Kind::Hpa, &key.namespace, &key.name);
+            }
+        }
+        if api.integrations().enable_rollout_policy {
+            for deployment in store.list("apps", "deployments", None).0 {
+                if rollout::policy_name(&deployment).is_some() {
+                    let (ns, name) = util::ns_name(&deployment);
+                    self.enqueue(Kind::Rollout, &ns, &name);
+                }
+            }
+        }
+        if api.integrations().enable_csi {
+            for key in store.keys_of_resource("", "persistentvolumeclaims") {
+                self.enqueue(Kind::CsiClaim, &key.namespace, &key.name);
+            }
+            self.enqueue_csi_volumes();
+        }
         self.enqueue(Kind::EventTtl, "", "");
         // Heartbeat clocks start now: a restart must not expire anyone.
         for key in store.keys_of_resource("", "nodes") {
@@ -336,7 +368,29 @@ impl Manager {
             }
         }
         match (key.group.as_str(), key.resource.as_str()) {
-            ("apps", "deployments") => self.enqueue(Kind::Deployment, ns, name),
+            ("apps", "deployments") => {
+                self.enqueue(Kind::Deployment, ns, name);
+                if self.api.integrations().enable_rollout_policy && rollout::policy_name(obj).is_some() {
+                    self.enqueue(Kind::Rollout, ns, name);
+                }
+            }
+            ("autoscaling", "horizontalpodautoscalers") if self.api.integrations().hpa_controller == crate::integrations::HpaController::Builtin => {
+                if event.event == EventType::Deleted {
+                    self.hpa.forget(ns, name);
+                } else if obj.pointer("/status/observedGeneration") != obj.pointer("/metadata/generation")
+                    || !self.pending.contains_key(&WorkKey::new(Kind::Hpa, ns, name))
+                {
+                    self.enqueue(Kind::Hpa, ns, name);
+                }
+            }
+            ("rollouts.litek8s.dev", "rolloutpolicies") if self.api.integrations().enable_rollout_policy => {
+                if event.event != EventType::Deleted {
+                    let deployment = util::s(obj, "/spec/deploymentName");
+                    if !deployment.is_empty() {
+                        self.enqueue(Kind::Rollout, ns, deployment);
+                    }
+                }
+            }
             ("apps", "replicasets") => {
                 self.enqueue(Kind::ReplicaSet, ns, name);
                 self.enqueue_owner(ns, obj);
@@ -351,6 +405,11 @@ impl Manager {
             ("batch", "cronjobs") => self.enqueue(Kind::CronJob, ns, name),
             ("policy", "poddisruptionbudgets") if event.event != EventType::Deleted => self.enqueue(Kind::Pdb, ns, name),
             ("", "pods") => {
+                if self.api.integrations().enable_csi {
+                    for name in csi::claims(obj) {
+                        self.enqueue_csi_claim(ns, name);
+                    }
+                }
                 let node = util::s(obj, "/spec/nodeName").to_string();
                 if !node.is_empty() && event.event != EventType::Deleted {
                     self.enqueue(Kind::Taints, "", &node);
@@ -409,6 +468,35 @@ impl Manager {
                 if event.event == EventType::Deleted {
                     self.enqueue(Kind::VolumeClaim, ns, name);
                 }
+                if self.api.integrations().enable_csi {
+                    self.enqueue_csi_claim(ns, name);
+                    let volume = util::s(obj, "/spec/volumeName");
+                    if !volume.is_empty() {
+                        self.enqueue(Kind::CsiVolume, "", volume);
+                    }
+                }
+                self.retry_unschedulable();
+            }
+            ("", "persistentvolumes") if self.api.integrations().enable_csi => {
+                self.enqueue(Kind::CsiVolume, "", name);
+                let claim = util::s(obj, "/spec/claimRef/name");
+                if claim.is_empty() && !csi::driver(obj).is_empty() {
+                    for key in self.api.store().keys_of_resource("", "persistentvolumeclaims") {
+                        self.enqueue(Kind::CsiClaim, &key.namespace, &key.name);
+                    }
+                } else if !claim.is_empty() {
+                    self.enqueue(Kind::CsiClaim, util::s(obj, "/spec/claimRef/namespace"), claim);
+                }
+                self.retry_unschedulable();
+            }
+            (csi::GROUP, "volumeattachments") if self.api.integrations().enable_csi => {
+                let volume = util::s(obj, "/spec/source/persistentVolumeName");
+                if !volume.is_empty() {
+                    self.enqueue(Kind::CsiVolume, "", volume);
+                }
+            }
+            (csi::GROUP, "csidrivers" | "csinodes") if self.api.integrations().enable_csi => {
+                self.enqueue_csi_volumes();
                 self.retry_unschedulable();
             }
             _ => {}
@@ -460,6 +548,22 @@ impl Manager {
         }
     }
 
+    fn enqueue_csi_claim(&mut self, ns: &str, name: &str) {
+        self.enqueue(Kind::CsiClaim, ns, name);
+        if let Some(claim) = self.api.get_object("", "persistentvolumeclaims", ns, name) {
+            let volume = util::s(&claim, "/spec/volumeName");
+            if !volume.is_empty() {
+                self.enqueue(Kind::CsiVolume, "", volume);
+            }
+        }
+    }
+
+    fn enqueue_csi_volumes(&mut self) {
+        for key in self.api.store().keys_of_resource("", "persistentvolumes") {
+            self.enqueue(Kind::CsiVolume, "", &key.name);
+        }
+    }
+
     /// Run due timers, the garbage collector and every queued reconcile,
     /// until nothing is left to do right now.
     fn process(&mut self) {
@@ -490,6 +594,8 @@ impl Manager {
         let api = self.api.clone();
         let result = match key.kind {
             Kind::Deployment => deployment::reconcile(&api, ns, name),
+            Kind::Hpa => self.hpa.reconcile(&api, ns, name),
+            Kind::Rollout => rollout::reconcile(&api, ns, name),
             Kind::ReplicaSet => replicaset::reconcile(&api, ns, name),
             Kind::ReplicationController => replicaset::reconcile_rc(&api, ns, name),
             Kind::StatefulSet => statefulset::reconcile(&api, ns, name),
@@ -505,8 +611,16 @@ impl Manager {
                 Err(e) => Err(e),
             },
             Kind::Service => misc::reconcile_service(&api, ns, name),
+            Kind::Namespace if api.integrations().enable_csi
+                && api.get_object("", "namespaces", "", name).is_some_and(|ns| {
+                    util::is_deleting(&ns) && ns.pointer("/metadata/finalizers").and_then(Value::as_array).is_some_and(|finalizers| {
+                        finalizers.iter().any(|entry| entry == csi::NAMESPACE_PROTECTION)
+                    })
+                }) => csi::reconcile_namespace(&api, name),
             Kind::Namespace => misc::reconcile_namespace(&api, name),
             Kind::VolumeClaim => misc::reclaim_volumes(&api, ns, name),
+            Kind::CsiClaim => csi::reconcile_claim(&api, ns, name),
+            Kind::CsiVolume => csi::reconcile_volume(&api, name),
             Kind::Node => node_lifecycle::reconcile(&api, name, self.health.get(name)),
             Kind::EventTtl => misc::expire_events(&api),
             Kind::Quota => misc::reconcile_quota(&api, ns, name),

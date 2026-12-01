@@ -18,15 +18,20 @@ use crate::kube::{ApiState, certificates, x509};
 
 /// Containers "run" forever; their specs are kept for the test to look at.
 #[derive(Default)]
-struct FakeRuntime {
+pub(super) struct FakeRuntime {
     containers: Mutex<HashMap<String, ContainerSpec>>,
+    pub(super) image_pulls: Mutex<Vec<bool>>,
 }
 
 impl PodRuntime for FakeRuntime {
     async fn machine(&self) -> Result<MachineInfo> {
         Ok(MachineInfo { cpus: 2, memory: 4 << 30, arch: "amd64".into(), os: "linux".into(), ..Default::default() })
     }
-    async fn pull_image(&self, _: &str, _: bool, _: Option<(String, String)>) -> Result<()> {
+    async fn has_image(&self, image: &str) -> Result<bool> {
+        Ok(image == "cached:test")
+    }
+    async fn pull_image(&self, _: &str, always: bool, _: Option<(String, String)>) -> Result<()> {
+        self.image_pulls.lock().unwrap().push(always);
         Ok(())
     }
     async fn ensure_volume(&self, _: &str, _: HashMap<String, String>) -> Result<bool> {
@@ -160,7 +165,7 @@ async fn pod_gets_its_certificate_and_trust_bundle() {
     let root = tempfile::tempdir().unwrap();
     let agent = Agent::new(
         FakeRuntime::default(),
-        AgentConfig { node_name: "n1".into(), root_dir: root.path().to_path_buf(), node: json!({"metadata": {"name": "n1"}}), node_ip: "10.0.0.5".into(), devices: Default::default() },
+        AgentConfig { node_name: "n1".into(), root_dir: root.path().to_path_buf(), node: json!({"metadata": {"name": "n1"}}), node_ip: "10.0.0.5".into(), devices: Default::default(), enable_csi: false },
     );
     let rt = agent.runtime().clone();
     tokio::spawn(super::run_local(api.clone(), agent, 6443));

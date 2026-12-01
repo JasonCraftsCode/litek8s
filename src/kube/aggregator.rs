@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{CONNECTION, HOST, TRANSFER_ENCODING, UPGRADE};
 use hyper::{Request, Response, StatusCode};
@@ -101,6 +101,36 @@ pub(crate) async fn proxy(state: &Arc<ApiState>, api: &Value, path: &str, req: &
         resp.headers_mut().append(k, v.clone());
     }
     Ok(resp)
+}
+
+/// The autoscaler's request uses delegated bearer authentication. Only
+/// forward its token to a verified extension server.
+pub(crate) async fn pod_metrics(state: &ApiState, api: &Value, namespace: &str, token: &str) -> Result<Vec<Value>> {
+    if api.pointer("/spec/insecureSkipTLSVerify").and_then(Value::as_bool) == Some(true) {
+        bail!("the resource metrics APIService requires verified TLS for autoscaler authentication");
+    }
+    // The known PodMetrics endpoint uses our bearer identity. Its health
+    // can differ from the general aggregator's anonymous discovery probe.
+    let request = Request::get(format!("/apis/{}/{}/namespaces/{namespace}/pods", resource_metrics::GROUP, resource_metrics::VERSION))
+        .header(hyper::header::ACCEPT, "application/json")
+        .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(CONNECTION, "close")
+        .body(Full::new(Bytes::new()))?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let response = send(state, api, request).await?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("the resource metrics APIService returned {status}");
+        }
+        let bytes = Limited::new(response.into_body(), 8 * 1024 * 1024).collect().await
+            .map_err(|err| anyhow::anyhow!("{err}")).context("reading resource metrics")?.to_bytes();
+        let mut list: Value = serde_json::from_slice(&bytes)?;
+        if list["kind"] != "PodMetricsList" {
+            bail!("expected a PodMetricsList from the resource metrics APIService");
+        }
+        let Value::Array(items) = list["items"].take() else { bail!("PodMetricsList did not contain an items array") };
+        Ok(items)
+    }).await.context("the resource metrics APIService timed out")?
 }
 
 /// The resources an extension server lists for its group version.

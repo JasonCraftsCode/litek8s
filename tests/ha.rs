@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use litek8s::integrations::{HpaController, ServerIntegrations};
 use litek8s::kube::ha::lincheck::{self, http};
 use litek8s::kube::{ApiServerConfig, serve};
 use serde_json::{Value, json};
@@ -28,6 +29,10 @@ impl Server {
     }
 
     fn start_with(name: &str, dir: &Path, port: u16, raft_port: u16, init: bool, join: Option<(&str, &str)>) -> Self {
+        Self::start_with_integrations(name, dir, port, raft_port, init, join, ServerIntegrations::default())
+    }
+
+    fn start_with_integrations(name: &str, dir: &Path, port: u16, raft_port: u16, init: bool, join: Option<(&str, &str)>, integrations: ServerIntegrations) -> Self {
         // A killed server's sockets close as its runtime winds down.
         let bind = |p: u16| {
             for _ in 0..100 {
@@ -43,6 +48,8 @@ impl Server {
         let addr = listener.local_addr().unwrap().to_string();
         let raft_port = raft_listener.local_addr().unwrap().port();
         let config = ApiServerConfig {
+            integrations,
+            node_integrations: Default::default(),
             listen: addr.parse().unwrap(),
             data_dir: Some(dir.to_path_buf()),
             kubeconfig_out: None,
@@ -154,18 +161,22 @@ async fn leader_name(addr: &str) -> Option<String> {
 
 /// Three servers: s1 starts the cluster, s2 and s3 join it.
 async fn cluster(root: &Path) -> Vec<Server> {
+    cluster_with_integrations(root, ServerIntegrations::default()).await
+}
+
+async fn cluster_with_integrations(root: &Path, integrations: ServerIntegrations) -> Vec<Server> {
     // SAFETY: set before the servers start; they only read it.
     unsafe {
         std::env::set_var("LITEK8S_HA_NO_EXIT", "1");
         // Loopback and a local disk: the fast timers (elections in ~2 s).
         std::env::set_var("LITEK8S_RAFT_HEARTBEAT_MS", "100");
     }
-    let s1 = Server::start("s1", &root.join("s1"), 0, true, None);
+    let s1 = Server::start_with_integrations("s1", &root.join("s1"), 0, 0, true, None, integrations.clone());
     eventually("s1 ready", ELECTION, || async { matches!(http(&s1.addr, "GET", "/api/v1/namespaces/default", None, T).await, Ok((200, _))) }).await;
     let token = std::fs::read_to_string(root.join("s1/join-token")).unwrap();
     let url = format!("https://{}", s1.addr);
-    let s2 = Server::start("s2", &root.join("s2"), 0, false, Some((&url, &token)));
-    let s3 = Server::start("s3", &root.join("s3"), 0, false, Some((&url, &token)));
+    let s2 = Server::start_with_integrations("s2", &root.join("s2"), 0, 0, false, Some((&url, &token)), integrations.clone());
+    let s3 = Server::start_with_integrations("s3", &root.join("s3"), 0, 0, false, Some((&url, &token)), integrations);
     let all = vec![s1, s2, s3];
     eventually("three voters", Duration::from_secs(30), || async {
         servers(&all[0].addr).await.is_some_and(|v| v["servers"].as_array().is_some_and(|s| s.iter().filter(|s| s["voter"] == true).count() == 3))
@@ -600,4 +611,51 @@ async fn lone_server_elects_itself_with_slow_vote_saves() {
     unsafe { std::env::remove_var("LITEK8S_HA_SLOW_VOTE_MS") };
     assert!(elected, "a lone server with 400 ms vote saves did not elect itself in 15 s");
     eprintln!("elected and serving after {:?}", started.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hpa_resumes_scale_writes_after_leader_failover() {
+    let _serial = SERIAL.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let config = ServerIntegrations { hpa_controller: HpaController::Builtin, ..Default::default() };
+    let mut members = cluster_with_integrations(root.path(), config).await;
+    let deployments = "/apis/apps/v1/namespaces/default/deployments";
+    let hpas = "/apis/autoscaling/v2/namespaces/default/horizontalpodautoscalers";
+    let scale = format!("{deployments}/autoscaled/scale");
+    let hpa = format!("{hpas}/autoscaled");
+
+    create(&members[0].addr, deployments, &json!({
+        "metadata":{"name":"autoscaled"},
+        "spec":{
+            "replicas":1,
+            "selector":{"matchLabels":{"test":"autoscaled"}},
+            "template":{"metadata":{"labels":{"test":"autoscaled"}},"spec":{"containers":[{"name":"web","image":"nginx"}]}},
+        },
+    })).await;
+    create(&members[0].addr, hpas, &json!({
+        "metadata":{"name":"autoscaled"},
+        "spec":{
+            "scaleTargetRef":{"apiVersion":"apps/v1","kind":"Deployment","name":"autoscaled"},
+            "minReplicas":2,"maxReplicas":4,
+        },
+    })).await;
+    let replicas = |addr: String, desired: i64| {
+        let scale = &scale;
+        async move {
+            http(&addr, "GET", scale, None, T).await.is_ok_and(|(code, v)| code == 200 && v["spec"]["replicas"] == desired)
+        }
+    };
+    eventually("the first HPA scale write", T, || replicas(members[0].addr.clone(), 2)).await;
+    let leader = leader_name(&members[0].addr).await.expect("a Raft leader");
+    members.iter_mut().find(|server| server.name == leader).unwrap().kill();
+    let survivor = members.iter().find(|server| server.alive()).unwrap().addr.clone();
+    eventually("a new leader", ELECTION, || async { leader_name(&survivor).await.is_some_and(|name| name != leader) }).await;
+    assert!(replicas(survivor.clone(), 2).await);
+
+    eventually("an updated HPA on the new leader", T, || async {
+        let Ok((200, mut object)) = http(&survivor, "GET", &hpa, None, T).await else { return false };
+        object["spec"]["minReplicas"] = json!(3);
+        http(&survivor, "PUT", &hpa, Some(&object), T).await.is_ok_and(|(code, _)| code == 200)
+    }).await;
+    eventually("an HPA scale write from the new leader", T, || replicas(survivor.clone(), 3)).await;
 }

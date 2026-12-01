@@ -21,14 +21,14 @@ use super::Requeue;
 use super::util::{self, i, s};
 use crate::kube::server::{ApiError, ApiState};
 
-const HASH_LABEL: &str = "pod-template-hash";
+pub(super) const HASH_LABEL: &str = "pod-template-hash";
 const REVISION: &str = "deployment.kubernetes.io/revision";
 const PROGRESSING: &str = "Progressing";
 const NEW_RS_AVAILABLE: &str = "NewReplicaSetAvailable";
 const TIMED_OUT: &str = "ProgressDeadlineExceeded";
 const PAUSED: &str = "DeploymentPaused";
 
-fn revision(rs: &Value) -> i64 {
+pub(super) fn revision(rs: &Value) -> i64 {
     rs.pointer("/metadata/annotations")
         .and_then(|a| a.get(REVISION))
         .and_then(Value::as_str)
@@ -460,10 +460,18 @@ fn progressing(deploy: &Value, conditions: &mut Vec<Value>, rs_name: Option<&str
         return None;
     }
     let Some(rs_name) = rs_name else { return None };
+    // An undo can reactivate a retained ReplicaSet. Its rollout starts a
+    // fresh deadline even when the previous revision already timed out.
+    let previous_set = conditions.iter().find(|c| c["type"] == PROGRESSING).and_then(|c| {
+        s(c, "/message").split_once('"')?.1.split_once('"').map(|(name, _)| name)
+    });
     match reason_of(conditions).as_deref() {
         Some(PAUSED) => set_progressing(conditions, "Unknown", "DeploymentResumed", "Deployment is resumed", false),
         _ if found == Found::Created => {
             set_progressing(conditions, "True", "NewReplicaSetCreated", &format!("Created new replica set \"{rs_name}\""), false);
+        }
+        _ if previous_set.is_some_and(|previous| previous != rs_name) => {
+            set_progressing(conditions, "True", "FoundNewReplicaSet", &format!("Found new replica set \"{rs_name}\""), true);
         }
         None => set_progressing(conditions, "True", "FoundNewReplicaSet", &format!("Found new replica set \"{rs_name}\""), false),
         _ => {}

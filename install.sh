@@ -61,8 +61,24 @@ fi
 # crun runs the pods and iptables-restore sets up their network.
 # shellcheck disable=SC2086 # $missing is a list of packages
 install_deps() {
+  pod_runtime=crun
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --no-node) return 0 ;;
+      --runtime)
+        shift
+        pod_runtime="${1:-crun}"
+        ;;
+      --runtime=*) pod_runtime="${1#*=}" ;;
+    esac
+    [ "$#" -gt 0 ] || break
+    shift
+  done
+  [ "$pod_runtime" != docker ] || return 0
   missing=""
-  command -v crun >/dev/null 2>&1 || [ -x /usr/bin/crun ] || [ -x /usr/local/bin/crun ] || missing="$missing crun"
+  if [ "$pod_runtime" != cri ]; then
+    command -v crun >/dev/null 2>&1 || [ -x /usr/bin/crun ] || [ -x /usr/local/bin/crun ] || missing="$missing crun"
+  fi
   command -v iptables-restore >/dev/null 2>&1 || [ -x /usr/sbin/iptables-restore ] || [ -x /sbin/iptables-restore ] || missing="$missing iptables"
   [ -n "$missing" ] || return 0
   say "Installing$missing"
@@ -173,7 +189,7 @@ fi
 "$BIN_DIR/litek8s" --version >/dev/null 2>&1 || say "warning: $BIN_DIR/litek8s does not run on this machine"
 
 if [ -n "$mode" ]; then
-  [ "${LITEK8S_SKIP_DEPS:-}" = 1 ] || install_deps
+  [ "${LITEK8S_SKIP_DEPS:-}" = 1 ] || install_deps "$@"
   if [ "$mode" = agent ] && [ -n "${LITEK8S_URL:-}" ]; then set -- --join "$LITEK8S_URL" "$@"; fi
   if [ -n "${LITEK8S_TOKEN:-}" ]; then set -- --token "$LITEK8S_TOKEN" "$@"; fi
   say ""

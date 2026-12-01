@@ -267,6 +267,12 @@ impl Registry {
         Ok(())
     }
 
+    pub(crate) fn replace_custom(&self, types: Vec<ResourceType>) {
+        let mut all = self.types.write().unwrap();
+        all.retain(|resource| !resource.custom);
+        all.extend(types);
+    }
+
     /// Replace the resources an extension API server serves for a group
     /// version (none: it is gone or unavailable).
     pub fn set_aggregated(&self, group: &str, version: &str, types: Vec<ResourceType>) {

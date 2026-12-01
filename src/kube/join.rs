@@ -341,6 +341,9 @@ pub struct JoinResponse {
     /// fails over between them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub servers: Vec<String>,
+    /// Omitted by agents and servers using the original built-in profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_profile: Option<String>,
 }
 
 /// Header of the agent connection's answer listing the API servers.
@@ -357,12 +360,19 @@ struct JoinRequest {
     node: String,
     #[serde(default)]
     pod_cidr: Option<String>,
+    #[serde(default)]
+    network_profile: Option<String>,
 }
 
 /// `POST /apis/agent.litek8s.dev/v1/join`.
 pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, body: &[u8]) -> Result<Value, ApiError> {
     let request: JoinRequest = serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid join request: {e}")))?;
     authorize(api, authorization, &request.node, password)?;
+    let network_profile = api.node_integrations.network_profile();
+    let desired = request.network_profile.as_deref().unwrap_or(super::agent::DEFAULT_NETWORK_PROFILE);
+    if desired != network_profile {
+        return Err(ApiError::bad_request(format!("agent Pod network profile {desired} does not match cluster profile {network_profile}")));
+    }
     let pod_cidr = allocate_pod_cidr(api, &request.node, request.pod_cidr.as_deref())?;
     eprintln!("apiserver: node {} joined (pod CIDR {pod_cidr})", request.node);
     let response = JoinResponse {
@@ -370,6 +380,7 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
         cluster_cidr: api.cluster_network().cluster_cidr.clone(),
         service_cidr: SERVICE_CIDR.into(),
         servers: server_list(api),
+        network_profile: (network_profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(network_profile),
     };
     Ok(serde_json::to_value(response).unwrap_or_default())
 }
@@ -656,12 +667,18 @@ impl Client {
     /// result of an earlier join when the server is unreachable, so a node
     /// restarts without its control plane.
     pub async fn join(&mut self) -> Result<JoinResponse> {
+        self.join_with_network(&super::agent::NodeIntegrationOptions::default()).await
+    }
+
+    pub async fn join_with_network(&mut self, options: &super::agent::NodeIntegrationOptions) -> Result<JoinResponse> {
         let saved_path = self.dir.join("join.json");
         let saved: Option<JoinResponse> = std::fs::read(&saved_path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let profile = options.network_profile();
         let attempt = async {
             self.ensure_tls().await?;
             let io = self.dial(self.tls.as_ref()).await?;
-            let body = json!({"node": self.node, "podCIDR": saved.as_ref().map(|s| s.pod_cidr.clone())});
+            let body = json!({"node": self.node, "podCIDR": saved.as_ref().map(|s| s.pod_cidr.clone()),
+                "networkProfile": (profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(profile.as_str())});
             let headers = self.credentials();
             let (status, body) = request(io, &self.authority, "POST", "/apis/agent.litek8s.dev/v1/join", &headers, serde_json::to_vec(&body)?).await?;
             if status != 200 {
@@ -672,13 +689,16 @@ impl Client {
         };
         match attempt.await {
             Ok(response) => {
+                if response.network_profile.as_deref().unwrap_or(super::agent::DEFAULT_NETWORK_PROFILE) != profile {
+                    bail!("join refused (network profile): server does not support the selected Pod network profile");
+                }
                 std::fs::write(&saved_path, serde_json::to_vec(&response)?)?;
                 self.set_servers(&response.servers);
                 Ok(response)
             }
             Err(e) => match saved {
                 // A refusal is final; an unreachable server is not.
-                Some(saved) if !format!("{e:#}").contains("refused (") => {
+                Some(saved) if !format!("{e:#}").contains("refused (") && saved.network_profile.as_deref().unwrap_or(super::agent::DEFAULT_NETWORK_PROFILE) == profile => {
                     eprintln!("node-agent: join failed ({e:#}); using the pod CIDR from the last join");
                     Ok(saved)
                 }

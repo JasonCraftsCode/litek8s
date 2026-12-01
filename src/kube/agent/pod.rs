@@ -5,13 +5,15 @@
 //! and to its own back-off timers; it never polls the runtime.
 
 use std::collections::HashMap;
+
+use anyhow::Context;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -24,7 +26,7 @@ use super::runtime::{
     MountSource, MountSpec, PodRuntime, Propagation, SandboxInfo, SandboxSpec,
 };
 use super::volumes::{self, Prepared};
-use super::{Agent, PodView};
+use super::{Agent, ImageError, ImagePull, ImagePullPolicy, PodView};
 use crate::kube::controllers::util::hash_of;
 use crate::kube::quantity;
 
@@ -64,6 +66,7 @@ struct Container {
     state: State,
     last_state: Option<State>,
     image_id: String,
+    image_pull: Option<ImagePull>,
     ready: bool,
     started: bool,
     started_tx: Option<watch::Sender<bool>>,
@@ -89,6 +92,7 @@ impl Container {
             state: State::Waiting { reason: if init { "PodInitializing" } else { "ContainerCreating" }.into(), message: None },
             last_state: None,
             image_id: String::new(),
+            image_pull: None,
             ready: false,
             started: false,
             started_tx: None,
@@ -222,33 +226,35 @@ pub(crate) async fn run<R: PodRuntime>(
         w.initialized = true;
     }
     let finished = matches!(s(&w.pod, "/status/phase"), "Succeeded" | "Failed");
-    w.adopt().await;
-    if finished && w.sandbox.is_none() {
-        // A pod that finished before this agent started (a node restart):
-        // like the kubelet, never run it again; its status stays as stored.
-        while let Some(msg) = rx.recv().await {
-            match msg {
-                PodMsg::Delete => break,
-                PodMsg::Update(pod) if pod.pointer("/metadata/deletionTimestamp").is_some_and(|v| !v.is_null()) => {
-                    w.pod = pod;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        w.teardown().await;
-        return;
-    }
+    let mut adopted = false;
     let mut link = agent.subscribe_link();
     let deleting = |pod: &Value| pod.pointer("/metadata/deletionTimestamp").is_some_and(|v| !v.is_null());
     loop {
-        if deleting(&w.pod) {
+        if !adopted {
+            match w.adopt().await {
+                Ok(()) => adopted = true,
+                Err(error) => {
+                    eprintln!("node-agent: adopting pod {}/{}: {error:#}", w.ns, w.name);
+                    w.wake_in(Duration::from_secs(3));
+                }
+            }
+        }
+        if adopted && deleting(&w.pod) {
             break;
         }
-        w.step().await;
-        w.refresh_certificates().await;
-        w.publish_view();
-        w.report().await;
+        if adopted && finished && w.sandbox.is_none() {
+            // The phase survived an agent restart. Finish CSI cleanup
+            // without running the pod again or rewriting its status.
+            w.release_completed_csi().await;
+        } else if adopted {
+            w.step().await;
+            w.refresh_certificates().await;
+            w.publish_view();
+            w.report().await;
+            if matches!(w.phase(), "Succeeded" | "Failed") {
+                w.release_completed_csi().await;
+            }
+        }
         let wake = w.wake_at.take();
         tokio::select! {
             msg = rx.recv() => match msg {
@@ -289,9 +295,18 @@ pub(crate) async fn run<R: PodRuntime>(
     }
     w.teardown().await;
     if deleting(&w.pod) {
-        // Graceful deletion: the object goes once its containers are gone.
-        if let Some(link) = agent.link() {
-            link.send(Message::PodTerminated { namespace: w.ns.clone(), name: w.name.clone(), uid: w.uid.clone() }).await;
+        w.notify_stopped().await;
+        let period = Duration::from_secs(5);
+        let mut retry = tokio::time::interval_at(Instant::now() + period, period);
+        while crate::kube::controllers::csi::pod_protected(&w.pod) {
+            tokio::select! {
+                message = rx.recv() => match message {
+                    Some(PodMsg::Update(pod)) => w.pod = pod,
+                    None | Some(PodMsg::Delete) => break,
+                    _ => {}
+                },
+                _ = retry.tick() => w.notify_stopped().await,
+            }
         }
     }
 }
@@ -304,6 +319,48 @@ async fn sleep_until(at: Option<Instant>) {
 }
 
 impl<R: PodRuntime> Worker<R> {
+    async fn notify_stopped(&self) {
+        if let Some(link) = self.agent.link() {
+            let csi_released = crate::kube::controllers::csi::pod_protected(&self.pod)
+                && self.agent.csi.as_ref().map_or_else(
+                    || super::csi::NodeVolumes::verify_disabled(&self.agent.config().root_dir).is_ok(),
+                    |csi| !csi.has_mounts(&self.uid),
+                );
+            link.send(Message::PodTerminated {
+                namespace: self.ns.clone(),
+                name: self.name.clone(),
+                uid: self.uid.clone(),
+                csi_released,
+            }).await;
+        }
+    }
+
+    async fn release_completed_csi(&mut self) {
+        if !crate::kube::controllers::csi::pod_protected(&self.pod) {
+            return;
+        }
+        let result = async {
+            if let Some(csi) = self.agent.csi.as_ref().filter(|csi| csi.has_mounts(&self.uid)) {
+                let rt = self.agent.runtime();
+                let running = |container: &super::runtime::RuntimeContainer| {
+                    container.running && container.labels.get(LABEL_POD_UID) == Some(&self.uid)
+                };
+                for container in rt.list().await?.iter().filter(|container| running(container)) {
+                    rt.stop(&container.id, Duration::from_secs(1)).await?;
+                }
+                anyhow::ensure!(!rt.list().await?.iter().any(running), "completed pod still has running containers");
+                csi.cleanup_pod(&self.uid).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        match result {
+            Ok(()) => self.notify_stopped().await,
+            Err(error) => eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid),
+        }
+        // Retry only until the API acknowledges cleanup by removing protection.
+        self.wake_in(Duration::from_secs(5));
+    }
+
     fn wake_in(&mut self, delay: Duration) {
         let at = Instant::now() + delay;
         self.wake_at = Some(self.wake_at.map_or(at, |w| w.min(at)));
@@ -346,22 +403,43 @@ impl<R: PodRuntime> Worker<R> {
 
     /// Pick up a sandbox and running containers left by a previous agent
     /// (the API server restarted with its pods intact).
-    async fn adopt(&mut self) {
-        let Ok(existing) = self.agent.runtime().list().await else { return };
-        let mine: Vec<_> = existing.into_iter().filter(|c| c.labels.get(LABEL_POD_UID) == Some(&self.uid)).collect();
-        let sandbox = mine.iter().find(|c| c.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox") && c.running);
-        let Some(sandbox) = sandbox else {
-            for c in &mine {
-                let _ = self.agent.runtime().remove(&c.id).await;
-            }
-            return;
+    async fn adopt(&mut self) -> anyhow::Result<()> {
+        let runtime = self.agent.runtime();
+        let is_sandbox = |container: &super::runtime::RuntimeContainer| {
+            container.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox")
         };
-        let ip = self.agent.runtime().sandbox_ip(&sandbox.id).await.ok().flatten();
+        let strict = runtime.reports_runtime_health();
+        let mut mine: Vec<_> = runtime.list().await?.into_iter()
+            .filter(|c| c.labels.get(LABEL_POD_UID) == Some(&self.uid))
+            .collect();
+        let sandbox = mine.iter().find(|c| is_sandbox(c) && c.running);
+        let mut adopted = None;
+        if let Some(sandbox) = sandbox {
+            let address = runtime.sandbox_ip(&sandbox.id).await;
+            if !strict || address.as_ref().is_ok_and(|ip| self.host_network() || ip.is_some()) {
+                adopted = Some((sandbox, address.ok().flatten()));
+            } else {
+                // A temporarily unreachable runtime can still own a healthy
+                // sandbox. Wait for it before removing inconsistent state.
+                runtime.runtime_health().await?;
+            }
+        }
+        let Some((sandbox, ip)) = adopted else {
+            mine.sort_by_key(is_sandbox);
+            for container in &mine {
+                let result = runtime.remove(&container.id).await;
+                if strict {
+                    result?;
+                }
+            }
+            return Ok(());
+        };
         if let (Some(np), Some(ip)) = (self.agent.netpol(), ip.as_deref()) {
             if let Err(e) = np.register(&self.uid, ip).await {
                 eprintln!("node-agent: network policy of pod {}/{}: {e:#}", self.ns, self.name);
             }
         }
+        self.agent.track_container(&sandbox.id, &self.uid);
         self.sandbox = Some(SandboxInfo { id: sandbox.id.clone(), ip });
         let all_inits_done = !mine.is_empty();
         for c in &mine {
@@ -412,6 +490,7 @@ impl<R: PodRuntime> Worker<R> {
         for (init, i) in indices {
             self.start_probes(init, i);
         }
+        Ok(())
     }
 
     async fn update(&mut self, pod: Value) {
@@ -430,6 +509,7 @@ impl<R: PodRuntime> Worker<R> {
                     if let Some(spec) = new_specs.iter().find(|sp| s(sp, "/name") == c.name) {
                         c.spec = spec.clone();
                     }
+                    c.image_pull = None;
                     if let Some(id) = c.id.clone() {
                         let _ = self.agent.runtime().stop(&id, Duration::from_secs(10)).await;
                     }
@@ -489,6 +569,15 @@ impl<R: PodRuntime> Worker<R> {
             return;
         }
         self.blocked = None;
+        if !self.agent.external_policy_ready() {
+            self.blocked = Some(("ContainerCreating".into(), "The selected kube-router NetworkPolicy provider is unready".into()));
+            self.wake_in(Duration::from_secs(3));
+            return;
+        }
+        if let Err(error) = self.agent.runtime().validate_pod(&self.pod) {
+            self.blocked = Some(("CreateContainerConfigError".into(), error.to_string()));
+            return;
+        }
         if self.volumes.is_none() {
             match self.agent.prepare_volumes(&self.pod, &self.dir, &self.node).await {
                 Ok(v) => self.volumes = Some(v),
@@ -711,11 +800,11 @@ impl<R: PodRuntime> Worker<R> {
                 }
             }
         }
-        let cluster_dns = match endpoint.as_ref().filter(|e| e.cluster_dns) {
+        let cluster_dns = match endpoint.as_ref().and_then(|e| e.dns_host.as_deref()) {
             None => ClusterDns::Off,
-            Some(api) => match self.agent.resolve_host(&api.host).await {
+            Some(host) => match self.agent.resolve_host(host).await {
                 Some(ip) => ClusterDns::At(ip),
-                None => ClusterDns::Unresolved(api.host.clone()),
+                None => ClusterDns::Unresolved(host.to_string()),
             },
         };
         let PodDns { servers: dns_servers, search: dns_search, options: dns_options, kube_dns } = pod_dns(&self.pod, &self.ns, self.host_network(), &cluster_dns)?;
@@ -745,6 +834,19 @@ impl<R: PodRuntime> Worker<R> {
             hostname,
             labels,
             host_network: self.host_network(),
+            host_pid: self.pod["spec"]["hostPID"].as_bool().unwrap_or_default(),
+            host_ipc: self.pod["spec"]["hostIPC"].as_bool().unwrap_or_default(),
+            share_process_namespace: self.pod["spec"]["shareProcessNamespace"].as_bool().unwrap_or_default(),
+            privileged: self.init.iter().chain(&self.main).any(|container| container.spec["securityContext"]["privileged"] == true),
+            runtime_handler: if self.agent.runtime().scheme() == "containerd" {
+                match s(&self.pod, "/spec/runtimeClassName") {
+                    "" => String::new(),
+                    name => {
+                        let runtime_class = self.agent.lookup_object("runtimeclasses", "", name).await.context("RuntimeClass not found")?;
+                        runtime_class.get("handler").and_then(Value::as_str).context("RuntimeClass has no handler")?.to_owned()
+                    }
+                }
+            } else { String::new() },
             extra_hosts,
             host_ports,
             host_port_ips,
@@ -822,33 +924,52 @@ impl<R: PodRuntime> Worker<R> {
 
     /// Start (or restart) a container. Returns whether it is running.
     async fn start(&mut self, init: bool, i: usize) -> bool {
-        let tx = self.tx.clone();
-        let (image, always) = {
+        let (image, policy, new_pull) = {
             let c = if init { &self.init[i] } else { &self.main[i] };
-            (c.image().to_string(), s(&c.spec, "/imagePullPolicy") == "Always")
+            let policy = match s(&c.spec, "/imagePullPolicy") {
+                "Always" => ImagePullPolicy::Always,
+                "Never" => ImagePullPolicy::Never,
+                _ => ImagePullPolicy::IfNotPresent,
+            };
+            (c.image().to_string(), policy, c.image_pull.is_none())
         };
-        let auth = super::pull_secrets::credentials_for(&image, self.pull_secrets().await);
-        match self.agent.image_ready(&image, always, auth, &tx) {
-            Ok(true) => {}
-            Ok(false) => {
-                let c = if init { &mut self.init[i] } else { &mut self.main[i] };
+        if new_pull {
+            let auth = if policy == ImagePullPolicy::Never {
+                None
+            } else {
+                super::pull_secrets::credentials_for(&image, self.pull_secrets().await)
+            };
+            let c = if init { &mut self.init[i] } else { &mut self.main[i] };
+            c.image_pull = Some(self.agent.request_image(&image, policy, auth, &self.tx));
+        }
+        let c = if init { &mut self.init[i] } else { &mut self.main[i] };
+        let result = match c.image_pull.as_mut().unwrap().try_recv() {
+            Ok(result) => result,
+            Err(oneshot::error::TryRecvError::Empty) => {
                 if !matches!(c.state, State::Terminated { .. }) {
-                    c.state = State::Waiting { reason: "ContainerCreating".into(), message: Some(format!("Pulling image \"{image}\"")) };
+                    let action = if policy == ImagePullPolicy::Never { "Checking for" } else { "Pulling" };
+                    c.state = State::Waiting { reason: "ContainerCreating".into(), message: Some(format!("{action} image {image:?}")) };
                 }
                 return false;
             }
-            Err(error) => {
-                let c = if init { &mut self.init[i] } else { &mut self.main[i] };
-                let reason = if matches!(&c.state, State::Waiting { reason, .. } if reason == "ErrImagePull" || reason == "ImagePullBackOff") {
-                    "ImagePullBackOff"
-                } else {
-                    "ErrImagePull"
-                };
-                c.state = State::Waiting { reason: reason.into(), message: Some(error) };
-                self.pull_secrets = None;
-                self.wake_in(Duration::from_secs(10));
-                return false;
-            }
+            Err(oneshot::error::TryRecvError::Closed) => Err(ImageError {
+                reason: "ErrImagePull",
+                message: "image request ended without a result".into(),
+            }),
+        };
+        c.image_pull = None;
+        if let Err(ImageError { reason, message }) = result {
+            let reason = if reason == "ErrImagePull"
+                && matches!(&c.state, State::Waiting { reason, .. } if reason == "ErrImagePull" || reason == "ImagePullBackOff")
+            {
+                "ImagePullBackOff"
+            } else {
+                reason
+            };
+            c.state = State::Waiting { reason: reason.into(), message: Some(message) };
+            self.pull_secrets = None;
+            self.wake_in(Duration::from_secs(10));
+            return false;
         }
         let spec = match self.container_spec(init, i).await {
             Ok(spec) => spec,
@@ -1332,8 +1453,15 @@ impl<R: PodRuntime> Worker<R> {
                     let p = if sub.is_empty() { path.clone() } else { format!("{}/{sub}", path.trim_end_matches('/')) };
                     MountSource::Bind(p)
                 }
+                Prepared::Csi { path, .. } => {
+                    if !sub.is_empty() {
+                        return Err("CSI subPath mounts are unsupported".into());
+                    }
+                    MountSource::Bind(path.to_string_lossy().into_owned())
+                }
             };
-            let read_only = read_only || (matches!(prepared, Prepared::Dir(_)) && target == SA_MOUNT);
+            let read_only = read_only || (matches!(prepared, Prepared::Dir(_)) && target == SA_MOUNT)
+                || matches!(prepared, Prepared::Csi { read_only: true, .. });
             let propagation = Propagation::parse(s(m, "/mountPropagation"));
             mounts.push(MountSpec { source, target, read_only, propagation });
         }
@@ -1355,12 +1483,15 @@ impl<R: PodRuntime> Worker<R> {
         }
         let security = spec.get("securityContext").cloned().unwrap_or(Value::Null);
         let pod_security = self.pod.pointer("/spec/securityContext").cloned().unwrap_or(Value::Null);
+        let run_as_group = security.get("runAsGroup")
+            .or_else(|| pod_security.get("runAsGroup"))
+            .and_then(Value::as_i64);
         let user = security
             .get("runAsUser")
             .or_else(|| pod_security.get("runAsUser"))
             .and_then(Value::as_i64)
             .map(|u| {
-                match security.get("runAsGroup").or_else(|| pod_security.get("runAsGroup")).and_then(Value::as_i64) {
+                match run_as_group {
                     Some(g) => format!("{u}:{g}"),
                     None => u.to_string(),
                 }
@@ -1402,15 +1533,17 @@ impl<R: PodRuntime> Worker<R> {
             env,
             working_dir: spec.get("workingDir").and_then(Value::as_str).filter(|w| !w.is_empty()).map(str::to_string),
             user,
+            run_as_group,
             labels,
             mounts,
             tty: spec.get("tty").and_then(Value::as_bool) == Some(true),
             stdin: spec.get("stdin").and_then(Value::as_bool) == Some(true),
+            stdin_once: spec.get("stdinOnce").and_then(Value::as_bool) == Some(true),
             privileged: security.get("privileged").and_then(Value::as_bool) == Some(true),
             cap_add: caps("add"),
             cap_drop: caps("drop"),
             read_only_rootfs: security.get("readOnlyRootFilesystem").and_then(Value::as_bool) == Some(true),
-            memory_limit: limit("memory").map(|m| (m / 1000) as i64).filter(|m| *m >= 6 * 1024 * 1024),
+            memory_limit: limit("memory").map(|m| (m / 1000) as i64).filter(|m| *m >= 6 * 1024 * 1024 || self.agent.runtime().scheme() == "containerd"),
             nano_cpus: limit("cpu").map(|m| (m * 1_000_000) as i64),
             cpu_request_milli: spec
                 .pointer("/resources/requests/cpu")
@@ -1776,6 +1909,25 @@ impl<R: PodRuntime> Worker<R> {
         if let Some(sb) = self.sandbox.take() {
             let _ = rt.remove(&sb.id).await;
             self.agent.untrack_container(&sb.id);
+        }
+        if let Some(csi) = &self.agent.csi {
+            while csi.has_mounts(&self.uid) {
+                let result = async {
+                    // A runtime failure can leave a container using the
+                    // mount. Confirm removal before calling the driver.
+                    for container in rt.list().await?.into_iter().filter(|c| c.labels.get(super::runtime::LABEL_POD_UID) == Some(&self.uid)) {
+                        rt.remove(&container.id).await?;
+                    }
+                    csi.cleanup_pod(&self.uid).await
+                }.await;
+                match result {
+                    Ok(()) => break,
+                    Err(e) => {
+                        eprintln!("node-agent: CSI cleanup {}: {e:#}", self.uid);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            }
         }
         for (_, prepared) in self.volumes.take().into_iter().flatten() {
             if let Prepared::Named { volume, empty_dir: true, .. } = prepared {

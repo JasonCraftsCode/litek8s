@@ -101,6 +101,7 @@ pub struct ServiceArgs {
     pub advertise_address: Option<String>,
     /// The runtime may be crun (crun or auto).
     pub crun: bool,
+    pub node_runtime: Option<(crate::kube::agent::RuntimeChoice, crate::kube::agent::NodeIntegrationOptions)>,
     pub wireguard: bool,
     /// Agent: the server URL.
     pub join: Option<String>,
@@ -339,7 +340,12 @@ pub fn preflight(role: Role, svc: &ServiceArgs, check_ports: bool) -> Vec<String
     if runs_pods && svc.crun && crate::kube::agent::crun_binary().is_none() {
         problems.push("crun is not installed: `apt-get install crun` (Debian/Ubuntu), `dnf install crun` (Fedora/RHEL); or pass --runtime docker".into());
     }
-    if runs_pods && svc.crun {
+    if let Some((runtime, integrations)) = &svc.node_runtime
+        && let Err(error) = integrations.check_node_host(*runtime)
+    {
+        problems.push(format!("{error:#}"));
+    }
+    if runs_pods && (svc.crun || svc.node_runtime.as_ref().is_some_and(|(runtime, _)| *runtime == crate::kube::agent::RuntimeChoice::Cri)) {
         for tool in ["iptables", "iptables-restore"] {
             if crate::dev::which(tool).is_none() {
                 problems.push(format!("{tool} is not installed (package `iptables`)"));

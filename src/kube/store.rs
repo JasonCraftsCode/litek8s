@@ -120,9 +120,17 @@ pub struct Mutation {
     pub object: Option<Box<serde_json::value::RawValue>>,
 }
 
-/// Takes the store's mutations elsewhere (the Raft log) instead of applying
-/// them here; the replicated state machine applies them back with
-/// [`Store::apply`]. Blocks until the mutation is applied locally.
+impl Mutation {
+    pub(crate) fn new(kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>) -> Result<Self, StoreError> {
+        let object = object
+            .map(|o| serde_json::value::to_raw_value(&o).map_err(|e| StoreError::Unavailable(format!("unencodable object: {e}"))))
+            .transpose()?;
+        Ok(Self { kind, key, expected_rv, object })
+    }
+}
+
+/// Takes synchronous writes to the configured authoritative store.
+/// Blocks until the committed mutation reaches the local read view.
 pub trait Replicator: Send + Sync {
     fn replicate(&self, mutation: Mutation) -> Result<Value, StoreError>;
 }
@@ -214,6 +222,9 @@ struct Inner {
     objects: BTreeMap<ObjectKey, Stored>,
     rv: u64,
     history: VecDeque<HistoryEntry>,
+    /// The greatest revision no longer replayable. External revisions can
+    /// skip numbers when another prefix changes.
+    history_floor: u64,
     history_bytes: usize,
     wal: Option<Wal>,
     compactions: u64,
@@ -334,6 +345,7 @@ impl Store {
                 objects,
                 rv,
                 history: VecDeque::new(),
+                history_floor: rv,
                 history_bytes: 0,
                 wal,
                 compactions: 0,
@@ -389,6 +401,14 @@ impl Store {
         self.inner.lock().unwrap().rv
     }
 
+    pub(crate) fn bookmark_progress(&self, live: &broadcast::Receiver<Arc<WatchEvent>>) -> Result<Option<u64>, StoreError> {
+        let inner = self.inner.lock().unwrap();
+        if live.is_closed() {
+            return Err(StoreError::Gone);
+        }
+        Ok(live.is_empty().then_some(inner.rv))
+    }
+
     pub fn get(&self, key: &ObjectKey) -> Option<Value> {
         // Copy the bytes out, parse outside the lock.
         let json = self.inner.lock().unwrap().objects.get(key).map(|s| s.json.clone());
@@ -411,6 +431,14 @@ impl Store {
     /// An object's resourceVersion, without copying the object.
     pub fn resource_version_of(&self, key: &ObjectKey) -> Option<u64> {
         self.inner.lock().unwrap().objects.get(key).map(|s| s.rv)
+    }
+
+    pub(crate) fn deletion_revision(&self, key: &ObjectKey, after: u64, through: u64) -> Option<u64> {
+        self.inner.lock().unwrap().history.iter()
+            .rev()
+            .take_while(|event| event.rv > after)
+            .find(|event| event.rv <= through && event.key == *key && event.event == EventType::Deleted)
+            .map(|event| event.rv)
     }
 
     /// All objects of one resource, optionally restricted to a namespace, in
@@ -514,12 +542,7 @@ impl Store {
 
     fn mutate(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>) -> Result<Value, StoreError> {
         match self.replicator.get() {
-            Some(replicator) => {
-                let object = object
-                    .map(|o| serde_json::value::to_raw_value(&o).map_err(|e| StoreError::Unavailable(format!("unencodable object: {e}"))))
-                    .transpose()?;
-                replicator.replicate(Mutation { kind, key, expected_rv, object })
-            }
+            Some(replicator) => replicator.replicate(Mutation::new(kind, key, object, expected_rv)?),
             None => self.apply_local(kind, key, object, expected_rv),
         }
     }
@@ -593,6 +616,7 @@ impl Store {
         inner.objects = objects.into_iter().map(|(k, v)| (k, Stored::new(&v))).collect();
         inner.rv = rv;
         inner.history.clear();
+        inner.history_floor = rv;
         inner.history_bytes = 0;
         inner.events = broadcast::channel(FEED_CAPACITY).0;
         drop(inner);
@@ -617,8 +641,7 @@ impl Store {
                 None => Vec::new(),
                 Some(rv) if rv >= inner.rv => Vec::new(),
                 Some(rv) => {
-                    let oldest = inner.history.front().map(|e| e.rv).unwrap_or(inner.rv + 1);
-                    if rv + 1 < oldest {
+                    if rv < inner.history_floor {
                         return Err(StoreError::Gone);
                     }
                     inner.history.iter().filter(|e| e.rv > rv && wanted(&e.key)).cloned().collect()
@@ -643,6 +666,41 @@ impl Store {
     ) -> Value {
         inner.rv += 1;
         let rv = inner.rv;
+        self.commit_at(inner, key, object, event, rv)
+    }
+
+    /// Feed one ordered external object change into the indexed read view.
+    /// Only the external watch calls this, after the write has committed.
+    pub(crate) fn apply_external(&self, key: ObjectKey, object: Option<Value>, rv: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if rv <= inner.rv {
+            return;
+        }
+        let event = if object.is_none() {
+            EventType::Deleted
+        } else if inner.objects.contains_key(&key) {
+            EventType::Modified
+        } else {
+            EventType::Added
+        };
+        inner.rv = rv;
+        self.commit_at(&mut inner, key, object, event, rv);
+        drop(inner);
+        self.committed.notify_waiters();
+    }
+
+    /// A watch progress response certifies that unseen revisions in this
+    /// range did not modify the watched prefix.
+    pub(crate) fn external_progress(&self, rv: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if rv > inner.rv {
+            inner.rv = rv;
+            drop(inner);
+            self.committed.notify_waiters();
+        }
+    }
+
+    fn commit_at(&self, inner: &mut Inner, key: ObjectKey, object: Option<Value>, event: EventType, rv: u64) -> Value {
         let mut stored = match object {
             Some(obj) => obj,
             None => inner.objects.remove(&key).map(|s| s.value()).unwrap_or(Value::Null),
@@ -710,6 +768,7 @@ impl Store {
         while inner.history.len() > HISTORY_CAPACITY || (inner.history_bytes > HISTORY_MAX_BYTES && inner.history.len() > 1) {
             let Some(old) = inner.history.pop_front() else { break };
             inner.history_bytes -= old.object.len();
+            inner.history_floor = old.rv;
         }
         // No receivers is fine; watchers come and go.
         let _ = inner.events.send(event);
@@ -887,6 +946,37 @@ mod tests {
         let st = store.stats();
         assert!(st.history_bytes <= HISTORY_MAX_BYTES, "{} bytes kept", st.history_bytes);
         assert!(st.history_entries < 40 && st.history_entries >= 15);
+    }
+
+    #[test]
+    fn external_progress_preserves_cursors_across_unrelated_revisions() {
+        let store = Store::open(None).unwrap();
+        store.restore(Vec::new(), 20);
+        store.external_progress(28);
+        store.apply_external(key("added"), Some(cm("added")), 33);
+        let events = store.subscribe(Some(20)).unwrap().backlog;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].rv, 33);
+        assert_eq!(resource_version(&events[0].object), Some(33));
+        store.apply_external(key("added"), None, 41);
+        let deleted = store.subscribe(Some(33)).unwrap().backlog;
+        assert_eq!(deleted[0].event, EventType::Deleted);
+        assert_eq!(resource_version(&deleted[0].object), Some(41));
+        store.restore(Vec::new(), 55);
+        assert!(matches!(store.subscribe(Some(41)), Err(StoreError::Gone)));
+        assert!(store.subscribe(Some(55)).is_ok());
+    }
+
+    #[test]
+    fn bookmark_does_not_advance_a_watch_across_snapshot_replacement() {
+        let store = Store::open(None).unwrap();
+        let old = store.subscribe(None).unwrap();
+        store.external_progress(12);
+        assert_eq!(store.bookmark_progress(&old.live), Ok(Some(12)));
+        store.restore(vec![], 24);
+        assert_eq!(store.bookmark_progress(&old.live), Err(StoreError::Gone));
+        let current = store.subscribe(None).unwrap();
+        assert_eq!(store.bookmark_progress(&current.live), Ok(Some(24)));
     }
 
     #[test]

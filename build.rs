@@ -89,7 +89,7 @@ fn main() {
     let root = Path::new("proto");
     println!("cargo:rerun-if-changed=proto");
     let mut files = Vec::new();
-    collect(root, root, &mut files);
+    collect(&root.join("k8s.io"), root, &mut files);
     files.sort();
     let mut compiler = protox::Compiler::new([root]).expect("protox include path");
     compiler.include_imports(true);
@@ -98,4 +98,7 @@ fn main() {
         .unwrap_or_else(|e| panic!("failed to compile Kubernetes protos: {e}"));
     let out = out_dir.join("k8s-descriptors.bin");
     std::fs::write(&out, compiler.encode_file_descriptor_set()).expect("write descriptor set");
+
+    let cri = protox::compile([root.join("cri/api.proto")], [root]).expect("compile CRI v1 schema");
+    prost_build::Config::new().compile_fds(cri).expect("generate CRI v1 types");
 }

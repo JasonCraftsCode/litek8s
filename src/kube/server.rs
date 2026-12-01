@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,7 +44,7 @@ use super::patch;
 use super::protobuf;
 use super::registry::{Registry, ResourceType};
 use super::selector::{FieldSelector, LabelSelector};
-use super::store::{ObjectKey, Store, StoreError, WatchEvent, resource_version};
+use super::store::{Mutation, MutationKind, ObjectKey, Store, StoreError, WatchEvent, resource_version};
 use super::table;
 use super::tls;
 
@@ -81,6 +81,8 @@ pub struct ApiServerConfig {
     pub in_cluster_port: Option<u16>,
     /// The container runtime of the local node.
     pub runtime: super::agent::RuntimeChoice,
+    pub node_integrations: super::agent::NodeIntegrationOptions,
+    pub integrations: crate::integrations::ServerIntegrations,
     /// The local node's address (default: the source address of the
     /// default route).
     pub node_ip: Option<std::net::IpAddr>,
@@ -146,6 +148,9 @@ pub(crate) struct ImageLoader {
 
 pub struct ApiState {
     store: Arc<Store>,
+    pub(crate) node_integrations: super::agent::NodeIntegrationOptions,
+    integrations: crate::integrations::ServerIntegrations,
+    etcd: Option<Arc<super::etcd::Backend>>,
     /// Set in HA mode: this server's part of the replicated control plane.
     ha: std::sync::OnceLock<Arc<super::ha::Cluster>>,
     pub(crate) registry: Registry,
@@ -154,8 +159,8 @@ pub struct ApiState {
     /// Node agents connected to this server; pod log/exec/port-forward
     /// requests are relayed through them.
     pub(crate) hub: Arc<AgentHub>,
-    /// Cluster DNS is being served (pods get it as their resolver).
-    pub(crate) cluster_dns: std::sync::atomic::AtomicBool,
+    /// The bound cluster DNS address, when the resolver is running.
+    pub(crate) cluster_dns: std::sync::OnceLock<IpAddr>,
     /// What node agents are told when they connect (cluster DNS, where pods
     /// reach this server) is settled. `serve` starts listening before its
     /// local node and DNS are up, and agents that dial in meanwhile wait.
@@ -170,6 +175,8 @@ pub struct ApiState {
     join_secret: String,
     /// Serializes pod CIDR allocation.
     join_lock: std::sync::Mutex<()>,
+    /// One namespace cascade at a time, including controller retries.
+    namespace_cleanup: std::sync::Mutex<()>,
     pub(crate) network: join::ClusterNetwork,
     /// Where NodePort allocation starts in 30000-32767 (several local dev
     /// clusters share the host's ports: each starts somewhere else).
@@ -214,6 +221,12 @@ struct CachedCrd {
     schemas: HashMap<String, Option<Arc<Value>>>,
 }
 
+enum UpdateAction {
+    Delete,
+    Write,
+    Unchanged(Value),
+}
+
 impl ApiState {
     pub fn open(data_dir: Option<&Path>, server_address: String, log_requests: bool) -> Result<Self> {
         let state = Self::open_with(Arc::new(Store::open(data_dir)?), data_dir, server_address, log_requests)?;
@@ -237,17 +250,21 @@ impl ApiState {
         };
         let state = Self {
             store,
+            node_integrations: Default::default(),
+            integrations: Default::default(),
+            etcd: None,
             ha: std::sync::OnceLock::new(),
             registry: Registry::with_builtins(),
             server_address,
             log_requests,
             hub: Arc::new(AgentHub::default()),
-            cluster_dns: std::sync::atomic::AtomicBool::new(false),
+            cluster_dns: std::sync::OnceLock::new(),
             agents_welcome: tokio::sync::watch::Sender::new(true),
             tls,
             allocated: std::sync::Mutex::default(),
             join_secret: join::server_secret(data_dir, None)?,
             join_lock: std::sync::Mutex::default(),
+            namespace_cleanup: std::sync::Mutex::default(),
             network: join::ClusterNetwork::default(),
             node_port_offset: 0,
             disk_root: None,
@@ -268,6 +285,14 @@ impl ApiState {
         Ok(state)
     }
 
+    pub(crate) fn integrations(&self) -> &crate::integrations::ServerIntegrations {
+        &self.integrations
+    }
+
+    pub(crate) fn storage_ready(&self) -> bool {
+        self.etcd.as_ref().is_none_or(|backend| backend.ready())
+    }
+
     /// `--authorization-mode` (before serving).
     pub fn set_authorization_mode(&mut self, mode: super::rbac::Mode) {
         self.authz = super::authn::Authz::new(mode);
@@ -278,16 +303,26 @@ impl ApiState {
         let (crds, _) = self
             .store
             .list("apiextensions.k8s.io", "customresourcedefinitions", None);
-        for crd in &crds {
-            if let Err(error) = self.registry.register_crd(crd) {
+        let types = crds.iter().filter_map(|crd| match super::registry::crd_types(crd) {
+            Ok(types) => Some(types),
+            Err(error) => {
                 eprintln!("apiserver: skipping stored CRD: {error:#}");
+                None
             }
-        }
+        }).flatten().collect();
+        self.registry.replace_custom(types);
     }
 
     /// Re-register stored CRDs and create the objects every cluster has.
     fn bootstrap(&self) -> Result<()> {
         self.register_stored_crds();
+        if self.integrations().enable_rollout_policy {
+            self.ensure(
+                &self.builtin("apiextensions.k8s.io", "customresourcedefinitions"),
+                None,
+                super::controllers::rollout::policy_crd(),
+            )?;
+        }
         let ns_type = self.builtin("", "namespaces");
         for ns in ["default", "kube-system", "kube-public", "kube-node-lease"] {
             self.ensure(&ns_type, None, json!({"metadata": {"name": ns}}))?;
@@ -309,19 +344,21 @@ impl ApiState {
                 },
             }),
         )?;
-        self.ensure(
-            &self.builtin("storage.k8s.io", "storageclasses"),
-            None,
-            json!({
-                "metadata": {
-                    "name": defaults::DEFAULT_STORAGE_CLASS,
-                    "annotations": {"storageclass.kubernetes.io/is-default-class": "true"},
-                },
-                "provisioner": "litek8s.dev/local-path",
-                "reclaimPolicy": "Delete",
-                "volumeBindingMode": "WaitForFirstConsumer",
-            }),
-        )?;
+        if self.integrations.local_provisioner == crate::integrations::LocalProvisioner::Enabled {
+            self.ensure(
+                &self.builtin("storage.k8s.io", "storageclasses"),
+                None,
+                json!({
+                    "metadata": {
+                        "name": defaults::DEFAULT_STORAGE_CLASS,
+                        "annotations": {"storageclass.kubernetes.io/is-default-class": "true"},
+                    },
+                    "provisioner": "litek8s.dev/local-path",
+                    "reclaimPolicy": "Delete",
+                    "volumeBindingMode": "WaitForFirstConsumer",
+                }),
+            )?;
+        }
         self.ensure(
             &self.builtin("", "services"),
             Some("kube-system"),
@@ -440,6 +477,17 @@ impl ApiState {
 }
 
 pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
+    use crate::integrations::StorageBackend;
+    let ha_mode = config.cluster_init || config.join_server.is_some() || config.data_dir.as_deref().is_some_and(super::ha::is_member);
+    config.integrations.validate(config.data_dir.as_deref(), ha_mode)?;
+    if config.run_node {
+        config.node_integrations.validate(config.runtime)?;
+        config.node_integrations.check_node_host(config.runtime)?;
+    } else {
+        config.node_integrations.validate_network_profile()?;
+    }
+    super::etcd::validate_data_dir(config.data_dir.as_deref(), &config.integrations)?;
+    let external = config.integrations.storage_backend == StorageBackend::Etcd;
     let listener = match config.listener.take() {
         Some(l) => {
             l.set_nonblocking(true)?;
@@ -455,7 +503,6 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     } else {
         addr
     };
-    let ha_mode = config.cluster_init || config.join_server.is_some() || config.data_dir.as_deref().is_some_and(super::ha::is_member);
     if ha_mode && config.data_dir.is_none() {
         anyhow::bail!("--cluster-init and --server need --data-dir (the Raft log and snapshots live there)");
     }
@@ -466,11 +513,38 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             eprintln!("apiserver: got the cluster's certificates and keys from {server}");
         }
     }
-    let mut state = if ha_mode {
-        ApiState::open_with(Arc::new(Store::open(None)?), config.data_dir.as_deref(), client_addr.to_string(), config.log_requests)?
+    let store = Arc::new(Store::open(if ha_mode || external { None } else { config.data_dir.as_deref() })?);
+    let etcd = if external {
+        Some(super::etcd::Backend::open(&config.integrations, &store, config.data_dir.as_deref().unwrap()).await?)
     } else {
-        ApiState::open(config.data_dir.as_deref(), client_addr.to_string(), config.log_requests)?
+        None
     };
+    if !ha_mode && !config.integrations.enable_csi
+        && let Err(error) = super::controllers::csi::verify_disabled(&store)
+    {
+        if let Some(backend) = &etcd {
+            backend.revoke().await;
+        }
+        return Err(error);
+    }
+    let mut state = match ApiState::open_with(store, config.data_dir.as_deref(), client_addr.to_string(), config.log_requests) {
+        Ok(state) => state,
+        Err(error) => {
+            if let Some(backend) = &etcd {
+                backend.revoke().await;
+            }
+            return Err(error);
+        }
+    };
+    state.node_integrations = config.node_integrations.clone();
+    state.integrations = config.integrations;
+    state.etcd = etcd;
+    if !ha_mode && let Err(error) = state.bootstrap() {
+        if let Some(backend) = &state.etcd {
+            backend.revoke().await;
+        }
+        return Err(error);
+    }
     if config.token.is_some() && !(ha_mode && config.join_server.is_some()) {
         state.join_secret = join::server_secret(config.data_dir.as_deref(), config.token.as_deref())?;
     }
@@ -561,11 +635,22 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
                 }
             }
         }
+        if !state.integrations.enable_csi
+            && let Err(error) = super::controllers::csi::verify_disabled(state.store())
+        {
+            if let Some(serving) = serving.take() {
+                serving.abort();
+            }
+            return Err(error);
+        }
         state.register_stored_crds();
         tokio::spawn(follow_crds(state.clone()));
         let leader_state = state.clone();
         tokio::spawn(cluster.clone().run_while_leader(move || leader_tasks(leader_state.clone())));
     } else {
+        if external {
+            tokio::spawn(follow_crds(state.clone()));
+        }
         tokio::spawn(super::controllers::run(state.clone()));
         tokio::spawn(expire_events(state.clone()));
         tokio::spawn(super::rbac::run_aggregation(state.clone()));
@@ -611,11 +696,11 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             pod_cidr,
             cluster_cidr: state.network.cluster_cidr.clone(),
             node_ip: node_ip.clone(),
-            wireguard_port: config.wireguard_port,
+            wireguard_port: config.wireguard_port.filter(|_| config.node_integrations.pod_network == super::agent::PodNetworkMode::Builtin),
             external_ip: config.node_external_ip.map(|ip| ip.to_string()),
             loadbalancer_ports: config.loadbalancer_ports,
         };
-        match super::agent::node_agent(config.runtime, Some(node_name), node_dir, network).await {
+        match super::agent::node_agent_with_integrations(config.runtime, Some(node_name), node_dir, network, None, config.node_integrations).await {
             Ok(agent) => Some(agent),
             Err(error) => {
                 eprintln!("apiserver: not running a local node: {error:#}");
@@ -640,8 +725,8 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             }
         }
         if let Some(socket) = socket {
-            state.cluster_dns.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Ok(addr) = socket.local_addr() {
+                let _ = state.cluster_dns.set(addr.ip());
                 // macOS's mDNSResponder holds tcp *:53; a loopback bind is
                 // more specific (a VM-backed Docker forwards pods there).
                 let mut tcp = TcpListener::bind(addr).await;
@@ -713,6 +798,16 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     }
     match (serving, main_listener) {
         (Some(task), _) => task.await?,
+        (None, Some(listener)) if external => {
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let result = tokio::select! {
+                result = serve_listener(state.clone(), listener) => result,
+                _ = tokio::signal::ctrl_c() => Ok(()),
+                _ = term.recv() => Ok(()),
+            };
+            state.etcd.as_ref().unwrap().revoke().await;
+            result
+        }
         (None, Some(listener)) => serve_listener(state, listener).await,
         (None, None) => Ok(()),
     }
@@ -1319,6 +1414,17 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         return super::ha::serve(&state, req).await;
     }
     let query = parse_query(req.uri().query());
+    if let Some(backend) = &state.etcd {
+        let path = req.uri().path();
+        // Authentication and authorization look up persisted RBAC objects,
+        // so they need the same current view as the ensuing handler.
+        if !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations") {
+            let minimum = query.get("resourceVersion").and_then(|rv| rv.parse().ok());
+            if let Err(error) = backend.barrier(minimum).await {
+                return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", error.to_string()).into_response();
+            }
+        }
+    }
     let user = match super::authn::check(&state, req.method(), req.uri().path(), &query, req.headers(), conn).await {
         Ok(user) => user,
         Err(e) => {
@@ -1643,6 +1749,17 @@ async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<
         .contains("g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList");
     const AGGREGATED_TYPE: &str = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList";
     match segs.as_slice() {
+        ["litek8s", "v1", "integrations"] if get => Ok(json_response(StatusCode::OK, &json!({
+            "storageBackend": if state.ha().is_some() { json!("raft") } else { json!(state.integrations.storage_backend) },
+            "storageReady": state.storage_ready(),
+            "podNetwork": state.node_integrations.pod_network,
+            "policyProvider": state.node_integrations.policy_provider,
+            "networkProfile": state.node_integrations.network_profile(),
+            "localProvisioner": state.integrations.local_provisioner,
+            "enableCsi": state.integrations.enable_csi,
+            "hpaController": state.integrations.hpa_controller,
+            "enableRolloutPolicy": state.integrations.enable_rollout_policy,
+        }))),
         ["version"] if get => Ok(json_response(StatusCode::OK, &discovery::version())),
         ["readyz", ..] if get && state.ha().is_some_and(|c| !c.ready()) => {
             Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "this server has no cluster leader"))
@@ -1922,6 +2039,18 @@ fn is_pods(rt: &ResourceType) -> bool {
     rt.group.is_empty() && rt.plural == "pods"
 }
 
+fn versioned_builtin(rt: &ResourceType) -> bool {
+    super::certificates::versioned(rt) || super::controllers::hpa::api::versioned(rt)
+}
+
+fn serve_builtin(rt: &ResourceType, object: Value) -> Value {
+    if super::controllers::hpa::api::versioned(rt) {
+        super::controllers::hpa::api::serve_as(rt, object)
+    } else {
+        super::certificates::serve_as(rt, object)
+    }
+}
+
 /// Access and token reviews: answered, never stored. Without
 /// authentication or authorization every review is allowed.
 fn is_review(rt: &ResourceType) -> bool {
@@ -2007,7 +2136,7 @@ fn now_rfc3339() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-fn random_uid() -> String {
+pub(crate) fn random_uid() -> String {
     let mut b = [0u8; 16];
     OsRng.fill_bytes(&mut b);
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -2059,21 +2188,38 @@ impl ApiState {
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let fields = FieldSelector::parse(req.q("fieldSelector").unwrap_or_default())
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        if !rt.custom && !super::certificates::versioned(rt) && !req.wants_table() && !req.wants_partial() {
-            return self.list_stored(rt, ns, req, &labels, &fields);
-        }
-        let (items, rv) = match fields.exact_name() {
-            Some(name) if ns.is_some() || !rt.namespaced => {
-                let found = self.store.get(&key_for(rt, ns, name));
-                (found.into_iter().collect(), self.store.current_rv())
+        let continuation = list_continuation(req)?;
+        let exact = match &continuation {
+            Some(cursor) => cursor.rv,
+            None if req.q("resourceVersionMatch") == Some("Exact")
+                || (req.q("resourceVersionMatch").is_none() && list_limit(req).is_some()) =>
+            {
+                req.q("resourceVersion").and_then(|value| value.parse().ok()).filter(|rv| *rv > 0)
             }
-            _ => self.store.list(&rt.group, &rt.plural, if rt.namespaced { ns } else { None }),
+            None => None,
+        };
+        let historical = self.etcd.as_ref().zip(exact);
+        if historical.is_none() && !rt.custom && !versioned_builtin(rt) && !req.wants_table() && !req.wants_partial() {
+            return self.list_stored(rt, ns, req, &labels, &fields, continuation);
+        }
+        let (items, rv) = if let Some((backend, rv)) = historical {
+            let namespace = if rt.namespaced { ns } else { Some("") };
+            let items = backend
+                .list_at(&rt.group, &rt.plural, namespace, rv)
+                .await
+                .map_err(|error| ApiError::from_store(error, rt, ""))?;
+            (items, rv)
+        } else if let Some(name) = fields.exact_name().filter(|_| ns.is_some() || !rt.namespaced) {
+            let found = self.store.get(&key_for(rt, ns, name));
+            (found.into_iter().collect(), self.store.current_rv())
+        } else {
+            self.store.list(&rt.group, &rt.plural, if rt.namespaced { ns } else { None })
         };
         // Custom resources are selected as the requested version.
         let mut items = if rt.custom { self.served_as(rt, items).await? } else { items };
         items.retain(|o| labels.matches(o) && fields.matches(o));
         let mut list_rv = rv;
-        let (cont, remaining) = paginate(&mut items, item_cursor, req, &mut list_rv)?;
+        let (cont, remaining) = paginate(&mut items, item_order, req, continuation, &mut list_rv);
         let items = if rt.custom { items } else { self.served_as(rt, items).await? };
 
         if req.wants_table() {
@@ -2103,7 +2249,7 @@ impl ApiState {
     /// object as compact JSON, so the items are copied into the response
     /// without being parsed and serialized again. Only selectors parse, and
     /// a label selector alone only `metadata.labels`.
-    fn list_stored(&self, rt: &ResourceType, ns: Option<&str>, req: &Req, labels: &LabelSelector, fields: &FieldSelector) -> Result<Response<Body>, ApiError> {
+    fn list_stored(&self, rt: &ResourceType, ns: Option<&str>, req: &Req, labels: &LabelSelector, fields: &FieldSelector, continuation: Option<ListContinuation>) -> Result<Response<Body>, ApiError> {
         let (mut items, rv) = match fields.exact_name() {
             Some(name) if ns.is_some() || !rt.namespaced => {
                 let key = key_for(rt, ns, name);
@@ -2116,7 +2262,7 @@ impl ApiState {
             items.retain(|(_, json)| stored_selected(json, labels, fields));
         }
         let mut list_rv = rv;
-        let (cont, remaining) = paginate(&mut items, |(k, _)| format!("{}/{}", k.namespace, k.name), req, &mut list_rv)?;
+        let (cont, remaining) = paginate(&mut items, |(k, _)| (&k.namespace, &k.name), req, continuation, &mut list_rv);
         let mut list_meta = json!({"resourceVersion": list_rv.to_string()});
         if let Some(c) = cont {
             list_meta["continue"] = json!(c);
@@ -2304,7 +2450,7 @@ impl ApiState {
     async fn served_as(&self, rt: &ResourceType, objects: Vec<Value>) -> Result<Vec<Value>, ApiError> {
         if !rt.custom {
             // Built-in types served in two versions from one object.
-            return Ok(objects.into_iter().map(|o| super::certificates::serve_as(rt, o)).collect());
+            return Ok(objects.into_iter().map(|o| serve_builtin(rt, o)).collect());
         }
         let Some(crd) = self.crd(rt) else {
             return Ok(objects);
@@ -2335,6 +2481,9 @@ impl ApiState {
 
     /// Custom resources are stored in their CRD's storage version.
     async fn to_storage(&self, rt: &ResourceType, obj: Value) -> Result<Value, ApiError> {
+        if super::controllers::hpa::api::versioned(rt) {
+            return Ok(super::controllers::hpa::api::canonical(obj));
+        }
         if !rt.custom {
             return Ok(obj);
         }
@@ -2400,7 +2549,16 @@ impl ApiState {
         let mut attempt = 0;
         loop {
             let name = name_of(&obj);
-            match self.store.create(key_for(rt, ns, &name), obj.clone()) {
+            let key = key_for(rt, ns, &name);
+            let committed = if let Some(backend) = &self.etcd {
+                match Mutation::new(MutationKind::Create, key, Some(obj.clone()), None) {
+                    Ok(mutation) => backend.write(mutation).await,
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.store.create(key, obj.clone())
+            };
+            match committed {
                 Ok(stored) => {
                     self.after_write(rt, &stored);
                     let stored = self.served_as(rt, vec![stored]).await?.remove(0);
@@ -2458,7 +2616,8 @@ impl ApiState {
         }
         let new = self.to_storage(rt, new).await?;
         let stored = self
-            .commit_update(rt, key, new, expected)
+            .commit_http_update(rt, key, new, expected)
+            .await
             .map_err(|e| ApiError::from_store(e, rt, name))?;
         let stored = self.served_as(rt, vec![stored]).await?.remove(0);
         Ok(json_response(StatusCode::OK, &stored))
@@ -2578,7 +2737,7 @@ impl ApiState {
             }
             let new = self.to_storage(rt, new).await?;
             let expected = explicit_rv.or(stored_rv);
-            match self.commit_update(rt, key.clone(), new, expected) {
+            match self.commit_http_update(rt, key.clone(), new, expected).await {
                 Ok(stored) => {
                     let stored = self.served_as(rt, vec![stored]).await?.remove(0);
                     return Ok(json_response(StatusCode::OK, &stored));
@@ -2611,6 +2770,13 @@ impl ApiState {
             .pointer("/preconditions/resourceVersion")
             .and_then(Value::as_str)
             .and_then(|s| s.parse().ok());
+        let observed = resource_version(&old);
+        if expected.is_some() && expected != observed {
+            return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+        }
+        // Admission can run while another request replaces the object.
+        // Commit only against the object whose UID and contents were checked.
+        let expected = expected.or(observed);
         let attrs = admission::Attributes {
             rt,
             operation: "DELETE",
@@ -2693,6 +2859,7 @@ impl ApiState {
         old: Value,
         expected: Option<u64>,
     ) -> Result<Value, StoreError> {
+        let expected = expected.or_else(|| resource_version(&old));
         self.delete_object_grace(rt, key, old, expected, None)
     }
 
@@ -2709,14 +2876,8 @@ impl ApiState {
                 return Ok(marked);
             }
         }
-        let is_namespace = rt.group.is_empty() && rt.plural == "namespaces";
-        if is_namespace {
-            for child in self.store.keys_in_namespace(&key.name) {
-                let _ = self.store.delete(&child, None);
-            }
-            let mut gone = self.store.delete(key, expected)?;
-            gone["status"]["phase"] = json!("Terminating");
-            return Ok(gone);
+        if rt.group.is_empty() && rt.plural == "namespaces" {
+            return self.delete_namespace(key, old, expected);
         }
         if has_finalizers(&old) {
             if meta(&old).contains_key("deletionTimestamp") {
@@ -2730,6 +2891,58 @@ impl ApiState {
         let gone = self.store.delete(key, expected)?;
         self.after_delete(rt, &gone);
         Ok(gone)
+    }
+
+    fn delete_namespace(&self, key: &ObjectKey, old: Value, expected: Option<u64>) -> Result<Value, StoreError> {
+        use super::controllers::csi;
+        let _cascade = self.namespace_cleanup.try_lock().map_err(|_| StoreError::Conflict)?;
+        let current = self.store.resource_version_of(key).ok_or(StoreError::NotFound)?;
+        if expected.or_else(|| resource_version(&old)) != Some(current) {
+            return Err(StoreError::Conflict);
+        }
+        let mut marked = old.clone();
+        if !meta(&old).contains_key("deletionTimestamp") {
+            marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+        }
+        marked["status"]["phase"] = json!("Terminating");
+        if marked != old {
+            // Fence the admitted namespace identity before touching any
+            // contents. New requests cannot create in the terminating namespace.
+            marked = self.store.update(key.clone(), marked, Some(current))?;
+        }
+        let children = self.store.objects_in_namespace(&key.name);
+        let protected = self.integrations.enable_csi
+            && children.iter().any(|(key, object)| csi::protected_child(key, object));
+        if protected {
+            let mut finalizers = meta(&marked).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default();
+            if !finalizers.iter().any(|entry| entry == csi::NAMESPACE_PROTECTION) {
+                finalizers.push(json!(csi::NAMESPACE_PROTECTION));
+                let expected = resource_version(&marked);
+                marked["metadata"]["finalizers"] = json!(finalizers);
+                marked = self.store.update(key.clone(), marked, expected)?;
+            }
+            return Ok(marked);
+        }
+        for (child, object) in children {
+            let _ = self.store.delete(&child, resource_version(&object));
+        }
+        if self.store.keys_in_namespace(&key.name).is_empty() {
+            match self.store.delete(key, resource_version(&marked)) {
+                Ok(gone) => return Ok(gone),
+                Err(StoreError::Conflict) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(marked)
+    }
+
+    pub(crate) fn resume_namespace_deletion(&self, namespace: Value) -> Result<bool, ApiError> {
+        let name = name_of(&namespace);
+        let key = ObjectKey::new("", "namespaces", "", &name);
+        let expected = resource_version(&namespace);
+        self.delete_namespace(&key, namespace, expected)
+            .map_err(|error| ApiError::from_store(error, &self.builtin("", "namespaces"), &name))?;
+        Ok(self.store.resource_version_of(&key).is_some())
     }
 
     /// A running pod is not removed right away: it gets a deletionTimestamp
@@ -2768,18 +2981,34 @@ impl ApiState {
         self.store.update(key.clone(), marked, expected).map(Some)
     }
 
-    /// The node has stopped a pod that was being deleted gracefully.
-    pub(crate) fn finish_pod_deletion(&self, ns: &str, name: &str, uid: &str) {
+    /// A stopped Pod can relinquish storage before its object is deleted.
+    pub(crate) fn finish_pod_deletion(&self, node: &str, ns: &str, name: &str, uid: &str, csi_released: bool) {
+        use super::controllers::{csi, util};
         let key = ObjectKey::new("", "pods", ns, name);
-        let Some(pod) = self.store.get(&key) else { return };
-        if meta(&pod).get("uid").and_then(Value::as_str) != Some(uid) || !meta(&pod).contains_key("deletionTimestamp") {
-            return;
-        }
-        if has_finalizers(&pod) {
-            return;
-        }
-        if let Ok(gone) = self.store.delete(&key, resource_version(&pod)) {
-            self.after_delete(&self.builtin("", "pods"), &gone);
+        let rt = self.builtin("", "pods");
+        for _ in 0..4 {
+            let Some(mut pod) = self.store.get(&key) else { return };
+            if meta(&pod).get("uid").and_then(Value::as_str) != Some(uid)
+                || pod.pointer("/spec/nodeName").and_then(Value::as_str) != Some(node)
+            {
+                return;
+            }
+            let deleting = util::is_deleting(&pod);
+            let expected = resource_version(&pod);
+            let result = if csi::pod_protected(&pod) {
+                if !csi_released || (!deleting && !util::is_terminal(&pod)) {
+                    return;
+                }
+                pod["metadata"]["finalizers"].as_array_mut().unwrap().retain(|f| f != csi::POD_PROTECTION);
+                self.commit_update(&rt, key.clone(), pod, expected)
+            } else if deleting && !has_finalizers(&pod) {
+                self.store.delete(&key, expected).inspect(|gone| self.after_delete(&rt, gone))
+            } else {
+                return;
+            };
+            if !matches!(result, Err(StoreError::Conflict)) {
+                return;
+            }
         }
     }
 
@@ -2808,22 +3037,55 @@ impl ApiState {
         new: Value,
         expected: Option<u64>,
     ) -> Result<Value, StoreError> {
-        if meta(&new).contains_key("deletionTimestamp") && !has_finalizers(&new) {
-            let gone = self.store.delete(&key, expected)?;
-            self.after_delete(rt, &gone);
-            return Ok(gone);
+        match self.update_action(&key, &new, expected) {
+            UpdateAction::Delete => {
+                let gone = self.store.delete(&key, expected)?;
+                self.after_delete(rt, &gone);
+                Ok(gone)
+            }
+            UpdateAction::Write => {
+                let stored = self.store.update(key, new, expected)?;
+                self.after_write(rt, &stored);
+                Ok(stored)
+            }
+            UpdateAction::Unchanged(current) => Ok(current),
+        }
+    }
+
+    /// Ordinary async API updates await etcd directly. The synchronous
+    /// controller API uses the same mutation and watches its commit too.
+    async fn commit_http_update(&self, rt: &ResourceType, key: ObjectKey, new: Value, expected: Option<u64>) -> Result<Value, StoreError> {
+        let Some(backend) = &self.etcd else { return self.commit_update(rt, key, new, expected) };
+        let (kind, object) = match self.update_action(&key, &new, expected) {
+            UpdateAction::Delete => (MutationKind::Delete, None),
+            UpdateAction::Write => (MutationKind::Update, Some(new)),
+            UpdateAction::Unchanged(current) => return Ok(current),
+        };
+        let stored = backend.write(Mutation::new(kind, key, object, expected)?).await?;
+        if kind == MutationKind::Delete {
+            self.after_delete(rt, &stored);
+        } else {
+            self.after_write(rt, &stored);
+        }
+        Ok(stored)
+    }
+
+    fn update_action(&self, key: &ObjectKey, new: &Value, expected: Option<u64>) -> UpdateAction {
+        // Only the namespace deleter checks for remaining contents.
+        if !(key.group.is_empty() && key.resource == "namespaces")
+            && meta(new).contains_key("deletionTimestamp") && !has_finalizers(new)
+        {
+            return UpdateAction::Delete;
         }
         // A write that changes nothing is not a write: no new
         // resourceVersion, no watch event (watchers would react to it).
-        if let Some(current) = self.store.get(&key) {
+        if let Some(current) = self.store.get(key) {
             let expected_ok = expected.is_none_or(|rv| resource_version(&current) == Some(rv));
-            if expected_ok && same_content(&current, &new) {
-                return Ok(current);
+            if expected_ok && same_content(&current, new) {
+                return UpdateAction::Unchanged(current);
             }
         }
-        let stored = self.store.update(key, new, expected)?;
-        self.after_write(rt, &stored);
-        Ok(stored)
+        UpdateAction::Write
     }
 
     fn scale(
@@ -2861,13 +3123,7 @@ impl ApiState {
                     return Err(ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "unsupported verb on scale"));
                 }
             };
-            let replicas = desired
-                .pointer("/spec/replicas")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| ApiError::bad_request("scale needs spec.replicas"))?;
-            let mut updated = old.clone();
-            updated["spec"]["replicas"] = json!(replicas);
-            let mut new = self.prepare_update(rt, &old, updated, None, name)?;
+            let mut new = self.prepare_scale_update(rt, &old, &desired, name)?;
             self.track_fields(rt, Some(&old), &mut new, None, req, Some("scale"));
             if req.dry_run() {
                 return Ok(json_response(StatusCode::OK, &scale_of(&new)));
@@ -2886,6 +3142,34 @@ impl ApiState {
             }
         }
         Err(ApiError::from_store(StoreError::Conflict, rt, name))
+    }
+
+    fn prepare_scale_update(&self, rt: &ResourceType, old: &Value, scale: &Value, name: &str) -> Result<Value, ApiError> {
+        let replicas = scale.pointer("/spec/replicas").and_then(Value::as_i64)
+            .ok_or_else(|| ApiError::bad_request("scale needs spec.replicas"))?;
+        let mut updated = old.clone();
+        updated["spec"]["replicas"] = json!(replicas);
+        self.prepare_update(rt, old, updated, None, name)
+    }
+
+    /// Apply the autoscaler's decision through the scale subresource,
+    /// with the target version the calculation used as a precondition.
+    pub(crate) fn update_hpa_scale(&self, plural: &str, old: &Value, replicas: i64) -> Result<(), ApiError> {
+        let rt = self.internal_rt("apps", plural)?;
+        let name = name_of(old);
+        let ns = meta(old).get("namespace").and_then(Value::as_str).unwrap_or_default();
+        let expected = resource_version(old).ok_or_else(|| ApiError::from_store(StoreError::Conflict, &rt, &name))?;
+        let current = scale_of(old);
+        let mut desired = current.clone();
+        desired["spec"]["replicas"] = json!(replicas);
+        let desired = self.admit_internal(&rt, "UPDATE", ns, &name, Some("scale"), Some(&current), desired)?;
+        if desired.pointer("/spec/replicas").and_then(Value::as_i64) != Some(replicas) {
+            return Err(ApiError::bad_request("admission changed the autoscaler's replica decision"));
+        }
+        let mut new = self.prepare_scale_update(&rt, old, &desired, &name)?;
+        self.track_fields_as(&rt, Some(old), &mut new, None, "horizontal-pod-autoscaler", Some("scale"));
+        self.commit_update(&rt, key_for(&rt, Some(ns), &name), new, Some(expected))
+            .map(|_| ()).map_err(|e| ApiError::from_store(e, &rt, &name))
     }
 
     // -----------------------------------------------------------------------
@@ -3054,6 +3338,9 @@ impl ApiState {
                     }
                 }
             }
+            if super::controllers::hpa::api::versioned(rt) && rt.version == "v1" {
+                super::controllers::hpa::api::preserve_subresource_annotations(old, &mut result, true);
+            }
             self.enforce_crd_schema(rt, &mut result, Some(old))?;
             if rt.group == super::certificates::GROUP && rt.kind == "PodCertificateRequest" {
                 let errs = super::certificates::validate_pcr_status(&result, old, chrono::Utc::now().timestamp());
@@ -3089,9 +3376,10 @@ impl ApiState {
                 }
             }
             let generation = old_meta.get("generation").and_then(Value::as_i64).unwrap_or(1);
+            let hpa = super::controllers::hpa::api::versioned(rt);
             // Binding a pod to its node is not a spec change.
             let comparable = |o: &Value| {
-                let mut v = spec_part(o);
+                let mut v = if hpa { spec_part(&super::controllers::hpa::api::canonical(o.clone())) } else { spec_part(o) };
                 if is_pods(rt) {
                     if let Some(spec) = v.get_mut("spec").and_then(Value::as_object_mut) {
                         spec.remove("nodeName");
@@ -3099,6 +3387,9 @@ impl ApiState {
                 }
                 v
             };
+            if hpa && rt.version == "v1" {
+                super::controllers::hpa::api::preserve_subresource_annotations(old, &mut new, false);
+            }
             let bumped = if comparable(old) != comparable(&new) { generation + 1 } else { generation };
             new["metadata"]["generation"] = json!(bumped);
         }
@@ -3627,6 +3918,7 @@ impl ApiState {
                 }
             }
             ("", "Service") => self.default_service(obj, old),
+            ("autoscaling", "HorizontalPodAutoscaler") => super::controllers::hpa::api::defaults(obj),
             (super::certificates::GROUP, "PodCertificateRequest") if old.is_none() => super::certificates::default_pcr(obj),
             ("", "Node") => {
                 // The API server stamps when a NoExecute taint was added.
@@ -3665,7 +3957,23 @@ impl ApiState {
                     super::podsecurity::keep_annotations(obj, old);
                 }
             }
-            ("", "PersistentVolumeClaim") => defaults::pvc(obj, old),
+            ("", "PersistentVolumeClaim") => {
+                defaults::pvc(obj, old);
+                if old.is_none() && obj.pointer("/spec/storageClassName").is_none_or(Value::is_null) {
+                    let classes = self.store.list("storage.k8s.io", "storageclasses", None).0;
+                    let default = classes.iter().filter(|class| {
+                        ["storageclass.kubernetes.io~1is-default-class", "storageclass.beta.kubernetes.io~1is-default-class"]
+                            .iter().any(|key| class.pointer(&format!("/metadata/annotations/{key}")).and_then(Value::as_str) == Some("true"))
+                    }).max_by(|left, right| {
+                        left.pointer("/metadata/creationTimestamp").and_then(Value::as_str)
+                            .cmp(&right.pointer("/metadata/creationTimestamp").and_then(Value::as_str))
+                            .then_with(|| name_of(right).cmp(&name_of(left)))
+                    });
+                    if let Some(class) = default {
+                        obj["spec"]["storageClassName"] = json!(name_of(class));
+                    }
+                }
+            }
             ("", "PersistentVolume") if old.is_none() => {
                 if obj.pointer("/status/phase").is_none() {
                     obj["status"] = json!({"phase": if obj.pointer("/spec/claimRef").is_some() { "Bound" } else { "Available" }});
@@ -4167,8 +4475,8 @@ impl ApiState {
                 initial = kept;
             }
             let encode = |mut event: Value| -> Bytes {
-                if super::certificates::versioned(&rt) && event["type"] != "ERROR" && event["type"] != "BOOKMARK" {
-                    event["object"] = super::certificates::serve_as(&rt, event["object"].take());
+                if versioned_builtin(&rt) && event["type"] != "ERROR" && event["type"] != "BOOKMARK" {
+                    event["object"] = serve_builtin(&rt, event["object"].take());
                 }
                 if event["type"] == "ERROR" {
                     // A Status, sent as is.
@@ -4222,6 +4530,18 @@ impl ApiState {
                             return;
                         }
                         if bookmarks {
+                            // etcd can advance through unrelated revisions
+                            // without broadcasting object changes.
+                            if state.etcd.is_some() {
+                                match state.store.bookmark_progress(&live) {
+                                    Ok(Some(current)) => last_rv = last_rv.max(current),
+                                    Ok(None) => {}
+                                    Err(_) => {
+                                        let _ = tx.send(encode(expired_event(last_rv, state.store.current_rv()))).await;
+                                        return;
+                                    }
+                                }
+                            }
                             let bookmark = json!({"type": "BOOKMARK", "object": {
                                 "kind": rt.kind, "apiVersion": rt.api_version(),
                                 "metadata": {"resourceVersion": last_rv.to_string()},
@@ -4280,7 +4600,12 @@ impl ApiState {
                                 }
                             }
                         }
-                        Err(broadcast::error::RecvError::Closed) => return,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            if state.etcd.is_some() {
+                                let _ = tx.send(encode(expired_event(last_rv, state.store.current_rv()))).await;
+                            }
+                            return;
+                        }
                     },
                 }
             }
@@ -4562,6 +4887,7 @@ impl ApiState {
             .store
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, &name))?;
+        let old = if super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
         let expected = resource_version(&obj);
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
         let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;
@@ -4615,6 +4941,9 @@ impl ApiState {
         let mut out = String::new();
         self.metrics.render(&mut out);
         out.push_str(&self.request_metrics.render());
+        if self.integrations().enable_rollout_policy {
+            super::controllers::rollout::render_metrics(self, &mut out);
+        }
         let st = self.store.stats();
         metrics::gauge(&mut out, "litek8s_store_objects", st.objects);
         metrics::gauge(&mut out, "litek8s_store_resource_version", st.resource_version);
@@ -4714,17 +5043,16 @@ fn stored_selected(json: &[u8], labels: &LabelSelector, fields: &FieldSelector) 
     labels.matches(&obj) && fields.matches(&obj)
 }
 
-/// A list's pagination over items in store order ("namespace/name"): the
-/// continue token carries the cursor of the last item returned and when the
-/// list began. Like an etcd-backed server after compaction, a token older
-/// than CONTINUE_TTL is refused with a fresh, inconsistent one. Every page
-/// reports the first page's resourceVersion (`list_rv`). Returns the next
-/// token and the remaining item count.
-fn paginate<T>(items: &mut Vec<T>, cursor: impl Fn(&T) -> String, req: &Req, list_rv: &mut u64) -> Result<(Option<String>, Option<usize>), ApiError> {
+struct ListContinuation {
+    after: String,
+    issued: i64,
+    rv: Option<u64>,
+}
+
+fn list_continuation(req: &Req) -> Result<Option<ListContinuation>, ApiError> {
+    let Some(token) = req.q("continue") else { return Ok(None) };
     let b64 = base64::engine::general_purpose::STANDARD;
     let now = chrono::Utc::now().timestamp();
-    let mut issued = now;
-    if let Some(token) = req.q("continue") {
         let raw = b64
             .decode(token)
             .ok()
@@ -4738,7 +5066,7 @@ fn paginate<T>(items: &mut Vec<T>, cursor: impl Fn(&T) -> String, req: &Req, lis
             ),
             _ => (raw, now, None),
         };
-        if now - at > CONTINUE_TTL_SECS {
+        if now.saturating_sub(at) > CONTINUE_TTL_SECS {
             let fresh = b64.encode(json!({"start": after, "t": now}).to_string());
             let mut e = ApiError::new(
                 StatusCode::GONE,
@@ -4748,28 +5076,49 @@ fn paginate<T>(items: &mut Vec<T>, cursor: impl Fn(&T) -> String, req: &Req, lis
             e.list_meta = Some(json!({"continue": fresh}));
             return Err(e);
         }
-        issued = at;
-        if let Some(trv) = token_rv {
-            *list_rv = trv;
+    Ok(Some(ListContinuation { after, issued: at, rv: token_rv }))
+}
+
+fn list_limit(req: &Req) -> Option<usize> {
+    req.q("limit").and_then(|l| l.parse::<usize>().ok()).filter(|l| *l > 0)
+}
+
+/// Page items in store order and carry the first page's revision forward.
+fn paginate<T>(items: &mut Vec<T>, cursor: impl Fn(&T) -> (&str, &str), req: &Req, continuation: Option<ListContinuation>, list_rv: &mut u64) -> (Option<String>, Option<usize>) {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let issued = if let Some(continuation) = continuation {
+        if let Some(rv) = continuation.rv {
+            *list_rv = rv;
         }
+        let after = continuation.after.split_once('/').unwrap_or(("", &continuation.after));
         items.retain(|o| cursor(o) > after);
-    }
+        continuation.issued
+    } else {
+        chrono::Utc::now().timestamp()
+    };
     let mut cont = None;
     let mut remaining = None;
-    if let Some(limit) = req.q("limit").and_then(|l| l.parse::<usize>().ok()).filter(|l| *l > 0) {
+    if let Some(limit) = list_limit(req) {
         if items.len() > limit {
             remaining = Some(items.len() - limit);
             items.truncate(limit);
-            cont = items.last().map(|o| b64.encode(json!({"start": cursor(o), "t": issued, "rv": *list_rv}).to_string()));
+            cont = items.last().map(|o| {
+                let (ns, name) = cursor(o);
+                b64.encode(json!({"start": format!("{ns}/{name}"), "t": issued, "rv": *list_rv}).to_string())
+            });
         }
     }
-    Ok((cont, remaining))
+    (cont, remaining)
 }
 
 fn item_cursor(obj: &Value) -> String {
+    let (ns, name) = item_order(obj);
+    format!("{ns}/{name}")
+}
+
+fn item_order(obj: &Value) -> (&str, &str) {
     let m = meta(obj);
-    format!(
-        "{}/{}",
+    (
         m.get("namespace").and_then(Value::as_str).unwrap_or_default(),
         m.get("name").and_then(Value::as_str).unwrap_or_default()
     )
@@ -4812,6 +5161,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stale_namespace_delete_leaves_its_contents_intact() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let old = api.create_object("", "namespaces", None, json!({"metadata":{"name":"work"}}))?;
+        api.create_object("", "configmaps", Some("work"), json!({"metadata":{"name":"inside"}}))?;
+        let mut edited = old.clone();
+        edited["metadata"]["labels"] = json!({"edited":"during-admission"});
+        api.update_object("", "namespaces", edited)?;
+        let key = ObjectKey::new("", "namespaces", "", "work");
+        let expected = resource_version(&old);
+        assert_eq!(api.delete_namespace(&key, old, expected), Err(StoreError::Conflict));
+        assert!(api.get_object("", "configmaps", "work", "inside").is_some());
+        let mut namespace = api.get_object("", "namespaces", "", "work").unwrap();
+        let expected = resource_version(&namespace);
+        namespace["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+        namespace["status"]["phase"] = json!("Terminating");
+        let mut marked = api.store.update(key.clone(), namespace, expected).expect("mark namespace");
+        marked["metadata"]["labels"]["edited"] = json!("during-cleanup");
+        let marked = api.update_object("", "namespaces", marked)?;
+        assert!(api.get_object("", "configmaps", "work", "inside").is_some());
+        let gone = api.delete_namespace(&key, marked, None).expect("delete the current namespace");
+        assert_eq!(gone["status"]["phase"], "Terminating");
+        assert!(api.get_object("", "configmaps", "work", "inside").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn decodes_query_strings() {
         let q = parse_query(Some("labelSelector=app%3Dweb%2Ctier+in+%28a%29&watch=true&x"));
         assert_eq!(q["labelSelector"], "app=web,tier in (a)");
@@ -4831,16 +5206,17 @@ mod tests {
             let api = api.clone();
             tokio::spawn(async move {
                 wait_agents_welcome(&api).await;
-                (agent_api_endpoint(&api, "10.231.0.2:45771"), api.cluster_dns.load(std::sync::atomic::Ordering::Relaxed))
+                (agent_api_endpoint(&api, "10.231.0.2:45771"), api.cluster_dns.get().copied())
             })
         };
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiting.is_finished(), "welcomed before the server settled");
-        api.cluster_dns.store(true, std::sync::atomic::Ordering::Relaxed);
+        let dns_ip = "192.168.1.10".parse().unwrap();
+        api.cluster_dns.set(dns_ip).unwrap();
         let _ = api.overlay_endpoint.set(("10.42.0.1".into(), 6443));
         api.agents_welcome.send_replace(true);
         let ((host, port), dns) = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
-        assert_eq!((host.as_str(), port, dns), ("10.42.0.1", 6443, true));
+        assert_eq!((host.as_str(), port, dns), ("10.42.0.1", 6443, Some(dns_ip)));
         // Without an overlay: the address the agent dialed; loopback means
         // this host, reached at the runtime's gateway.
         let plain = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();

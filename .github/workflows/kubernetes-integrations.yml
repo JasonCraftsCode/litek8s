@@ -1,0 +1,111 @@
+name: Kubernetes integrations
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  linux:
+    name: ${{ matrix.profile }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [etcd, workloads]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build litek8s
+        run: cargo build --locked --bin litek8s
+
+      - name: Install pinned integration tools
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          tools="$RUNNER_TEMP/spec11-tools"
+          mkdir -p "$tools/bin"
+          fetch() {
+            local url="$1" file="$2" sha="$3"
+            curl -fsSL --retry 3 "$url" -o "$file"
+            printf '%s  %s\n' "$sha" "$file" | sha256sum -c -
+          }
+          fetch https://dl.k8s.io/release/v1.33.13/bin/linux/amd64/kubectl "$tools/bin/kubectl" \
+            316d712726d857c20744c57cb36aa47cfc79bc0af7e82cebf3780244b654c073
+          chmod +x "$tools/bin/kubectl"
+          if [[ "$PROFILE" == etcd ]]; then
+            etcd='etcd-v3.6.5-linux-amd64'
+            fetch "https://github.com/etcd-io/etcd/releases/download/v3.6.5/$etcd.tar.gz" "$tools/$etcd.tar.gz" \
+              66bad39ed920f6fc15fd74adcb8bfd38ba9a6412f8c7852d09eb11670e88cac3
+            tar -xzf "$tools/$etcd.tar.gz" -C "$tools/bin" --strip-components=1 "$etcd/etcd" "$etcd/etcdctl" "$etcd/etcdutl"
+          else
+            fetch https://get.helm.sh/helm-v4.0.0-linux-amd64.tar.gz "$tools/helm.tar.gz" \
+              c77e9e7c1cc96e066bd240d190d1beed9a6b08060b2043ef0862c4f865eca08f
+            tar -xzf "$tools/helm.tar.gz" -C "$tools/bin" --strip-components=1 linux-amd64/helm
+          fi
+          echo "$tools/bin" >> "$GITHUB_PATH"
+          rustc --version
+          uname -a
+          "$tools/bin/kubectl" version --client
+
+      - name: Test etcd persistence, fencing and migration
+        if: matrix.profile == 'etcd'
+        run: |
+          bench/etcd-integration-e2e.sh "$PWD/target/debug/litek8s"
+
+      - name: Start isolated crun cluster
+        if: matrix.profile == 'workloads'
+        run: |
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -qy crun iproute2 iptables
+          crun --version
+          work="$RUNNER_TEMP/spec11"
+          mkdir -m 0700 "$work"
+          sudo -n install -d -m 0755 /var/lib/kubelet/plugins /var/lib/kubelet/plugins_registry
+          sudo -n systemd-run --unit=litek8s-spec11 --property=Delegate=yes \
+            --setenv="LITEK8S_HOME=$work/home" "$PWD/target/debug/litek8s" apiserver \
+            --listen=127.0.0.1:16431 --data-dir="$work/data" --node-dir="$work/node" \
+            --kubeconfig="$work/admin.conf" --node-name=spec11 --runtime=crun --no-wireguard \
+            --cluster-dns=10.42.0.1:53 --enable-rollout-policy --hpa-controller=builtin --enable-csi
+          for _ in $(seq 60); do
+            if sudo -n test -s "$work/admin.conf" && curl -fsS --max-time 1 http://127.0.0.1:16431/readyz >/dev/null; then break; fi
+            sleep 1
+          done
+          sudo -n install -m 0600 -o "$(id -u)" -g "$(id -g)" "$work/admin.conf" "$work/kubeconfig"
+          kubectl --kubeconfig "$work/kubeconfig" --request-timeout=10s get --raw /readyz
+          kubectl --kubeconfig "$work/kubeconfig" wait node/spec11 --for=condition=Ready --timeout=90s
+          echo "KUBECONFIG=$work/kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Test Helm releases and Deployment rollout policies
+        if: matrix.profile == 'workloads'
+        run: bench/rollout-policy-e2e.sh "$KUBECONFIG"
+
+      - name: Test HPA scale-up and stabilized scale-down
+        if: matrix.profile == 'workloads'
+        run: bench/spec11-hpa.sh "$KUBECONFIG"
+
+      - name: Check the existing workload compatibility tier
+        if: matrix.profile == 'workloads'
+        run: |
+          compat/run.sh --tiers L2 --target ci-integrations-workloads
+          result=$(find compat/results -path '*-ci-integrations-workloads/results.jsonl' -print -quit)
+          test -n "$result"
+          jq -s -e 'length > 0 and all(.status == "pass")' "$result"
+
+      - name: Test CSI registration, provisioning, attachment and retention
+        if: matrix.profile == 'workloads'
+        run: bench/csi-integration-e2e.sh "$KUBECONFIG"
+
+      - name: Crun cluster diagnostics
+        if: failure() && matrix.profile == 'workloads'
+        run: |
+          sudo -n journalctl -u litek8s-spec11 -n 120 --no-pager | sed '/--token/d'
+          if [[ -n "${KUBECONFIG:-}" ]]; then kubectl --request-timeout=10s get nodes,pods -A -o wide; fi

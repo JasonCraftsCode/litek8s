@@ -1,0 +1,595 @@
+//! Register CSI drivers and journal filesystem mounts before driver calls,
+//! so cleanup can repeat idempotent operations after a restart.
+
+pub(super) mod server;
+mod wire;
+
+use std::collections::{BTreeMap, HashSet};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::kube::grpc::{GrpcClient, GrpcStatus};
+
+use super::protocol::Message;
+use super::{Agent, PodRuntime};
+
+pub(crate) const FEATURE: &str = "csi-node-v1";
+const TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_DRIVERS: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverReport {
+    pub name: String,
+    pub node_id: String,
+    pub max_volumes: i64,
+    pub topology: BTreeMap<String, String>,
+}
+
+struct Driver {
+    client: GrpcClient,
+    report: DriverReport,
+    stage: bool,
+    single_node_modes: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Mount {
+    pod: String,
+    driver: String,
+    id: String,
+    staging: String,
+    target: String,
+    unpublished: bool,
+}
+
+pub(super) struct NodeVolumes {
+    kubelet: PathBuf,
+    journal: PathBuf,
+    drivers: tokio::sync::RwLock<BTreeMap<String, Arc<Driver>>>,
+    operations: tokio::sync::Mutex<()>,
+    enabled_by_server: AtomicBool,
+}
+
+impl NodeVolumes {
+    pub fn new(agent_dir: &Path) -> Self {
+        Self {
+            kubelet: "/var/lib/kubelet".into(),
+            journal: agent_dir.join("csi-mounts.json"),
+            drivers: Default::default(),
+            operations: Default::default(),
+            enabled_by_server: Default::default(),
+        }
+    }
+
+    pub fn welcomed(&self, enabled: bool) {
+        self.enabled_by_server.store(enabled, Ordering::Release);
+    }
+
+    pub(super) fn verify_disabled(agent_dir: &Path) -> Result<()> {
+        ensure!(
+            Self::new(agent_dir).load()?.is_empty(),
+            "node data still holds CSI mounts; drain the node before disabling CSI"
+        );
+        Ok(())
+    }
+
+    async fn discover(&self) -> Result<Vec<DriverReport>> {
+        use futures_util::StreamExt;
+
+        let registry = self.kubelet.join("plugins_registry");
+        checked_dir(&self.kubelet, &registry)?;
+        checked_dir(&self.kubelet, &self.kubelet.join("plugins"))?;
+        let sockets: Vec<_> = std::fs::read_dir(&registry)?
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_socket()))
+            .take(MAX_DRIVERS)
+            .map(|entry| entry.path())
+            .collect();
+        let drivers = futures_util::stream::iter(sockets)
+            .map(|path| async move {
+                tokio::time::timeout(TIMEOUT, self.register(path))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            })
+            .buffer_unordered(8)
+            .filter_map(|driver| async { driver })
+            .collect::<Vec<_>>()
+            .await;
+        let drivers: BTreeMap<_, _> = drivers
+            .into_iter()
+            .map(|d| (d.report.name.clone(), Arc::new(d)))
+            .collect();
+        let reports = drivers.values().map(|d| d.report.clone()).collect();
+        *self.drivers.write().await = drivers;
+        Ok(reports)
+    }
+
+    async fn register(&self, socket: PathBuf) -> Result<Driver> {
+        let registrar = GrpcClient::unix(socket);
+        let info: wire::PluginInfo = rpc(
+            &registrar,
+            "/pluginregistration.Registration/GetInfo",
+            wire::Empty {},
+        )
+        .await?;
+        ensure!(info.kind == "CSIPlugin", "registrar does not provide CSI");
+        let driver = self.connect_driver(&info).await;
+        let status = wire::Registration {
+            registered: driver.is_ok(),
+            error: driver
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+        };
+        let _: wire::Empty = rpc(
+            &registrar,
+            "/pluginregistration.Registration/NotifyRegistrationStatus",
+            status,
+        )
+        .await?;
+        driver
+    }
+
+    async fn connect_driver(&self, info: &wire::PluginInfo) -> Result<Driver> {
+        ensure!(
+            safe_component(&info.name) && info.versions.iter().any(|v| v.starts_with("1.")),
+            "unsupported CSI registration"
+        );
+        let path =
+            std::fs::canonicalize(&info.endpoint).context("CSI driver socket is unavailable")?;
+        let plugins = std::fs::canonicalize(self.kubelet.join("plugins"))?;
+        ensure!(
+            path.starts_with(&plugins) && std::fs::metadata(&path)?.file_type().is_socket(),
+            "CSI socket must be under the kubelet plugins directory"
+        );
+        let client = GrpcClient::unix(path);
+        let id: wire::DriverInfo =
+            rpc(&client, "/csi.v1.Identity/GetPluginInfo", wire::Empty {}).await?;
+        ensure!(
+            id.name == info.name,
+            "CSI driver name differs from registrar"
+        );
+        let node: wire::NodeInfo = rpc(&client, "/csi.v1.Node/NodeGetInfo", wire::Empty {}).await?;
+        ensure!(
+            !node.id.is_empty() && node.id.len() <= 256 && node.max_volumes >= 0,
+            "invalid CSI node identity"
+        );
+        let caps: wire::Capabilities =
+            rpc(&client, "/csi.v1.Node/NodeGetCapabilities", wire::Empty {}).await?;
+        let stage = caps
+            .capabilities
+            .iter()
+            .any(|c| c.rpc.as_ref().is_some_and(|rpc| rpc.kind == 1));
+        let single_node_modes = caps
+            .capabilities
+            .iter()
+            .any(|c| c.rpc.as_ref().is_some_and(|rpc| rpc.kind == 5));
+        Ok(Driver {
+            client,
+            stage,
+            single_node_modes,
+            report: DriverReport {
+                name: info.name.clone(),
+                node_id: node.id,
+                max_volumes: node.max_volumes,
+                topology: node.topology.map(|t| t.segments).unwrap_or_default(),
+            },
+        })
+    }
+
+    pub async fn publish(
+        &self,
+        pod: &Value,
+        pv: &Value,
+        inputs: &Value,
+        readonly: bool,
+    ) -> Result<PathBuf> {
+        ensure!(
+            self.enabled_by_server.load(Ordering::Acquire),
+            "CSI is disabled on the API server"
+        );
+        ensure!(s(inputs, "/error").is_empty(), "{}", s(inputs, "/error"));
+        ensure!(
+            s(pv, "/spec/volumeMode") != "Block",
+            "CSI raw block volumes are unsupported"
+        );
+        let uid = s(pod, "/metadata/uid");
+        let pv_name = s(pv, "/metadata/name");
+        let driver_name = s(pv, "/spec/csi/driver");
+        let id = s(pv, "/spec/csi/volumeHandle").to_owned();
+        ensure!(
+            [uid, pv_name, driver_name]
+                .iter()
+                .all(|part| safe_component(part))
+                && !id.is_empty(),
+            "invalid CSI mount identity"
+        );
+        let driver = self
+            .drivers
+            .read()
+            .await
+            .get(driver_name)
+            .cloned()
+            .context("CSI driver is not registered on this node")?;
+        let _operation = self.operations.lock().await;
+
+        let target = self
+            .kubelet
+            .join("pods")
+            .join(uid)
+            .join("volumes/kubernetes.io~csi")
+            .join(pv_name)
+            .join("mount");
+        let staging = self
+            .kubelet
+            .join("plugins/kubernetes.io/csi")
+            .join(driver_name)
+            .join(hex::encode(Sha256::digest(id.as_bytes())))
+            .join("globalmount");
+        checked_dir(&self.kubelet, &target)?;
+        if driver.stage {
+            checked_dir(&self.kubelet, &staging)?;
+        }
+        let intent = Mount {
+            pod: uid.into(),
+            driver: driver_name.into(),
+            id,
+            staging: if driver.stage {
+                path_str(&staging)?.into()
+            } else {
+                String::new()
+            },
+            target: path_str(&target)?.into(),
+            unpublished: false,
+        };
+        let mut journal = self.load()?;
+        if let Some(old) = journal.iter_mut().find(|m| m.target == intent.target) {
+            ensure!(
+                old.driver == intent.driver && old.id == intent.id && old.staging == intent.staging,
+                "CSI mount path belongs to a different volume"
+            );
+            old.unpublished = false;
+        } else {
+            journal.push(intent.clone());
+        }
+        self.save(&journal)?;
+
+        let modes = pv.pointer("/spec/accessModes").and_then(Value::as_array);
+        let mode = if inputs["readWriteOncePod"] == true {
+            if driver.single_node_modes { 6 } else { 1 }
+        } else if modes.is_some_and(|m| m.iter().any(|v| v == "ReadWriteMany")) {
+            5
+        } else if modes.is_some_and(|m| m.iter().any(|v| v == "ReadOnlyMany")) {
+            3
+        } else {
+            1
+        };
+        let capability = wire::VolumeCapability {
+            mount: Some(wire::Mount {
+                fs_type: s(pv, "/spec/csi/fsType").into(),
+                flags: strings(pv.pointer("/spec/mountOptions")),
+            }),
+            access: Some(wire::Capability { kind: mode }),
+        };
+        let mut context = string_map(pv.pointer("/spec/csi/volumeAttributes"));
+        let publish_context = string_map(inputs.pointer("/publishContext"));
+        if driver.stage {
+            let _: wire::Empty = rpc(
+                &driver.client,
+                "/csi.v1.Node/NodeStageVolume",
+                wire::Stage {
+                    id: intent.id.clone(),
+                    publish_context: publish_context.clone(),
+                    staging: intent.staging.clone(),
+                    capability: Some(capability.clone()),
+                    secrets: string_map(inputs.pointer("/stageSecrets")),
+                    context: context.clone(),
+                },
+            )
+            .await?;
+        }
+        if inputs.pointer("/podInfoOnMount").and_then(Value::as_bool) == Some(true) {
+            for (key, value) in [
+                ("csi.storage.k8s.io/pod.name", s(pod, "/metadata/name")),
+                (
+                    "csi.storage.k8s.io/pod.namespace",
+                    s(pod, "/metadata/namespace"),
+                ),
+                ("csi.storage.k8s.io/pod.uid", uid),
+                (
+                    "csi.storage.k8s.io/serviceAccount.name",
+                    s(pod, "/spec/serviceAccountName"),
+                ),
+                ("csi.storage.k8s.io/ephemeral", "false"),
+            ] {
+                context.insert(key.into(), value.into());
+            }
+        }
+        let _: wire::Empty = rpc(
+            &driver.client,
+            "/csi.v1.Node/NodePublishVolume",
+            wire::Publish {
+                id: intent.id,
+                publish_context,
+                staging: intent.staging,
+                target: intent.target,
+                capability: Some(capability),
+                read_only: readonly,
+                secrets: string_map(inputs.pointer("/publishSecrets")),
+                context,
+            },
+        )
+        .await?;
+        if cfg!(target_os = "linux") {
+            let target = path_str(&target)?;
+            let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+            ensure!(
+                mounts
+                    .lines()
+                    .any(|line| line.split_ascii_whitespace().nth(4) == Some(target)),
+                "CSI NodePublishVolume completed but its mount is not visible on the node"
+            );
+        }
+        Ok(target)
+    }
+
+    pub async fn cleanup_pod(&self, uid: &str) -> Result<()> {
+        let _operation = self.operations.lock().await;
+        self.unpublish(uid).await
+    }
+
+    async fn unpublish(&self, uid: &str) -> Result<()> {
+        let mut journal = self.load()?;
+        let targets: Vec<_> = journal
+            .iter()
+            .filter(|m| m.pod == uid)
+            .map(|m| m.target.clone())
+            .collect();
+        for target in targets {
+            let index = journal
+                .iter()
+                .position(|m| m.target == target)
+                .context("CSI journal changed during cleanup")?;
+            let mount = journal[index].clone();
+            let driver = self
+                .drivers
+                .read()
+                .await
+                .get(&mount.driver)
+                .cloned()
+                .context("CSI driver is not registered for cleanup")?;
+            ensure!(
+                safe_component(uid)
+                    && Path::new(&mount.target).starts_with(self.kubelet.join("pods").join(uid)),
+                "unexpected CSI publish path in journal"
+            );
+            if !mount.unpublished {
+                let _: wire::Empty = rpc(
+                    &driver.client,
+                    "/csi.v1.Node/NodeUnpublishVolume",
+                    wire::Unmount {
+                        id: mount.id.clone(),
+                        path: mount.target.clone(),
+                    },
+                )
+                .await?;
+                journal[index].unpublished = true;
+                self.save(&journal)?;
+                let _ = std::fs::remove_dir(&mount.target);
+            }
+            let shared = journal.iter().enumerate().any(|(i, other)| {
+                i != index && other.driver == mount.driver && other.id == mount.id
+            });
+            if !mount.staging.is_empty() && !shared {
+                ensure!(
+                    Path::new(&mount.staging).starts_with(
+                        self.kubelet
+                            .join("plugins/kubernetes.io/csi")
+                            .join(&mount.driver)
+                    ),
+                    "unexpected CSI stage path in journal"
+                );
+                let _: wire::Empty = rpc(
+                    &driver.client,
+                    "/csi.v1.Node/NodeUnstageVolume",
+                    wire::Unmount {
+                        id: mount.id,
+                        path: mount.staging.clone(),
+                    },
+                )
+                .await?;
+                let _ = std::fs::remove_dir(&mount.staging);
+            }
+            journal.remove(index);
+            self.save(&journal)?;
+        }
+        Ok(())
+    }
+
+    pub async fn orphans(&self, known: &HashSet<String>, active: impl Fn(&str) -> bool + Send) {
+        let Ok(journal) = self.load() else { return };
+        let orphans: HashSet<_> = journal
+            .into_iter()
+            .map(|m| m.pod)
+            .filter(|uid| !known.contains(uid))
+            .collect();
+        for uid in orphans {
+            let _operation = self.operations.lock().await;
+            // A worker can publish between the runtime relist and the
+            // journal scan. Recheck its ownership while publish is locked.
+            if active(&uid) {
+                continue;
+            }
+            if let Err(error) = self.unpublish(&uid).await {
+                eprintln!("node-agent: CSI orphan cleanup {uid}: {error:#}");
+            }
+        }
+    }
+
+    pub fn has_mounts(&self, uid: &str) -> bool {
+        self.load()
+            .map_or(true, |journal| journal.iter().any(|m| m.pod == uid))
+    }
+
+    fn load(&self) -> Result<Vec<Mount>> {
+        match std::fs::read(&self.journal) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).context("invalid CSI mount journal")?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn save(&self, journal: &[Mount]) -> Result<()> {
+        use std::io::Write;
+        let tmp = self.journal.with_extension("json.tmp");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        serde_json::to_writer(&mut file, journal)?;
+        file.flush()?;
+        file.sync_all()?;
+        std::fs::rename(tmp, &self.journal)?;
+        std::fs::File::open(
+            self.journal
+                .parent()
+                .context("CSI journal has no parent directory")?,
+        )?
+        .sync_all()?;
+        Ok(())
+    }
+}
+
+pub(super) async fn run<R: PodRuntime>(agent: Arc<Agent<R>>) {
+    let Some(csi) = &agent.csi else { return };
+    let mut last = None;
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        if !csi.enabled_by_server.load(Ordering::Acquire) {
+            continue;
+        }
+        let Some(link) = agent.link() else { continue };
+        let reports = match csi.discover().await {
+            Ok(reports) => reports,
+            Err(error) => {
+                eprintln!("node-agent: CSI driver discovery: {error:#}");
+                continue;
+            }
+        };
+        if last
+            .as_ref()
+            .is_none_or(|(previous, old, sent): &(_, _, tokio::time::Instant)| {
+                !Arc::ptr_eq(previous, &link)
+                    || old != &reports
+                    || sent.elapsed() >= Duration::from_secs(30)
+            })
+            && link
+                .send(Message::CsiNode {
+                    drivers: reports.clone(),
+                })
+                .await
+        {
+            last = Some((link, reports, tokio::time::Instant::now()));
+        }
+    }
+}
+
+async fn rpc<T: prost::Message + Default>(
+    client: &GrpcClient,
+    method: &str,
+    request: impl prost::Message,
+) -> Result<T> {
+    let data = client
+        .unary(method, request.encode_to_vec(), TIMEOUT)
+        .await
+        .map_err(|error| {
+            // Driver errors can contain mount options or credentials.
+            if let Some(status) = error.downcast_ref::<GrpcStatus>() {
+                anyhow::anyhow!("{method}: CSI driver returned gRPC status {}", status.code)
+            } else {
+                anyhow::anyhow!("{method}: CSI driver did not answer")
+            }
+        })?;
+    Ok(T::decode(data)?)
+}
+
+fn safe_component(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value.len() <= 253
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn checked_dir(root: &Path, path: &Path) -> Result<()> {
+    let rel = path
+        .strip_prefix(root)
+        .context("CSI path is outside the kubelet root")?;
+    std::fs::create_dir_all(root)?;
+    ensure!(
+        std::fs::symlink_metadata(root)?.is_dir(),
+        "CSI kubelet root is not a directory"
+    );
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(component) = component else {
+            bail!("invalid CSI path component")
+        };
+        current.push(component);
+        match std::fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => ensure!(
+                std::fs::symlink_metadata(&current)?.is_dir(),
+                "CSI path traverses a symlink or non-directory"
+            ),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn path_str(path: &Path) -> Result<&str> {
+    path.to_str().context("CSI paths must be UTF-8")
+}
+
+fn s<'a>(value: &'a Value, pointer: &str) -> &'a str {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn strings(array: Option<&Value>) -> Vec<String> {
+    array
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn string_map(object: Option<&Value>) -> BTreeMap<String, String> {
+    object
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+        .collect()
+}

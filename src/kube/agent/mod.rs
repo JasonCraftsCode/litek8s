@@ -20,7 +20,11 @@
 
 pub(crate) mod crun;
 pub mod cdi;
+mod cni;
+mod cri;
+mod csi;
 pub mod hub;
+mod kube_router;
 mod kubelet;
 pub mod netpol;
 mod obs;
@@ -64,6 +68,8 @@ pub const SERVER_SILENCE: Duration = Duration::from_secs(35);
 /// Node annotation: this node's own heartbeat grace period, in seconds
 /// (e.g. a laptop that sleeps), used when longer than the cluster's.
 pub const ANNOTATION_GRACE_PERIOD: &str = "litek8s.dev/node-monitor-grace-period";
+pub(crate) const ANNOTATION_NETWORK_PROFILE: &str = "litek8s.dev/pod-network-profile";
+pub(crate) const DEFAULT_NETWORK_PROFILE: &str = "builtin/builtin";
 
 /// `litek8s crun-shim ...`: the per-container shim of the crun runtime.
 pub fn crun_shim(args: &[String]) -> ! {
@@ -88,6 +94,142 @@ pub enum RuntimeChoice {
     Auto,
     Crun,
     Docker,
+    Cri,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PodNetworkMode {
+    #[default]
+    Builtin,
+    Cni,
+    Runtime,
+}
+
+impl PodNetworkMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::Cni => "cni",
+            Self::Runtime => "runtime",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PolicyProvider {
+    #[default]
+    Builtin,
+    External,
+    None,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, clap::Args, serde::Deserialize, serde::Serialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeIntegrationOptions {
+    /// Local CRI v1 Unix socket, for example unix:///run/containerd/containerd.sock.
+    #[arg(long)]
+    pub cri_endpoint: Option<String>,
+    /// Loopback address of the CRI HTTP streaming server. Defaults to 127.0.0.1:10010.
+    #[arg(long)]
+    pub cri_stream_address: Option<std::net::SocketAddr>,
+    /// Owner of pod interfaces, IPAM, egress NAT and host port rules.
+    #[arg(long, value_enum, default_value = "builtin")]
+    pub pod_network: PodNetworkMode,
+    /// NetworkPolicy enforcement provider.
+    #[arg(long, value_enum, default_value = "builtin")]
+    pub policy_provider: PolicyProvider,
+    /// Administrator-owned CNI network configuration list for crun.
+    #[arg(long)]
+    pub cni_config: Option<PathBuf>,
+    /// Administrator-owned CNI executable directory for crun.
+    #[arg(long)]
+    pub cni_bin_dir: Option<PathBuf>,
+    /// Name of the external NetworkPolicy implementation.
+    #[arg(long)]
+    pub external_policy_provider: Option<String>,
+    /// Enable CSI node driver registration and mounts on this node.
+    #[arg(long)]
+    pub enable_csi: bool,
+}
+
+impl NodeIntegrationOptions {
+    pub fn network_profile(&self) -> String {
+        let policy = match self.policy_provider {
+            PolicyProvider::Builtin => "builtin",
+            PolicyProvider::None => "none",
+            PolicyProvider::External => self.external_policy_provider.as_deref().unwrap_or("external"),
+        };
+        format!("{}/{policy}", self.pod_network.name())
+    }
+
+    pub fn validate(&self, runtime: RuntimeChoice) -> Result<()> {
+        self.validate_network_profile()?;
+        match (runtime, self.pod_network) {
+            (RuntimeChoice::Cri, PodNetworkMode::Runtime) => {
+                let endpoint = self.cri_endpoint.as_deref().context("--runtime=cri requires --cri-endpoint")?;
+                let _ = cri_socket_path(endpoint)?;
+            }
+            (RuntimeChoice::Cri, _) | (_, PodNetworkMode::Runtime) => {
+                bail!("--runtime=cri and --pod-network=runtime must be selected together");
+            }
+            (RuntimeChoice::Crun, PodNetworkMode::Cni) => {
+                for path in [&self.cni_config, &self.cni_bin_dir] {
+                    anyhow::ensure!(path.as_ref().is_some_and(|p| p.is_absolute()), "--pod-network=cni requires absolute --cni-config and --cni-bin-dir paths");
+                }
+            }
+            (_, PodNetworkMode::Cni) => bail!("--pod-network=cni requires --runtime=crun"),
+            _ => {}
+        }
+        anyhow::ensure!(runtime == RuntimeChoice::Cri || self.cri_endpoint.is_none(), "--cri-endpoint requires --runtime=cri");
+        if let Some(address) = self.cri_stream_address {
+            anyhow::ensure!(runtime == RuntimeChoice::Cri && address.ip().is_loopback() && address.port() != 0, "--cri-stream-address requires --runtime=cri and a fixed loopback address");
+        }
+        anyhow::ensure!(self.pod_network == PodNetworkMode::Cni || (self.cni_config.is_none() && self.cni_bin_dir.is_none()), "CNI plugin paths require --pod-network=cni");
+        if self.pod_network != PodNetworkMode::Builtin || self.enable_csi {
+            anyhow::ensure!(cfg!(target_os = "linux"), "external node integrations require Linux");
+        }
+        if self.enable_csi {
+            anyhow::ensure!(runtime != RuntimeChoice::Docker, "CSI requires the crun or CRI runtime");
+        }
+        Ok(())
+    }
+
+    /// Validate the cluster-wide contract on control-plane-only servers.
+    pub fn validate_network_profile(&self) -> Result<()> {
+        anyhow::ensure!(self.pod_network == PodNetworkMode::Builtin || self.policy_provider != PolicyProvider::Builtin, "external Pod networking requires an explicit --policy-provider");
+        anyhow::ensure!(self.policy_provider == PolicyProvider::External || self.external_policy_provider.is_none(), "--external-policy-provider requires --policy-provider=external");
+        if self.policy_provider == PolicyProvider::External {
+            anyhow::ensure!(self.external_policy_provider.as_deref() == Some(kube_router::PROVIDER), "--policy-provider=external requires --external-policy-provider=kube-router");
+            anyhow::ensure!(self.pod_network == PodNetworkMode::Cni, "kube-router NetworkPolicy requires --pod-network=cni");
+        }
+        Ok(())
+    }
+
+    /// Check host prerequisites before installing or starting a selected node.
+    pub fn check_node_host(&self, runtime: RuntimeChoice) -> Result<()> {
+        use std::os::unix::fs::FileTypeExt;
+        if self.enable_csi || self.pod_network != PodNetworkMode::Builtin {
+            anyhow::ensure!(cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0, "external node integrations require privileged Linux");
+            anyhow::ensure!(std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").is_file(), "external node integrations require cgroup v2");
+        }
+        if runtime == RuntimeChoice::Cri {
+            let endpoint = cri_socket_path(self.cri_endpoint.as_deref().context("CRI endpoint is required")?)?;
+            let metadata = std::fs::metadata(&endpoint).with_context(|| format!("open CRI socket {}", endpoint.display()))?;
+            anyhow::ensure!(metadata.file_type().is_socket(), "CRI endpoint is not a Unix socket");
+        }
+        if self.policy_provider == PolicyProvider::External {
+            anyhow::ensure!(std::fs::read_to_string("/proc/sys/net/bridge/bridge-nf-call-iptables").is_ok_and(|v| v.trim() == "1"), "kube-router requires br_netfilter and net.bridge.bridge-nf-call-iptables=1");
+        }
+        Ok(())
+    }
+}
+
+fn cri_socket_path(endpoint: &str) -> Result<PathBuf> {
+    let path = endpoint.strip_prefix("unix://").context("CRI endpoint must use the unix:// scheme")?;
+    anyhow::ensure!(path.starts_with('/') && !path.starts_with("//") && !path.contains(['?', '#', '\0']), "CRI endpoint must be an absolute Unix socket path");
+    Ok(PathBuf::from(path))
 }
 
 pub struct AgentConfig {
@@ -100,6 +242,7 @@ pub struct AgentConfig {
     pub node_ip: String,
     /// CDI devices (GPUs...) pods can ask for as extended resources.
     pub devices: Arc<cdi::Devices>,
+    pub enable_csi: bool,
 }
 
 /// Where pods reach the API server, as announced by the server.
@@ -107,7 +250,7 @@ pub struct AgentConfig {
 pub(crate) struct ApiEndpoint {
     pub host: String,
     pub port: u16,
-    pub cluster_dns: bool,
+    pub dns_host: Option<String>,
 }
 
 /// The live connection to the server, while there is one.
@@ -165,6 +308,7 @@ enum StreamInput {
 pub struct Agent<R: PodRuntime> {
     rt: Arc<R>,
     config: AgentConfig,
+    csi: Option<csi::NodeVolumes>,
     link: watch::Sender<Option<Arc<Link>>>,
     api: Mutex<Option<ApiEndpoint>>,
     workers: Mutex<HashMap<String, mpsc::UnboundedSender<pod::PodMsg>>>,
@@ -172,12 +316,14 @@ pub struct Agent<R: PodRuntime> {
     /// container id → pod uid, to route exits.
     containers: Mutex<HashMap<String, String>>,
     streams: Mutex<HashMap<u32, (mpsc::UnboundedSender<StreamInput>, JoinHandle<()>)>>,
-    images: Mutex<HashMap<String, ImageState>>,
+    images: Mutex<HashMap<(String, ImagePullPolicy), ImageState>>,
     /// The address `host-gateway` stands for in pods (found once).
     gateway_ip: tokio::sync::OnceCell<Option<String>>,
     proxy: Arc<proxy::Proxy>,
     /// NetworkPolicy enforcement, when the runtime can.
     netpol: Option<Arc<netpol::NetPol>>,
+    /// A selected external provider must complete its first policy sync.
+    external_policy_ready: Option<std::sync::atomic::AtomicBool>,
     overlay: Option<Arc<overlay::Overlay>>,
     /// The server takes `OverlayStatus` reports on this connection.
     overlay_reports: std::sync::atomic::AtomicBool,
@@ -189,10 +335,62 @@ pub struct Agent<R: PodRuntime> {
     obs: Mutex<(Option<crate::obs::ObsSettings>, Option<JoinHandle<()>>)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ImagePullPolicy {
+    Always,
+    IfNotPresent,
+    Never,
+}
+
+#[derive(Clone)]
+pub(crate) struct ImageError {
+    pub reason: &'static str,
+    pub message: String,
+}
+
+type ImageResult = Result<(), ImageError>;
+pub(crate) type ImagePull = oneshot::Receiver<ImageResult>;
+
+struct ImageWaiter {
+    result: oneshot::Sender<ImageResult>,
+    wake: mpsc::UnboundedSender<pod::PodMsg>,
+}
+
 enum ImageState {
-    Pulling(Vec<mpsc::UnboundedSender<pod::PodMsg>>),
-    Ready,
-    Failed(String, tokio::time::Instant),
+    Pulling(Vec<ImageWaiter>),
+    Failed(ImageError, tokio::time::Instant),
+}
+
+#[tokio::test]
+async fn image_requests_share_only_matching_in_flight_pulls() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = Agent::new(
+        podcert_e2e::FakeRuntime::default(),
+        AgentConfig {
+            node_name: "test".into(),
+            root_dir: root.path().to_owned(),
+            node: json!({"metadata": {"name": "test"}}),
+            node_ip: "10.0.0.1".into(),
+            devices: Default::default(),
+            enable_csi: false,
+        },
+    );
+    let (wake, _messages) = mpsc::unbounded_channel();
+    let request = |image, policy| agent.request_image(image, policy, None, &wake);
+    let first = request("app:test", ImagePullPolicy::Always);
+    let shared = request("app:test", ImagePullPolicy::Always);
+    let other_policy = request("app:test", ImagePullPolicy::IfNotPresent);
+    let missing = request("app:test", ImagePullPolicy::Never);
+    assert!(first.await.unwrap().is_ok());
+    assert!(shared.await.unwrap().is_ok());
+    assert!(other_policy.await.unwrap().is_ok());
+    assert_eq!(missing.await.unwrap().err().unwrap().reason, "ErrImageNeverPull");
+    assert!(request("cached:test", ImagePullPolicy::Never).await.unwrap().is_ok());
+    assert!(request("app:test", ImagePullPolicy::Always).await.unwrap().is_ok());
+    let pulls = agent.runtime().image_pulls.lock().unwrap();
+    assert_eq!(pulls.len(), 3);
+    assert_eq!(pulls.iter().filter(|&&always| always).count(), 2);
+    assert_eq!(pulls.last(), Some(&true));
 }
 
 impl<R: PodRuntime> Agent<R> {
@@ -202,9 +400,13 @@ impl<R: PodRuntime> Agent<R> {
 
     pub fn with_overlay(rt: R, config: AgentConfig, overlay: Option<overlay::Overlay>) -> Arc<Self> {
         let (link, _) = watch::channel(None);
-        let netpol = rt.network_policy(&config.node_name).map(|t| Arc::new(netpol::NetPol::new(t)));
+        let profile = config.node.pointer("/metadata/annotations").and_then(|v| v.get(ANNOTATION_NETWORK_PROFILE)).and_then(Value::as_str);
+        let builtin_policy = profile.is_none_or(|profile| profile == DEFAULT_NETWORK_PROFILE);
+        let external_policy_ready = (profile == Some(kube_router::PROFILE)).then(std::sync::atomic::AtomicBool::default);
+        let netpol = builtin_policy.then(|| rt.network_policy(&config.node_name)).flatten().map(|t| Arc::new(netpol::NetPol::new(t)));
         let agent = Arc::new(Self {
             rt: Arc::new(rt),
+            csi: config.enable_csi.then(|| csi::NodeVolumes::new(&config.root_dir)),
             config,
             link,
             api: Mutex::new(None),
@@ -216,6 +418,7 @@ impl<R: PodRuntime> Agent<R> {
             gateway_ip: tokio::sync::OnceCell::new(),
             proxy: Arc::new(proxy::Proxy::default()),
             netpol,
+            external_policy_ready,
             overlay: overlay.map(Arc::new),
             overlay_reports: Default::default(),
             pod_events: Default::default(),
@@ -238,6 +441,9 @@ impl<R: PodRuntime> Agent<R> {
         agent.proxy.direct.store(agent.rt.reaches_pods_directly(), Ordering::Relaxed);
         if agent.overlay.is_some() {
             tokio::spawn(overlay_loop(agent.clone()));
+        }
+        if agent.csi.is_some() {
+            tokio::spawn(csi::run(agent.clone()));
         }
         tokio::spawn(proxy::run(agent.proxy.clone(), agent.rt.clone()));
         if let Some(np) = agent.netpol.clone() {
@@ -311,6 +517,10 @@ impl<R: PodRuntime> Agent<R> {
         self.netpol.as_ref()
     }
 
+    pub(crate) fn external_policy_ready(&self) -> bool {
+        self.external_policy_ready.as_ref().is_none_or(|ready| ready.load(Ordering::Acquire))
+    }
+
     pub(crate) fn service_proxy(&self) -> &proxy::Proxy {
         &self.proxy
     }
@@ -353,52 +563,72 @@ impl<R: PodRuntime> Agent<R> {
         self.containers.lock().unwrap().remove(id);
     }
 
-    /// Whether `image` is ready to run; if not, a pull is started (once per
-    /// image and credentials, shared by every pod that needs it) and `notify`
-    /// hears when it finishes. `Err` is the last pull failure, retried after
-    /// a back-off. `auth`: from the pod's `imagePullSecrets`.
-    pub(crate) fn image_ready(
+    /// Share an in-flight image request with matching policy and credentials.
+    /// Each container start consumes its own result so a later start can
+    /// resolve an updated tag or an image removed from the runtime's cache.
+    pub(crate) fn request_image(
         self: &Arc<Self>,
         image: &str,
-        always: bool,
+        policy: ImagePullPolicy,
         auth: Option<(String, String)>,
         notify: &mpsc::UnboundedSender<pod::PodMsg>,
-    ) -> Result<bool, String> {
+    ) -> ImagePull {
         // Pulls with other credentials (or none) are tracked apart: one that
         // failed without them must not fail a pod that has them.
-        let key = match &auth {
+        let identity = match &auth {
             None => image.to_string(),
             Some(a) => format!("{image}\0{}", crate::kube::controllers::util::hash_of(&serde_json::json!([a.0, a.1]))),
         };
+        let key = (identity, policy);
+        let (result, receiver) = oneshot::channel();
+        let waiter = ImageWaiter { result, wake: notify.clone() };
         let mut images = self.images.lock().unwrap();
         match images.get_mut(&key) {
-            Some(ImageState::Ready) => return Ok(true),
             Some(ImageState::Pulling(waiters)) => {
-                waiters.push(notify.clone());
-                return Ok(false);
+                waiters.push(waiter);
+                return receiver;
             }
             Some(ImageState::Failed(error, at)) if at.elapsed() < Duration::from_secs(10) => {
-                return Err(error.clone());
+                let _ = waiter.result.send(Err(error.clone()));
+                return receiver;
             }
             _ => {}
         }
-        images.insert(key.clone(), ImageState::Pulling(vec![notify.clone()]));
+        images.retain(|_, state| !matches!(state, ImageState::Failed(_, at) if at.elapsed() >= Duration::from_secs(10)));
+        images.insert(key.clone(), ImageState::Pulling(vec![waiter]));
         let agent = self.clone();
         let image = image.to_string();
         tokio::spawn(async move {
-            let result = agent.rt.pull_image(&image, always, auth).await;
-            let state = match result {
-                Ok(()) => ImageState::Ready,
-                Err(e) => ImageState::Failed(format!("{e:#}"), tokio::time::Instant::now()),
+            let result = if policy == ImagePullPolicy::Never {
+                match agent.rt.has_image(&image).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(ImageError {
+                        reason: "ErrImageNeverPull",
+                        message: format!("Container image {image:?} is not present with pull policy Never"),
+                    }),
+                    Err(error) => Err(ImageError { reason: "ImageInspectError", message: format!("{error:#}") }),
+                }
+            } else {
+                agent.rt.pull_image(&image, policy == ImagePullPolicy::Always, auth).await
+                    .map_err(|error| ImageError { reason: "ErrImagePull", message: format!("{error:#}") })
             };
-            let previous = agent.images.lock().unwrap().insert(key, state);
+            let previous = {
+                let mut images = agent.images.lock().unwrap();
+                let previous = images.remove(&key);
+                if let Err(error) = &result {
+                    images.insert(key, ImageState::Failed(error.clone(), tokio::time::Instant::now()));
+                }
+                previous
+            };
             if let Some(ImageState::Pulling(waiters)) = previous {
-                for w in waiters {
-                    let _ = w.send(pod::PodMsg::Wake);
+                for waiter in waiters {
+                    if waiter.result.send(result.clone()).is_ok() {
+                        let _ = waiter.wake.send(pod::PodMsg::Wake);
+                    }
                 }
             }
         });
-        Ok(false)
+        receiver
     }
 
     fn upsert(self: &Arc<Self>, pod_obj: Value) {
@@ -431,15 +661,23 @@ impl<R: PodRuntime> Agent<R> {
         let Ok(containers) = self.rt.list().await else { return };
         let known: HashSet<String> = self.workers.lock().unwrap().keys().cloned().collect();
         let node = self.config.node_name.clone();
+        let mut live = known.clone();
         for c in containers {
             // Another agent's container on a shared runtime is not ours.
             if c.labels.get(runtime::LABEL_NODE).is_some_and(|n| *n != node) {
                 continue;
             }
             let uid = c.labels.get(runtime::LABEL_POD_UID).cloned().unwrap_or_default();
-            if !known.contains(&uid) {
-                let _ = self.rt.remove(&c.id).await;
+            if !known.contains(&uid) && self.rt.remove(&c.id).await.is_err() {
+                live.insert(uid);
             }
+        }
+        if let Some(csi) = &self.csi {
+            csi.orphans(&live, |uid| self.workers.lock().unwrap().contains_key(uid)).await;
+        }
+        {
+            let workers = self.workers.lock().unwrap();
+            self.rt.prune_pod_files(|uid| live.contains(uid) || workers.contains_key(uid));
         }
         if let Ok(volumes) = self.rt.list_volumes(&format!("{}={node}", runtime::LABEL_NODE)).await {
             for v in volumes {
@@ -484,6 +722,9 @@ impl<R: PodRuntime> Agent<R> {
         }
         features.push(protocol::MACHINE_FEATURE.into());
         features.push(protocol::POD_EVENTS_FEATURE.into());
+        if self.csi.is_some() {
+            features.push(csi::FEATURE.into());
+        }
         if self.netpol.is_some() {
             features.push(netpol::FEATURE.into());
             features.push(netpol::GUARD_FEATURE.into());
@@ -494,26 +735,54 @@ impl<R: PodRuntime> Agent<R> {
             .context("connection closed")?;
         let link = Arc::new(Link { tx: tx.clone(), pending: Mutex::new(HashMap::new()), next_id: AtomicU64::new(1) });
         let heartbeat_tx = tx.clone();
+        let agent = self.clone();
         let heartbeat = tokio::spawn(async move {
             let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let monitor_runtime = agent.rt.reports_runtime_health();
+            let external_policy = agent.external_policy_ready.as_ref();
+            let mut was_ready = true;
             loop {
                 tick.tick().await;
-                if heartbeat_tx.send(Frame::Control(Message::Heartbeat)).await.is_err() {
+                let message = if monitor_runtime || external_policy.is_some() {
+                    let health = async {
+                        if let Some(policy_ready) = external_policy {
+                            let health = kube_router::health().await;
+                            policy_ready.store(health.is_ok(), Ordering::Release);
+                            health?;
+                        }
+                        agent.rt.runtime_health().await
+                    }.await;
+                    let ready = health.is_ok();
+                    if was_ready != ready {
+                        if let Err(error) = health {
+                            eprintln!("node-agent: runtime dependency unavailable: {error:#}");
+                        } else {
+                            eprintln!("node-agent: runtime dependency recovered");
+                        }
+                        was_ready = ready;
+                    }
+                    Message::RuntimeHeartbeat { ready }
+                } else {
+                    Message::Heartbeat
+                };
+                if heartbeat_tx.send(Frame::Control(message)).await.is_err() {
                     return;
                 }
             }
         });
         // Containers can outlive their pod when the runtime fails mid-way
         // (a create that succeeded behind a timed-out start): sweep them.
+        let synced = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sweeper = {
             let agent = self.clone();
+            let synced = synced.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
                 tick.tick().await;
                 loop {
                     tick.tick().await;
-                    if agent.link().is_some() {
+                    if synced.load(Ordering::Acquire) && agent.link().is_some() {
                         agent.cleanup_orphans().await;
                     }
                 }
@@ -528,7 +797,12 @@ impl<R: PodRuntime> Agent<R> {
                 };
                 let Some(frame) = frame else { break };
                 match frame {
-                    Frame::Control(msg) => self.handle(&link, msg).await,
+                    Frame::Control(msg) => {
+                        if matches!(msg, Message::SyncDone) {
+                            synced.store(true, Ordering::Release);
+                        }
+                        self.handle(&link, msg).await;
+                    }
                     Frame::Data { stream, channel, bytes } => self.stream_input(stream, StreamInput::Data(channel, bytes)),
                     Frame::CloseInput { stream } => self.stream_input(stream, StreamInput::Close),
                 }
@@ -537,6 +811,9 @@ impl<R: PodRuntime> Agent<R> {
         }
         .await;
         heartbeat.abort();
+        if let Some(ready) = &self.external_policy_ready {
+            ready.store(false, Ordering::Release);
+        }
         self.link.send_replace(None);
         sweeper.abort();
         writer_task.abort();
@@ -554,22 +831,25 @@ impl<R: PodRuntime> Agent<R> {
 
     async fn handle(self: &Arc<Self>, link: &Arc<Link>, msg: Message) {
         match msg {
-            Message::Welcome { api_host, api_port, cluster_dns, obs, overlay_status, network_policy, pod_events, .. } => {
+            Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, network_policy, pod_events, csi_enabled, .. } => {
+                let dns_host = cluster_dns.then(|| cluster_dns_ip.map(|ip| ip.to_string()).unwrap_or_else(|| api_host.clone()));
                 if let Some(np) = self.netpol.clone() {
                     if !network_policy {
                         np.unsupported();
                     }
-                    // Pods ask the cluster DNS at the API server's address.
                     let agent = self.clone();
-                    let host = api_host.clone();
+                    let host = dns_host.clone().unwrap_or_else(|| api_host.clone());
                     tokio::spawn(async move {
                         let dns = agent.resolve_host(&host).await.and_then(|ip| ip.parse().ok());
                         np.set_dns(dns.into_iter().collect());
                     });
                 }
-                *self.api.lock().unwrap() = Some(ApiEndpoint { host: api_host, port: api_port, cluster_dns });
+                *self.api.lock().unwrap() = Some(ApiEndpoint { host: api_host, port: api_port, dns_host });
                 self.overlay_reports.store(overlay_status, Ordering::Relaxed);
                 self.pod_events.store(pod_events, Ordering::Relaxed);
+                if let Some(csi) = &self.csi {
+                    csi.welcomed(csi_enabled);
+                }
                 self.link.send_replace(Some(link.clone()));
                 obs::configure(self, obs);
             }
@@ -715,7 +995,7 @@ async fn exec_stream<R: PodRuntime>(
     command: Vec<String>,
     stdin: bool,
     tty: bool,
-    mut input: mpsc::UnboundedReceiver<StreamInput>,
+    input: mpsc::UnboundedReceiver<StreamInput>,
 ) {
     let id = match target {
         Ok(id) => id,
@@ -725,11 +1005,21 @@ async fn exec_stream<R: PodRuntime>(
         Ok(s) => s,
         Err(e) => return finish(&link, stream, None, Some(format!("{e:#}"))).await,
     };
+    relay_runtime_stream(&agent, &link, stream, session, input).await;
+}
+
+async fn relay_runtime_stream<R: PodRuntime>(
+    agent: &Agent<R>,
+    link: &Link,
+    stream: u32,
+    session: runtime::ExecSession,
+    mut input: mpsc::UnboundedReceiver<StreamInput>,
+) {
     let exec_id = session.id.clone();
     let mut output = session.output;
     let mut stdin_writer = Some(session.input);
     let mut input_open = true;
-    loop {
+    let error = loop {
         tokio::select! {
             chunk = output.next() => match chunk {
                 Some(Ok((channel, bytes))) => {
@@ -737,7 +1027,8 @@ async fn exec_stream<R: PodRuntime>(
                         return;
                     }
                 }
-                _ => break,
+                Some(Err(error)) => break Some(format!("{error:#}")),
+                None => break None,
             },
             msg = input.recv(), if input_open => match msg {
                 Some(StreamInput::Data(_, bytes)) => {
@@ -758,9 +1049,9 @@ async fn exec_stream<R: PodRuntime>(
                 None => input_open = false,
             },
         }
-    }
+    };
     let code = agent.rt.exec_exit_code(&exec_id).await.ok().flatten();
-    finish(&link, stream, code, None).await;
+    finish(link, stream, code, error).await;
 }
 
 async fn logs_stream<R: PodRuntime>(
@@ -803,6 +1094,13 @@ async fn port_forward_stream<R: PodRuntime>(
     port: u16,
     input: mpsc::UnboundedReceiver<StreamInput>,
 ) {
+    if let Some(sandbox) = sandbox.as_deref() {
+        match agent.rt.forward(sandbox, port).await {
+            Ok(Some(session)) => return relay_runtime_stream(&agent, &link, stream, session, input).await,
+            Ok(None) => {}
+            Err(error) => return finish(&link, stream, None, Some(format!("{error:#}"))).await,
+        }
+    }
     let Some(ip) = ip else {
         return finish(&link, stream, None, Some("pod has no IP address yet".into())).await;
     };
@@ -1055,6 +1353,19 @@ pub async fn node_agent_with(
     network: NodeNetwork,
     grace_period: Option<Duration>,
 ) -> Result<Arc<Agent<NodeRuntime>>> {
+    node_agent_with_integrations(choice, node_name, root_dir, network, grace_period, NodeIntegrationOptions::default()).await
+}
+
+pub async fn node_agent_with_integrations(
+    choice: RuntimeChoice,
+    node_name: Option<String>,
+    root_dir: Option<PathBuf>,
+    network: NodeNetwork,
+    grace_period: Option<Duration>,
+    options: NodeIntegrationOptions,
+) -> Result<Arc<Agent<NodeRuntime>>> {
+    options.validate(choice)?;
+    options.check_node_host(choice)?;
     let root_dir = root_dir.unwrap_or_else(default_root_dir);
     std::fs::create_dir_all(&root_dir).with_context(|| format!("failed to create {}", root_dir.display()))?;
     let use_crun = match choice {
@@ -1062,15 +1373,48 @@ pub async fn node_agent_with(
             crun::available().map_err(|e| anyhow::anyhow!("cannot use the crun runtime: {e}"))?;
             true
         }
-        RuntimeChoice::Docker => false,
+        RuntimeChoice::Docker | RuntimeChoice::Cri => false,
         RuntimeChoice::Auto => crun::available().is_ok(),
     };
+    anyhow::ensure!(!options.enable_csi || use_crun || choice == RuntimeChoice::Cri, "CSI requires the crun or CRI runtime");
+    if !options.enable_csi && root_dir.join("csi-mounts.json").exists() {
+        csi::NodeVolumes::verify_disabled(&root_dir)?;
+    }
+    let node_name = node_name.unwrap_or_else(default_node_name);
+    let node_ip = network.node_ip.clone();
+    let profile = options.network_profile();
+    let runtime_name = if use_crun { "crun" } else if choice == RuntimeChoice::Cri { "cri" } else { "docker" };
+    let runtime_profile = format!("{runtime_name}/{profile}");
+    let profile_path = root_dir.join("runtime-network-profile");
+    match std::fs::read_to_string(&profile_path) {
+        Ok(saved) => anyhow::ensure!(saved == runtime_profile, "node data directory uses {saved}; drain and replace the node data directory before changing runtime or networking"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if options.pod_network != PodNetworkMode::Builtin {
+                anyhow::ensure!(!root_dir.join("crun/sandboxes").exists() && !root_dir.join("pods").exists(), "node data directory already has Pod state; drain and replace the node data directory before changing runtime or networking");
+            }
+        }
+        Err(e) => return Err(e).context("read node runtime and network profile"),
+    }
     // Only crun puts pods on a routed bridge the overlay can carry; Docker
     // pods stay on the node (single-node development, macOS).
-    let wireguard = network.wireguard_port.filter(|_| use_crun);
-    let rt = if use_crun {
+    let wireguard = network.wireguard_port.filter(|_| use_crun && options.pod_network == PodNetworkMode::Builtin);
+    let rt = if choice == RuntimeChoice::Cri {
+        let endpoint = cri_socket_path(options.cri_endpoint.as_deref().context("CRI endpoint is required")?)?;
+        let streaming = options.cri_stream_address.unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 10010)));
+        NodeRuntime::Cri(cri::CriPods::new(endpoint, streaming, &root_dir, node_name.clone(), &network.pod_cidr, node_ip.clone()).await?)
+    } else if use_crun {
         let mtu = if wireguard.is_some() { overlay::MTU } else { 1500 };
-        NodeRuntime::Crun(crun::CrunPods::new(&root_dir, &network.pod_cidr, &network.cluster_cidr, mtu).await?)
+        let cni = if options.pod_network == PodNetworkMode::Cni {
+            let subnet = crun::net::Subnet::parse(&network.pod_cidr)?;
+            let cni = cni::Network::load(options.cni_config.as_deref().context("CNI config is required")?, options.cni_bin_dir.as_deref().context("CNI binaries are required")?, subnet, node_ip.clone()).await?;
+            if options.policy_provider == PolicyProvider::External {
+                cni.validate_kube_router()?;
+            }
+            Some(cni)
+        } else {
+            None
+        };
+        NodeRuntime::Crun(crun::CrunPods::new(&root_dir, &network.pod_cidr, &network.cluster_cidr, mtu, cni).await?)
     } else {
         let docker = runtime::connect_docker()?;
         docker.ping().await.context("failed to ping the Docker daemon")?;
@@ -1086,9 +1430,10 @@ pub async fn node_agent_with(
         },
         None => None,
     };
-    let node_name = node_name.unwrap_or_else(default_node_name);
-    let node_ip = network.node_ip.clone();
     let mut node = describe_node(&rt, &node_name, &node_ip, &network.pod_cidr).await?;
+    if profile != DEFAULT_NETWORK_PROFILE {
+        node["metadata"]["annotations"][ANNOTATION_NETWORK_PROFILE] = json!(profile);
+    }
     // CDI devices need crun, which applies their edits to the OCI spec.
     let devices = if use_crun {
         let dirs = cdi::spec_dirs();
@@ -1120,10 +1465,14 @@ pub async fn node_agent_with(
         cluster_cidr: network.cluster_cidr.clone(),
         service_cidr: crate::kube::join::SERVICE_CIDR.into(),
         servers: Vec::new(),
+        network_profile: (profile != DEFAULT_NETWORK_PROFILE).then_some(profile),
     };
     let _ = std::fs::write(root_dir.join("join.json"), serde_json::to_vec(&saved)?);
+    if !profile_path.exists() {
+        std::fs::write(profile_path, runtime_profile).context("save node runtime and network profile")?;
+    }
     eprintln!("node-agent: running pods with {}", node.pointer("/status/nodeInfo/containerRuntimeVersion").and_then(Value::as_str).unwrap_or("?"));
-    let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices: Arc::new(devices) }, overlay);
+    let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices: Arc::new(devices), enable_csi: options.enable_csi }, overlay);
     agent.proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);
     tokio::spawn(kubelet::serve(agent.clone(), kubelet::PORT));
     Ok(agent)

@@ -1078,3 +1078,108 @@ async fn pod_security_and_untrusted_namespaces() -> Result<()> {
     assert_eq!(status, 403, "{body}");
     Ok(())
 }
+
+#[tokio::test]
+async fn hpa_versions_preserve_resource_metrics_and_behavior() -> Result<()> {
+    let addr = start().await?;
+    let v1 = "/apis/autoscaling/v1/namespaces/default/horizontalpodautoscalers";
+    let v2 = "/apis/autoscaling/v2/namespaces/default/horizontalpodautoscalers";
+    let memory = json!({"type": "Resource", "resource": {"name": "memory", "target": {"type": "AverageValue", "averageValue": "200Mi"}}});
+    let behavior = json!({"scaleDown": {"selectPolicy": "Disabled", "stabilizationWindowSeconds": 120}});
+    let initial = json!({
+        "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": {"name": "api"},
+        "spec": {
+            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+            "maxReplicas": 5, "metrics": [memory], "behavior": behavior,
+        },
+    });
+    let (code, created) = post(&addr, v2, initial.clone()).await?;
+    assert_eq!(code, 201, "{created}");
+    assert_eq!(created["spec"]["minReplicas"], 1);
+    let (code, v1obj) = get(&addr, &format!("{v1}/api")).await?;
+    assert_eq!(code, 200, "{v1obj}");
+    assert_eq!(v1obj["apiVersion"], "autoscaling/v1");
+    assert!(v1obj["spec"]["metrics"].is_null());
+    assert!(v1obj["spec"]["targetCPUUtilizationPercentage"].is_null());
+    let annotation = v1obj["metadata"]["annotations"]["autoscaling.alpha.kubernetes.io/metrics"].as_str().context("v1 metrics annotation")?;
+    let v1metric: Value = serde_json::from_str(annotation)?;
+    assert_eq!(v1metric[0]["resource"]["targetAverageValue"], "200Mi");
+
+    let (code, status) = call(&addr, "PATCH", &format!("{v2}/api/status"), "application/merge-patch+json",
+        r#"{"status":{"currentReplicas":2,"desiredReplicas":3,"conditions":[{"type":"ScalingActive","status":"True","reason":"ValidMetricFound","message":"Resource usage"}]}}"#).await?;
+    assert_eq!(code, 200, "{status}");
+    let (code, updated) = call(&addr, "PATCH", &format!("{v1}/api"), "application/merge-patch+json",
+        r#"{"spec":{"targetCPUUtilizationPercentage":50}}"#).await?;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(updated["status"]["desiredReplicas"], 3);
+    let (code, list) = get(&addr, v2).await?;
+    assert_eq!(code, 200, "{list}");
+    let info = &list["items"][0];
+    assert_eq!(info["spec"]["metrics"][0], memory);
+    assert_eq!(info["spec"]["metrics"][1]["resource"]["target"]["averageUtilization"], 50);
+    assert_eq!(info["spec"]["behavior"], behavior);
+    assert_eq!(info["status"]["conditions"][0]["reason"], "ValidMetricFound");
+    assert_eq!(info["metadata"]["generation"], 2);
+
+    let (code, watch) = get(&addr, &format!("{v1}?watch=true&resourceVersion=0&timeoutSeconds=1")).await?;
+    assert_eq!(code, 200, "{watch}");
+    let event: Value = match watch.as_str() {
+        Some(stream) => serde_json::from_str(stream.lines().next().context("watch event")?)?,
+        None => watch,
+    };
+    assert_eq!(event["object"]["apiVersion"], "autoscaling/v1");
+    assert_eq!(event["object"]["spec"]["targetCPUUtilizationPercentage"], 50);
+
+    let mut invalid = initial;
+    invalid["metadata"]["name"] = json!("invalid");
+    invalid["spec"]["minReplicas"] = json!(0);
+    let (code, response) = post(&addr, v2, invalid).await?;
+    assert_eq!(code, 422, "{response}");
+    assert!(response["message"].as_str().unwrap_or_default().contains("spec.minReplicas"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let state = Arc::new(ApiState::open(None, addr.clone(), false)?);
+    let controllers = tokio::spawn(litek8s::kube::controllers::run(state.clone()));
+    let server = tokio::spawn(serve_listener(state, listener));
+    let deployments = "/apis/apps/v1/namespaces/default/deployments";
+    let hpas = "/apis/autoscaling/v1/namespaces/default/horizontalpodautoscalers";
+    let (code, response) = post(&addr, deployments, json!({
+        "apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"manual"},
+        "spec":{"replicas":1,"selector":{"matchLabels":{"app":"manual"}},"template":{
+            "metadata":{"labels":{"app":"manual"}},"spec":{"containers":[{"name":"app","image":"nginx"}]},
+        }},
+    })).await?;
+    assert_eq!(code, 201, "{response}");
+    let (code, response) = post(&addr, hpas, json!({
+        "apiVersion":"autoscaling/v1","kind":"HorizontalPodAutoscaler","metadata":{"name":"manual"},
+        "spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"Deployment","name":"manual"},"minReplicas":2,"maxReplicas":4},
+    })).await?;
+    assert_eq!(code, 201, "{response}");
+    assert_eq!(response["spec"]["targetCPUUtilizationPercentage"], 80);
+
+    let scale = format!("{deployments}/manual/scale");
+    let (code, updated) = call(&addr, "PATCH", &scale, "application/merge-patch+json", r#"{"spec":{"replicas":3}}"#).await?;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(updated["spec"]["replicas"], 3);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (_, deployment) = get(&addr, &format!("{deployments}/manual")).await?;
+            if deployment["status"]["observedGeneration"].is_number() {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await??;
+    let (_, hpa) = get(&addr, &format!("{hpas}/manual")).await?;
+    assert!(hpa["status"].is_null());
+    assert_eq!(get(&addr, &scale).await?.1["spec"]["replicas"], 3);
+    controllers.abort();
+    server.abort();
+    let _ = tokio::join!(controllers, server);
+    Ok(())
+}

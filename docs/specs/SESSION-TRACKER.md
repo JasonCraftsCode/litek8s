@@ -20,6 +20,7 @@
 | `docs/specs/07-vpc-lite.md` | P2 | Draft | Delimitar el alcance mínimo viable de red privada de servicios |
 | `docs/specs/08-ai-inference-mesh.md` | P3 | Deferred | Reabrir después de multi-VM liviano, scheduler por capacidad y conectividad privada |
 | `docs/specs/09-pod-certificates.md` | P1 | Implementado | `hostPath` type y `mountPropagation` en crun, luego instalar Substrate (`docs/substrate.md`) |
+| [`docs/specs/11-kubernetes-integrations.md`](11-kubernetes-integrations.md) | Por definir | Draft | Medir el perfil actual y probar la selección de backends antes de activar las integraciones |
 
 ## Sesión actual recomendada
 

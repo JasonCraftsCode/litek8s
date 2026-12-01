@@ -261,7 +261,7 @@ pub(crate) fn reconcile_namespace(api: &ApiState, ns: &str) -> Result<Requeue, A
         return Ok(None);
     };
     if util::is_deleting(&namespace) {
-        return Ok(None);
+        return Ok(api.resume_namespace_deletion(namespace)?.then_some(std::time::Duration::from_secs(1)));
     }
     let Some(tls) = api.tls() else {
         return Ok(None);
@@ -308,6 +308,8 @@ pub(crate) fn reconcile_namespace(api: &ApiState, ns: &str) -> Result<Requeue, A
     Ok(None)
 }
 
+pub(crate) const LOCAL_PROVISIONER: &str = "litek8s.dev/local-path";
+
 /// A claim was deleted: delete (or release) the volume that was bound to it.
 pub(crate) fn reclaim_volumes(api: &ApiState, ns: &str, claim: &str) -> Result<Requeue, ApiError> {
     if api.get_object("", "persistentvolumeclaims", ns, claim).is_some() {
@@ -316,6 +318,18 @@ pub(crate) fn reclaim_volumes(api: &ApiState, ns: &str, claim: &str) -> Result<R
     let (pvs, _) = api.store().list("", "persistentvolumes", None);
     for pv in pvs {
         if s(&pv, "/spec/claimRef/namespace") != ns || s(&pv, "/spec/claimRef/name") != claim {
+            continue;
+        }
+        // The CSI volume controller coordinates detach and reclaim with
+        // external sidecars.
+        if pv.pointer("/spec/csi").is_some() {
+            continue;
+        }
+        let provisioner = s(&pv, "/metadata/annotations/pv.kubernetes.io~1provisioned-by");
+        if !provisioner.is_empty() && provisioner != LOCAL_PROVISIONER {
+            continue;
+        }
+        if provisioner.is_empty() && pv.pointer("/spec/local").is_none() && pv.pointer("/spec/hostPath").is_none() {
             continue;
         }
         if s(&pv, "/spec/persistentVolumeReclaimPolicy") == "Delete" {

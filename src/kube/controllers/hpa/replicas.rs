@@ -1,0 +1,483 @@
+//! Resource metrics and scaling behavior for autoscaling/v2.
+
+use std::collections::VecDeque;
+
+use serde_json::{Value, json};
+
+use super::super::util;
+use super::metrics::{PodSamples, Sample};
+use crate::kube::quantity;
+
+const CPU_INITIALIZATION_MS: i64 = 5 * 60 * 1000;
+const CPU_READINESS_DELAY_MS: i64 = 30 * 1000;
+const HISTORY_MS: i64 = 3600 * 1000;
+
+pub(super) struct Recommendation {
+    pub(super) replicas: i64,
+    pub(super) metric: Value,
+}
+
+fn container_specs(pod: &Value) -> impl Iterator<Item = &Value> {
+    let array = |field: &str| pod["spec"][field].as_array().into_iter().flatten();
+    array("containers").chain(array("initContainers").filter(|c| c["restartPolicy"] == "Always"))
+}
+
+fn sample_usable(pod: &Value, sample: &Sample, now: i64, max_age: i64) -> bool {
+    let timestamp = sample.timestamp;
+    let created = util::parse_time(util::s(pod, "/metadata/creationTimestamp"))
+        .map_or(0, |t| t.timestamp_millis());
+    (now - max_age..=now + 5_000).contains(&timestamp)
+        && (1..=max_age).contains(&sample.window)
+        && timestamp.saturating_sub(sample.window) >= created
+}
+
+fn cpu_ready(pod: &Value, sample: &Sample, now: i64) -> bool {
+    let Some(ready) = util::condition(pod, "Ready") else {
+        return false;
+    };
+    let Some(start) =
+        util::parse_time(util::s(pod, "/status/startTime")).map(|t| t.timestamp_millis())
+    else {
+        return false;
+    };
+    let Some(transition) =
+        util::parse_time(util::s(ready, "/lastTransitionTime")).map(|t| t.timestamp_millis())
+    else {
+        return false;
+    };
+    if now - start < CPU_INITIALIZATION_MS {
+        ready["status"] == "True" && sample.timestamp.saturating_sub(sample.window) >= transition
+    } else {
+        ready["status"] == "True" || transition >= start + CPU_READINESS_DELAY_MS
+    }
+}
+
+fn sum_requests<'a>(
+    containers: impl Iterator<Item = &'a Value>,
+    resource: &str,
+    pod: &str,
+) -> Result<f64, String> {
+    let mut total = 0.0;
+    for container in containers {
+        let request = quantity::milli_of(&container["resources"]["requests"][resource])
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                format!(
+                    "missing {resource} request for container {} in Pod {pod}",
+                    container["name"].as_str().unwrap_or_default()
+                )
+            })?;
+        total += request as f64;
+    }
+    Ok(total)
+}
+
+fn tolerance(object: &Value, direction: &str) -> f64 {
+    quantity::milli_of(&object["spec"]["behavior"][direction]["tolerance"])
+        .map_or(0.1, |t| t as f64 / 1000.0)
+}
+
+fn within_tolerance(hpa: &Value, ratio: f64) -> bool {
+    (1.0 - tolerance(hpa, "scaleDown")..=1.0 + tolerance(hpa, "scaleUp")).contains(&ratio)
+}
+
+pub(super) fn recommendation(
+    hpa: &Value,
+    metric: &Value,
+    pods: &[Value],
+    metrics: &PodSamples,
+    current: i64,
+    now: i64,
+    max_age: i64,
+) -> Result<Recommendation, String> {
+    let (key, container) = match metric["type"].as_str() {
+        Some("Resource") => ("resource", None),
+        Some("ContainerResource") => {
+            let name = metric["containerResource"]["container"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .ok_or("ContainerResource metrics require a container name")?;
+            ("containerResource", Some(name))
+        }
+        _ => return Err("the controller supports CPU and memory resource metrics".into()),
+    };
+    let source = &metric[key];
+    let resource = source["name"].as_str().unwrap_or_default();
+    if !matches!(resource, "cpu" | "memory") {
+        return Err("the controller supports CPU and memory resource metrics".into());
+    }
+    let utilization = match source["target"]["type"].as_str() {
+        Some("Utilization") => true,
+        Some("AverageValue") => false,
+        _ => return Err("resource metrics require a Utilization or AverageValue target".into()),
+    };
+    let target = if utilization {
+        source["target"]["averageUtilization"]
+            .as_f64()
+            .filter(|v| *v > 0.0)
+    } else {
+        quantity::milli_of(&source["target"]["averageValue"])
+            .filter(|v| *v > 0)
+            .map(|v| v as f64)
+    }
+    .ok_or_else(|| format!("invalid {resource} target"))?;
+    let mut ready = 0;
+    let mut total_usage = 0.0;
+    let mut total_request = 0.0;
+    let mut missing = Vec::new();
+    let mut unready = Vec::new();
+    for pod in pods.iter().filter(|p| util::is_active(p)) {
+        let name = util::s(pod, "/metadata/name");
+        let containers =
+            || container_specs(pod).filter(|c| container.is_none_or(|n| c["name"] == n));
+        if containers().next().is_none() {
+            return Err(format!(
+                "no eligible containers for {resource} in Pod {name}"
+            ));
+        }
+        let request = if utilization {
+            sum_requests(containers(), resource, name)?
+        } else {
+            1.0
+        };
+        if util::phase(pod) == "Pending" {
+            unready.push(request);
+            continue;
+        }
+        let Some(pod_metrics) = metrics.get(name) else {
+            missing.push(request);
+            continue;
+        };
+        let mut usage = 0.0;
+        let mut present = true;
+        let mut ready_for_cpu = true;
+        for c in containers() {
+            let Some(sample) = c["name"]
+                .as_str()
+                .and_then(|n| pod_metrics.get(n))
+                .filter(|s| sample_usable(pod, s, now, max_age))
+            else {
+                present = false;
+                break;
+            };
+            let measurement = if resource == "cpu" {
+                sample.cpu
+            } else {
+                sample.memory
+            };
+            let Some(measurement) = measurement else {
+                present = false;
+                break;
+            };
+            usage += measurement;
+            ready_for_cpu &= resource != "cpu" || cpu_ready(pod, sample, now);
+        }
+        if !present {
+            missing.push(request);
+        } else if !ready_for_cpu {
+            unready.push(request);
+        } else {
+            ready += 1;
+            total_usage += usage;
+            total_request += request;
+        }
+    }
+    if ready == 0 {
+        return Err(format!("no recent {resource} metrics for eligible Pods"));
+    }
+    let average = total_usage / ready as f64;
+    let shown = if resource == "memory" {
+        crate::obs::resource_metrics::memory_quantity(average / 1000.0)
+    } else {
+        format!("{}m", average.round() as i128)
+    };
+    let mut current_metric = json!({"averageValue": shown});
+    let measure = |usage: f64, request: f64| {
+        if utilization {
+            (usage * 100.0 / request).floor()
+        } else {
+            usage / request
+        }
+    };
+    let measured = measure(total_usage, total_request);
+    if utilization {
+        current_metric["averageUtilization"] = json!(measured as i32);
+    }
+    let ratio = measured / target;
+    let observed = ready + missing.len() as i64 + unready.len() as i64;
+    let desired = if within_tolerance(hpa, ratio) || (ratio < 1.0 && observed < current) {
+        current
+    } else {
+        let mut adjusted_count = ready + missing.len() as i64;
+        total_request += missing.iter().sum::<f64>();
+        if ratio < 1.0 {
+            // Treat a Pod missing data as using at least its full request
+            // when considering downscale. Raw targets use the target value.
+            let fallback = if utilization {
+                target.max(100.0) / 100.0
+            } else {
+                target
+            };
+            total_usage += missing.iter().sum::<f64>() * fallback;
+        } else {
+            // Missing and initializing Pods contribute zero during scale-up.
+            total_request += unready.iter().sum::<f64>();
+            adjusted_count += unready.len() as i64;
+        }
+        let adjusted = measure(total_usage, total_request) / target;
+        let proposed = (adjusted * adjusted_count as f64).ceil() as i64;
+        if within_tolerance(hpa, adjusted)
+            || (ratio < 1.0 && (adjusted >= 1.0 || proposed > current))
+            || (ratio > 1.0 && (adjusted <= 1.0 || proposed < current))
+        {
+            current
+        } else {
+            proposed
+        }
+    };
+    let mut status =
+        json!({"type": metric["type"], key: {"name": resource, "current": current_metric}});
+    if let Some(container) = container {
+        status[key]["container"] = json!(container);
+    }
+    Ok(Recommendation {
+        replicas: desired,
+        metric: status,
+    })
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    recommendations: VecDeque<(i64, i64)>,
+    changes: VecDeque<(i64, i64)>,
+    /// The prior leader's last scale, when its per-policy history is unknown.
+    last_scale_at_start: Option<i64>,
+}
+
+impl History {
+    pub(super) fn start(hpa: &Value, now: i64, current: i64) -> Self {
+        let last_scale_at_start =
+            util::parse_time(util::s(hpa, "/status/lastScaleTime")).map(|t| t.timestamp_millis());
+        Self {
+            recommendations: VecDeque::from([(now, current)]),
+            changes: VecDeque::new(),
+            last_scale_at_start,
+        }
+    }
+
+    pub(super) fn record_scale(&mut self, now: i64, delta: i64) {
+        self.changes.push_back((now, delta));
+    }
+
+    pub(super) fn normalize(
+        &mut self,
+        hpa: &Value,
+        current: i64,
+        desired: i64,
+        now: i64,
+    ) -> (i64, &'static str) {
+        self.recommendations
+            .retain(|(at, _)| *at > now - HISTORY_MS);
+        self.changes.retain(|(at, _)| *at > now - HISTORY_MS);
+        let up = &hpa["spec"]["behavior"]["scaleUp"];
+        let down = &hpa["spec"]["behavior"]["scaleDown"];
+        let up_since = now - up["stabilizationWindowSeconds"].as_i64().unwrap_or(0) * 1000;
+        let down_since = now - down["stabilizationWindowSeconds"].as_i64().unwrap_or(300) * 1000;
+        let mut up_goal = desired;
+        let mut down_goal = desired;
+        for (time, replicas) in &self.recommendations {
+            if *time > up_since {
+                up_goal = up_goal.min(*replicas);
+            }
+            if *time > down_since {
+                down_goal = down_goal.max(*replicas);
+            }
+        }
+        self.recommendations.push_back((now, desired));
+        // Stabilization can slow a change, never reverse it.
+        let stabilized = if desired > current {
+            up_goal.max(current)
+        } else {
+            down_goal.min(current)
+        };
+        let is_up = stabilized > current;
+        let rule = if is_up { up } else { down };
+        let limited = if stabilized == current {
+            current
+        } else {
+            let limit = self.limit(rule, current, is_up, now);
+            if is_up {
+                stabilized.min(limit)
+            } else {
+                stabilized.max(limit)
+            }
+        };
+        let min = hpa["spec"]["minReplicas"].as_i64().unwrap_or(1);
+        let max = hpa["spec"]["maxReplicas"]
+            .as_i64()
+            .unwrap_or(current)
+            .max(min);
+        if limited < min {
+            (min, "TooFewReplicas")
+        } else if limited > max {
+            (max, "TooManyReplicas")
+        } else if stabilized != desired {
+            (
+                limited,
+                if desired > current {
+                    "ScaleUpStabilized"
+                } else {
+                    "ScaleDownStabilized"
+                },
+            )
+        } else if limited != stabilized {
+            (
+                limited,
+                if is_up {
+                    "ScaleUpLimit"
+                } else {
+                    "ScaleDownLimit"
+                },
+            )
+        } else {
+            (limited, "DesiredWithinRange")
+        }
+    }
+
+    fn limit(&self, rule: &Value, current: i64, up: bool, now: i64) -> i64 {
+        if rule["selectPolicy"] == "Disabled" {
+            return current;
+        }
+        let defaults = if up {
+            json!([{"type": "Pods", "value": 4, "periodSeconds": 15}, {"type": "Percent", "value": 100, "periodSeconds": 15}])
+        } else {
+            json!([{"type": "Percent", "value": 100, "periodSeconds": 15}])
+        };
+        let policies = rule["policies"]
+            .as_array()
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| defaults.as_array().unwrap());
+        let limits = policies.iter().map(|p| {
+            let since = now - p["periodSeconds"].as_i64().unwrap_or(15) * 1000;
+            if self.last_scale_at_start.is_some_and(|at| at > since) {
+                return current;
+            }
+            let previous = (current
+                - self
+                    .changes
+                    .iter()
+                    .filter(|(at, _)| *at > since)
+                    .map(|(_, c)| c)
+                    .sum::<i64>())
+            .max(0);
+            let value = p["value"].as_i64().unwrap_or(0);
+            let delta = if p["type"] == "Pods" {
+                value
+            } else {
+                (previous.saturating_mul(value).saturating_add(99)) / 100
+            };
+            if up {
+                previous.saturating_add(delta).max(current)
+            } else {
+                (previous - delta).max(0).min(current)
+            }
+        });
+        let smallest_limit = up == (rule["selectPolicy"] == "Min");
+        if smallest_limit {
+            limits.min()
+        } else {
+            limits.max()
+        }
+        .unwrap_or(current)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn pod(name: &str) -> Value {
+        json!({
+            "metadata": {"name":name},
+            "spec": {"containers": [{"name":"app", "resources":{"requests":{"memory":"100Mi"}}}]},
+            "status": {"phase":"Running"},
+        })
+    }
+
+    fn memory(usage: f64, timestamp: i64) -> BTreeMap<String, Sample> {
+        BTreeMap::from([(
+            "app".into(),
+            Sample {
+                timestamp,
+                window: 10_000,
+                cpu: None,
+                memory: Some(usage * 1024.0 * 1024.0 * 1000.0),
+            },
+        )])
+    }
+
+    #[test]
+    fn missing_or_stale_measurements_prevent_unsafe_downscale() {
+        let metric = json!({"type":"Resource","resource":{"name":"memory","target":{"type":"Utilization","averageUtilization":50}}});
+        let pods = [pod("a"), pod("b")];
+        let now = 100_000;
+        let mut samples = PodSamples::from([
+            ("a".into(), memory(10.0, now)),
+            ("b".into(), memory(10.0, 1)),
+        ]);
+        let hpa = json!({});
+        assert_eq!(
+            recommendation(&hpa, &metric, &pods, &samples, 2, now, 30_000)
+                .unwrap()
+                .replicas,
+            2
+        );
+        samples.insert("b".into(), memory(10.0, now));
+        assert_eq!(
+            recommendation(&hpa, &metric, &pods, &samples, 2, now, 30_000)
+                .unwrap()
+                .replicas,
+            1
+        );
+        samples.remove("b");
+        samples.insert("a".into(), memory(100.0, now));
+        assert_eq!(
+            recommendation(&hpa, &metric, &pods, &samples, 2, now, 30_000)
+                .unwrap()
+                .replicas,
+            2
+        );
+        let mut no_requests = pods;
+        no_requests[1]["spec"]["containers"][0]["resources"].take();
+        assert!(recommendation(&hpa, &metric, &no_requests, &samples, 2, now, 30_000).is_err());
+    }
+
+    #[test]
+    fn history_stabilizes_downward_and_honors_directional_rate_limits() {
+        let hpa = json!({"spec":{"minReplicas":1,"maxReplicas":20,"behavior":{
+            "scaleUp":{"selectPolicy":"Min","policies":[{"type":"Pods","value":2,"periodSeconds":60},{"type":"Percent","value":200,"periodSeconds":60}]},
+            "scaleDown":{"stabilizationWindowSeconds":120},
+        }}});
+        let now = 100_000;
+        let mut history = History::start(&hpa, now, 2);
+        assert_eq!(history.normalize(&hpa, 2, 14, now), (4, "ScaleUpLimit"));
+        history.record_scale(now, 2);
+        assert_eq!(
+            history.normalize(&hpa, 4, 14, now + 15_000),
+            (4, "ScaleUpLimit")
+        );
+        assert_eq!(
+            history.normalize(&hpa, 4, 14, now + 75_000),
+            (6, "ScaleUpLimit")
+        );
+        assert_eq!(
+            history.normalize(&hpa, 4, 1, now + 90_000),
+            (4, "ScaleDownStabilized")
+        );
+        assert_eq!(
+            history.normalize(&hpa, 4, 1, now + 210_000),
+            (1, "DesiredWithinRange")
+        );
+    }
+}

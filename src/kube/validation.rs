@@ -29,6 +29,7 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         ("", "ReplicationController") => pod_template(obj.pointer("/spec/template"), "spec.template", &mut errs),
         ("", "Pod") => pod_spec(obj.get("spec"), "spec", &mut errs),
         ("", "Service") => service(obj, &mut errs),
+        ("autoscaling", "HorizontalPodAutoscaler") => errs.extend(super::controllers::hpa::api::validate(obj)),
         _ => {}
     }
     match (group, kind) {

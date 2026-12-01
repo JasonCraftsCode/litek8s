@@ -11,7 +11,7 @@
 //! (after a grace period, so a laptop that sleeps or a node that restarts
 //! quickly keeps its pods).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -197,7 +197,23 @@ impl AgentHub {
         if authenticated.as_ref().is_some_and(|n| *n != node_name) {
             bail!("agent authenticated as {authenticated:?} but announced node {node_name}");
         }
-        register_node(&api, &node)?;
+        let network_profile = node.pointer("/metadata/annotations").and_then(|a| a.get(super::ANNOTATION_NETWORK_PROFILE)).and_then(Value::as_str).unwrap_or(super::DEFAULT_NETWORK_PROFILE);
+        let expected = api.node_integrations.network_profile();
+        if network_profile != expected {
+            bail!("agent Pod network profile {network_profile} does not match cluster profile {expected}");
+        }
+        if api.integrations().enable_csi && !features.iter().any(|feature| feature == super::csi::FEATURE)
+            && api.get_object(crate::kube::controllers::csi::GROUP, "csinodes", "", &node_name).is_some()
+        {
+            super::csi::server::update_node(&api, &node_name, &[])?;
+        }
+        if expected == super::kube_router::PROFILE {
+            let mut initial = node.clone();
+            set_runtime_unready(&mut initial["status"]);
+            register_node(&api, &initial)?;
+        } else {
+            register_node(&api, &node)?;
+        }
         renew_lease(&api, &node_name);
 
         let (tx, mut rx) = mpsc::channel::<Frame>(1024);
@@ -221,16 +237,19 @@ impl AgentHub {
                 }
             }
         });
+        let dns_ip = api.cluster_dns.get().copied();
         let _ = tx
             .send(Frame::Control(Message::Welcome {
                 node: node_name.clone(),
                 api_host,
                 api_port,
-                cluster_dns: api.cluster_dns.load(std::sync::atomic::Ordering::Relaxed),
+                cluster_dns: dns_ip.is_some(),
+                cluster_dns_ip: dns_ip.filter(|ip| !ip.is_unspecified() && !ip.is_loopback()),
                 obs: api.obs.get().filter(|_| features.iter().any(|f| f == "metrics")).map(|o| o.settings()),
                 overlay_status: features.iter().any(|f| f == super::OVERLAY_STATUS_FEATURE),
                 network_policy: features.iter().any(|f| f == netpol::FEATURE),
                 pod_events: features.iter().any(|f| f == super::protocol::POD_EVENTS_FEATURE),
+                csi_enabled: api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE),
             }))
             .await;
         let policies = features.iter().any(|f| f == netpol::FEATURE);
@@ -252,6 +271,15 @@ impl AgentHub {
                         renew_lease(&api, &node_name);
                         if ensure_ready(&api, &node_name, &status) {
                             let _ = tx.send(Frame::Control(Message::Resync)).await;
+                        }
+                        let _ = tx.send(Frame::Control(Message::HeartbeatAck)).await;
+                    }
+                    Frame::Control(Message::RuntimeHeartbeat { ready }) => {
+                        renew_lease(&api, &node_name);
+                        if ready && ensure_ready(&api, &node_name, &status) {
+                            let _ = tx.send(Frame::Control(Message::Resync)).await;
+                        } else if !ready {
+                            mark_runtime_unready(&api, &node_name);
                         }
                         let _ = tx.send(Frame::Control(Message::HeartbeatAck)).await;
                     }
@@ -401,6 +429,28 @@ fn ensure_ready(api: &ApiState, node: &str, announced: &Value) -> bool {
     util::write_status(api, "", "nodes", &current, status).is_ok()
 }
 
+fn mark_runtime_unready(api: &ApiState, node: &str) {
+    let Some(current) = api.get_object("", "nodes", "", node) else { return };
+    let mut status = current["status"].clone();
+    if set_runtime_unready(&mut status) {
+        let _ = util::write_status(api, "", "nodes", &current, status);
+    }
+}
+
+fn set_runtime_unready(status: &mut Value) -> bool {
+    let Some(ready) = status["conditions"].as_array_mut().and_then(|conditions| conditions.iter_mut().find(|condition| condition["type"] == "Ready")) else { return false };
+    if ready["status"] == "False" && ready["reason"] == "RuntimeNotReady" {
+        return false;
+    }
+    let now = util::rfc3339(util::now());
+    *ready = json!({
+        "type": "Ready", "status": "False", "reason": "RuntimeNotReady",
+        "message": "The selected runtime or Pod network is unavailable",
+        "lastHeartbeatTime": now, "lastTransitionTime": now,
+    });
+    true
+}
+
 /// The overlay as `node` should set it up: every other node (key,
 /// endpoints, CIDR, and the relay to go through when there is no direct
 /// path), and whether `node` relays for others.
@@ -476,6 +526,7 @@ fn pod_fingerprint(pod: &Value) -> Value {
         "deletionTimestamp": pod.pointer("/metadata/deletionTimestamp"),
         "labels": pod.pointer("/metadata/labels"),
         "annotations": pod.pointer("/metadata/annotations"),
+        "csiProtected": crate::kube::controllers::csi::pod_protected(pod),
     })
 }
 
@@ -600,10 +651,13 @@ impl PolicyFeed {
 /// `policies`: the agent enforces NetworkPolicies, send their rules (with
 /// the guards of untrusted pods when `Some(true)`).
 async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, policies: Option<bool>) {
+    let mut sent: HashMap<String, Value> = HashMap::new();
+    let track_services = api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
+    let mut service_names = HashSet::new();
     loop {
         let Ok(sub) = api.store().subscribe(None) else { return };
         let mut live = sub.live;
-        let mut sent: HashMap<String, Value> = HashMap::new();
+        let mut previous_pods = std::mem::take(&mut sent);
         // Pods on this node per namespace, to forward only relevant changes.
         let mut namespaces: HashMap<String, usize> = HashMap::new();
         let mut peers = overlay_peers(&api, &node);
@@ -618,9 +672,17 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
         }
         let (pods, _) = api.store().list("", "pods", None);
         for pod in pods.iter().filter(|p| util::s(p, "/spec/nodeName") == node) {
-            sent.insert(util::uid(pod), pod_fingerprint(pod));
+            let uid = util::uid(pod);
+            previous_pods.remove(&uid);
+            sent.insert(uid, pod_fingerprint(pod));
             *namespaces.entry(util::s(pod, "/metadata/namespace").to_string()).or_default() += 1;
             if tx.send(Frame::Control(Message::PodUpsert { pod: pod.clone() })).await.is_err() {
+                return;
+            }
+        }
+        // A snapshot replacement can skip the individual delete events.
+        for uid in previous_pods.into_keys() {
+            if tx.send(Frame::Control(Message::PodDelete { uid })).await.is_err() {
                 return;
             }
         }
@@ -628,9 +690,21 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
             return;
         }
         let (services, _) = api.store().list("", "services", None);
+        let mut previous_services = std::mem::take(&mut service_names);
         for svc in &services {
             let (ns, name) = util::ns_name(svc);
-            if tx.send(Frame::Control(service_update(&api, &ns, &name))).await.is_err() {
+            let update = service_update(&api, &ns, &name);
+            if track_services {
+                let key = (ns, name);
+                previous_services.remove(&key);
+                service_names.insert(key);
+            }
+            if tx.send(Frame::Control(update)).await.is_err() {
+                return;
+            }
+        }
+        for (namespace, name) in previous_services {
+            if tx.send(Frame::Control(Message::ServiceUpdate { namespace, name, service: None, endpoints: None })).await.is_err() {
                 return;
             }
         }
@@ -653,8 +727,7 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
             };
             let event = match received {
                 Ok(e) => e,
-                Err(RecvError::Lagged(_)) => break,
-                Err(RecvError::Closed) => return,
+                Err(RecvError::Lagged(_) | RecvError::Closed) => break,
             };
             if let Some(p) = policy.as_mut() {
                 p.observe(&event.key.group, &event.key.resource, event.event, &event.object);
@@ -700,7 +773,17 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                         Message::PodUpsert { pod: event.object.clone() }
                     }
                 }
-                ("", "services" | "endpoints") => service_update(&api, &event.key.namespace, &event.key.name),
+                ("", "services" | "endpoints") => {
+                    if track_services && event.key.resource == "services" {
+                        let key = (event.key.namespace.clone(), event.key.name.clone());
+                        if event.event == EventType::Deleted {
+                            service_names.remove(&key);
+                        } else {
+                            service_names.insert(key);
+                        }
+                    }
+                    service_update(&api, &event.key.namespace, &event.key.name)
+                }
                 ("", "nodes") => {
                     let now = overlay_peers(&api, &node);
                     if now == peers {
@@ -801,10 +884,17 @@ async fn handle_message(
         Message::PodStatus { namespace, name, uid, status } => {
             apply_pod_status(api, &namespace, &name, &uid, status);
         }
-        Message::PodTerminated { namespace, name, uid } => api.finish_pod_deletion(&namespace, &name, &uid),
+        Message::PodTerminated { namespace, name, uid, csi_released } => {
+            api.finish_pod_deletion(node, &namespace, &name, &uid, csi_released);
+        }
         Message::Get { id, resource, namespace, name } => {
             let object = lookup(api, node, &resource, &namespace, &name);
             let _ = tx.send(Frame::Control(Message::GetResult { id, object })).await;
+        }
+        Message::CsiNode { drivers } if api.integrations().enable_csi => {
+            if let Err(error) = super::csi::server::update_node(api, node, &drivers) {
+                eprintln!("apiserver: CSI registration on {node}: {error}");
+            }
         }
         Message::StreamDone { stream, exit_code, error } => {
             let sender = streams.lock().unwrap().remove(&stream);
@@ -820,6 +910,7 @@ async fn handle_message(
 /// Objects an agent may read: only what pods need.
 fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &str) -> Option<Value> {
     match resource {
+        "csi-volume-context" if api.integrations().enable_csi => super::csi::server::volume_context(api, node, namespace, name),
         // `name`: a `clusterTrustBundle` projection (JSON).
         "clustertrustbundles" => Some(trust_bundles(api, &serde_json::from_str(name).ok()?)),
         "podcertificaterequests" => {
@@ -836,6 +927,7 @@ fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &st
             api.get_object("", resource, namespace, name)
         }
         "persistentvolumes" => api.get_object("", resource, "", name),
+        "runtimeclasses" => api.get_object("node.k8s.io", resource, "", name),
         // `name` is the service account, or JSON {"sa", "pod", "audience", "expirationSeconds"}.
         "token" => {
             let (sa, pod, aud, exp) = match serde_json::from_str::<Value>(name) {
@@ -1050,6 +1142,9 @@ fn apply_pod_status(api: &ApiState, ns: &str, name: &str, uid: &str, mut status:
 /// (or no policy) keeps the data, as Kubernetes does, so a volume can be
 /// re-created, here or on another node, over the same files.
 fn deletes_volume_data(pv: &Value, node: &str) -> bool {
+    if pv.pointer("/spec/csi").is_some() {
+        return false;
+    }
     let on_node = pv
         .pointer("/spec/nodeAffinity/required/nodeSelectorTerms")
         .is_some_and(|t| t.to_string().contains(&format!("\"{node}\"")));
@@ -1115,6 +1210,32 @@ mod tests {
         let created = api.create_object("", "pods", Some("shop"), p.clone()).unwrap();
         util::write_status(api, "", "pods", &created, p["status"].clone()).unwrap();
         api.get_object("", "pods", "shop", &util::name(&p)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rebuilding_the_store_sends_pod_deletions_to_agents() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        api.create_object("", "namespaces", None, json!({"metadata": {"name": "shop"}})).unwrap();
+        let old_pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
+        let uid = util::uid(&old_pod);
+        let (tx, mut rx) = mpsc::channel(32);
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(frame) = rx.recv().await {
+                if matches!(frame, Frame::Control(Message::SyncDone)) {
+                    break;
+                }
+            }
+            api.store().restore(Vec::new(), api.store().current_rv() + 1);
+            while let Some(frame) = rx.recv().await {
+                if let Frame::Control(Message::PodDelete { uid: deleted }) = frame {
+                    assert_eq!(deleted, uid);
+                    return;
+                }
+            }
+            panic!("feed stopped during resync");
+        }).await.unwrap();
+        feed.abort();
     }
 
     fn set_ip(api: &ApiState, name: &str, ip: &str) {

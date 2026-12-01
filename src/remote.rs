@@ -665,7 +665,7 @@ fn uses_crun(role: Role, args: &[String]) -> bool {
             no_node = true;
         }
     }
-    !(role == Role::Server && no_node) && runtime != Some("docker")
+    !(role == Role::Server && no_node) && !matches!(runtime, Some("docker" | "cri"))
 }
 
 /// What follows `litek8s install` on the remote command line.

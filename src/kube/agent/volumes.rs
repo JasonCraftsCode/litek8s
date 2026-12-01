@@ -28,6 +28,7 @@ pub(crate) enum Prepared {
     /// A runtime volume; `fresh` when just created (needs `chmod 0777`).
     Named { volume: String, fresh: bool, empty_dir: bool },
     HostPath(String),
+    Csi { path: PathBuf, read_only: bool },
 }
 
 pub(crate) fn pv_volume_name(pv: &str) -> String {
@@ -207,9 +208,31 @@ impl<R: PodRuntime> Agent<R> {
                 if pv.is_empty() {
                     return Err(format!("persistentvolumeclaim \"{claim}\" is not bound"));
                 }
-                let pv_obj = self.lookup("persistentvolumes", "", pv).await?;
-                let capacity = pv_obj.as_ref().and_then(|p| p.pointer("/spec/capacity/storage")).and_then(Value::as_str).and_then(crate::kube::quantity::parse_units);
-                let host_path = pv_obj.as_ref().and_then(|p| p.pointer("/spec/hostPath/path")).and_then(Value::as_str);
+                let pv_obj = self.lookup("persistentvolumes", "", pv).await?
+                    .ok_or_else(|| format!("persistentvolume {pv:?} not found"))?;
+                let csi_volume = pv_obj.pointer("/spec/csi").is_some();
+                let claim_ref = &pv_obj["spec"]["claimRef"];
+                let matching = [("/uid", s(&pvc, "/metadata/uid")), ("/namespace", ns), ("/name", claim)]
+                    .into_iter().all(|(field, expected)| {
+                        let recorded = s(claim_ref, field);
+                        recorded == expected || (recorded.is_empty() && !csi_volume)
+                    });
+                if !matching || (csi_volume && s(&pvc, "/status/phase") != "Bound") {
+                    return Err(format!("persistentvolume {pv:?} is not bound to claim {ns}/{claim}"));
+                }
+                let capacity = pv_obj.pointer("/spec/capacity/storage").and_then(Value::as_str).and_then(crate::kube::quantity::parse_units);
+                if csi_volume {
+                    let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
+                    let read_only = volume.pointer("/persistentVolumeClaim/readOnly").and_then(Value::as_bool) == Some(true)
+                        || pv_obj.pointer("/spec/csi/readOnly").and_then(Value::as_bool) == Some(true);
+                    let request = serde_json::json!({"pod": s(pod, "/metadata/name"), "uid": uid, "claim": claim});
+                    let inputs = self.lookup("csi-volume-context", ns, &request.to_string()).await?.ok_or("CSI volume is unavailable for this pod")?;
+                    let path = csi.publish(pod, &pv_obj, &inputs, read_only).await.map_err(|e| e.to_string())?;
+                    self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(), path: path.clone(), capacity: capacity.map(|c| c as u64) });
+                    out.insert(name, Prepared::Csi { path, read_only });
+                    continue;
+                }
+                let host_path = pv_obj.pointer("/spec/hostPath/path").and_then(Value::as_str);
                 let data = host_path.map(std::path::PathBuf::from).or_else(|| self.runtime().volume_path(&pv_volume_name(pv)));
                 if let Some(path) = data {
                     self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(), path, capacity: capacity.map(|c| c as u64) });
@@ -229,7 +252,7 @@ impl<R: PodRuntime> Agent<R> {
             } else if let Some(path) = volume.pointer("/hostPath/path").and_then(Value::as_str) {
                 // Where containers see this host's files (crun): the
                 // kubelet's type checks, and DirectoryOrCreate/FileOrCreate.
-                if self.runtime().scheme() == "crun" {
+                if matches!(self.runtime().scheme(), "crun" | "containerd") {
                     host_path_type(Path::new(path), s(volume, "/hostPath/type"))?;
                 }
                 Prepared::HostPath(path.to_string())

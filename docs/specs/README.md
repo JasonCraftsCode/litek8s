@@ -51,6 +51,10 @@ La idea es que cada sesión futura pueda arrancar desde aquí sin re-descubrir e
 
 10. `10-buildkit-facade.md` — `docker build` con buildx deja la imagen en litek8s: fachada BuildKit sobre el builder clásico.
 
+### Integraciones opcionales de Kubernetes
+
+11. [`11-kubernetes-integrations.md`](11-kubernetes-integrations.md) — etcd, CRI, CNI, CSI, autoescalado y supervisión de despliegues con rollback.
+
 ### P3 — extensiones futuras
 
 8. `08-ai-inference-mesh.md` — diferido hasta tener multi-VM liviano, scheduling por capacidad y conectividad privada.
@@ -104,3 +108,4 @@ Razón:
 - `docs/specs/08-ai-inference-mesh.md`
 - `docs/specs/09-pod-certificates.md`
 - `docs/specs/10-buildkit-facade.md`
+- `docs/specs/11-kubernetes-integrations.md`

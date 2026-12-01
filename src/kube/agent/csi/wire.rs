@@ -1,0 +1,127 @@
+//! Filesystem CSI and kubelet plugin registration messages (CSI v1.11).
+use std::collections::BTreeMap;
+type Strings = BTreeMap<String, String>;
+
+#[derive(Clone, prost::Message)]
+pub(super) struct Empty {}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct PluginInfo {
+    #[prost(string, tag = "1")]
+    pub kind: String,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(string, tag = "3")]
+    pub endpoint: String,
+    #[prost(string, repeated, tag = "4")]
+    pub versions: Vec<String>,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct Registration {
+    #[prost(bool, tag = "1")]
+    pub registered: bool,
+    #[prost(string, tag = "2")]
+    pub error: String,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct DriverInfo {
+    #[prost(string, tag = "1")]
+    pub name: String,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct NodeInfo {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(int64, tag = "2")]
+    pub max_volumes: i64,
+    #[prost(message, optional, tag = "3")]
+    pub topology: Option<Topology>,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct Topology {
+    #[prost(btree_map = "string, string", tag = "1")]
+    pub segments: Strings,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct Capabilities {
+    #[prost(message, repeated, tag = "1")]
+    pub capabilities: Vec<ServiceCapability>,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct ServiceCapability {
+    #[prost(message, optional, tag = "1")]
+    pub rpc: Option<Capability>,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct Capability {
+    #[prost(int32, tag = "1")]
+    pub kind: i32,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct VolumeCapability {
+    #[prost(message, optional, tag = "2")]
+    pub mount: Option<Mount>,
+    #[prost(message, optional, tag = "3")]
+    pub access: Option<Capability>,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct Mount {
+    #[prost(string, tag = "1")]
+    pub fs_type: String,
+    #[prost(string, repeated, tag = "2")]
+    pub flags: Vec<String>,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct Stage {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(btree_map = "string, string", tag = "2")]
+    pub publish_context: Strings,
+    #[prost(string, tag = "3")]
+    pub staging: String,
+    #[prost(message, optional, tag = "4")]
+    pub capability: Option<VolumeCapability>,
+    #[prost(btree_map = "string, string", tag = "5")]
+    pub secrets: Strings,
+    #[prost(btree_map = "string, string", tag = "6")]
+    pub context: Strings,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct Publish {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(btree_map = "string, string", tag = "2")]
+    pub publish_context: Strings,
+    #[prost(string, tag = "3")]
+    pub staging: String,
+    #[prost(string, tag = "4")]
+    pub target: String,
+    #[prost(message, optional, tag = "5")]
+    pub capability: Option<VolumeCapability>,
+    #[prost(bool, tag = "6")]
+    pub read_only: bool,
+    #[prost(btree_map = "string, string", tag = "7")]
+    pub secrets: Strings,
+    #[prost(btree_map = "string, string", tag = "8")]
+    pub context: Strings,
+}
+
+// NodeUnpublishVolume and NodeUnstageVolume have the same wire fields.
+#[derive(Clone, prost::Message)]
+pub(super) struct Unmount {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub path: String,
+}

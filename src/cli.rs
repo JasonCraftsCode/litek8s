@@ -33,6 +33,7 @@ Kubernetes:
   uninstall      Stop and remove the litek8s systemd service and its pods
   cluster        Clusters of machines over SSH from a cluster file (apply, status, delete)
   volume         Move a local volume to another node (its pods stopped, the data copied over SSH)
+  storage        Export and import cluster objects for offline storage migration
 
 Observability (built into the API server):
   logs           Search and follow pod logs, including containers that are gone
@@ -437,8 +438,12 @@ enum Command {
         no_cluster_dns: bool,
         #[arg(long, help = "Extra port on the listen address for pods (kubernetes.default.svc:443); 0 disables it. Default 443, none when this node listens on LoadBalancer ports (an ingress wants 443; pods reach the API through its ClusterIP)")]
         in_cluster_port: Option<u16>,
-        #[arg(long, value_enum, default_value = "auto", help = "Container runtime of the local node: auto (crun on Linux when installed, else Docker), crun or docker")]
+        #[arg(long, value_enum, default_value = "auto", help = "Container runtime of the local node (auto selects crun or Docker)")]
         runtime: crate::kube::agent::RuntimeChoice,
+        #[command(flatten)]
+        node_integrations: crate::kube::agent::NodeIntegrationOptions,
+        #[command(flatten)]
+        integrations: crate::integrations::ServerIntegrations,
         #[arg(long, help = "The local node's address (default: the source address of the default route)")]
         node_ip: Option<std::net::IpAddr>,
         #[arg(long, help = "Address joining nodes reach this server at, for the printed join command (default: --node-ip)")]
@@ -570,8 +575,10 @@ enum Command {
         node_ip: Option<std::net::IpAddr>,
         #[arg(long, help = "Directory for pod files")]
         node_dir: Option<PathBuf>,
-        #[arg(long, value_enum, default_value = "auto", help = "Container runtime: auto (crun on Linux when installed, else Docker), crun or docker")]
+        #[arg(long, value_enum, default_value = "auto", help = "Container runtime (auto selects crun or Docker)")]
         runtime: crate::kube::agent::RuntimeChoice,
+        #[command(flatten)]
+        node_integrations: crate::kube::agent::NodeIntegrationOptions,
         #[arg(long, default_value_t = 51820, help = "UDP port of the WireGuard pod overlay")]
         wireguard_port: u16,
         #[arg(long, help = "Do not join the WireGuard pod overlay")]
@@ -637,6 +644,11 @@ enum Command {
     Server {
         #[command(subcommand)]
         command: ServerCommand,
+    },
+    #[command(about = "Export and import cluster objects for offline storage migration", help_template = HELP_TEMPLATE)]
+    Storage {
+        #[command(subcommand)]
+        command: crate::kube::etcd::migration::Command,
     },
     #[command(
         about = "A TCP load balancer in front of the API servers of an HA control plane",
@@ -738,10 +750,18 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
     let sub = role.subcommand();
     let argv = ["litek8s", sub].into_iter().map(String::from).chain(args.iter().cloned());
     let cli = Cli::try_parse_from(argv).map_err(|e| anyhow!("invalid flags for `litek8s {sub}`:\n{}", e.render()))?;
-    let crun = |r: crate::kube::agent::RuntimeChoice| !matches!(r, crate::kube::agent::RuntimeChoice::Docker);
+    use crate::kube::agent::{PodNetworkMode, RuntimeChoice};
+    let crun = |r| matches!(r, RuntimeChoice::Auto | RuntimeChoice::Crun);
     Ok(match cli.command {
-        Command::Apiserver { listen, data_dir, kubeconfig, no_node, node_name, node_dir, runtime, node_ip, advertise_address, no_wireguard, cluster_init, server, raft_port, .. } => {
+        Command::Apiserver { listen, data_dir, kubeconfig, no_node, node_name, node_dir, runtime, node_ip, advertise_address, no_wireguard, cluster_init, server, raft_port, integrations, node_integrations, .. } => {
             ensure!(data_dir.is_some(), "a server installed as a service needs --data-dir");
+            integrations.validate(data_dir.as_deref(), cluster_init || server.is_some())?;
+            crate::kube::etcd::validate_data_dir(data_dir.as_deref(), &integrations)?;
+            if !no_node {
+                node_integrations.validate(runtime)?;
+            } else {
+                node_integrations.validate_network_profile()?;
+            }
             ServiceArgs {
                 listen: Some(listen),
                 raft_port,
@@ -754,20 +774,25 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
                 node_ip,
                 advertise_address,
                 crun: crun(runtime),
-                wireguard: !no_wireguard,
+                wireguard: !no_wireguard && node_integrations.pod_network == PodNetworkMode::Builtin,
+                node_runtime: (!no_node).then_some((runtime, node_integrations)),
                 join: None,
             }
         }
-        Command::Agent { join, node_name, node_ip, node_dir, runtime, no_wireguard, .. } => ServiceArgs {
-            node_dir,
-            run_node: true,
-            node_name,
-            node_ip,
-            crun: crun(runtime),
-            wireguard: !no_wireguard,
-            join: Some(join),
-            ..Default::default()
-        },
+        Command::Agent { join, node_name, node_ip, node_dir, runtime, no_wireguard, node_integrations, .. } => {
+            node_integrations.validate(runtime)?;
+            ServiceArgs {
+                node_dir,
+                run_node: true,
+                node_name,
+                node_ip,
+                crun: crun(runtime),
+                wireguard: !no_wireguard && node_integrations.pod_network == PodNetworkMode::Builtin,
+                node_runtime: Some((runtime, node_integrations)),
+                join: Some(join),
+                ..Default::default()
+            }
+        }
         _ => bail!("`litek8s install {sub}`: not a service"),
     })
 }
@@ -846,6 +871,8 @@ pub async fn run() -> Result<()> {
             no_cluster_dns,
             in_cluster_port,
             runtime,
+            node_integrations,
+            mut integrations,
             node_ip,
             advertise_address,
             cluster_cidr,
@@ -867,6 +894,14 @@ pub async fn run() -> Result<()> {
             authn,
             obs,
         } => {
+            integrations.enable_csi = node_integrations.enable_csi;
+            integrations.validate(data_dir.as_deref(), cluster_init || server.is_some())?;
+            if !no_node {
+                node_integrations.validate(runtime)?;
+                node_integrations.check_node_host(runtime)?;
+            } else {
+                node_integrations.validate_network_profile()?;
+            }
             crate::registries::init(registry_config.as_deref())?;
             let docker = match &docker_socket {
                 Some(path) => {
@@ -896,6 +931,8 @@ pub async fn run() -> Result<()> {
                 cluster_dns: (!no_cluster_dns).then_some(cluster_dns),
                 in_cluster_port: in_cluster_port_for(in_cluster_port, !disable_loadbalancer_ports),
                 runtime,
+                integrations,
+                node_integrations,
                 node_ip,
                 node_external_ip,
                 loadbalancer_ports: !disable_loadbalancer_ports,
@@ -945,6 +982,7 @@ pub async fn run() -> Result<()> {
             ServerCommand::List { server } => crate::kube::ha::lb::list(&server).await,
             ServerCommand::Remove { name, server, token } => crate::kube::ha::lb::remove(&server, &token, &name).await,
         },
+        Command::Storage { command } => command.run().await,
         Command::Lb { listen, servers, https_check, tcp_check } => {
             use crate::kube::ha::lb::Check;
             let check = if https_check { Check::Https } else if tcp_check { Check::Tcp } else { Check::Http };
@@ -994,7 +1032,9 @@ pub async fn run() -> Result<()> {
             }
         }
         Command::Skill { reference, list, install } => skill(reference, list, install),
-        Command::Agent { join, token, node_name, node_ip, node_dir, runtime, wireguard_port, no_wireguard, node_external_ip, node_grace_period, registry_config, disable_loadbalancer_ports } => {
+        Command::Agent { join, token, node_name, node_ip, node_dir, runtime, node_integrations, wireguard_port, no_wireguard, node_external_ip, node_grace_period, registry_config, disable_loadbalancer_ports } => {
+            node_integrations.validate(runtime)?;
+            node_integrations.check_node_host(runtime)?;
             crate::registries::init(registry_config.as_deref())?;
             let node_name = node_name.unwrap_or_else(crate::kube::agent::default_node_name);
             let node_dir = node_dir.unwrap_or_else(crate::kube::agent::default_root_dir);
@@ -1002,7 +1042,7 @@ pub async fn run() -> Result<()> {
             // Without a saved join the node cannot set up its pod network:
             // wait for the server.
             let joined = loop {
-                match client.join().await {
+                match client.join_with_network(&node_integrations).await {
                     Ok(j) => break j,
                     Err(e) if format!("{e:#}").contains("refused (") => return Err(e),
                     Err(e) => {
@@ -1016,11 +1056,11 @@ pub async fn run() -> Result<()> {
                 pod_cidr: joined.pod_cidr,
                 cluster_cidr: joined.cluster_cidr,
                 node_ip: node_ip.map(|ip| ip.to_string()).unwrap_or_else(crate::kube::agent::local_ip),
-                wireguard_port: (!no_wireguard).then_some(wireguard_port),
+                wireguard_port: (!no_wireguard && node_integrations.pod_network == crate::kube::agent::PodNetworkMode::Builtin).then_some(wireguard_port),
                 external_ip: node_external_ip.map(|ip| ip.to_string()),
                 loadbalancer_ports: !disable_loadbalancer_ports,
             };
-            let agent = crate::kube::agent::node_agent_with(runtime, Some(node_name), Some(node_dir), network, node_grace_period).await?;
+            let agent = crate::kube::agent::node_agent_with_integrations(runtime, Some(node_name), Some(node_dir), network, node_grace_period, node_integrations).await?;
             crate::kube::metrics::spawn_memory_trim();
             crate::kube::agent::run_remote(agent, client).await
         }

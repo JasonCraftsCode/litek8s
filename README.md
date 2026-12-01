@@ -156,6 +156,7 @@ Feedback and issues are very welcome.
 - [Documentation](https://litek8s.dev/docs/): [next to your clusters](https://litek8s.dev/docs/alongside/), [how it works](https://litek8s.dev/docs/#how-it-works),
   [platforms](https://litek8s.dev/docs/platforms/), [multi-node and HA](https://litek8s.dev/docs/multi-node/),
   [CRDs](https://litek8s.dev/docs/crds/)
+- [Opt-in Kubernetes integrations](docs/kubernetes-integrations.md)
 - [Contributing](https://github.com/jairoFernandez/litek8s/blob/main/CONTRIBUTING.md) · [Security](https://github.com/jairoFernandez/litek8s/blob/main/SECURITY.md)
 
 ## History

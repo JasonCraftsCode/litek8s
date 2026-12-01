@@ -125,6 +125,11 @@ pub struct SandboxSpec {
     pub fqdn: Option<String>,
     pub labels: HashMap<String, String>,
     pub host_network: bool,
+    pub host_pid: bool,
+    pub host_ipc: bool,
+    pub share_process_namespace: bool,
+    pub privileged: bool,
+    pub runtime_handler: String,
     /// `name:ip` entries for `/etc/hosts` (`ip` may be `host-gateway`).
     pub extra_hosts: Vec<String>,
     /// (container port, host port, protocol)
@@ -156,10 +161,13 @@ pub struct ContainerSpec {
     pub env: Vec<String>,
     pub working_dir: Option<String>,
     pub user: Option<String>,
+    /// The Pod's primary GID override, even when it keeps the image user.
+    pub run_as_group: Option<i64>,
     pub labels: HashMap<String, String>,
     pub mounts: Vec<MountSpec>,
     pub tty: bool,
     pub stdin: bool,
+    pub stdin_once: bool,
     pub privileged: bool,
     pub cap_add: Vec<String>,
     pub cap_drop: Vec<String>,
@@ -221,6 +229,27 @@ pub struct MachineInfo {
     pub runtime_version: String,
 }
 
+pub(crate) fn linux_machine_info(runtime_version: String) -> MachineInfo {
+    let mem_kb: i64 = std::fs::read_to_string("/proc/meminfo")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:")?.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap_or(0);
+    let os = std::fs::read_to_string("/etc/os-release")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string()))
+        .unwrap_or_else(|| "Linux".into());
+    MachineInfo {
+        cpus: std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1),
+        memory: mem_kb * 1024,
+        arch: super::crun::image::host_platform().0.to_string(),
+        kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string(),
+        os,
+        runtime_version,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ContainerInfo {
     pub running: bool,
@@ -262,6 +291,17 @@ pub trait PodRuntime: Send + Sync + 'static {
         "docker"
     }
     fn machine(&self) -> impl Future<Output = Result<MachineInfo>> + Send;
+    fn validate_pod(&self, _pod: &serde_json::Value) -> Result<()> {
+        Ok(())
+    }
+    fn reports_runtime_health(&self) -> bool {
+        false
+    }
+    fn runtime_health(&self) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+    /// Check the local image store without contacting a registry.
+    fn has_image(&self, image: &str) -> impl Future<Output = Result<bool>> + Send;
     /// `auth`: (user, password) for the image's registry, from the pod's
     /// `imagePullSecrets`.
     fn pull_image(&self, image: &str, always: bool, auth: Option<(String, String)>) -> impl Future<Output = Result<()>> + Send;
@@ -269,6 +309,8 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn remove_volume(&self, name: &str) -> impl Future<Output = Result<()>> + Send;
     /// Volumes with a label: `key`, or `key=value`.
     fn list_volumes(&self, label: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
+    /// Remove runtime-owned files whose Pod UIDs are no longer in use.
+    fn prune_pod_files(&self, _keep: impl Fn(&str) -> bool) {}
     fn run_sandbox(&self, spec: &SandboxSpec) -> impl Future<Output = Result<SandboxInfo>> + Send;
     fn sandbox_ip(&self, id: &str) -> impl Future<Output = Result<Option<String>>> + Send;
     /// Make volume directories the sandbox mounts (targets as in
@@ -285,6 +327,10 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn exec(&self, id: &str, command: Vec<String>, tty: bool, stdin: bool) -> impl Future<Output = Result<ExecSession>> + Send;
     fn exec_exit_code(&self, exec_id: &str) -> impl Future<Output = Result<Option<i64>>> + Send;
     fn resize_exec(&self, exec_id: &str, width: u16, height: u16) -> impl Future<Output = Result<()>> + Send;
+    /// Open a runtime-provided port-forward stream when it has one.
+    fn forward(&self, _sandbox: &str, _port: u16) -> impl Future<Output = Result<Option<ExecSession>>> + Send {
+        async { Ok(None) }
+    }
     fn logs(&self, id: &str, options: LogOptions) -> ByteStream;
     /// (cumulative CPU nanoseconds, memory working set bytes) of a container.
     fn stats(&self, id: &str) -> impl Future<Output = Result<Option<(u64, u64)>>> + Send;
@@ -528,11 +574,28 @@ fn service_chains_setup(chain: &str) -> String {
     )
 }
 
-pub(crate) async fn apply_rules_on_host(rules: &str) -> Result<()> {
+pub(crate) async fn apply_rules_on_host(rules: &str, external_subnet: Option<super::crun::net::Subnet>) -> Result<()> {
     use tokio::process::Command;
     let chain = super::proxy::CHAIN;
-    let setup = service_chains_setup(chain);
-    Command::new("sh").arg("-c").arg(setup).status().await.context("failed to run iptables")?;
+    let mut setup = service_chains_setup(chain);
+    let mut rules = std::borrow::Cow::Borrowed(rules);
+    if let Some(subnet) = external_subnet {
+        // Pods on the same CNI link can reply directly to each other.
+        // Masquerade local Service connections so replies go through conntrack.
+        let hairpin = "LITEK8S-SERVICE-SNAT";
+        setup.push_str(&format!(
+            "; iptables -w -t nat -N {hairpin} 2>/dev/null; \
+             iptables -w -t nat -C POSTROUTING -j {hairpin} 2>/dev/null || iptables -w -t nat -I POSTROUTING 1 -j {hairpin}"
+        ));
+        let (nat, rest) = rules.split_once("COMMIT\n").context("expected the service NAT table")?;
+        let subnet = subnet.cidr();
+        let services = crate::kube::join::SERVICE_CIDR;
+        rules = std::borrow::Cow::Owned(format!(
+            "{nat}:{hairpin} - [0:0]\n-A {hairpin} -s {subnet} -d {subnet} -m conntrack --ctstate DNAT --ctorigdst {services} -j MASQUERADE\nCOMMIT\n{rest}"
+        ));
+    }
+    let status = Command::new("sh").arg("-c").arg(setup).status().await.context("failed to run iptables")?;
+    anyhow::ensure!(status.success(), "failed to set up iptables service chains: {status}");
     let mut child = Command::new("iptables-restore")
         .arg("--noflush")
         .stdin(std::process::Stdio::piped())
@@ -613,6 +676,14 @@ fn log_chunk(out: LogOutput) -> (u8, Bytes) {
 }
 
 impl PodRuntime for DockerPods {
+    async fn has_image(&self, image: &str) -> Result<bool> {
+        match self.docker.inspect_image(image).await {
+            Ok(_) => Ok(true),
+            Err(error) if not_found(&error) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn machine(&self) -> Result<MachineInfo> {
         let info = self.docker.info().await.context("failed to query Docker")?;
         let arch = match info.architecture.as_deref().unwrap_or("") {
@@ -1067,7 +1138,7 @@ impl PodRuntime for DockerPods {
 
     async fn apply_service_rules(&self, rules: &str) -> Result<()> {
         if host_iptables() {
-            return apply_rules_on_host(rules).await;
+            return apply_rules_on_host(rules, None).await;
         }
         // Re-check the PREROUTING/OUTPUT jumps every time: Docker (or its VM)
         // restarting rebuilds those chains without them.
@@ -1160,6 +1231,7 @@ impl PodRuntime for DockerPods {
 pub enum NodeRuntime {
     Docker(DockerPods),
     Crun(super::crun::CrunPods),
+    Cri(super::cri::CriPods),
 }
 
 impl NodeRuntime {
@@ -1168,14 +1240,14 @@ impl NodeRuntime {
     pub(crate) fn image_store(&self) -> Option<std::sync::Arc<super::crun::image::ImageStore>> {
         match self {
             NodeRuntime::Crun(rt) => Some(rt.image_store()),
-            NodeRuntime::Docker(_) => None,
+            NodeRuntime::Docker(_) | NodeRuntime::Cri(_) => None,
         }
     }
 
     pub fn image_staging_dir(&self) -> std::path::PathBuf {
         match self {
             NodeRuntime::Crun(rt) => rt.image_staging_dir(),
-            NodeRuntime::Docker(_) => std::env::temp_dir(),
+            NodeRuntime::Docker(_) | NodeRuntime::Cri(_) => std::env::temp_dir(),
         }
     }
 
@@ -1184,6 +1256,7 @@ impl NodeRuntime {
     pub async fn import_images(&self, archive: std::path::PathBuf) -> Result<Vec<String>> {
         match self {
             NodeRuntime::Crun(rt) => rt.import_images(archive).await,
+            NodeRuntime::Cri(_) => bail!("load CRI images with containerd in its k8s.io namespace or pull them from a registry"),
             NodeRuntime::Docker(rt) => {
                 let body = Bytes::from(tokio::fs::read(&archive).await?);
                 let mut stream = rt.docker.import_image(bollard::image::ImportImageOptions { quiet: true }, body, None);
@@ -1207,6 +1280,7 @@ macro_rules! each {
         match $self {
             NodeRuntime::Docker($rt) => $body,
             NodeRuntime::Crun($rt) => $body,
+            NodeRuntime::Cri($rt) => $body,
         }
     };
 }
@@ -1217,6 +1291,18 @@ impl PodRuntime for NodeRuntime {
     }
     async fn machine(&self) -> Result<MachineInfo> {
         each!(self, rt => rt.machine().await)
+    }
+    fn validate_pod(&self, pod: &serde_json::Value) -> Result<()> {
+        each!(self, rt => rt.validate_pod(pod))
+    }
+    fn reports_runtime_health(&self) -> bool {
+        each!(self, rt => rt.reports_runtime_health())
+    }
+    async fn runtime_health(&self) -> Result<()> {
+        each!(self, rt => rt.runtime_health().await)
+    }
+    async fn has_image(&self, image: &str) -> Result<bool> {
+        each!(self, rt => rt.has_image(image).await)
     }
     async fn pull_image(&self, image: &str, always: bool, auth: Option<(String, String)>) -> Result<()> {
         each!(self, rt => rt.pull_image(image, always, auth).await)
@@ -1229,6 +1315,9 @@ impl PodRuntime for NodeRuntime {
     }
     async fn list_volumes(&self, label: &str) -> Result<Vec<String>> {
         each!(self, rt => rt.list_volumes(label).await)
+    }
+    fn prune_pod_files(&self, keep: impl Fn(&str) -> bool) {
+        each!(self, rt => rt.prune_pod_files(keep))
     }
     async fn run_sandbox(&self, spec: &SandboxSpec) -> Result<SandboxInfo> {
         each!(self, rt => rt.run_sandbox(spec).await)
@@ -1262,6 +1351,9 @@ impl PodRuntime for NodeRuntime {
     }
     async fn resize_exec(&self, exec_id: &str, width: u16, height: u16) -> Result<()> {
         each!(self, rt => rt.resize_exec(exec_id, width, height).await)
+    }
+    async fn forward(&self, sandbox: &str, port: u16) -> Result<Option<ExecSession>> {
+        each!(self, rt => rt.forward(sandbox, port).await)
     }
     fn logs(&self, id: &str, options: LogOptions) -> ByteStream {
         each!(self, rt => rt.logs(id, options))

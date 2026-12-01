@@ -830,6 +830,8 @@ fn call(target: Option<&Expr>, name: &str, args: &[Expr], env: &Env, scope: &mut
             "contains" | "lowerAscii" | "upperAscii" | "trim" | "replace" | "split" | "substring" | "indexOf" | "lastIndexOf" => env.charge(t)?,
             _ => {}
         }
+    } else if matches!(name, "quantity" | "isQuantity") && let Some(arg) = args.first() {
+        env.charge(traversal(arg))?;
     }
     call_values(recv, name, &args)
 }

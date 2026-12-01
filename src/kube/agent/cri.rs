@@ -1,0 +1,1595 @@
+//! CRI v1 runtime with containerd-owned Pod sandboxes and CNI.
+
+mod logs;
+mod streaming;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::stream::{self, BoxStream, StreamExt};
+use hyper::body::Bytes;
+use prost::Message;
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use super::crun::{image, net::Subnet, sys};
+use super::runtime::{
+    self, ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_ATTEMPT, LABEL_CONTAINER,
+    LABEL_HASH, LABEL_NODE, LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LABEL_ROLE,
+    LABEL_TMPFS, LogOptions, MachineInfo, MountSource, MountSpec, PodRuntime, Propagation,
+    RuntimeContainer, SandboxInfo, SandboxSpec,
+};
+use crate::kube::grpc::{GrpcClient, GrpcStatus};
+
+#[allow(dead_code)]
+// The generated names and comments come from Kubernetes' versioned CRI
+// schema. Keep its prose and enum spellings intact.
+#[allow(
+    clippy::doc_lazy_continuation,
+    clippy::doc_overindented_list_items,
+    clippy::enum_variant_names
+)]
+mod api {
+    include!(concat!(env!("OUT_DIR"), "/runtime.v1.rs"));
+}
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+const PULL_TIMEOUT: Duration = Duration::from_secs(180);
+const OWNER: &str = "litek8s.cri.owner";
+const LOG_PATH: &str = "litek8s.cri.log-path";
+
+#[derive(Clone)]
+pub struct CriPods {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    client: GrpcClient,
+    root: PathBuf,
+    log_archive: PathBuf,
+    node: String,
+    owner: String,
+    subnet: Subnet,
+    node_ip: String,
+    cgroup_parent: &'static str,
+    version: String,
+    streams: streaming::Streams,
+    known: Mutex<HashMap<String, RuntimeContainer>>,
+}
+
+impl CriPods {
+    pub async fn new(
+        endpoint: PathBuf,
+        stream_address: std::net::SocketAddr,
+        root: &Path,
+        node: String,
+        pod_cidr: &str,
+        node_ip: String,
+    ) -> Result<Self> {
+        use std::io::Write;
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+        ensure!(
+            cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0,
+            "CRI requires privileged Linux"
+        );
+        ensure!(
+            Path::new("/sys/fs/cgroup/cgroup.controllers").is_file(),
+            "CRI requires cgroup v2"
+        );
+        ensure!(
+            std::fs::metadata(&endpoint)
+                .with_context(|| format!("open CRI socket {}", endpoint.display()))?
+                .file_type()
+                .is_socket(),
+            "CRI endpoint is not a Unix socket"
+        );
+        let client = GrpcClient::unix(endpoint);
+        let version: api::VersionResponse = runtime_rpc(
+            &client,
+            "Version",
+            api::VersionRequest {
+                version: "0.1.0".into(),
+            },
+            RPC_TIMEOUT,
+        )
+        .await?;
+        ensure!(
+            version.runtime_api_version == "v1",
+            "CRI endpoint must support runtime API v1"
+        );
+        ensure!(
+            version.runtime_name == "containerd"
+                && version
+                    .runtime_version
+                    .trim_start_matches('v')
+                    .starts_with("2."),
+            "CRI currently requires containerd 2.x"
+        );
+        let config: api::RuntimeConfigResponse = runtime_rpc(
+            &client,
+            "RuntimeConfig",
+            api::RuntimeConfigRequest {},
+            RPC_TIMEOUT,
+        )
+        .await?;
+        let driver = config
+            .linux
+            .context("CRI did not report a Linux cgroup driver")?
+            .cgroup_driver;
+        let cgroup_parent = match api::CgroupDriver::try_from(driver)? {
+            api::CgroupDriver::Systemd => "/litek8s.slice",
+            api::CgroupDriver::Cgroupfs => "/litek8s-cri",
+        };
+        let log_archive = root.join("logs");
+        let root = root.join("cri");
+        for name in ["sandboxes", "volumes", "logs"] {
+            std::fs::create_dir_all(root.join(name))?;
+        }
+        let root = root.canonicalize()?;
+        let owner_path = root.join("owner");
+        let owner = match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&owner_path)
+        {
+            Ok(mut file) => {
+                let owner = image::random_hex(16);
+                file.write_all(owner.as_bytes())?;
+                file.sync_all()?;
+                owner
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::read_to_string(owner_path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            owner.len() == 32 && owner.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid CRI node identity file"
+        );
+        let pods = Self {
+            inner: Arc::new(Inner {
+                client,
+                root,
+                log_archive,
+                node,
+                owner,
+                subnet: Subnet::parse(pod_cidr)?,
+                node_ip,
+                cgroup_parent,
+                version: version.runtime_version,
+                streams: streaming::Streams::new(stream_address),
+                known: Default::default(),
+            }),
+        };
+        pods.runtime_health().await?;
+        Ok(pods)
+    }
+
+    async fn runtime<Req: Message, Resp: Message + Default>(
+        &self,
+        method: &str,
+        request: Req,
+        timeout: Duration,
+    ) -> Result<Resp> {
+        runtime_rpc(&self.inner.client, method, request, timeout).await
+    }
+
+    async fn image<Req: Message, Resp: Message + Default>(
+        &self,
+        method: &str,
+        request: Req,
+        timeout: Duration,
+    ) -> Result<Resp> {
+        rpc(&self.inner.client, "ImageService", method, request, timeout).await
+    }
+
+    fn selector(&self) -> HashMap<String, String> {
+        HashMap::from([
+            (LABEL_NODE.into(), self.inner.node.clone()),
+            (OWNER.into(), self.inner.owner.clone()),
+        ])
+    }
+
+    fn owns(&self, labels: &HashMap<String, String>) -> bool {
+        labels.get(OWNER) == Some(&self.inner.owner)
+            && labels.get(LABEL_NODE) == Some(&self.inner.node)
+            && labels.contains_key(LABEL_POD_UID)
+    }
+
+    async fn sandboxes(
+        &self,
+        label_selector: HashMap<String, String>,
+    ) -> Result<Vec<api::PodSandbox>> {
+        let response: api::ListPodSandboxResponse = self
+            .runtime(
+                "ListPodSandbox",
+                api::ListPodSandboxRequest {
+                    filter: Some(api::PodSandboxFilter {
+                        label_selector,
+                        ..Default::default()
+                    }),
+                },
+                RPC_TIMEOUT,
+            )
+            .await?;
+        Ok(response
+            .items
+            .into_iter()
+            .filter(|item| self.owns(&item.labels))
+            .collect())
+    }
+
+    async fn containers(&self, filter: api::ContainerFilter) -> Result<Vec<api::Container>> {
+        let response: api::ListContainersResponse = self
+            .runtime(
+                "ListContainers",
+                api::ListContainersRequest {
+                    filter: Some(filter),
+                },
+                RPC_TIMEOUT,
+            )
+            .await?;
+        Ok(response
+            .containers
+            .into_iter()
+            .filter(|item| self.owns(&item.labels))
+            .collect())
+    }
+
+    async fn sandbox_status(&self, id: &str) -> Result<Option<api::PodSandboxStatus>> {
+        let response: Option<api::PodSandboxStatusResponse> = not_found(
+            self.runtime(
+                "PodSandboxStatus",
+                api::PodSandboxStatusRequest {
+                    pod_sandbox_id: id.into(),
+                    verbose: false,
+                },
+                RPC_TIMEOUT,
+            )
+            .await,
+        )?;
+        Ok(response
+            .and_then(|response| response.status)
+            .filter(|status| self.owns(&status.labels)))
+    }
+
+    async fn container_status(&self, id: &str) -> Result<Option<api::ContainerStatus>> {
+        let response: Option<api::ContainerStatusResponse> = not_found(
+            self.runtime(
+                "ContainerStatus",
+                api::ContainerStatusRequest {
+                    container_id: id.into(),
+                    verbose: false,
+                },
+                RPC_TIMEOUT,
+            )
+            .await,
+        )?;
+        Ok(response
+            .and_then(|response| response.status)
+            .filter(|status| self.owns(&status.labels)))
+    }
+
+    fn remember(&self, item: RuntimeContainer) {
+        self.inner
+            .known
+            .lock()
+            .unwrap()
+            .insert(item.id.clone(), item);
+    }
+
+    fn volume_dir(&self, name: &str) -> Result<PathBuf> {
+        Ok(self.inner.root.join("volumes").join(component(name)?))
+    }
+
+    fn sandbox_dir(&self, uid: &str) -> Result<PathBuf> {
+        Ok(self.inner.root.join("sandboxes").join(component(uid)?))
+    }
+
+    fn sandbox_ip_status(&self, status: &api::PodSandboxStatus) -> Result<Option<String>> {
+        if status
+            .linux
+            .as_ref()
+            .and_then(|l| l.namespaces.as_ref())
+            .and_then(|n| n.options.as_ref())
+            .is_some_and(|o| o.network() == api::NamespaceMode::Node)
+        {
+            return Ok(None);
+        }
+        let Some(network) = &status.network else {
+            return Ok(None);
+        };
+        if network.ip.is_empty() {
+            return Ok(None);
+        }
+        let address = network
+            .ip
+            .parse::<std::net::Ipv4Addr>()
+            .context("CRI sandbox has a non-IPv4 Pod IP")?;
+        ensure!(
+            self.inner.subnet.contains(address),
+            "CRI assigned Pod IP {address} outside the node Pod CIDR"
+        );
+        ensure!(
+            network.additional_ips.is_empty(),
+            "dual stack is unsupported by the CRI network profile"
+        );
+        Ok(Some(network.ip.clone()))
+    }
+
+    async fn image_status(&self, image: &str) -> Result<Option<api::Image>> {
+        let response: api::ImageStatusResponse = self
+            .image(
+                "ImageStatus",
+                api::ImageStatusRequest {
+                    image: Some(image_spec(image)),
+                    verbose: false,
+                },
+                RPC_TIMEOUT,
+            )
+            .await?;
+        Ok(response.image)
+    }
+
+    async fn load_sandbox_config(
+        &self,
+        sandbox: &str,
+    ) -> Result<(api::PodSandboxConfig, api::PodSandboxStatus)> {
+        let status = self
+            .sandbox_status(sandbox)
+            .await?
+            .context("CRI sandbox does not exist")?;
+        ensure!(
+            status.state() == api::PodSandboxState::SandboxReady,
+            "CRI sandbox is not ready"
+        );
+        let uid = status
+            .labels
+            .get(LABEL_POD_UID)
+            .context("CRI sandbox has no pod UID")?;
+        let config = std::fs::read(self.sandbox_dir(uid)?.join("config.pb"))
+            .context("read saved CRI sandbox config")?;
+        Ok((api::PodSandboxConfig::decode(config.as_slice())?, status))
+    }
+
+    async fn stop_sandbox(&self, id: &str) -> Result<()> {
+        let _: api::StopPodSandboxResponse = self
+            .runtime(
+                "StopPodSandbox",
+                api::StopPodSandboxRequest {
+                    pod_sandbox_id: id.into(),
+                },
+                START_TIMEOUT,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn remove_sandbox(&self, id: &str) -> Result<()> {
+        self.stop_sandbox(id).await?;
+        let _: api::RemovePodSandboxResponse = self
+            .runtime(
+                "RemovePodSandbox",
+                api::RemovePodSandboxRequest {
+                    pod_sandbox_id: id.into(),
+                },
+                START_TIMEOUT,
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn mount(&self, mount: &MountSpec) -> Result<api::Mount> {
+        let host_path = match &mount.source {
+            MountSource::Bind(path) => {
+                ensure!(
+                    Path::new(path).is_absolute(),
+                    "CRI mounts need an absolute host path"
+                );
+                path.clone()
+            }
+            MountSource::Volume { name, subpath } => {
+                let path = self.volume_dir(name)?.canonicalize()?;
+                checked_subpath(&path, subpath.as_deref().unwrap_or_default())?
+                    .to_string_lossy()
+                    .into_owned()
+            }
+            MountSource::Tmpfs => {
+                bail!("inline CRI tmpfs mounts are unsupported; use memory-backed emptyDir")
+            }
+        };
+        let propagation = match mount.propagation {
+            Propagation::Private => api::MountPropagation::PropagationPrivate,
+            Propagation::HostToContainer => api::MountPropagation::PropagationHostToContainer,
+            Propagation::Bidirectional => api::MountPropagation::PropagationBidirectional,
+        };
+        Ok(api::Mount {
+            container_path: mount.target.clone(),
+            host_path,
+            readonly: mount.read_only,
+            propagation: propagation as i32,
+            ..Default::default()
+        })
+    }
+
+    fn known_role(&self, id: &str) -> Option<bool> {
+        self.inner.known.lock().unwrap().get(id).map(|item| {
+            item.labels
+                .get(LABEL_ROLE)
+                .is_some_and(|role| role == "sandbox")
+        })
+    }
+
+    async fn owned_sandbox(&self, id: &str) -> Result<Option<bool>> {
+        if let Some(sandbox) = self.known_role(id) {
+            return Ok(Some(sandbox));
+        }
+        if self.container_status(id).await?.is_some() {
+            return Ok(Some(false));
+        }
+        Ok(self.sandbox_status(id).await?.map(|_| true))
+    }
+}
+
+async fn runtime_rpc<Req: Message, Resp: Message + Default>(
+    client: &GrpcClient,
+    method: &str,
+    request: Req,
+    timeout: Duration,
+) -> Result<Resp> {
+    rpc(client, "RuntimeService", method, request, timeout).await
+}
+
+async fn rpc<Req: Message, Resp: Message + Default>(
+    client: &GrpcClient,
+    service: &str,
+    method: &str,
+    request: Req,
+    timeout: Duration,
+) -> Result<Resp> {
+    let payload = client
+        .unary(
+            &format!("/runtime.v1.{service}/{method}"),
+            request.encode_to_vec(),
+            timeout,
+        )
+        .await
+        .with_context(|| format!("CRI {method}"))?;
+    Resp::decode(payload).with_context(|| format!("decode CRI {method} response"))
+}
+
+fn not_found<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e)
+            if e.downcast_ref::<GrpcStatus>()
+                .is_some_and(|status| status.code == 5) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn image_spec(image: &str) -> api::ImageSpec {
+    api::ImageSpec {
+        image: image.into(),
+        user_specified_image: image.into(),
+        ..Default::default()
+    }
+}
+
+fn component(name: &str) -> Result<&str> {
+    ensure!(
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && !matches!(name, "." | ".."),
+        "invalid CRI state path component"
+    );
+    Ok(name)
+}
+
+fn checked_subpath(base: &Path, sub: &str) -> Result<PathBuf> {
+    let mut path = base.to_path_buf();
+    for item in Path::new(sub).components() {
+        let Component::Normal(item) = item else {
+            bail!("invalid CRI volume subpath")
+        };
+        path.push(item);
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "CRI volume subpath traverses a symlink"
+            );
+        }
+    }
+    Ok(path)
+}
+
+fn timestamp(nanos: i64) -> Option<String> {
+    (nanos > 0).then(|| {
+        chrono::DateTime::from_timestamp_nanos(nanos)
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+    })
+}
+
+fn namespace_options(spec: &SandboxSpec) -> api::NamespaceOption {
+    use api::NamespaceMode::{Container, Node, Pod};
+    api::NamespaceOption {
+        network: if spec.host_network { Node } else { Pod } as i32,
+        ipc: if spec.host_ipc { Node } else { Pod } as i32,
+        pid: if spec.host_pid {
+            Node
+        } else if spec.share_process_namespace {
+            Pod
+        } else {
+            Container
+        } as i32,
+        ..Default::default()
+    }
+}
+
+fn profile(
+    kind: api::security_profile::ProfileType,
+    localhost_ref: String,
+) -> api::SecurityProfile {
+    api::SecurityProfile {
+        profile_type: kind as i32,
+        localhost_ref,
+    }
+}
+
+impl PodRuntime for CriPods {
+    fn scheme(&self) -> &'static str {
+        "containerd"
+    }
+
+    async fn machine(&self) -> Result<MachineInfo> {
+        Ok(runtime::linux_machine_info(format!(
+            "containerd://{}",
+            self.inner.version
+        )))
+    }
+
+    fn reports_runtime_health(&self) -> bool {
+        true
+    }
+
+    async fn runtime_health(&self) -> Result<()> {
+        let response: api::StatusResponse = self
+            .runtime("Status", api::StatusRequest { verbose: false }, RPC_TIMEOUT)
+            .await?;
+        let status = response
+            .status
+            .context("CRI did not report runtime conditions")?;
+        for required in ["RuntimeReady", "NetworkReady"] {
+            ensure!(
+                status
+                    .conditions
+                    .iter()
+                    .any(|condition| condition.r#type == required && condition.status),
+                "CRI {required} is false"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_pod(&self, pod: &Value) -> Result<()> {
+        ensure!(
+            pod.pointer("/spec/hostUsers").and_then(Value::as_bool) != Some(false),
+            "CRI user namespace mappings are unsupported"
+        );
+        let untrusted = pod
+            .pointer("/metadata/annotations")
+            .and_then(|a| a.get(crate::kube::podsecurity::ISOLATION))
+            .and_then(Value::as_str);
+        ensure!(
+            untrusted != Some(crate::kube::podsecurity::UNTRUSTED),
+            "CRI cannot enforce litek8s' untrusted namespace seccomp profile"
+        );
+        let mut contexts = vec![pod.pointer("/spec/securityContext").unwrap_or(&Value::Null)];
+        for field in ["containers", "initContainers", "ephemeralContainers"] {
+            if let Some(containers) = pod["spec"][field].as_array() {
+                for container in containers {
+                    contexts.push(&container["securityContext"]);
+                    ensure!(
+                        container.get("targetContainerName").is_none(),
+                        "CRI ephemeral containers with a target PID namespace are unsupported"
+                    );
+                }
+            }
+        }
+        for security in contexts {
+            ensure!(
+                security.get("seLinuxOptions").is_none(),
+                "CRI SELinux options are unsupported"
+            );
+            ensure!(
+                security
+                    .get("procMount")
+                    .and_then(Value::as_str)
+                    .is_none_or(|mode| mode == "Default"),
+                "CRI custom procMount is unsupported"
+            );
+            ensure!(
+                security
+                    .pointer("/seccompProfile/type")
+                    .and_then(Value::as_str)
+                    != Some("Localhost"),
+                "CRI Localhost seccomp profiles are unsupported"
+            );
+            ensure!(
+                security
+                    .get("supplementalGroupsPolicy")
+                    .and_then(Value::as_str)
+                    != Some("Strict"),
+                "CRI Strict supplementalGroupsPolicy is unsupported"
+            );
+            ensure!(
+                security.get("windowsOptions").is_none(),
+                "Windows Pods are unsupported"
+            );
+        }
+        if let Some(annotations) = pod
+            .pointer("/metadata/annotations")
+            .and_then(Value::as_object)
+        {
+            ensure!(
+                !annotations.contains_key(crate::kube::podsecurity::PIDS_LIMIT),
+                "CRI does not enforce litek8s' PIDs limit annotation"
+            );
+            ensure!(
+                !annotations
+                    .keys()
+                    .any(|key| key.starts_with("container.apparmor.security.beta.kubernetes.io/")),
+                "CRI requires the securityContext.appArmorProfile field"
+            );
+        }
+        Ok(())
+    }
+
+    async fn has_image(&self, image: &str) -> Result<bool> {
+        Ok(self.image_status(image).await?.is_some())
+    }
+
+    async fn pull_image(
+        &self,
+        image: &str,
+        always: bool,
+        auth: Option<(String, String)>,
+    ) -> Result<()> {
+        if !always && self.has_image(image).await? {
+            return Ok(());
+        }
+        let has_auth = auth.is_some();
+        let response: Result<api::PullImageResponse> = self
+            .image(
+                "PullImage",
+                api::PullImageRequest {
+                    image: Some(image_spec(image)),
+                    auth: auth.map(|(username, password)| api::AuthConfig {
+                        username,
+                        password,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                PULL_TIMEOUT,
+            )
+            .await;
+        // Runtime errors may include URLs or registry-supplied messages that
+        // need not be safe to report through Pod status or Events.
+        if has_auth && response.is_err() {
+            bail!("authenticated CRI image pull failed");
+        }
+        response.map(|_| ())
+    }
+
+    async fn ensure_volume(&self, name: &str, labels: HashMap<String, String>) -> Result<bool> {
+        let dir = self.volume_dir(name)?;
+        let fresh = match std::fs::create_dir(&dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => false,
+            Err(e) => return Err(e.into()),
+        };
+        let metadata = self
+            .inner
+            .root
+            .join("volumes")
+            .join(format!("{name}.labels"));
+        if fresh || !metadata.exists() {
+            write_atomic(&metadata, &serde_json::to_vec(&labels)?)?;
+        }
+        if labels.get(LABEL_TMPFS).is_some_and(|value| value == "true")
+            && !sys::is_mount_point(&dir)
+        {
+            sys::mount_tmpfs_volume(&dir)?;
+        }
+        Ok(fresh)
+    }
+
+    async fn remove_volume(&self, name: &str) -> Result<()> {
+        let dir = self.volume_dir(name)?;
+        if sys::is_mount_point(&dir) {
+            sys::unmount(&dir);
+        }
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        let _ = std::fs::remove_file(
+            self.inner
+                .root
+                .join("volumes")
+                .join(format!("{name}.labels")),
+        );
+        Ok(())
+    }
+
+    async fn list_volumes(&self, label: &str) -> Result<Vec<String>> {
+        let (key, value) = label
+            .split_once('=')
+            .map_or((label, None), |(k, v)| (k, Some(v)));
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(self.inner.root.join("volumes"))?.flatten() {
+            let Some(name) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".labels"))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let labels: HashMap<String, String> = match std::fs::read(entry.path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            {
+                Some(labels) => labels,
+                None => continue,
+            };
+            if labels
+                .get(key)
+                .is_some_and(|actual| value.is_none_or(|v| v == actual))
+                && self.volume_dir(&name)?.is_dir()
+            {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
+    async fn run_sandbox(&self, spec: &SandboxSpec) -> Result<SandboxInfo> {
+        let mut labels = spec.labels.clone();
+        labels.extend(self.selector());
+        let uid = labels
+            .get(LABEL_POD_UID)
+            .context("CRI sandbox requires a Pod UID")?
+            .clone();
+        let dir = self.sandbox_dir(&uid)?;
+        std::fs::create_dir_all(&dir)?;
+        let config_path = dir.join("config.pb");
+        let mut selector = self.selector();
+        selector.insert(LABEL_POD_UID.into(), uid.clone());
+        let mut attempt = 0;
+        for existing in self.sandboxes(selector).await? {
+            attempt = attempt.max(
+                existing
+                    .metadata
+                    .as_ref()
+                    .map_or(0, |metadata| metadata.attempt.saturating_add(1)),
+            );
+            if existing.state() == api::PodSandboxState::SandboxReady && config_path.exists() {
+                let ip = self.sandbox_ip(&existing.id).await?;
+                if spec.host_network || ip.is_some() {
+                    self.remember(RuntimeContainer {
+                        id: existing.id.clone(),
+                        labels: existing.labels,
+                        running: true,
+                    });
+                    return Ok(SandboxInfo {
+                        id: existing.id,
+                        ip,
+                    });
+                }
+            }
+            self.remove_sandbox(&existing.id).await?;
+        }
+        let log_directory = self.inner.root.join("logs").join(component(&uid)?);
+        std::fs::create_dir_all(&log_directory)?;
+        let port_mappings = spec
+            .host_ports
+            .iter()
+            .enumerate()
+            .map(|(index, (container, host, protocol))| {
+                let protocol = match protocol.to_ascii_lowercase().as_str() {
+                    "tcp" => api::Protocol::Tcp,
+                    "udp" => api::Protocol::Udp,
+                    "sctp" => api::Protocol::Sctp,
+                    _ => bail!("unsupported CRI host port protocol"),
+                };
+                Ok(api::PortMapping {
+                    protocol: protocol as i32,
+                    container_port: i32::from(*container),
+                    host_port: i32::from(*host),
+                    host_ip: spec.host_port_ips.get(index).cloned().unwrap_or_default(),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let config = api::PodSandboxConfig {
+            metadata: Some(api::PodSandboxMetadata {
+                name: labels.get(LABEL_POD_NAME).cloned().unwrap_or_default(),
+                namespace: labels.get(LABEL_POD_NAMESPACE).cloned().unwrap_or_default(),
+                uid: uid.clone(),
+                attempt,
+            }),
+            hostname: if spec.host_network {
+                String::new()
+            } else {
+                spec.hostname.clone()
+            },
+            log_directory: log_directory.to_string_lossy().into_owned(),
+            dns_config: Some(api::DnsConfig {
+                servers: spec.dns_servers.clone(),
+                searches: spec.dns_search.clone(),
+                options: spec.dns_options.clone(),
+            }),
+            port_mappings,
+            labels: labels.clone(),
+            linux: Some(api::LinuxPodSandboxConfig {
+                cgroup_parent: self.inner.cgroup_parent.into(),
+                security_context: Some(api::LinuxSandboxSecurityContext {
+                    namespace_options: Some(namespace_options(spec)),
+                    privileged: spec.privileged,
+                    ..Default::default()
+                }),
+                sysctls: spec.sysctls.iter().cloned().collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        write_atomic(&config_path, &config.encode_to_vec())?;
+        let volumes: HashMap<&str, &str> = spec
+            .mounts
+            .iter()
+            .filter_map(|mount| match &mount.source {
+                MountSource::Volume { name, .. } => Some((mount.target.as_str(), name.as_str())),
+                _ => None,
+            })
+            .collect();
+        write_atomic(&dir.join("volumes.json"), &serde_json::to_vec(&volumes)?)?;
+        let response: api::RunPodSandboxResponse = self
+            .runtime(
+                "RunPodSandbox",
+                api::RunPodSandboxRequest {
+                    config: Some(config),
+                    runtime_handler: spec.runtime_handler.clone(),
+                },
+                START_TIMEOUT,
+            )
+            .await?;
+        let id = response.pod_sandbox_id;
+        ensure!(!id.is_empty(), "CRI returned an empty sandbox ID");
+        let ip = match self.sandbox_ip(&id).await {
+            Ok(ip) if spec.host_network || ip.is_some() => ip,
+            Ok(_) => {
+                let _ = self.remove_sandbox(&id).await;
+                bail!("CRI sandbox has no CNI Pod IP");
+            }
+            Err(e) => {
+                let _ = self.remove_sandbox(&id).await;
+                return Err(e);
+            }
+        };
+        self.remember(RuntimeContainer {
+            id: id.clone(),
+            labels,
+            running: true,
+        });
+        Ok(SandboxInfo { id, ip })
+    }
+
+    async fn sandbox_ip(&self, id: &str) -> Result<Option<String>> {
+        match self.sandbox_status(id).await? {
+            Some(status) => self.sandbox_ip_status(&status),
+            None => Ok(None),
+        }
+    }
+
+    async fn prepare_sandbox_dirs(
+        &self,
+        sandbox: &str,
+        world_writable: Vec<String>,
+        subdirs: Vec<String>,
+    ) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let status = self
+            .sandbox_status(sandbox)
+            .await?
+            .context("CRI sandbox does not exist")?;
+        let uid = status
+            .labels
+            .get(LABEL_POD_UID)
+            .context("CRI sandbox has no pod UID")?;
+        let volumes: HashMap<String, String> =
+            serde_json::from_slice(&std::fs::read(self.sandbox_dir(uid)?.join("volumes.json"))?)?;
+        for target in world_writable.iter().chain(&subdirs) {
+            if let Some((name, sub)) = volumes.iter().find_map(|(prefix, name)| {
+                let sub = target.strip_prefix(prefix)?;
+                (sub.is_empty() || sub.starts_with('/'))
+                    .then(|| (name, sub.trim_start_matches('/')))
+            }) {
+                let base = self.volume_dir(name)?.canonicalize()?;
+                let path = checked_subpath(&base, sub)?;
+                std::fs::create_dir_all(&path)?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777))?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_container(&self, sandbox: &str, spec: &ContainerSpec) -> Result<String> {
+        let (sandbox_config, _) = self.load_sandbox_config(sandbox).await?;
+        let name = component(
+            spec.labels
+                .get(LABEL_CONTAINER)
+                .context("CRI container has no name")?,
+        )?;
+        let attempt: u32 = spec
+            .labels
+            .get(LABEL_ATTEMPT)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut labels = spec.labels.clone();
+        labels.extend(self.selector());
+        let log_path = format!("{name}/{attempt}.log");
+        labels.insert(
+            LOG_PATH.into(),
+            format!("{}/{log_path}", sandbox_config.log_directory),
+        );
+        let mut selector = self.selector();
+        selector.insert(LABEL_CONTAINER.into(), name.into());
+        selector.insert(LABEL_ATTEMPT.into(), attempt.to_string());
+        let existing = self
+            .containers(api::ContainerFilter {
+                pod_sandbox_id: sandbox.into(),
+                label_selector: selector,
+                ..Default::default()
+            })
+            .await?;
+        for container in existing {
+            if container.labels.get(LABEL_HASH) == labels.get(LABEL_HASH) {
+                match container.state() {
+                    api::ContainerState::ContainerRunning => {
+                        self.remember(RuntimeContainer {
+                            id: container.id.clone(),
+                            labels,
+                            running: true,
+                        });
+                        return Ok(container.id);
+                    }
+                    api::ContainerState::ContainerCreated => {
+                        self.start_container(&container.id, labels).await?;
+                        return Ok(container.id);
+                    }
+                    _ => {}
+                }
+            }
+            self.remove(&container.id).await?;
+        }
+        let security = self.container_security(spec, &sandbox_config).await?;
+        let config = api::ContainerConfig {
+            metadata: Some(api::ContainerMetadata {
+                name: name.into(),
+                attempt,
+            }),
+            image: Some(image_spec(&spec.image)),
+            command: spec.entrypoint.clone().unwrap_or_default(),
+            args: spec.cmd.clone().unwrap_or_default(),
+            working_dir: spec.working_dir.clone().unwrap_or_default(),
+            envs: spec
+                .env
+                .iter()
+                .filter_map(|pair| {
+                    pair.split_once('=').map(|(key, value)| api::KeyValue {
+                        key: key.into(),
+                        value: value.into(),
+                    })
+                })
+                .collect(),
+            mounts: spec
+                .mounts
+                .iter()
+                .map(|mount| self.mount(mount))
+                .collect::<Result<_>>()?,
+            labels: labels.clone(),
+            log_path,
+            stdin: spec.stdin,
+            stdin_once: spec.stdin_once,
+            tty: spec.tty,
+            linux: Some(api::LinuxContainerConfig {
+                resources: Some(limits(spec)),
+                security_context: Some(security),
+            }),
+            cdi_devices: spec
+                .cdi_devices
+                .iter()
+                .map(|name| api::CdiDevice { name: name.clone() })
+                .collect(),
+            ..Default::default()
+        };
+        let response: api::CreateContainerResponse = self
+            .runtime(
+                "CreateContainer",
+                api::CreateContainerRequest {
+                    pod_sandbox_id: sandbox.into(),
+                    config: Some(config),
+                    sandbox_config: Some(sandbox_config),
+                },
+                START_TIMEOUT,
+            )
+            .await?;
+        let id = response.container_id;
+        ensure!(!id.is_empty(), "CRI returned an empty container ID");
+        self.start_container(&id, labels).await?;
+        Ok(id)
+    }
+
+    async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
+        if self.known_role(id) == Some(true) {
+            return Ok(self.sandbox_status(id).await?.map(|status| ContainerInfo {
+                running: status.state() == api::PodSandboxState::SandboxReady,
+                started_at: timestamp(status.created_at),
+                ..Default::default()
+            }));
+        }
+        Ok(self
+            .container_status(id)
+            .await?
+            .map(|status| ContainerInfo {
+                running: status.state() == api::ContainerState::ContainerRunning,
+                exit_code: (status.state() == api::ContainerState::ContainerExited)
+                    .then_some(i64::from(status.exit_code)),
+                oom_killed: status.reason == "OOMKilled",
+                started_at: timestamp(status.started_at),
+                finished_at: timestamp(status.finished_at),
+                image_id: if !status.image_id.is_empty() {
+                    status.image_id
+                } else {
+                    status.image_ref
+                },
+                error: (!status.message.is_empty()).then_some(status.message),
+            }))
+    }
+
+    async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
+        match self.owned_sandbox(id).await? {
+            Some(true) => self.stop_sandbox(id).await,
+            Some(false) => {
+                let grace = grace.min(Duration::from_secs(300));
+                let _: api::StopContainerResponse = self
+                    .runtime(
+                        "StopContainer",
+                        api::StopContainerRequest {
+                            container_id: id.into(),
+                            timeout: grace.as_secs() as i64,
+                        },
+                        grace + RPC_TIMEOUT,
+                    )
+                    .await?;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    async fn remove(&self, id: &str) -> Result<()> {
+        match self.owned_sandbox(id).await? {
+            Some(true) => self.remove_sandbox(id).await?,
+            Some(false) => {
+                let status = self.container_status(id).await?;
+                let _: api::RemoveContainerResponse = self
+                    .runtime(
+                        "RemoveContainer",
+                        api::RemoveContainerRequest {
+                            container_id: id.into(),
+                        },
+                        START_TIMEOUT,
+                    )
+                    .await?;
+                if let Some(status) = status
+                    && let Some(path) = status.labels.get(LOG_PATH).map(PathBuf::from)
+                    && path.starts_with(self.inner.root.join("logs"))
+                    && path.is_file()
+                {
+                    if let Err(error) = crate::obs::logs::archive(
+                        &self.inner.log_archive,
+                        &status.labels,
+                        std::slice::from_ref(&path),
+                    ) {
+                        eprintln!("node-agent: archiving CRI log for {id}: {error:#}");
+                    }
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            None => {}
+        }
+        self.inner.known.lock().unwrap().remove(id);
+        Ok(())
+    }
+
+    fn prune_pod_files(&self, keep: impl Fn(&str) -> bool) {
+        for name in ["sandboxes", "logs"] {
+            let Ok(entries) = std::fs::read_dir(self.inner.root.join(name)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                if let Some(uid) = file_name.to_str().filter(|uid| component(uid).is_ok())
+                    && !keep(uid)
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<RuntimeContainer>> {
+        let (containers, sandboxes) = tokio::try_join!(
+            self.containers(api::ContainerFilter {
+                label_selector: self.selector(),
+                ..Default::default()
+            }),
+            self.sandboxes(self.selector())
+        )?;
+        let items: Vec<_> = containers
+            .into_iter()
+            .map(|c| {
+                let running = c.state() == api::ContainerState::ContainerRunning;
+                RuntimeContainer {
+                    id: c.id,
+                    labels: c.labels,
+                    running,
+                }
+            })
+            .chain(sandboxes.into_iter().map(|s| {
+                let running = s.state() == api::PodSandboxState::SandboxReady;
+                RuntimeContainer {
+                    id: s.id,
+                    labels: s.labels,
+                    running,
+                }
+            }))
+            .collect();
+        let mut known = self.inner.known.lock().unwrap();
+        for item in &items {
+            let mut stored = item.clone();
+            // An init container can exit before the first relist. Keep any
+            // previous running observation until the exit task consumes it.
+            stored.running |= known.get(&item.id).is_some_and(|old| old.running);
+            known.insert(item.id.clone(), stored);
+        }
+        Ok(items)
+    }
+
+    async fn exec(
+        &self,
+        id: &str,
+        command: Vec<String>,
+        tty: bool,
+        stdin: bool,
+    ) -> Result<ExecSession> {
+        ensure!(
+            self.owned_sandbox(id).await? == Some(false),
+            "CRI container does not exist"
+        );
+        let url = if command.is_empty() {
+            let response: api::AttachResponse = self
+                .runtime(
+                    "Attach",
+                    api::AttachRequest {
+                        container_id: id.into(),
+                        tty,
+                        stdin,
+                        stdout: true,
+                        stderr: !tty,
+                    },
+                    RPC_TIMEOUT,
+                )
+                .await?;
+            response.url
+        } else {
+            let response: api::ExecResponse = self
+                .runtime(
+                    "Exec",
+                    api::ExecRequest {
+                        container_id: id.into(),
+                        cmd: command,
+                        tty,
+                        stdin,
+                        stdout: true,
+                        stderr: !tty,
+                    },
+                    RPC_TIMEOUT,
+                )
+                .await?;
+            response.url
+        };
+        self.inner.streams.exec(&url, stdin).await
+    }
+
+    async fn exec_exit_code(&self, exec_id: &str) -> Result<Option<i64>> {
+        Ok(self.inner.streams.exit_code(exec_id))
+    }
+
+    async fn resize_exec(&self, exec_id: &str, width: u16, height: u16) -> Result<()> {
+        self.inner.streams.resize(exec_id, width, height);
+        Ok(())
+    }
+
+    async fn forward(&self, sandbox: &str, port: u16) -> Result<Option<ExecSession>> {
+        ensure!(
+            self.owned_sandbox(sandbox).await? == Some(true),
+            "CRI sandbox does not exist"
+        );
+        let response: api::PortForwardResponse = self
+            .runtime(
+                "PortForward",
+                api::PortForwardRequest {
+                    pod_sandbox_id: sandbox.into(),
+                    port: vec![i32::from(port)],
+                },
+                RPC_TIMEOUT,
+            )
+            .await?;
+        Ok(Some(self.inner.streams.forward(&response.url, port).await?))
+    }
+
+    fn logs(&self, id: &str, options: LogOptions) -> ByteStream {
+        logs::read(self.clone(), id.into(), options)
+    }
+
+    async fn stats(&self, id: &str) -> Result<Option<(u64, u64)>> {
+        let response: Option<api::ContainerStatsResponse> = not_found(
+            self.runtime(
+                "ContainerStats",
+                api::ContainerStatsRequest {
+                    container_id: id.into(),
+                },
+                RPC_TIMEOUT,
+            )
+            .await,
+        )?;
+        Ok(response.and_then(|r| r.stats).and_then(|stats| {
+            let cpu = stats.cpu?.usage_core_nano_seconds?.value;
+            let memory = stats.memory?.working_set_bytes?.value;
+            Some((cpu, memory))
+        }))
+    }
+
+    async fn apply_service_rules(&self, rules: &str) -> Result<()> {
+        runtime::apply_rules_on_host(rules, Some(self.inner.subnet)).await
+    }
+
+    async fn host_gateway_ip(&self) -> Result<String> {
+        Ok(self.inner.node_ip.clone())
+    }
+
+    fn exits(&self) -> BoxStream<'static, String> {
+        let (tx, rx) = mpsc::channel(128);
+        let events = self.clone();
+        tokio::spawn(async move { events.watch_exits(tx).await });
+        let mut tick = tokio::time::interval(Duration::from_secs(3));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let state = (self.clone(), VecDeque::new(), tick, rx);
+        stream::unfold(state, |(rt, mut pending, mut tick, mut rx)| async move {
+            loop {
+                if let Some(id) = pending.pop_front() {
+                    return Some((id, (rt, pending, tick, rx)));
+                }
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    Some(id) = rx.recv() => {
+                        let mut known = rt.inner.known.lock().unwrap();
+                        if let Some(item) = known.get_mut(&id).filter(|item| item.running) {
+                            item.running = false;
+                            pending.push_back(id);
+                        }
+                        continue;
+                    }
+                }
+                let before = rt
+                    .inner
+                    .known
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect::<HashSet<_>>();
+                let Ok(items) = rt.list().await else { continue };
+                let mut known = rt.inner.known.lock().unwrap();
+                let observed = items
+                    .iter()
+                    .map(|item| (item.id.as_str(), item.running))
+                    .collect::<HashMap<_, _>>();
+                pending.extend(known.values_mut().filter_map(|item| {
+                    if item.running
+                        && before.contains(&item.id)
+                        && observed.get(item.id.as_str()) != Some(&true)
+                    {
+                        item.running = false;
+                        Some(item.id.clone())
+                    } else {
+                        None
+                    }
+                }));
+                // An object started after the List request might be absent
+                // from this response. Leave it to the next relist.
+                known.retain(|id, _| !before.contains(id) || observed.contains_key(id.as_str()));
+            }
+        })
+        .boxed()
+    }
+
+    fn reaches_pods_directly(&self) -> bool {
+        true
+    }
+
+    fn volume_path(&self, name: &str) -> Option<PathBuf> {
+        self.volume_dir(name).ok()
+    }
+
+    fn log_files(&self, id: &str) -> Vec<PathBuf> {
+        self.inner
+            .known
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(|item| item.labels.get(LOG_PATH))
+            .map_or_else(Vec::new, |path| {
+                let path = PathBuf::from(path);
+                if path.starts_with(self.inner.root.join("logs")) {
+                    vec![path]
+                } else {
+                    Vec::new()
+                }
+            })
+    }
+}
+
+impl CriPods {
+    async fn watch_exits(&self, tx: mpsc::Sender<String>) {
+        const PATH: &str = "/runtime.v1.RuntimeService/GetContainerEvents";
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let stream = tokio::select! {
+                _ = tx.closed() => return,
+                stream = self.inner.client.server_stream(PATH, Bytes::new(), Duration::from_secs(30)) => stream,
+            };
+            match stream {
+                Ok(mut stream) => loop {
+                    let message = tokio::select! {
+                        _ = tx.closed() => return,
+                        message = stream.recv() => message,
+                    };
+                    let Ok(Some(message)) = message else { break };
+                    let Ok(event) = api::ContainerEventResponse::decode(message) else {
+                        break;
+                    };
+                    delay = Duration::from_secs(1);
+                    if matches!(
+                        event.container_event_type(),
+                        api::ContainerEventType::ContainerStoppedEvent
+                            | api::ContainerEventType::ContainerDeletedEvent
+                    ) {
+                        // A full event queue is repaired by the periodic CRI relist.
+                        let _ = tx.try_send(event.container_id);
+                    }
+                },
+                Err(error)
+                    if error
+                        .downcast_ref::<GrpcStatus>()
+                        .is_some_and(|status| status.code == 12) =>
+                {
+                    return;
+                }
+                Err(_) => {}
+            }
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(Duration::from_secs(30));
+        }
+    }
+
+    async fn start_container(&self, id: &str, labels: HashMap<String, String>) -> Result<()> {
+        let _: api::StartContainerResponse = self
+            .runtime(
+                "StartContainer",
+                api::StartContainerRequest {
+                    container_id: id.into(),
+                },
+                START_TIMEOUT,
+            )
+            .await?;
+        self.remember(RuntimeContainer {
+            id: id.into(),
+            labels,
+            running: true,
+        });
+        Ok(())
+    }
+
+    async fn container_security(
+        &self,
+        spec: &ContainerSpec,
+        sandbox: &api::PodSandboxConfig,
+    ) -> Result<api::LinuxContainerSecurityContext> {
+        use api::security_profile::ProfileType;
+        let mut run_as_user = None;
+        let mut run_as_username = String::new();
+        let run_as_group = spec.run_as_group.map(|value| api::Int64Value { value });
+        if let Some(user) = &spec.user {
+            run_as_user = Some(api::Int64Value {
+                value: user
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .parse()
+                    .context("CRI requires a numeric runAsUser")?,
+            });
+        }
+        let image = if run_as_user.is_none() && (spec.run_as_non_root || run_as_group.is_some()) {
+            Some(
+                self.image_status(&spec.image)
+                    .await?
+                    .context("CRI image is unavailable to resolve its user")?,
+            )
+        } else {
+            None
+        };
+        if spec.run_as_non_root {
+            let uid = run_as_user
+                .as_ref()
+                .map(|u| u.value)
+                .or_else(|| image.as_ref().and_then(|image| image.uid.map(|u| u.value)));
+            let user = uid
+                .map(|v| v.to_string())
+                .or_else(|| image.as_ref().map(|image| image.username.clone()))
+                .unwrap_or_default();
+            if let Some(error) = runtime::non_root_violation(&user) {
+                bail!("{error}");
+            }
+        }
+        if run_as_group.is_some()
+            && let Some(image) = image
+        {
+            // CRI requires a UID or username when overriding the GID.
+            match (image.uid, image.username) {
+                (Some(uid), _) => run_as_user = Some(uid),
+                (None, name) if !name.is_empty() => run_as_username = name,
+                (None, _) => run_as_user = Some(api::Int64Value { value: 0 }),
+            }
+        }
+        let namespace_options = sandbox
+            .linux
+            .as_ref()
+            .and_then(|linux| linux.security_context.as_ref())
+            .and_then(|security| security.namespace_options.clone());
+        let apparmor = spec.apparmor_profile.as_deref().map(|name| {
+            if name == runtime::APPARMOR_DEFAULT {
+                profile(ProfileType::RuntimeDefault, String::new())
+            } else {
+                profile(ProfileType::Localhost, name.into())
+            }
+        });
+        let (masked_paths, readonly_paths) = if spec.privileged {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                [
+                    "/proc/acpi",
+                    "/proc/asound",
+                    "/proc/kcore",
+                    "/proc/keys",
+                    "/proc/latency_stats",
+                    "/proc/timer_list",
+                    "/proc/timer_stats",
+                    "/proc/sched_debug",
+                    "/proc/scsi",
+                    "/sys/firmware",
+                    "/sys/devices/virtual/powercap",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                [
+                    "/proc/bus",
+                    "/proc/fs",
+                    "/proc/irq",
+                    "/proc/sys",
+                    "/proc/sysrq-trigger",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+            )
+        };
+        Ok(api::LinuxContainerSecurityContext {
+            capabilities: Some(api::Capability {
+                add_capabilities: spec.cap_add.clone(),
+                drop_capabilities: spec.cap_drop.clone(),
+                ..Default::default()
+            }),
+            privileged: spec.privileged,
+            namespace_options,
+            run_as_user,
+            run_as_username,
+            run_as_group,
+            readonly_rootfs: spec.read_only_rootfs,
+            supplemental_groups: spec
+                .supplemental_groups
+                .iter()
+                .map(|&group| i64::from(group))
+                .collect(),
+            no_new_privs: spec.no_new_privileges,
+            masked_paths,
+            readonly_paths,
+            seccomp: Some(profile(
+                if spec.seccomp_unconfined {
+                    ProfileType::Unconfined
+                } else {
+                    ProfileType::RuntimeDefault
+                },
+                String::new(),
+            )),
+            apparmor,
+            ..Default::default()
+        })
+    }
+}
+
+fn limits(spec: &ContainerSpec) -> api::LinuxContainerResources {
+    let cpu_period = 100_000;
+    let cpu_quota = spec.nano_cpus.filter(|n| *n > 0).map_or(0, |n| {
+        ((i128::from(n) * i128::from(cpu_period) / 1_000_000_000) as i64).max(1000)
+    });
+    let cpu_shares = spec
+        .cpu_request_milli
+        .map_or(2, |m| (m.saturating_mul(1024) / 1000).clamp(2, 262_144));
+    api::LinuxContainerResources {
+        cpu_period,
+        cpu_quota,
+        cpu_shares,
+        memory_limit_in_bytes: spec.memory_limit.unwrap_or(0),
+        ..Default::default()
+    }
+}
+
+fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let tmp = path.with_extension(format!("tmp-{}", image::random_hex(8)));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    Ok(result?)
+}

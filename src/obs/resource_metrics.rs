@@ -127,6 +127,14 @@ fn rate(a: (i64, f64), b: (i64, f64)) -> Option<f64> {
 /// containers by name. A container needs two CPU samples (as with
 /// metrics-server, a pod shows up one interval after it started).
 pub fn containers(db: &Db, now: i64, interval_ms: i64, namespace: Option<&str>) -> BTreeMap<(String, String), BTreeMap<String, Usage>> {
+    container_samples(db, now, interval_ms, namespace, |usage, _| usage)
+}
+
+/// The metrics API shows zero for missing memory samples. Autoscaling
+/// needs to distinguish that from a measured zero before reducing pods.
+pub(crate) fn container_samples<T>(
+    db: &Db, now: i64, interval_ms: i64, namespace: Option<&str>, from_usage: impl Fn(Usage, bool) -> T,
+) -> BTreeMap<(String, String), BTreeMap<String, T>> {
     let extra = || {
         let mut m = vec![Matcher::new("container", MatchOp::Ne, "").expect("matcher"), Matcher::new("container", MatchOp::Ne, "POD").expect("matcher")];
         if let Some(ns) = namespace {
@@ -135,14 +143,17 @@ pub fn containers(db: &Db, now: i64, interval_ms: i64, namespace: Option<&str>) 
         m
     };
     let key = |l: &Labels| (label(l, "namespace").to_string(), label(l, "pod").to_string(), label(l, "container").to_string());
-    let memory: HashMap<(String, String, String), f64> =
-        last_two(db, "container_memory_working_set_bytes", extra(), now, interval_ms).into_iter().map(|(l, _, b)| (key(&l), b.1)).collect();
-    let mut out: BTreeMap<(String, String), BTreeMap<String, Usage>> = BTreeMap::new();
+    let memory: HashMap<(String, String, String), (i64, f64)> =
+        last_two(db, "container_memory_working_set_bytes", extra(), now, interval_ms).into_iter().map(|(l, _, b)| (key(&l), b)).collect();
+    let mut out: BTreeMap<(String, String), BTreeMap<String, T>> = BTreeMap::new();
     for (l, a, b) in last_two(db, "container_cpu_usage_seconds_total", extra(), now, interval_ms) {
         let Some(cpu) = rate(a, b) else { continue };
         let (ns, pod, container) = key(&l);
-        let memory_bytes = memory.get(&(ns.clone(), pod.clone(), container.clone())).copied().unwrap_or(0.0);
-        out.entry((ns, pod)).or_default().insert(container, Usage { ts: b.0, window_ms: b.0 - a.0, cpu_cores: cpu, memory_bytes });
+        let memory = memory.get(&(ns.clone(), pod.clone(), container.clone())).copied();
+        let memory_bytes = memory.map(|(_, bytes)| bytes).unwrap_or(0.0);
+        let has_memory = memory.is_some_and(|(ts, bytes)| ts == b.0 && bytes.is_finite() && bytes >= 0.0);
+        let usage = Usage { ts: b.0, window_ms: b.0 - a.0, cpu_cores: cpu, memory_bytes };
+        out.entry((ns, pod)).or_default().insert(container, from_usage(usage, has_memory));
     }
     out
 }

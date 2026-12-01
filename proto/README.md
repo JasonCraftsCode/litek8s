@@ -17,6 +17,10 @@ Updating everything to a newer tag keeps all of these.
 binary. `src/kube/protobuf.rs` uses it to decode the protobuf request bodies
 kubectl sends for built-in types.
 
+`cri/api.proto` is the CRI v1 schema from Kubernetes v1.33.13. The
+Go-specific protobuf import and generation options are omitted. `build.rs`
+generates separate Rust bindings for the opt-in containerd client.
+
 To update, re-download the same paths at a new tag:
 
 ```bash

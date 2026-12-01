@@ -142,6 +142,8 @@ pub enum DevCommand {
         node_port_offset: u16,
         #[arg(long)]
         registry_config: Option<PathBuf>,
+        #[command(flatten)]
+        integrations: crate::integrations::DevIntegrations,
     },
     #[command(hide = true, name = "__cells")]
     Cells {
@@ -351,6 +353,7 @@ pub async fn run(command: DevCommand) -> Result<()> {
                     shares,
                     publish,
                     docker: config.docker.clone(),
+                    integrations: config.integrations,
                 },
             )
             .await
@@ -366,13 +369,13 @@ pub async fn run(command: DevCommand) -> Result<()> {
         DevCommand::Load { name, images } => load(&cluster::Cluster::new(&name)?, images).await,
         DevCommand::Setup => setup(),
         DevCommand::Supervise { publish, cpus, memory } => supervise(config::Publish::parse(&publish)?, cpus, memory).await,
-        DevCommand::InnerApiserver { data_dir, node_name, docker_alias, listen_also, wireguard_port, node_port_offset, registry_config } => {
+        DevCommand::InnerApiserver { data_dir, node_name, docker_alias, listen_also, wireguard_port, node_port_offset, registry_config, integrations } => {
             // Only the file `dev up` shipped (never the machine's
             // /etc/litek8s/registries.yaml).
             if let Some(path) = &registry_config {
                 crate::registries::init(Some(path))?;
             }
-            inner_apiserver(InnerOptions { data_dir, node_name, docker_alias, listen_also, wireguard_port, node_port_offset }).await
+            inner_apiserver(InnerOptions { data_dir, node_name, docker_alias, listen_also, wireguard_port, node_port_offset, integrations }).await
         }
         DevCommand::Cells { guest } => cells_main(guest).await,
     }
@@ -394,6 +397,7 @@ pub struct UpOptions {
     /// Docker API budgets (`docker:` in config.yaml), sent to the cluster's
     /// engine once it runs.
     pub docker: crate::docker::budget::DockerSettings,
+    pub integrations: crate::integrations::DevIntegrations,
 }
 
 fn server(port: u16) -> String {
@@ -439,7 +443,7 @@ async fn up(cluster: &cluster::Cluster, nodes: Option<u32>, opts: UpOptions) -> 
     }
     cluster.save_meta(&home, &meta)?;
     let registries = registries_for_nodes(&crate::config::paths().dev_registries)?;
-    let reply = env::request(&home, &env::Request::Start { name: cluster.name.clone(), port: opts.port, nodes: meta.nodes, registries }, Duration::from_secs(90))
+    let reply = env::request(&home, &env::Request::Start { name: cluster.name.clone(), port: opts.port, nodes: meta.nodes, registries, integrations: opts.integrations }, Duration::from_secs(90))
         .await
         .map_err(|e| anyhow::anyhow!("{context} failed to start: {e:#}\n{}", logs_tail(&home, cluster, 20)))?;
     drop(lock);
@@ -1541,6 +1545,7 @@ struct InnerOptions {
     listen_also: Option<std::net::SocketAddr>,
     wireguard_port: Option<u16>,
     node_port_offset: u16,
+    integrations: crate::integrations::DevIntegrations,
 }
 
 /// The API server inside a cell of the sandbox or the VM.
@@ -1556,6 +1561,8 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
     unsafe { std::env::set_var("LITEK8S_LOADBALANCER_IP", "127.0.0.1") };
     let docker = docker_settings(guest, &o.data_dir, o.docker_alias);
     crate::kube::serve(crate::kube::ApiServerConfig {
+        integrations: o.integrations.into(),
+        node_integrations: Default::default(),
         listen,
         data_dir: Some(o.data_dir.join("state")),
         kubeconfig_out: None,

@@ -331,6 +331,12 @@ impl ClusterFile {
                 }
             }
             let defaults = if host.role == Role::Server { &self.server_args } else { &self.agent_args };
+            if host.role == Role::Server && self.servers.len() > 1 {
+                let mut args: Vec<_> = defaults.iter().chain(&host.spec.args).cloned().collect();
+                if crate::install::take_flag(&mut args, "--storage-backend").ok().flatten().as_deref() == Some("etcd") {
+                    problems.push(format!("{at}: external etcd currently requires a single server"));
+                }
+            }
             for arg in defaults.iter().chain(&host.spec.args) {
                 if let Some((flag, why)) = MANAGED_FLAGS.iter().find(|(f, _)| arg == f || arg.strip_prefix(f).is_some_and(|r| r.starts_with('='))) {
                     problems.push(format!("{at}: no {flag} in args: {why}"));

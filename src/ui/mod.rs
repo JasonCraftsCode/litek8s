@@ -17,6 +17,7 @@ mod exec;
 mod generic;
 mod home;
 mod kube;
+pub(crate) use kube::exec as exec_ws;
 mod obs;
 
 /// The API server a kubeconfig context (or the local dev cluster) names,

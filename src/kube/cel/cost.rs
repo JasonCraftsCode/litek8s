@@ -203,7 +203,9 @@ impl Coster<'_> {
                     _ => ts().factor(STRING_TRAVERSAL),
                 }
             }
-            ("url" | "quantity" | "isQuantity" | "cidr" | "isIP" | "isCIDR" | "ip" | "ip.isCanonical", false) => a0().factor(STRING_TRAVERSAL),
+            // Kubernetes 1.33 uses CEL's default static cost for the global
+            // quantity and isQuantity calls. Their runtime cost is separate.
+            ("url" | "cidr" | "isIP" | "isCIDR" | "ip" | "ip.isCanonical", false) => a0().factor(STRING_TRAVERSAL),
             ("lowerAscii" | "upperAscii" | "substring" | "trim", true) => {
                 let sz = ts();
                 result_size = Some(sz);

@@ -42,6 +42,10 @@ impl Subnet {
         Ipv4Addr::from(self.base + 1)
     }
 
+    pub fn contains(&self, address: Ipv4Addr) -> bool {
+        u32::from(address).wrapping_sub(self.base) < self.size()
+    }
+
     pub fn cidr(&self) -> String {
         format!("{}/{}", Ipv4Addr::from(self.base), self.prefix)
     }
