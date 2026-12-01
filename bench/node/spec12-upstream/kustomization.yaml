@@ -1,0 +1,66 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- calico.yaml
+- metrics-server.yaml
+- local-path.yaml
+patches:
+- patch: |
+    apiVersion: apps/v1
+    kind: DaemonSet
+    metadata:
+      name: calico-node
+      namespace: kube-system
+    spec:
+      template:
+        spec:
+          containers:
+          - name: calico-node
+            env:
+            - name: IP_AUTODETECTION_METHOD
+              value: cidr=192.168.77.0/24
+            - name: CALICO_IPV4POOL_CIDR
+              value: 10.244.0.0/16
+            - name: CALICO_IPV4POOL_VXLAN
+              value: Always
+- target:
+    group: apps
+    version: v1
+    kind: Deployment
+    name: metrics-server
+    namespace: kube-system
+  # kubeadm's default kubelet serving certificates are self-signed.
+  patch: |
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --kubelet-insecure-tls
+- patch: |
+    apiVersion: storage.k8s.io/v1
+    kind: StorageClass
+    metadata:
+      name: local-path
+      annotations:
+        storageclass.kubernetes.io/is-default-class: "true"
+        defaultVolumeType: local
+- patch: |
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: local-path-config
+      namespace: local-path-storage
+    data:
+      helperPod.yaml: |-
+        apiVersion: v1
+        kind: Pod
+        metadata:
+          name: helper-pod
+        spec:
+          priorityClassName: system-node-critical
+          tolerations:
+            - key: node.kubernetes.io/disk-pressure
+              operator: Exists
+              effect: NoSchedule
+          containers:
+          - name: helper-pod
+            image: busybox:1.36.1
+            imagePullPolicy: IfNotPresent

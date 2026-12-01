@@ -1,0 +1,9 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-deny
+spec:
+  podSelector:
+    matchLabels:
+      app: web
+  policyTypes: [Ingress]

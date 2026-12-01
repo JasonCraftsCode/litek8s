@@ -1,0 +1,59 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 16Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: lk2
+  containers:
+  - name: web
+    image: busybox:1.36.1
+    command: [sh, -ec, 'echo spec12 >/data/index.html; exec httpd -f -p 8080 -h /data']
+    resources:
+      requests:
+        cpu: 10m
+        memory: 8Mi
+    readinessProbe:
+      httpGet:
+        port: 8080
+    volumeMounts:
+    - name: data
+      mountPath: /data
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:
+    app: web
+  ports:
+  - port: 8080
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: client
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: lk3
+  containers:
+  - name: client
+    image: busybox:1.36.1
+    command: [sleep, '3600']
