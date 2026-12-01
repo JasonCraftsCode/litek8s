@@ -1,8 +1,9 @@
 # Spec 11: Opt-in Kubernetes integrations
 
-- Status: Draft implementation plan
+- Status: Implemented on `main` in `54a8816`. Release sign-off follows completion of Spec 12.
 - Baseline: litek8s 0.2.26, checkout `392bf1c`
 - Scope: external etcd, CRI, CNI, CSI, workload autoscaling, and rollout monitoring and rollback
+- Validation evidence: [Tested combinations](../kubernetes-integrations.md#tested-combinations) and [performance and conformance results](../integrations-performance.md)
 
 ## Defaults and configuration
 
