@@ -85,7 +85,11 @@ build_bench() (
   cd "$1" || exit
   side="$2"
   log="$WORK/build-$side.jsonl"
-  cargo bench --bench api_load --no-run --message-format=json >"$log"
+  # The benchmark writes next to its compile-time manifest. Include the
+  # checkout path in its compiler arguments so Cargo can share dependencies
+  # without reusing a benchmark compiled in the other checkout.
+  cargo rustc --profile bench --bench api_load --message-format=json -- \
+    "--remap-path-prefix=$PWD=$PWD" >"$log"
   executable="$(python3 - "$log" <<'PY'
 import json
 import sys
@@ -141,7 +145,7 @@ if [ -n "$PAIRS" ]; then
       "PERF_SECS=${PERF_SECS-3}" "PERF_RUNS=${PERF_RUNS-3}" "PERF_CONC=${PERF_CONC-32}" \
       "PERF_OBJECTS=${PERF_OBJECTS-1000}" "PERF_REPLICAS=${PERF_REPLICAS-100}" \
       "PERF_MEMORY=${PERF_MEMORY-0}" "PERF_TOLERANCE=$PERF_TOLERANCE" \
-      'build_command=cargo bench --bench api_load --no-run --message-format=json' \
+      'build_command=cargo rustc --profile bench --bench api_load --message-format=json -- --remap-path-prefix=$PWD=$PWD' \
       'base_command=api-load-base --bench --save-baseline' \
       'head_command=api-load-head --bench'
     tool_versions base "$BASE"
