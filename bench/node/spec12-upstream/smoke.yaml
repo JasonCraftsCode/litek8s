@@ -1,4 +1,9 @@
 apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: smoke
+---
+apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: data
@@ -15,6 +20,7 @@ metadata:
   labels:
     app: web
 spec:
+  serviceAccountName: smoke
   nodeSelector:
     kubernetes.io/hostname: lk2
   containers:
@@ -51,6 +57,7 @@ kind: Pod
 metadata:
   name: client
 spec:
+  serviceAccountName: smoke
   nodeSelector:
     kubernetes.io/hostname: lk3
   containers:

@@ -11,7 +11,9 @@ Use a disposable cluster with three Ready, uncordoned Linux nodes with unique ho
 | kubectl | `v1.33.13` |
 | Helm | `v3.18.6` |
 | Bundled cluster | Release build with crun, local provisioning, built-in networking and the default controller settings |
-| Reference | Upstream `v1.33.13` cluster bootstrapped with kubeadm and pinned components for network policy, local storage, and resource metrics |
+| Reference | Upstream kubeadm, kube-apiserver, and kubelet `v1.33.13`, with kube-proxy and CoreDNS from kubeadm |
+| Reference runtime | Ubuntu containerd `2.2.1-0ubuntu1~24.04.4` |
+| Reference networking, PVCs, and metrics | Calico VXLAN `v3.30.7`, Local Path Provisioner `v0.0.32`, and Metrics Server `v0.8.1` |
 | Linux build | Cargo and Rust `1.90.0`, release profile, PGO disabled |
 
 Download the clients for their host architecture and verify their published checksums. Put kubectl and Helm first on `PATH`. Build the Linux litek8s binary with `LITEK8S_RELEASE=1 cargo build --locked --release`. The reference harness provisions the cluster with upstream Kubernetes binaries. [Kubernetes client releases](https://dl.k8s.io/) · [Helm release](https://github.com/helm/helm/releases/tag/v3.18.6) · [Creating a cluster with kubeadm](https://v1-33.docs.kubernetes.io/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/)
@@ -33,7 +35,9 @@ compat/run.sh --tiers L0,L1,L2,L3 --target "$profile" --out "$report_dir/compat"
 "$harness" down
 ```
 
-Run `down` after retaining the evidence even when a check fails. The VM harness uses three sparse overlays, 2 vCPUs and 3 GiB RAM per VM, and an SSH tunnel bound to loopback. A dedicated directory can reuse a read-only guest image by symlink under `images/`. Override `SPEC12_SSH_BASE`, `SPEC12_API_PORT`, and `BENCH_LAN_PORT` with unused ports when multiple runs overlap. Run performance checks with other guests and build workloads idle.
+Run `down` after retaining the evidence even when a check fails. Each harness uses three sparse overlays, 2 vCPUs per VM, and an SSH tunnel bound to loopback. Each VM has 3 GiB RAM, with 4 GiB for the upstream control plane. A dedicated directory can reuse a read-only guest image by symlink under `images/`. Override `SPEC12_SSH_BASE`, `SPEC12_API_PORT`, and `BENCH_LAN_PORT` with unused ports when multiple runs overlap. Run performance checks with other guests and build workloads idle.
+
+The upstream harness verifies the add-on manifests by SHA-256. Its smoke test confirms cross-node traffic, policy, persistent storage, and node and Pod measurements before the workflow suite. Metrics Server uses the kubelets' self-signed serving certificates through the private VM network with TLS verification disabled for that scrape. [Reference harness](../../bench/spec12-upstream.sh) · [Add-on configuration](../../bench/node/spec12-upstream/kustomization.yaml)
 
 `run.json` records the measured profile, fixture commit, clients, server version, selected components, and checksums of the workflow catalog and results. Bundled runs verify WAL storage, crun on all nodes, built-in networking and policy, and the default local-path StorageClass. Reference runs verify the upstream kube-apiserver release commit and the kubelet version on each node. `corpus/results.jsonl` and the case logs retain passes, failures, and timeouts. Rescore a complete run with `python3 compat/workflow-coverage.py score "$report_dir/workflows"`. The compatibility corpus and Kubernetes conformance have separate results.
 
