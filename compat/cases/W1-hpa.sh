@@ -18,7 +18,7 @@ workflow_hpa() {
             return 1
         }
     fi
-    use_ns
+    use_ns workload
     if [[ "$resource" == cpu ]]; then
         load_command='touch /work/load; while [ -f /work/load ]; do :; done; exec sleep 3600'
     else

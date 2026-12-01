@@ -3,7 +3,7 @@
 case_def workflow_pvc_recovery W1 480 "local claim contents survive Pod replacement and agent and server restarts"
 t_workflow_pvc_recovery() {
     [[ -x "${SPEC12_RESTART_HOOK:-}" ]] || { echo "set an executable SPEC12_RESTART_HOOK" >&2; return 1; }
-    use_ns
+    use_ns workload
     local worker volume checksum
     worker=$(k get nodes -l '!node-role.kubernetes.io/control-plane' -o jsonpath='{.items[0].metadata.name}')
     [[ -n "$worker" ]] || { echo "a worker node is required to restart its agent independently" >&2; return 1; }
@@ -29,12 +29,19 @@ EOF_MANIFEST
 
     "$SPEC12_RESTART_HOOK" agent "$worker"
     wait_for 90 workflow_pvc_verify "$volume" "$worker" "$checksum"
-    workflow_pvc_verify "$volume" "$worker" "$checksum"
+    workflow_pvc_remount "$volume" "$worker" "$checksum"
 
     "$SPEC12_RESTART_HOOK" server
     wait_for 90 workflow_pvc_verify "$volume" "$worker" "$checksum"
-    workflow_pvc_verify "$volume" "$worker" "$checksum"
-    echo "PVC data remained on $worker in $volume across both restarts"
+    workflow_pvc_remount "$volume" "$worker" "$checksum"
+    echo "PVC data mounted on $worker in $volume after each restart"
+}
+
+workflow_pvc_remount() {
+    k -n "$NS" delete pod reader --timeout=60s
+    workflow_pvc_pod reader ''
+    k -n "$NS" wait --for=condition=Ready pod/reader --timeout=120s
+    workflow_pvc_verify "$@"
 }
 
 workflow_pvc_pod() {
@@ -60,17 +67,16 @@ EOF_MANIFEST
 }
 
 workflow_pvc_verify() {
-    local volume node checksum
-    volume=$(k -n "$NS" get pvc data -o jsonpath='{.spec.volumeName}') || return 1
+    local binding node checksum
+    binding=$(k -n "$NS" get pvc data -o 'jsonpath={.status.phase}/{.spec.volumeName}') || return 1
     node=$(k -n "$NS" get pod reader -o jsonpath='{.spec.nodeName}') || return 1
     checksum=$(with_timeout 10 kubectl -n "$NS" exec reader -- sha256sum /data/sentinel) || return 1
-    expect_eq "$volume" "$1" && expect_eq "$node" "$2" && expect_eq "$checksum" "$3"
+    expect_eq "$binding" "Bound/$1" && expect_eq "$node" "$2" && expect_eq "$checksum" "$3"
 }
 
 case_def workflow_pod_recovery W1 240 "a Service reaches the replacement for its deleted Deployment Pod"
 t_workflow_pod_recovery() {
-    use_ns
-    wait_for 30 k -n "$NS" get serviceaccount default
+    use_ns workload
     k -n "$NS" apply -f - <<'EOF_MANIFEST'
 apiVersion: apps/v1
 kind: Deployment

@@ -87,7 +87,7 @@ EOF
 case_def workflow_topology W1 120 "hard hostname spread places one Pod per domain and leaves the fourth unschedulable"
 t_workflow_topology() {
     w1_nodes
-    use_ns
+    use_ns workload
     # With fewer than four domains the global minimum stays zero. Each of
     # the three hosts can take one matching bare Pod before reaching maxSkew.
     local placements domains
@@ -147,7 +147,7 @@ t_workflow_affinity() (
         read -r anchor_node anchor_host
         read -r decoy_node decoy_host
     } <<< "$nodes"
-    use_ns
+    use_ns workload
     peer=$(k create -f - -o jsonpath='{.metadata.name}' <<EOF
 apiVersion: v1
 kind: Namespace
@@ -156,6 +156,7 @@ EOF
 )
     trap 'k --request-timeout=5s delete namespace "$peer" --ignore-not-found --wait=false >/dev/null' EXIT
     trap 'exit 143' TERM
+    wait_for_default_sa "$peer"
 
     # The same Pod label exists in both namespaces, on different hosts.
     w1_anchor_pod "$peer" "$anchor_node"

@@ -2,7 +2,7 @@
 
 case_def workflow_helm W1 540 "Helm installs, upgrades, rolls back and uninstalls a ready HTTP app"
 t_workflow_helm() {
-    use_ns
+    use_ns workload
     local release=workflow-helm chart="$COMPAT_DIR/fixtures/spec12/workflow-helm"
     trap 'with_timeout 30 helm -n "$NS" uninstall '"$release"' >/dev/null 2>&1 || true' EXIT
 
@@ -56,7 +56,7 @@ print(sum(schedulable(node) for node in json.load(sys.stdin)["items"]))')
         return 1
     fi
 
-    use_ns
+    use_ns workload
     # The bundled scheduler spreads siblings. The soft hostname preference
     # also steers the stock Kubernetes scheduler on the reference cluster.
     k -n "$NS" apply -f - >/dev/null <<'EOF'

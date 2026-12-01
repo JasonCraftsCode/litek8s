@@ -3,8 +3,14 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 from statistics import median
+
+SCENARIOS = (
+    "create", "get", "list_all", "list_selector", "list_table", "patch",
+    "rollout_under_load", "schedule", "watch_latency",
+)
 
 
 def metrics(scenario):
@@ -26,9 +32,20 @@ def read_result(work, side, index):
     path = work / f"{side}-{index}.json"
     with path.open() as source:
         try:
-            return json.load(source)
+            result = json.load(source)
         except ValueError as error:
             raise ValueError(f"{path}: {error}") from error
+    if not isinstance(result, dict):
+        raise ValueError(f"{path}: expected API scenarios")
+    for scenario in SCENARIOS:
+        outcome = result.get(scenario)
+        if not isinstance(outcome, dict):
+            raise ValueError(f"{path}: missing scenario {scenario}")
+        for key, _ in metrics(scenario):
+            value = outcome.get(key)
+            if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{path}: missing or invalid {scenario}.{key}")
+    return result
 
 
 def spread(values, fmt=".3f"):
@@ -40,13 +57,9 @@ def report(work, count):
         (read_result(work, "base", index), read_result(work, "head", index))
         for index in range(1, count + 1)
     ]
-    runs = [run for pair in pairs for run in pair]
-    scenarios = set(runs[0]).intersection(*runs[1:])
     rows = []
-    for scenario in sorted(scenarios):
+    for scenario in SCENARIOS:
         for key, label in metrics(scenario):
-            if any(key not in run[scenario] for run in runs):
-                continue
             base = [before[scenario][key] for before, _ in pairs]
             head = [after[scenario][key] for _, after in pairs]
             deltas = [after - before for before, after in zip(base, head)]
@@ -54,9 +67,6 @@ def report(work, count):
                 f"| `{scenario}` | {label} | {spread(base)} | {spread(head)} | "
                 f"{median(head) - median(base):+.3f} | {spread(deltas, '+.3f')} |"
             )
-    if not rows:
-        raise ValueError("no metrics were measured on both revisions in every pair")
-
     print(f"### API speed across {count} base/head pairs\n")
     print("Ranges show the minimum and maximum observed across pairs. Deltas use head minus base.")
     print("Each metric shown was measured on both revisions in every pair.\n")

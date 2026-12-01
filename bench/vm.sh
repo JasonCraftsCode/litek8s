@@ -257,7 +257,14 @@ case "${1:-}" in
   pause) kill -STOP "$(qemu_pid "$2")" ;;
   resume) kill -CONT "$(qemu_pid "$2")" ;;
   lanhub-start) ensure_lanhub "${BENCH_LAN_PORT:-47700}" ;;
-  lanhub-stop) for f in "$WORK"/lanhub-*.pid; do [[ -f "$f" ]] && { kill "$(cat "$f")" 2>/dev/null || true; rm -f "$f"; }; done ;;
+  lanhub-stop)
+    for f in "$WORK"/lanhub-*.pid; do
+      if [[ -f "$f" ]]; then
+        kill "$(cat "$f")" 2>/dev/null || true
+        rm -f "$f"
+      fi
+    done
+    ;;
   key) ensure_base; echo "$KEY" ;;
   *) sed -n '2,24p' "$0"; exit 2 ;;
 esac

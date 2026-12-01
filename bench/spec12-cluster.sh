@@ -48,6 +48,13 @@ sudo ip address replace "$ip/24" dev "$iface"
 SH
 }
 
+wait_pair() {
+    local failed=0
+    wait "$1" || failed=$?
+    wait "$2" || failed=$?
+    return "$failed"
+}
+
 start_node() {
     local i=$1 name="lk$1" ip unit binary args kubeconfig token_dir
     ip=$(node_ip "$i")
@@ -128,16 +135,14 @@ up() {
     boot 1
     boot 2 & local boot2=$!
     boot 3 & local boot3=$!
-    wait "$boot2"
-    wait "$boot3"
+    wait_pair "$boot2" "$boot3"
     for name in lk2 lk3; do
         r "$name" "ping -q -c 3 -W 1 '$server_ip' >/dev/null"
     done
     start_node 1
     start_node 2 & local node2=$!
     start_node 3 & local node3=$!
-    wait "$node2"
-    wait "$node3"
+    wait_pair "$node2" "$node3"
     local nodes
     for _ in $(seq 1 120); do
         nodes=$(kubectl --kubeconfig "$config" --request-timeout=3s get nodes --no-headers 2>/dev/null |

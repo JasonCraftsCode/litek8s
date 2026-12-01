@@ -23,9 +23,15 @@ def stop_group(process):
     process.wait()
 
 
+def interrupt(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
 def main():
     tiers, case, timeout, path = sys.argv[1:]
     script = 'source "$COMPAT_DIR/lib.sh"; load_cases "$1"; "t_$CASE_ID"'
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
     with open(path, "w") as log:
         process = subprocess.Popen(
             ["bash", "-eo", "pipefail", "-c", script, "compat-case", tiers],
@@ -35,11 +41,9 @@ def main():
         try:
             status = "pass" if process.wait(timeout=int(timeout)) == 0 else "fail"
         except subprocess.TimeoutExpired:
-            stop_group(process)
             status = "timeout"
-        except KeyboardInterrupt:
+        finally:
             stop_group(process)
-            raise
     print(status)
 
 

@@ -60,7 +60,7 @@ EOF
 case_def multi_pod_to_pod M1 240 "pods on different nodes reach each other by pod IP, source addresses kept"
 t_multi_pod_to_pod() {
     need_nodes 2
-    use_ns
+    use_ns workload
     local nodes a b ip_a ip_b
     nodes=$(node_names)
     a=$(echo "$nodes" | sed -n 1p)
@@ -81,7 +81,7 @@ t_multi_pod_to_pod() {
 case_def multi_daemonset_every_node M1 240 "a DaemonSet runs on every node and every node's pod is reachable, by IP and through DNS"
 t_multi_daemonset_every_node() {
     need_nodes 2
-    use_ns
+    use_ns workload
     k -n "$NS" apply -f - >/dev/null <<'EOF'
 apiVersion: apps/v1
 kind: DaemonSet
@@ -124,7 +124,7 @@ EOF
 case_def multi_service_spreads M1 240 "a Service balances over endpoints on several nodes"
 t_multi_service_spreads() {
     need_nodes 2
-    use_ns
+    use_ns workload
     local nodes a b
     nodes=$(node_names)
     a=$(echo "$nodes" | sed -n 1p)
@@ -154,7 +154,7 @@ case_def multi_node_kill_deployment M1 600 "a Deployment keeps its replicas when
 t_multi_node_kill_deployment() {
     need_nodes 2
     need_power_commands
-    use_ns
+    use_ns workload
     local worker replicas=4
     worker=$(worker_node)
     [[ -n "$worker" ]] || { echo "no worker node (every node is a control plane)" >&2; return 1; }
@@ -199,7 +199,7 @@ case_def multi_node_short_outage M1 600 "a node that is back within its pods' to
 t_multi_node_short_outage() {
     need_nodes 2
     need_power_commands
-    use_ns
+    use_ns workload
     local worker before after
     worker=$(worker_node)
     [[ -n "$worker" ]] || { echo "no worker node (every node is a control plane)" >&2; return 1; }

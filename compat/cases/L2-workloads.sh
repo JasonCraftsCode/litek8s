@@ -2,7 +2,7 @@
 
 case_def deploy_ready L2 180 "a Deployment rolls out and reports Available"
 t_deploy_ready() {
-    use_ns
+    use_ns workload
     k -n "$NS" create deployment web --image=nginx:alpine --port=80 >/dev/null
     k -n "$NS" rollout status deployment/web --timeout=150s >/dev/null
     expect_eq "$(k -n "$NS" get deploy web -o jsonpath='{.status.availableReplicas}')" 1
@@ -10,7 +10,7 @@ t_deploy_ready() {
 
 case_def deploy_scale L2 180 "kubectl scale to 3 replicas, then back to 1"
 t_deploy_scale() {
-    use_ns
+    use_ns workload
     k -n "$NS" create deployment web --image=nginx:alpine >/dev/null
     k -n "$NS" scale deployment web --replicas=3 >/dev/null
     k -n "$NS" rollout status deployment/web --timeout=120s >/dev/null
@@ -19,13 +19,16 @@ t_deploy_scale() {
     wait_for 60 bash -c "[[ \$(kubectl -n $NS get pods -l app=web --no-headers 2>/dev/null | wc -l | tr -d ' ') == 1 ]]"
 }
 
-case_def deploy_rollout_undo L2 240 "image update rolls out a new ReplicaSet; undo restores it"
+case_def deploy_rollout_undo L2 240 "kubectl apply rolls out a new ReplicaSet; undo restores the previous image"
 t_deploy_rollout_undo() {
-    use_ns
-    k -n "$NS" create deployment web --image=nginx:1.27-alpine >/dev/null
+    use_ns workload
+    k -n "$NS" create deployment web --image=nginx:1.27-alpine --dry-run=client -o yaml |
+        k -n "$NS" apply -f - >/dev/null
     k -n "$NS" rollout status deployment/web --timeout=120s >/dev/null
-    k -n "$NS" set image deployment/web nginx=nginx:1.28-alpine >/dev/null
+    k -n "$NS" create deployment web --image=nginx:1.28-alpine --dry-run=client -o yaml |
+        k -n "$NS" apply -f - >/dev/null
     k -n "$NS" rollout status deployment/web --timeout=120s >/dev/null
+    expect_eq "$(k -n "$NS" get deploy web -o jsonpath='{.spec.template.spec.containers[0].image}')" nginx:1.28-alpine
     expect_eq "$(k -n "$NS" get rs -l app=web --no-headers | wc -l | tr -d ' ')" 2
     k -n "$NS" rollout undo deployment/web >/dev/null
     k -n "$NS" rollout status deployment/web --timeout=120s >/dev/null
@@ -34,7 +37,7 @@ t_deploy_rollout_undo() {
 
 case_def deploy_progress_deadline L2 120 "a rollout that cannot progress exceeds progressDeadlineSeconds"
 t_deploy_progress_deadline() {
-    use_ns
+    use_ns workload
     k -n "$NS" create deployment stuck --image=registry.invalid/none:1 >/dev/null
     k -n "$NS" patch deployment stuck -p '{"spec":{"progressDeadlineSeconds":10}}' >/dev/null
     local out
@@ -48,7 +51,7 @@ t_deploy_progress_deadline() {
 
 case_def pod_logs L2 120 "kubectl logs returns container stdout"
 t_pod_logs() {
-    use_ns
+    use_ns workload
     k -n "$NS" run talker --image=busybox:1.36 --restart=Never -- sh -c 'echo hello-compat; sleep 3600' >/dev/null
     k -n "$NS" wait --for=condition=Ready pod/talker --timeout=90s >/dev/null
     wait_for 20 bash -c "kubectl -n $NS logs talker | grep -q hello-compat"
@@ -56,14 +59,14 @@ t_pod_logs() {
 
 case_def pod_exec L2 120 "kubectl exec runs a command in the container"
 t_pod_exec() {
-    use_ns
+    use_ns workload
     client_pod
     expect_eq "$(k -n "$NS" exec client -- echo inside)" inside
 }
 
 case_def port_forward L2 150 "kubectl port-forward reaches the pod"
 t_port_forward() {
-    use_ns
+    use_ns workload
     k -n "$NS" run web --image=nginx:alpine --port=80 >/dev/null
     k -n "$NS" wait --for=condition=Ready pod/web --timeout=90s >/dev/null
     local port=$((20000 + RANDOM % 20000))
@@ -74,21 +77,21 @@ t_port_forward() {
 
 case_def job_complete L2 150 "a Job runs to completion"
 t_job_complete() {
-    use_ns
+    use_ns workload
     k -n "$NS" create job once --image=busybox:1.36 -- sh -c 'echo done' >/dev/null
     k -n "$NS" wait --for=condition=Complete job/once --timeout=120s >/dev/null
 }
 
 case_def cronjob_schedules L2 150 "a CronJob creates a Job on schedule"
 t_cronjob_schedules() {
-    use_ns
+    use_ns workload
     k -n "$NS" create cronjob tick --image=busybox:1.36 --schedule='*/1 * * * *' -- true >/dev/null
     wait_for 130 bash -c "[[ -n \$(kubectl -n $NS get jobs -o name 2>/dev/null) ]]"
 }
 
 case_def statefulset_ordinals L2 240 "a StatefulSet creates stable, ordered pod names"
 t_statefulset_ordinals() {
-    use_ns
+    use_ns workload
     cat <<EOF | k apply -f - >/dev/null
 apiVersion: v1
 kind: Service
@@ -113,7 +116,7 @@ EOF
 
 case_def daemonset_all_nodes L2 180 "a DaemonSet runs one pod per node"
 t_daemonset_all_nodes() {
-    use_ns
+    use_ns workload
     cat <<EOF | k apply -f - >/dev/null
 apiVersion: apps/v1
 kind: DaemonSet
@@ -131,7 +134,7 @@ EOF
 
 case_def multi_container_pod L2 150 "init container + two containers sharing an emptyDir"
 t_multi_container_pod() {
-    use_ns
+    use_ns workload
     cat <<EOF | k apply -f - >/dev/null
 apiVersion: v1
 kind: Pod
@@ -151,7 +154,7 @@ EOF
 
 case_def config_injection L2 150 "ConfigMap/Secret as env vars and mounted files"
 t_config_injection() {
-    use_ns
+    use_ns workload
     k -n "$NS" create configmap cfg --from-literal=MODE=fast >/dev/null
     k -n "$NS" create secret generic sec --from-literal=token=s3cr3t >/dev/null
     cat <<EOF | k apply -f - >/dev/null
@@ -175,7 +178,7 @@ EOF
 
 case_def http_readiness L2 150 "an httpGet readiness probe gates Ready"
 t_http_readiness() {
-    use_ns
+    use_ns workload
     cat <<EOF | k apply -f - >/dev/null
 apiVersion: v1
 kind: Pod
@@ -191,14 +194,14 @@ EOF
 
 case_def restart_on_crash L2 150 "a crashing container is restarted (restartCount > 0)"
 t_restart_on_crash() {
-    use_ns
+    use_ns workload
     k -n "$NS" run crashy --image=busybox:1.36 --restart=Always -- sh -c 'sleep 2; exit 1' >/dev/null
     wait_for 120 bash -c "[[ \$(kubectl -n $NS get pod crashy -o jsonpath='{.status.containerStatuses[0].restartCount}') -ge 1 ]]"
 }
 
 case_def pvc_local L2 180 "a PVC binds and keeps data across pod restarts"
 t_pvc_local() {
-    use_ns
+    use_ns workload
     cat <<EOF | k apply -f - >/dev/null
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -230,7 +233,7 @@ EOF
 
 case_def kubectl_top L2 240 "kubectl top nodes and pods read the resource metrics API"
 t_kubectl_top() {
-    use_ns
+    use_ns workload
     # A busy loop held to 200m by its limit: well above an idle pod's usage.
     k -n "$NS" apply -f - >/dev/null <<EOF
 apiVersion: v1

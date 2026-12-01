@@ -63,7 +63,7 @@ np_web_ip() {
 
 case_def netpol_ingress_pods L3 300 "a NetworkPolicy admits only the selected client pods, on a named port"
 t_netpol_ingress_pods() {
-    use_ns
+    use_ns workload
     np_web "$NS"
     np_client "$NS" allowed role=client
     np_client "$NS" other role=other
@@ -92,11 +92,12 @@ EOF
 
 case_def netpol_namespaces L3 300 "default deny, then namespaceSelector alone and combined with podSelector"
 t_netpol_namespaces() {
-    use_ns
+    use_ns workload
     local peer="$NS-peer"
     k create namespace "$peer" >/dev/null 2>&1 || k get namespace "$peer" >/dev/null
     # Expanded now: $peer is local and gone when the subshell exits.
     trap "kubectl delete namespace '$peer' --wait=false >/dev/null 2>&1" EXIT
+    wait_for_default_sa "$peer"
     np_web "$NS"
     np_client "$NS" local role=client
     np_client "$peer" client role=client
@@ -142,7 +143,7 @@ EOF
 
 case_def netpol_egress_dns L3 300 "egress isolation: DNS and the allowed pods only, and no DNS unless allowed"
 t_netpol_egress_dns() {
-    use_ns
+    use_ns workload
     np_web "$NS"
     np_client "$NS" client role=client
     local ip
@@ -184,7 +185,7 @@ EOF
 
 case_def netpol_ipblock L3 300 "an ipBlock with except admits every address but the excepted one"
 t_netpol_ipblock() {
-    use_ns
+    use_ns workload
     np_web "$NS"
     np_client "$NS" a role=client
     np_client "$NS" b role=client

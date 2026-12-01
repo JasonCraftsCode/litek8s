@@ -42,11 +42,19 @@ k() {
 }
 
 # Create (or reuse) a namespace dedicated to the current case and export it as
-# $NS. The runner deletes it after the case, pass or fail.
+# $NS. Workload cases also wait for admission's default ServiceAccount.
+# The runner deletes the namespace after the case, pass or fail.
 use_ns() {
     NS="compat-${CASE_ID//_/-}"
     k create namespace "$NS" >/dev/null 2>&1 || k get namespace "$NS" >/dev/null
     export NS
+    if [[ "${1:-}" == workload ]]; then
+        wait_for_default_sa "$NS"
+    fi
+}
+
+wait_for_default_sa() {
+    wait_for 30 k --request-timeout=5s -n "$1" get serviceaccount default
 }
 
 # Poll `"$@"` once a second until it succeeds or <secs> elapse.

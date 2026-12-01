@@ -34,7 +34,7 @@ bench/spec12-cluster.sh down
 
 Run `down` after retaining the evidence even when a check fails. The VM harness uses three sparse overlays, 2 vCPUs and 3 GiB RAM per VM, and an SSH tunnel bound to loopback. A dedicated directory can reuse a read-only guest image by symlink under `images/`. Override `SPEC12_SSH_BASE`, `SPEC12_API_PORT`, and `BENCH_LAN_PORT` with unused ports when multiple runs overlap. Run performance checks with other guests and build workloads idle.
 
-`run.json` records the fixture commit, clients, server version, selected integrations and exact corpus command. `corpus/results.jsonl` and the case logs retain passes, failures and timeouts. A missing case aborts scoring. You can rescore a retained matrix with `python3 compat/workflow-coverage.py score --profile "$profile" "$report_dir/workflows/corpus/results.jsonl"`. The score measures the workflows in the catalog. The compatibility corpus and Kubernetes conformance have separate results.
+`run.json` records the measured profile, fixture commit, clients, server version, selected components, and checksums of the workflow catalog and results. Bundled runs verify WAL storage, crun on all nodes, built-in networking and policy, and the default local-path StorageClass. `corpus/results.jsonl` and the case logs retain passes, failures, and timeouts. Rescore a complete run with `python3 compat/workflow-coverage.py score "$report_dir/workflows"`. The compatibility corpus and Kubernetes conformance have separate results.
 
 ## Reproduce paired performance checks
 
