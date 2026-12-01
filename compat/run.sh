@@ -7,6 +7,7 @@
 #   compat/run.sh --only cm_create_get    # specific cases (comma-separated)
 #   compat/run.sh --target k3d-baseline   # label used in the results dir
 #   compat/run.sh --max-case-seconds 30   # cap every case's timeout (quick scoring)
+#   compat/run.sh --out /path/to/run     # write artifacts to a new directory
 #
 # Results: compat/results/<timestamp>-<target>/{results.jsonl,summary.md,logs/}
 set -uo pipefail
@@ -19,6 +20,7 @@ source "$COMPAT_DIR/lib.sh"
 tiers="L0,L1,L2,L3,L4"
 only=""
 max_case=0
+out=""
 target=$(kubectl config current-context 2>/dev/null || echo unknown)
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -26,7 +28,8 @@ while [[ $# -gt 0 ]]; do
         --only) only=$2; shift 2 ;;
         --target) target=$2; shift 2 ;;
         --max-case-seconds) max_case=$2; shift 2 ;;
-        -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+        --out) out=$2; shift 2 ;;
+        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -36,8 +39,8 @@ for f in "$COMPAT_DIR"/cases/*.sh; do
     [[ ",$tiers," == *",$tier,"* ]] && source "$f"
 done
 
-out="$COMPAT_DIR/results/$(date +%Y%m%d-%H%M%S)-$target"
-mkdir -p "$out/logs"
+out=${out:-"$COMPAT_DIR/results/$(date +%Y%m%d-%H%M%S)-$target"}
+mkdir -p "$(dirname "$out")" && mkdir "$out" "$out/logs" || exit 2
 results="$out/results.jsonl"
 : >"$results"
 
@@ -80,7 +83,7 @@ for i in "${!COMPAT_CASES[@]}"; do
     printf '%-4s %-26s %-7s %4ss  %s\n' "$tier" "$id" "$status" "$elapsed" \
         "$([[ $status == pass ]] || echo "$detail" | cut -c1-90)"
     # Per-case namespace cleanup; don't wait, deletion runs in the background.
-    kubectl delete namespace "compat-${id//_/-}" --wait=false >/dev/null 2>&1 || true
+    k --request-timeout=5s delete namespace "compat-${id//_/-}" --wait=false >/dev/null 2>&1 || true
 done
 
 python3 "$COMPAT_DIR/summary.py" "$out" "$target" >"$out/summary.md"
