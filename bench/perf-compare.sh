@@ -42,6 +42,7 @@ if [ "$#" -gt 1 ] || [[ "${1:-}" == -* ]]; then
 fi
 
 ROOT="$(git rev-parse --show-toplevel)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BASE_REF="${1:-main}"
 WORK="${PERF_WORK:-$(mktemp -d)}"
 mkdir -p "$WORK"
@@ -165,7 +166,7 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
 done
 
 if [ -n "$PAIRS" ]; then
-  report="$(python3 "$ROOT/bench/perf-report.py" "$WORK" "$PAIRS")" || exit 1
+  report="$(python3 "$SCRIPT_DIR/perf-report.py" "$WORK" "$PAIRS")" || exit 1
   printf '%s\n' "$report" | tee "$WORK/report.md"
   summary "$report"
 fi

@@ -70,6 +70,7 @@ workflow_pvc_verify() {
 case_def workflow_pod_recovery W1 240 "a Service reaches the replacement for its deleted Deployment Pod"
 t_workflow_pod_recovery() {
     use_ns
+    wait_for 30 k -n "$NS" get serviceaccount default
     k -n "$NS" apply -f - <<'EOF_MANIFEST'
 apiVersion: apps/v1
 kind: Deployment

@@ -25,8 +25,15 @@ port_of() { echo "$((22441 + ${1#pgo}))"; }
 log() { echo "pgo: $*" >&2; }
 
 up() {
+    local vm
+    local -a guests=("${nodes[@]}")
+    case "${1:-all}" in
+        all) ;;
+        single) guests=(pgo1) ;;
+        *) echo "up expects single or all" >&2; return 2 ;;
+    esac
     "$vm_tool" key >/dev/null
-    for vm in "${nodes[@]}"; do
+    for vm in "${guests[@]}"; do
         "$vm_tool" up "$vm" "$(port_of "$vm")" "${PGO_VM_MEM:-2048}" "${PGO_VM_CPUS:-2}" "$(ip_of "$vm")"
         r "$vm" "mkdir -p '$guest' && command -v crun >/dev/null && command -v iptables >/dev/null" ||
             r "$vm" 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables'
@@ -137,15 +144,29 @@ if [[ "${args[0]}" == agent ]]; then
     # The workload waits for the worker Node's Ready condition.
     exit 0
 fi
-for _ in $(seq 1 120); do
+for _ in $(seq 1 600); do
     if [[ -f "$dir/kubeconfig" ]]; then
         sudo install -m 0600 -o bench -g bench "$dir/kubeconfig" "$dir/client.kubeconfig"
         if "$guest/kubectl" --kubeconfig="$dir/client.kubeconfig" --request-timeout=1s get --raw /readyz >/dev/null 2>&1; then
+            if [[ "$topology" == single && "$stage" =~ ^(base|head)$ ]]; then
+                api=$(python3 -c 'import time; print(time.monotonic_ns() // 1000)')
+                started=$(systemctl show "$unit" -p ExecMainStartTimestampMonotonic --value)
+                for _ in $(seq 1 600); do
+                    if [[ $("$guest/kubectl" --kubeconfig="$dir/client.kubeconfig" --request-timeout=1s get node "$vm" -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) == True ]]; then
+                        node=$(python3 -c 'import time; print(time.monotonic_ns() // 1000)')
+                        printf '%s %s\n' "$((api - started))" "$((node - started))" >"$dir/startup-us"
+                        exit 0
+                    fi
+                    sleep 0.2
+                done
+                echo "$vm API is ready but its Node never became Ready" >&2
+                exit 1
+            fi
             exit 0
         fi
     fi
     sudo systemctl is-active --quiet "$unit" || break
-    sleep 1
+    sleep 0.2
 done
 echo "$vm failed to become ready" >&2
 exit 1
@@ -166,7 +187,7 @@ stage_binary() {
 }
 
 run_case() (
-    [[ $# -eq 4 ]] || { echo "usage: $0 run BUILD_DIR warm|stock|train|optimize worker|single|leader TAG" >&2; exit 2; }
+    [[ $# -eq 4 ]] || { echo "usage: $0 run BUILD_DIR STAGE worker|single|leader TAG" >&2; exit 2; }
     local build stage=$2 topology=$3 tag=$4 vm binary profile_pid profile rc=0
     local measured=pgo1 join_token=join-token
     local -a active=(pgo1)
@@ -177,7 +198,11 @@ run_case() (
         leader) active=("${nodes[@]}") ;;
         *) echo "Expected worker, single, or leader" >&2; exit 2 ;;
     esac
-    case "$stage" in warm|stock|train|optimize) ;; *) echo "Invalid stage" >&2; exit 2 ;; esac
+    case "$stage" in
+        warm|stock|train|optimize) ;;
+        base|head) [[ "$topology" == single ]] || { echo "base/head uses the single-node topology" >&2; exit 2; } ;;
+        *) echo "Invalid stage" >&2; exit 2 ;;
+    esac
     build=$(cd "$1" && pwd)
     local case_dir="$guest/$tag"
     mkdir -p "$build/results" "$build/raw"
@@ -233,6 +258,15 @@ compare() {
     done
 }
 
+pair() {
+    [[ $# -eq 2 ]] || { echo "usage: $0 pair BUILD_DIR TAG" >&2; exit 2; }
+    local stage index=0
+    for stage in base head head base base head; do
+        index=$((index+1))
+        run_case "$1" "$stage" single "$2-single-$index"
+    done
+}
+
 train() {
     [[ $# -eq 2 ]] || { echo "usage: $0 train BUILD_DIR TAG" >&2; exit 2; }
     local topology
@@ -242,13 +276,14 @@ train() {
 }
 
 case "${1:-}" in
-    up) up ;;
+    up) shift; up "$@" ;;
     run) shift; run_case "$@" ;;
     train) shift; train "$@" ;;
     compare) shift; compare "$@" ;;
+    pair) shift; pair "$@" ;;
     down)
         for vm in "${nodes[@]}"; do "$vm_tool" down "$vm"; done
         "$vm_tool" lanhub-stop
         ;;
-    *) echo "usage: $0 up | run BUILD_DIR warm|stock|train|optimize worker|single|leader TAG | train BUILD_DIR TAG | compare BUILD_DIR TAG | down" >&2; exit 2 ;;
+    *) echo "usage: $0 up [single|all] | run BUILD_DIR STAGE TOPOLOGY TAG | train BUILD_DIR TAG | compare BUILD_DIR TAG | pair BUILD_DIR TAG | down" >&2; exit 2 ;;
 esac

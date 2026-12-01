@@ -75,6 +75,12 @@ class Workload:
                 fields[name] = int(value.split()[0])
         return fields
 
+    def unit_cgroup(self):
+        group = self.command("systemctl", "show", "-p", "ControlGroup", "--value", self.unit).strip()
+        if not group.startswith("/"):
+            raise RuntimeError(f"missing systemd cgroup for {self.unit}")
+        return pathlib.Path("/sys/fs/cgroup", group.lstrip("/"))
+
     def latency(self):
         config = json.loads(self.k("config", "view", "--minify", "--raw", "-o", "json"))
         cluster = config["clusters"][0]["cluster"]
@@ -199,6 +205,27 @@ def exercise(work, stage, topology, tag, nodes):
     time.sleep(8)
     results = {"tag": tag, "stage": stage, "topology": topology, "nodes": nodes,
                "idle_pss_kib": work.pss()}
+    measured = stage in ("base", "head")
+    if measured:
+        group = work.unit_cgroup()
+
+        def cpu_usec():
+            counters = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
+            return int(counters["usage_usec"])
+
+        started = time.monotonic_ns()
+        cpu_before = cpu_usec()
+        time.sleep(15)
+        cpu_after = cpu_usec()
+        elapsed_ns = time.monotonic_ns() - started
+        api_us, node_us = map(int, (work.directory / "startup-us").read_text().split())
+        results.update(
+            api_ready_ms=api_us / 1000,
+            node_ready_ms=node_us / 1000,
+            idle_pss_kib=work.pss(),
+            idle_cpu_core_pct=100_000 * (cpu_after - cpu_before) / elapsed_ns,
+            idle_cgroup_bytes=int((group / "memory.current").read_text()),
+        )
     labels = {"app": "web"}
     web = {"name": "web", "image": IMAGE, "ports": [{"containerPort": 8080}],
            "env": [{"name": "VERSION", "value": "v1"},
@@ -252,9 +279,11 @@ def exercise(work, stage, topology, tag, nodes):
 
         results["rollout_ms"] = timed(upgrade)
         results["upgraded_endpoints"] = work.wait_for_service("v2", count)
+        scale_started = time.monotonic()
         work.in_namespace("scale", "deployment/web", f"--replicas={count + 1}")
         wait_rollout()
         endpoints = work.wait_for_service("v2", count + 1)
+        results["scale_ms"] = (time.monotonic() - scale_started) * 1000
 
         def recover():
             work.in_namespace("delete", f"pod/{endpoints[0]}", "--wait=true")
@@ -271,6 +300,8 @@ def exercise(work, stage, topology, tag, nodes):
         thread.join()
     results["settled_pss_kib"] = work.pss()
     results["peak_pss_kib"] = max([*samples, results["settled_pss_kib"]], key=lambda s: s["Pss"])
+    if measured:
+        results["peak_cgroup_bytes"] = int((group / "memory.peak").read_text())
     events = json.loads(work.in_namespace("get", "events", "-o", "json"))["items"]
     if any(event.get("reason") == "Pulling" for event in events):
         raise RuntimeError("a workload image pull entered the benchmark; warm the cache before measuring")
