@@ -62,11 +62,12 @@ administrador del cluster, con o sin token. Los clusters de desarrollo
     rechazos 10 s. El usuario del kubeconfig es cómo el servidor se
     autentica ante él (certificado de cliente, `token` o `tokenFile`).
 
-  Los tokens bearer se prueban en el orden de kube-apiserver: tokens
-  estáticos, luego los tokens de service account de este cluster u OIDC
-  (según el emisor del token), los tokens de join y de agente, y por último
-  el webhook. La API `TokenReview` en sí sigue comprobando solo tokens de
-  service account.
+  La API y `TokenReview` comparten el autenticador bearer. Prueba los
+  tokens estáticos, de service account, OIDC, de join y de agente de
+  litek8s, y por último el webhook. Las revisiones que omiten
+  `spec.audiences` usan las audiencias de la API
+  (`https://kubernetes.default.svc.cluster.local` y `k3s`). Una extensión
+  con su propia audiencia debe pedirla y comprobar `status.audiences`.
 - **Impersonation**: cabeceras `Impersonate-User` / `-Group`, permitidas con el
   verbo `impersonate` (`kubectl --as`).
 - **Anónimo**: solo `/healthz`, `/livez`, `/readyz`, `/version`, `/cacerts` y

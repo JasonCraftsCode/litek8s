@@ -188,7 +188,8 @@ mod tests {
         api.set_authorization_mode(rbac::Mode::Rbac);
         let api = Arc::new(api);
         let token = credential(&api, "default")?;
-        assert!(api.authenticate_service_account(&token).is_err());
+        assert!(api.authenticate_service_account(&token, &crate::kube::sa_token::DEFAULT_AUDIENCES).is_err());
+        assert!(api.authenticate_service_account(&token, &["https://metrics.k8s.io"]).is_ok());
         let payload = token.split('.').nth(1).expect("JWT payload");
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload)?;
         let claims: Value = serde_json::from_slice(&payload)?;

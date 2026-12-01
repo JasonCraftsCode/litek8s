@@ -803,6 +803,76 @@ async fn rbac_audit_logs_but_allows() -> Result<()> {
 }
 
 #[tokio::test]
+async fn token_review_uses_api_audiences_by_default() -> Result<()> {
+    let (addr, admin, _) = start_authorized(litek8s::kube::rbac::Mode::Rbac).await?;
+    let account_token = sa_token(&addr, &admin, "default", "reviewed", &["vault", "backup"]).await?;
+    let admin = bearer(&admin);
+    let admin_headers = [("Authorization", admin.as_str())];
+    let path = "/apis/authentication.k8s.io/v1/tokenreviews";
+    let account_auth = bearer(&account_token);
+    let (code, _) = call_as(&addr, "POST", path, &admin_headers, Some(json!({"spec": {}}))).await?;
+    assert_eq!(code, 400);
+    let (code, review) = call_as(&addr, "POST", path, &admin_headers, Some(json!({"spec": {"token": account_token}}))).await?;
+    assert_eq!(code, 201, "{review}");
+    assert!(review["status"]["error"].is_string(), "{review}");
+    assert_ne!(review["status"]["authenticated"], true, "{review}");
+    let (code, review) = call_as(&addr, "POST", path, &admin_headers, Some(json!({"spec": {"token": account_token, "audiences": ["other", "backup"]}}))).await?;
+    assert_eq!(code, 201, "{review}");
+    assert_eq!(review["status"]["audiences"], json!(["backup"]), "{review}");
+    assert_eq!(review["status"]["user"]["username"], "system:serviceaccount:default:reviewed");
+    assert_eq!(call_as(&addr, "GET", "/api", &[("Authorization", &account_auth)], None).await?.0, 401);
+    assert_eq!(call_as(&addr, "GET", "/version", &[("Authorization", "Bearer unknown")], None).await?.0, 401);
+    Ok(())
+}
+
+#[tokio::test]
+async fn service_account_token_binding_is_validated_at_issuance_and_use() -> Result<()> {
+    let (addr, admin, _) = start_authorized(litek8s::kube::rbac::Mode::Rbac).await?;
+    let admin = bearer(&admin);
+    let headers = [("Authorization", admin.as_str())];
+    let token_path = "/api/v1/namespaces/default/serviceaccounts/default/token";
+    let send = |method, path, body| call_as(&addr, method, path, &headers, Some(body));
+    let (code, error) = send("POST", token_path, json!({"spec": {"expirationSeconds": 599}})).await?;
+    assert_eq!(code, 422, "{error}");
+    let (code, error) = send("POST", token_path, json!({"metadata": {"namespace": "other"}})).await?;
+    assert_eq!(code, 400, "{error}");
+    let (code, error) = send("POST", token_path, json!({"metadata": {"name": "other"}})).await?;
+    assert_eq!(code, 422, "{error}");
+    let (code, error) = send("POST", token_path, json!({"spec": {"boundObjectRef": {"apiVersion": "v1", "kind": "ConfigMap", "name": "bound"}}})).await?;
+    assert_eq!(code, 400, "{error}");
+
+    let pods_path = "/api/v1/namespaces/default/pods";
+    let accounts_path = "/api/v1/namespaces/default/serviceaccounts";
+    assert_eq!(send("POST", accounts_path, json!({"metadata": {"name": "other"}})).await?.0, 201);
+    let (code, pod) = send("POST", pods_path, json!({"metadata": {"name": "bound-pod"}, "spec": {"serviceAccountName": "other", "containers": [{"name": "main", "image": "busybox"}]}})).await?;
+    assert_eq!(code, 201, "{pod}");
+    let (code, error) = send("POST", token_path, json!({"spec": {"boundObjectRef": {"kind": "Pod", "apiVersion": "v1", "name": "bound-pod", "uid": pod["metadata"]["uid"]}}})).await?;
+    assert_eq!(code, 400, "{error}");
+
+    for (collection, kind) in [("/api/v1/namespaces/default/secrets", "Secret"), ("/api/v1/nodes", "Node")] {
+        let object_path = format!("{collection}/bound");
+        let (code, object) = call_as(&addr, "POST", collection, &headers, Some(json!({"metadata": {"name": "bound"}}))).await?;
+        assert_eq!(code, 201, "{object}");
+        let (code, error) = send("POST", token_path, json!({"spec": {"boundObjectRef": {"kind": kind, "name": "bound", "uid": "stale"}}})).await?;
+        assert_eq!(code, 409, "{error}");
+        let (code, token) = send("POST", token_path, json!({"spec": {"boundObjectRef": {"kind": kind, "apiVersion": "v1", "name": "bound", "uid": object["metadata"]["uid"]}}})).await?;
+        assert_eq!(code, 201, "{token}");
+        let token = token["status"]["token"].as_str().context("missing token")?;
+        let bearer = bearer(token);
+        let token_headers = [("Authorization", bearer.as_str())];
+        assert_eq!(call_as(&addr, "GET", "/api", &token_headers, None).await?.0, 200);
+        assert_eq!(call_as(&addr, "DELETE", &object_path, &headers, None).await?.0, 200);
+        assert_eq!(call_as(&addr, "POST", collection, &headers, Some(json!({"metadata": {"name": "bound"}}))).await?.0, 201);
+        assert_eq!(call_as(&addr, "GET", "/api", &token_headers, None).await?.0, 401);
+        let (code, review) = send("POST", "/apis/authentication.k8s.io/v1/tokenreviews", json!({"spec": {"token": token}})).await?;
+        assert_eq!(code, 201, "{review}");
+        assert_ne!(review["status"]["authenticated"], true, "{review}");
+        assert!(review["status"]["error"].as_str().is_some_and(|error| error.contains("invalidated")), "{review}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn default_cluster_roles_and_aggregation() -> Result<()> {
     let (addr, admin, state) = start_authorized(litek8s::kube::rbac::Mode::Rbac).await?;
     tokio::spawn(litek8s::kube::rbac::run_aggregation(state));

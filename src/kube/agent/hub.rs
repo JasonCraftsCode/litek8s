@@ -940,13 +940,8 @@ fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &st
                 _ => (name.to_string(), String::new(), String::new(), None),
             };
             let audiences = if aud.is_empty() { Vec::new() } else { vec![aud] };
-            let bound = (!pod.is_empty()).then_some(("Pod", pod.as_str()));
-            // Like --service-account-extend-token-expiration: the kubelet's
-            // default-lifetime tokens stay valid for a year.
-            let exp = match exp.unwrap_or(3607) {
-                3607 => 365 * 24 * 3600,
-                e => e.max(600),
-            };
+            let bound = (!pod.is_empty()).then_some(crate::kube::sa_token::BoundObjectRef { api_version: "v1", kind: "Pod", name: &pod, uid: None });
+            let exp = exp.unwrap_or(crate::kube::sa_token::PROJECTED_TOKEN_LIFETIME).clamp(600, 1 << 32);
             api.mint_token(namespace, &sa, audiences, exp, bound).ok().map(|(token, _)| json!({"token": token}))
         }
         _ => None,

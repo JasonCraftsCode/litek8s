@@ -24,9 +24,9 @@ unchanged: they stay open (`AlwaysAllow`) on 127.0.0.1.
   server writes (`/etc/litek8s/kubeconfig.yaml`) and the context `install
   --ssh` and `cluster apply` add hold `system:admin` in `system:masters`
   (allowed everything), valid ten years.
-- **Pods**: their service account token (signature, account, bound pod and
-  audience checked, as TokenReview does). A token for another audience (one
-  minted for Vault) is refused.
+- **Pods**: their service account token. The API checks its signature,
+  audience, service account, and bound Pod, Secret, or Node. A token minted
+  for Vault is accepted in a TokenReview requesting the Vault audience.
 - **Nodes**: the agent token (`<data-dir>/agent-token`, `K10<CA hash>::node:<secret>`)
   joins a node and opens its agent connection; it is no admin credential.
   As a bearer token it authenticates only a node that already joined,
@@ -55,16 +55,18 @@ unchanged: they stay open (`AlwaysAllow`) on 127.0.0.1.
     [kubelogin](https://github.com/int128/kubelogin).
   - `--authentication-token-webhook-config-file webhook.yaml`: a kubeconfig
     whose cluster is a service that authenticates other bearer tokens. It
-    gets a `TokenReview` (`authentication.k8s.io/v1`) for every token the
-    server does not recognize itself; answers are cached for
+    gets a `TokenReview` (`authentication.k8s.io/v1`) for bearer tokens that
+    reach it, including the requested audiences. Approvals are cached for
     `--authentication-token-webhook-cache-ttl` (default 2m), rejections for
-    10 s. The kubeconfig's user is how the server authenticates to it
+    10 s, keyed by token and audiences. The kubeconfig's user is how the server authenticates to it
     (client certificate, `token` or `tokenFile`).
 
-  Bearer tokens are tried in kube-apiserver's order: static tokens, then
-  this cluster's service account tokens or OIDC (by the token's issuer),
-  the join and agent tokens, then the webhook. The `TokenReview` API itself
-  still checks service account tokens only.
+  The API and `TokenReview` share a bearer authenticator. It tries static
+  tokens, service account tokens, OIDC, litek8s join and agent credentials,
+  and the token webhook in order. Reviews that omit `spec.audiences` use
+  the API audiences (`https://kubernetes.default.svc.cluster.local` and
+  `k3s`). An extension with its own audience must request it explicitly
+  and check the returned `status.audiences`.
 - **Impersonation**: `Impersonate-User` / `-Group` headers, allowed with the
   `impersonate` verb (`kubectl --as`).
 - **Anonymous**: only `/healthz`, `/livez`, `/readyz`, `/version`, `/cacerts`

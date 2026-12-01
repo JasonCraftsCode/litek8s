@@ -4,15 +4,15 @@
 //! Who a request comes from, in order:
 //! - a request another HA server forwarded, with the user it authenticated
 //!   (trusted only with the cluster secret alongside);
+//! - a TLS client certificate signed by the client CA (CN user, O groups);
 //! - `Authorization: Bearer`: a static token (`--token-auth-file`), a
-//!   service account token this cluster signed (account, bound pod and
+//!   service account token this cluster signed (account, bound object and
 //!   audience checked as TokenReview does) or an OIDC ID token (by its
 //!   issuer), the cluster's join token (`system:masters`: whoever holds it
 //!   can join a server and read every key anyway), or its agent token with
 //!   a joined node's name and password (`system:node:<name>` in
 //!   `system:nodes`); what none of them knows goes to the token webhook
 //!   when one is configured (`token_auth`);
-//! - a TLS client certificate signed by the client CA (CN user, O groups);
 //! - else anonymous, which only reaches the public paths ([`is_public`]).
 //!
 //! Then `Impersonate-*` headers, checked with the `impersonate` verb, and
@@ -27,6 +27,7 @@ use serde_json::json;
 
 use super::rbac::{self, Attributes, Mode, UserInfo};
 use super::server::{ApiError, ApiState};
+use super::token_auth::{AuthenticatedToken, audience_intersection};
 
 /// The user a forwarding HA server authenticated (base64 JSON).
 pub const FORWARDED_USER_HEADER: &str = "x-litek8s-forwarded-user";
@@ -83,10 +84,17 @@ pub fn is_public(method: &Method, path: &str) -> bool {
     let p = path.trim_end_matches('/');
     let get = *method == Method::GET || *method == Method::HEAD;
     match p {
-        "/apis/agent.litek8s.dev/v1/connect" | "/apis/agent.litek8s.dev/v1/join" => true,
         "/version" | "/.well-known/openid-configuration" | "/openid/v1/jwks" | "/cacerts" => get,
         _ => get && ["/healthz", "/livez", "/readyz"].iter().any(|probe| p == *probe || p.starts_with(&format!("{probe}/"))),
     }
+}
+
+/// Agent RPCs authenticate at their handlers, including first-time joins.
+fn is_agent_rpc(method: &Method, path: &str) -> bool {
+    matches!(
+        (method, path.trim_end_matches('/')),
+        (&Method::GET, "/apis/agent.litek8s.dev/v1/connect") | (&Method::POST, "/apis/agent.litek8s.dev/v1/join")
+    )
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -113,56 +121,93 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
             }
         }
     }
-    let auth = header("authorization");
-    if let Some(token) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
-        let token = token.trim();
-        let tokens = &state.authz.tokens;
-        if let Some(user) = tokens.static_user(token) {
-            return Ok(Some(user));
-        }
-        if token.matches('.').count() == 2 {
-            if let Some(oidc) = tokens.oidc_for(token) {
-                return oidc.authenticate(token).await.map(Some);
-            }
-            return match (state.authenticate_service_account(token), tokens.webhook()) {
-                (Ok(user), _) => Ok(Some(user)),
-                (Err(_), Some(webhook)) => webhook.authenticate(token).await.map(Some),
-                (Err(e), None) => Err(e),
-            };
-        }
-        return match super::join::token_kind(state, token) {
-            Some(super::join::TokenKind::Join) => {
-                Ok(Some(UserInfo { username: CLUSTER_TOKEN_USER.into(), groups: vec![rbac::MASTERS.into(), NODES.into()], ..Default::default() }.authenticated()))
-            }
-            Some(super::join::TokenKind::Agent) => {
-                let node = header(super::join::NODE_HEADER);
-                if super::join::node_password_matches(state, node, header(super::join::PASSWORD_HEADER)) {
-                    Ok(Some(UserInfo { username: format!("system:node:{node}"), groups: vec![NODES.into()], ..Default::default() }.authenticated()))
-                } else {
-                    Err("the agent token authenticates only a joined node (its name and node password)".into())
-                }
-            }
-            None => match tokens.webhook() {
-                Some(webhook) => webhook.authenticate(token).await.map(Some),
-                None => Err("invalid bearer token".into()),
-            },
-        };
+    if conn.cert_user.is_some() {
+        return Ok(conn.cert_user.clone());
     }
-    if !auth.is_empty() {
-        return Err("unsupported authorization scheme (bearer tokens and client certificates only)".into());
+    match bearer_token(header("authorization")) {
+        Some(token) => authenticate_bearer(state, token, &super::sa_token::DEFAULT_AUDIENCES, Some((header(super::join::NODE_HEADER), header(super::join::PASSWORD_HEADER))))
+            .await.map(|identity| Some(identity.user)),
+        None => Ok(None),
     }
-    Ok(conn.cert_user.clone())
+}
+
+pub(crate) fn bearer_token(authorization: &str) -> Option<&str> {
+    let mut parts = authorization.trim().splitn(3, ' ');
+    let scheme = parts.next()?;
+    let token = parts.next()?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+/// TokenReview and the HTTP bearer authenticator use the same policy.
+/// A review supplies only a bearer token, so it has no node credentials.
+pub(crate) async fn authenticate_bearer(
+    state: &ApiState,
+    token: &str,
+    wanted: &[&str],
+    node_credentials: Option<(&str, &str)>,
+) -> Result<AuthenticatedToken, String> {
+    let tokens = &state.authz.tokens;
+    let implicit = audience_intersection(&super::sa_token::DEFAULT_AUDIENCES, wanted);
+    if !implicit.is_empty()
+        && let Some(user) = tokens.static_user(token)
+    {
+        return Ok(AuthenticatedToken { user, audiences: implicit });
+    }
+    let mut error = None;
+    // Only tokens claiming our issuer are candidates for the local signer.
+    if super::token_auth::unverified_claims(token).as_ref().and_then(|claims| claims["iss"].as_str()) == Some(super::sa_token::ISSUER) {
+        match state.authenticate_service_account(token, wanted) {
+            Ok(identity) => return Ok(identity),
+            Err(err) => error = Some(err),
+        }
+    }
+    if !implicit.is_empty()
+        && let Some(oidc) = tokens.oidc_for(token)
+    {
+        match oidc.authenticate(token).await {
+            Ok(user) => return Ok(AuthenticatedToken { user, audiences: implicit }),
+            Err(err) => error = Some(err),
+        }
+    }
+    // The join and agent secrets belong to litek8s. Keep them out of
+    // external TokenReview webhooks even if their audience does not match.
+    match super::join::token_kind(state, token) {
+        Some(_) if implicit.is_empty() => return Err("invalid bearer token".into()),
+        Some(super::join::TokenKind::Join) => {
+            let user = UserInfo { username: CLUSTER_TOKEN_USER.into(), groups: vec![rbac::MASTERS.into(), NODES.into()], ..Default::default() }.authenticated();
+            return Ok(AuthenticatedToken { user, audiences: implicit });
+        }
+        Some(super::join::TokenKind::Agent) => {
+            let (node, _) = node_credentials.filter(|(node, password)| super::join::node_password_matches(state, node, password))
+                .ok_or("the agent token authenticates only a joined node (its name and node password)")?;
+            let user = UserInfo { username: format!("system:node:{node}"), groups: vec![NODES.into()], ..Default::default() }.authenticated();
+            return Ok(AuthenticatedToken { user, audiences: implicit });
+        }
+        None => {}
+    }
+    if let Some(webhook) = tokens.webhook() {
+        match webhook.authenticate(token, wanted).await {
+            Ok(Some(identity)) => return Ok(identity),
+            Ok(None) => {}
+            Err(err) if error.is_none() => error = Some(err),
+            Err(_) => {}
+        }
+    }
+    Err(error.unwrap_or_else(|| "invalid bearer token".into()))
 }
 
 /// Authenticate and authorize a request. `Ok(user)`: go ahead, as `user`
 /// (`None`: no credentials under AlwaysAllow, the old unrestricted mode).
 pub(crate) async fn check(state: &Arc<ApiState>, method: &Method, path: &str, query: &HashMap<String, String>, headers: &HeaderMap, conn: &Conn) -> Result<Option<UserInfo>, ApiError> {
+    if is_agent_rpc(method, path) {
+        return Ok(None);
+    }
     let mode = state.authz.mode;
     let public = is_public(method, path);
     let user = match authenticate(state, headers, conn).await {
         Ok(user) => user,
         Err(reason) => match mode {
-            Mode::Rbac if !public => {
+            Mode::Rbac => {
                 log_once(state, format!("401 {reason} {method} {path}"), || format!("apiserver: authentication failed ({reason}): {method} {path}"));
                 return Err(unauthorized());
             }
@@ -332,7 +377,7 @@ mod tests {
         for p in ["/healthz", "/livez", "/readyz", "/readyz/ping", "/version", "/.well-known/openid-configuration", "/openid/v1/jwks", "/cacerts"] {
             assert!(is_public(&Method::GET, p), "{p}");
         }
-        assert!(is_public(&Method::POST, "/apis/agent.litek8s.dev/v1/join"));
+        assert!(is_agent_rpc(&Method::POST, "/apis/agent.litek8s.dev/v1/join"));
         for p in ["/api", "/apis", "/metrics", "/api/v1/secrets", "/healthzz", "/openapi/v2", "/litek8s/v1/logs", "/prometheus/api/v1/query"] {
             assert!(!is_public(&Method::GET, p), "{p}");
         }

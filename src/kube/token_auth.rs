@@ -29,6 +29,16 @@ use sha2::Digest;
 
 use super::rbac::UserInfo;
 
+#[derive(Clone, Debug)]
+pub(crate) struct AuthenticatedToken {
+    pub user: UserInfo,
+    pub audiences: Vec<String>,
+}
+
+pub(crate) fn audience_intersection(accepted: &[&str], requested: &[&str]) -> Vec<String> {
+    requested.iter().filter(|audience| accepted.contains(audience)).map(|audience| (*audience).to_owned()).collect()
+}
+
 /// How long a remote issuer or webhook may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// A token naming an unknown key refetches the issuer's keys at most this often.
@@ -192,9 +202,12 @@ fn b64url(s: &str) -> Option<Vec<u8>> {
 }
 
 /// A JWT's payload, signature not checked.
-fn unverified_claims(token: &str) -> Option<Value> {
+pub(super) fn unverified_claims(token: &str) -> Option<Value> {
     let mut parts = token.split('.');
     let (_, payload, _) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
     serde_json::from_slice(&b64url(payload)?).ok()
 }
 
@@ -408,14 +421,15 @@ fn verify_jws(alg: &str, key: &Value, message: &[u8], signature: &[u8]) -> bool 
 
 // ---- Webhook ----
 
-type Cached = (Instant, Result<UserInfo, String>);
+type WebhookAnswer = Result<Option<AuthenticatedToken>, String>;
+type Cached = (Instant, WebhookAnswer);
 
 pub struct Webhook {
     server: String,
     tls: TlsSettings,
     bearer: Option<String>,
     cache_ttl: Duration,
-    /// sha256 of the token → until when, and the answer.
+    /// Hash of the token and its requested audiences, with the expiry and answer.
     cache: Mutex<HashMap<[u8; 32], Cached>>,
 }
 
@@ -430,24 +444,25 @@ impl Webhook {
         Ok(w)
     }
 
-    /// The user the service says `token` is.
-    pub async fn authenticate(&self, token: &str) -> Result<UserInfo, String> {
-        let key: [u8; 32] = sha2::Sha256::digest(token.as_bytes()).into();
+    pub(crate) async fn authenticate(&self, token: &str, wanted: &[&str]) -> Result<Option<AuthenticatedToken>, String> {
+        // The serialized spec preserves token and audience boundaries in the key.
+        let spec = json!({"token": token, "audiences": wanted});
+        let key: [u8; 32] = sha2::Sha256::digest(spec.to_string().as_bytes()).into();
         if let Some((until, answer)) = self.cache.lock().unwrap().get(&key)
             && Instant::now() < *until
         {
             return answer.clone();
         }
-        let review = json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "spec": {"token": token}});
+        let review = json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "spec": spec});
         let answer = match https_request("POST", &self.server, Some(serde_json::to_vec(&review).unwrap()), self.bearer.as_deref(), &self.tls).await {
             Ok(body) => match serde_json::from_slice::<Value>(&body) {
-                Ok(v) => review_answer(&v),
+                Ok(v) => review_answer(&v, wanted),
                 Err(e) => return Err(format!("token webhook: bad answer: {e}")),
             },
             // Not cached: the next request asks again.
             Err(e) => return Err(format!("token webhook: {e:#}")),
         };
-        let ttl = if answer.is_ok() { self.cache_ttl } else { WEBHOOK_FAILURE_TTL };
+        let ttl = if matches!(answer, Ok(Some(_))) { self.cache_ttl } else { WEBHOOK_FAILURE_TTL };
         let mut cache = self.cache.lock().unwrap();
         if cache.len() > 10_000 {
             let now = Instant::now();
@@ -462,17 +477,28 @@ impl Webhook {
 }
 
 /// The user of a TokenReview the webhook answered.
-fn review_answer(v: &Value) -> Result<UserInfo, String> {
-    let status = v.get("status").cloned().unwrap_or_default();
+fn review_answer(v: &Value, wanted: &[&str]) -> WebhookAnswer {
+    let status = &v["status"];
     if status.get("authenticated").and_then(Value::as_bool) != Some(true) {
-        let error = status.get("error").and_then(Value::as_str).unwrap_or("token not authenticated");
-        return Err(format!("token webhook: {error}"));
+        return match status.get("error").and_then(Value::as_str).filter(|error| !error.is_empty()) {
+            Some(error) => Err(format!("token webhook: {error}")),
+            None => Ok(None),
+        };
     }
     let user = UserInfo::from_json(status.get("user").unwrap_or(&Value::Null));
     if user.username.is_empty() {
         return Err("token webhook: authenticated without a username".into());
     }
-    Ok(user.authenticated())
+    // A missing or empty list is the webhook's assertion of API audience
+    // validity. Reject malformed lists instead of treating them as absent.
+    use serde::Deserialize;
+    let accepted = Option::<Vec<&str>>::deserialize(&status["audiences"]).map_err(|e| format!("token webhook: bad audiences: {e}"))?.unwrap_or_default();
+    let audiences = if accepted.is_empty() {
+        audience_intersection(&super::sa_token::DEFAULT_AUDIENCES, wanted)
+    } else {
+        audience_intersection(wanted, &accepted)
+    };
+    Ok((!audiences.is_empty()).then_some(AuthenticatedToken { user: user.authenticated(), audiences }))
 }
 
 /// The service and credentials of a webhook kubeconfig (its current
@@ -723,11 +749,15 @@ mod tests {
     #[test]
     fn webhook_answers() {
         let ok = json!({"status": {"authenticated": true, "user": {"username": "jane", "uid": "42", "groups": ["dev"]}}});
-        let u = review_answer(&ok).unwrap();
+        let api = super::super::sa_token::DEFAULT_AUDIENCES;
+        let AuthenticatedToken { user: u, audiences } = review_answer(&ok, &api).unwrap().unwrap();
+        assert_eq!(audiences, api);
         assert_eq!((u.username.as_str(), u.uid.as_str()), ("jane", "42"));
         assert!(u.groups.contains(&"dev".to_string()) && u.groups.contains(&"system:authenticated".to_string()));
-        assert!(review_answer(&json!({"status": {"authenticated": false, "error": "nope"}})).unwrap_err().contains("nope"));
-        assert!(review_answer(&json!({"status": {"authenticated": true, "user": {}}})).is_err());
+        assert!(review_answer(&ok, &["extension"]).unwrap().is_none());
+        assert!(review_answer(&json!({"status": {"authenticated": false, "error": "nope"}}), &api).unwrap_err().contains("nope"));
+        assert!(review_answer(&json!({"status": {"authenticated": true, "user": {}}}), &api).is_err());
+        assert!(review_answer(&json!({"status": {"authenticated": true, "user": {"username": "jane"}, "audiences": ["extension", 3]}}), &["extension"]).is_err());
     }
 
     #[test]
@@ -814,6 +844,9 @@ mod tests {
                 let review: Value = serde_json::from_slice(body).unwrap();
                 match review.pointer("/spec/token").and_then(Value::as_str) {
                     Some("from-webhook") => (200, json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "status": {"authenticated": true, "user": {"username": "jane", "groups": ["dev"]}}})),
+                    Some("extension-only") => (200, json!({"status": {"authenticated": true, "user": {"username": "jane"}, "audiences":
+                        if review["spec"]["audiences"] == json!(["extension"]) { json!(["extension"]) } else { json!(["other"]) }
+                    }})),
                     _ => (200, json!({"status": {"authenticated": false}})),
                 }
             }
@@ -839,7 +872,31 @@ mod tests {
             webhook: Some(WebhookConfig { config_file: dir.join("webhook.yaml"), cache_ttl: Duration::from_secs(60) }),
         };
         let mut state = super::super::server::ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        state.set_authorization_mode(super::super::rbac::Mode::Rbac);
         state.authz.tokens = TokenAuth::load(&config).unwrap();
+        let state = Arc::new(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = listener.local_addr().unwrap();
+        tokio::spawn(super::super::server::serve_listener(state.clone(), listener));
+        let admin = state.join_token();
+        let review = |token: String, audiences: Vec<&'static str>| {
+            let admin = &admin;
+            async move {
+                let stream = tokio::net::TcpStream::connect(api).await.unwrap();
+                let (mut client, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.unwrap();
+                tokio::spawn(conn);
+                let req = Request::post("/apis/authentication.k8s.io/v1/tokenreviews")
+                    .header(hyper::header::AUTHORIZATION, format!("Bearer {admin}"))
+                    .header(hyper::header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(json!({"spec": {"token": token, "audiences": audiences}}).to_string())))
+                    .unwrap();
+                let response = client.send_request(req).await.unwrap();
+                assert_eq!(response.status(), 201);
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let result: Value = serde_json::from_slice(&bytes).unwrap();
+                result["status"].clone()
+            }
+        };
         let who = |token: String| {
             let state = &state;
             async move {
@@ -858,11 +915,17 @@ mod tests {
 
         let u = who("static-1".into()).await.unwrap().unwrap();
         assert_eq!((u.username.as_str(), u.uid.as_str()), ("ops", "9"));
+        let status = review("static-1".into(), vec![]).await;
+        assert_eq!(status["user"]["username"], u.username);
+        assert_ne!(review("static-1".into(), vec!["extension"]).await["authenticated"], true);
 
         let token = jwt(json!({"iss": issuer_url, "aud": "litek8s", "sub": "u1", "exp": exp, "groups": ["devs"]}), "k1");
-        let u = who(token).await.unwrap().unwrap();
+        let u = who(token.clone()).await.unwrap().unwrap();
         assert_eq!(u.username, format!("{issuer_url}#u1"));
         assert!(u.groups.contains(&"devs".to_string()));
+        let status = review(token, vec![super::super::sa_token::ISSUER]).await;
+        assert_eq!(status["user"]["username"], u.username);
+        assert_eq!(status["audiences"], json!([super::super::sa_token::ISSUER]));
         // Claims of one token with the signature of another; for another
         // client; a key the issuer does not have.
         let forged = {
@@ -879,8 +942,13 @@ mod tests {
         assert!(u.groups.contains(&"dev".to_string()));
         // Cached: the webhook is not asked again.
         let asked = reviews.load(std::sync::atomic::Ordering::SeqCst);
-        who("from-webhook".into()).await.unwrap();
+        let status = review("from-webhook".into(), vec![]).await;
+        assert_eq!(status["user"]["username"], u.username);
         assert_eq!(reviews.load(std::sync::atomic::Ordering::SeqCst), asked);
+        let status = review("extension-only".into(), vec!["extension"]).await;
+        assert_eq!(status["audiences"], json!(["extension"]));
+        assert!(who("extension-only".into()).await.is_err());
+        assert_eq!(reviews.load(std::sync::atomic::Ordering::SeqCst), asked + 2);
         assert!(who("nobody".into()).await.is_err());
         // A JWT of no issuer we know (not this cluster's either) goes to the webhook too.
         let stranger = jwt(json!({"iss": "https://elsewhere", "aud": "litek8s", "sub": "x", "exp": exp}), "k1");

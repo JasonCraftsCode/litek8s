@@ -29,6 +29,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rand_core::{OsRng, RngCore};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
@@ -43,6 +44,7 @@ use super::openapi;
 use super::patch;
 use super::protobuf;
 use super::registry::{Registry, ResourceType};
+use super::sa_token::BoundObjectRef;
 use super::selector::{FieldSelector, LabelSelector};
 use super::store::{Mutation, MutationKind, ObjectKey, Store, StoreError, WatchEvent, resource_version};
 use super::table;
@@ -1881,6 +1883,18 @@ fn parse_body(req: &Req) -> Result<Value, ApiError> {
     }
 }
 
+fn token_request_invalid(name: &str, field: &str, message: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Invalid",
+        format!("TokenRequest.authentication.k8s.io {name:?} is invalid: {field}: {message}"),
+    )
+    .with_details(json!({
+        "name": name, "group": "authentication.k8s.io", "kind": "TokenRequest",
+        "causes": [{"reason": "FieldValueInvalid", "field": field, "message": message}]
+    }))
+}
+
 async fn resource_request(
     state: &Arc<ApiState>,
     req: &Req,
@@ -1949,7 +1963,7 @@ async fn resource_request(
             query.insert("fieldSelector".into(), format!("metadata.name={name}"));
             state.watch(rt, ns, &req.clone_with_query(query))
         }
-        (&Method::POST, None, None) if is_review(rt) => state.review(rt, ns, req),
+        (&Method::POST, None, None) if is_review(rt) => state.review(rt, ns, req).await,
         (&Method::GET, Some(name), Some("log")) if is_pods(rt) => {
             super::pod_streams::log(state, ns.unwrap_or_default(), name, req).await
         }
@@ -2051,8 +2065,7 @@ fn serve_builtin(rt: &ResourceType, object: Value) -> Value {
     }
 }
 
-/// Access and token reviews: answered, never stored. Without
-/// authentication or authorization every review is allowed.
+/// Access and token reviews are answered without storing the review object.
 fn is_review(rt: &ResourceType) -> bool {
     matches!(rt.group.as_str(), "authorization.k8s.io" | "authentication.k8s.io")
 }
@@ -2359,7 +2372,7 @@ impl ApiState {
         ))
     }
 
-    fn review(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
+    async fn review(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
         // Reviews have no object metadata to show as a table.
         if (req.wants_table() || req.wants_partial()) && !req.accept.contains("application/json,") && !req.accept.ends_with("application/json") {
             return Err(ApiError::new(
@@ -2369,6 +2382,9 @@ impl ApiState {
             ));
         }
         let mut obj = parse_body(req)?;
+        if !obj.is_object() {
+            return Err(ApiError::bad_request("expected a review object"));
+        }
         obj["kind"] = json!(rt.kind);
         obj["apiVersion"] = json!(rt.api_version());
         if !obj.get("metadata").is_some_and(Value::is_object) {
@@ -2385,7 +2401,7 @@ impl ApiState {
         let mode = self.authz.mode;
         let spec = obj.get("spec").cloned().unwrap_or_else(|| json!({}));
         obj["status"] = match rt.kind.as_str() {
-            "TokenReview" => self.review_token(&obj),
+            "TokenReview" => self.review_token(&spec).await?,
             "SelfSubjectRulesReview" => {
                 let ns = spec.get("namespace").and_then(Value::as_str).unwrap_or_default();
                 super::rbac::review_rules(self, mode, &me, ns)
@@ -3409,15 +3425,14 @@ impl ApiState {
         Ok(new)
     }
 
-    /// A signed token for a service account (which must exist), optionally
-    /// bound to a pod (and so its node) or a secret.
+    /// A signed token for a service account, optionally bound to an object.
     pub(crate) fn mint_token(
         &self,
         ns: &str,
         sa: &str,
         audiences: Vec<String>,
         expiration: i64,
-        bound: Option<(&str, &str)>,
+        bound: Option<BoundObjectRef<'_>>,
     ) -> Result<(String, i64), ApiError> {
         let rt = self.builtin("", "serviceaccounts");
         let account = self
@@ -3426,50 +3441,91 @@ impl ApiState {
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, sa))?;
         let uid = |o: &Value| meta(o).get("uid").and_then(Value::as_str).unwrap_or_default().to_string();
         let mut binding = super::sa_token::Binding::default();
-        match bound {
-            Some(("Pod", name)) => {
-                let pod = self
-                    .store
-                    .get(&ObjectKey::new("", "pods", ns, name))
-                    .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &self.builtin("", "pods"), name))?;
-                binding.pod = Some((name.to_string(), uid(&pod)));
-                let node = pod.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
-                if let Some(n) = (!node.is_empty()).then(|| self.store.get(&ObjectKey::new("", "nodes", "", node))).flatten() {
-                    binding.node = Some((node.to_string(), uid(&n)));
+        if let Some(bound) = bound {
+            let (plural, namespace) = match (bound.kind, bound.api_version.contains('/')) {
+                ("Pod", false) => ("pods", ns),
+                ("Secret", false) => ("secrets", ns),
+                ("Node", false) => ("nodes", ""),
+                _ => return Err(ApiError::bad_request(format!("cannot bind token to {} {}", bound.api_version, bound.kind))),
+            };
+            let object = self.store.get(&ObjectKey::new("", plural, namespace, bound.name))
+                .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &self.builtin("", plural), bound.name))?;
+            let object_uid = uid(&object);
+            if bound.uid.is_some_and(|wanted| !wanted.is_empty() && wanted != object_uid) {
+                return Err(ApiError::new(StatusCode::CONFLICT, "Conflict", "the UID in the bound object reference does not match the UID in record")
+                    .with_details(json!({"name": bound.name, "kind": bound.kind})));
+            }
+            let reference = (bound.name.to_owned(), object_uid);
+            match plural {
+                "pods" => {
+                    if object.pointer("/spec/serviceAccountName").and_then(Value::as_str) != Some(sa) {
+                        return Err(ApiError::bad_request(format!("cannot bind token for serviceaccount {sa:?} to pod running with different serviceaccount name")));
+                    }
+                    binding.pod = Some(reference);
+                    if let Some(node) = object.pointer("/spec/nodeName").and_then(Value::as_str).filter(|node| !node.is_empty()) {
+                        let node_uid = self.store.get(&ObjectKey::new("", "nodes", "", node)).map(|node| uid(&node)).unwrap_or_default();
+                        binding.node = Some((node.to_owned(), node_uid));
+                    }
                 }
+                "nodes" => binding.node = Some(reference),
+                _ => binding.secret = Some(reference),
             }
-            Some(("Secret", name)) => {
-                let secret = self
-                    .store
-                    .get(&ObjectKey::new("", "secrets", ns, name))
-                    .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &self.builtin("", "secrets"), name))?;
-                binding.secret = Some((name.to_string(), uid(&secret)));
-            }
-            _ => {}
         }
         let audiences = if audiences.is_empty() {
             super::sa_token::DEFAULT_AUDIENCES.iter().map(|a| a.to_string()).collect()
         } else {
             audiences
         };
-        let claims = super::sa_token::claims(ns, sa, &uid(&account), &audiences, expiration, &binding);
-        let exp = claims["exp"].as_i64().unwrap_or_default();
-        Ok((self.signer.sign(&claims), exp))
+        let extend = binding.pod.is_some()
+            && expiration == super::sa_token::PROJECTED_TOKEN_LIFETIME
+            && audiences.iter().all(|audience| super::sa_token::DEFAULT_AUDIENCES.contains(&audience.as_str()));
+        let lifetime = if extend { super::sa_token::EXTENDED_PROJECTED_TOKEN_LIFETIME } else { expiration };
+        let mut claims = super::sa_token::claims(ns, sa, &uid(&account), &audiences, lifetime, &binding);
+        let refresh_at = claims["iat"].as_i64().unwrap_or_default() + expiration;
+        if extend {
+            claims["kubernetes.io"]["warnafter"] = json!(refresh_at);
+        }
+        Ok((self.signer.sign(&claims), refresh_at))
     }
 
     /// `serviceaccounts/<name>/token` (TokenRequest).
     fn token_request(&self, ns: &str, sa: &str, req: &Req) -> Result<Response<Body>, ApiError> {
-        let mut tr = if req.body.is_empty() { json!({}) } else { parse_body(req)? };
-        let audiences: Vec<String> = tr
-            .pointer("/spec/audiences")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-            .unwrap_or_default();
-        let expiration = tr.pointer("/spec/expirationSeconds").and_then(Value::as_i64).unwrap_or(3600).max(600);
-        let kind = tr.pointer("/spec/boundObjectRef/kind").and_then(Value::as_str).unwrap_or_default().to_string();
-        let name = tr.pointer("/spec/boundObjectRef/name").and_then(Value::as_str).unwrap_or_default().to_string();
-        let bound = (!kind.is_empty()).then_some((kind.as_str(), name.as_str()));
-        let (token, exp) = self.mint_token(ns, sa, audiences.clone(), expiration, bound)?;
+        #[derive(Default, serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Spec<'a> {
+            audiences: Option<Vec<String>>,
+            expiration_seconds: Option<i64>,
+            #[serde(borrow)]
+            bound_object_ref: Option<BoundObjectRef<'a>>,
+        }
+        let mut tr = parse_body(req)?;
+        if !tr.is_object() {
+            return Err(ApiError::bad_request("expected a TokenRequest object"));
+        }
+        let spec = Option::<Spec<'_>>::deserialize(&tr["spec"]).map_err(|e| ApiError::bad_request(format!("invalid TokenRequest spec: {e}")))?.unwrap_or_default();
+        let mut audiences = spec.audiences.unwrap_or_default();
+        if audiences.is_empty() {
+            audiences.extend(super::sa_token::DEFAULT_AUDIENCES.map(str::to_owned));
+        }
+        let expiration = spec.expiration_seconds.unwrap_or(3600);
+        if tr.pointer("/metadata/namespace").and_then(Value::as_str).is_some_and(|actual| !actual.is_empty() && actual != ns) {
+            return Err(ApiError::bad_request("the namespace of the provided object does not match the namespace sent on the request"));
+        }
+        if let Some(name) = tr.pointer("/metadata/name").and_then(Value::as_str).filter(|name| !name.is_empty() && *name != sa) {
+            return Err(token_request_invalid(sa, "metadata.name", &format!("Invalid value: {name:?}: must match the service account name if specified")));
+        }
+        let invalid_expiration = if expiration < 600 {
+            Some("may not specify a duration less than 10 minutes")
+        } else if expiration > 1 << 32 {
+            Some("may not specify a duration larger than 2^32 seconds")
+        } else {
+            None
+        };
+        if let Some(message) = invalid_expiration {
+            return Err(token_request_invalid("", "spec.expirationSeconds", &format!("Invalid value: {expiration}: {message}")));
+        }
+        let now = chrono::Utc::now();
+        let (token, refresh_at) = self.mint_token(ns, sa, audiences.clone(), expiration, spec.bound_object_ref)?;
         tr["kind"] = json!("TokenRequest");
         tr["apiVersion"] = json!("authentication.k8s.io/v1");
         if !tr.get("metadata").is_some_and(Value::is_object) {
@@ -3477,61 +3533,62 @@ impl ApiState {
         }
         tr["metadata"]["name"] = json!(sa);
         tr["metadata"]["namespace"] = json!(ns);
-        tr["metadata"]["creationTimestamp"] = Value::Null;
-        tr["spec"]["audiences"] = json!(if audiences.is_empty() {
-            super::sa_token::DEFAULT_AUDIENCES.iter().map(|a| a.to_string()).collect::<Vec<_>>()
-        } else {
-            audiences
-        });
+        tr["metadata"]["creationTimestamp"] = json!(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        tr["spec"]["audiences"] = json!(audiences);
         tr["spec"]["expirationSeconds"] = json!(expiration);
-        let at = chrono::DateTime::from_timestamp(exp, 0).unwrap_or_default();
+        let at = chrono::DateTime::from_timestamp(refresh_at.min(now.timestamp() + expiration), 0).unwrap_or_default();
         tr["status"] = json!({"token": token, "expirationTimestamp": at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)});
         Ok(json_response(StatusCode::CREATED, &tr))
     }
 
-    /// TokenReview: service account tokens this server signed (whose
-    /// account and bound objects still exist).
-    fn review_token(&self, review: &Value) -> Value {
-        let token = review.pointer("/spec/token").and_then(Value::as_str).unwrap_or_default();
-        let wanted: Vec<String> = review.pointer("/spec/audiences").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-        match self.verify_token(token, &wanted) {
-            Ok((user, audiences)) => json!({"authenticated": true, "user": user, "audiences": audiences}),
-            Err(e) => json!({"authenticated": false, "user": {}, "error": e}),
+    async fn review_token(&self, spec: &Value) -> Result<Value, ApiError> {
+        let token = spec["token"].as_str().filter(|token| !token.is_empty())
+            .ok_or_else(|| ApiError::bad_request("token is required for TokenReview in authentication"))?;
+        let wanted = Option::<Vec<&str>>::deserialize(&spec["audiences"]).map_err(|e| ApiError::bad_request(format!("invalid TokenReview audiences: {e}")))?.unwrap_or_default();
+        let wanted = if wanted.is_empty() { &super::sa_token::DEFAULT_AUDIENCES[..] } else { wanted.as_slice() };
+        // Upstream reviews a synthetic request bearing only this credential.
+        let header = format!("Bearer {token}");
+        let Some(token) = super::authn::bearer_token(&header) else {
+            return Ok(json!({"user": {}}));
+        };
+        match super::authn::authenticate_bearer(self, token, wanted, None).await {
+            Ok(identity) => Ok(json!({"authenticated": true, "user": identity.user, "audiences": identity.audiences})),
+            Err(error) => Ok(json!({"user": {}, "error": error})),
         }
     }
 
-    /// A service account token presented to this API server: signed here,
-    /// its account and bound pod still there, meant for this API (its
-    /// audiences include the issuer or `k3s`, the defaults).
-    pub(crate) fn authenticate_service_account(&self, token: &str) -> Result<super::rbac::UserInfo, String> {
-        let api: Vec<String> = super::sa_token::DEFAULT_AUDIENCES.iter().map(|a| a.to_string()).collect();
-        let (user, _) = self.verify_token(token, &api)?;
-        Ok(super::rbac::UserInfo::from_json(&user))
-    }
-
-    /// The user a service account token names and the audiences of
-    /// `wanted` it is valid for (its own when `wanted` is empty).
-    fn verify_token(&self, token: &str, wanted: &[String]) -> Result<(Value, Vec<String>), String> {
-        let fail = |e: &str| Err(e.to_string());
-        let Some(claims) = self.signer.verify(token) else { return fail("invalid bearer token") };
+    pub(crate) fn authenticate_service_account(&self, token: &str, wanted: &[&str]) -> Result<super::token_auth::AuthenticatedToken, String> {
+        let claims = self.signer.verify(token).ok_or("invalid bearer token")?;
         let s = |p: &str| claims.pointer(p).and_then(Value::as_str).unwrap_or_default();
         let ns = s("/kubernetes.io/namespace");
-        let sa = self.store.get(&ObjectKey::new("", "serviceaccounts", ns, s("/kubernetes.io/serviceaccount/name")));
-        if sa.as_ref().and_then(|a| meta(a).get("uid")).and_then(Value::as_str) != Some(s("/kubernetes.io/serviceaccount/uid")) {
-            return fail("service account token has been invalidated");
-        }
-        if claims.pointer("/kubernetes.io/pod").is_some() {
-            let pod = self.store.get(&ObjectKey::new("", "pods", ns, s("/kubernetes.io/pod/name")));
-            if pod.as_ref().and_then(|p| meta(p).get("uid")).and_then(Value::as_str) != Some(s("/kubernetes.io/pod/uid")) {
-                return fail("service account token has been invalidated: pod no longer exists");
-            }
-        }
-        let token_aud: Vec<String> = claims.get("aud").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-        let audiences: Vec<String> = if wanted.is_empty() { token_aud.clone() } else { wanted.iter().filter(|a| token_aud.contains(a)).cloned().collect() };
+        let token_aud: Vec<&str> = claims["aud"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let audiences = super::token_auth::audience_intersection(&token_aud, wanted);
         if audiences.is_empty() {
-            return fail("token audiences is invalid for the target audiences");
+            return Err("token is not valid for the requested audiences".into());
         }
-        Ok((super::sa_token::user_of(&claims), audiences))
+        let invalid_if_deleted_before = chrono::Utc::now() - chrono::Duration::seconds(super::sa_token::VALIDATION_LEEWAY);
+        let valid = |plural, namespace, reference: &Value| {
+            let Some(name) = reference["name"].as_str() else { return false };
+            let Some(uid) = reference["uid"].as_str() else { return false };
+            self.store.get(&ObjectKey::new("", plural, namespace, name)).is_some_and(|object| {
+                meta(&object).get("uid").and_then(Value::as_str) == Some(uid)
+                    && meta(&object).get("deletionTimestamp").and_then(Value::as_str)
+                        .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+                        .is_none_or(|timestamp| timestamp >= invalid_if_deleted_before)
+            })
+        };
+        let binding = &claims["kubernetes.io"];
+        let pod_bound = !binding["pod"].is_null();
+        if !valid("serviceaccounts", ns, &binding["serviceaccount"])
+            || (!binding["secret"].is_null() && !valid("secrets", ns, &binding["secret"]))
+            || (pod_bound && !valid("pods", ns, &binding["pod"]))
+            // For a Pod-bound token the node claim is informational.
+            || (!pod_bound && !binding["node"].is_null() && !valid("nodes", "", &binding["node"]))
+        {
+            return Err("service account token has been invalidated".into());
+        }
+        let user = super::rbac::UserInfo::from_json(&super::sa_token::user_of(&claims));
+        Ok(super::token_auth::AuthenticatedToken { user, audiences })
     }
 
     pub(crate) fn openid_jwks(&self) -> Value {

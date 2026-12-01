@@ -18,9 +18,8 @@ Honest list; more in [skills/litek8s/references/differences.md](../skills/litek8
   to find the RBAC a cluster's charts lack before enforcing;
   `AlwaysAllow` is the old behavior. Dev clusters (`litek8s dev`) stay
   AlwaysAllow on `127.0.0.1`. Missing next to upstream: the structured
-  authentication configuration (several OIDC issuers, CEL claim mappings)
-  and TokenReview for tokens other than service accounts'; the Node and
-  ABAC authorizers (the nodes'
+  authentication configuration (several OIDC issuers, CEL claim mappings);
+  the Node and ABAC authorizers (the nodes'
   agents talk to the server over their own authenticated connection);
   client certificate revocation (certificates are valid for ten years; to
   cut one off, rotate the client CA by replacing `<data-dir>/sa.key`, which

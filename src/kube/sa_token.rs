@@ -13,6 +13,24 @@ use serde_json::{Value, json};
 pub const ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
 /// Audiences a token gets when the request names none.
 pub const DEFAULT_AUDIENCES: [&str; 2] = [ISSUER, "k3s"];
+/// Time skew tolerated by Kubernetes' service account token validator.
+pub(super) const VALIDATION_LEEWAY: i64 = 60;
+pub(super) const PROJECTED_TOKEN_LIFETIME: i64 = 3607;
+pub(super) const EXTENDED_PROJECTED_TOKEN_LIFETIME: i64 = 365 * 24 * 3600;
+
+/// A TokenRequest binding. Internal callers can omit the UID when the
+/// token is for the current object.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BoundObjectRef<'a> {
+    #[serde(default)]
+    pub api_version: &'a str,
+    #[serde(default)]
+    pub kind: &'a str,
+    #[serde(default)]
+    pub name: &'a str,
+    pub uid: Option<&'a str>,
+}
 
 pub struct TokenSigner {
     key: EcdsaKeyPair,
@@ -68,11 +86,13 @@ impl TokenSigner {
         format!("{input}.{}", b64(&sig))
     }
 
-    /// The claims of a token this server signed, if the signature holds and
-    /// it has not expired.
+    /// The claims of a currently valid token signed by this server.
     pub fn verify(&self, token: &str) -> Option<Value> {
         let mut parts = token.split('.');
         let (h, c, sig) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() {
+            return None;
+        }
         let decode = |p: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok();
         let sig = decode(sig)?;
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, self.key.public_key().as_ref())
@@ -80,7 +100,11 @@ impl TokenSigner {
             .ok()?;
         let claims: Value = serde_json::from_slice(&decode(c)?).ok()?;
         let now = chrono::Utc::now().timestamp();
-        if claims.get("exp").and_then(Value::as_i64).is_some_and(|exp| exp < now) {
+        if claims["iss"] != ISSUER
+            || claims["exp"].as_i64()? < now - VALIDATION_LEEWAY
+            || claims["nbf"].as_i64()? > now + VALIDATION_LEEWAY
+            || claims["iat"].as_i64()? > now + VALIDATION_LEEWAY
+        {
             return None;
         }
         Some(claims)
@@ -150,7 +174,10 @@ pub fn user_of(claims: &Value) -> Value {
     for (kind, key) in [("pod", "pod"), ("node", "node")] {
         if claims.pointer(&format!("/kubernetes.io/{kind}")).is_some() {
             extra.insert(format!("authentication.kubernetes.io/{key}-name"), json!([s(&format!("/kubernetes.io/{kind}/name"))]));
-            extra.insert(format!("authentication.kubernetes.io/{key}-uid"), json!([s(&format!("/kubernetes.io/{kind}/uid"))]));
+            let uid = s(&format!("/kubernetes.io/{kind}/uid"));
+            if !uid.is_empty() {
+                extra.insert(format!("authentication.kubernetes.io/{key}-uid"), json!([uid]));
+            }
         }
     }
     json!({

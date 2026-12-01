@@ -19,8 +19,8 @@ Lista honesta; hay más en [skills/litek8s/references/differences.md](../../skil
   antes de aplicarlo; `AlwaysAllow` es el comportamiento anterior. Los clusters
   de desarrollo (`litek8s dev`) siguen en AlwaysAllow en `127.0.0.1`. Lo que
   falta frente a upstream: la configuración estructurada de autenticación
-  (varios emisores OIDC, mapeos de claims con CEL) y TokenReview para tokens
-  que no son de service account; los autorizadores Node y ABAC (los agents de los nodos hablan con el servidor por
+  (varios emisores OIDC, mapeos de claims con CEL), los autorizadores Node y
+  ABAC (los agents de los nodos hablan con el servidor por
   su propia conexión autenticada); revocación de certificados de cliente (los
   certificados valen por diez años; para anular uno, rota la CA de clientes
   reemplazando `<data-dir>/sa.key`, lo que también invalida todos los tokens de
