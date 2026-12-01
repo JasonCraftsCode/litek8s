@@ -11,7 +11,6 @@
 #
 # Results: compat/results/<timestamp>-<target>/{results.jsonl,summary.md,logs/}
 set -uo pipefail
-set -m # background jobs get their own process group, so a timeout kills kubectl too
 
 COMPAT_DIR=$(cd "$(dirname "$0")" && pwd)
 export COMPAT_DIR
@@ -34,10 +33,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-for f in "$COMPAT_DIR"/cases/*.sh; do
-    tier=$(basename "$f" | cut -d- -f1)
-    [[ ",$tiers," == *",$tier,"* ]] && source "$f"
-done
+load_cases "$tiers"
 
 out=${out:-"$COMPAT_DIR/results/$(date +%Y%m%d-%H%M%S)-$target"}
 mkdir -p "$(dirname "$out")" && mkdir "$out" "$out/logs" || exit 2
@@ -61,22 +57,7 @@ for i in "${!COMPAT_CASES[@]}"; do
     fi
     log="$out/logs/$id.log"
     start=$SECONDS
-    ( set -eo pipefail; CASE_ID=$id; export CASE_ID; "t_$id" ) >"$log" 2>&1 &
-    pid=$!
-    status=""
-    while kill -0 "$pid" 2>/dev/null; do
-        if ((SECONDS - start >= timeout)); then
-            kill -TERM -- "-$pid" 2>/dev/null
-            sleep 1
-            kill -KILL -- "-$pid" 2>/dev/null
-            status=timeout
-            break
-        fi
-        sleep 0.2
-    done
-    wait "$pid" 2>/dev/null
-    rc=$?
-    [[ -z "$status" ]] && { ((rc == 0)) && status=pass || status=fail; }
+    status=$(python3 "$COMPAT_DIR/run-case.py" "$tiers" "$id" "$timeout" "$log") || exit 2
     elapsed=$((SECONDS - start))
     detail=$(grep -v '^[[:space:]]*$' "$log" | tail -1 | cut -c1-300)
     record "$id" "$tier" "$status" "$elapsed" "$detail"

@@ -17,6 +17,18 @@ case_def() {
     COMPAT_DESCS+=("$4")
 }
 
+load_cases() {
+    local file tier
+    for file in "$COMPAT_DIR"/cases/*.sh; do
+        tier=${file##*/}
+        tier=${tier%%-*}
+        if [[ ",$1," == *",$tier,"* ]]; then
+            # shellcheck source=/dev/null
+            source "$file"
+        fi
+    done
+}
+
 # Run a command with a hard timeout. macOS ships no `timeout`, so use perl's
 # alarm; the exec keeps the PID, so the alarm kills the command itself.
 with_timeout() {
