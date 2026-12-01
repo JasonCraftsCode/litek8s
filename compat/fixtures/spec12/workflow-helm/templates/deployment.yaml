@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: {{ .Release.Name }}}
+  template:
+    metadata:
+      labels: {app: {{ .Release.Name }}}
+    spec:
+      containers:
+        - name: httpd
+          image: {{ .Values.image | quote }}
+          command: [sh, -ec]
+          args:
+            - |
+              mkdir -p /www
+              printf '%s\n' "$MESSAGE" > /www/index.html
+              exec httpd -f -p 8080 -h /www
+          env:
+            - name: MESSAGE
+              value: {{ .Values.message | quote }}
+          ports: [{containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /, port: 8080}
+            periodSeconds: 2

@@ -1,0 +1,5 @@
+apiVersion: v2
+name: workflow-helm
+description: HTTP app for the compatibility corpus Helm lifecycle
+type: application
+version: 0.1.0
