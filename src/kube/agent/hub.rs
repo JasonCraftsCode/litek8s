@@ -941,7 +941,14 @@ fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &st
             };
             let audiences = if aud.is_empty() { Vec::new() } else { vec![aud] };
             let bound = (!pod.is_empty()).then_some(crate::kube::sa_token::BoundObjectRef { api_version: "v1", kind: "Pod", name: &pod, uid: None });
-            let exp = exp.unwrap_or(crate::kube::sa_token::PROJECTED_TOKEN_LIFETIME).clamp(600, 1 << 32);
+            let exp = exp.unwrap_or(crate::kube::sa_token::PROJECTED_TOKEN_LIFETIME);
+            let exp = if api.authz.tokens.kubernetes_authentication {
+                exp.clamp(600, 1 << 32)
+            } else if exp == crate::kube::sa_token::PROJECTED_TOKEN_LIFETIME {
+                crate::kube::sa_token::EXTENDED_PROJECTED_TOKEN_LIFETIME
+            } else {
+                exp.max(600)
+            };
             api.mint_token(namespace, &sa, audiences, exp, bound).ok().map(|(token, _)| json!({"token": token}))
         }
         _ => None,

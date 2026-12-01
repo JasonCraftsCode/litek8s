@@ -17,6 +17,32 @@ administrador del cluster, con o sin token. Los clusters de desarrollo
 | `RBAC-audit` | permitidas, registradas como `RBAC-audit: would reject ...` / `RBAC-audit: DENY ...` | encontrar el RBAC que les falta a los charts de un cluster antes de aplicarlo |
 | `AlwaysAllow` | permitidas, sin chequeos | el comportamiento anterior; clusters de desarrollo |
 
+## Activar la validación de tokens de Kubernetes v1.33
+
+Los servidores usan el comportamiento de autenticación de litek8s por
+defecto. Agrega `--kubernetes-authentication` a `litek8s apiserver` o a
+`litek8s install server` para activar al arrancar la validación de tokens
+de Kubernetes v1.33. En un archivo de cluster, agrega el flag a
+`serverArgs` y aplica el archivo. Usa la misma opción en todos los
+servidores HA.
+
+```yaml
+serverArgs: [--kubernetes-authentication]
+```
+
+Con el flag, la API y `TokenReview` comparten el autenticador bearer.
+Las revisiones que omiten `spec.audiences` usan las audiencias de la API
+(`https://kubernetes.default.svc.cluster.local` y `k3s`). Una extensión
+con su propia audiencia debe pedirla y comprobar `status.audiences`.
+`TokenRequest` también verifica la duración y la referencia al objeto.
+El autenticador comprueba el UID y la vigencia del Pod, Secret o Node
+al que está ligado el token. Si el cliente presenta un certificado y un
+token bearer, el certificado tiene prioridad.
+
+Con la configuración por defecto, `TokenReview` comprueba solo tokens
+de service account y usa las audiencias del token si se omite
+`spec.audiences`. En ambos casos se aplica `--authorization-mode`.
+
 ## Quién es quién
 
 - **Tú (kubectl, Helm, `litek8s ui`)**: un certificado de cliente firmado por la
@@ -59,15 +85,10 @@ administrador del cluster, con o sin token. Los clusters de desarrollo
     `TokenReview` (`authentication.k8s.io/v1`) por cada token que el servidor
     no reconoce; las respuestas se guardan
     `--authentication-token-webhook-cache-ttl` (2m por defecto) y los
-    rechazos 10 s. El usuario del kubeconfig es cómo el servidor se
+    rechazos 10 s. Con el flag `--kubernetes-authentication`, la revisión
+    incluye las audiencias solicitadas y la caché distingue tokens y
+    audiencias. El usuario del kubeconfig es cómo el servidor se
     autentica ante él (certificado de cliente, `token` o `tokenFile`).
-
-  La API y `TokenReview` comparten el autenticador bearer. Prueba los
-  tokens estáticos, de service account, OIDC, de join y de agente de
-  litek8s, y por último el webhook. Las revisiones que omiten
-  `spec.audiences` usan las audiencias de la API
-  (`https://kubernetes.default.svc.cluster.local` y `k3s`). Una extensión
-  con su propia audiencia debe pedirla y comprobar `status.audiences`.
 - **Impersonation**: cabeceras `Impersonate-User` / `-Group`, permitidas con el
   verbo `impersonate` (`kubectl --as`).
 - **Anónimo**: solo `/healthz`, `/livez`, `/readyz`, `/version`, `/cacerts` y

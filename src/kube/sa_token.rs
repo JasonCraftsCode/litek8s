@@ -87,10 +87,10 @@ impl TokenSigner {
     }
 
     /// The claims of a currently valid token signed by this server.
-    pub fn verify(&self, token: &str) -> Option<Value> {
+    pub fn verify(&self, token: &str, kubernetes: bool) -> Option<Value> {
         let mut parts = token.split('.');
         let (h, c, sig) = (parts.next()?, parts.next()?, parts.next()?);
-        if parts.next().is_some() {
+        if kubernetes && parts.next().is_some() {
             return None;
         }
         let decode = |p: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok();
@@ -100,11 +100,15 @@ impl TokenSigner {
             .ok()?;
         let claims: Value = serde_json::from_slice(&decode(c)?).ok()?;
         let now = chrono::Utc::now().timestamp();
-        if claims["iss"] != ISSUER
-            || claims["exp"].as_i64()? < now - VALIDATION_LEEWAY
-            || claims["nbf"].as_i64()? > now + VALIDATION_LEEWAY
-            || claims["iat"].as_i64()? > now + VALIDATION_LEEWAY
-        {
+        let valid_time = if kubernetes {
+            claims["iss"] == ISSUER
+                && claims["exp"].as_i64()? >= now - VALIDATION_LEEWAY
+                && claims["nbf"].as_i64()? <= now + VALIDATION_LEEWAY
+                && claims["iat"].as_i64()? <= now + VALIDATION_LEEWAY
+        } else {
+            claims["exp"].as_i64().is_none_or(|exp| exp >= now)
+        };
+        if !valid_time {
             return None;
         }
         Some(claims)
@@ -197,12 +201,12 @@ mod tests {
         let signer = TokenSigner::load_or_create(None).unwrap();
         let c = claims("ns", "sa", "u1", &["aud".into()], 60, &Binding { pod: Some(("p".into(), "pu".into())), ..Default::default() });
         let token = signer.sign(&c);
-        let back = signer.verify(&token).unwrap();
+        let back = signer.verify(&token, true).unwrap();
         assert_eq!(back["sub"], "system:serviceaccount:ns:sa");
         let user = user_of(&back);
         assert_eq!(user["extra"]["authentication.kubernetes.io/pod-name"], json!(["p"]));
         assert!(user["extra"]["authentication.kubernetes.io/credential-id"][0].as_str().unwrap().starts_with("JTI="));
-        assert!(signer.verify(&format!("{token}x")).is_none());
+        assert!(signer.verify(&format!("{token}x"), true).is_none());
         assert_eq!(signer.jwks()["keys"][0]["crv"], "P-256");
     }
 }

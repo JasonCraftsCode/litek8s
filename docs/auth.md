@@ -17,6 +17,31 @@ unchanged: they stay open (`AlwaysAllow`) on 127.0.0.1.
 | `RBAC-audit` | allowed, logged as `RBAC-audit: would reject ...` / `RBAC-audit: DENY ...` | finding the RBAC a cluster's charts lack before enforcing |
 | `AlwaysAllow` | allowed, nothing checked | the old behavior; dev clusters |
 
+## Opt into Kubernetes v1.33 token behavior
+
+Servers use litek8s's existing authentication behavior by default. Add
+`--kubernetes-authentication` to `litek8s apiserver` or
+`litek8s install server` to enable the Kubernetes v1.33 bearer authentication
+and token API behavior at startup. For a cluster file, add the flag to
+`serverArgs` and apply the file. Use the same setting on all HA servers.
+
+```yaml
+serverArgs: [--kubernetes-authentication]
+```
+
+With the flag, the API and `TokenReview` share a bearer authenticator.
+Reviews that omit `spec.audiences` use the API audiences
+(`https://kubernetes.default.svc.cluster.local` and `k3s`). Extensions
+reviewing a token for their own audience must request it explicitly and
+check `status.audiences`. `TokenRequest` also checks the requested lifetime
+and object binding. Validation checks the UID and lifetime of the bound
+Pod, Secret, or Node. Client certificates take precedence when the client
+sends both a certificate and a bearer token.
+
+With the default settings, `TokenReview` checks service account tokens
+only and uses their own audiences when `spec.audiences` is omitted.
+Both settings use the configured `--authorization-mode`.
+
 ## Who is who
 
 - **You (kubectl, Helm, `litek8s ui`)**: a client certificate signed by the
@@ -25,8 +50,8 @@ unchanged: they stay open (`AlwaysAllow`) on 127.0.0.1.
   --ssh` and `cluster apply` add hold `system:admin` in `system:masters`
   (allowed everything), valid ten years.
 - **Pods**: their service account token. The API checks its signature,
-  audience, service account, and bound Pod, Secret, or Node. A token minted
-  for Vault is accepted in a TokenReview requesting the Vault audience.
+  audience, service account, and bound Pod. The Kubernetes option also
+  validates Secret and Node bindings.
 - **Nodes**: the agent token (`<data-dir>/agent-token`, `K10<CA hash>::node:<secret>`)
   joins a node and opens its agent connection; it is no admin credential.
   As a bearer token it authenticates only a node that already joined,
@@ -56,17 +81,12 @@ unchanged: they stay open (`AlwaysAllow`) on 127.0.0.1.
   - `--authentication-token-webhook-config-file webhook.yaml`: a kubeconfig
     whose cluster is a service that authenticates other bearer tokens. It
     gets a `TokenReview` (`authentication.k8s.io/v1`) for bearer tokens that
-    reach it, including the requested audiences. Approvals are cached for
+    reach it. Approvals are cached for
     `--authentication-token-webhook-cache-ttl` (default 2m), rejections for
-    10 s, keyed by token and audiences. The kubeconfig's user is how the server authenticates to it
-    (client certificate, `token` or `tokenFile`).
-
-  The API and `TokenReview` share a bearer authenticator. It tries static
-  tokens, service account tokens, OIDC, litek8s join and agent credentials,
-  and the token webhook in order. Reviews that omit `spec.audiences` use
-  the API audiences (`https://kubernetes.default.svc.cluster.local` and
-  `k3s`). An extension with its own audience must request it explicitly
-  and check the returned `status.audiences`.
+    10 s. With `--kubernetes-authentication`, the review includes the requested
+    audiences and the cache keys on token and audiences. The kubeconfig's
+    user supplies the client certificate, `token`, or `tokenFile` used by the
+    server to authenticate to the webhook.
 - **Impersonation**: `Impersonate-User` / `-Group` headers, allowed with the
   `impersonate` verb (`kubectl --as`).
 - **Anonymous**: only `/healthz`, `/livez`, `/readyz`, `/version`, `/cacerts`

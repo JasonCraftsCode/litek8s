@@ -51,6 +51,7 @@ const LEEWAY: i64 = 30;
 /// The flags.
 #[derive(Debug, Clone, Default)]
 pub struct TokenAuthConfig {
+    pub kubernetes_authentication: bool,
     pub token_file: Option<PathBuf>,
     pub oidc: Option<OidcConfig>,
     pub webhook: Option<WebhookConfig>,
@@ -99,6 +100,7 @@ pub struct WebhookConfig {
 /// The authenticators of a server, loaded from [`TokenAuthConfig`].
 #[derive(Default)]
 pub struct TokenAuth {
+    pub(super) kubernetes_authentication: bool,
     static_tokens: HashMap<String, UserInfo>,
     oidc: Option<Oidc>,
     webhook: Option<Webhook>,
@@ -117,7 +119,7 @@ impl TokenAuth {
         };
         let oidc = config.oidc.clone().map(Oidc::new).transpose()?;
         let webhook = config.webhook.as_ref().map(Webhook::load).transpose()?;
-        Ok(Self { static_tokens, oidc, webhook })
+        Ok(Self { kubernetes_authentication: config.kubernetes_authentication, static_tokens, oidc, webhook })
     }
 
     /// What the startup line lists.
@@ -444,9 +446,12 @@ impl Webhook {
         Ok(w)
     }
 
-    pub(crate) async fn authenticate(&self, token: &str, wanted: &[&str]) -> Result<Option<AuthenticatedToken>, String> {
+    pub(crate) async fn authenticate(&self, token: &str, wanted: Option<&[&str]>) -> Result<Option<AuthenticatedToken>, String> {
         // The serialized spec preserves token and audience boundaries in the key.
-        let spec = json!({"token": token, "audiences": wanted});
+        let spec = match wanted {
+            Some(wanted) => json!({"token": token, "audiences": wanted}),
+            None => json!({"token": token}),
+        };
         let key: [u8; 32] = sha2::Sha256::digest(spec.to_string().as_bytes()).into();
         if let Some((until, answer)) = self.cache.lock().unwrap().get(&key)
             && Instant::now() < *until
@@ -477,9 +482,13 @@ impl Webhook {
 }
 
 /// The user of a TokenReview the webhook answered.
-fn review_answer(v: &Value, wanted: &[&str]) -> WebhookAnswer {
+fn review_answer(v: &Value, wanted: Option<&[&str]>) -> WebhookAnswer {
     let status = &v["status"];
     if status.get("authenticated").and_then(Value::as_bool) != Some(true) {
+        if wanted.is_none() {
+            let error = status.get("error").and_then(Value::as_str).unwrap_or("token not authenticated");
+            return Err(format!("token webhook: {error}"));
+        }
         return match status.get("error").and_then(Value::as_str).filter(|error| !error.is_empty()) {
             Some(error) => Err(format!("token webhook: {error}")),
             None => Ok(None),
@@ -489,6 +498,9 @@ fn review_answer(v: &Value, wanted: &[&str]) -> WebhookAnswer {
     if user.username.is_empty() {
         return Err("token webhook: authenticated without a username".into());
     }
+    let Some(wanted) = wanted else {
+        return Ok(Some(AuthenticatedToken { user: user.authenticated(), audiences: Vec::new() }));
+    };
     // A missing or empty list is the webhook's assertion of API audience
     // validity. Reject malformed lists instead of treating them as absent.
     use serde::Deserialize;
@@ -750,14 +762,14 @@ mod tests {
     fn webhook_answers() {
         let ok = json!({"status": {"authenticated": true, "user": {"username": "jane", "uid": "42", "groups": ["dev"]}}});
         let api = super::super::sa_token::DEFAULT_AUDIENCES;
-        let AuthenticatedToken { user: u, audiences } = review_answer(&ok, &api).unwrap().unwrap();
+        let AuthenticatedToken { user: u, audiences } = review_answer(&ok, Some(&api)).unwrap().unwrap();
         assert_eq!(audiences, api);
         assert_eq!((u.username.as_str(), u.uid.as_str()), ("jane", "42"));
         assert!(u.groups.contains(&"dev".to_string()) && u.groups.contains(&"system:authenticated".to_string()));
-        assert!(review_answer(&ok, &["extension"]).unwrap().is_none());
-        assert!(review_answer(&json!({"status": {"authenticated": false, "error": "nope"}}), &api).unwrap_err().contains("nope"));
-        assert!(review_answer(&json!({"status": {"authenticated": true, "user": {}}}), &api).is_err());
-        assert!(review_answer(&json!({"status": {"authenticated": true, "user": {"username": "jane"}, "audiences": ["extension", 3]}}), &["extension"]).is_err());
+        assert!(review_answer(&ok, Some(&["extension"])).unwrap().is_none());
+        assert!(review_answer(&json!({"status": {"authenticated": false, "error": "nope"}}), Some(&api)).unwrap_err().contains("nope"));
+        assert!(review_answer(&json!({"status": {"authenticated": true, "user": {}}}), Some(&api)).is_err());
+        assert!(review_answer(&json!({"status": {"authenticated": true, "user": {"username": "jane"}, "audiences": ["extension", 3]}}), Some(&["extension"])).is_err());
     }
 
     #[test]
@@ -844,6 +856,9 @@ mod tests {
                 let review: Value = serde_json::from_slice(body).unwrap();
                 match review.pointer("/spec/token").and_then(Value::as_str) {
                     Some("from-webhook") => (200, json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "status": {"authenticated": true, "user": {"username": "jane", "groups": ["dev"]}}})),
+                    Some("legacy-webhook") if review["spec"].get("audiences").is_none() => {
+                        (200, json!({"status": {"authenticated": true, "user": {"username": "legacy-user"}}}))
+                    }
                     Some("extension-only") => (200, json!({"status": {"authenticated": true, "user": {"username": "jane"}, "audiences":
                         if review["spec"]["audiences"] == json!(["extension"]) { json!(["extension"]) } else { json!(["other"]) }
                     }})),
@@ -867,13 +882,14 @@ mod tests {
         oidc.ca_file = Some(dir.join("ca.pem"));
         oidc.groups_claim = Some("groups".into());
         let config = TokenAuthConfig {
+            kubernetes_authentication: true,
             token_file: Some(dir.join("tokens.csv")),
             oidc: Some(oidc),
             webhook: Some(WebhookConfig { config_file: dir.join("webhook.yaml"), cache_ttl: Duration::from_secs(60) }),
         };
         let mut state = super::super::server::ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
         state.set_authorization_mode(super::super::rbac::Mode::Rbac);
-        state.authz.tokens = TokenAuth::load(&config).unwrap();
+        state.configure_token_auth(&config).unwrap();
         let state = Arc::new(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = listener.local_addr().unwrap();
@@ -955,6 +971,13 @@ mod tests {
         let before = reviews.load(std::sync::atomic::Ordering::SeqCst);
         assert!(who(stranger).await.is_err());
         assert_eq!(reviews.load(std::sync::atomic::Ordering::SeqCst), before + 1);
+
+        let mut legacy = super::super::server::ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        legacy.configure_token_auth(&TokenAuthConfig { kubernetes_authentication: false, ..config }).unwrap();
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("authorization", "Bearer legacy-webhook".parse().unwrap());
+        let user = authenticate(&legacy, &headers, &Conn::default()).await.unwrap().unwrap();
+        assert_eq!(user.username, "legacy-user");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

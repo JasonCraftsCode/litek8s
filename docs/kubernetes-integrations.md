@@ -174,8 +174,9 @@ The built-in HPA controller handles `autoscaling/v1` and
 and memory with the current resource metrics provider. Utilization
 targets need resource requests. An aggregated APIService selected
 for resource metrics needs verified backend TLS and delegated
-authorization for the HPA metrics ServiceAccount. Its delegated
-TokenReview must request the `https://metrics.k8s.io` audience.
+authorization for the HPA metrics ServiceAccount. When the API server
+runs with `--kubernetes-authentication`, the delegated TokenReview
+must request the `https://metrics.k8s.io` audience.
 When HPA owns the replica count, omit that field from periodic Git
 reconciliation.
 External and object metrics are follow-up work. Scaling to zero also

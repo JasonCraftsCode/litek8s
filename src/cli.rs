@@ -314,6 +314,8 @@ struct Cli {
 /// certificates, with kube-apiserver's flag names (docs/auth.md).
 #[derive(Debug, clap::Args)]
 struct AuthnArgs {
+    #[arg(long, help = "Opt into Kubernetes v1.33 bearer authentication and TokenReview/TokenRequest validation")]
+    kubernetes_authentication: bool,
     #[arg(long, value_name = "FILE", help = "Bearer tokens from a CSV file: token,user,uid,\"group1,group2\" per line; read at start")]
     token_auth_file: Option<PathBuf>,
     #[arg(long, value_name = "URL", requires = "oidc_client_id", help = "Accept ID tokens of this OpenID Connect issuer (https; its discovery document and keys are fetched from it)")]
@@ -363,7 +365,12 @@ impl AuthnArgs {
             config_file,
             cache_ttl: self.authentication_token_webhook_cache_ttl,
         });
-        Ok(crate::kube::token_auth::TokenAuthConfig { token_file: self.token_auth_file, oidc, webhook })
+        Ok(crate::kube::token_auth::TokenAuthConfig {
+            kubernetes_authentication: self.kubernetes_authentication,
+            token_file: self.token_auth_file,
+            oidc,
+            webhook,
+        })
     }
 }
 
@@ -1396,6 +1403,17 @@ mod main_help_tests {
         for args in [&["litek8s", "agent"][..], &["litek8s", "serve"], &["litek8s", "get", "deployments"], &["litek8s", "--server", "127.0.0.1:6443", "top"], &["litek8s", "--socket-path", "/tmp/s", "tree"], &["litek8s", "tensor", "multiply"]] {
             assert!(<Cli as clap::Parser>::try_parse_from(args).is_err(), "{args:?} still parses");
         }
+    }
+
+    #[test]
+    fn kubernetes_authentication_is_opt_in_and_accepted_by_the_installer() {
+        for (args, expected) in [(&[][..], false), (&["--kubernetes-authentication"][..], true)] {
+            let cli = <Cli as clap::Parser>::try_parse_from(["litek8s", "apiserver"].into_iter().chain(args.iter().copied())).unwrap();
+            let super::Command::Apiserver { authn, .. } = cli.command else { panic!("expected apiserver") };
+            assert_eq!(authn.config().unwrap().kubernetes_authentication, expected);
+        }
+        let args = ["--data-dir", "/tmp/litek8s-auth-test", "--no-node", "--kubernetes-authentication"].map(String::from);
+        assert!(super::parse_service_args(crate::install::Role::Server, &args).is_ok());
     }
 
     #[test]

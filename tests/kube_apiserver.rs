@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use litek8s::kube::{ApiState, serve_listener};
+use litek8s::kube::token_auth::TokenAuthConfig;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -622,10 +623,15 @@ async fn metrics_api_serves_node_and_pod_metrics_from_the_store() -> Result<()> 
 
 /// A server in `mode`; the join token is an administrator's credential.
 async fn start_authorized(mode: litek8s::kube::rbac::Mode) -> Result<(String, String, Arc<ApiState>)> {
+    start_with_token_auth(mode, &TokenAuthConfig::default()).await
+}
+
+async fn start_with_token_auth(mode: litek8s::kube::rbac::Mode, config: &TokenAuthConfig) -> Result<(String, String, Arc<ApiState>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?.to_string();
     let mut state = ApiState::open(None, addr.clone(), false)?;
     state.set_authorization_mode(mode);
+    state.configure_token_auth(config)?;
     let state = Arc::new(state);
     let token = state.join_token();
     tokio::spawn(serve_listener(state.clone(), listener));
@@ -804,7 +810,8 @@ async fn rbac_audit_logs_but_allows() -> Result<()> {
 
 #[tokio::test]
 async fn token_review_uses_api_audiences_by_default() -> Result<()> {
-    let (addr, admin, _) = start_authorized(litek8s::kube::rbac::Mode::Rbac).await?;
+    let config = TokenAuthConfig { kubernetes_authentication: true, ..Default::default() };
+    let (addr, admin, _) = start_with_token_auth(litek8s::kube::rbac::Mode::Rbac, &config).await?;
     let account_token = sa_token(&addr, &admin, "default", "reviewed", &["vault", "backup"]).await?;
     let admin = bearer(&admin);
     let admin_headers = [("Authorization", admin.as_str())];
@@ -827,7 +834,8 @@ async fn token_review_uses_api_audiences_by_default() -> Result<()> {
 
 #[tokio::test]
 async fn service_account_token_binding_is_validated_at_issuance_and_use() -> Result<()> {
-    let (addr, admin, _) = start_authorized(litek8s::kube::rbac::Mode::Rbac).await?;
+    let config = TokenAuthConfig { kubernetes_authentication: true, ..Default::default() };
+    let (addr, admin, _) = start_with_token_auth(litek8s::kube::rbac::Mode::Rbac, &config).await?;
     let admin = bearer(&admin);
     let headers = [("Authorization", admin.as_str())];
     let token_path = "/api/v1/namespaces/default/serviceaccounts/default/token";
@@ -869,6 +877,32 @@ async fn service_account_token_binding_is_validated_at_issuance_and_use() -> Res
         assert_ne!(review["status"]["authenticated"], true, "{review}");
         assert!(review["status"]["error"].as_str().is_some_and(|error| error.contains("invalidated")), "{review}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_token_semantics_are_the_default() -> Result<()> {
+    let file = tempfile::NamedTempFile::new()?;
+    std::fs::write(file.path(), "static-key,legacy-user,user-uid\n")?;
+    let config = TokenAuthConfig { token_file: Some(file.path().to_owned()), ..Default::default() };
+    let (addr, admin, _) = start_with_token_auth(litek8s::kube::rbac::Mode::Rbac, &config).await?;
+    let token = sa_token(&addr, &admin, "default", "legacy", &["vault"]).await?;
+    let admin = bearer(&admin);
+    let headers = [("Authorization", admin.as_str())];
+    let path = "/apis/authentication.k8s.io/v1/tokenreviews";
+    let (code, review) = call_as(&addr, "POST", path, &headers, Some(json!({"spec": {"token": token}}))).await?;
+    assert_eq!(code, 201, "{review}");
+    assert_eq!(review["status"]["authenticated"], true, "{review}");
+    assert_eq!(review["status"]["audiences"], json!(["vault"]));
+    let (code, review) = call_as(&addr, "POST", path, &headers, Some(json!({"spec": {"token": "static-key"}}))).await?;
+    assert_eq!(code, 201, "{review}");
+    assert_eq!(review["status"]["authenticated"], false, "{review}");
+    assert_eq!(call_as(&addr, "GET", "/api", &[("Authorization", "Bearer static-key")], None).await?.0, 200);
+    assert_eq!(call_as(&addr, "GET", "/version", &[("Authorization", "Bearer unknown")], None).await?.0, 200);
+    let (code, request) = call_as(&addr, "POST", "/api/v1/namespaces/default/serviceaccounts/legacy/token", &headers,
+        Some(json!({"spec": {"expirationSeconds": 599}}))).await?;
+    assert_eq!(code, 201, "{request}");
+    assert_eq!(request["spec"]["expirationSeconds"], 600);
     Ok(())
 }
 

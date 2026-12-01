@@ -4,7 +4,6 @@
 //! Who a request comes from, in order:
 //! - a request another HA server forwarded, with the user it authenticated
 //!   (trusted only with the cluster secret alongside);
-//! - a TLS client certificate signed by the client CA (CN user, O groups);
 //! - `Authorization: Bearer`: a static token (`--token-auth-file`), a
 //!   service account token this cluster signed (account, bound object and
 //!   audience checked as TokenReview does) or an OIDC ID token (by its
@@ -13,7 +12,11 @@
 //!   a joined node's name and password (`system:node:<name>` in
 //!   `system:nodes`); what none of them knows goes to the token webhook
 //!   when one is configured (`token_auth`);
+//! - a TLS client certificate signed by the client CA (CN user, O groups);
 //! - else anonymous, which only reaches the public paths ([`is_public`]).
+//!
+//! Kubernetes authentication gives client certificates precedence and
+//! shares the bearer chain with TokenReview.
 //!
 //! Then `Impersonate-*` headers, checked with the `impersonate` verb, and
 //! RBAC (`rbac`) per `--authorization-mode`.
@@ -25,6 +28,7 @@ use base64::Engine;
 use hyper::{HeaderMap, Method, StatusCode};
 use serde_json::json;
 
+use super::join::{self, TokenKind};
 use super::rbac::{self, Attributes, Mode, UserInfo};
 use super::server::{ApiError, ApiState};
 use super::token_auth::{AuthenticatedToken, audience_intersection};
@@ -66,10 +70,6 @@ pub struct Authz {
 }
 
 impl Authz {
-    pub fn new(mode: Mode) -> Self {
-        Self { mode, tokens: Default::default(), seen: Mutex::default() }
-    }
-
     fn first_time(&self, key: String) -> bool {
         let mut seen = self.seen.lock().unwrap();
         if seen.len() > 20_000 {
@@ -121,13 +121,60 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
             }
         }
     }
-    if conn.cert_user.is_some() {
-        return Ok(conn.cert_user.clone());
+    let authorization = header("authorization");
+    let node_credentials = Some((header(join::NODE_HEADER), header(join::PASSWORD_HEADER)));
+    if state.authz.tokens.kubernetes_authentication {
+        if let Some(user) = &conn.cert_user {
+            return Ok(Some(user.clone()));
+        }
+        return match bearer_token(authorization) {
+            Some(token) => authenticate_bearer(state, token, &super::sa_token::DEFAULT_AUDIENCES, node_credentials)
+                .await.map(|identity| Some(identity.user)),
+            None => Ok(None),
+        };
     }
-    match bearer_token(header("authorization")) {
-        Some(token) => authenticate_bearer(state, token, &super::sa_token::DEFAULT_AUDIENCES, Some((header(super::join::NODE_HEADER), header(super::join::PASSWORD_HEADER))))
-            .await.map(|identity| Some(identity.user)),
-        None => Ok(None),
+    if let Some(token) = authorization.strip_prefix("Bearer ").or_else(|| authorization.strip_prefix("bearer ")) {
+        return authenticate_legacy_bearer(state, token.trim(), node_credentials).await.map(Some);
+    }
+    if !authorization.is_empty() {
+        return Err("unsupported authorization scheme (bearer tokens and client certificates only)".into());
+    }
+    Ok(conn.cert_user.clone())
+}
+
+async fn authenticate_legacy_bearer(state: &ApiState, token: &str, node_credentials: Option<(&str, &str)>) -> Result<UserInfo, String> {
+    let tokens = &state.authz.tokens;
+    if let Some(user) = tokens.static_user(token) {
+        return Ok(user);
+    }
+    let mut error = "invalid bearer token".to_owned();
+    if token.matches('.').count() == 2 {
+        if let Some(oidc) = tokens.oidc_for(token) {
+            return oidc.authenticate(token).await;
+        }
+        match state.authenticate_service_account(token, &super::sa_token::DEFAULT_AUDIENCES) {
+            Ok(identity) => return Ok(identity.user),
+            Err(err) => error = err,
+        }
+    } else if let Some(kind) = join::token_kind(state, token) {
+        return join_identity(state, kind, node_credentials);
+    }
+    if let Some(webhook) = tokens.webhook() {
+        return webhook.authenticate(token, None).await?
+            .map(|identity| identity.user)
+            .ok_or_else(|| "invalid bearer token".into());
+    }
+    Err(error)
+}
+
+fn join_identity(state: &ApiState, kind: TokenKind, node_credentials: Option<(&str, &str)>) -> Result<UserInfo, String> {
+    match kind {
+        TokenKind::Join => Ok(UserInfo { username: CLUSTER_TOKEN_USER.into(), groups: vec![rbac::MASTERS.into(), NODES.into()], ..Default::default() }.authenticated()),
+        TokenKind::Agent => {
+            let (node, _) = node_credentials.filter(|(node, password)| join::node_password_matches(state, node, password))
+                .ok_or("the agent token authenticates only a joined node (its name and node password)")?;
+            Ok(UserInfo { username: format!("system:node:{node}"), groups: vec![NODES.into()], ..Default::default() }.authenticated())
+        }
     }
 }
 
@@ -171,22 +218,15 @@ pub(crate) async fn authenticate_bearer(
     }
     // The join and agent secrets belong to litek8s. Keep them out of
     // external TokenReview webhooks even if their audience does not match.
-    match super::join::token_kind(state, token) {
-        Some(_) if implicit.is_empty() => return Err("invalid bearer token".into()),
-        Some(super::join::TokenKind::Join) => {
-            let user = UserInfo { username: CLUSTER_TOKEN_USER.into(), groups: vec![rbac::MASTERS.into(), NODES.into()], ..Default::default() }.authenticated();
-            return Ok(AuthenticatedToken { user, audiences: implicit });
+    if let Some(kind) = join::token_kind(state, token) {
+        if implicit.is_empty() {
+            return Err("invalid bearer token".into());
         }
-        Some(super::join::TokenKind::Agent) => {
-            let (node, _) = node_credentials.filter(|(node, password)| super::join::node_password_matches(state, node, password))
-                .ok_or("the agent token authenticates only a joined node (its name and node password)")?;
-            let user = UserInfo { username: format!("system:node:{node}"), groups: vec![NODES.into()], ..Default::default() }.authenticated();
-            return Ok(AuthenticatedToken { user, audiences: implicit });
-        }
-        None => {}
+        let user = join_identity(state, kind, node_credentials)?;
+        return Ok(AuthenticatedToken { user, audiences: implicit });
     }
     if let Some(webhook) = tokens.webhook() {
-        match webhook.authenticate(token, wanted).await {
+        match webhook.authenticate(token, Some(wanted)).await {
             Ok(Some(identity)) => return Ok(identity),
             Ok(None) => {}
             Err(err) if error.is_none() => error = Some(err),
@@ -199,15 +239,17 @@ pub(crate) async fn authenticate_bearer(
 /// Authenticate and authorize a request. `Ok(user)`: go ahead, as `user`
 /// (`None`: no credentials under AlwaysAllow, the old unrestricted mode).
 pub(crate) async fn check(state: &Arc<ApiState>, method: &Method, path: &str, query: &HashMap<String, String>, headers: &HeaderMap, conn: &Conn) -> Result<Option<UserInfo>, ApiError> {
-    if is_agent_rpc(method, path) {
+    let kubernetes = state.authz.tokens.kubernetes_authentication;
+    if kubernetes && is_agent_rpc(method, path) {
         return Ok(None);
     }
     let mode = state.authz.mode;
-    let public = is_public(method, path);
+    let public = is_public(method, path)
+        || (!kubernetes && matches!(path.trim_end_matches('/'), "/apis/agent.litek8s.dev/v1/connect" | "/apis/agent.litek8s.dev/v1/join"));
     let user = match authenticate(state, headers, conn).await {
         Ok(user) => user,
         Err(reason) => match mode {
-            Mode::Rbac => {
+            Mode::Rbac if kubernetes || !public => {
                 log_once(state, format!("401 {reason} {method} {path}"), || format!("apiserver: authentication failed ({reason}): {method} {path}"));
                 return Err(unauthorized());
             }
