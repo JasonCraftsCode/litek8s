@@ -83,6 +83,7 @@ fn openapi(out_dir: &Path) {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(litek8s_pgo_training)");
     version();
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     openapi(&out_dir);

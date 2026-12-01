@@ -62,3 +62,10 @@ Quick pass: `-- --warm-up-time 1 --measurement-time 3`.
 1. `--save-baseline` on main.
 2. Change code; rerun the scenario you target (`cargo bench --bench api_load -- list`).
 3. Profile hot spots: `cargo flamegraph --bench api_load -- list_all` or `samply record`.
+
+## Kubernetes PGO
+
+[PGO.md](PGO.md) describes the release-build comparison on a Linux worker,
+a single control plane, and the elected leader of a three-node cluster.
+It exercises Deployment rollouts, Service traffic, scaling, and recovery
+with real Pods.

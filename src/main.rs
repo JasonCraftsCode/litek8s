@@ -39,6 +39,17 @@ fn main() -> anyhow::Result<()> {
     } else {
         tokio::runtime::Builder::new_multi_thread().enable_all().build()?
     };
+    #[cfg(all(litek8s_pgo_training, target_os = "linux"))]
+    if matches!(args.get(1).map(String::as_str), Some("apiserver" | "agent")) {
+        // Return normally so LLVM writes this process's instrumentation counters.
+        return runtime.block_on(async {
+            let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            tokio::select! {
+                result = litek8s::cli::run() => result,
+                _ = stop.recv() => Ok(()),
+            }
+        });
+    }
     runtime.block_on(litek8s::cli::run())
 }
 

@@ -1,0 +1,308 @@
+"""Run a small Deployment/Service lifecycle against a disposable Linux cluster."""
+
+import base64
+import contextlib
+import http.client
+import json
+import math
+import pathlib
+import ssl
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+IMAGE = "docker.io/library/busybox:1.36.1"
+NAMESPACE = "core-pgo"
+LEADERS = "/apis/server.litek8s.dev/v1/servers"
+PEER = "--server=https://192.168.77.53:6443"
+TLS_NAME = "--tls-server-name=kubernetes.default.svc"
+PODS = f"/api/v1/namespaces/{NAMESPACE}/pods?labelSelector=app%3Dweb"
+
+
+class Workload:
+    def __init__(self, directory, kubectl, unit, topology):
+        self.directory = pathlib.Path(directory)
+        self.kubectl = [kubectl, "--kubeconfig", str(self.directory / "client.kubeconfig"),
+                        "--cache-dir", str(self.directory / "kubectl-cache")]
+        if topology == "worker":
+            self.kubectl.extend(["--server=https://192.168.77.52:6443", TLS_NAME])
+        self.unit = unit
+        self.ns = ["-n", NAMESPACE]
+        self.pid = int(self.command("systemctl", "show", "-p", "MainPID", "--value", unit))
+
+    @staticmethod
+    def command(*args, input=None, timeout=90):
+        return subprocess.run(args, input=input, text=True, stdout=subprocess.PIPE, check=True,
+                              timeout=timeout).stdout
+
+    def k(self, *args, **kwargs):
+        return self.command(*self.kubectl, *args, **kwargs)
+
+    def apply(self, *resources):
+        self.k("apply", "-f", "-", input=json.dumps({"apiVersion": "v1", "kind": "List",
+                                                      "items": resources}))
+
+    def in_namespace(self, *args):
+        return self.k(*self.ns, *args)
+
+    def wait_for_nodes(self, count):
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            nodes = json.loads(self.k("get", "nodes", "-o", "json"))["items"]
+            ready = {node["metadata"]["name"] for node in nodes
+                     if any(c["type"] == "Ready" and c["status"] == "True"
+                            for c in node["status"].get("conditions", []))}
+            if len(ready) == count:
+                return sorted(ready)
+            time.sleep(1)
+        raise RuntimeError(f"expected {count} ready nodes, got {ready}")
+
+    def verify_leader(self):
+        state = json.loads(self.k("get", "--raw", LEADERS))
+        leaders = [server["addr"] for server in state["servers"] if server["leader"]]
+        if leaders != ["192.168.77.52:6443"] or sum(s["voter"] for s in state["servers"]) != 3:
+            raise RuntimeError(f"expected pgo1 to lead a three-server cluster, got {leaders}")
+
+    def pss(self):
+        raw = self.command("sudo", "cat", f"/proc/{self.pid}/smaps_rollup")
+        fields = {}
+        for line in raw.splitlines():
+            name, _, value = line.partition(":")
+            if name in ("Pss", "Pss_Anon", "Pss_File"):
+                fields[name] = int(value.split()[0])
+        return fields
+
+    def latency(self):
+        config = json.loads(self.k("config", "view", "--minify", "--raw", "-o", "json"))
+        cluster = config["clusters"][0]["cluster"]
+        user = config["users"][0]["user"]
+        context = ssl.create_default_context(
+            cadata=base64.b64decode(cluster["certificate-authority-data"]).decode())
+        cert = self.directory / "client.crt"
+        key = self.directory / "client.key"
+        for path, data in [(cert, user["client-certificate-data"]), (key, user["client-key-data"])]:
+            path.touch(mode=0o600, exist_ok=False)
+            path.write_bytes(base64.b64decode(data))
+        context.load_cert_chain(cert, key)
+        cert.unlink()
+        key.unlink()
+        api = urllib.parse.urlsplit(cluster["server"])
+        samples = []
+        with contextlib.closing(http.client.HTTPSConnection(api.hostname, api.port, context=context,
+                                                              timeout=5)) as connection:
+            for index in range(220):
+                start = time.monotonic_ns()
+                connection.request("GET", PODS)
+                response = connection.getresponse()
+                data = response.read()
+                elapsed = (time.monotonic_ns() - start) / 1_000_000
+                if response.status != 200 or not json.loads(data)["items"]:
+                    raise RuntimeError(f"unexpected Pod LIST response: HTTP {response.status}")
+                if index >= 20:
+                    samples.append(elapsed)
+                time.sleep(0.01)
+        return {"samples": len(samples), "p50_ms": statistics.median(samples),
+                "p99_ms": sorted(samples)[math.ceil(0.99 * len(samples)) - 1]}
+
+    def failover(self):
+        self.verify_leader()
+        ack = json.loads(self.in_namespace("create", "configmap", "recovery", "--from-literal=before=ok",
+                                          "-o", "json"))
+        revision = ack["metadata"]["resourceVersion"]
+        peer = [*self.ns, PEER, TLS_NAME]
+        self.k(*peer, "get", "configmap", "recovery")
+        start = time.monotonic()
+        self.command("sudo", "systemctl", "kill", "--kill-whom=main", "--signal=KILL", self.unit)
+        try:
+            while time.monotonic() - start < 45:
+                try:
+                    updated = json.loads(self.k(*peer, "--request-timeout=2s", "patch", "configmap",
+                                                "recovery", "--type=merge", "-p",
+                                                '{"data":{"after":"ok"}}', "-o", "json", timeout=5))
+                    break
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    time.sleep(0.2)
+            else:
+                raise RuntimeError("no successful write after leader failure")
+            elapsed = (time.monotonic() - start) * 1000
+            if updated["metadata"]["uid"] != ack["metadata"]["uid"] or updated["data"]["before"] != "ok":
+                raise RuntimeError("acknowledged write did not survive leader failure")
+            path = (f"/api/v1/namespaces/{NAMESPACE}/configmaps?watch=true&timeoutSeconds=3"
+                    f"&fieldSelector=metadata.name%3Drecovery&resourceVersion={revision}")
+            messages = self.k(*peer, "--request-timeout=8s", "get", "--raw", path)
+            events = [json.loads(line) for line in messages.splitlines() if line]
+            if not any(event["type"] == "MODIFIED" and event["object"]["data"].get("after") == "ok"
+                       for event in events):
+                raise RuntimeError("watch did not resume from its pre-failure resource version")
+            return elapsed
+        finally:
+            self.command("sudo", "systemctl", "start", self.unit)
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                try:
+                    self.k("--request-timeout=2s", "get", "--raw", "/readyz", timeout=5)
+                    break
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    time.sleep(0.5)
+            else:
+                raise RuntimeError("original leader did not rejoin")
+
+    def wait_for_service(self, version, replicas):
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            pods = json.loads(self.in_namespace("get", "pods", "-l", "app=web", "-o", "json"))["items"]
+            expected = {pod["metadata"]["name"] for pod in pods if not pod["metadata"].get("deletionTimestamp")}
+            messages = self.in_namespace("logs", "probe").splitlines()
+            seen = {line.split()[1] for line in messages if line.startswith(f"{version} ")}
+            slices = json.loads(self.in_namespace("get", "endpointslices", "-l",
+                                                  "kubernetes.io/service-name=web", "-o", "json"))["items"]
+            ready = {endpoint["targetRef"]["name"] for item in slices for endpoint in item["endpoints"]
+                     if endpoint.get("conditions", {}).get("ready")}
+            recent = [line.split() for line in messages[-8:]]
+            converged = len(recent) == 8 and all(
+                len(reply) == 2 and reply[0] == version and reply[1] in expected for reply in recent)
+            if len(expected) == replicas and ready == expected and expected <= seen and converged:
+                return sorted(expected)
+            time.sleep(0.5)
+        raise RuntimeError(f"{version} Service traffic did not reach all replicas: {expected - seen}")
+
+
+def object_(kind, name, spec=None, **metadata):
+    api_version = "apps/v1" if kind == "Deployment" else "v1"
+    result = {"apiVersion": api_version, "kind": kind, "metadata": {"name": name, **metadata}}
+    if spec is not None:
+        result["spec"] = spec
+    return result
+
+
+def timed(action):
+    start = time.monotonic()
+    action()
+    return (time.monotonic() - start) * 1000
+
+
+def exercise(work, stage, topology, tag, nodes):
+    count = 3 if topology == "leader" else 2
+    if stage == "warm":
+        work.apply(*(object_("Pod", node, {"nodeName": node, "restartPolicy": "Never",
+                                          "terminationGracePeriodSeconds": 1,
+                                          "containers": [{"name": "warm", "image": IMAGE,
+                                                          "command": ["sh", "-c", "sleep 120"]}]},
+                             namespace=NAMESPACE) for node in nodes))
+        work.in_namespace("wait", "--for=condition=Ready", "pods", "--all", "--timeout=90s")
+        return {"tag": tag, "stage": stage, "nodes": nodes}
+    if topology == "leader":
+        work.verify_leader()
+    time.sleep(8)
+    results = {"tag": tag, "stage": stage, "topology": topology, "nodes": nodes,
+               "idle_pss_kib": work.pss()}
+    labels = {"app": "web"}
+    web = {"name": "web", "image": IMAGE, "ports": [{"containerPort": 8080}],
+           "env": [{"name": "VERSION", "value": "v1"},
+                   {"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}],
+           "command": ["sh", "-ec", 'mkdir -p /www; printf "%s %s\\n" "$VERSION" "$POD_NAME" >/www/index.html; '
+                                    "exec httpd -f -p 8080 -h /www"],
+           "readinessProbe": {"httpGet": {"path": "/", "port": 8080}, "periodSeconds": 1}}
+    deployment = object_("Deployment", "web", {"replicas": count, "selector": {"matchLabels": labels},
+                         "strategy": {"type": "RollingUpdate",
+                                      "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}},
+                         "template": {"metadata": {"labels": labels}, "spec": {
+                             "terminationGracePeriodSeconds": 1, "containers": [web]}}},
+                         namespace=NAMESPACE)
+    service = object_("Service", "web", {"selector": labels, "ports": [{"port": 80, "targetPort": 8080}]},
+                      namespace=NAMESPACE)
+    samples = []
+    stop = threading.Event()
+
+    def sample():
+        while not stop.is_set():
+            samples.append(work.pss())
+            stop.wait(0.5)
+
+    def wait_rollout():
+        work.in_namespace("rollout", "status", "deployment/web", "--timeout=90s")
+
+    def deploy():
+        work.apply(service, deployment)
+        wait_rollout()
+
+    thread = threading.Thread(target=sample)
+    thread.start()
+    try:
+        results["deploy_ms"] = timed(deploy)
+        prober = {"name": "probe", "image": IMAGE, "command": ["sh", "-c",
+                  f"while :; do wget -T 1 -qO- http://web.{NAMESPACE}.svc.cluster.local/ || echo error; "
+                  "sleep 0.1; done"]}
+        work.apply(object_("Pod", "probe", {"nodeName": nodes[0], "containers": [prober],
+                                            "terminationGracePeriodSeconds": 1}, namespace=NAMESPACE))
+        work.in_namespace("wait", "--for=condition=Ready", "pod/probe", "--timeout=60s")
+        results["initial_endpoints"] = work.wait_for_service("v1", count)
+        pods = json.loads(work.in_namespace("get", "pods", "-l", "app=web", "-o", "json"))["items"]
+        if {pod["spec"].get("nodeName") for pod in pods} != set(nodes):
+            raise RuntimeError("initial Service backends did not span all nodes")
+        if topology != "worker":
+            results["list_pods"] = work.latency()
+
+        def upgrade():
+            work.in_namespace("set", "env", "deployment/web", "VERSION=v2")
+            wait_rollout()
+
+        results["rollout_ms"] = timed(upgrade)
+        results["upgraded_endpoints"] = work.wait_for_service("v2", count)
+        work.in_namespace("scale", "deployment/web", f"--replicas={count + 1}")
+        wait_rollout()
+        endpoints = work.wait_for_service("v2", count + 1)
+
+        def recover():
+            work.in_namespace("delete", f"pod/{endpoints[0]}", "--wait=true")
+            recovered = work.wait_for_service("v2", count + 1)
+            if endpoints[0] in recovered:
+                raise RuntimeError(f"expected a replacement endpoint, got {recovered}")
+
+        results["pod_recovery_ms"] = timed(recover)
+        logs = work.in_namespace("logs", "probe").splitlines()
+        results["service_requests"] = len(logs)
+        results["service_errors"] = logs.count("error")
+    finally:
+        stop.set()
+        thread.join()
+    results["settled_pss_kib"] = work.pss()
+    results["peak_pss_kib"] = max([*samples, results["settled_pss_kib"]], key=lambda s: s["Pss"])
+    events = json.loads(work.in_namespace("get", "events", "-o", "json"))["items"]
+    if any(event.get("reason") == "Pulling" for event in events):
+        raise RuntimeError("a workload image pull entered the benchmark; warm the cache before measuring")
+    if topology == "leader":
+        work.verify_leader()
+        if stage != "train":
+            results["leader_failover_ms"] = work.failover()
+            work.wait_for_service("v2", count + 1)
+            after = work.in_namespace("logs", "probe").splitlines()[len(logs):]
+            results["failover_service_requests"] = len(after)
+            results["failover_service_errors"] = after.count("error")
+            if len(after) == after.count("error"):
+                raise RuntimeError("Service probe recorded no successful request during recovery")
+    return results
+
+
+def main():
+    directory, kubectl, unit, stage, topology, tag = sys.argv[1:]
+    work = Workload(directory, kubectl, unit, topology)
+    expected_nodes = {"worker": ["pgo2"], "single": ["pgo1"], "leader": ["pgo1", "pgo2", "pgo3"]}
+    nodes = work.wait_for_nodes(len(expected_nodes[topology]))
+    if nodes != expected_nodes[topology]:
+        raise RuntimeError(f"unexpected Kubernetes Nodes for {topology}: {nodes}")
+    work.k("create", "namespace", NAMESPACE)
+    try:
+        result = exercise(work, stage, topology, tag, nodes)
+    finally:
+        work.in_namespace("delete", "deployments", "--all", "--cascade=foreground", "--timeout=90s")
+        work.in_namespace("delete", "pods", "--all", "--timeout=90s")
+        work.k("delete", "namespace", NAMESPACE, "--timeout=90s")
+    print(json.dumps(result), flush=True)
+
+
+if __name__ == "__main__":
+    main()

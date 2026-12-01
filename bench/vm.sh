@@ -16,7 +16,8 @@
 # With a lan-ip (e.g. 192.168.77.11) the VM gets a second NIC on a private
 # L2 segment shared by every VM started with one (UDP datagrams to a small
 # switch on loopback, bench/lanhub.py), so the VMs of a multi-node cluster
-# reach each other directly. `bench/vm.sh lanhub-stop` stops the switch.
+# reach each other directly. `bench/vm.sh lanhub-start` restarts the local
+# switch if needed, and `bench/vm.sh lanhub-stop` stops it.
 # BENCH_LAN_MCAST=1 (Linux hosts) uses a multicast group on loopback as the
 # segment instead: the kernel forwards, which keeps up with bursts.
 # BENCH_DISK_CACHE=none opens the disk image with O_DIRECT: a guest flush
@@ -155,6 +156,7 @@ cmd_up() {
   if [[ "$VM_ARCH" == arm64 ]]; then
     local share; share="$(dirname "$(command -v qemu-system-aarch64)")/../share/qemu"
     cp "$share/edk2-aarch64-code.fd" "$dir/efi-code.fd"
+    chmod u+w "$dir/efi-code.fd"
     dd if=/dev/zero of="$dir/efi-vars.fd" bs=1m count=64 2>/dev/null
     truncate -s 64m "$dir/efi-code.fd"
   fi
@@ -254,6 +256,7 @@ case "${1:-}" in
   start) shift; cmd_start "$@" ;;
   pause) kill -STOP "$(qemu_pid "$2")" ;;
   resume) kill -CONT "$(qemu_pid "$2")" ;;
+  lanhub-start) ensure_lanhub "${BENCH_LAN_PORT:-47700}" ;;
   lanhub-stop) for f in "$WORK"/lanhub-*.pid; do [[ -f "$f" ]] && { kill "$(cat "$f")" 2>/dev/null || true; rm -f "$f"; }; done ;;
   key) ensure_base; echo "$KEY" ;;
   *) sed -n '2,24p' "$0"; exit 2 ;;
