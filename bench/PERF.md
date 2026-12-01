@@ -51,6 +51,32 @@ bench/perf-compare.sh main
 A base from before `PERF_BASELINE` existed has nothing to compare with: the script says so
 and exits 0.
 
+## Paired API report
+
+```bash
+PERF_WORK=bench/.work bench/perf-compare.sh --pairs 3 main
+```
+
+`--pairs N` runs exactly `N` pairs (at least 3), even if the first comparison
+passes. It uses the same regression thresholds and exits 1 if a scenario
+regressed in every pair. An incomplete benchmark or a base without a comparable
+benchmark also exits nonzero. `PERF_ATTEMPTS` applies when `--pairs` is absent.
+
+The script prints the results directory (a new `api-pairs.*` directory under
+`PERF_WORK`, or a temporary directory if unset). Each `base-N.json` and
+`head-N.json` contains that benchmark invocation's measurements, including
+request counts and errors. The matching `.txt` files contain command output,
+and `regressed-N` lists the scenarios that regressed in the pair. `metadata.txt`
+records Git SHAs, whether the head has tracked changes, the host, benchmark
+settings, tool versions and commands.
+
+`report.md` gives the median and min–max range across pairs for throughput,
+request p99 and write-to-watch latency. It shows the difference between the
+base and head medians as well as the median and min–max of the individual pair
+deltas, all in the metric's own units. The measurements for each pair already
+summarize `PERF_RUNS` runs where the benchmark supports repetitions. To regenerate
+the report, run `python3 bench/perf-report.py <results-directory> <pair-count>`.
+
 ## micro
 
 Criterion prints the change against the previous run. Named baselines:
