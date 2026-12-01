@@ -43,6 +43,10 @@ cargo run --release -- apiserver --kubeconfig /tmp/litek8s.kubeconfig &
 KUBECONFIG=/tmp/litek8s.kubeconfig compat/run.sh --target litek8s
 ```
 
+The [Spec 12 workflow baseline](../docs/specs/12-workflow-baseline.md) runs a
+weighted catalog on disposable three-node litek8s and upstream Kubernetes
+v1.33.13 clusters. Its results and performance checks have their own gate.
+
 Results go to `compat/results/<timestamp>-<target>/` (`summary.md`,
 `results.jsonl`, one log per case). Each case runs in its own namespace
 `compat-<case>`, which is deleted afterwards.
