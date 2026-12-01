@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Provision a disposable three-node cluster for the Spec 12 workflow corpus.
+# Provision a disposable three-node bundled litek8s cluster for Spec 12.
 # BENCH_WORK is dedicated to this cluster. Only the restart hook uses KUBECONFIG.
 set -euo pipefail
 umask 077
@@ -56,46 +56,25 @@ wait_pair() {
 }
 
 start_node() {
-    local i=$1 name="lk$1" ip unit binary args kubeconfig token_dir
+    local i=$1 name="lk$1" ip unit args kubeconfig token_path
     ip=$(node_ip "$i")
     unit=spec12-kube
-    if [[ "$profile" == bundled ]]; then
-        binary="$LITEK8S_BIN"
-        r "$name" 'command -v crun >/dev/null && command -v iptables >/dev/null ||
-            { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables; }'
-        kubeconfig="$guest/kubeconfig"
-        token_dir="$guest/api"
-        if [[ "$i" == 1 ]]; then
-            args="apiserver --listen=0.0.0.0:6443 --cluster-dns=$ip:53 --data-dir=$guest/api --kubeconfig=$kubeconfig ${SPEC12_BUNDLED_OPTIONS:-}"
-        else
-            args="agent --join=https://$server_ip:6443"
-        fi
-        args+=" --runtime=crun --node-name=$name --node-ip=$ip --node-dir=$guest/node"
+    r "$name" 'command -v crun >/dev/null && command -v iptables >/dev/null ||
+        { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables; }'
+    kubeconfig="$guest/kubeconfig"
+    token_path="$guest/api/join-token"
+    if [[ "$i" == 1 ]]; then
+        args="apiserver --listen=0.0.0.0:6443 --cluster-dns=$ip:53 --data-dir=$guest/api --kubeconfig=$kubeconfig ${SPEC12_BUNDLED_OPTIONS:-}"
     else
-        binary="$SPEC12_K3S_BIN"
-        kubeconfig="$guest/kubeconfig"
-        token_dir="$guest/data/server"
-        local iface
-        iface=$(r "$name" "ip -o -4 addr show | awk '\$4 == \"$ip/24\" {print \$2}'")
-        [[ -n "$iface" ]]
-        if [[ "$i" == 1 ]]; then
-            args="server --advertise-address=$ip --disable=traefik,servicelb --write-kubeconfig=$kubeconfig"
-        else
-            args="agent --server=https://$server_ip:6443"
-        fi
-        args+=" --node-name=$name --node-ip=$ip --flannel-iface=$iface --data-dir=$guest/data"
+        args="agent --join=https://$server_ip:6443"
     fi
+    args+=" --runtime=crun --node-name=$name --node-ip=$ip --node-dir=$guest/node"
 
-    "$vm" scp "$name" "$binary" /tmp/spec12-kube
+    "$vm" scp "$name" "$LITEK8S_BIN" /tmp/spec12-kube
     r "$name" "sudo install -d -m 0700 '$guest' && sudo install -m 0755 /tmp/spec12-kube '$guest/kube' && rm /tmp/spec12-kube"
-    if [[ "$profile" == reference ]]; then
-        r "$name" "sudo '$guest/kube' --version | head -1 | grep -F ' v1.33.13+k3s1 '"
-    fi
     local env_file=""
     if [[ "$i" != 1 ]]; then
-        local token_key=LITEK8S_TOKEN token_path="$token_dir/join-token"
-        if [[ "$profile" == reference ]]; then token_key=K3S_TOKEN; token_path="$token_dir/node-token"; fi
-        r lk1 "sudo awk '{print \"$token_key=\" \$0}' '$token_path'" |
+        r lk1 "sudo awk '{print \"LITEK8S_TOKEN=\" \$0}' '$token_path'" |
             r "$name" "sudo sh -c 'umask 077; cat > $guest/join.env'"
         env_file="EnvironmentFile=$guest/join.env"
     fi
@@ -109,7 +88,7 @@ KillMode=process
 UNIT
     if [[ "$i" == 1 ]]; then
         for _ in $(seq 1 120); do
-            if r "$name" "sudo test -s '$kubeconfig' && sudo test -d '$token_dir'"; then break; fi
+            if r "$name" "sudo test -s '$kubeconfig' && sudo test -s '$token_path'"; then break; fi
             sleep 1
         done
         r "$name" "sudo cat '$kubeconfig'" |
@@ -121,14 +100,9 @@ UNIT
 }
 
 up() {
-    profile=${1:-}
-    case "$profile" in
-        bundled) [[ -x "${LITEK8S_BIN:-}" ]] || { echo "set LITEK8S_BIN to the Linux binary" >&2; return 2; } ;;
-        reference) [[ -x "${SPEC12_K3S_BIN:-}" ]] || { echo "set SPEC12_K3S_BIN to the pinned Linux k3s binary" >&2; return 2; } ;;
-        *) return 2 ;;
-    esac
+    [[ -x "${LITEK8S_BIN:-}" ]] || { echo "set LITEK8S_BIN to the Linux binary" >&2; return 2; }
     mkdir -p "$work"
-    if ! (set -o noclobber; printf '%s\n' "$profile" >"$state"); then
+    if ! (set -o noclobber; printf '%s\n' bundled >"$state"); then
         echo "use a fresh BENCH_WORK or run down for this cluster first" >&2
         return 2
     fi
@@ -186,8 +160,8 @@ down() {
 }
 
 case "${1:-}" in
-    up) shift; up "$@" ;;
+    up) up ;;
     down) down ;;
     agent|server) restart "$@" ;;
-    *) echo "usage: $0 up bundled|reference, down, or restart hook agent NODE|server" >&2; exit 2 ;;
+    *) echo "usage: $0 up, down, or restart hook agent NODE|server" >&2; exit 2 ;;
 esac

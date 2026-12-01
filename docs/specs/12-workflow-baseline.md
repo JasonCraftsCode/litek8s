@@ -11,30 +11,31 @@ Use a disposable cluster with three Ready, uncordoned Linux nodes with unique ho
 | kubectl | `v1.33.13` |
 | Helm | `v3.18.6` |
 | Bundled cluster | Release build with crun, local provisioning, built-in networking and the default controller settings |
-| Reference | `v1.33.13+k3s1` with its default storage, network policy and metrics components. The harness disables Traefik and ServiceLB. |
+| Reference | Upstream `v1.33.13` cluster bootstrapped with kubeadm and pinned components for network policy, local storage, and resource metrics |
 | Linux build | Cargo and Rust `1.90.0`, release profile, PGO disabled |
 
-Download clients and the k3s binary for their host or guest architectures and verify their published checksums. Put kubectl and Helm first on `PATH`. The Linux litek8s binary can be built with `LITEK8S_RELEASE=1 cargo build --locked --release`. [Kubernetes client releases](https://dl.k8s.io/) · [Helm release](https://github.com/helm/helm/releases/tag/v3.18.6) · [k3s release](https://github.com/k3s-io/k3s/releases/tag/v1.33.13%2Bk3s1)
+Download the clients for their host architecture and verify their published checksums. Put kubectl and Helm first on `PATH`. Build the Linux litek8s binary with `LITEK8S_RELEASE=1 cargo build --locked --release`. The reference harness provisions the cluster with upstream Kubernetes binaries. [Kubernetes client releases](https://dl.k8s.io/) · [Helm release](https://github.com/helm/helm/releases/tag/v3.18.6) · [Creating a cluster with kubeadm](https://v1-33.docs.kubernetes.io/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/)
 
 ```sh
 # Run from the workflow fixture checkout. Use a fresh scratch directory.
 export BENCH_WORK="$(mktemp -d)"
 report_dir="$(mktemp -d)"
 export LITEK8S_BIN=/path/to/linux/litek8s
-export SPEC12_K3S_BIN=/path/to/linux/k3s
-profile=bundled                                   # or reference
-bench/spec12-cluster.sh up "$profile"
+profile=bundled
+harness=bench/spec12-cluster.sh
+# For the upstream reference, use profile=reference and harness=bench/spec12-upstream.sh.
+"$harness" up
 export KUBECONFIG="$BENCH_WORK/spec12.kubeconfig"
 python3 compat/workflow-coverage.py run --profile "$profile" \
-  --kubeconfig "$KUBECONFIG" --restart-hook bench/spec12-cluster.sh \
+  --kubeconfig "$KUBECONFIG" --restart-hook "$harness" \
   --output "$report_dir/workflows"
 compat/run.sh --tiers L0,L1,L2,L3 --target "$profile" --out "$report_dir/compat"
-bench/spec12-cluster.sh down
+"$harness" down
 ```
 
 Run `down` after retaining the evidence even when a check fails. The VM harness uses three sparse overlays, 2 vCPUs and 3 GiB RAM per VM, and an SSH tunnel bound to loopback. A dedicated directory can reuse a read-only guest image by symlink under `images/`. Override `SPEC12_SSH_BASE`, `SPEC12_API_PORT`, and `BENCH_LAN_PORT` with unused ports when multiple runs overlap. Run performance checks with other guests and build workloads idle.
 
-`run.json` records the measured profile, fixture commit, clients, server version, selected components, and checksums of the workflow catalog and results. Bundled runs verify WAL storage, crun on all nodes, built-in networking and policy, and the default local-path StorageClass. `corpus/results.jsonl` and the case logs retain passes, failures, and timeouts. Rescore a complete run with `python3 compat/workflow-coverage.py score "$report_dir/workflows"`. The compatibility corpus and Kubernetes conformance have separate results.
+`run.json` records the measured profile, fixture commit, clients, server version, selected components, and checksums of the workflow catalog and results. Bundled runs verify WAL storage, crun on all nodes, built-in networking and policy, and the default local-path StorageClass. Reference runs verify the upstream kube-apiserver release commit and the kubelet version on each node. `corpus/results.jsonl` and the case logs retain passes, failures, and timeouts. Rescore a complete run with `python3 compat/workflow-coverage.py score "$report_dir/workflows"`. The compatibility corpus and Kubernetes conformance have separate results.
 
 ## Reproduce paired performance checks
 
@@ -69,9 +70,7 @@ The implementation base was `443bb63212035c61f27aa44ff36a53c9ce8d9557`. It advan
 
 The bundled profile earned **85/100**. Deployment, Services and DNS, and PVC integrity all passed. The PVC case verified 32 KiB of data by SHA-256 after replacing the writer Pod, restarting its worker agent, and restarting the API server. The missed weights were CPU HPA (5), memory HPA (3), hard topology spread (4), and required Pod affinity and anti-affinity (3).
 
-The pinned k3s reference earned **100/100**, with all 23 weighted cases passing. Its default metrics components drove both CPU and memory HPA up and down. The bundled L0–L3 corpus also passed all 85 cases. The post-review fixtures reproduced both weighted scores on `9167918`, including bound PVC remounts after each restart and client-side apply for the Deployment rollout.
-
-The supplemental reference L0–L3 run passed 84/85. It reproduced the base fixture's Job restart-policy message mismatch. Kubernetes v1.33.13 rejects explicit `Always` with a required-value error. The corpus expects an unsupported-value error. [Pinned Job validation](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/apis/batch/validation/validation.go#L278-L285)
+The bundled L0–L3 corpus passed all 85 cases. The post-review bundled fixture reproduced the weighted score on `9167918`, including bound PVC remounts after each restart and client-side apply for the Deployment rollout.
 
 - `workflow_hpa_cpu` and `workflow_hpa_memory` reported that the bundled profile has the built-in HPA controller disabled.
 - `workflow_topology` bound the fourth Pod even though its requested skew allowed only one matching Pod per domain.
@@ -103,4 +102,4 @@ API measurements used a separate 8-vCPU Linux guest and three pairs with `PERF_S
 
 The three API comparisons against fixture revision `a78e71f1` passed the same gate. Median GET throughput moved from 295,619 to 299,354 ops/s and p99 from 0.184 to 0.183 ms. Median write-to-watch p99 moved from 0.173 to 0.162 ms. The load-average warnings include recent compilation and benchmark runs on the measurement guest. Samples are an initial repeatability estimate.
 
-The local evidence under `target/spec12/` includes `bundled-post-review/` and `reference-post-review/` with case logs, `bundled-compat-verified/`, `nextest-base.log`, `nextest-post-review.log`, both footprint reports and raw trials under `footprint/results/`, and `api-pairs.tar.gz`. The paired reports reproduced the original summaries and rejected omission of a required scenario after review.
+The local evidence under `target/spec12/` includes `bundled-post-review/` with case logs, `bundled-compat-post-review/`, `nextest-base.log`, `nextest-post-review.log`, both footprint reports and raw trials under `footprint/results/`, and `api-pairs.tar.gz`. The paired reports reproduced the original summaries and rejected omission of a required scenario after review.

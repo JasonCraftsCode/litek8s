@@ -11,7 +11,6 @@ import subprocess
 HERE = Path(__file__).resolve().parent
 CATALOG = HERE / "workflows.json"
 KUBERNETES = "v1.33.13"
-K3S = f"{KUBERNETES}+k3s1"
 HELM = "v3.18.6"
 THRESHOLD = 80
 BUNDLED_COMPONENTS = {
@@ -47,8 +46,13 @@ def validate_profile(metadata):
     if len(metadata["nodes"]) != 3:
         raise ValueError("expected three measured Nodes")
     if profile == "reference":
-        if server not in (KUBERNETES, K3S):
-            raise ValueError(f"expected reference {KUBERNETES} or {K3S}, got {server}")
+        if server != KUBERNETES:
+            raise ValueError(f"expected upstream Kubernetes {KUBERNETES}, got {server}")
+        if versions["serverVersion"]["gitCommit"] != versions["clientVersion"]["gitCommit"]:
+            raise ValueError("reference kube-apiserver and kubectl must use the same Kubernetes release commit")
+        for node in metadata["nodes"]:
+            if node["kubelet"] != KUBERNETES:
+                raise ValueError(f"expected kubelet {KUBERNETES} on reference Node {node['name']}")
         return
     if profile != "bundled" or not server.endswith("+litek8s"):
         raise ValueError(f"unexpected server {server} for profile {profile}")
@@ -82,6 +86,7 @@ def run(args, workflows):
         {
             "name": node["metadata"]["name"],
             "runtime": node["status"]["nodeInfo"]["containerRuntimeVersion"],
+            "kubelet": node["status"]["nodeInfo"]["kubeletVersion"],
             "network": node["metadata"].get("annotations", {}).get(
                 "litek8s.dev/pod-network-profile", "builtin/builtin"
             ),
