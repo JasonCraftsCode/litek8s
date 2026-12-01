@@ -5,6 +5,8 @@ set -euo pipefail
 umask 077
 here=$(cd "$(dirname "$0")" && pwd)
 vm="$here/vm.sh"
+# shellcheck source=spec12-vm-state.sh
+source "$here/spec12-vm-state.sh"
 : "${BENCH_WORK:?Set BENCH_WORK to a dedicated scratch directory}"
 [[ "$BENCH_WORK" == /* ]] || { echo "BENCH_WORK must be absolute" >&2; exit 2; }
 export BENCH_WORK
@@ -12,7 +14,6 @@ work="$BENCH_WORK"
 port=${SPEC12_API_PORT:-26453}
 ssh_base=${SPEC12_SSH_BASE:-2450}
 export BENCH_LAN_PORT=${BENCH_LAN_PORT:-47860}
-state="$work/spec12-profile"
 config="$work/spec12.kubeconfig"
 socket="$work/spec12-tunnel.sock"
 guest=/var/lib/spec12
@@ -101,11 +102,7 @@ UNIT
 
 up() {
     [[ -x "${LITEK8S_BIN:-}" ]] || { echo "set LITEK8S_BIN to the Linux binary" >&2; return 2; }
-    mkdir -p "$work"
-    if ! (set -o noclobber; printf '%s\n' bundled >"$state"); then
-        echo "use a fresh BENCH_WORK or run down for this cluster first" >&2
-        return 2
-    fi
+    spec12_claim "$work" bundled
     boot 1
     boot 2 & local boot2=$!
     boot 3 & local boot3=$!
@@ -122,6 +119,7 @@ up() {
         nodes=$(kubectl --kubeconfig "$config" --request-timeout=3s get nodes --no-headers 2>/dev/null |
             awk '$2 == "Ready" { print $1 }') || true
         if [[ $(wc -w <<<"$nodes" | tr -d ' ') == 3 ]]; then
+            spec12_save_uid "$work" "$config"
             kubectl --kubeconfig "$config" get nodes -o wide
             return 0
         fi
@@ -132,9 +130,10 @@ up() {
 }
 
 restart() {
-    [[ -f "$state" && "${KUBECONFIG:-}" -ef "$config" ]] || {
+    if ! spec12_owns "$work" bundled || [[ ! "${KUBECONFIG:-}" -ef "$config" ]] ||
+        ! spec12_check_uid "$work" "$config"; then
         echo "restart requires this cluster's kubeconfig and BENCH_WORK" >&2; return 2;
-    }
+    fi
     local node
     case "$*" in
         'agent lk2'|'agent lk3') node=$2 ;;
@@ -152,11 +151,11 @@ restart() {
 }
 
 down() {
-    [[ -f "$state" ]] || return 0
+    spec12_owns "$work" bundled || return 0
     stop_tunnel
     for i in 1 2 3; do "$vm" down "lk$i"; done
     "$vm" lanhub-stop
-    rm -f "$state" "$config"
+    rm -f "$config" "$work/spec12-cluster.uid" "$work/spec12-profile"
 }
 
 case "${1:-}" in

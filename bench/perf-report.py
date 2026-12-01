@@ -4,6 +4,7 @@
 import argparse
 import json
 import math
+import sys
 from pathlib import Path
 from statistics import median
 
@@ -28,8 +29,7 @@ def metrics(scenario):
     return (("ops_per_sec", "Throughput (ops/s)"), ("p99_ms", "Request p99 (ms)"))
 
 
-def read_result(work, side, index):
-    path = work / f"{side}-{index}.json"
+def read_result(path):
     with path.open() as source:
         try:
             result = json.load(source)
@@ -38,13 +38,28 @@ def read_result(work, side, index):
     if not isinstance(result, dict):
         raise ValueError(f"{path}: expected API scenarios")
     for scenario in SCENARIOS:
-        outcome = result.get(scenario)
-        if not isinstance(outcome, dict):
+        if scenario not in result:
             raise ValueError(f"{path}: missing scenario {scenario}")
-        for key, _ in metrics(scenario):
+    # Match the Rust comparator's Outcome fields, including scenarios it
+    # deserializes even when the report has no rows for them.
+    for scenario, outcome in result.items():
+        if not isinstance(outcome, dict):
+            raise ValueError(f"{path}: invalid scenario {scenario}")
+        fields = {"ops_per_sec", "p50_ms", "p90_ms", "p99_ms", "max_ms"}
+        if scenario in SCENARIOS:
+            fields.update(key for key, _ in metrics(scenario))
+        fields.update(key for key in ("p999_ms", "total_ms") if outcome.get(key) is not None)
+        for key in sorted(fields):
             value = outcome.get(key)
-            if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+            if (type(value) not in (float, int) or value < 0
+                    or value > sys.float_info.max or not math.isfinite(value)):
                 raise ValueError(f"{path}: missing or invalid {scenario}.{key}")
+        for key, minimum in (("count", 1), ("errors", 0)):
+            value = outcome.get(key)
+            if type(value) is not int or not minimum <= value < 2**64:
+                raise ValueError(f"{path}: missing or invalid {scenario}.{key}")
+        if "p999_ms" in outcome and outcome["p999_ms"] is None:
+            raise ValueError(f"{path}: invalid {scenario}.p999_ms")
     return result
 
 
@@ -54,7 +69,7 @@ def spread(values, fmt=".3f"):
 
 def report(work, count):
     pairs = [
-        (read_result(work, "base", index), read_result(work, "head", index))
+        (read_result(work / f"base-{index}.json"), read_result(work / f"head-{index}.json"))
         for index in range(1, count + 1)
     ]
     rows = []
@@ -78,12 +93,18 @@ def report(work, count):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("work", type=Path, help="directory containing base-N.json and head-N.json")
-    parser.add_argument("pairs", type=int, help="number of completed pairs")
+    parser.add_argument("work", type=Path, nargs="?", help="directory containing base-N.json and head-N.json")
+    parser.add_argument("pairs", type=int, nargs="?", help="number of completed pairs")
+    parser.add_argument("--validate", type=Path, metavar="FILE", help="verify one raw measurement before comparing")
     args = parser.parse_args()
-    if args.pairs < 3:
-        parser.error("expected at least three pairs")
     try:
-        report(args.work, args.pairs)
+        if args.validate:
+            if args.work is not None or args.pairs is not None:
+                parser.error("--validate takes a measurement file only")
+            read_result(args.validate)
+        else:
+            if args.work is None or args.pairs is None or args.pairs < 3:
+                parser.error("expected a work directory and at least three pairs")
+            report(args.work, args.pairs)
     except (OSError, ValueError) as error:
         parser.error(str(error))

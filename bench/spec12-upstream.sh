@@ -15,6 +15,8 @@ umask 077
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 VM="$HERE/vm.sh"
+# shellcheck source=spec12-vm-state.sh
+source "$HERE/spec12-vm-state.sh"
 FIXTURES="$HERE/node/spec12-upstream"
 export BENCH_WORK="${BENCH_WORK:-$HERE/.work/spec12-upstream}"
 if [[ "$BENCH_WORK" != /* ]]; then BENCH_WORK="$PWD/$BENCH_WORK"; fi
@@ -242,7 +244,7 @@ smoke_test() {
 
 cmd_down() {
   # An unowned BENCH_WORK may belong to another VM harness invocation.
-  [[ -d "$STATE" ]] || return 0
+  spec12_owns "$BENCH_WORK" reference || return 0
   local tunnel_dir node failed=0
   if [[ -f "$STATE/tunnel-dir" ]]; then
     tunnel_dir="$(cat "$STATE/tunnel-dir")"
@@ -256,7 +258,12 @@ cmd_down() {
   fi
   for node in "${NODES[@]}"; do "$VM" down "$node" || failed=1; done
   "$VM" lanhub-stop || true
-  if ((failed == 0)); then rm -rf "$KUBECONFIG_OUT" "$STATE" || failed=1; fi
+  if ((failed == 0)); then
+    rm -rf "$KUBECONFIG_OUT" "$STATE" || failed=1
+    if ((failed == 0)); then
+      rm -f "$BENCH_WORK/spec12-cluster.uid" "$BENCH_WORK/spec12-profile" || failed=1
+    fi
+  fi
   return "$failed"
 }
 
@@ -275,7 +282,7 @@ rollback_up() {
 }
 
 cmd_up() {
-  local i node memory token ca_hash version entry
+  local i node memory token ca_hash version
   local pids=()
   valid_port "$SSH_BASE" 65532 || die 'Invalid SPEC12_SSH_BASE'
   valid_port "$API_PORT" 65535 || die 'Invalid SPEC12_API_PORT'
@@ -283,15 +290,11 @@ cmd_up() {
   ((API_PORT <= SSH_BASE || API_PORT > SSH_BASE + 3)) || die 'API port overlaps the VM SSH ports'
   command -v kubectl >/dev/null || die 'kubectl is required'
   command -v python3 >/dev/null || die 'python3 is required'
-  [[ ! -e "$KUBECONFIG_OUT" && ! -L "$KUBECONFIG_OUT" ]] || die "Kubeconfig already exists at $KUBECONFIG_OUT; run down first"
-  for entry in "$BENCH_WORK"/vms/* "$BENCH_WORK"/lanhub-*.pid; do
-    [[ ! -e "$entry" && ! -L "$entry" ]] || die "VM state exists at $entry; use a dedicated BENCH_WORK"
-  done
-  mkdir -p "$BENCH_WORK"
-  mkdir "$STATE" || die "Reference cluster state already exists under $BENCH_WORK; run down first"
+  spec12_claim "$BENCH_WORK" reference
   trap rollback_up EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  mkdir "$STATE"
   prepare_addons
   for i in 1 2 3; do
     memory=3072
@@ -329,6 +332,7 @@ cmd_up() {
   k --request-timeout=310s -n kube-system rollout status --timeout=5m deployment/metrics-server >&2
   k --request-timeout=310s -n local-path-storage rollout status --timeout=5m deployment/local-path-provisioner >&2
   smoke_test
+  spec12_save_uid "$BENCH_WORK" "$KUBECONFIG_OUT"
   k get nodes -o wide >&2
   trap - EXIT INT TERM
   printf '%s\n' "$KUBECONFIG_OUT"
@@ -377,9 +381,12 @@ cmd_server() {
 }
 
 require_active_cluster() {
-  [[ -d "$STATE" && -f "$KUBECONFIG_OUT" ]] || die 'Run up first'
+  spec12_owns "$BENCH_WORK" reference && [[ -d "$STATE" && -f "$KUBECONFIG_OUT" ]] ||
+    die 'Run up first'
   [[ -z "${KUBECONFIG:-}" || "$KUBECONFIG" -ef "$KUBECONFIG_OUT" ]] ||
     die "Restart requires this reference cluster's kubeconfig and BENCH_WORK"
+  spec12_check_uid "$BENCH_WORK" "$KUBECONFIG_OUT" ||
+    die 'The active Kubernetes API does not match the provisioned reference cluster'
 }
 
 for node in "${NODES[@]}"; do

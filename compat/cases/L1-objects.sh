@@ -372,7 +372,7 @@ EOF2
 
 case_def invalid_pod_containers L1 30 "pods need containers with unique names and valid ports"
 t_invalid_pod_containers() {
-    use_ns
+    use_ns workload
     expect_invalid 'spec.containers: Required value' <<'EOF2'
 apiVersion: v1
 kind: Pod
@@ -437,6 +437,7 @@ t_pod_security_enforce() {
     local ns="compat-psa-$RANDOM" out
     k create namespace "$ns" >/dev/null
     k label namespace "$ns" pod-security.kubernetes.io/enforce=baseline >/dev/null
+    wait_for_default_sa "$ns"
     out="$(k -n "$ns" apply -f - 2>&1 <<'EOF2' || true
 apiVersion: v1
 kind: Pod

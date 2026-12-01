@@ -20,6 +20,7 @@ BUNDLED_COMPONENTS = {
     "policyProvider": "builtin",
     "localProvisioner": "enabled",
     "enableCsi": False,
+    "hpaController": "disabled",
 }
 
 
@@ -87,9 +88,6 @@ def run(args, workflows):
             "name": node["metadata"]["name"],
             "runtime": node["status"]["nodeInfo"]["containerRuntimeVersion"],
             "kubelet": node["status"]["nodeInfo"]["kubeletVersion"],
-            "network": node["metadata"].get("annotations", {}).get(
-                "litek8s.dev/pod-network-profile", "builtin/builtin"
-            ),
         }
         for node in nodes
         if not node["spec"].get("unschedulable")
@@ -114,6 +112,14 @@ def run(args, workflows):
         "catalog_sha256": hashlib.sha256(CATALOG.read_bytes()).hexdigest(),
     }
     if args.profile == "bundled":
+        node_networks = {
+            node["metadata"]["name"]: node["metadata"].get("annotations", {}).get(
+                "litek8s.dev/pod-network-profile", "builtin/builtin"
+            )
+            for node in nodes
+        }
+        for node in ready:
+            node["network"] = node_networks[node["name"]]
         metadata["integrations"] = json.loads(
             command([*kubectl, "get", "--raw", "/litek8s/v1/integrations"], env)
         )

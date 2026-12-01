@@ -170,9 +170,8 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
   fi
   rm -f "$PERF_BASELINE"
   run_bench "$BASE" base "$attempt" --save-baseline
-  if [ -n "$PAIRS" ] && [ ! -s "$PERF_BASELINE" ]; then
-    echo "perf-compare: base did not save measurements to $PERF_BASELINE" >&2
-    exit 1
+  if [ -n "$PAIRS" ]; then
+    python3 "$SCRIPT_DIR/perf-report.py" --validate "$PERF_BASELINE"
   fi
   echo "perf-compare: attempt $attempt/$ATTEMPTS: this checkout $head_sha"
   regressions="$WORK/regressed-$attempt"
