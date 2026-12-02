@@ -422,7 +422,7 @@ pub(crate) fn validate(obj: &Value) -> Vec<String> {
                         let valid = if t == "Utilization" {
                             integer_in(value, 1, i32::MAX.into())
                         } else {
-                            quantity::exact_quantity(value).is_some_and(|q| q.mantissa > 0)
+                            quantity::is_positive_quantity(value)
                         };
                         if !valid {
                             errors.push(format!(

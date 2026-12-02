@@ -8,6 +8,8 @@
 use std::cmp::Ordering;
 use std::net::IpAddr;
 
+use crate::kube::quantity::QuantityParts;
+
 // ---------------------------------------------------------------------------
 // Quantities
 
@@ -21,79 +23,19 @@ pub struct Quantity {
 
 impl Quantity {
     pub fn parse(s: &str) -> Option<Quantity> {
-        let b = s.as_bytes();
-        if b.is_empty() {
-            return None;
-        }
-        let mut i = 0;
-        let negative = match b[0] {
-            b'-' => {
-                i += 1;
-                true
-            }
-            b'+' => {
-                i += 1;
-                false
-            }
-            _ => false,
-        };
-        let int_start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        let int_part = &s[int_start..i];
-        let mut frac_part = "";
-        if i < b.len() && b[i] == b'.' {
-            i += 1;
-            let fs = i;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-            frac_part = &s[fs..i];
-        }
-        if int_part.is_empty() && frac_part.is_empty() {
-            return None;
-        }
-        let suffix = &s[i..];
-        let (base, exp10): (i128, i32) = match suffix {
-            "" => (1, 0),
-            "n" => (1, -9),
-            "u" => (1, -6),
-            "m" => (1, -3),
-            "k" => (1, 3),
-            "M" => (1, 6),
-            "G" => (1, 9),
-            "T" => (1, 12),
-            "P" => (1, 15),
-            "E" => (1, 18),
-            "Ki" => (1 << 10, 0),
-            "Mi" => (1 << 20, 0),
-            "Gi" => (1 << 30, 0),
-            "Ti" => (1 << 40, 0),
-            "Pi" => (1 << 50, 0),
-            "Ei" => (1 << 60, 0),
-            e if e.starts_with('e') || e.starts_with('E') => {
-                let digits = &e[1..];
-                let unsigned = digits.strip_prefix(['+', '-']).unwrap_or(digits);
-                if unsigned.is_empty() || !unsigned.bytes().all(|c| c.is_ascii_digit()) {
-                    return None;
-                }
-                (1, digits.parse().ok()?)
-            }
-            _ => return None,
-        };
+        let parts = QuantityParts::parse(s)?;
         // Keep at most 30 significant digits; quantities are bounded anyway.
-        let digits = format!("{int_part}{frac_part}");
+        let digits = format!("{}{}", parts.integer, parts.fraction);
         let digits = digits.trim_start_matches('0');
         if digits.len() > 30 {
             return None;
         }
         let mut mantissa: i128 = if digits.is_empty() { 0 } else { digits.parse().ok()? };
-        mantissa = mantissa.checked_mul(base)?;
-        if negative {
+        mantissa = mantissa.checked_mul(i128::from(parts.factor))?;
+        if parts.negative {
             mantissa = -mantissa;
         }
-        let exp = exp10.checked_sub(frac_part.len() as i32)?;
+        let exp = parts.exponent.checked_sub(parts.fraction.len() as i32)?;
         if !(-40..=40).contains(&exp) {
             return None;
         }

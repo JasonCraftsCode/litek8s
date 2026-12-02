@@ -490,14 +490,20 @@ mod tests {
     }
 
     #[test]
-    fn fractional_cpu_at_the_average_value_target_keeps_replica_count() {
-        let mut ready = pod("app");
-        ready["status"]["startTime"] = json!("1970-01-01T00:00:01Z");
-        ready["status"]["conditions"] = json!([{
+    fn cpu_recommendation_uses_exact_milli_values_for_targets_and_requests() {
+        let mut pods = [pod("app")];
+        pods[0]["status"]["startTime"] = json!("1970-01-01T00:00:01Z");
+        pods[0]["status"]["conditions"] = json!([{
             "type":"Ready", "status":"True", "lastTransitionTime":"1970-01-01T00:00:02Z"
         }]);
-        let pods = [ready];
-        for (quantity, milli) in [("1100u", 2.0), ("100u", 1.0)] {
+        for (quantity, milli) in [
+            ("1100u", 2.0),
+            ("100u", 1.0),
+            ("0.1000000000000000000000000000000000", 100.0),
+            ("0.0009999999999999999999999999999999999", 1.0),
+            ("1.0000000000000000000000000000000001e-3", 2.0),
+        ] {
+            pods[0]["spec"]["containers"][0]["resources"]["requests"]["cpu"] = json!(quantity);
             let metric = json!({
                 "type":"Resource",
                 "resource":{"name":"cpu","target":{"type":"AverageValue","averageValue":quantity}}
@@ -514,14 +520,25 @@ mod tests {
                     Sample {
                         timestamp: 100_000,
                         window: 10_000,
-                        cpu: Some(milli),
+                        cpu: Some(3.0 * milli),
                         memory: None,
                     },
                 )]),
             )]);
             let decision =
                 recommendation(&hpa, &metric, &pods, &samples, 1, 100_000, 30_000).unwrap();
-            assert_eq!(decision.replicas, 1, "{quantity}");
+            assert_eq!(decision.replicas, 3, "{quantity}");
+
+            let mut utilization = metric;
+            utilization["resource"]["target"] =
+                json!({"type":"Utilization","averageUtilization":100});
+            let decision =
+                recommendation(&hpa, &utilization, &pods, &samples, 1, 100_000, 30_000).unwrap();
+            assert_eq!(decision.replicas, 3, "{quantity}");
+            assert_eq!(
+                decision.metric["resource"]["current"]["averageUtilization"], 300,
+                "{quantity}"
+            );
         }
     }
 

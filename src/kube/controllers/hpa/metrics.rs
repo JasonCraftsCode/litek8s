@@ -343,6 +343,20 @@ mod tests {
     }
 
     #[test]
+    fn aggregated_cpu_preserves_long_decimal_quantities() {
+        let pod = json!({"timestamp":"1970-01-01T00:01:40Z", "window":"10s"});
+        for (cpu, milli) in [
+            ("0.1000000000000000000000000000000000", 100.0),
+            ("0.0009999999999999999999999999999999999", 1.0),
+            ("0.0010000000000000000000000000000000001", 2.0),
+            ("100.00000000000000000000000000000000001E-5", 2.0),
+        ] {
+            let sample = Sample::from_aggregate(&pod, &json!({"usage":{"cpu":cpu}})).unwrap();
+            assert_eq!(sample.cpu, Some(milli), "{cpu}");
+        }
+    }
+
+    #[test]
     fn aggregate_window_keeps_a_fractional_millisecond_before_container_start() {
         let sample = Sample::from_aggregate(
             &json!({"timestamp":"1970-01-01T00:01:40Z", "window":"4.0005s"}),
