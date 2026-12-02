@@ -47,14 +47,11 @@ fn daemon_tolerations(spec: &mut Value) {
         ("node.kubernetes.io/pid-pressure", "NoSchedule"),
         (scheduler::UNSCHEDULABLE_TAINT, "NoSchedule"),
     ] {
-        let required = json!({"key": key, "operator": "Exists", "effect": effect});
-        if let Some(prior) = list.iter_mut().find(|t| {
+        if !list.iter().any(|t| {
             s(t, "/key") == key && s(t, "/operator") == "Exists"
                 && s(t, "/effect") == effect && s(t, "/value").is_empty()
         }) {
-            *prior = required;
-        } else {
-            list.push(required);
+            list.push(json!({"key": key, "operator": "Exists", "effect": effect}));
         }
     }
 }
