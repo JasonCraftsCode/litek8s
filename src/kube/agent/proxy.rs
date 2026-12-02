@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
@@ -38,6 +38,7 @@ use crate::kube::service::{self, PortKind, has_node_ports, port_number};
 pub(crate) type InPodDial = Arc<dyn Fn(String, u16) -> futures_util::future::BoxFuture<'static, Option<ExecSession>> + Send + Sync>;
 
 pub(crate) const CHAIN: &str = "LITEK8S-SERVICES";
+const PROXY_SYNC_DEADLINE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Services {
@@ -55,6 +56,7 @@ pub(crate) struct Proxy {
     changed: Notify,
     node: String,
     node_ip: Option<IpAddr>,
+    pending_sync: Mutex<Option<Instant>>,
     node_ports: Listeners,
     /// Listeners on the dev host's loopback, see [`crate::dev::broker`].
     host_ports: Listeners,
@@ -246,20 +248,21 @@ impl Proxy {
         (Vec::new(), None)
     }
 
-    fn health_check(&self, listen_port: u16) -> (usize, serde_json::Value) {
+    fn health_check(&self, listen_port: u16) -> (usize, bool, Value) {
+        let healthy = self.pending_sync.lock().unwrap().is_none_or(|since| since.elapsed() < PROXY_SYNC_DEADLINE);
         let services = self.services.lock().unwrap();
         let svc = services.entries.iter().find(|(_, (svc, _))| {
             service::needs_health_check(svc) && port_number(svc, "/spec/healthCheckNodePort") == Some(listen_port)
         });
         let Some(((ns, name), (_, eps))) = svc else {
-            return (0, serde_json::json!({"localEndpoints": 0, "serviceProxyHealthy": true}));
+            return (0, healthy, serde_json::json!({"localEndpoints": 0, "serviceProxyHealthy": healthy}));
         };
         let count = eps.as_ref().and_then(|e| e.pointer("/subsets")).and_then(Value::as_array).into_iter().flatten()
             .flat_map(|subset| subset.get("addresses").and_then(Value::as_array).into_iter().flatten())
             .filter(|addr| s(addr, "/nodeName") == self.node)
             .filter_map(|addr| addr.get("ip").and_then(Value::as_str))
             .collect::<HashSet<_>>().len();
-        (count, serde_json::json!({"service": {"namespace": ns, "name": name}, "localEndpoints": count, "serviceProxyHealthy": true}))
+        (count, healthy, serde_json::json!({"service": {"namespace": ns, "name": name}, "localEndpoints": count, "serviceProxyHealthy": healthy}))
     }
 
     fn wanted_ports(&self, publish_lb: bool) -> BTreeMap<u16, PortKind> {
@@ -276,14 +279,19 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
         // Debounce: a rollout changes many endpoints at once.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let rules = proxy.rules();
+        let retry = proxy.pending_sync.lock().unwrap().is_some();
         // Nothing to route yet: do not set anything up on the node.
-        if applied.is_empty() && !rules.contains(" -j DNAT ") && !rules.contains(" -j REJECT") {
+        if !retry && applied.is_empty() && !rules.contains(" -j DNAT ") && !rules.contains(" -j REJECT") {
             sync_node_ports(&proxy);
             continue;
         }
-        if rules != applied {
+        if retry || rules != applied {
+            proxy.pending_sync.lock().unwrap().get_or_insert_with(Instant::now);
             match rt.apply_service_rules(&rules).await {
-                Ok(()) => applied = rules,
+                Ok(()) => {
+                    applied = rules;
+                    *proxy.pending_sync.lock().unwrap() = None;
+                }
                 Err(e) => {
                     eprintln!("node-agent: service rules not applied: {e:#}");
                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -355,8 +363,8 @@ async fn serve_health_check(proxy: Arc<Proxy>, stream: TcpStream, port: u16) {
     use hyper_util::rt::TokioIo;
 
     let responder = service_fn(move |_| {
-        let (count, body) = proxy.health_check(port);
-        let status = if count > 0 { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+        let (count, healthy, body) = proxy.health_check(port);
+        let status = if count > 0 && healthy { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
         let response = Response::builder().status(status)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
@@ -617,5 +625,11 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("x-load-balancing-endpoint-weight: 1"), "{response}");
         assert!(response.contains("\"localEndpoints\":1"), "{response}");
+        *proxy.pending_sync.lock().unwrap() = Some(Instant::now() - PROXY_SYNC_DEADLINE);
+        let stale = request().await;
+        assert!(stale.starts_with("HTTP/1.1 503"), "{stale}");
+        assert!(stale.contains("\"serviceProxyHealthy\":false"), "{stale}");
+        *proxy.pending_sync.lock().unwrap() = None;
+        assert!(request().await.starts_with("HTTP/1.1 200"));
     }
 }
