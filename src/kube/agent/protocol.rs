@@ -46,13 +46,15 @@ pub enum Message {
         features: Vec<String>,
     },
     PodStatus { namespace: String, name: String, uid: String, status: Value },
-    /// A Pod has stopped. The agent separately confirms CSI mount removal.
+    /// A Pod has stopped. The agent confirms CSI and DRA cleanup separately.
     PodTerminated {
         namespace: String,
         name: String,
         uid: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         csi_released: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dra_released: bool,
     },
     /// Look up an object a pod needs (configmaps, secrets, claims, volumes)
     /// or mint a service account token (`resource: "token"`).
@@ -124,6 +126,8 @@ pub enum Message {
         pod_events: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         csi_enabled: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dra_enabled: bool,
     },
     HeartbeatAck,
     /// The other nodes of the pod overlay (all of them, each time), with

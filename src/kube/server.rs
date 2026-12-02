@@ -148,6 +148,16 @@ pub(crate) struct ImageLoader {
     pub load: Box<dyn Fn(PathBuf) -> futures_util::future::BoxFuture<'static, Result<Vec<String>>> + Send + Sync>,
 }
 
+fn verify_disabled_integrations(integrations: &crate::integrations::ServerIntegrations, store: &Store) -> Result<()> {
+    if !integrations.enable_csi {
+        super::controllers::csi::verify_disabled(store)?;
+    }
+    if !integrations.enable_dra {
+        super::controllers::dra::verify_disabled(store)?;
+    }
+    Ok(())
+}
+
 pub struct ApiState {
     store: Arc<Store>,
     pub(crate) node_integrations: super::agent::NodeIntegrationOptions,
@@ -527,8 +537,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     } else {
         None
     };
-    if !ha_mode && !config.integrations.enable_csi
-        && let Err(error) = super::controllers::csi::verify_disabled(&store)
+    if !ha_mode && let Err(error) = verify_disabled_integrations(&config.integrations, &store)
     {
         if let Some(backend) = &etcd {
             backend.revoke().await;
@@ -546,6 +555,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     };
     state.node_integrations = config.node_integrations.clone();
     state.integrations = config.integrations;
+    if state.integrations.enable_dra {
+        state.registry.enable_dra();
+    }
     state.etcd = etcd;
     if !ha_mode && let Err(error) = state.bootstrap() {
         if let Some(backend) = &state.etcd {
@@ -646,9 +658,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
                 }
             }
         }
-        if !state.integrations.enable_csi
-            && let Err(error) = super::controllers::csi::verify_disabled(state.store())
-        {
+        if let Err(error) = verify_disabled_integrations(&state.integrations, state.store()) {
             if let Some(serving) = serving.take() {
                 serving.abort();
             }
@@ -1768,6 +1778,7 @@ async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<
             "networkProfile": state.node_integrations.network_profile(),
             "localProvisioner": state.integrations.local_provisioner,
             "enableCsi": state.integrations.enable_csi,
+            "enableDra": state.integrations.enable_dra,
             "hpaController": state.integrations.hpa_controller,
             "enableRolloutPolicy": state.integrations.enable_rollout_policy,
         }))),
@@ -2941,7 +2952,7 @@ impl ApiState {
     }
 
     fn delete_namespace(&self, key: &ObjectKey, old: Value, expected: Option<u64>) -> Result<Value, StoreError> {
-        use super::controllers::csi;
+        use super::controllers::{csi, dra};
         let _cascade = self.namespace_cleanup.try_lock().map_err(|_| StoreError::Conflict)?;
         let current = self.store.resource_version_of(key).ok_or(StoreError::NotFound)?;
         if expected.or_else(|| resource_version(&old)) != Some(current) {
@@ -2958,12 +2969,21 @@ impl ApiState {
             marked = self.store.update(key.clone(), marked, Some(current))?;
         }
         let children = self.store.objects_in_namespace(&key.name);
-        let protected = self.integrations.enable_csi
-            && children.iter().any(|(key, object)| csi::protected_child(key, object));
-        if protected {
+        let protection = if self.integrations.enable_csi
+            && children.iter().any(|(key, object)| csi::protected_child(key, object))
+        {
+            Some(csi::NAMESPACE_PROTECTION)
+        } else if self.integrations.enable_dra
+            && children.iter().any(|(key, object)| dra::protected_child(key, object))
+        {
+            Some(dra::NAMESPACE_PROTECTION)
+        } else {
+            None
+        };
+        if let Some(protection) = protection {
             let mut finalizers = meta(&marked).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default();
-            if !finalizers.iter().any(|entry| entry == csi::NAMESPACE_PROTECTION) {
-                finalizers.push(json!(csi::NAMESPACE_PROTECTION));
+            if !finalizers.iter().any(|entry| entry == protection) {
+                finalizers.push(json!(protection));
                 let expected = resource_version(&marked);
                 marked["metadata"]["finalizers"] = json!(finalizers);
                 marked = self.store.update(key.clone(), marked, expected)?;
@@ -3028,9 +3048,9 @@ impl ApiState {
         self.store.update(key.clone(), marked, expected).map(Some)
     }
 
-    /// A stopped Pod can relinquish storage before its object is deleted.
-    pub(crate) fn finish_pod_deletion(&self, node: &str, ns: &str, name: &str, uid: &str, csi_released: bool) {
-        use super::controllers::{csi, util};
+    /// A stopped Pod can relinquish storage and devices before its object is deleted.
+    pub(crate) fn finish_pod_deletion(&self, node: &str, ns: &str, name: &str, uid: &str, csi_released: bool, dra_released: bool) {
+        use super::controllers::{csi, dra, util};
         let key = ObjectKey::new("", "pods", ns, name);
         let rt = self.builtin("", "pods");
         for _ in 0..4 {
@@ -3042,11 +3062,15 @@ impl ApiState {
             }
             let deleting = util::is_deleting(&pod);
             let expected = resource_version(&pod);
-            let result = if csi::pod_protected(&pod) {
-                if !csi_released || (!deleting && !util::is_terminal(&pod)) {
-                    return;
-                }
-                pod["metadata"]["finalizers"].as_array_mut().unwrap().retain(|f| f != csi::POD_PROTECTION);
+            if !deleting && !util::is_terminal(&pod) {
+                return;
+            }
+            let release_csi = csi_released && csi::pod_protected(&pod);
+            let release_dra = dra_released && dra::pod_protected(&pod);
+            let result = if release_csi || release_dra {
+                pod["metadata"]["finalizers"].as_array_mut().unwrap().retain(|f| {
+                    !(release_csi && f == csi::POD_PROTECTION || release_dra && f == dra::POD_PROTECTION)
+                });
                 self.commit_update(&rt, key.clone(), pod, expected)
             } else if deleting && !has_finalizers(&pod) {
                 self.store.delete(&key, expected).inspect(|gone| self.after_delete(&rt, gone))
@@ -3305,6 +3329,10 @@ impl ApiState {
             map.remove("status");
         }
         self.default_by_kind(rt, obj, None)?;
+        if is_pods(rt) {
+            super::controllers::dra::validate_pod(obj, None, self.integrations.enable_dra)
+                .map_err(|error| ApiError::invalid(rt, &name, error))?;
+        }
         self.enforce_crd_schema(rt, obj, None)?;
         let errs = super::validation::validate(&rt.group, &rt.kind, obj, None);
         if !errs.is_empty() {
@@ -3389,6 +3417,11 @@ impl ApiState {
                 super::controllers::hpa::api::preserve_subresource_annotations(old, &mut result, true);
             }
             self.enforce_crd_schema(rt, &mut result, Some(old))?;
+            if rt.group == super::controllers::dra::GROUP && rt.plural == super::controllers::dra::CLAIMS
+                && result.get("status").is_some_and(|status| !status.is_object() && !status.is_null())
+            {
+                return Err(ApiError::invalid(rt, url_name, "status must be an object"));
+            }
             if rt.group == super::certificates::GROUP && rt.kind == "PodCertificateRequest" {
                 let errs = super::certificates::validate_pcr_status(&result, old, chrono::Utc::now().timestamp());
                 if !errs.is_empty() {
@@ -3441,6 +3474,16 @@ impl ApiState {
             new["metadata"]["generation"] = json!(bumped);
         }
         self.default_by_kind(rt, &mut new, Some(old))?;
+        if is_pods(rt) {
+            super::controllers::dra::validate_pod(&new, Some(old), self.integrations.enable_dra)
+                .map_err(|error| ApiError::invalid(rt, url_name, error))?;
+        }
+        if rt.group == super::controllers::dra::GROUP
+            && matches!(rt.plural.as_str(), "resourceclaims" | "resourceclaimtemplates")
+            && new.get("spec") != old.get("spec")
+        {
+            return Err(ApiError::invalid(rt, url_name, "spec is immutable"));
+        }
         self.enforce_crd_schema(rt, &mut new, Some(old))?;
         let mut errs = super::validation::validate(&rt.group, &rt.kind, &new, Some(old));
         if !errs.is_empty() {
@@ -4948,6 +4991,12 @@ impl ApiState {
 
     fn internal_rt(&self, group: &str, plural: &str) -> Result<ResourceType, ApiError> {
         self.resource(group, plural).ok_or_else(ApiError::not_found_path)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_dra_for_test(&mut self) {
+        self.integrations.enable_dra = true;
+        self.registry.enable_dra();
     }
 
     pub(crate) fn get_object(&self, group: &str, plural: &str, ns: &str, name: &str) -> Option<Value> {

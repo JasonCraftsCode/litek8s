@@ -160,10 +160,17 @@ fn expression_matches(expr: &Value, value: Option<&str>) -> bool {
 
 fn node_affinity_matches(spec: &Value, node: &Value) -> bool {
     let Some(terms) = spec
-        .pointer("/affinity/nodeAffinity/requiredDuringSchedulingIgnoredDuringExecution/nodeSelectorTerms")
-        .and_then(Value::as_array)
+        .pointer("/affinity/nodeAffinity/requiredDuringSchedulingIgnoredDuringExecution")
+        .filter(|selector| selector.get("nodeSelectorTerms").is_some_and(Value::is_array))
     else {
         return true;
+    };
+    node_selector_matches(terms, node)
+}
+
+pub(super) fn node_selector_matches(selector: &Value, node: &Value) -> bool {
+    let Some(terms) = selector.get("nodeSelectorTerms").and_then(Value::as_array) else {
+        return false;
     };
     let labels = util::labels_of(node);
     let node_name = util::name(node);
@@ -266,6 +273,26 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     if !util::needs_scheduling(&pod) {
         return Ok(Outcome::Done);
     }
+    use super::dra;
+    let (pod, dra_claims) = if dra::has_claims(&pod) {
+        if !api.integrations().enable_dra {
+            return unschedulable(api, &pod, "Dynamic Resource Allocation is disabled");
+        }
+        let pod = match dra::resolve_templates(api, &pod)? {
+            Ok(pod) => pod,
+            Err(reason) => return unschedulable(api, &pod, &reason),
+        };
+        let claims = match dra::Claims::load(api, &pod) {
+            Ok(claims) => claims,
+            Err(reason) => {
+                dra::unreserve_pending(api, &pod)?;
+                return unschedulable(api, &pod, &reason);
+            }
+        };
+        (pod, Some(claims))
+    } else {
+        (pod, None)
+    };
     let spec = pod.get("spec").cloned().unwrap_or_else(|| json!({}));
 
     // Claims: all must exist; bound ones pin the node.
@@ -331,7 +358,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let want_ext = extended_requests(&spec);
     let mut reasons: Vec<String> = Vec::new();
     let owner = controller_uid(&pod);
-    let mut best: Option<((usize, f64, usize), String)> = None;
+    let mut best: Option<((usize, f64, usize), String, Vec<Value>)> = None;
     let volume_constraints = |node: &Value| {
         let node_name = util::name(node);
         if pinned.as_ref().is_some_and(|p| *p != node_name) {
@@ -397,16 +424,27 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         let load = cpu_cap.map(|cap| (used_cpu + want_cpu) as f64 / cap.max(1) as f64).unwrap_or(0.0);
         let siblings = owner.as_ref().map_or(0, |o| on_node.iter().filter(|p| controller_uid(p).as_ref() == Some(o)).count());
         let score = (siblings, load, on_node.len());
-        let better = best.as_ref().is_none_or(|(b, _)| score.0 < b.0 || (score.0 == b.0 && (score.1 < b.1 || (score.1 == b.1 && score.2 < b.2))));
+        let better = best.as_ref().is_none_or(|(b, _, _)| score.0 < b.0 || (score.0 == b.0 && (score.1 < b.1 || (score.1 == b.1 && score.2 < b.2))));
         if better {
-            best = Some((score, node_name));
+            let plan = match dra_claims.as_ref().map(|claims| claims.on_node(node)).transpose() {
+                Ok(plan) => plan.unwrap_or_default(),
+                Err(reason) => {
+                    reasons.push(reason);
+                    continue;
+                }
+            };
+            best = Some((score, node_name, plan));
         }
     }
-    let Some((_, node)) = best else {
+    let Some((_, node, dra_plan)) = best else {
         reasons.sort();
         reasons.dedup();
         let message = format!("0/{} nodes are available: {}.", nodes.len(), reasons.join(", "));
-        preempt(api, &pod, &nodes, &pods, |node| volume_constraints(node).is_ok())?;
+        if dra_claims.is_some() {
+            dra::unreserve_pending(api, &pod)?;
+        } else {
+            preempt(api, &pod, &nodes, &pods, |node| volume_constraints(node).is_ok())?;
+        }
         return unschedulable(api, &pod, &message);
     };
 
@@ -426,6 +464,10 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     }
     let mut bound = pod.clone();
     bound["spec"]["nodeName"] = json!(node);
+    if !dra_plan.is_empty() {
+        dra::reserve(api, &pod, dra_plan)?;
+        dra::protect_pod(&mut bound);
+    }
     let bound = api.update_object("", "pods", bound)?;
     util::record_event(api, &bound, "Normal", "Scheduled", &format!("Successfully assigned {ns}/{name} to {node}"), "default-scheduler");
     set_scheduled(api, bound, "True", "", "")?;

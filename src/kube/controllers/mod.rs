@@ -22,6 +22,7 @@ mod misc;
 mod node_lifecycle;
 mod replicaset;
 pub(crate) mod rollout;
+pub(crate) mod dra;
 mod scheduler;
 mod statefulset;
 pub(crate) mod util;
@@ -58,6 +59,7 @@ pub(crate) enum Kind {
     Namespace,
     /// Reclaim the volume of a deleted claim.
     VolumeClaim,
+    DraClaim,
     CsiClaim,
     CsiVolume,
     /// Node health: heartbeats, taints, evictions.
@@ -288,6 +290,11 @@ impl Manager {
             }
             self.enqueue_csi_volumes();
         }
+        if api.integrations().enable_dra {
+            for key in store.keys_of_resource(dra::GROUP, dra::CLAIMS) {
+                self.enqueue(Kind::DraClaim, &key.namespace, &key.name);
+            }
+        }
         self.enqueue(Kind::EventTtl, "", "");
         // Heartbeat clocks start now: a restart must not expire anyone.
         for key in store.keys_of_resource("", "nodes") {
@@ -405,6 +412,11 @@ impl Manager {
             ("batch", "cronjobs") => self.enqueue(Kind::CronJob, ns, name),
             ("policy", "poddisruptionbudgets") if event.event != EventType::Deleted => self.enqueue(Kind::Pdb, ns, name),
             ("", "pods") => {
+                if self.api.integrations().enable_dra {
+                    for name in dra::claim_names(obj) {
+                        self.enqueue(Kind::DraClaim, ns, name);
+                    }
+                }
                 if self.api.integrations().enable_csi {
                     for name in csi::claims(obj) {
                         self.enqueue_csi_claim(ns, name);
@@ -486,6 +498,12 @@ impl Manager {
                     }
                 } else if !claim.is_empty() {
                     self.enqueue(Kind::CsiClaim, util::s(obj, "/spec/claimRef/namespace"), claim);
+                }
+                self.retry_unschedulable();
+            }
+            (dra::GROUP, plural) if self.api.integrations().enable_dra => {
+                if plural == dra::CLAIMS && event.event != EventType::Deleted {
+                    self.enqueue(Kind::DraClaim, ns, name);
                 }
                 self.retry_unschedulable();
             }
@@ -611,14 +629,15 @@ impl Manager {
                 Err(e) => Err(e),
             },
             Kind::Service => misc::reconcile_service(&api, ns, name),
-            Kind::Namespace if api.integrations().enable_csi
+            Kind::Namespace if (api.integrations().enable_csi || api.integrations().enable_dra)
                 && api.get_object("", "namespaces", "", name).is_some_and(|ns| {
                     util::is_deleting(&ns) && ns.pointer("/metadata/finalizers").and_then(Value::as_array).is_some_and(|finalizers| {
-                        finalizers.iter().any(|entry| entry == csi::NAMESPACE_PROTECTION)
+                        finalizers.iter().any(|entry| entry == csi::NAMESPACE_PROTECTION || entry == dra::NAMESPACE_PROTECTION)
                     })
                 }) => csi::reconcile_namespace(&api, name),
             Kind::Namespace => misc::reconcile_namespace(&api, name),
             Kind::VolumeClaim => misc::reclaim_volumes(&api, ns, name),
+            Kind::DraClaim => dra::reconcile_claim(&api, ns, name),
             Kind::CsiClaim => csi::reconcile_claim(&api, ns, name),
             Kind::CsiVolume => csi::reconcile_volume(&api, name),
             Kind::Node => node_lifecycle::reconcile(&api, name, self.health.get(name)),

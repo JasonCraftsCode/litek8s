@@ -23,6 +23,7 @@ pub mod cdi;
 mod cni;
 mod cri;
 mod csi;
+mod dra;
 pub mod hub;
 mod kube_router;
 mod kubelet;
@@ -152,6 +153,9 @@ pub struct NodeIntegrationOptions {
     /// Enable CSI node driver registration and mounts on this node.
     #[arg(long)]
     pub enable_csi: bool,
+    /// Enable the Kubernetes v1beta1 Dynamic Resource Allocation profile.
+    #[arg(long)]
+    pub enable_dra: bool,
 }
 
 impl NodeIntegrationOptions {
@@ -187,11 +191,14 @@ impl NodeIntegrationOptions {
             anyhow::ensure!(runtime == RuntimeChoice::Cri && address.ip().is_loopback() && address.port() != 0, "--cri-stream-address requires --runtime=cri and a fixed loopback address");
         }
         anyhow::ensure!(self.pod_network == PodNetworkMode::Cni || (self.cni_config.is_none() && self.cni_bin_dir.is_none()), "CNI plugin paths require --pod-network=cni");
-        if self.pod_network != PodNetworkMode::Builtin || self.enable_csi {
+        if self.pod_network != PodNetworkMode::Builtin || self.enable_csi || self.enable_dra {
             anyhow::ensure!(cfg!(target_os = "linux"), "external node integrations require Linux");
         }
         if self.enable_csi {
             anyhow::ensure!(runtime != RuntimeChoice::Docker, "CSI requires the crun or CRI runtime");
+        }
+        if self.enable_dra {
+            anyhow::ensure!(runtime != RuntimeChoice::Docker, "DRA requires the crun or CRI runtime");
         }
         Ok(())
     }
@@ -210,7 +217,7 @@ impl NodeIntegrationOptions {
     /// Check host prerequisites before installing or starting a selected node.
     pub fn check_node_host(&self, runtime: RuntimeChoice) -> Result<()> {
         use std::os::unix::fs::FileTypeExt;
-        if self.enable_csi || self.pod_network != PodNetworkMode::Builtin {
+        if self.enable_csi || self.enable_dra || self.pod_network != PodNetworkMode::Builtin {
             anyhow::ensure!(cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0, "external node integrations require privileged Linux");
             anyhow::ensure!(std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").is_file(), "external node integrations require cgroup v2");
         }
@@ -243,6 +250,7 @@ pub struct AgentConfig {
     /// CDI devices (GPUs...) pods can ask for as extended resources.
     pub devices: Arc<cdi::Devices>,
     pub enable_csi: bool,
+    pub enable_dra: bool,
 }
 
 /// Where pods reach the API server, as announced by the server.
@@ -309,6 +317,7 @@ pub struct Agent<R: PodRuntime> {
     rt: Arc<R>,
     config: AgentConfig,
     csi: Option<csi::NodeVolumes>,
+    dra: Option<dra::NodeResources>,
     link: watch::Sender<Option<Arc<Link>>>,
     api: Mutex<Option<ApiEndpoint>>,
     workers: Mutex<HashMap<String, mpsc::UnboundedSender<pod::PodMsg>>>,
@@ -373,6 +382,7 @@ async fn image_requests_share_only_matching_in_flight_pulls() {
             node_ip: "10.0.0.1".into(),
             devices: Default::default(),
             enable_csi: false,
+            enable_dra: false,
         },
     );
     let (wake, _messages) = mpsc::unbounded_channel();
@@ -407,6 +417,7 @@ impl<R: PodRuntime> Agent<R> {
         let agent = Arc::new(Self {
             rt: Arc::new(rt),
             csi: config.enable_csi.then(|| csi::NodeVolumes::new(&config.root_dir)),
+            dra: config.enable_dra.then(|| dra::NodeResources::new(&config.root_dir)),
             config,
             link,
             api: Mutex::new(None),
@@ -444,6 +455,9 @@ impl<R: PodRuntime> Agent<R> {
         }
         if agent.csi.is_some() {
             tokio::spawn(csi::run(agent.clone()));
+        }
+        if agent.dra.is_some() {
+            tokio::spawn(dra::run(agent.clone()));
         }
         tokio::spawn(proxy::run(agent.proxy.clone(), agent.rt.clone()));
         if let Some(np) = agent.netpol.clone() {
@@ -675,6 +689,9 @@ impl<R: PodRuntime> Agent<R> {
         if let Some(csi) = &self.csi {
             csi.orphans(&live, |uid| self.workers.lock().unwrap().contains_key(uid)).await;
         }
+        if let Some(dra) = &self.dra {
+            dra.orphans(&live, |uid| self.has_worker(uid)).await;
+        }
         {
             let workers = self.workers.lock().unwrap();
             self.rt.prune_pod_files(|uid| live.contains(uid) || workers.contains_key(uid));
@@ -724,6 +741,9 @@ impl<R: PodRuntime> Agent<R> {
         features.push(protocol::POD_EVENTS_FEATURE.into());
         if self.csi.is_some() {
             features.push(csi::FEATURE.into());
+        }
+        if self.dra.is_some() {
+            features.push(dra::FEATURE.into());
         }
         if self.netpol.is_some() {
             features.push(netpol::FEATURE.into());
@@ -831,7 +851,7 @@ impl<R: PodRuntime> Agent<R> {
 
     async fn handle(self: &Arc<Self>, link: &Arc<Link>, msg: Message) {
         match msg {
-            Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, network_policy, pod_events, csi_enabled, .. } => {
+            Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, network_policy, pod_events, csi_enabled, dra_enabled, .. } => {
                 let dns_host = cluster_dns.then(|| cluster_dns_ip.map(|ip| ip.to_string()).unwrap_or_else(|| api_host.clone()));
                 if let Some(np) = self.netpol.clone() {
                     if !network_policy {
@@ -849,6 +869,9 @@ impl<R: PodRuntime> Agent<R> {
                 self.pod_events.store(pod_events, Ordering::Relaxed);
                 if let Some(csi) = &self.csi {
                     csi.welcomed(csi_enabled);
+                }
+                if let Some(dra) = &self.dra {
+                    dra.welcomed(dra_enabled);
                 }
                 self.link.send_replace(Some(link.clone()));
                 obs::configure(self, obs);
@@ -1380,6 +1403,10 @@ pub async fn node_agent_with_integrations(
     if !options.enable_csi && root_dir.join("csi-mounts.json").exists() {
         csi::NodeVolumes::verify_disabled(&root_dir)?;
     }
+    anyhow::ensure!(!options.enable_dra || use_crun || choice == RuntimeChoice::Cri, "DRA requires the crun or CRI runtime");
+    if !options.enable_dra && root_dir.join(dra::JOURNAL).exists() {
+        dra::NodeResources::verify_disabled(&root_dir)?;
+    }
     let node_name = node_name.unwrap_or_else(default_node_name);
     let node_ip = network.node_ip.clone();
     let profile = options.network_profile();
@@ -1472,7 +1499,7 @@ pub async fn node_agent_with_integrations(
         std::fs::write(profile_path, runtime_profile).context("save node runtime and network profile")?;
     }
     eprintln!("node-agent: running pods with {}", node.pointer("/status/nodeInfo/containerRuntimeVersion").and_then(Value::as_str).unwrap_or("?"));
-    let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices: Arc::new(devices), enable_csi: options.enable_csi }, overlay);
+    let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices: Arc::new(devices), enable_csi: options.enable_csi, enable_dra: options.enable_dra }, overlay);
     agent.proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);
     tokio::spawn(kubelet::serve(agent.clone(), kubelet::PORT));
     Ok(agent)

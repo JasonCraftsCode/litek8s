@@ -1,0 +1,1081 @@
+//! Scheduling and lifetime of node-local resource.k8s.io/v1beta1 devices.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+
+use super::util::{self, s};
+use crate::kube::cel::{self, Val};
+use crate::kube::server::{ApiError, ApiState};
+use crate::kube::store::{ObjectKey, Store};
+
+pub(crate) const GROUP: &str = "resource.k8s.io";
+pub(crate) const NODE_ENABLED: &str = "resource.litek8s.dev/dra-node";
+pub(crate) const CLAIMS: &str = "resourceclaims";
+pub(crate) const POD_PROTECTION: &str = "resource.litek8s.dev/dra-pod-cleanup";
+pub(crate) const NAMESPACE_PROTECTION: &str = "resource.litek8s.dev/dra-namespace-cleanup";
+const CLAIM_PROTECTION: &str = "resource.kubernetes.io/delete-protection";
+const MAX_SEARCH_STEPS: usize = 10_000;
+
+fn list<'a>(v: &'a Value, path: &str) -> &'a [Value] {
+    v.pointer(path)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+pub(crate) fn has_claims(pod: &Value) -> bool {
+    !list(pod, "/spec/resourceClaims").is_empty()
+}
+
+fn claim_name<'a>(pod: &'a Value, entry: &'a Value) -> Option<&'a str> {
+    if let Some(name) = entry.get("resourceClaimName").and_then(Value::as_str) {
+        return Some(name);
+    }
+    list(pod, "/status/resourceClaimStatuses")
+        .iter()
+        .find(|status| status["name"] == entry["name"])
+        .and_then(|status| status.get("resourceClaimName").and_then(Value::as_str))
+}
+
+pub(crate) fn claim_names(pod: &Value) -> impl Iterator<Item = &str> {
+    list(pod, "/spec/resourceClaims")
+        .iter()
+        .filter_map(|entry| claim_name(pod, entry))
+}
+
+pub(crate) fn validate_pod(pod: &Value, old: Option<&Value>, enabled: bool) -> Result<(), String> {
+    let path = "/spec/resourceClaims";
+    if !has_claims(pod) && old.is_none_or(|old| !has_claims(old)) {
+        return Ok(());
+    }
+    if !enabled {
+        return Err("Dynamic Resource Allocation is disabled".into());
+    }
+    let entries = list(pod, path);
+    if old.is_some_and(|old| list(old, path) != entries) {
+        return Err("spec.resourceClaims is immutable".into());
+    }
+    if !s(pod, "/spec/nodeName").is_empty()
+        && !pod_protected(pod)
+        && old.is_none_or(|old| s(old, "/spec/nodeName") != s(pod, "/spec/nodeName"))
+    {
+        return Err("a Pod with ResourceClaims must be bound by the DRA scheduler".into());
+    }
+    let mut aliases = BTreeSet::new();
+    if entries.len() > 32 {
+        return Err("spec.resourceClaims has more than 32 entries".into());
+    }
+    for entry in entries {
+        let alias = s(entry, "/name");
+        let dns_label = |name: &str| {
+            !name.is_empty()
+                && name.len() <= 63
+                && name.as_bytes()[0].is_ascii_alphanumeric()
+                && name.as_bytes()[name.len() - 1].is_ascii_alphanumeric()
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        };
+        if !dns_label(alias) || !aliases.insert(alias) {
+            return Err("spec.resourceClaims requires unique DNS label names".into());
+        }
+        if s(entry, "/resourceClaimName").is_empty()
+            == s(entry, "/resourceClaimTemplateName").is_empty()
+        {
+            return Err(
+                "spec.resourceClaims requires exactly one claim or template reference".into(),
+            );
+        }
+    }
+    for containers in ["/spec/containers", "/spec/initContainers"] {
+        for container in list(pod, containers) {
+            for claim in list(container, "/resources/claims") {
+                if !aliases.contains(s(claim, "/name")) {
+                    return Err(
+                        "container resources.claims references an undefined Pod ResourceClaim"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_finalizer(obj: &Value, finalizer: &str) -> bool {
+    list(obj, "/metadata/finalizers")
+        .iter()
+        .any(|entry| entry == finalizer)
+}
+
+fn add_finalizer(obj: &mut Value, finalizer: &str) {
+    if !has_finalizer(obj, finalizer) {
+        let mut entries = list(obj, "/metadata/finalizers").to_vec();
+        entries.push(json!(finalizer));
+        obj["metadata"]["finalizers"] = json!(entries);
+    }
+}
+
+pub(crate) fn pod_protected(pod: &Value) -> bool {
+    has_finalizer(pod, POD_PROTECTION)
+}
+
+pub(crate) fn protect_pod(pod: &mut Value) {
+    add_finalizer(pod, POD_PROTECTION);
+}
+
+pub(crate) fn protected_child(key: &ObjectKey, object: &Value) -> bool {
+    match (key.group.as_str(), key.resource.as_str()) {
+        ("", "pods") => pod_protected(object),
+        (GROUP, CLAIMS) => has_finalizer(object, CLAIM_PROTECTION),
+        _ => false,
+    }
+}
+
+pub(crate) fn verify_disabled(store: &Store) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        store.keys_of_resource(GROUP, CLAIMS).is_empty(),
+        "the cluster still has ResourceClaims; finish DRA cleanup before disabling it"
+    );
+    Ok(())
+}
+
+fn owned_by_pod(claim: &Value, pod: &Value) -> bool {
+    list(claim, "/metadata/ownerReferences")
+        .iter()
+        .any(|owner| {
+            owner["apiVersion"] == "v1"
+                && owner["kind"] == "Pod"
+                && owner["name"] == pod["metadata"]["name"]
+                && owner["uid"] == pod["metadata"]["uid"]
+                && owner["controller"] == true
+        })
+}
+
+/// Materialize a template once per Pod UID. The UID in the generated name
+/// lets the scheduler recover a create even if the status write was interrupted.
+pub(crate) fn resolve_templates(
+    api: &ApiState,
+    pod: &Value,
+) -> Result<Result<Value, String>, ApiError> {
+    let (ns, _) = util::ns_name(pod);
+    let mut statuses = Vec::new();
+    for entry in list(pod, "/spec/resourceClaims") {
+        let template = s(entry, "/resourceClaimTemplateName");
+        if template.is_empty() {
+            continue;
+        }
+        let alias = s(entry, "/name");
+        let name = format!("dra-{}-{alias}", util::uid(pod));
+        let claim = match api.get_object(GROUP, CLAIMS, &ns, &name) {
+            Some(claim) => claim,
+            None => {
+                let Some(template) = api.get_object(GROUP, "resourceclaimtemplates", &ns, template)
+                else {
+                    return Ok(Err(format!("ResourceClaimTemplate {template:?} not found")));
+                };
+                api.create_object(GROUP, CLAIMS, Some(&ns), json!({
+                    "metadata": {
+                        "name": name,
+                        "labels": template.pointer("/spec/metadata/labels").cloned().unwrap_or(json!({})),
+                        "annotations": template.pointer("/spec/metadata/annotations").cloned().unwrap_or(json!({})),
+                        "ownerReferences": [{
+                            "apiVersion": "v1", "kind": "Pod", "name": util::name(pod),
+                            "uid": util::uid(pod), "controller": true, "blockOwnerDeletion": true,
+                        }],
+                    },
+                    "spec": template.pointer("/spec/spec"),
+                }))?
+            }
+        };
+        if !owned_by_pod(&claim, pod) {
+            return Ok(Err(format!("ResourceClaim {name:?} has a different owner")));
+        }
+        statuses.push(json!({"name": alias, "resourceClaimName": name}));
+    }
+    if statuses.is_empty() || list(pod, "/status/resourceClaimStatuses") == statuses {
+        return Ok(Ok(pod.clone()));
+    }
+    let mut pod = pod.clone();
+    pod["status"]["resourceClaimStatuses"] = json!(statuses);
+    Ok(Ok(api.update_status("", "pods", pod)?))
+}
+
+fn reserved_for(claim: &Value, uid: &Value) -> bool {
+    list(claim, "/status/reservedFor").iter().any(|entry| {
+        s(entry, "/apiGroup").is_empty() && entry["resource"] == "pods" && &entry["uid"] == uid
+    })
+}
+
+fn allocation(claim: &Value) -> Option<&Value> {
+    claim
+        .pointer("/status/allocation")
+        .filter(|value| !value.is_null())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DeviceId<'a> {
+    driver: &'a str,
+    pool: &'a str,
+    device: &'a str,
+}
+
+impl<'a> DeviceId<'a> {
+    fn allocated(value: &'a Value) -> Self {
+        Self {
+            driver: s(value, "/driver"),
+            pool: s(value, "/pool"),
+            device: s(value, "/device"),
+        }
+    }
+}
+
+fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> BTreeMap<DeviceId<'a>, &'a Value> {
+    let mut by_pool: BTreeMap<_, (i64, Vec<&Value>)> = BTreeMap::new();
+    for slice in slices {
+        let pool = (s(slice, "/spec/driver"), s(slice, "/spec/pool/name"));
+        let generation = slice
+            .pointer("/spec/pool/generation")
+            .and_then(Value::as_i64)
+            .unwrap_or(-1);
+        let entry = by_pool
+            .entry(pool)
+            .or_insert_with(|| (generation, Vec::new()));
+        if entry.0 < generation {
+            *entry = (generation, Vec::new());
+        }
+        if entry.0 == generation {
+            entry.1.push(slice);
+        }
+    }
+
+    let node_name = util::name(node);
+    let mut devices = BTreeMap::new();
+    for ((driver, pool), (generation, slices)) in by_pool {
+        let complete = generation >= 0
+            && !driver.is_empty()
+            && !pool.is_empty()
+            && slices.iter().all(|slice| {
+                slice
+                    .pointer("/spec/pool/resourceSliceCount")
+                    .and_then(Value::as_u64)
+                    == Some(slices.len() as u64)
+                    && s(slice, "/spec/nodeName") == node_name
+                    && slice
+                        .pointer("/spec/perDeviceNodeSelection")
+                        .and_then(Value::as_bool)
+                        != Some(true)
+                    && list(slice, "/spec/sharedCounters").is_empty()
+            });
+        if !complete {
+            continue;
+        }
+        let pool_devices: Vec<_> = slices
+            .iter()
+            .flat_map(|slice| list(slice, "/spec/devices"))
+            .collect();
+        let distinct: BTreeSet<_> = pool_devices.iter().map(|entry| s(entry, "/name")).collect();
+        if distinct.len() != pool_devices.len() || distinct.contains("") {
+            continue;
+        }
+        for device in pool_devices {
+            let Some(basic) = device.get("basic").and_then(Value::as_object) else {
+                continue;
+            };
+            if [
+                "taints",
+                "consumesCounters",
+                "nodeName",
+                "nodeSelector",
+                "allNodes",
+            ]
+            .iter()
+            .any(|field| basic.contains_key(*field))
+            {
+                continue;
+            }
+            devices.insert(
+                DeviceId {
+                    driver,
+                    pool,
+                    device: s(device, "/name"),
+                },
+                device,
+            );
+        }
+    }
+    devices
+}
+
+fn selector_programs(selectors: &[Value]) -> Result<Vec<cel::Program>, String> {
+    selectors
+        .iter()
+        .map(|value| {
+            let source = s(value, "/cel/expression");
+            if source.is_empty() || source.len() > 10_240 {
+                return Err("unsupported DRA selector".into());
+            }
+            cel::parse::parse(source).map_err(|err| err.render(source))
+        })
+        .collect()
+}
+
+fn device_env(id: DeviceId<'_>, device: &Value) -> cel::Env {
+    fn qualified(
+        value: Option<&Value>,
+        driver: &str,
+        convert: impl Fn(&Value) -> Option<Val>,
+    ) -> Val {
+        let mut domains: BTreeMap<String, BTreeMap<String, Val>> = BTreeMap::new();
+        for (key, value) in value.and_then(Value::as_object).into_iter().flatten() {
+            let (domain, name) = key.split_once('/').unwrap_or((driver, key));
+            if let Some(value) = convert(value) {
+                domains
+                    .entry(domain.into())
+                    .or_default()
+                    .insert(name.into(), value);
+            }
+        }
+        Val::Map(
+            domains
+                .into_iter()
+                .map(|(domain, values)| (domain, Val::Map(values)))
+                .collect(),
+        )
+    }
+    let attributes = qualified(device.pointer("/basic/attributes"), id.driver, |value| {
+        value
+            .get("bool")
+            .and_then(Value::as_bool)
+            .map(Val::Bool)
+            .or_else(|| value.get("int").and_then(Value::as_i64).map(Val::Int))
+            .or_else(|| {
+                value
+                    .get("string")
+                    .and_then(Value::as_str)
+                    .map(|v| Val::Str(v.into()))
+            })
+            .or_else(|| {
+                value
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(|v| Val::Str(v.into()))
+            })
+    });
+    let capacity = qualified(device.pointer("/basic/capacity"), id.driver, |value| {
+        cel::lib::Quantity::parse(value.get("value")?.as_str()?).map(Val::Quantity)
+    });
+    cel::Env {
+        vars: BTreeMap::from([(
+            "device".into(),
+            Val::Map(BTreeMap::from([
+                ("driver".into(), Val::Str(id.driver.into())),
+                ("attributes".into(), attributes),
+                ("capacity".into(), capacity),
+            ])),
+        )]),
+        cost_limit: 10_000,
+        ..Default::default()
+    }
+}
+
+struct Request {
+    name: String,
+    selectors: Vec<cel::Program>,
+    count: Option<usize>,
+}
+
+struct PendingClaim {
+    claim: Value,
+    requests: Vec<Request>,
+    config: Vec<Value>,
+}
+
+pub(super) struct Claims {
+    pending: Vec<PendingClaim>,
+    allocated: Vec<Value>,
+    all_claims: Vec<Value>,
+    slices: Vec<Value>,
+}
+
+fn config_entries(
+    source: &str,
+    entries: &[Value],
+    request: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    entries
+        .iter()
+        .map(|entry| {
+            let opaque = entry
+                .get("opaque")
+                .filter(|value| value.is_object())
+                .ok_or_else(|| "unsupported DRA device configuration".to_string())?;
+            let requests = request.map_or_else(
+                || list(entry, "/requests").to_vec(),
+                |name| vec![json!(name)],
+            );
+            Ok(json!({"source": source, "requests": requests, "opaque": opaque}))
+        })
+        .collect()
+}
+
+impl Claims {
+    pub fn load(api: &ApiState, pod: &Value) -> Result<Self, String> {
+        let (ns, _) = util::ns_name(pod);
+        let mut allocated = Vec::new();
+        let mut pending = Vec::new();
+        let mut seen = BTreeSet::new();
+        for entry in list(pod, "/spec/resourceClaims") {
+            let name =
+                claim_name(pod, entry).ok_or_else(|| "unresolved Pod ResourceClaim".to_string())?;
+            if !seen.insert(name) {
+                continue;
+            }
+            let claim = api
+                .get_object(GROUP, CLAIMS, &ns, name)
+                .ok_or_else(|| format!("ResourceClaim {name:?} not found"))?;
+            if !s(entry, "/resourceClaimTemplateName").is_empty() && !owned_by_pod(&claim, pod) {
+                return Err(format!("ResourceClaim {name:?} has a different owner"));
+            }
+            if util::is_deleting(&claim) {
+                return Err(format!("ResourceClaim {name:?} is being deleted"));
+            }
+            if allocation(&claim).is_some() {
+                if !pod["metadata"]["uid"].is_null()
+                    && !reserved_for(&claim, &pod["metadata"]["uid"])
+                    && list(&claim, "/status/reservedFor").len() >= 256
+                {
+                    return Err(format!(
+                        "ResourceClaim {name:?} has no room for additional consumers"
+                    ));
+                }
+                allocated.push(claim);
+                continue;
+            }
+            if !list(&claim, "/spec/devices/constraints").is_empty() {
+                return Err(format!(
+                    "ResourceClaim {name:?} uses unsupported device constraints"
+                ));
+            }
+            let mut config = Vec::new();
+            let mut requests = Vec::new();
+            let mut request_names = BTreeSet::new();
+            for request in list(&claim, "/spec/devices/requests") {
+                let req_name = s(request, "/name");
+                if req_name.is_empty()
+                    || !request_names.insert(req_name)
+                    || !list(request, "/firstAvailable").is_empty()
+                    || !list(request, "/tolerations").is_empty()
+                    || request.get("adminAccess").and_then(Value::as_bool) == Some(true)
+                {
+                    return Err(format!(
+                        "ResourceClaim {name:?} uses an unsupported device request"
+                    ));
+                }
+                let class_name = s(request, "/deviceClassName");
+                let class = api
+                    .get_object(GROUP, "deviceclasses", "", class_name)
+                    .ok_or_else(|| format!("DeviceClass {class_name:?} not found"))?;
+                let mut selectors = selector_programs(list(&class, "/spec/selectors"))?;
+                selectors.extend(selector_programs(list(request, "/selectors"))?);
+                let count = match s(request, "/allocationMode") {
+                    "" | "ExactCount" => Some(match request.get("count").unwrap_or(&Value::Null) {
+                        Value::Null => 1,
+                        raw => match raw.as_u64() {
+                            Some(0) => 1,
+                            Some(count @ 1..=32) => count as usize,
+                            _ => return Err("DRA device count must be at most 32".into()),
+                        },
+                    }),
+                    "All" => None,
+                    _ => return Err("unsupported DRA allocation mode".into()),
+                };
+                config.extend(config_entries(
+                    "FromClass",
+                    list(&class, "/spec/config"),
+                    Some(req_name),
+                )?);
+                requests.push(Request {
+                    name: req_name.into(),
+                    selectors,
+                    count,
+                });
+            }
+            if requests.is_empty() || requests.len() > 32 {
+                return Err(format!(
+                    "ResourceClaim {name:?} needs 1 to 32 device requests"
+                ));
+            }
+            config.extend(config_entries(
+                "FromClaim",
+                list(&claim, "/spec/devices/config"),
+                None,
+            )?);
+            pending.push(PendingClaim {
+                claim,
+                requests,
+                config,
+            });
+        }
+        if allocated.is_empty() && pending.is_empty() {
+            return Err("Pod does not resolve to a ResourceClaim".into());
+        }
+        let (all_claims, slices) = if pending.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                api.store().list(GROUP, CLAIMS, None).0,
+                api.store().list(GROUP, "resourceslices", None).0,
+            )
+        };
+        Ok(Self {
+            pending,
+            allocated,
+            all_claims,
+            slices,
+        })
+    }
+
+    pub fn on_node(&self, node: &Value) -> Result<Vec<Value>, String> {
+        if node
+            .pointer("/metadata/annotations")
+            .and_then(|annotations| annotations.get(NODE_ENABLED))
+            .and_then(Value::as_str)
+            != Some("true")
+        {
+            return Err("node does not have Dynamic Resource Allocation enabled".into());
+        }
+        let mut plan = self.allocated.clone();
+        for claim in &plan {
+            let selector = claim.pointer("/status/allocation/nodeSelector");
+            if selector
+                .is_none_or(|selector| !super::scheduler::node_selector_matches(selector, node))
+            {
+                return Err("node does not match allocated ResourceClaim topology".into());
+            }
+        }
+        if self.pending.is_empty() {
+            return Ok(plan);
+        }
+        let inventory = eligible_devices(&self.slices, node);
+        let mut used: BTreeSet<_> = self
+            .all_claims
+            .iter()
+            .flat_map(|claim| {
+                list(claim, "/status/allocation/devices/results")
+                    .iter()
+                    .map(DeviceId::allocated)
+            })
+            .collect();
+        let mut candidates = Vec::new();
+        for claim in &self.pending {
+            for request in &claim.requests {
+                let mut matches = Vec::new();
+                for (&id, device) in &inventory {
+                    if request.count.is_some() && used.contains(&id) {
+                        continue;
+                    }
+                    let env = device_env(id, device);
+                    let mut selected = true;
+                    for program in &request.selectors {
+                        match program.eval(&env)? {
+                            Val::Bool(true) => {}
+                            Val::Bool(false) => {
+                                selected = false;
+                                break;
+                            }
+                            _ => return Err("DRA selector did not return a boolean".into()),
+                        }
+                    }
+                    if selected {
+                        matches.push(id);
+                    }
+                }
+                let count = request.count.unwrap_or(matches.len());
+                if count == 0 || count > 32 || matches.len() < count {
+                    return Err("insufficient Dynamic Resource Allocation devices".into());
+                }
+                candidates.push((matches, count));
+            }
+        }
+        if candidates.iter().map(|(_, count)| count).sum::<usize>() > 128 {
+            return Err("a Pod may allocate at most 128 DRA devices".into());
+        }
+        let mut selected = vec![Vec::new(); candidates.len()];
+        let mut remaining = MAX_SEARCH_STEPS;
+        if !choose(&candidates, &mut selected, &mut used, 0, 0, &mut remaining) {
+            return Err("insufficient compatible Dynamic Resource Allocation devices".into());
+        }
+        let mut selected = selected.into_iter();
+        for pending in &self.pending {
+            let mut claim = pending.claim.clone();
+            let mut results = Vec::new();
+            for request in &pending.requests {
+                for id in selected.next().unwrap_or_default() {
+                    results.push(json!({"driver": id.driver, "pool": id.pool, "device": id.device, "request": request.name}));
+                }
+            }
+            claim["status"]["allocation"] = json!({
+                "devices": {"results": results, "config": pending.config},
+                "nodeSelector": {"nodeSelectorTerms": [{"matchFields": [{
+                    "key": "metadata.name", "operator": "In", "values": [util::name(node)],
+                }]}]},
+            });
+            plan.push(claim);
+        }
+        Ok(plan)
+    }
+}
+
+// Match the whole Pod together, including overlapping selectors across claims.
+// The bound keeps a fragmented inventory from monopolizing the controller.
+fn choose<'a>(
+    candidates: &[(Vec<DeviceId<'a>>, usize)],
+    selected: &mut [Vec<DeviceId<'a>>],
+    used: &mut BTreeSet<DeviceId<'a>>,
+    request: usize,
+    start: usize,
+    remaining: &mut usize,
+) -> bool {
+    let Some((devices, count)) = candidates.get(request) else {
+        return true;
+    };
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    let needed = count - selected[request].len();
+    if needed == 0 {
+        return choose(candidates, selected, used, request + 1, 0, remaining);
+    }
+    if devices.len() < needed {
+        return false;
+    }
+    for index in start..=devices.len() - needed {
+        let id = devices[index];
+        if used.insert(id) {
+            selected[request].push(id);
+            if choose(candidates, selected, used, request, index + 1, remaining) {
+                return true;
+            }
+            selected[request].pop();
+            used.remove(&id);
+        }
+    }
+    false
+}
+
+pub(super) fn reserve(api: &ApiState, pod: &Value, plan: Vec<Value>) -> Result<(), ApiError> {
+    let uid = &pod["metadata"]["uid"];
+    for mut claim in plan {
+        if !has_finalizer(&claim, CLAIM_PROTECTION) {
+            let planned = claim["status"]["allocation"].clone();
+            add_finalizer(&mut claim, CLAIM_PROTECTION);
+            claim = api.update_object(GROUP, CLAIMS, claim)?;
+            claim["status"]["allocation"] = planned;
+        }
+        if !reserved_for(&claim, uid) {
+            let mut reservations = list(&claim, "/status/reservedFor").to_vec();
+            reservations.push(json!({"resource": "pods", "name": util::name(pod), "uid": uid}));
+            claim["status"]["reservedFor"] = json!(reservations);
+            api.update_status(GROUP, CLAIMS, claim)?;
+        }
+    }
+    Ok(())
+}
+
+/// Release a reservation made before a bind that could not finish.
+pub(super) fn unreserve_pending(api: &ApiState, pod: &Value) -> Result<(), ApiError> {
+    let (ns, _) = util::ns_name(pod);
+    for name in claim_names(pod) {
+        let Some(claim) = api.get_object(GROUP, CLAIMS, &ns, name) else {
+            continue;
+        };
+        if reserved_for(&claim, &pod["metadata"]["uid"]) {
+            release(api, claim, |entry| entry["uid"] != pod["metadata"]["uid"])?;
+        }
+    }
+    Ok(())
+}
+
+fn release(
+    api: &ApiState,
+    mut claim: Value,
+    keep: impl Fn(&Value) -> bool,
+) -> Result<Value, ApiError> {
+    let before = list(&claim, "/status/reservedFor");
+    let reserved: Vec<_> = before.iter().filter(|entry| keep(entry)).cloned().collect();
+    if reserved.len() != before.len()
+        || (reserved.is_empty() && util::is_deleting(&claim) && allocation(&claim).is_some())
+    {
+        if reserved.is_empty() {
+            claim["status"]
+                .as_object_mut()
+                .unwrap()
+                .remove("allocation");
+            claim["status"].as_object_mut().unwrap().remove("devices");
+        }
+        claim["status"]["reservedFor"] = json!(reserved);
+        claim = api.update_status(GROUP, CLAIMS, claim)?;
+    }
+    if allocation(&claim).is_none() && has_finalizer(&claim, CLAIM_PROTECTION) {
+        claim["metadata"]["finalizers"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|value| value != CLAIM_PROTECTION);
+        claim = api.update_object(GROUP, CLAIMS, claim)?;
+    }
+    Ok(claim)
+}
+
+pub(super) fn reconcile_claim(
+    api: &ApiState,
+    ns: &str,
+    name: &str,
+) -> Result<super::Requeue, ApiError> {
+    let Some(claim) = api.get_object(GROUP, CLAIMS, ns, name) else {
+        return Ok(None);
+    };
+    let claim = release(api, claim, |entry| {
+        s(entry, "/apiGroup") != ""
+            || entry["resource"] != "pods"
+            || api
+                .get_object("", "pods", ns, s(entry, "/name"))
+                .is_some_and(|pod| {
+                    pod["metadata"]["uid"] == entry["uid"]
+                        && (pod_protected(&pod)
+                            || (!util::is_deleting(&pod) && !util::is_terminal(&pod)))
+                })
+    })?;
+    let owner_done = list(&claim, "/metadata/ownerReferences")
+        .iter()
+        .any(|owner| {
+            owner["kind"] == "Pod"
+                && api
+                    .get_object("", "pods", ns, s(owner, "/name"))
+                    .is_some_and(|pod| {
+                        owned_by_pod(&claim, &pod)
+                            && util::is_terminal(&pod)
+                            && !pod_protected(&pod)
+                    })
+        });
+    if owner_done && !util::is_deleting(&claim) {
+        api.delete_named(GROUP, CLAIMS, ns, name)?;
+    }
+    Ok(None)
+}
+
+/// The authenticated node may prepare only the claims reserved for this Pod.
+pub(crate) fn node_claims(api: &ApiState, pod: &Value) -> Result<Vec<Value>, String> {
+    if !pod_protected(pod) || util::is_deleting(pod) || util::is_terminal(pod) {
+        return Err("Pod has no active DRA allocation".into());
+    }
+    let ns = s(pod, "/metadata/namespace");
+    let node = api
+        .get_object("", "nodes", "", s(pod, "/spec/nodeName"))
+        .ok_or_else(|| "Pod node is missing".to_string())?;
+    let mut claims = Vec::new();
+    for entry in list(pod, "/spec/resourceClaims") {
+        let name =
+            claim_name(pod, entry).ok_or_else(|| "unresolved Pod ResourceClaim".to_string())?;
+        let claim = api
+            .get_object(GROUP, CLAIMS, ns, name)
+            .ok_or_else(|| format!("ResourceClaim {name:?} not found"))?;
+        if !s(entry, "/resourceClaimTemplateName").is_empty() && !owned_by_pod(&claim, pod) {
+            return Err(format!("ResourceClaim {name:?} has a different owner"));
+        }
+        if !reserved_for(&claim, &pod["metadata"]["uid"]) {
+            return Err(format!("ResourceClaim {name:?} is not reserved for Pod"));
+        }
+        if claim
+            .pointer("/status/allocation/nodeSelector")
+            .is_none_or(|selector| !super::scheduler::node_selector_matches(selector, &node))
+        {
+            return Err(format!(
+                "ResourceClaim {name:?} is allocated to a different node"
+            ));
+        }
+        let drivers: BTreeSet<_> = list(&claim, "/status/allocation/devices/results")
+            .iter()
+            .map(|result| s(result, "/driver"))
+            .collect();
+        if drivers.is_empty() || drivers.contains("") {
+            return Err(format!("ResourceClaim {name:?} has no allocated devices"));
+        }
+        claims.push(json!({
+            "alias": entry["name"], "namespace": ns, "uid": claim["metadata"]["uid"],
+            "name": name, "drivers": drivers,
+        }));
+    }
+    if claims.is_empty() {
+        return Err("unresolved Pod ResourceClaim".into());
+    }
+    Ok(claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn api(dir: Option<&std::path::Path>) -> ApiState {
+        let mut api = ApiState::open(dir, "127.0.0.1:0".into(), false).unwrap();
+        api.enable_dra_for_test();
+        api
+    }
+
+    fn create(api: &ApiState, group: &str, plural: &str, ns: Option<&str>, spec: Value) -> Value {
+        api.create_object(group, plural, ns, spec).unwrap()
+    }
+
+    fn setup(api: &ApiState) {
+        for name in ["node-a", "node-b"] {
+            let mut node = create(
+                api,
+                "",
+                "nodes",
+                None,
+                json!({
+                    "metadata": {"name": name, "annotations": {NODE_ENABLED: "true"}},
+                }),
+            );
+            node["status"]["conditions"] = json!([{"type":"Ready","status":"True"}]);
+            api.update_status("", "nodes", node).unwrap();
+        }
+        create(
+            api,
+            GROUP,
+            "deviceclasses",
+            None,
+            json!({
+                "metadata": {"name": "gpu.example.com"},
+                "spec": {"selectors": [{"cel": {"expression": "device.driver == 'gpu.example.com'"}}]},
+            }),
+        );
+    }
+
+    fn slice(name: &str, generation: u64, count: u64, device: &str) -> Value {
+        json!({
+            "metadata": {"name": name},
+            "spec": {"nodeName": "node-b", "driver": "gpu.example.com",
+                "pool": {"name": "node-b", "generation": generation, "resourceSliceCount": count},
+                "devices": [{"name": device, "basic": {"capacity": {"memory": {"value": "80Gi"}}}}]},
+        })
+    }
+
+    fn claim_spec() -> Value {
+        json!({"devices": {"requests": [{
+            "name": "gpu", "deviceClassName": "gpu.example.com",
+            "selectors": [{"cel": {"expression": "device.capacity['gpu.example.com'].memory.compareTo(quantity('40Gi')) >= 0"}}],
+        }]}})
+    }
+
+    fn pod(api: &ApiState, name: &str, source: Value) -> Value {
+        create(
+            api,
+            "",
+            "pods",
+            Some("default"),
+            json!({
+                "metadata": {"name": name},
+                "spec": {"containers": [{"name": "test", "image": "busybox", "resources": {"claims": [{"name": "gpu"}]}}],
+                    "resourceClaims": [source]},
+            }),
+        )
+    }
+
+    fn schedule(api: &ApiState, name: &str) -> Value {
+        super::super::scheduler::schedule(api, "default", name).unwrap();
+        api.get_object("", "pods", "default", name).unwrap()
+    }
+
+    #[test]
+    fn dra_contention_survives_wal_replay_and_releases_after_node_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = {
+            let api = api(Some(dir.path()));
+            setup(&api);
+            create(
+                &api,
+                GROUP,
+                "resourceslices",
+                None,
+                slice("pool", 1, 1, "gpu-0"),
+            );
+            for name in ["first", "second"] {
+                create(
+                    &api,
+                    GROUP,
+                    CLAIMS,
+                    Some("default"),
+                    json!({"metadata": {"name": name}, "spec": claim_spec()}),
+                );
+                pod(
+                    &api,
+                    name,
+                    json!({"name": "gpu", "resourceClaimName": name}),
+                );
+            }
+            let first = schedule(&api, "first");
+            assert_eq!(first["spec"]["nodeName"], "node-b");
+            assert!(pod_protected(&first));
+            assert_eq!(
+                node_claims(&api, &first).unwrap()[0]["drivers"],
+                json!(["gpu.example.com"])
+            );
+            assert!(schedule(&api, "second")["spec"]["nodeName"].is_null());
+            util::uid(&first)
+        };
+        let api = api(Some(dir.path()));
+        assert!(schedule(&api, "second")["spec"]["nodeName"].is_null());
+        api.delete_named(GROUP, CLAIMS, "default", "first").unwrap();
+        api.delete_named("", "pods", "default", "first").unwrap();
+        reconcile_claim(&api, "default", "first").unwrap();
+        let first = api.get_object(GROUP, CLAIMS, "default", "first").unwrap();
+        assert_eq!(first["status"]["reservedFor"][0]["uid"], uid);
+        assert!(schedule(&api, "second")["spec"]["nodeName"].is_null());
+        api.finish_pod_deletion("other-node", "default", "first", &uid, false, true);
+        assert!(api.get_object("", "pods", "default", "first").is_some());
+        api.finish_pod_deletion("node-b", "default", "first", &uid, false, true);
+        reconcile_claim(&api, "default", "first").unwrap();
+        assert!(api.get_object(GROUP, CLAIMS, "default", "first").is_none());
+        assert_eq!(schedule(&api, "second")["spec"]["nodeName"], "node-b");
+    }
+
+    #[test]
+    fn dra_waits_for_complete_latest_inventory_and_recovers_template_claim() {
+        let api = api(None);
+        setup(&api);
+        create(
+            &api,
+            GROUP,
+            "resourceslices",
+            None,
+            slice("old", 1, 1, "gpu-old"),
+        );
+        create(
+            &api,
+            GROUP,
+            "resourceslices",
+            None,
+            slice("new-a", 2, 2, "gpu-a"),
+        );
+        create(
+            &api,
+            GROUP,
+            "resourceclaimtemplates",
+            Some("default"),
+            json!({
+                "metadata": {"name": "template"}, "spec": {"spec": claim_spec()},
+            }),
+        );
+        let original = pod(
+            &api,
+            "consumer",
+            json!({"name": "gpu", "resourceClaimTemplateName": "template"}),
+        );
+        let pending = schedule(&api, "consumer");
+        assert!(pending["spec"]["nodeName"].is_null());
+        let claim = claim_names(&pending).next().unwrap().to_string();
+        let generated = api.get_object(GROUP, CLAIMS, "default", &claim).unwrap();
+        assert!(owned_by_pod(&generated, &original));
+        create(
+            &api,
+            GROUP,
+            "resourceslices",
+            None,
+            slice("new-b", 2, 2, "gpu-b"),
+        );
+        let bound = schedule(&api, "consumer");
+        assert_eq!(bound["spec"]["nodeName"], "node-b");
+        assert_eq!(claim_names(&bound).next(), Some(claim.as_str()));
+        let allocated = api.get_object(GROUP, CLAIMS, "default", &claim).unwrap();
+        assert_eq!(
+            allocated["status"]["allocation"]["devices"]["results"][0]["device"],
+            "gpu-a"
+        );
+        let mut terminal = bound;
+        terminal["status"]["phase"] = json!("Succeeded");
+        api.update_status("", "pods", terminal).unwrap();
+        reconcile_claim(&api, "default", &claim).unwrap();
+        assert!(api.get_object(GROUP, CLAIMS, "default", &claim).is_some());
+        api.finish_pod_deletion(
+            "node-b",
+            "default",
+            "consumer",
+            &util::uid(&original),
+            false,
+            true,
+        );
+        reconcile_claim(&api, "default", &claim).unwrap();
+        assert!(api.get_object(GROUP, CLAIMS, "default", &claim).is_none());
+    }
+
+    #[test]
+    fn dra_namespace_waits_for_node_cleanup() {
+        let api = api(None);
+        setup(&api);
+        create(
+            &api,
+            GROUP,
+            "resourceslices",
+            None,
+            slice("pool", 1, 1, "gpu-0"),
+        );
+        create(
+            &api,
+            GROUP,
+            CLAIMS,
+            Some("default"),
+            json!({
+                "metadata": {"name": "live"}, "spec": claim_spec(),
+            }),
+        );
+        pod(
+            &api,
+            "holder",
+            json!({"name": "gpu", "resourceClaimName": "live"}),
+        );
+        let bound = schedule(&api, "holder");
+        api.delete_named("", "namespaces", "", "default").unwrap();
+        let namespace = api.get_object("", "namespaces", "", "default").unwrap();
+        assert!(has_finalizer(&namespace, NAMESPACE_PROTECTION));
+        super::super::csi::reconcile_namespace(&api, "default").unwrap();
+        assert!(util::is_deleting(
+            &api.get_object("", "pods", "default", "holder").unwrap()
+        ));
+        reconcile_claim(&api, "default", "live").unwrap();
+        assert!(api.get_object(GROUP, CLAIMS, "default", "live").is_some());
+        api.finish_pod_deletion(
+            "node-b",
+            "default",
+            "holder",
+            &util::uid(&bound),
+            false,
+            true,
+        );
+        reconcile_claim(&api, "default", "live").unwrap();
+        super::super::csi::reconcile_namespace(&api, "default").unwrap();
+        assert!(api.get_object("", "namespaces", "", "default").is_none());
+    }
+
+    #[test]
+    fn dra_backtracks_across_overlapping_requests() {
+        let a = DeviceId {
+            driver: "driver",
+            pool: "pool",
+            device: "a",
+        };
+        let b = DeviceId { device: "b", ..a };
+        let mut selected = vec![vec![], vec![]];
+        assert!(choose(
+            &[(vec![a, b], 1), (vec![a], 1)],
+            &mut selected,
+            &mut BTreeSet::new(),
+            0,
+            0,
+            &mut 10
+        ));
+        assert_eq!(selected[0][0].device, "b");
+        assert_eq!(selected[1][0].device, "a");
+    }
+}

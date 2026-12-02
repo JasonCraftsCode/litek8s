@@ -64,7 +64,10 @@ pub(crate) fn protected_children(
     api.store()
         .objects_in_namespace(namespace)
         .into_iter()
-        .filter_map(|(key, object)| protected_child(&key, &object).then_some(key))
+        .filter_map(|(key, object)| {
+            ((api.integrations().enable_csi && protected_child(&key, &object))
+                || (api.integrations().enable_dra && super::dra::protected_child(&key, &object))).then_some(key)
+        })
         .collect()
 }
 
@@ -100,7 +103,9 @@ pub(crate) fn reconcile_namespace(
         .map(|child| child.name.clone())
         .collect();
     for pod in api.store().list("", "pods", Some(namespace)).0 {
-        if claims(&pod).any(|name| claims_to_delete.contains(name)) {
+        if claims(&pod).any(|name| claims_to_delete.contains(name))
+            || (api.integrations().enable_dra && super::dra::has_claims(&pod))
+        {
             let key = crate::kube::store::ObjectKey::new("", "pods", namespace, &util::name(&pod));
             if !children.contains(&key) {
                 children.push(key);
@@ -623,12 +628,12 @@ mod tests {
         let mut terminal = get("first");
         terminal["status"]["phase"] = json!("Succeeded");
         api.update_status("", "pods", terminal)?;
-        api.finish_pod_deletion("node-a", "default", "first", &util::uid(&first), false);
+        api.finish_pod_deletion("node-a", "default", "first", &util::uid(&first), false, false);
         reconcile_volume(&api, "disk")?;
         assert_eq!(owner(), util::uid(&first));
         assert!(pod_protected(&get("first")));
         assert!(!pod_protected(&get("second")));
-        api.finish_pod_deletion("node-a", "default", "first", &util::uid(&first), true);
+        api.finish_pod_deletion("node-a", "default", "first", &util::uid(&first), true, false);
         reconcile_volume(&api, "disk")?;
         assert_eq!(owner(), util::uid(&second));
         assert!(!pod_protected(&get("first")));
