@@ -22,7 +22,9 @@ use super::{Agent, PodRuntime};
 use crate::kube::grpc::GrpcClient;
 
 pub(super) const FEATURE: &str = "dra-node-v1beta1";
-const SERVICE: &str = "v1beta1.DRAPlugin";
+// Kubelet plugin registration uses the short service identifier. The
+// protobuf RPC service name includes the package.
+const REGISTRATION_SERVICE: &str = "v1beta1.DRAPlugin";
 pub(super) const JOURNAL: &str = "dra-claims.json";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SOCKETS: usize = 128;
@@ -232,7 +234,7 @@ impl NodeResources {
                 let plugin = self.plugin(&name).await?;
                 let response: wire::PrepareResponse = rpc(
                     &plugin.client,
-                    "/v1beta1.DRAPlugin/NodePrepareResources",
+                    "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodePrepareResources",
                     wire::Claims {
                         claims: vec![context.claim.clone()],
                     },
@@ -299,7 +301,7 @@ impl NodeResources {
                 let plugin = self.plugin(name).await?;
                 let response: wire::UnprepareResponse = rpc(
                     &plugin.client,
-                    "/v1beta1.DRAPlugin/NodeUnprepareResources",
+                    "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodeUnprepareResources",
                     wire::Claims {
                         claims: vec![journal[&uid].claim.clone()],
                     },
@@ -370,8 +372,12 @@ impl NodeResources {
 
     fn connect_driver(&self, info: wire::PluginInfo) -> Result<Plugin> {
         ensure!(
-            !info.name.is_empty() && info.services.iter().any(|service| service == SERVICE),
-            "DRA registrar does not advertise {SERVICE}"
+            !info.name.is_empty()
+                && info
+                    .services
+                    .iter()
+                    .any(|service| service == REGISTRATION_SERVICE),
+            "DRA registrar does not advertise {REGISTRATION_SERVICE}"
         );
         let root = self.kubelet.join("plugins").canonicalize()?;
         let endpoint = PathBuf::from(info.endpoint)
@@ -518,8 +524,8 @@ mod tests {
                     let prepare = prepare.clone();
                     let unprepare = unprepare.clone();
                     tokio::spawn(async move {
-                        let service =
-                            service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                        let service = service_fn(
+                            move |request: hyper::Request<hyper::body::Incoming>| {
                                 let prepare = prepare.clone();
                                 let unprepare = unprepare.clone();
                                 async move {
@@ -530,7 +536,9 @@ mod tests {
                                     assert_eq!(claims.claims, [context("gpu").claim]);
                                     let uid = claims.claims[0].uid.clone();
                                     let message = match path.as_str() {
-                                        "/v1beta1.DRAPlugin/NodePrepareResources" => {
+                                        // Literal method paths from the upstream v1.33.13 Go bindings.
+                                        "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodePrepareResources" =>
+                                        {
                                             let attempt = prepare.fetch_add(1, Ordering::Relaxed);
                                             let result = if attempt == 0 {
                                                 wire::PreparedClaim {
@@ -555,7 +563,8 @@ mod tests {
                                             }
                                             .encode_to_vec()
                                         }
-                                        "/v1beta1.DRAPlugin/NodeUnprepareResources" => {
+                                        "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodeUnprepareResources" =>
+                                        {
                                             let attempt = unprepare.fetch_add(1, Ordering::Relaxed);
                                             let error = if attempt == 0 {
                                                 "interrupted".into()
@@ -586,7 +595,8 @@ mod tests {
                                             .unwrap(),
                                     )
                                 }
-                            });
+                            },
+                        );
                         hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                             .serve_connection(TokioIo::new(socket), service)
                             .await
@@ -605,7 +615,7 @@ mod tests {
                     kind: "DRAPlugin".into(),
                     name: "gpu.example.com".into(),
                     endpoint: path.to_str().unwrap().into(),
-                    services: vec![SERVICE.into()],
+                    services: vec!["v1beta1.DRAPlugin".into()],
                 })
                 .unwrap();
             manager
