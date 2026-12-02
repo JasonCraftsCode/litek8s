@@ -42,6 +42,7 @@ pub(crate) enum PodMsg {
 }
 
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
+const MIN_STOP_GRACE_SECONDS: u64 = 2;
 const SA_MOUNT: &str = crate::kube::defaults::SA_MOUNT_PATH;
 
 #[derive(Debug, Clone)]
@@ -229,7 +230,7 @@ pub(crate) async fn run<R: PodRuntime>(
     let mut adopted = false;
     let mut link = agent.subscribe_link();
     let deleting = |pod: &Value| pod.pointer("/metadata/deletionTimestamp").is_some_and(|v| !v.is_null());
-    loop {
+    let removed = loop {
         if !adopted {
             match w.adopt().await {
                 Ok(()) => adopted = true,
@@ -240,7 +241,7 @@ pub(crate) async fn run<R: PodRuntime>(
             }
         }
         if adopted && deleting(&w.pod) {
-            break;
+            break false;
         }
         if adopted && finished && w.sandbox.is_none() {
             // The phase survived an agent restart. Finish CSI cleanup
@@ -258,7 +259,8 @@ pub(crate) async fn run<R: PodRuntime>(
         let wake = w.wake_at.take();
         tokio::select! {
             msg = rx.recv() => match msg {
-                None | Some(PodMsg::Delete) => break,
+                None => break false,
+                Some(PodMsg::Delete) => break true,
                 Some(PodMsg::Update(pod)) => w.update(pod).await,
                 Some(PodMsg::Died(id)) => w.on_exit(&id).await,
                 Some(PodMsg::Probe(result)) => w.on_probe(result).await,
@@ -286,14 +288,14 @@ pub(crate) async fn run<R: PodRuntime>(
             _ = sleep_until(wake) => {}
             changed = link.changed() => {
                 if changed.is_err() {
-                    break;
+                    break false;
                 }
                 // Reconnected: send the full status again.
                 w.last_sent = None;
             }
         }
-    }
-    w.teardown().await;
+    };
+    w.teardown(removed).await;
     if deleting(&w.pod) {
         w.notify_stopped().await;
         let period = Duration::from_secs(5);
@@ -1852,58 +1854,49 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
-    async fn teardown(&mut self) {
-        let grace = self
-            .pod
-            .pointer("/metadata/deletionGracePeriodSeconds")
-            .or_else(|| self.pod.pointer("/spec/terminationGracePeriodSeconds"))
-            .and_then(Value::as_u64)
-            .unwrap_or(30)
-            .min(30);
-        let rt = self.agent.runtime().clone();
-        // preStop hooks of running containers, within the grace period.
-        let hook_start = Instant::now();
-        let hooks: Vec<_> = self
-            .main
-            .iter()
-            .chain(self.init.iter())
-            .filter(|c| grace != 0 && c.running())
-            .filter_map(|c| {
-                let hook = c.spec.pointer("/lifecycle/preStop").filter(|h| h.is_object())?.clone();
-                let target = self.hook_target(c, c.id.as_deref()?);
-                let rt = rt.clone();
-                Some(tokio::spawn(async move {
-                    let budget = Duration::from_secs(grace);
-                    let _ = tokio::time::timeout(budget, probe::run_handler(&*rt, &hook, &target, budget)).await;
-                }))
-            })
-            .collect();
-        let ran_hooks = !hooks.is_empty();
-        for h in hooks {
-            let _ = h.await;
-        }
-        let grace = if ran_hooks {
-            grace.saturating_sub(hook_start.elapsed().as_secs())
+    async fn teardown(&mut self, removed: bool) {
+        // A PodDelete can arrive without a preceding PodUpsert on a forced delete.
+        let grace = if removed {
+            0
         } else {
-            grace
+            self.pod
+                .pointer("/metadata/deletionGracePeriodSeconds")
+                .or_else(|| self.pod.pointer("/spec/terminationGracePeriodSeconds"))
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .min(30)
         };
+        let rt = self.agent.runtime().clone();
         let mut ids = Vec::new();
-        for c in self.main.iter_mut().chain(self.init.iter_mut()) {
+        let mut stops = Vec::new();
+        let containers = std::mem::take(&mut self.main).into_iter().chain(std::mem::take(&mut self.init));
+        for mut c in containers {
             c.stop_probes();
-            ids.extend(c.id.take());
-            ids.extend(c.previous_id.take());
-        }
-        let stops: Vec<_> = ids
-            .iter()
-            .map(|id| {
+            let pre_stop = c.id.as_deref().filter(|_| grace > 0 && c.running()).and_then(|id| {
+                let hook = c.spec.pointer("/lifecycle/preStop").filter(|h| h.is_object())?.clone();
+                Some((hook, self.hook_target(&c, id)))
+            });
+            for (id, hook) in [(c.id, pre_stop), (c.previous_id, None)] {
+                let Some(id) = id else { continue };
+                ids.push(id.clone());
                 let rt = rt.clone();
-                let id = id.clone();
-                tokio::spawn(async move {
-                    let _ = rt.stop(&id, Duration::from_secs(grace)).await;
+                stops.push(tokio::spawn(async move {
+                    let mut remaining = grace;
+                    if let Some((hook, target)) = hook {
+                        let started = Instant::now();
+                        let budget = Duration::from_secs(grace);
+                        let _ = tokio::time::timeout(budget, probe::run_handler(&*rt, &hook, &target, budget)).await;
+                        remaining = remaining.saturating_sub(started.elapsed().as_secs());
+                    }
+                    // Kubelet gives each container a final shutdown window after its own hook.
+                    if grace > 0 {
+                        remaining = remaining.max(MIN_STOP_GRACE_SECONDS);
+                    }
+                    let _ = rt.stop(&id, Duration::from_secs(remaining)).await;
                     let _ = rt.remove(&id).await;
-                })
-            })
-            .collect();
+                }));
+            }
+        }
         for s in stops {
             let _ = s.await;
         }
@@ -2058,6 +2051,89 @@ pub(crate) fn pod_dns(pod: &Value, ns: &str, host_network: bool, cluster: &Clust
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kube::agent::{AgentConfig, Link, podcert_e2e::FakeRuntime};
+
+    #[tokio::test]
+    async fn teardown_stops_each_container_after_its_own_hook() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = Agent::new(
+            FakeRuntime::default(),
+            AgentConfig {
+                node_name: "node".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "node"}}),
+                node_ip: "10.0.0.1".into(),
+                devices: Default::default(),
+                enable_csi: false,
+            },
+        );
+        let (tx, _messages) = mpsc::channel(32);
+        agent.link.send_replace(Some(Arc::new(Link {
+            tx,
+            pending: Default::default(),
+            next_id: Default::default(),
+        })));
+        for (force, expected) in [
+            (false, [("sibling", 4), ("short", 3), ("long", 2)]),
+            (true, [("long", 0), ("short", 0), ("sibling", 0)]),
+        ] {
+            let mut pod = json!({
+                "metadata": {"name": "test", "namespace": "default", "uid": "test"},
+                "spec": {
+                    "terminationGracePeriodSeconds": 30,
+                    "containers": [
+                        {"name": "long", "image": "cached:test", "lifecycle": {"preStop": {"sleep": {"seconds": 30}}}},
+                        {"name": "short", "image": "cached:test", "lifecycle": {"preStop": {"sleep": {"seconds": 1}}}},
+                        {"name": "sibling", "image": "cached:test"},
+                    ],
+                },
+            });
+            agent.upsert(pod.clone());
+            let running_ids = || {
+                let views = agent.views.lock().unwrap();
+                let view = views.get("test").filter(|view| view.containers.len() == 3)?;
+                view.containers
+                    .iter()
+                    .map(|(name, (id, _))| Some((id.clone()?, name.clone())))
+                    .collect::<Option<HashMap<_, _>>>()
+            };
+            let ids = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(ids) = running_ids() {
+                        break ids;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("pod containers did not start");
+
+            if force {
+                agent.tell("test", PodMsg::Delete);
+            } else {
+                pod["metadata"]["deletionTimestamp"] = json!(now_str());
+                pod["metadata"]["deletionGracePeriodSeconds"] = json!(4);
+                agent.upsert(pod);
+            }
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while agent.has_worker("test") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("pod teardown did not finish");
+
+            let calls = std::mem::take(&mut *agent.runtime().stops.lock().unwrap());
+            let mut stops: Vec<_> = calls
+                .iter()
+                .map(|(id, grace)| (ids[id].as_str(), grace.as_secs()))
+                .collect();
+            if force {
+                stops.sort_unstable();
+            }
+            assert_eq!(stops, expected);
+        }
+    }
 
     #[test]
     fn init_containers_pulling_their_image_show_pod_initializing() {

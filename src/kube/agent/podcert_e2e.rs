@@ -21,6 +21,7 @@ use crate::kube::{ApiState, certificates, x509};
 pub(super) struct FakeRuntime {
     containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
+    pub(super) stops: Mutex<Vec<(String, Duration)>>,
 }
 
 impl PodRuntime for FakeRuntime {
@@ -61,7 +62,8 @@ impl PodRuntime for FakeRuntime {
         let known = self.containers.lock().unwrap().contains_key(id);
         Ok(known.then(|| ContainerInfo { running: true, started_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() }))
     }
-    async fn stop(&self, _: &str, _: Duration) -> Result<()> {
+    async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
+        self.stops.lock().unwrap().push((id.to_string(), grace));
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
