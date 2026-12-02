@@ -631,15 +631,16 @@ mod tests {
 
     #[test]
     fn versioned_numbers_use_go_ties_and_notation() {
-        for (float, spelling) in [
-            (1000000000000000.25, "1000000000000000.2"),
-            (1e21, "1e+21"),
-            (1e20, "100000000000000000000"),
-            (1e-6, "0.000001"),
-            (-1.01e-6, "-0.00000101"),
-            (1e-7, "1e-7"),
+        for (token, spelling) in [
+            ("1000000000000000.25", "1000000000000000.2"),
+            ("1e21", "1e+21"),
+            ("1e20", "100000000000000000000"),
+            ("1e-6", "0.000001"),
+            ("-1.01e-6", "-0.00000101"),
+            ("1e-7", "1e-7"),
         ] {
-            assert_eq!(versioned_number_spelling(&Number::from_f64(float).unwrap()), spelling);
+            let decoded = Number::from_f64(token.parse().unwrap()).unwrap();
+            assert_eq!(versioned_number_spelling(&decoded), spelling);
         }
     }
 }
