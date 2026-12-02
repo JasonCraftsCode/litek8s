@@ -33,7 +33,7 @@ def stop_group(process, grace):
     process.wait()
 
 
-def run_group(args, *, timeout=None, grace=1, **kwargs):
+def run_group(args, *, timeout=None, grace=1, on_exit=None, **kwargs):
     received = None
 
     def interrupt(signum, _frame):
@@ -55,6 +55,8 @@ def run_group(args, *, timeout=None, grace=1, **kwargs):
                             raise
             finally:
                 stop_group(process, grace)
+                if on_exit is not None:
+                    on_exit()
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)

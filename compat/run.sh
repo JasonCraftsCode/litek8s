@@ -57,14 +57,12 @@ for i in "${!COMPAT_CASES[@]}"; do
     fi
     log="$out/logs/$id.log"
     start=$SECONDS
-    status=$(python3 "$COMPAT_DIR/run-case.py" "$tiers" "$id" "$timeout" "$log") || exit 2
+    status=$(python3 "$COMPAT_DIR/run-case.py" "$tiers" "$id" "$timeout" "$log" --cleanup) || exit 2
     elapsed=$((SECONDS - start))
     detail=$(grep -v '^[[:space:]]*$' "$log" | tail -1 | cut -c1-300)
     record "$id" "$tier" "$status" "$elapsed" "$detail"
     printf '%-4s %-26s %-7s %4ss  %s\n' "$tier" "$id" "$status" "$elapsed" \
         "$([[ $status == pass ]] || echo "$detail" | cut -c1-90)"
-    # Per-case namespace cleanup; don't wait, deletion runs in the background.
-    k --request-timeout=5s delete namespace "compat-${id//_/-}" --wait=false >/dev/null 2>&1 || true
 done
 
 python3 "$COMPAT_DIR/summary.py" "$out" "$target" >"$out/summary.md"

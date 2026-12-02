@@ -152,8 +152,9 @@ def run_pinned(args, workflows, output, hook, env):
     validate_profile(metadata)
     run_record = output / "run.json"
     run_record.write_text(json.dumps(metadata, indent=2) + "\n")
-    # Case supervisors in the corpus group stop their own case sessions first.
-    returncode = run_group(argv, env=env, grace=3)
+    # Allow the case supervisor to stop its session and request namespace
+    # deletion while the pinned credentials are still available.
+    returncode = run_group(argv, env=env, grace=8)
     if returncode:
         raise subprocess.CalledProcessError(returncode, argv)
     metadata["results_sha256"] = hashlib.sha256((corpus / "results.jsonl").read_bytes()).hexdigest()

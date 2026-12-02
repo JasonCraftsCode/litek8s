@@ -230,16 +230,17 @@ class RunValidation(unittest.TestCase):
             for ip in addresses
         ]}
         for records, expected in (
-            ([(addresses[0], {"ready": True}), (addresses[1], {"ready": True})], 0),
-            ([(addresses[0], {}), (addresses[1], {"ready": None})], 0),
-            ([(addresses[0], {}), (addresses[0], {})], 1),
-            ([(addresses[0], {}), (addresses[1], {}), ("10.0.0.3", {})], 1),
-            ([(addresses[0], {}), (addresses[1], {"ready": False})], 1),
+            ([([addresses[0]], {"ready": True}), ([addresses[1]], {"ready": True})], 0),
+            ([([addresses[0]], {}), ([addresses[1]], {"ready": None})], 0),
+            ([(addresses, {"ready": True})], 1),
+            ([([addresses[0]], {}), ([addresses[0]], {})], 1),
+            ([([addresses[0]], {}), ([addresses[1]], {}), (["10.0.0.3"], {})], 1),
+            ([([addresses[0]], {}), ([addresses[1]], {"ready": False})], 1),
         ):
             with self.subTest(records=records):
                 slices = {"items": [{"endpoints": [
-                    {"addresses": [address], "conditions": conditions}
-                    for address, conditions in records
+                    {"addresses": endpoint_addresses, "conditions": conditions}
+                    for endpoint_addresses, conditions in records
                 ]}]}
                 process = subprocess.run(
                     ["bash", "-ec", """
@@ -265,6 +266,7 @@ NS=compat-svc-endpoints web_endpoints_match
             (root / "cases").mkdir()
             (root / "cases/L2-cancel.sh").write_text("""case_def cancel L2 60 cancel
 t_cancel() {
+    kubectl create namespace compat-cancel
     python3 "$COMPAT_DIR/case-child.py" &
     wait
 }
@@ -300,6 +302,12 @@ while True:
                 ("kubectl", f'''case "$*" in
     *"version -o json") echo '{json.dumps(versions)}' ;;
     *"get nodes -o json") echo '{json.dumps(nodes)}' ;;
+    "create namespace compat-cancel") touch "$(dirname "$0")/active-namespace" ;;
+    *"delete namespace compat-cancel "*)
+        directory=$(dirname "$0")
+        test -f "$KUBECONFIG" && rm "$directory/active-namespace" &&
+            printf '%s\n' "$KUBECONFIG" > "$directory/deleted-with"
+        ;;
     *) echo fixture ;;
 esac'''),
                 ("helm", f"echo {module.HELM}"),
@@ -328,6 +336,8 @@ esac'''),
                 process.terminate()
                 _, stderr = process.communicate(timeout=6)
                 self.assertEqual(process.returncode, 143, stderr)
+                self.assertFalse((root / "active-namespace").exists())
+                self.assertEqual((root / "deleted-with").read_text().strip(), config)
                 self.assertFalse(Path(config).exists())
                 for child in (pid, pgid):
                     state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)],
