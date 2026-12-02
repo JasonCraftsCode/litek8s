@@ -118,6 +118,9 @@ pub struct Mutation {
     pub key: ObjectKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_rv: Option<u64>,
+    /// A second object must remain at this revision when the mutation commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precondition: Option<(ObjectKey, u64)>,
     /// The object to store (create/update), as compact JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object: Option<Box<serde_json::value::RawValue>>,
@@ -128,7 +131,7 @@ impl Mutation {
         let object = object
             .map(|o| serde_json::value::to_raw_value(&o).map_err(|e| StoreError::Unavailable(format!("unencodable object: {e}"))))
             .transpose()?;
-        Ok(Self { kind, key, expected_rv, object })
+        Ok(Self { kind, key, expected_rv, precondition: None, object })
     }
 }
 
@@ -173,6 +176,8 @@ struct Wal {
     writer: File,
     encryption: Option<Arc<Encryption>>,
     write_fenced: bool,
+    #[cfg(test)]
+    read_only_at: Option<u64>,
     records: usize,
     bytes: u64,
     /// Size right after the last compaction.
@@ -413,9 +418,13 @@ impl Store {
 
     #[cfg(test)]
     pub(super) fn make_wal_appender_read_only(&self) {
+        self.make_wal_appender_read_only_at(self.current_rv() + 1);
+    }
+
+    #[cfg(test)]
+    pub(super) fn make_wal_appender_read_only_at(&self, rv: u64) {
         let mut inner = self.inner.lock().unwrap();
-        let wal = inner.wal.as_mut().unwrap();
-        wal.writer = File::open(&wal.path).unwrap();
+        inner.wal.as_mut().unwrap().read_only_at = Some(rv);
     }
 
     pub fn current_rv(&self) -> u64 {
@@ -543,7 +552,13 @@ impl Store {
     }
 
     pub fn create(&self, key: ObjectKey, object: Value) -> Result<Value, StoreError> {
-        self.mutate(MutationKind::Create, key, Some(object), None)
+        self.create_checked(key, object, None)
+    }
+
+    pub(crate) fn create_checked(
+        &self, key: ObjectKey, object: Value, precondition: Option<(ObjectKey, u64)>,
+    ) -> Result<Value, StoreError> {
+        self.mutate(MutationKind::Create, key, Some(object), None, precondition)
     }
 
     /// Replace an object. `expected_rv` is the caller's resourceVersion
@@ -554,17 +569,24 @@ impl Store {
         object: Value,
         expected_rv: Option<u64>,
     ) -> Result<Value, StoreError> {
-        self.mutate(MutationKind::Update, key, Some(object), expected_rv)
+        self.mutate(MutationKind::Update, key, Some(object), expected_rv, None)
     }
 
     pub fn delete(&self, key: &ObjectKey, expected_rv: Option<u64>) -> Result<Value, StoreError> {
-        self.mutate(MutationKind::Delete, key.clone(), None, expected_rv)
+        self.mutate(MutationKind::Delete, key.clone(), None, expected_rv, None)
     }
 
-    fn mutate(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>) -> Result<Value, StoreError> {
+    fn mutate(
+        &self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>,
+        precondition: Option<(ObjectKey, u64)>,
+    ) -> Result<Value, StoreError> {
         match self.replicator.get() {
-            Some(replicator) => replicator.replicate(Mutation::new(kind, key, object, expected_rv)?),
-            None => self.apply_local(kind, key, object, expected_rv),
+            Some(replicator) => {
+                let mut mutation = Mutation::new(kind, key, object, expected_rv)?;
+                mutation.precondition = precondition;
+                replicator.replicate(mutation)
+            }
+            None => self.apply_local(kind, key, object, expected_rv, precondition.as_ref()),
         }
     }
 
@@ -576,11 +598,19 @@ impl Store {
             Some(raw) => Some(serde_json::from_str(raw.get()).unwrap_or(Value::Null)),
             None => None,
         };
-        self.apply_local(mutation.kind, mutation.key.clone(), object, mutation.expected_rv)
+        self.apply_local(mutation.kind, mutation.key.clone(), object, mutation.expected_rv, mutation.precondition.as_ref())
     }
 
-    fn apply_local(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>) -> Result<Value, StoreError> {
+    fn apply_local(
+        &self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>,
+        precondition: Option<&(ObjectKey, u64)>,
+    ) -> Result<Value, StoreError> {
         let mut inner = self.inner.lock().unwrap();
+        if let Some((other, rv)) = precondition
+            && inner.objects.get(other).map(|stored| stored.rv) != Some(*rv)
+        {
+            return Err(StoreError::Conflict);
+        }
         let result = match kind {
             MutationKind::Create => {
                 if inner.objects.contains_key(&key) {
@@ -930,6 +960,8 @@ fn write_compacted(
         writer,
         encryption,
         write_fenced: false,
+        #[cfg(test)]
+        read_only_at: None,
         records: objects.len(),
         bytes,
         base_bytes: bytes,
@@ -1004,6 +1036,10 @@ impl Wal {
                 StoreError::Unavailable(format!("failed to encode WAL record: {error}"))
             })?;
         line.push(b'\n');
+        #[cfg(test)]
+        if self.read_only_at == Some(rv) {
+            self.writer = File::open(&self.path).unwrap();
+        }
         if let Err(error) = self.writer.write_all(&line) {
             // A partial write can leave an unterminated tail. Keep it at EOF
             // so startup can safely discard it before accepting new writes.

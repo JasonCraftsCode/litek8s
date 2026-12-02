@@ -540,6 +540,14 @@ impl Backend {
         let key = self.keys.object(&mutation.key);
         let fence = value(&self.keys.writer, self.token.clone());
         let before = store.current_rv();
+        let other = if let Some((key, rv)) = &mutation.precondition {
+            if store.resource_version_of(key) != Some(*rv) {
+                return Err(StoreError::Conflict);
+            }
+            Some(modification(&self.keys.object(key), self.etcd_rv(*rv).map_err(unavailable)?))
+        } else {
+            None
+        };
         let current = store.get(&mutation.key);
         let (precondition, op, mut object) = match mutation.kind {
             MutationKind::Create => {
@@ -585,12 +593,16 @@ impl Backend {
         if mutation.kind != MutationKind::Delete {
             ops.push(put(&self.keys.receipt, nonce.clone(), 0));
         }
-        let committed = match self.client.txn(vec![fence, precondition], ops).await {
+        let mut compares = vec![fence, precondition];
+        compares.extend(other);
+        let committed = match self.client.txn(compares, ops).await {
             Ok(result) => {
                 let revision = self.revision(result.header).map_err(unavailable)?;
                 if !result.succeeded {
                     self.barrier(None).await.map_err(unavailable)?;
-                    return Err(if mutation.kind == MutationKind::Create {
+                    return Err(if mutation.kind == MutationKind::Create
+                        && (mutation.precondition.is_none() || store.resource_version_of(&mutation.key).is_some())
+                    {
                         StoreError::AlreadyExists
                     } else {
                         StoreError::Conflict

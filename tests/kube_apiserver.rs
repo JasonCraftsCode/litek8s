@@ -334,7 +334,11 @@ async fn watch_from_an_expired_resource_version_ends_with_an_error_event() -> Re
 
 #[tokio::test]
 async fn crds_serve_custom_resources() -> Result<()> {
-    let addr = start().await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let state = Arc::new(ApiState::open(None, addr.clone(), false)?);
+    tokio::spawn(litek8s::kube::controllers::run(state.clone()));
+    tokio::spawn(serve_listener(state, listener));
     let crd = json!({
         "apiVersion": "apiextensions.k8s.io/v1",
         "kind": "CustomResourceDefinition",
@@ -360,9 +364,40 @@ async fn crds_serve_custom_resources() -> Result<()> {
     let (code, _) = call(&addr, "PATCH", &format!("{path}/w"), "application/strategic-merge-patch+json", "{}").await?;
     assert_eq!(code, 415, "strategic merge patch is rejected for custom resources");
 
-    call(&addr, "DELETE", "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.example.dev", "application/json", "").await?;
-    let (code, _) = get(&addr, &format!("{path}/w")).await?;
-    assert_eq!(code, 404);
+    let instance = format!("{path}/w");
+    let patch_type = "application/merge-patch+json";
+    assert_eq!(call(&addr, "PATCH", &instance, patch_type, r#"{"metadata":{"finalizers":["example.dev/hold"]}}"#).await?.0, 200);
+    let definition = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.example.dev";
+    let (code, pending) = call(&addr, "DELETE", definition, "application/json", "").await?;
+    assert_eq!(code, 200, "{pending}");
+    assert!(pending["metadata"]["deletionTimestamp"].is_string());
+    assert_eq!(pending["metadata"]["finalizers"], json!(["customresourcecleanup.apiextensions.k8s.io"]));
+    assert_eq!(post(&addr, path, json!({"metadata":{"name":"late"}})).await?.0, 405);
+    assert_eq!(call(&addr, "PATCH", &format!("{path}/late?fieldManager=test"), "application/apply-patch+yaml",
+        r#"{"apiVersion":"example.dev/v1","kind":"Widget","metadata":{"name":"late"}}"#).await?.0, 405);
+    let (code, _) = call(&addr, "PATCH", definition, patch_type, r#"{"metadata":{"finalizers":[]}}"#).await?;
+    assert_eq!(code, 409);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (code, child) = get(&addr, &instance).await?;
+            assert_eq!(code, 200, "{child}");
+            if child["metadata"]["deletionTimestamp"].is_string() {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await??;
+    assert_eq!(get(&addr, definition).await?.0, 200);
+    assert_eq!(call(&addr, "PATCH", &instance, patch_type, r#"{"metadata":{"finalizers":[]}}"#).await?.0, 200);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if get(&addr, definition).await?.0 == 404 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await??;
+    assert_eq!(get(&addr, &instance).await?.0, 404);
     Ok(())
 }
 

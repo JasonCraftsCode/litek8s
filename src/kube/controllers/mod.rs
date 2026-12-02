@@ -34,7 +34,7 @@ use serde_json::Value;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::Instant;
 
-use super::server::ApiState;
+use super::server::{ApiState, CRD_GROUP, CRD_RESOURCE};
 use super::store::{EventType, WatchEvent};
 
 pub use node_lifecycle::NodeLifecycle;
@@ -56,6 +56,8 @@ pub(crate) enum Kind {
     Service,
     /// Per-namespace bootstrap objects (`kube-root-ca.crt`).
     Namespace,
+    /// Clean up the instances of a terminating CRD.
+    CrdCleanup,
     /// Reclaim the volume of a deleted claim.
     VolumeClaim,
     CsiClaim,
@@ -259,6 +261,7 @@ impl Manager {
             ("batch", "jobs", Kind::Job),
             ("batch", "cronjobs", Kind::CronJob),
             ("", "services", Kind::Service),
+            (CRD_GROUP, CRD_RESOURCE, Kind::CrdCleanup),
             ("", "resourcequotas", Kind::Quota),
             ("policy", "poddisruptionbudgets", Kind::Pdb),
         ] {
@@ -368,6 +371,9 @@ impl Manager {
             }
         }
         match (key.group.as_str(), key.resource.as_str()) {
+            (CRD_GROUP, CRD_RESOURCE) if event.event != EventType::Deleted && util::is_deleting(obj) => {
+                self.enqueue(Kind::CrdCleanup, "", name);
+            }
             ("apps", "deployments") => {
                 self.enqueue(Kind::Deployment, ns, name);
                 if self.api.integrations().enable_rollout_policy && rollout::policy_name(obj).is_some() {
@@ -618,6 +624,7 @@ impl Manager {
                     })
                 }) => csi::reconcile_namespace(&api, name),
             Kind::Namespace => misc::reconcile_namespace(&api, name),
+            Kind::CrdCleanup => api.reconcile_crd_cleanup(name),
             Kind::VolumeClaim => misc::reclaim_volumes(&api, ns, name),
             Kind::CsiClaim => csi::reconcile_claim(&api, ns, name),
             Kind::CsiVolume => csi::reconcile_volume(&api, name),

@@ -310,9 +310,10 @@ impl ApiState {
 
     /// Register the stored CRDs' resource types.
     pub(crate) fn register_stored_crds(&self) {
+        let _cache = self.crd_cache.lock().unwrap();
         let (crds, _) = self
             .store
-            .list("apiextensions.k8s.io", "customresourcedefinitions", None);
+            .list(CRD_GROUP, CRD_RESOURCE, None);
         let types = crds.iter().filter_map(|crd| match super::registry::crd_types(crd) {
             Ok(types) => Some(types),
             Err(error) => {
@@ -321,6 +322,22 @@ impl ApiState {
             }
         }).flatten().collect();
         self.registry.replace_custom(types);
+    }
+
+    fn sync_crd_registration(&self, crd: &Value) {
+        let name = name_of(crd);
+        let key = ObjectKey::new(CRD_GROUP, CRD_RESOURCE, "", &name);
+        let mut cache = self.crd_cache.lock().unwrap();
+        // A cleanup delete and a new create can publish side effects in a
+        // different order from the writes. Register the current definition.
+        if let Some(current) = self.store.get(&key) {
+            if let Err(error) = self.registry.register_crd(&current) {
+                eprintln!("apiserver: failed to register CRD {name}: {error:#}");
+            }
+        } else if let Ok(types) = super::registry::crd_types(crd) {
+            self.registry.unregister_crd(&types[0].group, &types[0].plural);
+        }
+        cache.remove(&name);
     }
 
     /// Re-register stored CRDs and create the objects every cluster has.
@@ -925,14 +942,8 @@ async fn follow_crds(state: Arc<ApiState>) {
         state.register_stored_crds();
         loop {
             match live.recv().await {
-                Ok(event) if event.key.group == "apiextensions.k8s.io" && event.key.resource == "customresourcedefinitions" => {
-                    if event.event == super::store::EventType::Deleted {
-                        if let Ok(types) = super::registry::crd_types(&event.object) {
-                            state.registry.unregister_crd(&types[0].group, &types[0].plural);
-                        }
-                    } else if let Err(e) = state.registry.register_crd(&event.object) {
-                        eprintln!("apiserver: failed to register CRD {}: {e:#}", name_of(&event.object));
-                    }
+                Ok(event) if event.key.group == CRD_GROUP && event.key.resource == CRD_RESOURCE => {
+                    state.sync_crd_registration(&event.object);
                 }
                 Ok(_) => {}
                 // Fell behind, or a snapshot replaced the state: resync.
@@ -2225,6 +2236,49 @@ fn has_finalizers(obj: &Value) -> bool {
         .is_some_and(|f| !f.is_empty())
 }
 
+pub(crate) const CRD_GROUP: &str = "apiextensions.k8s.io";
+pub(crate) const CRD_RESOURCE: &str = "customresourcedefinitions";
+const CRD_CLEANUP: &str = "customresourcecleanup.apiextensions.k8s.io";
+
+fn is_crd(rt: &ResourceType) -> bool {
+    !rt.custom && rt.group == CRD_GROUP && rt.plural == CRD_RESOURCE
+}
+
+fn crd_key(rt: &ResourceType) -> ObjectKey {
+    ObjectKey::new(CRD_GROUP, CRD_RESOURCE, "", &format!("{}.{}", rt.plural, rt.group))
+}
+
+fn has_crd_cleanup_finalizer(crd: &Value) -> bool {
+    meta(crd).get("finalizers").and_then(Value::as_array)
+        .is_some_and(|f| f.iter().any(|entry| entry == CRD_CLEANUP))
+}
+
+fn set_crd_termination(crd: &mut Value, status: &str, reason: &str, message: &str) {
+    use super::controllers::util;
+    let mut conditions = util::conditions_of(crd);
+    util::set_condition(&mut conditions, "Terminating", status, reason, message);
+    if let Some(condition) = conditions.iter_mut().find(|c| c["type"] == "Terminating").and_then(Value::as_object_mut) {
+        condition.remove("lastUpdateTime");
+    }
+    if !crd["status"].is_object() {
+        crd["status"] = json!({});
+    }
+    crd["status"]["conditions"] = json!(conditions);
+}
+
+fn mark_crd_for_cleanup(mut crd: Value) -> Value {
+    if !super::controllers::util::is_deleting(&crd) {
+        crd["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+    }
+    if !has_crd_cleanup_finalizer(&crd) {
+        let mut finalizers = meta(&crd).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default();
+        finalizers.push(json!(CRD_CLEANUP));
+        crd["metadata"]["finalizers"] = json!(finalizers);
+    }
+    set_crd_termination(&mut crd, "True", "InstanceDeletionPending", "CustomResourceDefinition marked for deletion; CustomResource deletion will begin soon");
+    crd
+}
+
 /// Everything but metadata and status, to decide whether `generation` moves.
 fn spec_part(obj: &Value) -> Value {
     let mut v = obj.clone();
@@ -2576,6 +2630,7 @@ impl ApiState {
     }
 
     async fn create(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
+        let precondition = self.crd_create_precondition(rt)?;
         let mut obj = parse_body(req)?;
         self.strict_fields(rt, req, &obj, false)?;
         let generated = meta(&obj).get("name").and_then(Value::as_str).unwrap_or_default().is_empty();
@@ -2611,14 +2666,7 @@ impl ApiState {
         loop {
             let name = name_of(&obj);
             let key = key_for(rt, ns, &name);
-            let committed = if let Some(backend) = &self.etcd {
-                match Mutation::new(MutationKind::Create, key, Some(obj.clone()), None) {
-                    Ok(mutation) => backend.write(mutation).await,
-                    Err(error) => Err(error),
-                }
-            } else {
-                self.store.create(key, obj.clone())
-            };
+            let committed = self.commit_http_create(key, obj.clone(), precondition.clone()).await;
             match committed {
                 Ok(stored) => {
                     self.after_write(rt, &stored);
@@ -2657,6 +2705,9 @@ impl ApiState {
             .filter(|s| !s.is_empty())
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
+        // An unconditional PUT prepared before termination may otherwise
+        // overwrite the persisted deletion timestamp and finalizer.
+        let expected = expected.or_else(|| is_crd(rt).then(|| resource_version(&old)).flatten());
         let incoming = obj.pointer("/metadata/managedFields").cloned();
         let new = self.prepare_update(rt, &old, obj, sub, name)?;
         let attrs = admission::Attributes {
@@ -2712,6 +2763,7 @@ impl ApiState {
             let Some(old) = self.store.get(&key) else {
                 if is_apply && sub.is_none() {
                     // Server-side apply creates missing objects.
+                    let precondition = self.crd_create_precondition(rt)?;
                     let (mut obj, entries) = self.apply_config(rt, None, &body, req, sub)?;
                     if name_of(&obj).is_empty() {
                         obj["metadata"]["name"] = json!(name);
@@ -2735,8 +2787,8 @@ impl ApiState {
                     }
                     let obj = self.to_storage(rt, obj).await?;
                     let stored = self
-                        .store
-                        .create(key.clone(), obj)
+                        .commit_http_create(key.clone(), obj, precondition)
+                        .await
                         .map_err(|e| ApiError::from_store(e, rt, name))?;
                     self.after_write(rt, &stored);
                     let stored = self.served_as(rt, vec![stored]).await?.remove(0);
@@ -2811,6 +2863,32 @@ impl ApiState {
         Err(ApiError::from_store(StoreError::Conflict, rt, name))
     }
 
+    async fn commit_http_create(
+        &self, key: ObjectKey, obj: Value, precondition: Option<(ObjectKey, u64)>,
+    ) -> Result<Value, StoreError> {
+        let Some(backend) = &self.etcd else { return self.store.create_checked(key, obj, precondition) };
+        let mut mutation = Mutation::new(MutationKind::Create, key, Some(obj), None)?;
+        mutation.precondition = precondition;
+        backend.write(mutation).await
+    }
+
+    fn crd_create_precondition(&self, rt: &ResourceType) -> Result<Option<(ObjectKey, u64)>, ApiError> {
+        if !rt.custom {
+            return Ok(None);
+        }
+        let crd = self.crd(rt).ok_or_else(ApiError::not_found_path)?;
+        if super::controllers::util::is_deleting(&crd) {
+            return Err(ApiError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "MethodNotAllowed",
+                "create not allowed while custom resource definition is terminating",
+            ));
+        }
+        // Check this same revision at the storage commit, after admission
+        // and version conversion. Cleanup can otherwise miss a late create.
+        Ok(Some((crd_key(rt), resource_version(&crd).ok_or_else(ApiError::not_found_path)?)))
+    }
+
     async fn delete(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
         let key = key_for(rt, ns, name);
         let old = self
@@ -2838,6 +2916,7 @@ impl ApiState {
         // Admission can run while another request replaces the object.
         // Commit only against the object whose UID and contents were checked.
         let expected = expected.or(observed);
+        let dry_run = req.dry_run() || opts.get("dryRun").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
         let attrs = admission::Attributes {
             rt,
             operation: "DELETE",
@@ -2845,11 +2924,24 @@ impl ApiState {
             name,
             sub: None,
             old: Some(&old),
-            dry_run: req.dry_run(),
+            dry_run,
             user: req.user.as_ref(),
         };
         admission::admit(self, &attrs, old.clone()).await?;
-        if req.dry_run() || opts.get("dryRun").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        if is_crd(rt) && !super::controllers::util::is_deleting(&old) {
+            let stored = if dry_run {
+                mark_crd_for_cleanup(old)
+            } else {
+                self.delete_object(rt, &key, old, expected).map_err(|e| ApiError::from_store(e, rt, name))?
+            };
+            let status = if opts.get("orphanDependents").and_then(Value::as_bool) == Some(false) {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            return Ok(json_response(status, &stored));
+        }
+        if dry_run {
             return Ok(json_response(StatusCode::OK, &old));
         }
         let policy = opts.get("propagationPolicy").and_then(Value::as_str).or(req.q("propagationPolicy"));
@@ -2943,6 +3035,11 @@ impl ApiState {
         if rt.group.is_empty() && rt.plural == "namespaces" {
             return self.delete_namespace(key, old, expected);
         }
+        if is_crd(rt) && (!super::controllers::util::is_deleting(&old)
+            || (!has_crd_cleanup_finalizer(&old) && self.crd_has_instances(&old)?))
+        {
+            return self.store.update(key.clone(), mark_crd_for_cleanup(old), expected);
+        }
         if has_finalizers(&old) {
             if meta(&old).contains_key("deletionTimestamp") {
                 return Ok(old);
@@ -2953,7 +3050,7 @@ impl ApiState {
             return self.store.update(key.clone(), marked, expected);
         }
         let gone = self.store.delete(key, expected)?;
-        self.after_delete(rt, &gone);
+        self.after_delete(rt, &gone)?;
         Ok(gone)
     }
 
@@ -3007,6 +3104,62 @@ impl ApiState {
         self.delete_namespace(&key, namespace, expected)
             .map_err(|error| ApiError::from_store(error, &self.builtin("", "namespaces"), &name))?;
         Ok(self.store.resource_version_of(&key).is_some())
+    }
+
+    fn crd_instance_type(&self, crd: &Value) -> Result<Option<ResourceType>, StoreError> {
+        let types = super::registry::crd_types(crd)
+            .map_err(|e| StoreError::Unavailable(format!("invalid stored CRD {}: {e}", name_of(crd))))?;
+        let rt = types.into_iter().next().unwrap();
+        // An overlapping built-in shares these storage keys.
+        Ok((!self.registry.find_plural(&rt.group, &rt.plural).is_some_and(|r| !r.custom && !r.aggregated))
+            .then_some(rt))
+    }
+
+    fn crd_has_instances(&self, crd: &Value) -> Result<bool, StoreError> {
+        Ok(self.crd_instance_type(crd)?
+            .is_some_and(|rt| !self.store.keys_of_resource(&rt.group, &rt.plural).is_empty()))
+    }
+
+    pub(crate) fn reconcile_crd_cleanup(&self, name: &str) -> Result<super::controllers::Requeue, ApiError> {
+        let rt = self.builtin(CRD_GROUP, CRD_RESOURCE);
+        let key = ObjectKey::new(CRD_GROUP, CRD_RESOURCE, "", name);
+        let Some(mut crd) = self.store.get(&key) else { return Ok(None) };
+        if !super::controllers::util::is_deleting(&crd) {
+            return Ok(None);
+        }
+        let api_error = |e| ApiError::from_store(e, &rt, name);
+        let expected = resource_version(&crd);
+        if !has_crd_cleanup_finalizer(&crd) {
+            // A CRD already terminating on upgrade may only have a
+            // foreground or user finalizer.
+            if self.crd_has_instances(&crd).map_err(api_error)? {
+                self.store.update(key, mark_crd_for_cleanup(crd), expected).map_err(api_error)?;
+            }
+            return Ok(None);
+        }
+        let instances = self.crd_instance_type(&crd).map_err(api_error)?;
+        if let Some(instance) = &instances {
+            for child in self.store.keys_of_resource(&instance.group, &instance.plural) {
+                let Some(old) = self.store.get(&child) else { continue };
+                match self.delete_object(instance, &child, old, None) {
+                    Ok(_) | Err(StoreError::NotFound) => {}
+                    Err(error) => return Err(ApiError::from_store(error, instance, &child.name)),
+                }
+            }
+            if !self.store.keys_of_resource(&instance.group, &instance.plural).is_empty() {
+                set_crd_termination(&mut crd, "True", "InstanceDeletionInProgress", "CustomResource deletion is in progress");
+                self.commit_update(&rt, key, crd, expected).map_err(api_error)?;
+                return Ok(Some(Duration::from_secs(1)));
+            }
+        }
+        if instances.is_some() {
+            set_crd_termination(&mut crd, "False", "InstanceDeletionCompleted", "removed all instances");
+        } else {
+            set_crd_termination(&mut crd, "False", "OverlappingBuiltInResource", "instances overlap with built-in resources in storage");
+        }
+        crd["metadata"]["finalizers"].as_array_mut().unwrap().retain(|f| f != CRD_CLEANUP);
+        self.commit_update(&rt, key, crd, expected).map_err(api_error)?;
+        Ok(None)
     }
 
     /// A running pod is not removed right away: it gets a deletionTimestamp
@@ -3066,7 +3219,10 @@ impl ApiState {
                 pod["metadata"]["finalizers"].as_array_mut().unwrap().retain(|f| f != csi::POD_PROTECTION);
                 self.commit_update(&rt, key.clone(), pod, expected)
             } else if deleting && !has_finalizers(&pod) {
-                self.store.delete(&key, expected).inspect(|gone| self.after_delete(&rt, gone))
+                self.store.delete(&key, expected).and_then(|gone| {
+                    self.after_delete(&rt, &gone)?;
+                    Ok(gone)
+                })
             } else {
                 return;
             };
@@ -3101,10 +3257,10 @@ impl ApiState {
         new: Value,
         expected: Option<u64>,
     ) -> Result<Value, StoreError> {
-        match self.update_action(&key, &new, expected) {
+        match self.update_action(&key, &new, expected)? {
             UpdateAction::Delete => {
                 let gone = self.store.delete(&key, expected)?;
-                self.after_delete(rt, &gone);
+                self.after_delete(rt, &gone)?;
                 Ok(gone)
             }
             UpdateAction::Write => {
@@ -3120,36 +3276,46 @@ impl ApiState {
     /// controller API uses the same mutation and watches its commit too.
     async fn commit_http_update(&self, rt: &ResourceType, key: ObjectKey, new: Value, expected: Option<u64>) -> Result<Value, StoreError> {
         let Some(backend) = &self.etcd else { return self.commit_update(rt, key, new, expected) };
-        let (kind, object) = match self.update_action(&key, &new, expected) {
+        let (kind, object) = match self.update_action(&key, &new, expected)? {
             UpdateAction::Delete => (MutationKind::Delete, None),
             UpdateAction::Write => (MutationKind::Update, Some(new)),
             UpdateAction::Unchanged(current) => return Ok(current),
         };
         let stored = backend.write(Mutation::new(kind, key, object, expected)?).await?;
         if kind == MutationKind::Delete {
-            self.after_delete(rt, &stored);
+            self.after_delete(rt, &stored)?;
         } else {
             self.after_write(rt, &stored);
         }
         Ok(stored)
     }
 
-    fn update_action(&self, key: &ObjectKey, new: &Value, expected: Option<u64>) -> UpdateAction {
-        // Only the namespace deleter checks for remaining contents.
+    fn update_action(&self, key: &ObjectKey, new: &Value, expected: Option<u64>) -> Result<UpdateAction, StoreError> {
+        // The cleanup finalizer can only disappear once the type is empty.
+        if key.group == CRD_GROUP && key.resource == CRD_RESOURCE
+            && let Some(current) = self.store.get(key)
+            && (meta(&current).get("deletionTimestamp") != meta(new).get("deletionTimestamp")
+                || (super::controllers::util::is_deleting(&current)
+                    && !has_crd_cleanup_finalizer(new)
+                    && self.crd_has_instances(&current)?))
+        {
+            return Err(StoreError::Conflict);
+        }
+        // Only the namespace deleter can finalize a namespace.
         if !(key.group.is_empty() && key.resource == "namespaces")
             && meta(new).contains_key("deletionTimestamp") && !has_finalizers(new)
         {
-            return UpdateAction::Delete;
+            return Ok(UpdateAction::Delete);
         }
         // A write that changes nothing is not a write: no new
         // resourceVersion, no watch event (watchers would react to it).
         if let Some(current) = self.store.get(key) {
             let expected_ok = expected.is_none_or(|rv| resource_version(&current) == Some(rv));
             if expected_ok && same_content(&current, new) {
-                return UpdateAction::Unchanged(current);
+                return Ok(UpdateAction::Unchanged(current));
             }
         }
-        UpdateAction::Write
+        Ok(UpdateAction::Write)
     }
 
     fn scale(
@@ -3756,7 +3922,7 @@ impl ApiState {
             return None;
         }
         let name = format!("{}.{}", rt.plural, rt.group);
-        let key = ObjectKey::new("apiextensions.k8s.io", "customresourcedefinitions", "", &name);
+        let key = crd_key(rt);
         let Some(rv) = self.store.resource_version_of(&key) else {
             self.crd_cache.lock().unwrap().remove(&name);
             return None;
@@ -4394,11 +4560,7 @@ impl ApiState {
             self.rbac.invalidate();
         }
         match (rt.group.as_str(), rt.plural.as_str()) {
-            ("apiextensions.k8s.io", "customresourcedefinitions") => {
-                if let Err(error) = self.registry.register_crd(stored) {
-                    eprintln!("apiserver: failed to register CRD {}: {error:#}", name_of(stored));
-                }
-            }
+            (CRD_GROUP, CRD_RESOURCE) if is_crd(rt) => self.sync_crd_registration(stored),
             ("", "namespaces") => {
                 let _ = self.ensure_default_service_account(&name_of(stored));
             }
@@ -4433,24 +4595,22 @@ impl ApiState {
         }
     }
 
-    fn after_delete(&self, rt: &ResourceType, gone: &Value) {
+    fn after_delete(&self, rt: &ResourceType, gone: &Value) -> Result<(), StoreError> {
         if rt.group == super::rbac::GROUP {
             self.rbac.invalidate();
         }
         if rt.plural == "events" && (rt.group.is_empty() || rt.group == "events.k8s.io") {
             let other = if rt.group.is_empty() { "events.k8s.io" } else { "" };
             let ns = meta(gone).get("namespace").and_then(Value::as_str).unwrap_or_default();
-            let _ = self.store.delete(&ObjectKey::new(other, "events", ns, &name_of(gone)), None);
-        }
-        if rt.group == "apiextensions.k8s.io" && rt.plural == "customresourcedefinitions" {
-            if let Ok(types) = super::registry::crd_types(gone) {
-                let (group, plural) = (types[0].group.clone(), types[0].plural.clone());
-                self.registry.unregister_crd(&group, &plural);
-                for key in self.store.keys_of_resource(&group, &plural) {
-                    let _ = self.store.delete(&key, None);
-                }
+            match self.store.delete(&ObjectKey::new(other, "events", ns, &name_of(gone)), None) {
+                Ok(_) | Err(StoreError::NotFound) => {}
+                Err(error) => return Err(error),
             }
         }
+        if is_crd(rt) {
+            self.sync_crd_registration(gone);
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -4974,6 +5134,7 @@ impl ApiState {
     /// Create an object; `metadata.generateName` is honoured.
     pub(crate) fn create_object(&self, group: &str, plural: &str, ns: Option<&str>, mut obj: Value) -> Result<Value, ApiError> {
         let rt = self.internal_rt(group, plural)?;
+        let precondition = self.crd_create_precondition(&rt)?;
         let generated = name_of(&obj).is_empty();
         self.prepare_create(&rt, ns, &mut obj, true)?;
         let name = name_of(&obj);
@@ -4988,7 +5149,7 @@ impl ApiState {
         self.track_fields_as(&rt, None, &mut obj, None, CONTROLLER_MANAGER, None);
         for _ in 0..5 {
             let name = name_of(&obj);
-            match self.store.create(key_for(&rt, ns, &name), obj.clone()) {
+            match self.store.create_checked(key_for(&rt, ns, &name), obj.clone(), precondition.clone()) {
                 Ok(stored) => {
                     self.after_write(&rt, &stored);
                     return Ok(stored);
@@ -5024,7 +5185,7 @@ impl ApiState {
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, &name))?;
         let old = if super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
-        let expected = resource_version(&obj);
+        let expected = resource_version(&obj).or_else(|| is_crd(&rt).then(|| resource_version(&old)).flatten());
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
         let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
@@ -5295,6 +5456,107 @@ fn scale_of(obj: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn crd_wal_cleanup_resumes_after_a_child_append_fails() -> anyhow::Result<()> {
+        use crate::kube::controllers::{self, util};
+
+        let dir = tempfile::tempdir()?;
+        let open = || ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false);
+        let definition = json!({
+            "metadata": {"name": "widgets.example.dev"},
+            "spec": {
+                "group": "example.dev", "scope": "Namespaced",
+                "names": {"plural": "widgets", "kind": "Widget"},
+                "versions": [{"name": "v1", "served": true, "storage": true}],
+            },
+        });
+        let name = "widgets.example.dev";
+        let child = ObjectKey::new("example.dev", "widgets", "kube-system", "retained");
+        let removed = ObjectKey::new("example.dev", "widgets", "default", "removed");
+        let pending_create;
+        let retained;
+        let marked;
+        {
+            let api = open()?;
+            api.create_object(CRD_GROUP, CRD_RESOURCE, None, definition.clone())?;
+            let resource = api.resource(&child.group, &child.resource).unwrap();
+            pending_create = api.crd_create_precondition(&resource)?;
+            api.create_object(&removed.group, &removed.resource, Some(&removed.namespace),
+                json!({"metadata":{"name":removed.name}}))?;
+            retained = api.create_object(&child.group, &child.resource, Some(&child.namespace),
+                json!({"metadata":{"name":child.name}}))?;
+
+            marked = api.delete_named(CRD_GROUP, CRD_RESOURCE, "", name)?;
+            assert!(has_crd_cleanup_finalizer(&marked));
+            assert!(util::is_deleting(&marked));
+            assert_eq!(util::condition(&marked, "Terminating").unwrap()["reason"], "InstanceDeletionPending");
+            let late = ObjectKey::new("example.dev", "widgets", "default", "late");
+            assert_eq!(api.store.create_checked(late, json!({"metadata":{"name":"late"}}), pending_create.clone()), Err(StoreError::Conflict));
+
+            let mark_rv = resource_version(&marked).unwrap();
+            api.store.make_wal_appender_read_only_at(mark_rv + 2);
+            let failure = api.reconcile_crd_cleanup(name).unwrap_err();
+            assert_eq!(failure.code, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(failure.details.unwrap()["name"], child.name);
+            assert!(!api.storage_ready());
+            assert_eq!(api.store.current_rv(), mark_rv + 1);
+            assert!(api.store.get(&removed).is_none());
+            assert_eq!(api.store.get(&child), Some(retained.clone()));
+            assert_eq!(api.delete_named(CRD_GROUP, CRD_RESOURCE, "", name)?, marked);
+        }
+
+        let previous = {
+            let api = Arc::new(open()?);
+            assert_eq!(api.get_object(CRD_GROUP, CRD_RESOURCE, "", name), Some(marked));
+            assert!(api.resource(&child.group, &child.resource).is_some());
+            assert!(api.store.get(&removed).is_none());
+            assert_eq!(api.store.get(&child), Some(retained));
+            let controllers = tokio::spawn(controllers::run(api.clone()));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while api.get_object(CRD_GROUP, CRD_RESOURCE, "", name).is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await?;
+            controllers.abort();
+            let _ = controllers.await;
+            assert!(api.store.get(&child).is_none());
+            Arc::downgrade(&api)
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while previous.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        }).await.context("the restarted API server did not release the WAL")?;
+        let api = open()?;
+        assert!(api.get_object(CRD_GROUP, CRD_RESOURCE, "", name).is_none());
+        api.create_object(CRD_GROUP, CRD_RESOURCE, None, definition)?;
+        assert_eq!(api.store.create_checked(child, json!({"metadata":{"name":"retained"}}),
+            pending_create), Err(StoreError::Conflict));
+        assert!(api.store.keys_of_resource("example.dev", "widgets").is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn event_delete_reports_a_failed_mirror_wal_append() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let api = ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false)?;
+        for name in ["single", "mirrored"] {
+            api.create_object("", "events", Some("default"), json!({"metadata":{"name":name}}))?;
+        }
+        let other_key = |name| ObjectKey::new("events.k8s.io", "events", "default", name);
+        api.store.delete(&other_key("single"), None).unwrap();
+        api.delete_named("", "events", "default", "single")?;
+
+        api.store.make_wal_appender_read_only_at(api.store.current_rv() + 2);
+        let error = api.delete_named("", "events", "default", "mirrored").unwrap_err();
+        assert_eq!(error.code, StatusCode::GATEWAY_TIMEOUT);
+        assert!(error.message.contains("failed to append to WAL"));
+        assert!(api.get_object("", "events", "default", "mirrored").is_none());
+        assert!(api.store.get(&other_key("mirrored")).is_some());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn wal_append_failure_rejects_collection_deletes_and_readiness() -> anyhow::Result<()> {
