@@ -121,6 +121,19 @@ device() {
     printf '%s\n' "$path"
 }
 container_id() { kn get pod "$1" -o json | jq -er '.status.containerStatuses[0].containerID'; }
+registrations() {
+    kn logs sample | awk '/Device Plugin registered with the Kubelet/ { count++ } END { print count+0 }'
+}
+wait_reregistered() {
+    local previous=$1 count end=$((SECONDS + 120))
+    # Node status can still show the previous inventory after kubelet restarts.
+    while (( SECONDS < end )); do
+        if count=$(registrations) && (( count > previous )); then return; fi
+        sleep 1
+    done
+    echo "timed out waiting for the sample plugin to register with the restarted agent" >&2
+    return 1
+}
 
 start=$SECONDS
 plugin
@@ -143,8 +156,11 @@ kn get pod third -o json | jq -e --arg resource "$RESOURCE" '
         and (.message | contains("Insufficient " + $resource)))
 ' >/dev/null
 
+before_restart=$(registrations)
+test "$before_restart" -gt 0
 start=$SECONDS
 "$@"
+wait_reregistered "$before_restart"
 resources 2 2
 wait_ready first
 wait_ready second

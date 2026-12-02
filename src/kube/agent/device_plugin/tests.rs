@@ -276,6 +276,97 @@ async fn device_plugin_registers_qualified_resources_and_preserves_socket_owners
 }
 
 #[tokio::test]
+async fn device_plugin_accepts_go_unix_socket_authority() -> Result<()> {
+    use futures_util::StreamExt;
+    use h2::frame::{BytesStr, Data, Frame as H2, Headers, Pseudo, Settings, StreamId};
+    use std::future::poll_fn;
+    use tokio::io::AsyncWriteExt;
+
+    let fixture = Fixture::new();
+    let registration = fixture.start().await;
+    let _plugin = TestPlugin::start(&fixture.dir, "sample.sock");
+    let socket = fixture.dir.join("kubelet.sock");
+    let authority = socket.to_string_lossy().replace('/', "%2F");
+    let mut stream = tokio::net::UnixStream::connect(&socket).await?;
+    stream
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await?;
+    let mut codec = h2::Codec::<_, Bytes>::new(stream);
+    poll_fn(|cx| codec.poll_ready(cx)).await?;
+    codec.buffer(H2::Settings(Settings::default()))?;
+    poll_fn(|cx| codec.flush(cx)).await?;
+
+    for (id, authority, allowed) in [
+        (1, authority.as_str(), true),
+        (3, authority.as_str(), true),
+        (5, "%2Ftmp%2Fother%2Fkubelet.sock", false),
+    ] {
+        let id = StreamId::from(id);
+        let mut pseudo = Pseudo::request(
+            hyper::Method::POST,
+            format!("http://localhost{REGISTER}").parse()?,
+            None,
+        );
+        pseudo.set_authority(BytesStr::try_from(Bytes::copy_from_slice(
+            authority.as_bytes(),
+        ))?);
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("content-type", "application/grpc".parse()?);
+        headers.insert("te", "trailers".parse()?);
+        let body = frame(api::RegisterRequest {
+            version: "v1beta1".into(),
+            endpoint: "sample.sock".into(),
+            resource_name: RESOURCE.into(),
+            options: None,
+        })
+        .into_data()
+        .expect("registration data frame");
+        let mut data = Data::new(id, body);
+        data.set_end_stream(true);
+        for outbound in [
+            H2::Headers(Headers::new(id, pseudo, headers)),
+            H2::Data(data),
+        ] {
+            poll_fn(|cx| codec.poll_ready(cx)).await?;
+            codec.buffer(outbound)?;
+        }
+        poll_fn(|cx| codec.flush(cx)).await?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let inbound = codec
+                    .next()
+                    .await
+                    .context("closed registration connection")?
+                    .map_err(|error| anyhow::anyhow!("decode registration response: {error:?}"))?;
+                match inbound {
+                    H2::Headers(headers)
+                        if headers.stream_id() == id && headers.is_end_stream() =>
+                    {
+                        assert!(allowed, "unexpected authority passed validation");
+                        assert_eq!(headers.fields().get("grpc-status").unwrap(), "0");
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    H2::Settings(settings) if !settings.is_ack() => {
+                        poll_fn(|cx| codec.poll_ready(cx)).await?;
+                        codec.buffer(H2::Settings(Settings::ack()))?;
+                        poll_fn(|cx| codec.flush(cx)).await?;
+                    }
+                    H2::Reset(reset) if reset.stream_id() == id => {
+                        assert!(!allowed, "registration stream reset: {:?}", reset.reason());
+                        assert_eq!(reset.reason(), h2::Reason::PROTOCOL_ERROR);
+                        return Ok(());
+                    }
+                    _ => (),
+                }
+            }
+        })
+        .await??;
+    }
+    wait_resources(&registration, 2, 2).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn device_plugin_health_excludes_unhealthy_devices_and_teardown_releases_ids() {
     let f = Fixture::new();
     let reg = f.start().await;

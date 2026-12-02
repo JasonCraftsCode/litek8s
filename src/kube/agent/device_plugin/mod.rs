@@ -2,6 +2,7 @@
 //! owns container assignments, including the plugin's runtime edits.
 
 mod registration;
+mod registration_io;
 #[cfg(test)]
 mod tests;
 
