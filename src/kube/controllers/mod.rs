@@ -22,7 +22,7 @@ mod misc;
 mod node_lifecycle;
 mod replicaset;
 pub(crate) mod rollout;
-mod scheduler;
+pub(crate) mod scheduler;
 mod statefulset;
 pub(crate) mod util;
 
@@ -477,15 +477,17 @@ impl Manager {
                 }
                 self.retry_unschedulable();
             }
-            ("", "persistentvolumes") if self.api.integrations().enable_csi => {
-                self.enqueue(Kind::CsiVolume, "", name);
-                let claim = util::s(obj, "/spec/claimRef/name");
-                if claim.is_empty() && !csi::driver(obj).is_empty() {
-                    for key in self.api.store().keys_of_resource("", "persistentvolumeclaims") {
-                        self.enqueue(Kind::CsiClaim, &key.namespace, &key.name);
+            ("", "persistentvolumes") => {
+                if self.api.integrations().enable_csi {
+                    self.enqueue(Kind::CsiVolume, "", name);
+                    let claim = util::s(obj, "/spec/claimRef/name");
+                    if claim.is_empty() && !csi::driver(obj).is_empty() {
+                        for key in self.api.store().keys_of_resource("", "persistentvolumeclaims") {
+                            self.enqueue(Kind::CsiClaim, &key.namespace, &key.name);
+                        }
+                    } else if !claim.is_empty() {
+                        self.enqueue(Kind::CsiClaim, util::s(obj, "/spec/claimRef/namespace"), claim);
                     }
-                } else if !claim.is_empty() {
-                    self.enqueue(Kind::CsiClaim, util::s(obj, "/spec/claimRef/namespace"), claim);
                 }
                 self.retry_unschedulable();
             }

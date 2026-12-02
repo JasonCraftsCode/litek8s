@@ -44,6 +44,20 @@ pub(crate) fn is_deleting(obj: &Value) -> bool {
     obj.pointer("/metadata/deletionTimestamp").is_some_and(|v| !v.is_null())
 }
 
+/// A volume name or a reservation alone does not complete a binding.
+pub(crate) fn claim_bound_to_volume(claim: &Value, pv: &Value) -> bool {
+    let volume = s(claim, "/spec/volumeName");
+    let uid = s(claim, "/metadata/uid");
+    !volume.is_empty()
+        && volume == s(pv, "/metadata/name")
+        && s(claim, "/status/phase") == "Bound"
+        && claim.pointer("/metadata/annotations/pv.kubernetes.io~1bind-completed").and_then(Value::as_str).is_some()
+        && !uid.is_empty()
+        && uid == s(pv, "/spec/claimRef/uid")
+        && s(claim, "/metadata/namespace") == s(pv, "/spec/claimRef/namespace")
+        && s(claim, "/metadata/name") == s(pv, "/spec/claimRef/name")
+}
+
 /// The `controller: true` owner reference, as (kind, name).
 pub(crate) fn controller_of(obj: &Value) -> Option<(String, String)> {
     obj.pointer("/metadata/ownerReferences")?

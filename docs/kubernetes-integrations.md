@@ -185,10 +185,10 @@ server. Keep the node's CSI journal through restarts.
    cluster, set the flag on every server so it follows leadership.
 4. Recreate a consumer of an existing local claim and verify its data.
    Then make a claim with `storageClassName` omitted and verify that its
-   bound PV has the expected `spec.csi.driver`. New claims that still
-   explicitly request `local-path` need a compatible existing PV while
-   local provisioning is disabled. An explicit `storageClassName: ""`
-   requests a classless PV.
+   bound PV has the expected `spec.csi.driver`. While local provisioning is
+   disabled, the built-in controller leaves new `local-path` claims pending.
+   A named PV becomes usable after the binding completes.
+   An explicit `storageClassName: ""` requests a classless PV.
 
 Keep the old StorageClass, PVs, PVCs and node data. The switch affects
 default selection for claims created after the annotation change.

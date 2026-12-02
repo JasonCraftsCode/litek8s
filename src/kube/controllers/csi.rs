@@ -135,9 +135,11 @@ pub(crate) fn pod_protected(pod: &Value) -> bool {
 }
 
 pub(crate) fn uses_volume(pod: &Value, claim: &str) -> bool {
-    !s(pod, "/spec/nodeName").is_empty()
-        && (util::is_active(pod) || pod_protected(pod))
-        && claims(pod).any(|name| name == claim)
+    (util::is_active(pod) || pod_protected(pod)) && assigned_consumer(pod, claim)
+}
+
+fn assigned_consumer(pod: &Value, claim: &str) -> bool {
+    !s(pod, "/spec/nodeName").is_empty() && claims(pod).any(|name| name == claim)
 }
 
 pub(crate) fn read_write_once_pod(volume: &Value) -> bool {
@@ -156,6 +158,10 @@ pub(crate) fn exclusive_consumer(volume: &Value) -> &str {
 
 pub(crate) fn driver(pv: &Value) -> &str {
     s(pv, "/spec/csi/driver")
+}
+
+pub(crate) fn has_csi_source(pv: &Value) -> bool {
+    pv.pointer("/spec/csi").is_some_and(Value::is_object)
 }
 
 pub(crate) fn driver_on_node(api: &ApiState, node: &str, driver: &str) -> bool {
@@ -196,12 +202,8 @@ pub(crate) fn class(api: &ApiState, claim: &Value) -> Option<Value> {
 }
 
 pub(crate) fn external_class(class: &Value) -> bool {
-    external_provisioner(s(class, "/provisioner"))
-}
-
-fn external_provisioner(provisioner: &str) -> bool {
     !matches!(
-        provisioner,
+        s(class, "/provisioner"),
         "" | "kubernetes.io/no-provisioner" | super::misc::LOCAL_PROVISIONER
     )
 }
@@ -364,40 +366,21 @@ pub(crate) fn reconcile_claim(
     let Some(mut claim) = api.get_object("", "persistentvolumeclaims", ns, name) else {
         return Ok(None);
     };
-    let class = class(api, &claim);
-    let external = class.as_ref().is_some_and(external_class);
-    let volume = api.get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName"));
-    let non_csi = volume.as_ref().is_some_and(|pv| driver(pv).is_empty());
-    // A named PV determines ownership. Still release PVC protection left
-    // by external provisioning before the non-CSI PV was bound.
-    let deleting = util::is_deleting(&claim);
-    let external_cleanup = deleting
-        && external_provisioner(s(
-            &claim,
-            "/metadata/annotations/volume.kubernetes.io~1storage-provisioner",
-        ));
-    if non_csi && !external_cleanup {
-        return Ok(None);
-    }
-    let explicitly_csi = volume.is_some() && !non_csi;
-    if !external
-        && !explicitly_csi
-        && matching_volume(api, &claim, None).is_none()
-        && claim
-            .pointer("/metadata/finalizers")
-            .and_then(Value::as_array)
-            .is_none_or(|f| !f.iter().any(|v| v == CLAIM_PROTECTION))
-    {
-        return Ok(None);
-    }
-    if deleting {
-        let used = api
-            .store()
-            .list("", "pods", Some(ns))
-            .0
-            .iter()
-            .any(|p| uses_volume(p, name));
-        if !used {
+    let protected = claim
+        .pointer("/metadata/finalizers")
+        .and_then(Value::as_array)
+        .is_some_and(|finalizers| finalizers.iter().any(|f| f == CLAIM_PROTECTION));
+    if util::is_deleting(&claim) {
+        // The finalizer can be persisted before the provisioner annotation.
+        // Keep it while an assigned Pod is still using the claim or stopping.
+        if protected
+            && !api.store().list("", "pods", Some(ns)).0.iter().any(|pod| {
+                uses_volume(pod, name)
+                    || (assigned_consumer(pod, name)
+                        && util::i(pod, "/metadata/deletionGracePeriodSeconds")
+                            .is_some_and(|grace| grace > 0))
+            })
+        {
             protect(
                 api,
                 "persistentvolumeclaims",
@@ -408,8 +391,25 @@ pub(crate) fn reconcile_claim(
         }
         return Ok(None);
     }
+
+    let volume = api.get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName"));
+    if volume
+        .as_ref()
+        .is_some_and(|pv| !has_csi_source(pv) && util::claim_bound_to_volume(&claim, pv))
+    {
+        return Ok(None);
+    }
+    let explicitly_csi = volume.as_ref().is_some_and(has_csi_source);
+    let class = class(api, &claim).filter(external_class);
+    if class.is_none()
+        && !explicitly_csi
+        && !protected
+        && matching_volume(api, &claim, None).is_none()
+    {
+        return Ok(None);
+    }
     claim = protect(api, "persistentvolumeclaims", claim, CLAIM_PROTECTION, true)?;
-    if let Some(class) = class.filter(external_class) {
+    if let Some(class) = class {
         let provisioner = s(&class, "/provisioner");
         let mut annotated = claim.clone();
         set_annotation(&mut annotated, PROVISIONER, provisioner);
@@ -584,7 +584,7 @@ mod tests {
             "persistentvolumeclaims",
             Some("default"),
             json!({
-                "metadata": {"name": "local-data", "finalizers": [CLAIM_PROTECTION]},
+                "metadata": {"name": "local-data", "annotations": {"pv.kubernetes.io/bind-completed": "yes"}},
                 "spec": {
                     "storageClassName": "external", "volumeName": "local-disk",
                     "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}
@@ -599,6 +599,25 @@ mod tests {
                 "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"]
             }
         }))?;
+        let get_claim = || api.get_object("", "persistentvolumeclaims", "default", "local-data");
+        reconcile_claim(&api, "default", "local-data")?;
+        let mut pending = get_claim().unwrap();
+        assert_ne!(s(&pending, "/status/phase"), "Bound");
+        assert_eq!(
+            s(
+                &pending,
+                "/metadata/annotations/volume.kubernetes.io~1storage-provisioner"
+            ),
+            "test.csi"
+        );
+
+        // A completed local binding no longer needs the CSI class. A claim
+        // can retain protection even when its provisioner annotation is absent.
+        pending["metadata"]["annotations"]
+            .as_object_mut()
+            .unwrap()
+            .remove(PROVISIONER);
+        let claim = api.update_object("", "persistentvolumeclaims", pending)?;
         util::write_status(
             &api,
             "",
@@ -606,21 +625,12 @@ mod tests {
             &claim,
             json!({"phase": "Bound"}),
         )?;
-        let get_claim = || api.get_object("", "persistentvolumeclaims", "default", "local-data");
         let bound = get_claim().unwrap();
         reconcile_claim(&api, "default", "local-data")?;
         assert_eq!(get_claim(), Some(bound));
 
         api.delete_named("", "persistentvolumeclaims", "default", "local-data")?;
-        let deleting = get_claim().unwrap();
-        reconcile_claim(&api, "default", "local-data")?;
-        assert_eq!(get_claim(), Some(deleting.clone()));
-
-        // A claim protected while waiting for an external provisioner can
-        // be bound to a non-CSI PV. Its prior protection still needs cleanup.
-        let mut previously_external = deleting;
-        set_annotation(&mut previously_external, PROVISIONER, "test.csi");
-        api.update_object("", "persistentvolumeclaims", previously_external)?;
+        assert!(get_claim().is_some());
         reconcile_claim(&api, "default", "local-data")?;
         assert!(get_claim().is_none());
         Ok(())

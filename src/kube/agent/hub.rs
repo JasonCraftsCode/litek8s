@@ -927,6 +927,7 @@ fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &st
             api.get_object("", resource, namespace, name)
         }
         "persistentvolumes" => api.get_object("", resource, "", name),
+        "nodes" if name == node => api.get_object("", resource, "", name),
         "runtimeclasses" => api.get_object("node.k8s.io", resource, "", name),
         // `name` is the service account, or JSON {"sa", "pod", "audience", "expirationSeconds"}.
         "token" => {

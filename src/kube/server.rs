@@ -5306,6 +5306,53 @@ mod tests {
     }
 
     #[test]
+    fn namespace_deletion_waits_for_a_protected_claim_and_its_stopping_pod() -> anyhow::Result<()> {
+        use super::super::controllers::{csi, util};
+
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.integrations.enable_csi = true;
+        api.create_object("", "namespaces", None, json!({"metadata": {"name": "work"}}))?;
+        let node = api.create_object("", "nodes", None, json!({"metadata": {"name": "worker"}}))?;
+        util::write_status(&api, "", "nodes", &node, json!({"conditions": [{"type": "Ready", "status": "True"}]}))?;
+        let claim = api.create_object("", "persistentvolumeclaims", Some("work"), json!({
+            "metadata": {"name": "data", "finalizers": ["kubernetes.io/pvc-protection"],
+                "annotations": {"pv.kubernetes.io/bind-completed": "yes"}},
+            "spec": {"volumeName": "disk", "storageClassName": "", "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}}}
+        }))?;
+        api.create_object("", "persistentvolumes", None, json!({"metadata": {"name": "disk"}, "spec": {
+            "hostPath": {"path": "/volume"}, "claimRef": {"namespace": "work", "name": "data", "uid": util::uid(&claim)}
+        }}))?;
+        util::write_status(&api, "", "persistentvolumeclaims", &claim, json!({"phase": "Bound"}))?;
+        let pod = api.create_object("", "pods", Some("work"), json!({
+            "metadata": {"name": "consumer"}, "spec": {"nodeName": "worker",
+                "containers": [{"name": "app", "image": "busybox"}],
+                "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]
+            }
+        }))?;
+
+        let get_claim = || api.get_object("", "persistentvolumeclaims", "work", "data");
+        api.delete_named("", "persistentvolumeclaims", "work", "data")?;
+        csi::reconcile_claim(&api, "work", "data")?;
+        assert!(get_claim().is_some());
+
+        api.delete_named("", "namespaces", "", "work")?;
+        csi::reconcile_namespace(&api, "work")?;
+        let stopping = api.get_object("", "pods", "work", "consumer").unwrap();
+        assert!(util::is_deleting(&stopping));
+        csi::reconcile_claim(&api, "work", "data")?;
+        assert!(get_claim().is_some());
+        assert!(api.get_object("", "namespaces", "", "work").is_some());
+
+        api.finish_pod_deletion("worker", "work", "consumer", &util::uid(&pod), false);
+        csi::reconcile_claim(&api, "work", "data")?;
+        assert!(get_claim().is_none());
+        csi::reconcile_namespace(&api, "work")?;
+        assert!(api.get_object("", "namespaces", "", "work").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn decodes_query_strings() {
         let q = parse_query(Some("labelSelector=app%3Dweb%2Ctier+in+%28a%29&watch=true&x"));
         assert_eq!(q["labelSelector"], "app=web,tier in (a)");
