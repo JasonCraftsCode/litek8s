@@ -1300,7 +1300,7 @@ async fn apf_http_overload_reconfiguration_and_watch_initialization() -> Result<
     let schemas = format!("{api}/flowschemas");
     let pods = "/api/v1/namespaces/default/pods";
     let configmaps = "/api/v1/namespaces/default/configmaps";
-    let watch_path = format!("{pods}?watch=1&resourceVersion=0&timeoutSeconds=0&sendInitialEvents=true&resourceVersionMatch=NotOlderThan");
+    let watch_path = format!("{pods}?watch=True&resourceVersion=0&timeoutSeconds=0&sendInitialEvents=true&resourceVersionMatch=NotOlderThan");
     let (code, priority) = call_as(&addr, "POST", &levels, &privileged, Some(json!({
         "metadata": {"name": "apf-test"},
         "spec": {"type": "Limited", "limited": {"nominalConcurrencyShares": 1, "borrowingLimitPercent": 0,

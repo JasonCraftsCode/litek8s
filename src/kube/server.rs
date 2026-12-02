@@ -54,7 +54,7 @@ use super::tls;
 pub(crate) type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a list continue token stays valid (etcd's default compaction
 /// interval in the API server).
 const CONTINUE_TTL_SECS: i64 = 300;
@@ -1107,6 +1107,8 @@ pub(crate) struct Req {
     path: String,
     query: HashMap<String, String>,
     raw_query: String,
+    watching: bool,
+    deadline: Option<tokio::time::Instant>,
     accept: String,
     content_type: String,
     body: Bytes,
@@ -1152,6 +1154,10 @@ impl Req {
         &self.method
     }
 
+    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.deadline
+    }
+
     pub(crate) fn raw_query(&self) -> &str {
         &self.raw_query
     }
@@ -1174,6 +1180,8 @@ impl Req {
             path: self.path.clone(),
             query,
             raw_query: self.raw_query.clone(),
+            watching: self.watching,
+            deadline: self.deadline,
             accept: self.accept.clone(),
             content_type: self.content_type.clone(),
             body: self.body.clone(),
@@ -1395,14 +1403,12 @@ fn text_response(body: &'static str) -> Response<Body> {
 }
 
 fn parse_query(raw: Option<&str>) -> HashMap<String, String> {
-    raw.unwrap_or_default()
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (percent_decode(k), percent_decode(v))
-        })
-        .collect()
+    let mut query = HashMap::new();
+    for pair in raw.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        query.entry(percent_decode(k)).or_insert_with(|| percent_decode(v));
+    }
+    query
 }
 
 fn percent_decode(s: &str) -> String {
@@ -1489,16 +1495,28 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
     };
     // Queue before collecting the body. A queued write retains its request
     // head, not up to MAX_BODY_BYTES of decoded application data.
-    let apf = if super::authn::is_agent_rpc(&parts.method, &path) || path == "/cacerts" {
+    let attrs = super::rbac::attributes_of(parts.method.as_str(), &path, &query);
+    let watching = attrs.verb == "watch";
+    let streaming = matches!(attrs.subresource.as_str(), "log" | "exec" | "attach" | "portforward" | "proxy");
+    let deadline = if watching || streaming {
         None
     } else {
-        let attrs = super::rbac::attributes_of(parts.method.as_str(), &path, &query);
-        let long_running = attrs.verb != "watch"
-            && matches!(attrs.subresource.as_str(), "log" | "exec" | "attach" | "portforward" | "proxy");
-        if long_running {
-            None
+        match ordinary_request_deadline(started, query.get("timeout").map(String::as_str)) {
+            Ok(deadline) => Some(deadline),
+            Err(error) => return error.into_response(),
+        }
+    };
+    let apf = if super::authn::is_agent_rpc(&parts.method, &path) || path == "/cacerts" || (streaming && !watching) {
+        None
+    } else {
+        let admission = state.apf.admit(&state.store, user.as_ref(), &attrs);
+        if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(deadline, admission).await {
+                Ok(result) => Some(result),
+                Err(_) => return ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "request deadline expired during admission").into_response(),
+            }
         } else {
-            Some(state.apf.admit(&state.store, user.as_ref(), &attrs).await)
+            Some(admission.await)
         }
     };
     let (classification, seat) = match apf {
@@ -1513,7 +1531,8 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         }
         None => (None, None),
     };
-    let body = match read_request_body(body, DEFAULT_REQUEST_TIMEOUT).await {
+    let body_deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + DEFAULT_REQUEST_TIMEOUT);
+    let body = match read_request_body(body, body_deadline).await {
         Ok(body) => body,
         Err(error) => {
             let mut resp = error.into_response();
@@ -1528,6 +1547,8 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         path: path.clone(),
         query,
         raw_query: parts.uri.query().unwrap_or_default().to_string(),
+        watching,
+        deadline,
         accept: header(ACCEPT),
         content_type: header(CONTENT_TYPE),
         body,
@@ -1542,7 +1563,16 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         }
         return resp;
     }
-    let mut resp = match route(&state, &path, &req, seat).await {
+    let routed = route(&state, &path, &req, seat);
+    let result = if let Some(deadline) = deadline {
+        match tokio::time::timeout_at(deadline, routed).await {
+            Ok(result) => result,
+            Err(_) => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "request deadline expired")),
+        }
+    } else {
+        routed.await
+    };
+    let mut resp = match result {
         Ok(resp) => resp,
         Err(error) => error.into_response(),
     };
@@ -1563,8 +1593,7 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         classification.set_headers(resp.headers_mut());
     }
     let code = resp.status().as_u16();
-    let watch = path.contains("/watch/") || matches!(req.q("watch"), Some("true" | "1"));
-    if !watch && !path.starts_with("/apis/agent.litek8s.dev/") && path != "/metrics" {
+    if !watching && !path.starts_with("/apis/agent.litek8s.dev/") && path != "/metrics" {
         state.metrics.observe(Metrics::verb(&parts.method, false, request_names_object(&path)), started.elapsed());
     }
     if state.log_requests {
@@ -1583,7 +1612,23 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
     Response::from_parts(resp_parts, state.request_metrics.observe(info, code, body))
 }
 
-async fn read_request_body<B>(body: B, timeout: Duration) -> Result<Bytes, ApiError>
+fn ordinary_request_deadline(started: Instant, timeout: Option<&str>) -> Result<tokio::time::Instant, ApiError> {
+    let limit = match timeout.filter(|timeout| !timeout.is_empty()) {
+        Some(timeout) => {
+            let nanos = super::cel::eval::parse_go_duration(timeout)
+                .map_err(|error| ApiError::bad_request(format!("invalid timeout: {error}")))?;
+            if nanos > 0 {
+                DEFAULT_REQUEST_TIMEOUT.min(Duration::from_nanos(nanos as u64))
+            } else {
+                DEFAULT_REQUEST_TIMEOUT
+            }
+        }
+        None => DEFAULT_REQUEST_TIMEOUT,
+    };
+    Ok(tokio::time::Instant::from_std(started) + limit)
+}
+
+async fn read_request_body<B>(body: B, deadline: tokio::time::Instant) -> Result<Bytes, ApiError>
 where
     B: hyper::body::Body<Data = Bytes>,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -1591,7 +1636,7 @@ where
     if body.is_end_stream() {
         return Ok(Bytes::new());
     }
-    match tokio::time::timeout(timeout, Limited::new(body, MAX_BODY_BYTES).collect()).await {
+    match tokio::time::timeout_at(deadline, Limited::new(body, MAX_BODY_BYTES).collect()).await {
         Ok(Ok(body)) => Ok(body.to_bytes()),
         Ok(Err(_)) => Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "RequestEntityTooLarge", "request body too large")),
         Err(_) => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "timed out reading the request body")),
@@ -1990,9 +2035,7 @@ async fn resource_request(
 ) -> Result<Response<Body>, ApiError> {
     // A group version an APIService delegates to an extension API server.
     if let Some(api) = super::aggregator::service_for(state, group, version) {
-        let watching = req.method == Method::GET
-            && (matches!(req.q("watch"), Some("true" | "1")) || rest.first() == Some(&"watch"));
-        let seat = if watching {
+        let seat = if req.watching {
             drop(seat);
             None
         } else {
@@ -2046,7 +2089,7 @@ async fn resource_request(
     let rt = &target.rt;
     match (&req.method, target.name.as_deref(), target.sub.as_deref()) {
         (&Method::GET, None, None) => {
-            if legacy_watch || matches!(req.q("watch"), Some("true" | "1")) {
+            if req.watching {
                 state.watch(rt, ns, req, seat).await
             } else {
                 state.list(rt, ns, req).await
@@ -2429,7 +2472,7 @@ impl ApiState {
             ["namespaces", ns, "pods", name] => (Some(*ns), "pods", Some(*name)),
             _ => return Err(ApiError::not_found_path()),
         };
-        if req.method != Method::GET || matches!(req.q("watch"), Some("true" | "1")) {
+        if req.method != Method::GET || req.watching {
             return Err(ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "the server does not allow this method on the requested resource"));
         }
         let labels = LabelSelector::parse(req.q("labelSelector").unwrap_or_default()).map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -5399,10 +5442,15 @@ mod tests {
     #[tokio::test]
     async fn apf_body_read_is_bounded_by_its_deadline() {
         let stalled = StreamBody::new(futures_util::stream::pending::<Result<Frame<Bytes>, Infallible>>());
-        let result = read_request_body(stalled, Duration::ZERO).await;
+        let received = Instant::now() - Duration::from_secs(5);
+        let deadline = ordinary_request_deadline(received, Some("3s")).unwrap();
+        assert_eq!(deadline.into_std(), received + Duration::from_secs(3));
+        let result = read_request_body(stalled, deadline).await;
         assert_eq!(result.unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
         let regular = Full::new(Bytes::from_static(b"{}"));
-        assert_eq!(read_request_body(regular, Duration::from_secs(1)).await.unwrap(), "{}");
+        let deadline = ordinary_request_deadline(Instant::now(), Some("1s")).unwrap();
+        assert_eq!(read_request_body(regular, deadline).await.unwrap(), "{}");
+        assert!(ordinary_request_deadline(received, Some("invalid")).is_err());
     }
 
     #[test]
@@ -5437,6 +5485,7 @@ mod tests {
         assert_eq!(q["labelSelector"], "app=web,tier in (a)");
         assert_eq!(q["watch"], "true");
         assert_eq!(q["x"], "");
+        assert_eq!(parse_query(Some("watch=True&watch=false"))["watch"], "True");
     }
 
     #[tokio::test]

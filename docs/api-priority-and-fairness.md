@@ -94,7 +94,8 @@ available. Use a non-privileged identity to measure a limited workload.
   authentication read barrier, intra-cluster RPCs and litek8s image and
   machine-report endpoints run outside its queue. Forwarded HA writes are
   admitted at each HTTP frontend they traverse. An aggregated watch releases
-  its seat when the extension server returns response headers.
+  its seat at delegation. Ordinary aggregated requests keep their seat through
+  the backend response and share the request's deadline.
 - Seat limits apply to watch initialization. Open watch connections and
   response buffers retain their usual resource costs.
 

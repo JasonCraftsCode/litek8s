@@ -178,7 +178,9 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
     let mut a = Attributes { resource_request: true, api_group: group.into(), api_version: version.into(), ..Default::default() };
     let mut verb = verb_of_method.to_string();
     if rest[0] == "watch" {
-        verb = "watch".into();
+        if method == "GET" {
+            verb = "watch".into();
+        }
         rest = &rest[1..];
     }
     if rest.first() == Some(&"namespaces") && rest.len() > 1 {
@@ -203,8 +205,7 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
             _ => {}
         }
     }
-    let truthy = |k: &str| matches!(query.get(k).map(String::as_str), Some("true" | "1"));
-    if verb == "list" && truthy("watch") {
+    if method == "GET" && verb == "list" && watch_query_enabled(query) {
         verb = "watch".into();
     }
     if matches!(verb.as_str(), "list" | "watch") && a.name.is_empty() {
@@ -232,6 +233,11 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
     }
     a.verb = verb;
     a
+}
+
+pub(crate) fn watch_query_enabled(query: &HashMap<String, String>) -> bool {
+    // Kubernetes query booleans treat any present value except false and 0 as true.
+    query.get("watch").is_some_and(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
 }
 
 /// One PolicyRule.
@@ -882,6 +888,16 @@ mod tests {
         assert_eq!((a.verb.as_str(), a.resource.as_str(), a.namespace.as_str()), ("list", "pods", "default"));
         let a = attributes_of("GET", "/api/v1/namespaces/default/pods", &q(&[("watch", "true")]));
         assert_eq!(a.verb, "watch");
+        for (method, path, value, expected) in [
+            ("GET", "/apis/metrics.k8s.io/v1beta1/pods", "True", "watch"),
+            ("GET", "/apis/metrics.k8s.io/v1beta1/pods", "", "watch"),
+            ("GET", "/apis/metrics.k8s.io/v1beta1/pods", "FALSE", "list"),
+            ("GET", "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods/example", "true", "get"),
+            ("POST", "/apis/metrics.k8s.io/v1beta1/pods", "true", "create"),
+            ("GET", "/apis/metrics.k8s.io/v1beta1/watch/pods", "0", "watch"),
+        ] {
+            assert_eq!(attributes_of(method, path, &q(&[("watch", value)])).verb, expected);
+        }
         let a = attributes_of("GET", "/api/v1/watch/namespaces/default/pods/web", &q(&[]));
         assert_eq!((a.verb.as_str(), a.name.as_str()), ("watch", "web"));
         let a = attributes_of("GET", "/api/v1/namespaces/kube-system", &q(&[]));

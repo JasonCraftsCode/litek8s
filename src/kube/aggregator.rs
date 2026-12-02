@@ -30,7 +30,7 @@ use super::admission;
 use super::apf::Seat;
 use super::controllers::util;
 use super::registry::ResourceType;
-use super::server::{ApiError, ApiState, Body, DEFAULT_REQUEST_TIMEOUT, Req};
+use super::server::{ApiError, ApiState, Body, Req};
 use crate::obs::resource_metrics;
 
 const GROUP: &str = "apiregistration.k8s.io";
@@ -72,7 +72,6 @@ async fn send(state: &ApiState, api: &Value, request: Request<Full<Bytes>>) -> R
 /// Proxy a request for an aggregated group version. The response streams,
 /// so watches work.
 pub(crate) async fn proxy(state: &Arc<ApiState>, api: &Value, path: &str, req: &Req, seat: Option<Seat>) -> Result<Response<Body>, ApiError> {
-    let deadline = Instant::now() + DEFAULT_REQUEST_TIMEOUT;
     let unavailable = |e: anyhow::Error| {
         ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", format!("the server is currently unable to handle the request: {e:#}"))
     };
@@ -91,14 +90,16 @@ pub(crate) async fn proxy(state: &Arc<ApiState>, api: &Value, path: &str, req: &
         builder = builder.header(k, v);
     }
     let request = builder.body(Full::new(req.body().clone())).map_err(|e| unavailable(e.into()))?;
-    let response = tokio::time::timeout(Duration::from_secs(30), send(state, api, request))
+    let connection_limit = Instant::now() + Duration::from_secs(30);
+    let deadline = req.deadline();
+    let response = tokio::time::timeout_at(deadline.map_or(connection_limit, |at| at.min(connection_limit)), send(state, api, request))
         .await
         .map_err(|_| unavailable(anyhow::anyhow!("timed out reaching the extension API server")))?
         .map_err(unavailable)?;
     let (parts, body) = response.into_parts();
     let body = body.map_err(std::io::Error::other).boxed_unsync();
-    let mut resp = Response::new(match seat {
-        Some(seat) => metered_response_body(body, seat, deadline),
+    let mut resp = Response::new(match deadline {
+        Some(deadline) => metered_response_body(body, seat, deadline),
         None => body,
     });
     *resp.status_mut() = parts.status;
@@ -113,25 +114,28 @@ pub(crate) async fn proxy(state: &Arc<ApiState>, api: &Value, path: &str, req: &
 
 // Backpressure limits buffering to one frame. Read and transmit under the
 // same deadline so a stalled backend or client cannot hold the seat forever.
-fn metered_response_body(mut body: Body, seat: Seat, deadline: Instant) -> Body {
+fn metered_response_body(mut body: Body, seat: Option<Seat>, deadline: Instant) -> Body {
     let (send, receive) = mpsc::channel(1);
-    let (timeout, result) = oneshot::channel();
+    let (terminal, result) = oneshot::channel();
     tokio::spawn(async move {
         let _seat = seat;
         let forward = async {
             while let Some(frame) = body.frame().await {
-                let failed = frame.is_err();
-                if send.send(frame).await.is_err() || failed {
-                    break;
-                }
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(error) => return Some(error),
+                };
+                if send.send(Ok(frame)).await.is_err() { break; }
             }
+            None
         };
-        tokio::select! {
-            _ = send.closed() => {},
-            _ = forward => {},
-            _ = tokio::time::sleep_until(deadline) => {
-                let _ = timeout.send(std::io::Error::new(std::io::ErrorKind::TimedOut, "extension API response timed out"));
-            },
+        let error = tokio::select! {
+            _ = send.closed() => None,
+            error = forward => error,
+            _ = tokio::time::sleep_until(deadline) => Some(std::io::Error::new(std::io::ErrorKind::TimedOut, "extension API response timed out")),
+        };
+        if let Some(error) = error {
+            let _ = terminal.send(error);
         }
     });
     let frames = futures_util::stream::unfold((receive, Some(result)), |(mut receive, result)| async {
@@ -343,12 +347,12 @@ mod tests {
             metrics.lines().any(|line| line.starts_with("litek8s_apf_executing_requests{") && line.ends_with(" 1"))
         };
         let attrs = crate::kube::rbac::Attributes::non_resource("get", "/test");
-        for finish in ["eof", "drop", "timeout"] {
+        for finish in ["eof", "error", "drop", "timeout"] {
             let seat = apf.admit(state.store(), None, &attrs).await.1.unwrap().unwrap();
             let (upstream, mut receive) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(1);
             let body = StreamBody::new(futures_util::stream::poll_fn(move |cx| receive.poll_recv(cx))).boxed_unsync();
             let deadline = Instant::now() + if finish == "timeout" { Duration::from_millis(30) } else { Duration::from_secs(5) };
-            let mut response = metered_response_body(body, seat, deadline);
+            let mut response = metered_response_body(body, Some(seat), deadline);
             assert!(executing());
             match finish {
                 "eof" => {
@@ -359,6 +363,15 @@ mod tests {
                     assert!(response.frame().await.is_none());
                 }
                 "drop" => drop(response),
+                "error" => {
+                    upstream.send(Ok(Frame::data(Bytes::from_static(b"first")))).await?;
+                    upstream.send(Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "backend closed"))).await?;
+                    tokio::time::timeout(Duration::from_secs(1), async {
+                        while executing() { tokio::task::yield_now().await; }
+                    }).await?;
+                    assert_eq!(response.frame().await.unwrap()?.into_data().unwrap(), "first");
+                    assert_eq!(response.frame().await.unwrap().unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+                }
                 "timeout" => {
                     // A downstream reader need not poll the body for the seat to expire.
                     tokio::time::sleep_until(deadline).await;
