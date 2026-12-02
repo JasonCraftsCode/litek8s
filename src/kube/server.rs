@@ -4373,8 +4373,14 @@ impl ApiState {
                 }
             }
             let old_health = old.filter(|o| service::needs_health_check(o)).and_then(|o| o.pointer("/spec/healthCheckNodePort")).and_then(Value::as_i64).unwrap_or_default();
-            if needs_health && old_health == 0 && spec.get("healthCheckNodePort").is_none_or(|v| v.as_i64() == Some(0)) {
-                spec["healthCheckNodePort"] = json!(allocate()?);
+            if needs_health
+                && spec.get("healthCheckNodePort").is_none_or(|v| v.is_null() || v.as_i64() == Some(0))
+            {
+                spec["healthCheckNodePort"] = json!(if old_health == 0 {
+                    allocate()?
+                } else {
+                    old_health
+                });
             }
         }
         Ok(())

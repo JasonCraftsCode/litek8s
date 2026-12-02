@@ -522,13 +522,24 @@ async fn load_balancer_class_follows_service_type_transitions() -> Result<()> {
 async fn external_load_balancer_node_ports_and_health_checks_allocate_independently() -> Result<()> {
     let addr = start().await?;
     let base = "/api/v1/namespaces/default/services";
-    let (code, external) = post(&addr, base, json!({"metadata": {"name": "external"}, "spec": {
+    let manifest = json!({"metadata": {"name": "external"}, "spec": {
         "type": "LoadBalancer", "loadBalancerClass": "example.net/front", "externalTrafficPolicy": "Local",
         "allocateLoadBalancerNodePorts": false, "ports": [{"port": 80}]
-    }})).await?;
+    }});
+    let (code, external) = post(&addr, base, manifest.clone()).await?;
     assert_eq!(code, 201, "{external}");
     assert!(external["spec"]["ports"][0].get("nodePort").is_none());
     let health = external["spec"]["healthCheckNodePort"].as_i64().context("missing health check port")?;
+    let (code, replaced) = call(
+        &addr,
+        "PUT",
+        &format!("{base}/external"),
+        "application/json",
+        &manifest.to_string(),
+    )
+    .await?;
+    assert_eq!(code, 200, "{replaced}");
+    assert_eq!(replaced["spec"]["healthCheckNodePort"], health);
     let node_port = |name, np| json!({"metadata": {"name": name}, "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": np}]}});
     let (code, result) = post(&addr, base, node_port("collision", health)).await?;
     assert_eq!(code, 422, "{result}");
