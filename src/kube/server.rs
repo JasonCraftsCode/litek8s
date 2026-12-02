@@ -5349,16 +5349,14 @@ mod tests {
             }
         });
         let uri = "/api/v1/namespaces/default/services";
-        let a = body("a");
-        let b = body("b");
-        let (a, b) = tokio::join!(client.json(Method::POST, uri, Some(&a)), client.json(Method::POST, uri, Some(&b)));
-        let spec = match (a, b) {
-            (Ok(service), Err(e)) | (Err(e), Ok(service)) => {
-                assert!(format!("{e:#}").contains("422"), "{e:#}");
-                service["spec"].clone()
-            }
-            other => panic!("expected one claimant, got {other:?}"),
+        let post = |name| client.send(Method::POST, uri, Some("application/json"), serde_json::to_vec(&body(name)).unwrap());
+        let (a, b) = tokio::try_join!(post("a"), post("b"))?;
+        let stored = match (a.status(), b.status()) {
+            (StatusCode::CREATED, StatusCode::UNPROCESSABLE_ENTITY) => a,
+            (StatusCode::UNPROCESSABLE_ENTITY, StatusCode::CREATED) => b,
+            statuses => panic!("expected one claimant, got {statuses:?}"),
         };
+        let stored: Value = serde_json::from_slice(&stored.into_body().collect().await?.to_bytes())?;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
 
@@ -5367,7 +5365,7 @@ mod tests {
             .filter(|s| matches!(s["metadata"]["name"].as_str(), Some("a" | "b")))
             .collect::<Vec<_>>();
         assert_eq!(claimed.len(), 1);
-        assert_eq!(claimed[0]["spec"], spec);
+        assert_eq!(claimed[0]["spec"], stored["spec"]);
         drop(reloaded);
         assert!(open(join::ClusterNetwork::default()).is_err());
         Ok(())
