@@ -229,12 +229,20 @@ impl<R: PodRuntime> Agent<R> {
         Ok((pvc, volume))
     }
 
+    async fn current_volume_node(&self) -> Result<Value, String> {
+        let name = &self.config().node_name;
+        self.lookup("nodes", "", name).await?
+            .filter(|node| s(node, "/metadata/name") == name.as_str()
+                && !crate::kube::controllers::util::is_deleting(node))
+            .ok_or_else(|| format!("could not read the current Node {name:?} for volume affinity"))
+    }
+
     /// A container restart can reuse a prepared volume. Check the live binding
     /// before mounting it again, including after a forced deletion or rebind.
-    pub(crate) async fn verify_local_mount(&self, prepared: &Prepared, ns: &str, node: &Value) -> Result<(), String> {
+    pub(crate) async fn verify_local_mount(&self, prepared: &Prepared, ns: &str) -> Result<(), String> {
         let Some(claim) = prepared.local_claim() else { return Ok(()) };
-        let (pvc, pv) = self.claim_volume(ns, &claim.name).await?;
-        let source = local_mount_source(&pv, &pvc, node)?;
+        let ((pvc, pv), node) = tokio::try_join!(self.claim_volume(ns, &claim.name), self.current_volume_node())?;
+        let source = local_mount_source(&pv, &pvc, &node)?;
         if claim.claim_uid != s(&pvc, "/metadata/uid") || claim.pv_uid != s(&pv, "/metadata/uid") {
             return Err(format!("persistentvolumeclaim {:?} has a different binding", claim.name));
         }
@@ -297,7 +305,8 @@ impl<R: PodRuntime> Agent<R> {
                     name: claim.to_string(), claim_uid: s(&pvc, "/metadata/uid").to_string(),
                     pv_uid: s(&pv_obj, "/metadata/uid").to_string(), read_only,
                 };
-                let (prepared, data) = match local_mount_source(&pv_obj, &pvc, node)? {
+                let volume_node = self.current_volume_node().await?;
+                let (prepared, data) = match local_mount_source(&pv_obj, &pvc, &volume_node)? {
                     Backing::Managed(_) => {
                         let v = pv_volume_name(pv);
                         let fresh = self.runtime().ensure_volume(&v, HashMap::from([("litek8s.pv".to_string(), pv.to_string())]))
@@ -592,7 +601,7 @@ mod tests {
     fn static_pv_uses_the_declared_host_path_and_rejects_unsupported_backing() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().to_str().unwrap();
-        let node = serde_json::json!({"metadata": {"name": "worker"}});
+        let mut node = serde_json::json!({"metadata": {"name": "worker", "labels": {"kubernetes.io/hostname": "worker"}}});
         let pvc = serde_json::json!({
             "metadata": {"name": "data", "namespace": "default", "uid": "claim-uid"},
             "spec": {"volumeName": "volume"}, "status": {"phase": "Bound"},
@@ -600,12 +609,18 @@ mod tests {
         let mut pv = serde_json::json!({
             "metadata": {"name": "volume", "uid": "pv-uid"}, "status": {"phase": "Bound"},
             "spec": {"local": {"path": path}, "claimRef": {"namespace": "default", "name": "data", "uid": "claim-uid"},
-                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchFields": [
-                    {"key": "metadata.name", "operator": "In", "values": ["worker"]},
-                ]}]}},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{
+                    "matchFields": [{"key": "metadata.name", "operator": "In", "values": ["worker"]}],
+                    "matchExpressions": [{"key": "storage.example.com/disk", "operator": "In", "values": ["ssd"]}],
+                }]}},
             },
         });
+        assert!(local_mount_source(&pv, &pvc, &node).is_err());
+        node["metadata"]["labels"]["storage.example.com/disk"] = serde_json::json!("ssd");
         assert_eq!(local_mount_source(&pv, &pvc, &node).unwrap(), Backing::Path { path, host_path_type: "Directory" });
+        let mut other = node.clone();
+        other["metadata"]["name"] = serde_json::json!("other");
+        assert!(local_mount_source(&pv, &pvc, &other).is_err());
         static_mount_path(path, "Directory").unwrap();
         let missing = temp.path().join("missing");
         assert!(static_mount_path(missing.to_str().unwrap(), "Directory").is_err());

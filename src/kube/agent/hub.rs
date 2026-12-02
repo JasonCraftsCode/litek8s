@@ -943,10 +943,11 @@ async fn handle_message(
         }
         Message::Get { id, resource, namespace, name } => {
             let mut object = lookup(api, node, &resource, &namespace, &name);
-            // A follower must confirm a reclaim request against current
-            // state before the agent can remove a directory by PV name.
-            if resource == "persistentvolumes"
-                && object.as_ref().is_some_and(|pv| local_volume::reclaim_requested(pv, node))
+            // An agent needs current Node labels for mount affinity. A reclaim
+            // lookup also needs current state before the agent can remove data.
+            if ((resource == "nodes" && namespace.is_empty() && name == node)
+                || (resource == "persistentvolumes"
+                    && object.as_ref().is_some_and(|pv| local_volume::reclaim_requested(pv, node))))
                 && let Some(cluster) = api.ha()
             {
                 object = match cluster.read_barrier().await {
@@ -992,6 +993,7 @@ fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &st
             api.get_object("", resource, namespace, name)
         }
         "persistentvolumes" => api.get_object("", resource, "", name),
+        "nodes" if namespace.is_empty() && name == node => api.get_object("", resource, "", node),
         "runtimeclasses" => api.get_object("node.k8s.io", resource, "", name),
         // `name` is the service account, or JSON {"sa", "pod", "audience", "expirationSeconds"}.
         "token" => {
@@ -1207,6 +1209,22 @@ fn apply_pod_status(api: &ApiState, ns: &str, name: &str, uid: &str, mut status:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mounting_agent_reads_current_labels_for_its_own_node() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let advertised = json!({"metadata": {"name": "worker", "labels": {"kubernetes.io/hostname": "worker"}}});
+        let mut current = api.create_object("", "nodes", None, advertised.clone()).unwrap();
+        api.create_object("", "nodes", None, json!({"metadata": {"name": "other"}})).unwrap();
+        current["metadata"]["labels"]["storage.example.com/disk"] = json!("ssd");
+        api.update_object("", "nodes", current).unwrap();
+        let current = lookup(&api, "worker", "nodes", "", "worker").unwrap();
+        assert_eq!(util::s(&current, "/metadata/name"), "worker");
+        assert_eq!(current["metadata"]["labels"]["storage.example.com/disk"], "ssd");
+        assert_eq!(advertised["metadata"]["labels"]["storage.example.com/disk"], Value::Null);
+        assert!(lookup(&api, "worker", "nodes", "", "other").is_none());
+        assert!(lookup(&api, "worker", "nodes", "default", "worker").is_none());
+    }
 
     #[test]
     fn back_off_and_pull_failures_become_events_once_per_restart() {

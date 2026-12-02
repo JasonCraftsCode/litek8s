@@ -818,7 +818,7 @@ impl<R: PodRuntime> Worker<R> {
         let mut fresh: Vec<String> = Vec::new();
         for (name, prepared) in self.volumes.iter().flatten() {
             if let Prepared::Named { volume, fresh: is_fresh, claim } = prepared {
-                self.agent.verify_local_mount(prepared, &self.ns, &self.node).await.map_err(anyhow::Error::msg)?;
+                self.agent.verify_local_mount(prepared, &self.ns).await.map_err(anyhow::Error::msg)?;
                 let target = format!("/.litek8s/volumes/{name}");
                 mounts.push(MountSpec { source: MountSource::Volume { name: volume.clone(), subpath: None }, target: target.clone(), read_only: false, propagation: Propagation::Private });
                 if *is_fresh || claim.is_none() {
@@ -1433,7 +1433,7 @@ impl<R: PodRuntime> Worker<R> {
             let Some(prepared) = volumes.and_then(|v| v.get(vname)) else {
                 return Err(format!("volume \"{vname}\" not found"));
             };
-            self.agent.verify_local_mount(prepared, &self.ns, &self.node).await?;
+            self.agent.verify_local_mount(prepared, &self.ns).await?;
             let source = match prepared {
                 Prepared::Dir(dir) => {
                     let path = if sub.is_empty() { dir.clone() } else { dir.join(&sub) };

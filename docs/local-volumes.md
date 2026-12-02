@@ -24,7 +24,7 @@ sets the claim phase to `Lost` and keeps its `spec.volumeName`.
   that use the same convention.
 - A static `local` PV binds an existing directory at `spec.local.path`.
   Set node affinity to identify the nodes where that path holds the data.
-  At mount time the agent checks `metadata.name` and the labels it advertises.
+  At mount time the agent checks the current Node object's name and labels.
 - A static `hostPath` PV binds `spec.hostPath.path`. Supported types are
   `Directory`, `DirectoryOrCreate`, `File`, and `FileOrCreate`. An empty
   type accepts an existing directory or regular file. Set node affinity
