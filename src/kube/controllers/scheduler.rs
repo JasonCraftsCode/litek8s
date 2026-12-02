@@ -455,8 +455,8 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         reasons.sort();
         reasons.dedup();
         let message = format!("0/{} nodes are available: {}.", nodes.len(), reasons.join(", "));
-        preempt(api, &pod, &nodes, &assigned, |node| volume_constraints(node).is_ok(), hard_spread)?;
-        let outcome = unschedulable(api, &pod, &message)?;
+        let updated = preempt(api, &pod, &nodes, &assigned, |node| volume_constraints(node).is_ok(), hard_spread)?;
+        let outcome = unschedulable(api, updated.as_ref().unwrap_or(&pod), &message)?;
         return Ok(if topology_blocked { Outcome::TopologyBlocked } else { outcome });
     };
     let node = s(node, "/metadata/name");
@@ -507,7 +507,8 @@ fn priority(pod: &Value) -> i64 {
 }
 
 /// Preemption: on a node where evicting lower-priority pods makes room,
-/// evict the fewest (lowest priority first) and nominate the node.
+/// evict the fewest (lowest priority first) and nominate the node. Return
+/// the updated Pod when the nomination changes.
 fn preempt(
     api: &ApiState,
     pod: &Value,
@@ -515,9 +516,9 @@ fn preempt(
     assigned: &PodsByNode<'_>,
     volume_fits: impl Fn(&Value) -> bool,
     spread: Option<&topology::Spread<'_>>,
-) -> Result<(), ApiError> {
+) -> Result<Option<Value>, ApiError> {
     if s(pod, "/spec/preemptionPolicy") == "Never" {
-        return Ok(());
+        return Ok(None);
     }
     let spec = pod.get("spec").cloned().unwrap_or_else(|| json!({}));
     let mine = priority(pod);
@@ -539,7 +540,7 @@ fn preempt(
                 })
         })
     {
-        return Ok(());
+        return Ok(None);
     }
     let (want_cpu, want_mem) = pod_requests(&spec);
     let mut best: Option<(String, Vec<&Value>)> = None;
@@ -590,23 +591,36 @@ fn preempt(
             best = Some((node_name, victims));
         }
     }
-    let Some((node, victims)) = best else { return Ok(()) };
+    // A completed search with no candidate clears any existing nomination.
+    let (node, victims) = best.unwrap_or_default();
     for victim in victims {
         let mut status = victim.get("status").cloned().unwrap_or_else(|| json!({}));
         let mut conditions = util::conditions_of(victim);
-        util::set_condition(&mut conditions, "DisruptionTarget", "True", "PreemptionByScheduler", &format!("{}: preempting to accommodate a higher priority pod", "default-scheduler"));
+        util::set_condition(&mut conditions, "DisruptionTarget", "True", "PreemptionByScheduler",
+            "default-scheduler: preempting to accommodate a higher priority pod");
         status["conditions"] = json!(conditions);
-        let _ = util::write_status(api, "", "pods", victim, status);
-        util::record_event(api, victim, "Normal", "Preempted", &format!("Preempted by pod {}", util::uid(pod)), "default-scheduler");
+        if let Err(err) = util::write_status(api, "", "pods", victim, status) {
+            if err.is_not_found() {
+                continue;
+            }
+            // The controller retries a conflict with a new scheduling snapshot.
+            return Err(err);
+        }
         let (vns, vname) = util::ns_name(victim);
-        let _ = api.delete_named("", "pods", &vns, &vname);
+        match api.delete_named_with_uid("", "pods", &vns, &vname, Some(&util::uid(victim))) {
+            Ok(_) => util::record_event(api, victim, "Normal", "Preempted", &format!("Preempted by pod {}", util::uid(pod)), "default-scheduler"),
+            Err(err) if err.is_not_found() => continue,
+            Err(err) => return Err(err),
+        }
     }
-    if let Some(current) = api.get_object("", "pods", &util::ns_name(pod).0, &util::name(pod)) {
-        let mut status = current.get("status").cloned().unwrap_or_else(|| json!({}));
-        status["nominatedNodeName"] = json!(node);
-        let _ = util::write_status(api, "", "pods", &current, status);
+    if node == nominated {
+        return Ok(None);
     }
-    Ok(())
+    // The original resourceVersion guards the nomination against replacement
+    // and against changes made after this scheduling snapshot was taken.
+    let mut updated = pod.clone();
+    updated["status"]["nominatedNodeName"] = json!(node);
+    api.update_status("", "pods", updated).map(Some)
 }
 
 fn set_scheduled(api: &ApiState, mut pod: Value, status: &str, reason: &str, message: &str) -> Result<(), ApiError> {
@@ -631,8 +645,8 @@ fn set_scheduled(api: &ApiState, mut pod: Value, status: &str, reason: &str, mes
             Err(e) if e.is_conflict() => {
                 let (ns, name) = util::ns_name(&pod);
                 match api.get_object("", "pods", &ns, &name) {
-                    Some(fresh) => pod = fresh,
-                    None => return Ok(()),
+                    Some(fresh) if util::uid(&fresh) == util::uid(&pod) => pod = fresh,
+                    _ => return Ok(()),
                 }
             }
             Err(e) => return Err(e),
@@ -924,6 +938,7 @@ mod tests {
         schedule(&api, "default", "higher").unwrap();
         assert!(!evicted(&api, "replacement"));
         assert_eq!(node_of(&api, "higher"), "");
+        assert_eq!(s(&get_pod(&api, "higher").unwrap(), "/status/nominatedNodeName"), "a");
 
         held["metadata"]["finalizers"] = json!([]);
         api.update_object("", "pods", held).unwrap();
@@ -1369,6 +1384,62 @@ mod tests {
     }
 
     #[test]
+    fn preemption_retries_from_fresh_state_after_a_victim_status_conflict() {
+        let api = new_api();
+        add_node(&api, node("a"));
+        add_pod(&api, "victim", json!({"nodeName": "a", "priority": 0, "containers": [container("2", "1Mi")]}));
+        add_pod(&api, "high", json!({"priority": 10, "containers": [container("1", "1Mi")]}));
+        let victim = get_pod(&api, "victim").unwrap();
+        let high = get_pod(&api, "high").unwrap();
+        let assigned = PodsByNode::from([("a", vec![&victim])]);
+        util::write_status(&api, "", "pods", &victim, json!({"phase": "Running"})).unwrap();
+
+        let err = preempt(&api, &high, &[node("a")], &assigned, |_| true, None).unwrap_err();
+        assert!(err.is_conflict());
+        let current = get_pod(&api, "victim").unwrap();
+        assert!(!util::is_deleting(&current));
+        assert!(util::condition(&current, "DisruptionTarget").is_none());
+        assert_eq!(s(&get_pod(&api, "high").unwrap(), "/status/nominatedNodeName"), "");
+        assert!(events(&api, "Preempted").is_empty());
+
+        schedule(&api, "default", "high").unwrap();
+        let victim = get_pod(&api, "victim").unwrap();
+        assert!(util::is_deleting(&victim));
+        assert_eq!(s(&victim, "/status/phase"), "Running");
+        assert_eq!(s(util::condition(&victim, "DisruptionTarget").unwrap(), "/reason"), "PreemptionByScheduler");
+        assert_eq!(s(&get_pod(&api, "high").unwrap(), "/status/nominatedNodeName"), "a");
+        assert_eq!(events(&api, "Preempted").len(), 1);
+    }
+
+    #[test]
+    fn preemption_does_not_delete_a_replacement_victim() {
+        let api = new_api();
+        add_node(&api, node("a"));
+        add_pod(&api, "high", json!({"priority": 10, "containers": [container("1", "1Mi")]}));
+        let spec = json!({"nodeName": "a", "priority": 0, "terminationGracePeriodSeconds": 0,
+            "containers": [container("2", "1Mi")]});
+        add_pod(&api, "victim", spec.clone());
+        let mut marked = get_pod(&api, "victim").unwrap();
+        let mut conditions = util::conditions_of(&marked);
+        util::set_condition(&mut conditions, "DisruptionTarget", "True", "PreemptionByScheduler",
+            "default-scheduler: preempting to accommodate a higher priority pod");
+        marked["status"]["conditions"] = json!(conditions);
+        let marked = api.update_status("", "pods", marked).unwrap();
+        api.delete_named("", "pods", "default", "victim").unwrap();
+        add_pod(&api, "victim", spec);
+        let replacement = get_pod(&api, "victim").unwrap();
+
+        // The old snapshot already has the condition, so deletion is the
+        // first attempt to write the victim.
+        let assigned = PodsByNode::from([("a", vec![&marked])]);
+        let high = get_pod(&api, "high").unwrap();
+        let err = preempt(&api, &high, &[node("a")], &assigned, |_| true, None).unwrap_err();
+        assert!(err.is_conflict());
+        assert_eq!(get_pod(&api, "victim").unwrap(), replacement);
+        assert!(events(&api, "Preempted").is_empty());
+    }
+
+    #[test]
     fn no_preemption_when_never_or_nothing_lower_frees_enough() {
         let api = new_api();
         let mut n = node("a");
@@ -1381,9 +1452,34 @@ mod tests {
         assert!(!evicted(&api, "low"));
         add_pod(&api, "huge", json!({"priority": 10, "containers": [container("700m", "1Mi")]}));
         schedule(&api, "default", "huge").unwrap();
+        let huge = get_pod(&api, "huge").unwrap();
+        let mut status = huge["status"].clone();
+        status["nominatedNodeName"] = json!("a");
+        util::write_status(&api, "", "pods", &huge, status).unwrap();
+
+        assert!(matches!(schedule(&api, "default", "huge").unwrap(), Outcome::Unschedulable));
         assert!(!evicted(&api, "low"));
         assert_eq!(s(&get_pod(&api, "huge").unwrap(), "/status/nominatedNodeName"), "");
         assert!(events(&api, "Preempted").is_empty());
+    }
+
+    #[test]
+    fn preemption_does_not_clear_a_replacement_preemptors_nomination() {
+        let api = new_api();
+        let spec = json!({"priority": 10, "containers": [container("3", "1Mi")]});
+        add_pod(&api, "high", spec.clone());
+        let mut original = get_pod(&api, "high").unwrap();
+        original["status"]["nominatedNodeName"] = json!("a");
+        let original = api.update_status("", "pods", original).unwrap();
+        api.delete_named("", "pods", "default", "high").unwrap();
+        add_pod(&api, "high", spec);
+        let mut replacement = get_pod(&api, "high").unwrap();
+        replacement["status"]["nominatedNodeName"] = json!("b");
+        let replacement = api.update_status("", "pods", replacement).unwrap();
+
+        let err = preempt(&api, &original, &[node("a")], &PodsByNode::new(), |_| true, None).unwrap_err();
+        assert!(err.is_conflict());
+        assert_eq!(get_pod(&api, "high").unwrap(), replacement);
     }
 
     fn taint_node(api: &ApiState, taints: Value) {
