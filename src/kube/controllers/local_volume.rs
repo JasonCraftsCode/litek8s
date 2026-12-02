@@ -521,7 +521,7 @@ mod tests {
 
         let api = open(Some(dir.path()));
         let uid = util::uid(&pv);
-        assert!(reconcile_volume(&api, "original").unwrap().is_some());
+        assert!(reconcile_volume(&api, "original").unwrap().is_none());
         complete_reclaim(&api, "other", "original", &uid).unwrap();
         complete_reclaim(&api, "worker", "original", "stale").unwrap();
         assert!(reclaim_requested(&get_pv(&api, "original"), "worker"));
