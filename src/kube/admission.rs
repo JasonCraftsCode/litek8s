@@ -219,13 +219,18 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
                                     .and_then(|b| serde_json::from_slice(&b).ok())
                                     .unwrap_or(Value::Null);
                                 if ops.is_array() {
-                                    patch::json_patch(&mut obj, &ops).map_err(|e| {
+                                    let invalid_patch = |message: String| {
                                         ApiError::new(
                                             StatusCode::INTERNAL_SERVER_ERROR,
                                             "InternalError",
-                                            format!("admission webhook \"{hook_name}\" returned an invalid patch: {e}"),
+                                            format!("admission webhook \"{hook_name}\" returned an invalid patch: {message}"),
                                         )
-                                    })?;
+                                    };
+                                    patch::json_patch(&mut obj, &ops).map_err(|error| invalid_patch(error.to_string()))?;
+                                    if a.rt.group.is_empty() && a.rt.plural == "pods" && a.sub == Some("binding") {
+                                        super::server::validate_binding_wire_types(&obj)
+                                            .map_err(|error| invalid_patch(error.to_string()))?;
+                                    }
                                 }
                             }
                         }
@@ -968,6 +973,78 @@ mod tests {
         let obj = json!({"metadata": {"name": "x"}});
         assert_eq!(admit(&api, &Attributes { namespace: "", ..attrs(&vwc, "CREATE") }, obj.clone()).await.unwrap(), obj);
         assert!(admit(&api, &attrs(&pods, "CREATE"), pod()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_binding_patch_stops_before_the_next_webhook() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|path, request| {
+            let value = if path.starts_with("/invalid") { json!(7) } else { json!("node-a") };
+            let patch = b64_patch(json!([{"op": "replace", "path": "/target/name", "value": value}]));
+            review(request, json!({"allowed": true, "patchType": "JSONPatch", "patch": patch}))
+        })).await;
+        let rules = json!({"rules": [{"operations": ["CREATE"], "apiGroups": [""],
+            "apiVersions": ["v1"], "resources": ["pods/binding"]}]});
+        webhook_config(&api, true, "binding", json!([
+            url_hook("invalid.example.com", &s, "/invalid", rules.clone()),
+            url_hook("restore.example.com", &s, "/restore", rules),
+        ]));
+        let pods = api.resource("", "pods").unwrap();
+        let binding = ResourceType { kind: "Binding".into(), ..pods };
+        let request = Attributes { sub: Some("binding"), ..attrs(&binding, "CREATE") };
+        let object = json!({"apiVersion": "v1", "kind": "Binding", "metadata": {"name": "p"},
+            "target": {"kind": "Node", "name": "node-a"}});
+        let error = admit(&api, &request, object).await.unwrap_err();
+        assert!(error.to_string().contains("binding target.name must be a string"), "{error}");
+        let seen = s.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("/invalid"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn controller_retries_when_a_victim_status_webhook_returns_404() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let api = api();
+        put(&api, "", "nodes", "", json!({"apiVersion":"v1", "kind":"Node",
+            "metadata":{"name":"node-a"}, "status":{"allocatable":{"cpu":"1","memory":"1Gi","pods":"10"},
+            "conditions":[{"type":"Ready","status":"True"}]}}));
+        let container = json!({"name":"work","image":"nginx","resources":{"requests":{"cpu":"1"}}});
+        put(&api, "", "pods", "default", json!({"apiVersion":"v1", "kind":"Pod",
+            "metadata":{"name":"victim","namespace":"default","uid":"victim-uid"},
+            "spec":{"priority":1,"nodeName":"node-a","containers":[container.clone()]}}));
+        put(&api, "", "pods", "default", json!({"apiVersion":"v1", "kind":"Pod",
+            "metadata":{"name":"pending","namespace":"default","uid":"pending-uid"},
+            "spec":{"priority":10,"containers":[container]}}));
+        let rejected = AtomicBool::new(false);
+        let s = server(Duration::ZERO, Box::new(move |_, request| {
+            let first_victim_status = request["request"]["name"] == "victim"
+                && request["request"]["object"]["status"]["conditions"].as_array().is_some_and(|conditions| {
+                    conditions.iter().any(|condition| condition["type"] == "DisruptionTarget")
+                }) && !rejected.swap(true, Ordering::SeqCst);
+            let response = if first_victim_status {
+                json!({"allowed":false,"status":{"code":404,"message":"retry after temporary denial"}})
+            } else {
+                json!({"allowed":true})
+            };
+            review(request, response)
+        })).await;
+        webhook_config(&api, false, "victim", json!([url_hook("victim.example.com", &s, "/", json!({
+            "rules":[{"operations":["UPDATE"],"apiGroups":[""],"apiVersions":["v1"],"resources":["pods/status"]}]
+        }))]));
+        let worker = tokio::spawn(super::super::controllers::run(api.clone()));
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let pending = api.get_object("", "pods", "default", "pending").unwrap();
+                if pending["status"]["nominatedNodeName"] == "node-a" || pending["spec"]["nodeName"] == "node-a" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await;
+        worker.abort();
+        result.expect("controller never retried the pending Pod after the victim status denial");
+        assert!(s.seen.lock().unwrap().iter().filter(|(_, request)| request["request"]["name"] == "victim").count() >= 2);
     }
 
     #[tokio::test]

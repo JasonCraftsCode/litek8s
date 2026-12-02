@@ -352,6 +352,7 @@ async fn pod_binding_validates_the_body_identity_and_node_target() -> Result<()>
         ("/metadata/name", json!("")),
         ("/metadata/name", json!("other")),
         ("/metadata/namespace", json!(7)),
+        ("/metadata/labels", json!({"example.com/invalid": 1})),
         ("/metadata/uid", json!(100)),
         ("/metadata/resourceVersion", json!(2)),
         ("/target/name", json!("")),
