@@ -21,7 +21,7 @@ pub(crate) use config::{GROUP, bootstrap_objects, default_kind, validate};
 const NOMINAL_SEATS: u64 = 64;
 const MAX_WAITING: usize = 4096;
 const MAX_WAITING_PER_LEVEL: usize = 1024;
-const WAIT_LIMIT: Duration = Duration::from_secs(10);
+pub(super) const WAIT_LIMIT: Duration = Duration::from_secs(10);
 
 static ANONYMOUS: LazyLock<UserInfo> = LazyLock::new(UserInfo::anonymous);
 

@@ -1370,18 +1370,21 @@ fn bytes_response(body: Vec<u8>, content_type: &'static str) -> Response<Body> {
 
 /// Builds an OpenAPI document on the blocking pool: it takes a few
 /// milliseconds and waits for other OpenAPI requests (`openapi::render`).
-async fn openapi_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(f).await.expect("OpenAPI document")
+async fn openapi_blocking<T: Send + 'static>(seat: Option<apf::Seat>, render: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(move || {
+        let _seat = seat;
+        render()
+    }).await.expect("OpenAPI document")
 }
 
 /// A per-group-version OpenAPI v3 document. Asked for with the current hash
 /// (the URL `/openapi/v3` lists), it never changes, so clients may cache it
 /// (kubectl's disk cache does), as the API server allows.
-async fn openapi_v3_response(state: &Arc<ApiState>, req: &Req, group: &str, version: &str) -> Result<Response<Body>, ApiError> {
+async fn openapi_v3_response(state: &Arc<ApiState>, req: &Req, group: &str, version: &str, seat: Option<apf::Seat>) -> Result<Response<Body>, ApiError> {
     let crds = state.crds();
     let hash = openapi::registry_hash(&state.registry, &crds);
     let (st, group, version) = (state.clone(), group.to_string(), version.to_string());
-    let doc = openapi_blocking(move || openapi::openapi_group_version(&st.registry, &crds, &group, &version))
+    let doc = openapi_blocking(seat, move || openapi::openapi_group_version(&st.registry, &crds, &group, &version))
         .await
         .ok_or_else(ApiError::not_found_path)?;
     let mut resp = bytes_response(doc, "application/json");
@@ -1519,8 +1522,8 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         None
     } else {
         let received = tokio::time::Instant::from_std(started);
-        let wait_until = deadline.map(|deadline| received + (deadline - received) / 4);
-        let admission = state.apf.admit(&state.store, user.as_ref(), &attrs, wait_until);
+        let wait_until = received + deadline.map_or(apf::WAIT_LIMIT, |deadline| (deadline - received) / 4);
+        let admission = state.apf.admit(&state.store, user.as_ref(), &attrs, Some(wait_until));
         Some(admission.await)
     };
     let (classification, seat) = match apf {
@@ -1918,17 +1921,17 @@ async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Option<apf::S
             }
         }
         ["openapi", "v3"] if get => Ok(json_response(StatusCode::OK, &openapi::openapi_root(&state.registry, &state.crds()))),
-        ["openapi", "v3", "api", version] if get => openapi_v3_response(state, req, "", version).await,
-        ["openapi", "v3", "apis", group, version] if get => openapi_v3_response(state, req, group, version).await,
+        ["openapi", "v3", "api", version] if get => openapi_v3_response(state, req, "", version, seat).await,
+        ["openapi", "v3", "apis", group, version] if get => openapi_v3_response(state, req, group, version, seat).await,
         // client-go's OpenAPISchema() (kubectl, Argo CD) asks for the gnostic
         // protobuf form.
         ["openapi", "v2"] if get && req.accept.contains("protobuf") => {
             let crds = state.crds();
-            Ok(bytes_response(openapi_blocking(move || openapi::openapi_v2_protobuf(&crds)).await, openapi::PROTOBUF_TYPE))
+            Ok(bytes_response(openapi_blocking(seat, move || openapi::openapi_v2_protobuf(&crds)).await, openapi::PROTOBUF_TYPE))
         }
         ["openapi", "v2"] if get => {
             let crds = state.crds();
-            Ok(bytes_response(openapi_blocking(move || openapi::openapi_v2(&crds)).await, "application/json"))
+            Ok(bytes_response(openapi_blocking(seat, move || openapi::openapi_v2(&crds)).await, "application/json"))
         }
         ["apis", "agent.litek8s.dev", "v1", "connect"] if get => agent_connect(state, req),
         ["apis", "agent.litek8s.dev", "v1", "join"] if req.method == Method::POST => {
@@ -5453,6 +5456,36 @@ fn scale_of(obj: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn apf_openapi_render_keeps_its_seat_when_the_caller_cancels() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let apf = apf::Apf::default();
+        let attrs = super::super::rbac::Attributes::non_resource("get", "/openapi/v2");
+        let seat = apf.admit(api.store(), None, &attrs, None).await.1.unwrap().unwrap();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let caller = tokio::spawn(openapi_blocking(Some(seat), move || {
+            let _ = started.send(());
+            let _ = hold.blocking_recv();
+        }));
+        let executing = || {
+            let mut metrics = String::new();
+            apf.render(&mut metrics);
+            metrics.lines().any(|line| line.starts_with("litek8s_apf_executing_requests{") && line.ends_with(" 1"))
+        };
+        tokio::time::timeout(Duration::from_secs(2), running).await??;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(executing());
+        let _ = release.send(());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while executing() {
+                tokio::task::yield_now().await;
+            }
+        }).await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn apf_body_read_is_bounded_by_its_deadline() {
