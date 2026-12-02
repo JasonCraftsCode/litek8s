@@ -1879,16 +1879,25 @@ fn key_for(rt: &ResourceType, ns: Option<&str>, name: &str) -> ObjectKey {
 }
 
 fn parse_body(req: &Req) -> Result<Value, ApiError> {
-    if req.body.is_empty() {
+    parse_body_bytes(req, &req.body)
+}
+
+fn parse_resource_body(req: &Req, rt: &ResourceType, sub: Option<&str>) -> Result<Value, ApiError> {
+    let body = super::quantity_json::resource_body(&req.body, rt, sub, false);
+    parse_body_bytes(req, &body)
+}
+
+fn parse_body_bytes(req: &Req, body: &[u8]) -> Result<Value, ApiError> {
+    if body.is_empty() {
         return Err(ApiError::bad_request("the request body is empty"));
     }
-    if protobuf::is_protobuf(&req.body) {
-        return protobuf::decode(&req.body).map_err(|e| ApiError::bad_request(format!("{e:#}")));
+    if protobuf::is_protobuf(body) {
+        return protobuf::decode(body).map_err(|e| ApiError::bad_request(format!("{e:#}")));
     }
     if req.content_type.contains("yaml") {
-        serde_yaml::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid YAML body: {e}")))
+        serde_yaml::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid YAML body: {e}")))
     } else {
-        serde_json::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))
+        serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))
     }
 }
 
@@ -2562,7 +2571,7 @@ impl ApiState {
     }
 
     async fn create(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
-        let mut obj = parse_body(req)?;
+        let mut obj = parse_resource_body(req, rt, None)?;
         self.strict_fields(rt, req, &obj, false)?;
         let generated = meta(&obj).get("name").and_then(Value::as_str).unwrap_or_default().is_empty();
         let incoming = obj.pointer("/metadata/managedFields").cloned();
@@ -2629,7 +2638,7 @@ impl ApiState {
         sub: Option<&str>,
         req: &Req,
     ) -> Result<Response<Body>, ApiError> {
-        let obj = parse_body(req)?;
+        let obj = parse_resource_body(req, rt, sub)?;
         self.strict_fields(rt, req, &obj, false)?;
         let key = key_for(rt, ns, name);
         let old = self
@@ -2680,10 +2689,11 @@ impl ApiState {
     ) -> Result<Response<Body>, ApiError> {
         let ct = req.content_type.split(';').next().unwrap_or_default().trim();
         let is_apply = ct == "application/apply-patch+yaml" || ct == "application/apply-patch+cbor";
+        let bytes = super::quantity_json::resource_body(&req.body, rt, sub, ct == "application/json-patch+json");
         let body: Value = if is_apply || ct.contains("yaml") {
-            serde_yaml::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?
+            serde_yaml::from_slice(&bytes).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?
         } else {
-            serde_json::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?
+            serde_json::from_slice(&bytes).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?
         };
         if is_apply {
             self.strict_fields(rt, req, &body, true)?;

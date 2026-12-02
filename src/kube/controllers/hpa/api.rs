@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::{GROUP, PLURAL};
-use crate::kube::{quantity, registry::ResourceType};
+use crate::kube::{quantity, quantity_json, registry::ResourceType};
 
 const METRICS: &str = "autoscaling.alpha.kubernetes.io/metrics";
 const CURRENT: &str = "autoscaling.alpha.kubernetes.io/current-metrics";
@@ -53,7 +53,15 @@ fn take_annotation(obj: &mut Value, key: &str) -> Value {
     obj.pointer_mut("/metadata/annotations")
         .and_then(Value::as_object_mut)
         .and_then(|a| a.remove(key))
-        .and_then(|v| serde_json::from_str(v.as_str()?).ok())
+        .and_then(|v| {
+            let text = v.as_str()?;
+            if key == METRICS {
+                let bytes = quantity_json::HPA_V1_METRICS.preserve(text.as_bytes(), false);
+                serde_json::from_slice(&bytes).ok()
+            } else {
+                serde_json::from_str(text).ok()
+            }
+        })
         .unwrap_or_default()
 }
 

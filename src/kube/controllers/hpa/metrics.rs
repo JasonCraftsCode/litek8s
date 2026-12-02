@@ -282,14 +282,12 @@ mod tests {
                         request.headers().get("authorization").unwrap().to_str()?,
                         expected
                     );
-                    let response = json!({"kind":"PodMetricsList","items":[{
+                    let response = r#"{"kind":"PodMetricsList","items":[{
                         "metadata":{"name":"web","namespace":"default"},
                         "timestamp":"2026-01-01T01:02:03Z","window":"12.5s",
-                        "containers":[{"name":"app","usage":{"cpu":"125m","memory":"128Mi"}}],
-                    }]});
-                    Ok::<_, anyhow::Error>(Response::new(Full::new(Bytes::from(
-                        response.to_string(),
-                    ))))
+                        "containers":[{"name":"app","usage":{"cpu":0.00100000000000000001,"memory":"128Mi"}}]
+                    }]}"#;
+                    Ok::<_, anyhow::Error>(Response::new(Full::new(Bytes::from(response))))
                 }
             });
             http1::Builder::new()
@@ -304,7 +302,7 @@ mod tests {
             token.clone(),
         )
         .await?;
-        assert_eq!(samples["web"]["app"].cpu, Some(125.0));
+        assert_eq!(samples["web"]["app"].cpu, Some(2.0));
         assert_eq!(samples["web"]["app"].window, 12_500);
         backend.await??;
 

@@ -1184,6 +1184,50 @@ async fn pod_security_and_untrusted_namespaces() -> Result<()> {
 }
 
 #[tokio::test]
+async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
+    let addr = start().await?;
+    for (collection, body, quantity_path) in [
+        (
+            "/apis/autoscaling/v2/namespaces/default/horizontalpodautoscalers",
+            r#"{"apiVersion":"autoscaling/v2","kind":"HorizontalPodAutoscaler","metadata":{"name":"precise"},
+                "spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"Deployment","name":"web"},"maxReplicas":4,
+                "metrics":[{"type":"Resource","resource":{"name":"cpu","target":{"type":"AverageValue","averageValue":QUANTITY}}}]}}"#,
+            "/spec/metrics/0/resource/target/averageValue",
+        ),
+        (
+            "/api/v1/namespaces/default/pods",
+            r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"precise"},
+                "spec":{"containers":[{"name":"app","image":"nginx","resources":{"requests":{"cpu":QUANTITY}}}]}}"#,
+            "/spec/containers/0/resources/requests/cpu",
+        ),
+    ] {
+        let path = format!("{collection}/precise");
+        let apply_path = format!("{path}?fieldManager=precise&force=true");
+        for (method, url, content_type, token, code) in [
+            ("POST", collection, "application/json", "0.00100000000000000001", 201),
+            ("PUT", &path, "application/json", "0.00100000000000000002", 200),
+            ("PATCH", &path, "application/merge-patch+json", "0.00100000000000000003", 200),
+            ("PATCH", &path, "application/strategic-merge-patch+json", "0.00100000000000000004", 200),
+            ("PATCH", &apply_path, "application/apply-patch+yaml", "0.00100000000000000005", 200),
+        ] {
+            let (actual, object) = call(&addr, method, url, content_type, &body.replace("QUANTITY", token)).await?;
+            assert_eq!(actual, code, "{method} {url} {content_type}: {object}");
+            assert_eq!(object.pointer(quantity_path).and_then(Value::as_str), Some(token), "{object}");
+        }
+
+        let token = "100.000000000000000001E-5";
+        let patch = format!(r#"[{{"op":"replace","path":"{quantity_path}","value":{token}}}]"#);
+        let (code, object) = call(&addr, "PATCH", &path, "application/json-patch+json", &patch).await?;
+        assert_eq!(code, 200, "{object}");
+        assert_eq!(object.pointer(quantity_path).and_then(Value::as_str), Some(token), "{object}");
+        let (code, stored) = get(&addr, &path).await?;
+        assert_eq!(code, 200, "{stored}");
+        assert_eq!(stored.pointer(quantity_path).and_then(Value::as_str), Some(token), "{stored}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn hpa_versions_preserve_resource_metrics_and_behavior() -> Result<()> {
     let addr = start().await?;
     let v1 = "/apis/autoscaling/v1/namespaces/default/horizontalpodautoscalers";

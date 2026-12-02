@@ -216,7 +216,10 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
                                 let ops: Value = base64::engine::general_purpose::STANDARD
                                     .decode(p)
                                     .ok()
-                                    .and_then(|b| serde_json::from_slice(&b).ok())
+                                    .and_then(|b| {
+                                        let bytes = super::quantity_json::resource_body(&b, attrs.rt, attrs.sub, true);
+                                        serde_json::from_slice(&bytes).ok()
+                                    })
                                     .unwrap_or(Value::Null);
                                 if ops.is_array() {
                                     patch::json_patch(&mut obj, &ops).map_err(|e| {
