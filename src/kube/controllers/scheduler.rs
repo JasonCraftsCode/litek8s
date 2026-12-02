@@ -263,6 +263,9 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         let Some(pvc) = api.get_object("", "persistentvolumeclaims", ns, claim) else {
             return unschedulable(api, &pod, &format!("persistentvolumeclaim \"{claim}\" not found"));
         };
+        if util::is_deleting(&pvc) {
+            return unschedulable(api, &pod, &format!("persistentvolumeclaim {claim:?} is being deleted"));
+        }
         let pv_name = s(&pvc, "/spec/volumeName");
         let pv = if pv_name.is_empty() {
             None
@@ -567,8 +570,8 @@ pub(crate) fn provision(api: &ApiState, pvc: &Value, node: &str) -> Result<(), A
                     "uid": util::uid(pvc),
                 },
                 "local": {"path": format!("/var/lib/litek8s/volumes/{pv_name}")},
-                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
-                    {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchFields": [
+                    {"key": "metadata.name", "operator": "In", "values": [node]},
                 ]}]}},
             },
         });
@@ -981,6 +984,47 @@ mod tests {
         pv["spec"]["claimRef"] = json!({"namespace": "default", "name": claim_name, "uid": util::uid(&claim)});
         api.create_object("", "persistentvolumes", None, pv).unwrap();
         claim
+    }
+
+    #[test]
+    fn locally_provisioned_volumes_follow_node_identity_when_hostname_differs() {
+        let api = new_api();
+        add_node(&api, node("a"));
+        let mut b = node("b");
+        b["metadata"]["labels"]["kubernetes.io/hostname"] = json!("worker-b");
+        add_node(&api, b.clone());
+        let claim = api.create_object("", "persistentvolumeclaims", Some("default"), pvc("data", "local-path", "")).unwrap();
+        let mut consumer = claim_pod("data");
+        consumer["nodeSelector"] = json!({"kubernetes.io/hostname": "worker-b"});
+        add_pod(&api, "consumer", consumer);
+        assert!(matches!(schedule(&api, "default", "consumer").unwrap(), Outcome::Done));
+        assert_eq!(node_of(&api, "consumer"), "b");
+
+        let name = format!("pvc-{}", util::uid(&claim));
+        let volume = api.get_object("", "persistentvolumes", "", &name).unwrap();
+        assert!(volume_fits_node(&volume, &b));
+        assert!(!volume_fits_node(&volume, &node("a")));
+        assert_eq!(crate::volume::pv_node(&volume).as_deref(), Some("b"));
+        let moved = crate::volume::moved_pv(&volume, "a");
+        assert!(volume_fits_node(&moved, &node("a")));
+        assert!(!volume_fits_node(&moved, &b));
+    }
+
+    #[test]
+    fn terminating_claims_cannot_get_new_consumers() {
+        let api = new_api();
+        add_node(&api, node("a"));
+        let mut claim = reserve_test_volume(&api, "data", "", json!({
+            "metadata": {"name": "disk"}, "spec": {"hostPath": {"path": "/data"}}
+        }));
+        claim["metadata"]["finalizers"] = json!(["kubernetes.io/pvc-protection"]);
+        let claim = api.update_object("", "persistentvolumeclaims", claim).unwrap();
+        util::write_status(&api, "", "persistentvolumeclaims", &claim, json!({"phase": "Bound"})).unwrap();
+        api.delete_named("", "persistentvolumeclaims", "default", "data").unwrap();
+        add_pod(&api, "p", claim_pod("data"));
+        assert!(matches!(schedule(&api, "default", "p").unwrap(), Outcome::Unschedulable));
+        assert!(node_of(&api, "p").is_empty());
+        assert!(scheduled_message(&api, "p").contains("being deleted"));
     }
 
     #[test]

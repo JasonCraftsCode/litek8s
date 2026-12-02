@@ -5333,19 +5333,19 @@ mod tests {
 
         let get_claim = || api.get_object("", "persistentvolumeclaims", "work", "data");
         api.delete_named("", "persistentvolumeclaims", "work", "data")?;
-        csi::reconcile_claim(&api, "work", "data")?;
+        csi::reconcile_claim(&api, "work", "data", true)?;
         assert!(get_claim().is_some());
 
         api.delete_named("", "namespaces", "", "work")?;
         csi::reconcile_namespace(&api, "work")?;
         let stopping = api.get_object("", "pods", "work", "consumer").unwrap();
         assert!(util::is_deleting(&stopping));
-        csi::reconcile_claim(&api, "work", "data")?;
+        csi::reconcile_claim(&api, "work", "data", true)?;
         assert!(get_claim().is_some());
         assert!(api.get_object("", "namespaces", "", "work").is_some());
 
         api.finish_pod_deletion("worker", "work", "consumer", &util::uid(&pod), false);
-        csi::reconcile_claim(&api, "work", "data")?;
+        csi::reconcile_claim(&api, "work", "data", true)?;
         assert!(get_claim().is_none());
         csi::reconcile_namespace(&api, "work")?;
         assert!(api.get_object("", "namespaces", "", "work").is_none());

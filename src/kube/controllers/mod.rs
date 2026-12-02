@@ -58,7 +58,7 @@ pub(crate) enum Kind {
     Namespace,
     /// Reclaim the volume of a deleted claim.
     VolumeClaim,
-    CsiClaim,
+    BindClaim,
     CsiVolume,
     /// Node health: heartbeats, taints, evictions.
     Node,
@@ -282,10 +282,10 @@ impl Manager {
                 }
             }
         }
+        for key in store.keys_of_resource("", "persistentvolumeclaims") {
+            self.enqueue(Kind::BindClaim, &key.namespace, &key.name);
+        }
         if api.integrations().enable_csi {
-            for key in store.keys_of_resource("", "persistentvolumeclaims") {
-                self.enqueue(Kind::CsiClaim, &key.namespace, &key.name);
-            }
             self.enqueue_csi_volumes();
         }
         self.enqueue(Kind::EventTtl, "", "");
@@ -405,9 +405,9 @@ impl Manager {
             ("batch", "cronjobs") => self.enqueue(Kind::CronJob, ns, name),
             ("policy", "poddisruptionbudgets") if event.event != EventType::Deleted => self.enqueue(Kind::Pdb, ns, name),
             ("", "pods") => {
-                if self.api.integrations().enable_csi {
+                if self.api.integrations().enable_csi || event.event == EventType::Deleted {
                     for name in csi::claims(obj) {
-                        self.enqueue_csi_claim(ns, name);
+                        self.enqueue_claim(ns, name);
                     }
                 }
                 let node = util::s(obj, "/spec/nodeName").to_string();
@@ -468,8 +468,12 @@ impl Manager {
                 if event.event == EventType::Deleted {
                     self.enqueue(Kind::VolumeClaim, ns, name);
                 }
-                if self.api.integrations().enable_csi {
-                    self.enqueue_csi_claim(ns, name);
+                if event.event != EventType::Deleted
+                    && (self.api.integrations().enable_csi || csi::claim_protected(obj)
+                        || !util::s(obj, "/spec/volumeName").is_empty())
+                {
+                    self.enqueue_claim(ns, name);
+                } else if self.api.integrations().enable_csi && event.event == EventType::Deleted {
                     let volume = util::s(obj, "/spec/volumeName");
                     if !volume.is_empty() {
                         self.enqueue(Kind::CsiVolume, "", volume);
@@ -478,15 +482,25 @@ impl Manager {
                 self.retry_unschedulable();
             }
             ("", "persistentvolumes") => {
-                if self.api.integrations().enable_csi {
+                let storage_csi = csi::has_csi_source(obj);
+                let claim_name = util::s(obj, "/spec/claimRef/name");
+                if storage_csi && self.api.integrations().enable_csi {
                     self.enqueue(Kind::CsiVolume, "", name);
-                    let claim = util::s(obj, "/spec/claimRef/name");
-                    if claim.is_empty() && !csi::driver(obj).is_empty() {
+                    if claim_name.is_empty() && !csi::driver(obj).is_empty() {
                         for key in self.api.store().keys_of_resource("", "persistentvolumeclaims") {
-                            self.enqueue(Kind::CsiClaim, &key.namespace, &key.name);
+                            self.enqueue(Kind::BindClaim, &key.namespace, &key.name);
                         }
-                    } else if !claim.is_empty() {
-                        self.enqueue(Kind::CsiClaim, util::s(obj, "/spec/claimRef/namespace"), claim);
+                    }
+                }
+                if !claim_name.is_empty() && (!storage_csi || self.api.integrations().enable_csi) {
+                    self.enqueue(Kind::BindClaim, util::s(obj, "/spec/claimRef/namespace"), claim_name);
+                } else if !storage_csi && event.event != EventType::Deleted && !util::is_deleting(obj) {
+                    // A PVC can name a static PV before the PV is usable.
+                    for pvc in self.api.store().list("", "persistentvolumeclaims", None).0 {
+                        if util::s(&pvc, "/spec/volumeName") == name {
+                            let (ns, claim_name) = util::ns_name(&pvc);
+                            self.enqueue(Kind::BindClaim, &ns, &claim_name);
+                        }
                     }
                 }
                 self.retry_unschedulable();
@@ -550,9 +564,11 @@ impl Manager {
         }
     }
 
-    fn enqueue_csi_claim(&mut self, ns: &str, name: &str) {
-        self.enqueue(Kind::CsiClaim, ns, name);
-        if let Some(claim) = self.api.get_object("", "persistentvolumeclaims", ns, name) {
+    fn enqueue_claim(&mut self, ns: &str, name: &str) {
+        self.enqueue(Kind::BindClaim, ns, name);
+        if self.api.integrations().enable_csi
+            && let Some(claim) = self.api.get_object("", "persistentvolumeclaims", ns, name)
+        {
             let volume = util::s(&claim, "/spec/volumeName");
             if !volume.is_empty() {
                 self.enqueue(Kind::CsiVolume, "", volume);
@@ -621,7 +637,7 @@ impl Manager {
                 }) => csi::reconcile_namespace(&api, name),
             Kind::Namespace => misc::reconcile_namespace(&api, name),
             Kind::VolumeClaim => misc::reclaim_volumes(&api, ns, name),
-            Kind::CsiClaim => csi::reconcile_claim(&api, ns, name),
+            Kind::BindClaim => csi::reconcile_claim(&api, ns, name, api.integrations().enable_csi),
             Kind::CsiVolume => csi::reconcile_volume(&api, name),
             Kind::Node => node_lifecycle::reconcile(&api, name, self.health.get(name)),
             Kind::EventTtl => misc::expire_events(&api),

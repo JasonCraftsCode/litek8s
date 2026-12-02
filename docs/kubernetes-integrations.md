@@ -187,7 +187,10 @@ server. Keep the node's CSI journal through restarts.
    Then make a claim with `storageClassName` omitted and verify that its
    bound PV has the expected `spec.csi.driver`. While local provisioning is
    disabled, the built-in controller leaves new `local-path` claims pending.
-   A named PV becomes usable after the binding completes.
+   A claim that names a compatible local or hostPath PV can bind with
+   CSI disabled. The controller repairs interrupted bindings and checks
+   the claim UID before a Pod can use the volume. Upgrade the API servers
+   before the agents so mount checks can read the current Node labels.
    An explicit `storageClassName: ""` requests a classless PV.
 
 Keep the old StorageClass, PVs, PVCs and node data. The switch affects
