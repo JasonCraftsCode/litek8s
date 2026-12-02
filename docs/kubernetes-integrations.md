@@ -169,14 +169,18 @@ profile. Raw block, expansion, snapshots, ephemeral CSI and CSI
 
 ## Workload controllers
 
-The built-in HPA controller handles `autoscaling/v1` and
-`autoscaling/v2` for Deployments and StatefulSets. It samples CPU
-and memory with the current resource metrics provider. Utilization
-targets need resource requests. An aggregated APIService selected
-for resource metrics needs verified backend TLS and delegated
-authorization for the HPA metrics ServiceAccount. When the API server
-runs with `--kubernetes-authentication`, the delegated TokenReview
-must request the `https://metrics.k8s.io` audience.
+Pass `--hpa-controller=builtin` to the API server to reconcile
+`autoscaling/v1` and `autoscaling/v2` HPAs for Deployments and StatefulSets.
+Use `--hpa-controller=disabled` to keep HPA objects and manual `/scale`
+available with built-in reconciliation disabled. This is the default.
+The controller samples CPU and memory with the selected resource metrics
+provider. Utilization targets need resource requests. Stale and missing
+measurements are accounted for conservatively when considering scale-in.
+
+An aggregated APIService selected for resource metrics needs verified
+backend TLS and delegated authorization for the HPA metrics ServiceAccount.
+When the API server runs with `--kubernetes-authentication`, the delegated
+TokenReview must request the `https://metrics.k8s.io` audience.
 When HPA owns the replica count, omit that field from periodic Git
 reconciliation.
 External and object metrics are follow-up work. Scaling to zero also
@@ -209,7 +213,10 @@ and release-level recovery as application operations.
   attacher v4.8.0 with unmodified kubectl. It checks exclusive claim handoff
   while the completed Pod is still present.
 - `bench/spec11-hpa.sh /path/to/isolated-kubeconfig` drives BusyBox
-  1.36.1 through scale-up and stabilized scale-down.
+  1.36.1 through scale-up and stabilized scale-down. Run the same script
+  with `disabled` as the second argument against a cluster started with
+  `--hpa-controller=disabled` to verify that manual scaling works outside
+  the bounds of a stored HPA.
 - `bench/rollout-policy-e2e.sh /path/to/isolated-kubeconfig` uses Helm
   4.0.0 and NGINX 1.28.0-alpine for upgrade and recovery.
 - `bench/integrations-combined-e2e.sh /path/to/isolated-kubeconfig` uses

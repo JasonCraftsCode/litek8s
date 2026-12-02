@@ -22,13 +22,31 @@ fn container_specs(pod: &Value) -> impl Iterator<Item = &Value> {
     array("containers").chain(array("initContainers").filter(|c| c["restartPolicy"] == "Always"))
 }
 
-fn sample_usable(pod: &Value, sample: &Sample, now: i64, max_age: i64) -> bool {
+fn sample_usable(pod: &Value, container: &str, sample: &Sample, now: i64, max_age: i64) -> bool {
     let timestamp = sample.timestamp;
     let created = util::parse_time(util::s(pod, "/metadata/creationTimestamp"))
         .map_or(0, |t| t.timestamp_millis());
-    (now - max_age..=now + 5_000).contains(&timestamp)
-        && (1..=max_age).contains(&sample.window)
-        && timestamp.saturating_sub(sample.window) >= created
+    let window_start = timestamp.saturating_sub(sample.window);
+    if !(now - max_age..=now + 5_000).contains(&timestamp)
+        || !(1..=max_age).contains(&sample.window)
+        || window_start < created
+    {
+        return false;
+    }
+    let states = |field: &str| pod["status"][field].as_array().into_iter().flatten();
+    let Some(status) = states("containerStatuses")
+        .chain(states("initContainerStatuses"))
+        .find(|status| status["name"] == container)
+    else {
+        return true;
+    };
+    // A fresh timestamp can still describe the previous container, or a CPU
+    // rate measured across a restart. The built-in memory sample uses that window too.
+    let state = &status["state"];
+    state.get("waiting").is_none()
+        && state.get("terminated").is_none()
+        && util::parse_time(util::s(state, "/running/startedAt"))
+            .is_none_or(|started| window_start >= started.timestamp_millis())
 }
 
 fn cpu_ready(pod: &Value, sample: &Sample, now: i64) -> bool {
@@ -60,7 +78,7 @@ fn sum_requests<'a>(
     let mut total = 0.0;
     for container in containers {
         let request = quantity::milli_of(&container["resources"]["requests"][resource])
-            .filter(|v| *v > 0)
+            .filter(|v| *v >= 0)
             .ok_or_else(|| {
                 format!(
                     "missing {resource} request for container {} in Pod {pod}",
@@ -152,10 +170,10 @@ pub(super) fn recommendation(
         let mut present = true;
         let mut ready_for_cpu = true;
         for c in containers() {
-            let Some(sample) = c["name"]
-                .as_str()
-                .and_then(|n| pod_metrics.get(n))
-                .filter(|s| sample_usable(pod, s, now, max_age))
+            let container = c["name"].as_str().unwrap_or_default();
+            let Some(sample) = pod_metrics
+                .get(container)
+                .filter(|s| sample_usable(pod, container, s, now, max_age))
             else {
                 present = false;
                 break;
@@ -185,18 +203,23 @@ pub(super) fn recommendation(
     if ready == 0 {
         return Err(format!("no recent {resource} metrics for eligible Pods"));
     }
-    let average = total_usage / ready as f64;
-    let shown = if resource == "memory" {
+    if total_request == 0.0 {
+        return Err(format!(
+            "no positive {resource} requests for Pods with metrics"
+        ));
+    }
+    let average = (total_usage / ready as f64).floor();
+    let shown = if resource == "memory" && average % 1000.0 == 0.0 {
         crate::obs::resource_metrics::memory_quantity(average / 1000.0)
     } else {
-        format!("{}m", average.round() as i128)
+        format!("{}m", average as i128)
     };
     let mut current_metric = json!({"averageValue": shown});
     let measure = |usage: f64, request: f64| {
         if utilization {
             (usage * 100.0 / request).floor()
         } else {
-            usage / request
+            (usage / request).floor()
         }
     };
     let measured = measure(total_usage, total_request);
@@ -307,6 +330,12 @@ impl History {
         } else {
             let limit = self.limit(rule, current, is_up, now);
             if is_up {
+                // HPAs without behavior use Kubernetes' legacy scale-up ceiling.
+                let limit = if hpa["spec"]["behavior"].is_null() {
+                    limit.min(current.saturating_mul(2).max(4))
+                } else {
+                    limit
+                };
                 stabilized.min(limit)
             } else {
                 stabilized.max(limit)
@@ -451,6 +480,61 @@ mod tests {
         let mut no_requests = pods;
         no_requests[1]["spec"]["containers"][0]["resources"].take();
         assert!(recommendation(&hpa, &metric, &no_requests, &samples, 2, now, 30_000).is_err());
+    }
+
+    #[test]
+    fn memory_from_before_a_container_restart_is_missing() {
+        let metric = json!({"type":"Resource","resource":{"name":"memory","target":{"type":"Utilization","averageUtilization":50}}});
+        let now = 100_000;
+        let mut pods = [pod("a"), pod("b")];
+        let mut samples = PodSamples::from([
+            ("a".into(), memory(10.0, now)),
+            ("b".into(), memory(10.0, now)),
+        ]);
+        pods[1]["status"]["containerStatuses"] = json!([{
+            "name":"app", "state":{"running":{"startedAt":"1970-01-01T00:01:35Z"}}
+        }]);
+        let recommend = |samples: &PodSamples| {
+            recommendation(&json!({}), &metric, &pods, samples, 2, now, 30_000)
+                .unwrap()
+                .replicas
+        };
+        assert_eq!(recommend(&samples), 2);
+        samples.get_mut("b").unwrap().get_mut("app").unwrap().window = 5_000;
+        assert_eq!(recommend(&samples), 1);
+    }
+
+    #[test]
+    fn utilization_accepts_explicit_zero_requests_with_a_positive_total() {
+        let metric = json!({"type":"Resource","resource":{"name":"memory","target":{"type":"Utilization","averageUtilization":50}}});
+        let mut pods = [pod("a"), pod("b")];
+        let now = 100_000;
+        let samples = PodSamples::from([
+            ("a".into(), memory(10.0, now)),
+            ("b".into(), memory(10.0, now)),
+        ]);
+        pods[1]["spec"]["containers"][0]["resources"]["requests"]["memory"] = json!("0");
+        let result = recommendation(&json!({}), &metric, &pods, &samples, 2, now, 30_000).unwrap();
+        assert_eq!(
+            result.metric["resource"]["current"]["averageUtilization"],
+            20
+        );
+        assert_eq!(result.replicas, 1);
+        pods[0]["spec"]["containers"][0]["resources"]["requests"]["memory"] = json!("0");
+        assert!(recommendation(&json!({}), &metric, &pods, &samples, 2, now, 30_000).is_err());
+    }
+
+    #[test]
+    fn scale_up_without_behavior_uses_the_legacy_ceiling() {
+        let now = 100_000;
+        for (behavior, expected) in [(Value::Null, 4), (json!({}), 5)] {
+            let hpa = json!({"spec":{"maxReplicas":20, "behavior":behavior}});
+            let mut history = History::start(&hpa, now, 1);
+            assert_eq!(
+                history.normalize(&hpa, 1, 10, now),
+                (expected, "ScaleUpLimit")
+            );
+        }
     }
 
     #[test]

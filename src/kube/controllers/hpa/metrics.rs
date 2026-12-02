@@ -27,10 +27,9 @@ impl Sample {
         Self {
             timestamp: usage.ts,
             window: usage.window_ms,
-            cpu: usage
-                .cpu_cores
-                .is_finite()
-                .then_some(usage.cpu_cores * 1000.0),
+            // Match the milli-value of the nanocore quantity served by metrics.k8s.io.
+            cpu: (usage.cpu_cores.is_finite() && usage.cpu_cores >= 0.0)
+                .then_some(((usage.cpu_cores * 1e9).round() / 1e6).ceil()),
             memory: has_memory.then_some(usage.memory_bytes * 1000.0),
         }
     }
@@ -188,8 +187,14 @@ mod tests {
         api.set_authorization_mode(rbac::Mode::Rbac);
         let api = Arc::new(api);
         let token = credential(&api, "default")?;
-        assert!(api.authenticate_service_account(&token, &crate::kube::sa_token::DEFAULT_AUDIENCES).is_err());
-        assert!(api.authenticate_service_account(&token, &["https://metrics.k8s.io"]).is_ok());
+        assert!(
+            api.authenticate_service_account(&token, &crate::kube::sa_token::DEFAULT_AUDIENCES)
+                .is_err()
+        );
+        assert!(
+            api.authenticate_service_account(&token, &["https://metrics.k8s.io"])
+                .is_ok()
+        );
         let payload = token.split('.').nth(1).expect("JWT payload");
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload)?;
         let claims: Value = serde_json::from_slice(&payload)?;

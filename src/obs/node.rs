@@ -203,7 +203,9 @@ impl Collector {
             match &c.cgroup {
                 Some(dir) => {
                     let Some(cpu) = read(&dir.join("cpu.stat")) else { continue };
-                    push("container_cpu_usage_seconds_total", kv(&cpu, "usage_usec").unwrap_or(0) as f64 / 1e6);
+                    if let Some(usage) = kv(&cpu, "usage_usec") {
+                        push("container_cpu_usage_seconds_total", usage as f64 / 1e6);
+                    }
                     push("container_cpu_user_seconds_total", kv(&cpu, "user_usec").unwrap_or(0) as f64 / 1e6);
                     push("container_cpu_system_seconds_total", kv(&cpu, "system_usec").unwrap_or(0) as f64 / 1e6);
                     if let Some(p) = kv(&cpu, "nr_periods").filter(|p| *p > 0) {
@@ -211,11 +213,12 @@ impl Collector {
                         push("container_cpu_cfs_throttled_periods_total", kv(&cpu, "nr_throttled").unwrap_or(0) as f64);
                         push("container_cpu_cfs_throttled_seconds_total", kv(&cpu, "throttled_usec").unwrap_or(0) as f64 / 1e6);
                     }
-                    let current = read_u64(&dir.join("memory.current")).unwrap_or(0);
                     let stat = read(&dir.join("memory.stat")).unwrap_or_default();
-                    let inactive = kv(&stat, "inactive_file").unwrap_or(0);
-                    push("container_memory_usage_bytes", current as f64);
-                    push("container_memory_working_set_bytes", current.saturating_sub(inactive) as f64);
+                    if let Some(current) = read_u64(&dir.join("memory.current")) {
+                        let inactive = kv(&stat, "inactive_file").unwrap_or(0);
+                        push("container_memory_usage_bytes", current as f64);
+                        push("container_memory_working_set_bytes", current.saturating_sub(inactive) as f64);
+                    }
                     push("container_memory_rss", kv(&stat, "anon").unwrap_or(0) as f64);
                     push("container_memory_cache", kv(&stat, "file").unwrap_or(0) as f64);
                     if let Some(max) = read(&dir.join("memory.max")).and_then(|m| m.trim().parse::<f64>().ok()) {
@@ -456,6 +459,35 @@ mod tests {
         assert!(find("machine_cpu_cores").unwrap() >= 1.0);
         #[cfg(target_os = "linux")]
         assert!(find("node_memory_MemTotal_bytes").unwrap() > 0.0);
+    }
+
+    #[test]
+    fn unreadable_container_usage_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut collector = Collector::new("n1", dir.path());
+        let pods = [PodRef {
+            namespace: "default".into(),
+            name: "web".into(),
+            containers: vec![ContainerRef {
+                name: "app".into(),
+                cgroup: Some(dir.path().into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let usage = |samples: &[(Labels, f64)], name| {
+            samples.iter().find(|(labels, _)| labels.iter().any(|(k, v)| k == "__name__" && v == name)).map(|(_, value)| *value)
+        };
+        std::fs::write(dir.path().join("cpu.stat"), "user_usec 0\n").unwrap();
+        let incomplete = collector.sample(&pods, &[]);
+        assert_eq!(usage(&incomplete, "container_cpu_usage_seconds_total"), None);
+        assert_eq!(usage(&incomplete, "container_memory_working_set_bytes"), None);
+
+        std::fs::write(dir.path().join("cpu.stat"), "usage_usec 0\n").unwrap();
+        std::fs::write(dir.path().join("memory.current"), "0\n").unwrap();
+        let idle = collector.sample(&pods, &[]);
+        assert_eq!(usage(&idle, "container_cpu_usage_seconds_total"), Some(0.0));
+        assert_eq!(usage(&idle, "container_memory_working_set_bytes"), Some(0.0));
     }
 
     #[test]

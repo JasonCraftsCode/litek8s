@@ -1250,6 +1250,9 @@ async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
     let state = Arc::new(ApiState::open(None, addr.clone(), false)?);
     let controllers = tokio::spawn(litek8s::kube::controllers::run(state.clone()));
     let server = tokio::spawn(serve_listener(state, listener));
+    let (code, integrations) = get(&addr, "/litek8s/v1/integrations").await?;
+    assert_eq!(code, 200, "{integrations}");
+    assert_eq!(integrations["hpaController"], "disabled");
     let deployments = "/apis/apps/v1/namespaces/default/deployments";
     let hpas = "/apis/autoscaling/v1/namespaces/default/horizontalpodautoscalers";
     let (code, response) = post(&addr, deployments, json!({
@@ -1267,13 +1270,14 @@ async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
     assert_eq!(response["spec"]["targetCPUUtilizationPercentage"], 80);
 
     let scale = format!("{deployments}/manual/scale");
-    let (code, updated) = call(&addr, "PATCH", &scale, "application/merge-patch+json", r#"{"spec":{"replicas":3}}"#).await?;
+    let (code, updated) = call(&addr, "PATCH", &scale, "application/merge-patch+json", r#"{"spec":{"replicas":5}}"#).await?;
     assert_eq!(code, 200, "{updated}");
-    assert_eq!(updated["spec"]["replicas"], 3);
+    assert_eq!(updated["spec"]["replicas"], 5);
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let (_, deployment) = get(&addr, &format!("{deployments}/manual")).await?;
-            if deployment["status"]["observedGeneration"].is_number() {
+            if deployment["status"]["observedGeneration"].is_number()
+                && deployment["status"]["observedGeneration"] == deployment["metadata"]["generation"] {
                 return Ok::<_, anyhow::Error>(());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1281,7 +1285,7 @@ async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
     }).await??;
     let (_, hpa) = get(&addr, &format!("{hpas}/manual")).await?;
     assert!(hpa["status"].is_null());
-    assert_eq!(get(&addr, &scale).await?.1["spec"]["replicas"], 3);
+    assert_eq!(get(&addr, &scale).await?.1["spec"]["replicas"], 5);
     controllers.abort();
     server.abort();
     let _ = tokio::join!(controllers, server);
