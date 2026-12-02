@@ -536,12 +536,9 @@ impl RequestAudit {
         }
     }
 
-    pub fn capture(&mut self, has_body: bool) -> Option<CaptureRequest> {
+    pub fn capture(&mut self) -> Option<CaptureRequest> {
         let record = self.record.as_mut()?;
         record.event.object_ref.as_ref()?;
-        if !has_body && record.selection.level != Level::RequestResponse {
-            return None;
-        }
         let capture = record.capture.get_or_insert_with(Default::default).clone();
         Some(CaptureRequest {
             selection: record.selection,

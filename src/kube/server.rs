@@ -1181,6 +1181,14 @@ impl Req {
         &self.body
     }
 
+    /// Preserve a proxied body as a stream at every audit level.
+    fn proxied(&self, response: Response<Body>) -> Response<Body> {
+        if let Some(audit) = &self.audit {
+            audit.skip_response();
+        }
+        response
+    }
+
     pub(crate) fn take_upgrade(&self) -> Option<PendingUpgrade> {
         self.upgrade.lock().unwrap().take()
     }
@@ -1562,7 +1570,7 @@ async fn handle_http(
                 .into_response();
         }
     };
-    let capture = audit.and_then(|audit| audit.capture(!body.is_empty()));
+    let capture = audit.and_then(RequestAudit::capture);
     let req = Req {
         method: parts.method.clone(),
         path: path.clone(),
@@ -2023,10 +2031,7 @@ async fn resource_request(
 ) -> Result<Response<Body>, ApiError> {
     // A group version an APIService delegates to an extension API server.
     if let Some(api) = super::aggregator::service_for(state, group, version) {
-        if let Some(audit) = &req.audit {
-            audit.skip_response();
-        }
-        return super::aggregator::proxy(state, &api, &req.path, req).await;
+        return super::aggregator::proxy(state, &api, &req.path, req).await.map(|response| req.proxied(response));
     }
     if group == crate::obs::resource_metrics::GROUP && version == crate::obs::resource_metrics::VERSION {
         return state.resource_metrics(req, rest);
@@ -2061,16 +2066,10 @@ async fn resource_request(
         }
         match rest {
             ["namespaces", ns, "pods", name, "proxy", tail @ ..] => {
-                if let Some(audit) = &req.audit {
-                    audit.skip_response();
-                }
-                return super::proxy::pod(state, ns, name, &proxied(tail), req).await;
+                return super::proxy::pod(state, ns, name, &proxied(tail), req).await.map(|response| req.proxied(response));
             }
             ["namespaces", ns, "services", name, "proxy", tail @ ..] => {
-                if let Some(audit) = &req.audit {
-                    audit.skip_response();
-                }
-                return super::proxy::service(state, ns, name, &proxied(tail), req).await;
+                return super::proxy::service(state, ns, name, &proxied(tail), req).await.map(|response| req.proxied(response));
             }
             _ => {}
         }
@@ -5014,7 +5013,7 @@ impl ApiState {
             return Ok(Response::from_parts(parts, full(Bytes::new())));
         }
         let (parts, body) = resp.into_parts();
-        Ok(Response::from_parts(parts, body.map_err(std::io::Error::other).boxed_unsync()))
+        Ok(req.proxied(Response::from_parts(parts, body.map_err(std::io::Error::other).boxed_unsync())))
     }
 
     pub(crate) fn resource(&self, group: &str, plural: &str) -> Option<ResourceType> {
