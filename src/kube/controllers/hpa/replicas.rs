@@ -10,6 +10,7 @@ use crate::kube::quantity;
 
 const CPU_INITIALIZATION_MS: i64 = 5 * 60 * 1000;
 const CPU_READINESS_DELAY_MS: i64 = 30 * 1000;
+const DOWNSCALE_STABILIZATION_SECONDS: i64 = 300;
 const HISTORY_MS: i64 = 3600 * 1000;
 
 pub(super) struct Recommendation {
@@ -45,8 +46,16 @@ fn sample_usable(pod: &Value, container: &str, sample: &Sample, now: i64, max_ag
     let state = &status["state"];
     state.get("waiting").is_none()
         && state.get("terminated").is_none()
-        && util::parse_time(util::s(state, "/running/startedAt"))
-            .is_none_or(|started| window_start >= started.timestamp_millis())
+        && util::parse_time(util::s(state, "/running/startedAt")).is_none_or(|started| {
+            // Pod status normally truncates startedAt to whole seconds.
+            // A sample taken within that second might precede the restart.
+            let precision_ms = if started.timestamp_subsec_nanos() == 0 {
+                1000
+            } else {
+                1
+            };
+            window_start >= started.timestamp_millis() + precision_ms
+        })
 }
 
 fn cpu_ready(pod: &Value, sample: &Sample, now: i64) -> bool {
@@ -302,10 +311,23 @@ impl History {
         self.recommendations
             .retain(|(at, _)| *at > now - HISTORY_MS);
         self.changes.retain(|(at, _)| *at > now - HISTORY_MS);
-        let up = &hpa["spec"]["behavior"]["scaleUp"];
-        let down = &hpa["spec"]["behavior"]["scaleDown"];
+        let min = hpa["spec"]["minReplicas"].as_i64().unwrap_or(1);
+        let max = hpa["spec"]["maxReplicas"]
+            .as_i64()
+            .unwrap_or(current)
+            .max(min);
+        let behavior = &hpa["spec"]["behavior"];
+        if behavior.is_null() {
+            return self.normalize_legacy(current, desired, now, min, max);
+        }
+        let up = &behavior["scaleUp"];
+        let down = &behavior["scaleDown"];
         let up_since = now - up["stabilizationWindowSeconds"].as_i64().unwrap_or(0) * 1000;
-        let down_since = now - down["stabilizationWindowSeconds"].as_i64().unwrap_or(300) * 1000;
+        let down_since = now
+            - down["stabilizationWindowSeconds"]
+                .as_i64()
+                .unwrap_or(DOWNSCALE_STABILIZATION_SECONDS)
+                * 1000;
         let mut up_goal = desired;
         let mut down_goal = desired;
         for (time, replicas) in &self.recommendations {
@@ -330,22 +352,11 @@ impl History {
         } else {
             let limit = self.limit(rule, current, is_up, now);
             if is_up {
-                // HPAs without behavior use Kubernetes' legacy scale-up ceiling.
-                let limit = if hpa["spec"]["behavior"].is_null() {
-                    limit.min(current.saturating_mul(2).max(4))
-                } else {
-                    limit
-                };
                 stabilized.min(limit)
             } else {
                 stabilized.max(limit)
             }
         };
-        let min = hpa["spec"]["minReplicas"].as_i64().unwrap_or(1);
-        let max = hpa["spec"]["maxReplicas"]
-            .as_i64()
-            .unwrap_or(current)
-            .max(min);
         if limited < min {
             (min, "TooFewReplicas")
         } else if limited > max {
@@ -370,6 +381,38 @@ impl History {
             )
         } else {
             (limited, "DesiredWithinRange")
+        }
+    }
+
+    fn normalize_legacy(
+        &mut self,
+        current: i64,
+        desired: i64,
+        now: i64,
+        min: i64,
+        max: i64,
+    ) -> (i64, &'static str) {
+        let cutoff = now - DOWNSCALE_STABILIZATION_SECONDS * 1000;
+        let stabilized = self
+            .recommendations
+            .iter()
+            .filter(|(at, _)| *at >= cutoff)
+            .map(|(_, replicas)| *replicas)
+            .fold(desired, i64::max);
+        self.recommendations.push_back((now, desired));
+        let ceiling = current.saturating_mul(2).max(4);
+        if stabilized < min {
+            (min, "TooFewReplicas")
+        } else if stabilized > max.min(ceiling) {
+            if ceiling < max {
+                (ceiling, "ScaleUpLimit")
+            } else {
+                (max, "TooManyReplicas")
+            }
+        } else if stabilized != desired {
+            (stabilized, "ScaleDownStabilized")
+        } else {
+            (stabilized, "DesiredWithinRange")
         }
     }
 
@@ -500,7 +543,9 @@ mod tests {
                 .replicas
         };
         assert_eq!(recommend(&samples), 2);
-        samples.get_mut("b").unwrap().get_mut("app").unwrap().window = 5_000;
+        samples.get_mut("b").unwrap().get_mut("app").unwrap().window = 4_500;
+        assert_eq!(recommend(&samples), 2);
+        samples.get_mut("b").unwrap().get_mut("app").unwrap().window = 4_000;
         assert_eq!(recommend(&samples), 1);
     }
 
@@ -535,6 +580,18 @@ mod tests {
                 (expected, "ScaleUpLimit")
             );
         }
+        let hpa = json!({"spec":{"maxReplicas":20}});
+        let mut history = History::start(&hpa, now, 1);
+        assert_eq!(history.normalize(&hpa, 1, 10, now), (4, "ScaleUpLimit"));
+        history.record_scale(now, 3);
+        assert_eq!(
+            history.normalize(&hpa, 4, 4, now + 15_000),
+            (8, "ScaleUpLimit")
+        );
+        assert_eq!(
+            history.normalize(&hpa, 8, 4, now + 330_000),
+            (4, "DesiredWithinRange")
+        );
     }
 
     #[test]

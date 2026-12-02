@@ -40,10 +40,8 @@ impl<'a> Target<'a> {
         let reference = &hpa["spec"]["scaleTargetRef"];
         // Kubernetes resolves HPA targets by group and kind, even when the
         // reference uses a version the API server no longer serves.
-        let version = reference["apiVersion"].as_str().unwrap_or_default();
-        if !version.is_empty()
-            && version.strip_prefix("apps/").is_none_or(|version| version.contains('/'))
-        {
+        let (group, version) = reference["apiVersion"].as_str()?.split_once('/')?;
+        if group != "apps" || version.contains('/') {
             return None;
         }
         let plural = match reference["kind"].as_str()? {
@@ -546,7 +544,8 @@ mod tests {
     #[test]
     fn target_reference_resolves_removed_apps_versions() {
         for (version, expected) in [
-            ("", Some("deployments")),
+            ("", None),
+            ("v1", None),
             ("apps/v1", Some("deployments")),
             ("apps/v1beta2", Some("deployments")),
             ("example.org/v1", None),

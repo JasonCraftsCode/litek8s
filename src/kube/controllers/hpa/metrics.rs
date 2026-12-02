@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::kube::{aggregator, cel, quantity, rbac, server::ApiState};
+use crate::kube::{aggregator, cel, rbac, server::ApiState};
 use crate::obs::{resource_metrics, tsdb};
 
 use super::super::util;
@@ -37,11 +37,7 @@ impl Sample {
     fn from_aggregate(pod: &Value, container: &Value) -> Option<Self> {
         let timestamp = util::parse_time(pod["timestamp"].as_str()?)?.timestamp_millis();
         let window = cel::eval::parse_go_duration(pod["window"].as_str()?).ok()? / 1_000_000;
-        let usage = |name: &str| {
-            quantity::milli_of(&container["usage"][name])
-                .filter(|q| *q >= 0)
-                .map(|q| q as f64)
-        };
+        let usage = |name: &str| aggregate_milli_value(&container["usage"][name]);
         Some(Self {
             timestamp,
             window,
@@ -49,6 +45,31 @@ impl Sample {
             memory: usage("memory"),
         })
     }
+}
+
+fn aggregate_milli_value(value: &Value) -> Option<f64> {
+    use cel::lib::Quantity;
+
+    let quantity = match value {
+        Value::String(text) => Quantity::parse(text.trim())?,
+        Value::Number(number) => Quantity::parse(&number.to_string())?,
+        _ => return None,
+    };
+    let mantissa = u128::try_from(quantity.mantissa).ok()?;
+    if mantissa == 0 {
+        return Some(0.0);
+    }
+    // Kubernetes' MilliValue rounds up. Use the exact decimal so an
+    // integral millicore value cannot round up due to floating-point error.
+    let exponent = quantity.exp + 3;
+    let milli = if exponent < 0 {
+        10u128
+            .checked_pow(exponent.unsigned_abs())
+            .map_or(1, |divisor| mantissa.div_ceil(divisor))
+    } else {
+        mantissa.checked_mul(10u128.checked_pow(exponent as u32)?)?
+    };
+    i64::try_from(milli).ok().map(|value| value as f64)
 }
 
 pub(super) type PodSamples = HashMap<String, BTreeMap<String, Sample>>;
@@ -311,5 +332,30 @@ mod tests {
         let result = aggregate(state, selected, "default".into(), token).await;
         assert!(result.is_err_and(|error| error.to_string().contains("requires verified TLS")));
         Ok(())
+    }
+
+    #[test]
+    fn aggregated_usage_uses_kubernetes_milli_value() {
+        let builtin = Sample::from_builtin(
+            resource_metrics::Usage {
+                ts: 100_000,
+                window_ms: 10_000,
+                cpu_cores: 0.0011,
+                memory_bytes: 128.0 * 1024.0 * 1024.0,
+            },
+            true,
+        );
+        let aggregate = Sample::from_aggregate(
+            &json!({"timestamp":"1970-01-01T00:01:40Z", "window":"10s"}),
+            &json!({"usage":{"cpu":"1100000n","memory":"128Mi"}}),
+        )
+        .unwrap();
+        assert_eq!(builtin.cpu, Some(2.0));
+        assert_eq!(aggregate.cpu, builtin.cpu);
+        assert_eq!(aggregate.memory, builtin.memory);
+        assert_eq!(aggregate_milli_value(&json!("15000000n")), Some(15.0));
+        assert_eq!(aggregate_milli_value(&json!(0.0011)), Some(2.0));
+        assert_eq!(aggregate_milli_value(&json!("1n")), Some(1.0));
+        assert_eq!(aggregate_milli_value(&json!("-1n")), None);
     }
 }
