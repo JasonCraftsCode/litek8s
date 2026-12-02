@@ -1990,8 +1990,14 @@ async fn resource_request(
 ) -> Result<Response<Body>, ApiError> {
     // A group version an APIService delegates to an extension API server.
     if let Some(api) = super::aggregator::service_for(state, group, version) {
-        let watching = matches!(req.q("watch"), Some("true" | "1")) || rest.first() == Some(&"watch");
-        let seat = if watching { drop(seat); None } else { seat };
+        let watching = req.method == Method::GET
+            && (matches!(req.q("watch"), Some("true" | "1")) || rest.first() == Some(&"watch"));
+        let seat = if watching {
+            drop(seat);
+            None
+        } else {
+            seat
+        };
         return super::aggregator::proxy(state, &api, &req.path, req, seat).await;
     }
     if group == crate::obs::resource_metrics::GROUP && version == crate::obs::resource_metrics::VERSION {
