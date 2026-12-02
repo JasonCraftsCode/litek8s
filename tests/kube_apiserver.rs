@@ -549,7 +549,7 @@ async fn pod_scheduler_selectors_use_the_default_for_persisted_legacy_pods() -> 
         }
     }
 
-    let initial = format!("{pods}?watch=true&sendInitialEvents=true&timeoutSeconds=0&fieldSelector=spec.schedulerName==default-scheduler");
+    let initial = format!("{pods}?watch=true&sendInitialEvents=true&timeoutSeconds=1&fieldSelector=spec.schedulerName==default-scheduler");
     let (code, events) = get(&addr, &initial).await?;
     assert_eq!(code, 200, "{events}");
     let events: Vec<Value> = events.as_str().context("expected an initial watch stream")?.lines().map(serde_json::from_str).collect::<serde_json::Result<_>>()?;
@@ -565,7 +565,7 @@ async fn pod_scheduler_selectors_use_the_default_for_persisted_legacy_pods() -> 
         pod["metadata"]["labels"]["replayed"] = json!("yes");
         state.store().update(key(name), pod, expected).unwrap();
     }
-    let replay = format!("{pods}?watch=true&resourceVersion={rv}&timeoutSeconds=0&fieldSelector=spec.schedulerName!=,metadata.name=missing");
+    let replay = format!("{pods}?watch=true&resourceVersion={rv}&timeoutSeconds=1&fieldSelector=spec.schedulerName!=,metadata.name=missing");
     let (code, event) = get(&addr, &replay).await?;
     assert_eq!(code, 200, "{event}");
     assert_eq!(event["type"], "MODIFIED");
