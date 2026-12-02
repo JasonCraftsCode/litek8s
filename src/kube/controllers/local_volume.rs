@@ -575,15 +575,17 @@ pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
             pv = protect(api, "persistentvolumes", pv, RECLAIM_FINALIZER, true)?;
             pv = protect(api, "persistentvolumes", pv, VOLUME_PROTECTION, true)?;
         }
+        if uid.is_empty() {
+            volume_phase(api, pv, "Available")?;
+            return Ok(None);
+        }
         if let Some(claim) = claim {
             let requested = s(claim, "/spec/volumeName");
             if requested == name || requested.is_empty() {
                 return Ok(None);
             }
         }
-        if uid.is_empty()
-            || (claim.is_some() && (managed_node(&pv).is_none() || reclaim_policy(&pv) != "Delete"))
-        {
+        if claim.is_some() && (managed_node(&pv).is_none() || reclaim_policy(&pv) != "Delete") {
             return Ok(None);
         }
         if managed_node(&pv).is_some()
@@ -797,6 +799,31 @@ mod tests {
             s(&get_pv(&api, "original"), "/spec/claimRef/uid"),
             "foreign"
         );
+    }
+
+    #[test]
+    fn released_local_volume_becomes_available_after_removing_the_previous_uid() {
+        for new_reservation in [
+            Value::Null,
+            json!({"namespace": "default", "name": "replacement"}),
+        ] {
+            let api = open(None);
+            let mut pv = volume(&api, "retained", "Retain");
+            pv["spec"]["claimRef"] =
+                json!({"namespace": "default", "name": "gone", "uid": "old-claim"});
+            api.update_object("", "persistentvolumes", pv).unwrap();
+            reconcile_volume(&api, "retained").unwrap();
+
+            let mut pv = get_pv(&api, "retained");
+            assert_eq!(s(&pv, "/status/phase"), "Released");
+            pv["spec"]["claimRef"] = new_reservation.clone();
+            api.update_object("", "persistentvolumes", pv).unwrap();
+            reconcile_volume(&api, "retained").unwrap();
+
+            let pv = get_pv(&api, "retained");
+            assert_eq!(s(&pv, "/status/phase"), "Available");
+            assert_eq!(pv["spec"]["claimRef"], new_reservation);
+        }
     }
 
     #[tokio::test]
