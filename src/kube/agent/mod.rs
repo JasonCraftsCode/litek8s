@@ -331,6 +331,7 @@ pub struct Agent<R: PodRuntime> {
     pod_events: std::sync::atomic::AtomicBool,
     /// pod uid → its persistent volume claims (volume metrics).
     claims: Mutex<HashMap<String, Vec<crate::obs::node::ClaimRef>>>,
+    volume_reclaim: tokio::sync::Mutex<()>,
     /// Observability settings from the server, and the sampler task.
     obs: Mutex<(Option<crate::obs::ObsSettings>, Option<JoinHandle<()>>)>,
 }
@@ -423,6 +424,7 @@ impl<R: PodRuntime> Agent<R> {
             overlay_reports: Default::default(),
             pod_events: Default::default(),
             claims: Mutex::default(),
+            volume_reclaim: Default::default(),
             obs: Mutex::default(),
         });
         let weak = Arc::downgrade(&agent);
@@ -722,6 +724,7 @@ impl<R: PodRuntime> Agent<R> {
         }
         features.push(protocol::MACHINE_FEATURE.into());
         features.push(protocol::POD_EVENTS_FEATURE.into());
+        features.push(protocol::VOLUME_RECLAIM_FEATURE.into());
         if self.csi.is_some() {
             features.push(csi::FEATURE.into());
         }
@@ -829,6 +832,21 @@ impl<R: PodRuntime> Agent<R> {
         }
     }
 
+    async fn reclaim_volume(&self, link: &Arc<Link>, name: &str, uid: &str) -> Result<()> {
+        use crate::kube::controllers::local_volume;
+        let Ok(_guard) = self.volume_reclaim.try_lock() else { return Ok(()) };
+        let Some(pv) = link.get("persistentvolumes", "", name).await? else { return Ok(()) };
+        if !self.link().is_some_and(|current| Arc::ptr_eq(&current, link))
+            || pv.pointer("/metadata/uid").and_then(Value::as_str) != Some(uid)
+            || !local_volume::reclaim_requested(&pv, &self.config.node_name)
+        {
+            return Ok(());
+        }
+        self.rt.remove_volume(&volumes::pv_volume_name(name)).await?;
+        link.send(Message::VolumeReclaimed { name: name.into(), uid: uid.into() }).await;
+        Ok(())
+    }
+
     async fn handle(self: &Arc<Self>, link: &Arc<Link>, msg: Message) {
         match msg {
             Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, network_policy, pod_events, csi_enabled, .. } => {
@@ -876,6 +894,15 @@ impl<R: PodRuntime> Agent<R> {
             Message::SyncDone => {
                 let agent = self.clone();
                 tokio::spawn(async move { agent.cleanup_orphans().await });
+            }
+            Message::VolumeReclaim { name, uid } => {
+                let agent = self.clone();
+                let link = link.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = agent.reclaim_volume(&link, &name, &uid).await {
+                        eprintln!("node-agent: local volume reclaim of {name}: {error:#}");
+                    }
+                });
             }
             Message::VolumeDelete { name } => {
                 let rt = self.rt.clone();

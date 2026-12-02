@@ -171,6 +171,8 @@ litek8s volume move db/data-postgres-0 --to node-2 --scale
 - A GitOps controller that heals replicas (Argo CD, litecd) can scale the
   workload back mid-copy: pause it first.
 
+For permanent node loss, see [Backing up and restoring local volumes](local-volumes.md).
+
 ## Testing
 
 `bench/cluster-e2e.sh` boots three Ubuntu 24.04 VMs (`bench/vm.sh`) and

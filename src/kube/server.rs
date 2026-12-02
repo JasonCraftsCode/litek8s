@@ -2941,7 +2941,7 @@ impl ApiState {
     }
 
     fn delete_namespace(&self, key: &ObjectKey, old: Value, expected: Option<u64>) -> Result<Value, StoreError> {
-        use super::controllers::csi;
+        use super::controllers::{csi, local_volume};
         let _cascade = self.namespace_cleanup.try_lock().map_err(|_| StoreError::Conflict)?;
         let current = self.store.resource_version_of(key).ok_or(StoreError::NotFound)?;
         if expected.or_else(|| resource_version(&old)) != Some(current) {
@@ -2958,12 +2958,15 @@ impl ApiState {
             marked = self.store.update(key.clone(), marked, Some(current))?;
         }
         let children = self.store.objects_in_namespace(&key.name);
-        let protected = self.integrations.enable_csi
-            && children.iter().any(|(key, object)| csi::protected_child(key, object));
+        let protected = children.iter().any(|(key, object)| {
+            (self.integrations.enable_csi || local_volume::is_managed_claim(object))
+                && csi::protected_child(key, object)
+        });
         if protected {
+            let finalizer = if self.integrations.enable_csi { csi::NAMESPACE_PROTECTION } else { local_volume::NAMESPACE_PROTECTION };
             let mut finalizers = meta(&marked).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default();
-            if !finalizers.iter().any(|entry| entry == csi::NAMESPACE_PROTECTION) {
-                finalizers.push(json!(csi::NAMESPACE_PROTECTION));
+            if !finalizers.iter().any(|entry| entry == finalizer) {
+                finalizers.push(json!(finalizer));
                 let expected = resource_version(&marked);
                 marked["metadata"]["finalizers"] = json!(finalizers);
                 marked = self.store.update(key.clone(), marked, expected)?;
@@ -3396,6 +3399,13 @@ impl ApiState {
                 }
             }
             return Ok(result);
+        }
+        use super::controllers::local_volume::{RECLAIM_FINALIZER, has_finalizer};
+        if rt.group.is_empty() && rt.plural == "persistentvolumes"
+            && meta(old).contains_key("deletionTimestamp") && has_finalizer(old, RECLAIM_FINALIZER)
+            && old.get("spec") != new.get("spec")
+        {
+            return Err(ApiError::bad_request("cannot change the spec of a local persistentvolume during deletion"));
         }
         new["kind"] = json!(rt.kind);
         new["apiVersion"] = json!(rt.api_version());
@@ -4094,8 +4104,15 @@ impl ApiState {
                 }
             }
             ("", "PersistentVolume") if old.is_none() => {
+                use super::controllers::local_volume;
+                local_volume::default_finalizers(obj);
                 if obj.pointer("/status/phase").is_none() {
-                    obj["status"] = json!({"phase": if obj.pointer("/spec/claimRef").is_some() { "Bound" } else { "Available" }});
+                    let bound = if local_volume::managed_node(obj).is_some() {
+                        obj.pointer("/spec/claimRef/uid").and_then(Value::as_str).is_some_and(|uid| !uid.is_empty())
+                    } else {
+                        obj.pointer("/spec/claimRef").is_some_and(|reference| !reference.is_null())
+                    };
+                    obj["status"] = json!({"phase": if bound { "Bound" } else { "Available" }});
                 }
             }
             ("batch", "Job") => {
@@ -5024,9 +5041,18 @@ impl ApiState {
             .store
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, name))?;
-        self.admit_internal(&rt, "DELETE", ns, name, None, Some(&old), old.clone())?;
-        self.delete_object(&rt, &key, old, None)
-            .map_err(|e| ApiError::from_store(e, &rt, name))
+        self.delete_current(group, plural, &old)
+    }
+
+    /// Delete only the resource version on which a controller made its decision.
+    pub(crate) fn delete_current(&self, group: &str, plural: &str, obj: &Value) -> Result<Value, ApiError> {
+        let rt = self.internal_rt(group, plural)?;
+        let ns = meta(obj).get("namespace").and_then(Value::as_str).unwrap_or_default();
+        let name = name_of(obj);
+        let key = key_for(&rt, Some(ns), &name);
+        self.admit_internal(&rt, "DELETE", ns, &name, None, Some(obj), obj.clone())?;
+        self.delete_object(&rt, &key, obj.clone(), resource_version(obj))
+            .map_err(|e| ApiError::from_store(e, &rt, &name))
     }
 
     pub(crate) fn tls(&self) -> Option<&tls::ServerTls> {

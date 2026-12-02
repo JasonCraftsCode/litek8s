@@ -18,6 +18,7 @@ mod gc;
 mod history;
 pub(crate) mod hpa;
 mod job;
+pub(crate) mod local_volume;
 mod misc;
 mod node_lifecycle;
 mod replicaset;
@@ -56,8 +57,8 @@ pub(crate) enum Kind {
     Service,
     /// Per-namespace bootstrap objects (`kube-root-ca.crt`).
     Namespace,
-    /// Reclaim the volume of a deleted claim.
-    VolumeClaim,
+    LocalClaim,
+    LocalVolume,
     CsiClaim,
     CsiVolume,
     /// Node health: heartbeats, taints, evictions.
@@ -282,11 +283,17 @@ impl Manager {
                 }
             }
         }
-        if api.integrations().enable_csi {
-            for key in store.keys_of_resource("", "persistentvolumeclaims") {
+        for key in store.keys_of_resource("", "persistentvolumeclaims") {
+            self.enqueue(Kind::LocalClaim, &key.namespace, &key.name);
+            if api.integrations().enable_csi {
                 self.enqueue(Kind::CsiClaim, &key.namespace, &key.name);
             }
-            self.enqueue_csi_volumes();
+        }
+        for key in store.keys_of_resource("", "persistentvolumes") {
+            self.enqueue(Kind::LocalVolume, "", &key.name);
+            if api.integrations().enable_csi {
+                self.enqueue(Kind::CsiVolume, "", &key.name);
+            }
         }
         self.enqueue(Kind::EventTtl, "", "");
         // Heartbeat clocks start now: a restart must not expire anyone.
@@ -405,8 +412,9 @@ impl Manager {
             ("batch", "cronjobs") => self.enqueue(Kind::CronJob, ns, name),
             ("policy", "poddisruptionbudgets") if event.event != EventType::Deleted => self.enqueue(Kind::Pdb, ns, name),
             ("", "pods") => {
-                if self.api.integrations().enable_csi {
-                    for name in csi::claims(obj) {
+                for name in csi::claims(obj) {
+                    self.enqueue(Kind::LocalClaim, ns, name);
+                    if self.api.integrations().enable_csi {
                         self.enqueue_csi_claim(ns, name);
                     }
                 }
@@ -465,27 +473,49 @@ impl Manager {
             // Deleted or edited: put the CA bundle back.
             ("", "configmaps") if name == super::defaults::ROOT_CA_CONFIGMAP => self.enqueue(Kind::Namespace, "", ns),
             ("", "persistentvolumeclaims") => {
+                let volume = util::s(obj, "/spec/volumeName");
                 if event.event == EventType::Deleted {
-                    self.enqueue(Kind::VolumeClaim, ns, name);
+                    let pv_name = if volume.is_empty() { format!("pvc-{}", util::uid(obj)) } else { volume.to_owned() };
+                    self.enqueue(Kind::LocalVolume, "", &pv_name);
+                } else {
+                    self.enqueue(Kind::LocalClaim, ns, name);
+                    if !volume.is_empty() {
+                        self.enqueue(Kind::LocalVolume, "", volume);
+                    }
                 }
                 if self.api.integrations().enable_csi {
                     self.enqueue_csi_claim(ns, name);
-                    let volume = util::s(obj, "/spec/volumeName");
                     if !volume.is_empty() {
                         self.enqueue(Kind::CsiVolume, "", volume);
                     }
                 }
                 self.retry_unschedulable();
             }
-            ("", "persistentvolumes") if self.api.integrations().enable_csi => {
-                self.enqueue(Kind::CsiVolume, "", name);
-                let claim = util::s(obj, "/spec/claimRef/name");
-                if claim.is_empty() && !csi::driver(obj).is_empty() {
-                    for key in self.api.store().keys_of_resource("", "persistentvolumeclaims") {
-                        self.enqueue(Kind::CsiClaim, &key.namespace, &key.name);
+            ("", "persistentvolumes") => {
+                if event.event != EventType::Deleted {
+                    self.enqueue(Kind::LocalVolume, "", name);
+                }
+                // A claim can request a free PV before an operator creates it.
+                if event.event == EventType::Added && local_volume::is_local(obj)
+                    && obj.pointer("/spec/claimRef").is_none_or(Value::is_null)
+                {
+                    for claim in self.api.store().list("", "persistentvolumeclaims", None).0 {
+                        if util::s(&claim, "/spec/volumeName") == name {
+                            let (ns, claim_name) = util::ns_name(&claim);
+                            self.enqueue(Kind::LocalClaim, &ns, &claim_name);
+                        }
                     }
-                } else if !claim.is_empty() {
-                    self.enqueue(Kind::CsiClaim, util::s(obj, "/spec/claimRef/namespace"), claim);
+                }
+                if self.api.integrations().enable_csi {
+                    self.enqueue(Kind::CsiVolume, "", name);
+                    let claim = util::s(obj, "/spec/claimRef/name");
+                    if claim.is_empty() && !csi::driver(obj).is_empty() {
+                        for key in self.api.store().keys_of_resource("", "persistentvolumeclaims") {
+                            self.enqueue(Kind::CsiClaim, &key.namespace, &key.name);
+                        }
+                    } else if !claim.is_empty() {
+                        self.enqueue(Kind::CsiClaim, util::s(obj, "/spec/claimRef/namespace"), claim);
+                    }
                 }
                 self.retry_unschedulable();
             }
@@ -611,14 +641,14 @@ impl Manager {
                 Err(e) => Err(e),
             },
             Kind::Service => misc::reconcile_service(&api, ns, name),
-            Kind::Namespace if api.integrations().enable_csi
-                && api.get_object("", "namespaces", "", name).is_some_and(|ns| {
+            Kind::Namespace if api.get_object("", "namespaces", "", name).is_some_and(|ns| {
                     util::is_deleting(&ns) && ns.pointer("/metadata/finalizers").and_then(Value::as_array).is_some_and(|finalizers| {
-                        finalizers.iter().any(|entry| entry == csi::NAMESPACE_PROTECTION)
+                        finalizers.iter().any(|entry| entry == csi::NAMESPACE_PROTECTION || entry == local_volume::NAMESPACE_PROTECTION)
                     })
                 }) => csi::reconcile_namespace(&api, name),
             Kind::Namespace => misc::reconcile_namespace(&api, name),
-            Kind::VolumeClaim => misc::reclaim_volumes(&api, ns, name),
+            Kind::LocalClaim => local_volume::reconcile_claim(&api, ns, name),
+            Kind::LocalVolume => local_volume::reconcile_volume(&api, name),
             Kind::CsiClaim => csi::reconcile_claim(&api, ns, name),
             Kind::CsiVolume => csi::reconcile_volume(&api, name),
             Kind::Node => node_lifecycle::reconcile(&api, name, self.health.get(name)),

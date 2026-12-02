@@ -308,39 +308,6 @@ pub(crate) fn reconcile_namespace(api: &ApiState, ns: &str) -> Result<Requeue, A
     Ok(None)
 }
 
-pub(crate) const LOCAL_PROVISIONER: &str = "litek8s.dev/local-path";
-
-/// A claim was deleted: delete (or release) the volume that was bound to it.
-pub(crate) fn reclaim_volumes(api: &ApiState, ns: &str, claim: &str) -> Result<Requeue, ApiError> {
-    if api.get_object("", "persistentvolumeclaims", ns, claim).is_some() {
-        return Ok(None);
-    }
-    let (pvs, _) = api.store().list("", "persistentvolumes", None);
-    for pv in pvs {
-        if s(&pv, "/spec/claimRef/namespace") != ns || s(&pv, "/spec/claimRef/name") != claim {
-            continue;
-        }
-        // The CSI volume controller coordinates detach and reclaim with
-        // external sidecars.
-        if pv.pointer("/spec/csi").is_some() {
-            continue;
-        }
-        let provisioner = s(&pv, "/metadata/annotations/pv.kubernetes.io~1provisioned-by");
-        if !provisioner.is_empty() && provisioner != LOCAL_PROVISIONER {
-            continue;
-        }
-        if provisioner.is_empty() && pv.pointer("/spec/local").is_none() && pv.pointer("/spec/hostPath").is_none() {
-            continue;
-        }
-        if s(&pv, "/spec/persistentVolumeReclaimPolicy") == "Delete" {
-            let _ = api.delete_named("", "persistentvolumes", "", &util::name(&pv));
-        } else if s(&pv, "/status/phase") != "Released" {
-            util::write_status(api, "", "persistentvolumes", &pv, json!({"phase": "Released"}))?;
-        }
-    }
-    Ok(None)
-}
-
 /// How long Events are kept (kube-apiserver's `--event-ttl` default).
 const EVENT_TTL: chrono::Duration = chrono::Duration::hours(1);
 
@@ -896,44 +863,6 @@ mod tests {
         api.store().update(ObjectKey::new("", "namespaces", "", "gone"), ns, None).unwrap();
         reconcile_namespace(&api, "gone").unwrap();
         assert!(api.get_object("", "configmaps", "gone", ROOT_CA_CONFIGMAP).is_none());
-    }
-
-    fn pv(api: &ApiState, name: &str, claim: &str, policy: &str) {
-        let pv = json!({"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": name},
-            "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"], "hostPath": {"path": "/tmp/x"},
-                "persistentVolumeReclaimPolicy": policy, "claimRef": {"namespace": "default", "name": claim}}});
-        let created = api.create_object("", "persistentvolumes", None, pv).unwrap();
-        util::write_status(api, "", "persistentvolumes", &created, json!({"phase": "Bound"})).unwrap();
-    }
-
-    #[test]
-    fn volumes_of_deleted_claims_are_deleted_or_released() {
-        let api = api();
-        pv(&api, "pv-delete", "data", "Delete");
-        pv(&api, "pv-retain", "data", "Retain");
-        pv(&api, "pv-other", "logs", "Delete");
-        reclaim_volumes(&api, "default", "data").unwrap();
-
-        assert!(api.get_object("", "persistentvolumes", "", "pv-delete").is_none());
-        let retained = api.get_object("", "persistentvolumes", "", "pv-retain").unwrap();
-        assert_eq!(retained.pointer("/status/phase"), Some(&json!("Released")));
-        let other = api.get_object("", "persistentvolumes", "", "pv-other").unwrap();
-        assert_eq!(other.pointer("/status/phase"), Some(&json!("Bound")));
-
-        let rv = s(&retained, "/metadata/resourceVersion").to_string();
-        reclaim_volumes(&api, "default", "data").unwrap();
-        assert_eq!(s(&api.get_object("", "persistentvolumes", "", "pv-retain").unwrap(), "/metadata/resourceVersion"), rv);
-    }
-
-    #[test]
-    fn volumes_of_existing_claims_are_kept() {
-        let api = api();
-        pv(&api, "pv", "data", "Delete");
-        let pvc = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "data"},
-            "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}});
-        api.create_object("", "persistentvolumeclaims", Some("default"), pvc).unwrap();
-        reclaim_volumes(&api, "default", "data").unwrap();
-        assert!(api.get_object("", "persistentvolumes", "", "pv").is_some());
     }
 
     #[test]

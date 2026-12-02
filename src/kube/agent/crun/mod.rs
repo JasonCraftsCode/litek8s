@@ -823,6 +823,11 @@ impl PodRuntime for CrunPods {
             return Ok(());
         }
         let dir = self.volume_dir(name);
+        if name.starts_with("litek8s-pv-") && self.sandboxes().iter().any(|sandbox| {
+            !sandbox.stopped && sandbox.volumes.iter().any(|(_, path)| Path::new(path) == dir)
+        }) {
+            bail!("volume {name} is still in use");
+        }
         if dir.exists() {
             if sys::is_mount_point(&dir) {
                 sys::unmount(&dir);
