@@ -563,6 +563,9 @@ fn set_scheduled(api: &ApiState, mut pod: Value, status: &str, reason: &str, mes
 
 /// Create a node-local PersistentVolume for `pvc` on `node` and bind both.
 pub(crate) fn provision(api: &ApiState, pvc: &Value, node: &str) -> Result<(), ApiError> {
+    if !s(pvc, "/spec/volumeName").is_empty() {
+        return Ok(());
+    }
     let (ns, claim) = util::ns_name(pvc);
     let class = s(pvc, "/spec/storageClassName");
     let Some(storage_class) = api.get_object("storage.k8s.io", "storageclasses", "", class) else {
