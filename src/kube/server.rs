@@ -1560,8 +1560,9 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         upgrade: std::sync::Mutex::new(upgrade),
         user,
     };
+    let mut seat = seat;
     let routed = async {
-        if let Some(resp) = crate::obs::api::route(&state, &req.method, &path, &req.raw_query, &req.body, &req.content_type).await {
+        if let Some(resp) = crate::obs::api::route_with_seat(&state, &req.method, &path, &req.raw_query, &req.body, &req.content_type, &mut seat).await {
             return Ok(resp);
         }
         route(&state, &path, &req, seat).await
@@ -2054,11 +2055,22 @@ async fn resource_request(
         return state.resource_metrics(req, rest);
     }
     // Legacy `/api/v1/watch/...` form.
-    let (legacy_watch, rest) = match rest {
-        ["watch", tail @ ..] if req.method == Method::GET => (true, tail),
-        ["watch", ..] => return Err(ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "legacy watch URLs require GET")),
-        other => (false, other),
-    };
+    if let ["watch", tail @ ..] = rest {
+        if req.method != Method::GET {
+            return Err(ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "legacy watch URLs require GET"));
+        }
+        let target = resolve_target(state, group, version, tail)?;
+        if target.sub.is_some() || !target.rt.verbs().contains(&"watch") {
+            return Err(ApiError::not_found_path());
+        }
+        let ns = target.namespace.as_deref();
+        if let Some(name) = target.name {
+            let mut query = req.query.clone();
+            query.insert("fieldSelector".into(), format!("metadata.name={name}"));
+            return state.watch(&target.rt, ns, &req.clone_with_query(query), seat).await;
+        }
+        return state.watch(&target.rt, ns, req, seat).await;
+    }
     if group.is_empty() {
         // `.../pods/<name>[:port]/proxy/<path>`: the rest of the URL is the
         // path on the pod, trailing slash included.
@@ -2102,11 +2114,6 @@ async fn resource_request(
             } else {
                 state.list(rt, ns, req).await
             }
-        }
-        (&Method::GET, Some(name), None) if legacy_watch => {
-            let mut query = req.query.clone();
-            query.insert("fieldSelector".into(), format!("metadata.name={name}"));
-            state.watch(rt, ns, &req.clone_with_query(query), seat).await
         }
         (&Method::POST, None, None) if is_review(rt) => state.review(rt, ns, req).await,
         (&Method::GET, Some(name), Some("log")) if is_pods(rt) => {

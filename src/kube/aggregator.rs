@@ -91,11 +91,17 @@ pub(crate) async fn proxy(state: &Arc<ApiState>, api: &Value, path: &str, req: &
     }
     let request = builder.body(Full::new(req.body().clone())).map_err(|e| unavailable(e.into()))?;
     let deadline = req.deadline();
-    // The enclosing request deadline supplies the timeout response when it
-    // expires first. This timer handles an unavailable extension server.
-    let response = tokio::time::timeout(Duration::from_secs(30), send(state, api, request))
+    let connection_limit = Instant::now() + Duration::from_secs(30);
+    let request_limit = deadline.filter(|limit| *limit <= connection_limit);
+    let response = tokio::time::timeout_at(request_limit.unwrap_or(connection_limit), send(state, api, request))
         .await
-        .map_err(|_| unavailable(anyhow::anyhow!("timed out reaching the extension API server")))?
+        .map_err(|_| {
+            if request_limit.is_some() {
+                ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "request deadline expired reaching the extension API server")
+            } else {
+                unavailable(anyhow::anyhow!("timed out reaching the extension API server"))
+            }
+        })?
         .map_err(unavailable)?;
     let (parts, body) = response.into_parts();
     let body = body.map_err(std::io::Error::other).boxed_unsync();

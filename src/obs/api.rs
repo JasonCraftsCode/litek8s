@@ -22,6 +22,7 @@ use super::server::Obs;
 use super::tsdb::{self, Labels, Matcher};
 use crate::kube::agent::hub::StreamEvent;
 use crate::kube::agent::protocol::Message;
+use crate::kube::apf::Seat;
 use crate::kube::server::{ApiState, Body, full};
 
 /// Query parameters (repeated keys kept), from the URL and a form body.
@@ -454,6 +455,10 @@ pub async fn serve_prometheus(obs: Arc<Obs>, listener: tokio::net::TcpListener) 
 
 /// Requests the API server routes here (`None`: not ours).
 pub async fn route(api: &Arc<ApiState>, method: &Method, path: &str, query: &str, body: &[u8], content_type: &str) -> Option<Response<Body>> {
+    route_with_seat(api, method, path, query, body, content_type, &mut None).await
+}
+
+pub(crate) async fn route_with_seat(api: &Arc<ApiState>, method: &Method, path: &str, query: &str, body: &[u8], content_type: &str, seat: &mut Option<Seat>) -> Option<Response<Body>> {
     let ours = path.starts_with("/prometheus/") || path == "/prometheus" || path.starts_with("/litek8s/v1/logs") || path == "/litek8s/v1/alerts" || path == "/litek8s/v1/observability";
     if !ours {
         return None;
@@ -472,7 +477,12 @@ pub async fn route(api: &Arc<ApiState>, method: &Method, path: &str, query: &str
             if rest == "/-/healthy" || rest == "/-/ready" {
                 return Some(respond(StatusCode::OK, "text/plain", "Prometheus Server is Ready.\n"));
             }
-            tokio::task::spawn_blocking(move || prometheus(&obs, &method, &rest, &p)).await.unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))
+            let seat = seat.take();
+            tokio::task::spawn_blocking(move || {
+                // A blocking query can outlive its timed out HTTP request.
+                let _seat = seat;
+                prometheus(&obs, &method, &rest, &p)
+            }).await.unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))
         }
     })
 }

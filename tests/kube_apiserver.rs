@@ -156,7 +156,7 @@ async fn crud_patch_and_conflicts() -> Result<()> {
 }
 
 #[tokio::test]
-async fn legacy_watch_routes_reject_mutations() -> Result<()> {
+async fn legacy_watch_routes_reject_mutations_and_subresources() -> Result<()> {
     let addr = start().await?;
     let collection = "/api/v1/namespaces/default/configmaps";
     assert_eq!(post(&addr, collection, cm("keep", json!({}))).await?.0, 201);
@@ -166,6 +166,8 @@ async fn legacy_watch_routes_reject_mutations() -> Result<()> {
     assert_eq!(call(&addr, "DELETE", &format!("{legacy}/keep"), "application/json", "").await?.0, 405);
     assert_eq!(get(&addr, &format!("{collection}/unexpected")).await?.0, 404);
     assert_eq!(get(&addr, &format!("{collection}/keep")).await?.0, 200);
+    assert_eq!(get(&addr, "/api/v1/namespaces/default/status").await?.0, 200);
+    assert_eq!(get(&addr, "/api/v1/watch/namespaces/default/status").await?.0, 404);
     Ok(())
 }
 

@@ -61,8 +61,8 @@ A `Queue` level uses the FlowSchema name and the `ByUser` or `ByNamespace`
 distinguisher to pick a shuffle-sharded hand of queues. It enqueues in the
 shortest queue in that hand and dispatches FIFO within queues, rotating
 among active queues. Waiting stops at the configured queue length, 1,024
-waiting requests per priority level, 4,096 per server or 10 seconds per
-request. Rejected requests receive HTTP 429 and `Retry-After: 1`. APF queues
+waiting requests per priority level, 4,096 per server or the request's queue
+deadline. Rejected requests receive HTTP 429 and `Retry-After: 1`. APF queues
 requests before collecting their HTTP bodies and removes canceled waiters.
 Queues are allocated as they receive waiters.
 
