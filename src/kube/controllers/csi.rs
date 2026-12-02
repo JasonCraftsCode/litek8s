@@ -13,8 +13,8 @@ use crate::kube::server::{ApiError, ApiState};
 pub(crate) const GROUP: &str = "storage.k8s.io";
 pub(crate) const SELECTED_NODE: &str = "volume.kubernetes.io/selected-node";
 const PROVISIONER: &str = "volume.kubernetes.io/storage-provisioner";
-const CLAIM_PROTECTION: &str = "kubernetes.io/pvc-protection";
-const VOLUME_PROTECTION: &str = "kubernetes.io/pv-protection";
+pub(super) const CLAIM_PROTECTION: &str = "kubernetes.io/pvc-protection";
+pub(super) const VOLUME_PROTECTION: &str = "kubernetes.io/pv-protection";
 pub(crate) const POD_PROTECTION: &str = "storage.litek8s.dev/csi-pod-cleanup";
 pub(crate) const NAMESPACE_PROTECTION: &str = "storage.litek8s.dev/csi-namespace-cleanup";
 const EXCLUSIVE_CONSUMER: &str = "storage.litek8s.dev/csi-exclusive-consumer";
@@ -42,7 +42,7 @@ pub(crate) fn verify_disabled(store: &crate::kube::store::Store) -> anyhow::Resu
                             claim,
                             "/metadata/annotations/volume.kubernetes.io~1storage-provisioner"
                         ),
-                        "" | super::misc::LOCAL_PROVISIONER
+                        "" | super::local_volume::PROVISIONER
                     )
             })
         || store
@@ -199,7 +199,7 @@ pub(crate) fn external_class(class: &Value) -> bool {
     let provisioner = s(class, "/provisioner");
     !matches!(
         provisioner,
-        "" | "kubernetes.io/no-provisioner" | super::misc::LOCAL_PROVISIONER
+        "" | "kubernetes.io/no-provisioner" | super::local_volume::PROVISIONER
     )
 }
 
@@ -329,7 +329,7 @@ fn update_if_changed(
     }
 }
 
-fn protect(
+pub(super) fn protect(
     api: &ApiState,
     resource: &str,
     mut object: Value,
@@ -361,6 +361,9 @@ pub(crate) fn reconcile_claim(
     let Some(mut claim) = api.get_object("", "persistentvolumeclaims", ns, name) else {
         return Ok(None);
     };
+    if super::local_volume::is_managed_claim(&claim) {
+        return Ok(None);
+    }
     let class = class(api, &claim);
     let external = class.as_ref().is_some_and(external_class);
     let explicitly_csi = api

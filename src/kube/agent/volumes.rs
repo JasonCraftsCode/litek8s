@@ -210,6 +210,11 @@ impl<R: PodRuntime> Agent<R> {
                 }
                 let pv_obj = self.lookup("persistentvolumes", "", pv).await?
                     .ok_or_else(|| format!("persistentvolume {pv:?} not found"))?;
+                if let Some(owner) = crate::kube::controllers::local_volume::managed_node(&pv_obj)
+                    && (owner != self.config.node_name || s(&pvc, "/status/phase") != "Bound")
+                {
+                    return Err(format!("persistentvolume {pv:?} is not bound on this node"));
+                }
                 let csi_volume = pv_obj.pointer("/spec/csi").is_some();
                 let claim_ref = &pv_obj["spec"]["claimRef"];
                 let matching = [("/uid", s(&pvc, "/metadata/uid")), ("/namespace", ns), ("/name", claim)]
