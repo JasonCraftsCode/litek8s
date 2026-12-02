@@ -56,6 +56,10 @@ La idea es que cada sesión futura pueda arrancar desde aquí sin re-descubrir e
 11. [`11-kubernetes-integrations.md`](11-kubernetes-integrations.md) — etcd, CRI, CNI, CSI, autoescalado y supervisión de despliegues con rollback.
 12. [`12-kubernetes-workflow-coverage.md`](12-kubernetes-workflow-coverage.md) — cobertura del 80% con componentes internos, integración externa, validación y revisión por pieza.
 
+### Conformidad de Kubernetes
+
+13. [`13-kubernetes-1.37-conformance.md`](13-kubernetes-1.37-conformance.md) — conformidad v1.37 en Linux con crun, a partir de la referencia de flujos y rendimiento completada en Spec 12.
+
 ### P3 — extensiones futuras
 
 8. `08-ai-inference-mesh.md` — diferido hasta tener multi-VM liviano, scheduling por capacidad y conectividad privada.
@@ -111,3 +115,4 @@ Razón:
 - `docs/specs/10-buildkit-facade.md`
 - `docs/specs/11-kubernetes-integrations.md`
 - `docs/specs/12-kubernetes-workflow-coverage.md`
+- `docs/specs/13-kubernetes-1.37-conformance.md`

@@ -22,6 +22,7 @@
 | `docs/specs/09-pod-certificates.md` | P1 | Implementado | `hostPath` type y `mountPropagation` en crun, luego instalar Substrate (`docs/substrate.md`) |
 | [`docs/specs/11-kubernetes-integrations.md`](11-kubernetes-integrations.md) | Por definir | Implementado, validación de release pendiente | Completar la validación de release después de Spec 12 |
 | [`docs/specs/12-kubernetes-workflow-coverage.md`](12-kubernetes-workflow-coverage.md) | P1 | Pieza 1 integrada en `613267d` | Completar la validación y las dos revisiones de la recuperación de PVC (pieza 2). [Estado por pieza](12-workflow-status.md) · [Referencia de cobertura y rendimiento](12-workflow-baseline.md) |
+| [`docs/specs/13-kubernetes-1.37-conformance.md`](13-kubernetes-1.37-conformance.md) | Por definir | Borrador | Reutilizar la referencia completada de Spec 12, validar el runner y medir la primera ejecución de conformidad v1.37.3. [Estado por pieza](13-conformance-status.md) |
 
 ## Sesión actual recomendada
 
