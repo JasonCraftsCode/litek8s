@@ -2590,7 +2590,7 @@ impl ApiState {
             Some(Value::Object(map)) if map.values().all(Value::is_string) => Some(map),
             _ => return Err(ApiError::bad_request("binding annotations must be a map of strings")),
         };
-        for field in ["uid", "resourceVersion"] {
+        for field in ["namespace", "uid", "resourceVersion"] {
             if binding["metadata"].get(field).is_some_and(|value| !value.is_null() && !value.is_string()) {
                 return Err(ApiError::bad_request(format!("binding metadata.{field} must be a string")));
             }
@@ -5177,12 +5177,20 @@ impl ApiState {
     /// Delete an object (background propagation: the garbage collector
     /// removes dependents).
     pub(crate) fn delete_named(&self, group: &str, plural: &str, ns: &str, name: &str) -> Result<Value, ApiError> {
+        self.delete_named_with_uid(group, plural, ns, name, None)
+    }
+
+    /// Delete only the object matching the UID precondition, when supplied.
+    pub(crate) fn delete_named_with_uid(&self, group: &str, plural: &str, ns: &str, name: &str, uid: Option<&str>) -> Result<Value, ApiError> {
         let rt = self.internal_rt(group, plural)?;
         let key = key_for(&rt, Some(ns), name);
         let old = self
             .store
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, name))?;
+        if uid.is_some_and(|uid| meta(&old).get("uid").and_then(Value::as_str) != Some(uid)) {
+            return Err(ApiError::from_store(StoreError::Conflict, &rt, name));
+        }
         self.admit_internal(&rt, "DELETE", ns, name, None, Some(&old), old.clone())?;
         self.delete_object(&rt, &key, old, None)
             .map_err(|e| ApiError::from_store(e, &rt, name))

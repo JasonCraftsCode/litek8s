@@ -35,7 +35,11 @@ pub(super) fn needs_scheduling(api: &ApiState, pod: &Value) -> bool {
 }
 
 fn is_daemon_pod(pod: &Value) -> bool {
-    util::controller_of(pod).is_some_and(|(kind, _)| kind == "DaemonSet")
+    pod.pointer("/metadata/ownerReferences")
+        .and_then(Value::as_array)
+        .and_then(|refs| refs.iter().find(|owner| owner["controller"] == true))
+        .is_some_and(|owner| owner["kind"] == "DaemonSet"
+            && s(owner, "/apiVersion").split_once('/').is_some_and(|(group, _)| group == "apps"))
 }
 
 /// Requests of extended resources (anything but cpu, memory, storage and
@@ -518,25 +522,36 @@ fn preempt(api: &ApiState, pod: &Value, nodes: &[Value], pods: &[Value], volume_
     }
     let Some((node, victims)) = best else { return Ok(()) };
     let (ns, name) = util::ns_name(pod);
-    let Some(current) = api.get_object("", "pods", &ns, &name).filter(|current| {
-        util::uid(current) == util::uid(pod)
-            && s(current, "/metadata/resourceVersion") == s(pod, "/metadata/resourceVersion")
-            && needs_scheduling(api, current)
-    }) else { return Ok(()) };
+    let still_pending = || api.get_object("", "pods", &ns, &name).is_some_and(|current| {
+        s(&current, "/metadata/uid") == s(pod, "/metadata/uid")
+            && s(&current, "/metadata/resourceVersion") == s(pod, "/metadata/resourceVersion")
+            && needs_scheduling(api, &current)
+    });
     for victim in victims {
+        if !still_pending() {
+            return Ok(());
+        }
         let mut status = victim.get("status").cloned().unwrap_or_else(|| json!({}));
         let mut conditions = util::conditions_of(victim);
-        util::set_condition(&mut conditions, "DisruptionTarget", "True", "PreemptionByScheduler", &format!("{}: preempting to accommodate a higher priority pod", "default-scheduler"));
+        util::set_condition(&mut conditions, "DisruptionTarget", "True", "PreemptionByScheduler",
+            "default-scheduler: preempting to accommodate a higher priority pod");
         status["conditions"] = json!(conditions);
-        let _ = util::write_status(api, "", "pods", victim, status);
-        util::record_event(api, victim, "Normal", "Preempted", &format!("Preempted by pod {}", util::uid(pod)), "default-scheduler");
+        if let Err(err) = util::write_status(api, "", "pods", victim, status) {
+            if err.is_not_found() {
+                continue;
+            }
+            return Err(err);
+        }
         let (vns, vname) = util::ns_name(victim);
-        let _ = api.delete_named("", "pods", &vns, &vname);
+        match api.delete_named_with_uid("", "pods", &vns, &vname, Some(s(victim, "/metadata/uid"))) {
+            Ok(_) => util::record_event(api, victim, "Normal", "Preempted", &format!("Preempted by pod {}", util::uid(pod)), "default-scheduler"),
+            Err(err) if err.is_not_found() => continue,
+            Err(err) => return Err(err),
+        }
     }
-    let mut status = current.get("status").cloned().unwrap_or_else(|| json!({}));
+    let mut status = pod.get("status").cloned().unwrap_or_else(|| json!({}));
     status["nominatedNodeName"] = json!(node);
-    let _ = util::write_status(api, "", "pods", &current, status);
-    Ok(())
+    util::write_status(api, "", "pods", pod, status)
 }
 
 fn set_scheduled(api: &ApiState, mut pod: Value, status: &str, reason: &str, message: &str) -> Result<(), ApiError> {
@@ -1161,6 +1176,52 @@ mod tests {
         schedule(&api, "default", "high").unwrap();
         assert!(!evicted(&api, "low"));
         assert_eq!(events(&api, "Preempted").len(), 1);
+    }
+
+    #[test]
+    fn preemption_does_not_delete_a_replacement_victim() {
+        let api = new_api();
+        add_node(&api, node("a"));
+        add_pod(&api, "high", json!({"priority": 10, "containers": [container("1", "1Mi")]}));
+        let spec = json!({"nodeName": "a", "priority": 0, "terminationGracePeriodSeconds": 0,
+            "containers": [container("2", "1Mi")]});
+        add_pod(&api, "victim", spec.clone());
+        let victim = get_pod(&api, "victim").unwrap();
+        let mut marked = victim.clone();
+        let mut conditions = util::conditions_of(&victim);
+        util::set_condition(&mut conditions, "DisruptionTarget", "True", "PreemptionByScheduler",
+            "default-scheduler: preempting to accommodate a higher priority pod");
+        marked["status"]["conditions"] = json!(conditions);
+        let marked = api.update_status("", "pods", marked).unwrap();
+        api.delete_named("", "pods", "default", "victim").unwrap();
+        add_pod(&api, "victim", spec);
+        let replacement = get_pod(&api, "victim").unwrap();
+        let high = get_pod(&api, "high").unwrap();
+
+        // With the original snapshot the status write conflicts. With the
+        // marked snapshot it is a no-op and the deletion must check the UID.
+        for stale in [victim, marked] {
+            let err = preempt(&api, &high, &[node("a")], &[stale], |_| true).unwrap_err();
+            assert!(err.is_conflict());
+            assert_eq!(get_pod(&api, "victim").unwrap(), replacement);
+            assert!(events(&api, "Preempted").is_empty());
+        }
+    }
+
+    #[test]
+    fn a_custom_daemonset_owner_does_not_bypass_node_readiness() {
+        let api = new_api();
+        let mut n = node("a");
+        n["status"]["conditions"] = json!([{"type": "Ready", "status": "False"}]);
+        add_node(&api, n);
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "custom-agent", "ownerReferences": [{
+                "apiVersion": "example.com/v1", "kind": "DaemonSet", "name": "custom", "uid": "custom-owner", "controller": true
+            }]},
+            "spec": {"containers": [container("1", "1Mi")]},
+        })).unwrap();
+        assert!(matches!(schedule(&api, "default", "custom-agent").unwrap(), Outcome::Unschedulable));
+        assert_eq!(node_of(&api, "custom-agent"), "");
     }
 
     #[test]
