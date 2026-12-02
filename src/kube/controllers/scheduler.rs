@@ -10,6 +10,7 @@
 mod topology;
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
@@ -22,6 +23,8 @@ pub(crate) enum Outcome {
     Unschedulable,
     TopologyBlocked,
 }
+
+type PodsByNode<'a> = HashMap<&'a str, Vec<&'a Value>>;
 
 /// Requests of extended resources (anything but cpu, memory, storage and
 /// hugepages), in milli-units: (name, amount).
@@ -338,6 +341,15 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
 
     let (nodes, _) = api.store().list("", "nodes", None);
     let (pods, _) = api.store().list("", "pods", None);
+    // Reuse the scheduling snapshot for resource accounting and preemption
+    // without scanning every Pod again for each candidate node.
+    let mut assigned = PodsByNode::new();
+    for peer in &pods {
+        let node = s(peer, "/spec/nodeName");
+        if !node.is_empty() {
+            assigned.entry(node).or_default().push(peer);
+        }
+    }
     let spread = topology::Spread::new(&pod, &nodes, &pods);
     let hard_spread = spread.as_ref().filter(|spread| spread.has_hard());
     let soft_spread = spread.as_ref().filter(|spread| spread.has_soft());
@@ -367,7 +379,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         Ok(())
     };
     for node in &nodes {
-        let node_name = util::name(node);
+        let node_name = s(node, "/metadata/name");
         if let Err(reason) = volume_constraints(node) {
             reasons.push(reason.into());
             continue;
@@ -384,9 +396,8 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             continue;
         }
         let alloc = |res: &str| node.pointer("/status/allocatable").and_then(|m| m.get(res)).and_then(quantity::milli_of);
-        let on_node: Vec<&Value> = pods
-            .iter()
-            .filter(|p| s(p, "/spec/nodeName") == node_name && util::is_active(p))
+        let on_node: Vec<&Value> = assigned.get(node_name).into_iter().flatten().copied()
+            .filter(|p| util::is_active(p))
             .collect();
         let (used_cpu, used_mem) = on_node
             .iter()
@@ -444,7 +455,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         reasons.sort();
         reasons.dedup();
         let message = format!("0/{} nodes are available: {}.", nodes.len(), reasons.join(", "));
-        preempt(api, &pod, &nodes, &pods, |node| volume_constraints(node).is_ok(), hard_spread)?;
+        preempt(api, &pod, &nodes, &assigned, |node| volume_constraints(node).is_ok(), hard_spread)?;
         let outcome = unschedulable(api, &pod, &message)?;
         return Ok(if topology_blocked { Outcome::TopologyBlocked } else { outcome });
     };
@@ -501,7 +512,7 @@ fn preempt(
     api: &ApiState,
     pod: &Value,
     nodes: &[Value],
-    pods: &[Value],
+    assigned: &PodsByNode<'_>,
     volume_fits: impl Fn(&Value) -> bool,
     spread: Option<&topology::Spread<'_>>,
 ) -> Result<(), ApiError> {
@@ -520,7 +531,9 @@ fn preempt(
             continue;
         }
         let alloc = |res: &str| node.pointer("/status/allocatable").and_then(|m| m.get(res)).and_then(quantity::milli_of);
-        let mut on_node: Vec<&Value> = pods.iter().filter(|p| s(p, "/spec/nodeName") == node_name && util::is_active(p)).collect();
+        let mut on_node: Vec<&Value> = assigned.get(node_name.as_str()).into_iter().flatten().copied()
+            .filter(|p| util::is_active(p))
+            .collect();
         let want_ext = extended_requests(&spec);
         let fits = |on: &[&Value], victims: &[&Value]| {
             let (cpu, mem) = on.iter().map(|p| pod_requests(p.get("spec").unwrap_or(&Value::Null))).fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
