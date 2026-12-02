@@ -2,11 +2,14 @@
 //!
 //! Filters: node Ready and schedulable, taints tolerated, `nodeSelector` and
 //! required node affinity, cpu/memory/pod-count requests fitting allocatable,
-//! and claims bound to local volumes on another node. Among the nodes left it
-//! spreads replicas: fewest pods of the same owner first (Kubernetes's
-//! default topology spread over hostnames), then the least loaded by
-//! requested cpu, then the fewest pods. Claims still unbound
+//! local volume placement, and hard pod topology spread. Among the nodes left,
+//! prefer the best explicit soft spread score, then the fewest pods of the same
+//! owner, the least loaded by requested cpu, and the fewest pods. Claims still unbound
 //! (WaitForFirstConsumer) are provisioned on the chosen node.
+
+mod topology;
+
+use std::cmp::Ordering;
 
 use serde_json::{Value, json};
 
@@ -17,6 +20,7 @@ use crate::kube::server::{ApiError, ApiState};
 pub(crate) enum Outcome {
     Done,
     Unschedulable,
+    TopologyBlocked,
 }
 
 /// Requests of extended resources (anything but cpu, memory, storage and
@@ -165,31 +169,47 @@ fn node_affinity_matches(spec: &Value, node: &Value) -> bool {
     else {
         return true;
     };
-    let labels = util::labels_of(node);
-    let node_name = util::name(node);
+    let labels = node.pointer("/metadata/labels");
+    let node_name = s(node, "/metadata/name");
     // Terms are ORed; expressions within a term are ANDed.
     terms.iter().any(|term| {
-        let exprs_ok = term
-            .get("matchExpressions")
-            .and_then(Value::as_array)
+        let expressions = term.get("matchExpressions").and_then(Value::as_array);
+        let fields = term.get("matchFields").and_then(Value::as_array);
+        let exprs_ok = expressions
             .into_iter()
             .flatten()
-            .all(|e| expression_matches(e, labels.get(s(e, "/key")).and_then(Value::as_str)));
-        let fields_ok = term
-            .get("matchFields")
-            .and_then(Value::as_array)
+            .all(|e| expression_matches(e, labels.and_then(|l| l.get(s(e, "/key"))).and_then(Value::as_str)));
+        let fields_ok = fields
             .into_iter()
             .flatten()
-            .all(|e| s(e, "/key") == "metadata.name" && expression_matches(e, Some(&node_name)));
-        let empty = term.get("matchExpressions").is_none() && term.get("matchFields").is_none();
+            .all(|e| s(e, "/key") == "metadata.name" && expression_matches(e, Some(node_name)));
+        let empty = expressions.is_none_or(Vec::is_empty) && fields.is_none_or(Vec::is_empty);
         !empty && exprs_ok && fields_ok
+    })
+}
+
+fn node_selector_and_affinity_match(spec: &Value, node: &Value) -> bool {
+    if let Some(selector) = spec.get("nodeSelector").and_then(Value::as_object) {
+        let labels = node.pointer("/metadata/labels");
+        if !selector.iter().all(|(key, value)| labels.and_then(|l| l.get(key)) == Some(value)) {
+            return false;
+        }
+    }
+    node_affinity_matches(spec, node)
+}
+
+const SCHEDULING_TAINTS: &[&str] = &["NoSchedule", "NoExecute"];
+
+fn untolerated_taint<'a>(spec: &Value, node: &'a Value, effects: &[&str]) -> Option<&'a Value> {
+    node.pointer("/spec/taints").and_then(Value::as_array)?.iter().find(|taint| {
+        effects.contains(&s(taint, "/effect")) && !tolerates(spec, taint)
     })
 }
 
 /// Whether a pod spec may run on `node`, ignoring resources. With
 /// `daemon`, readiness and cordoning do not matter (DaemonSet semantics).
 pub(crate) fn node_fits_constraints(spec: &Value, node: &Value, daemon: bool) -> Result<(), String> {
-    fits(spec, node, daemon, &["NoSchedule", "NoExecute"])
+    fits(spec, node, daemon, SCHEDULING_TAINTS)
 }
 
 /// Whether a daemon pod already on `node` may stay: only NoExecute taints
@@ -208,19 +228,10 @@ fn fits(spec: &Value, node: &Value, daemon: bool, effects: &[&str]) -> Result<()
             return Err("node is unschedulable".into());
         }
     }
-    for taint in node.pointer("/spec/taints").and_then(Value::as_array).into_iter().flatten() {
-        let effect = s(taint, "/effect");
-        if effects.contains(&effect) && !tolerates(spec, taint) {
-            return Err(format!("node had untolerated taint {{{}: {}}}", s(taint, "/key"), s(taint, "/value")));
-        }
+    if let Some(taint) = untolerated_taint(spec, node, effects) {
+        return Err(format!("node had untolerated taint {{{}: {}}}", s(taint, "/key"), s(taint, "/value")));
     }
-    if let Some(selector) = spec.get("nodeSelector").and_then(Value::as_object) {
-        let labels = util::labels_of(node);
-        if !selector.iter().all(|(k, v)| labels.get(k) == Some(v)) {
-            return Err("node didn't match Pod's node affinity/selector".into());
-        }
-    }
-    if !node_affinity_matches(spec, node) {
+    if !node_selector_and_affinity_match(spec, node) {
         return Err("node didn't match Pod's node affinity/selector".into());
     }
     Ok(())
@@ -327,11 +338,16 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
 
     let (nodes, _) = api.store().list("", "nodes", None);
     let (pods, _) = api.store().list("", "pods", None);
+    let spread = topology::Spread::new(&pod, &nodes, &pods);
+    let hard_spread = spread.as_ref().filter(|spread| spread.has_hard());
+    let soft_spread = spread.as_ref().filter(|spread| spread.has_soft());
+    let mut topology_blocked = false;
+    let mut candidates = Vec::new();
     let (want_cpu, want_mem) = pod_requests(&spec);
     let want_ext = extended_requests(&spec);
     let mut reasons: Vec<String> = Vec::new();
     let owner = controller_uid(&pod);
-    let mut best: Option<((usize, f64, usize), String)> = None;
+    let mut best: Option<((usize, f64, usize), &Value)> = None;
     let volume_constraints = |node: &Value| {
         let node_name = util::name(node);
         if pinned.as_ref().is_some_and(|p| *p != node_name) {
@@ -358,6 +374,13 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         }
         if let Err(reason) = node_fits_constraints(&spec, node, false) {
             reasons.push(reason);
+            continue;
+        }
+        if let Some(spread) = hard_spread
+            && let Err(reason) = spread.filter(node, &[])
+        {
+            reasons.push(reason.into());
+            topology_blocked |= reason == topology::SKEW;
             continue;
         }
         let alloc = |res: &str| node.pointer("/status/allocatable").and_then(|m| m.get(res)).and_then(quantity::milli_of);
@@ -397,32 +420,49 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         let load = cpu_cap.map(|cap| (used_cpu + want_cpu) as f64 / cap.max(1) as f64).unwrap_or(0.0);
         let siblings = owner.as_ref().map_or(0, |o| on_node.iter().filter(|p| controller_uid(p).as_ref() == Some(o)).count());
         let score = (siblings, load, on_node.len());
-        let better = best.as_ref().is_none_or(|(b, _)| score.0 < b.0 || (score.0 == b.0 && (score.1 < b.1 || (score.1 == b.1 && score.2 < b.2))));
-        if better {
-            best = Some((score, node_name));
+        if soft_spread.is_some() {
+            candidates.push((score, node));
+        } else if best.as_ref().is_none_or(|(b, _)| score < *b) {
+            best = Some((score, node));
+        }
+    }
+    if let Some(spread) = soft_spread {
+        if candidates.len() > 1 {
+            let scores = spread.scores(&nodes, candidates.iter().map(|(_, node)| *node));
+            best = candidates
+                .into_iter()
+                .zip(scores)
+                .min_by(|((a, _), score_a), ((b, _), score_b)| {
+                    score_b.cmp(score_a).then_with(|| a.partial_cmp(b).unwrap_or(Ordering::Equal))
+                })
+                .map(|(candidate, _)| candidate);
+        } else {
+            best = candidates.pop();
         }
     }
     let Some((_, node)) = best else {
         reasons.sort();
         reasons.dedup();
         let message = format!("0/{} nodes are available: {}.", nodes.len(), reasons.join(", "));
-        preempt(api, &pod, &nodes, &pods, |node| volume_constraints(node).is_ok())?;
-        return unschedulable(api, &pod, &message);
+        preempt(api, &pod, &nodes, &pods, |node| volume_constraints(node).is_ok(), hard_spread)?;
+        let outcome = unschedulable(api, &pod, &message)?;
+        return Ok(if topology_blocked { Outcome::TopologyBlocked } else { outcome });
     };
+    let node = s(node, "/metadata/name");
 
     if !external_waiting.is_empty() {
-        let selected = api.get_object("", "nodes", "", &node);
+        let selected = api.get_object("", "nodes", "", node);
         for (claim, _) in &external_waiting {
             if let Some(pv) = super::csi::matching_volume(api, claim, selected.as_ref()) {
                 super::csi::bind(api, claim, pv)?;
             } else {
-                super::csi::choose_node(api, claim, &node)?;
+                super::csi::choose_node(api, claim, node)?;
             }
         }
         return unschedulable(api, &pod, "waiting for CSI volume binding");
     }
     for pvc in unbound {
-        provision(api, &pvc, &node)?;
+        provision(api, &pvc, node)?;
     }
     let mut bound = pod.clone();
     bound["spec"]["nodeName"] = json!(node);
@@ -457,7 +497,14 @@ fn priority(pod: &Value) -> i64 {
 
 /// Preemption: on a node where evicting lower-priority pods makes room,
 /// evict the fewest (lowest priority first) and nominate the node.
-fn preempt(api: &ApiState, pod: &Value, nodes: &[Value], pods: &[Value], volume_fits: impl Fn(&Value) -> bool) -> Result<(), ApiError> {
+fn preempt(
+    api: &ApiState,
+    pod: &Value,
+    nodes: &[Value],
+    pods: &[Value],
+    volume_fits: impl Fn(&Value) -> bool,
+    spread: Option<&topology::Spread<'_>>,
+) -> Result<(), ApiError> {
     if s(pod, "/spec/preemptionPolicy") == "Never" || !s(pod, "/status/nominatedNodeName").is_empty() {
         return Ok(());
     }
@@ -467,13 +514,15 @@ fn preempt(api: &ApiState, pod: &Value, nodes: &[Value], pods: &[Value], volume_
     let mut best: Option<(String, Vec<&Value>)> = None;
     for node in nodes {
         let node_name = util::name(node);
-        if !volume_fits(node) || node_fits_constraints(&spec, node, false).is_err() {
+        if !volume_fits(node) || node_fits_constraints(&spec, node, false).is_err()
+            || spread.is_some_and(|spread| !spread.has_hard_labels(node))
+        {
             continue;
         }
         let alloc = |res: &str| node.pointer("/status/allocatable").and_then(|m| m.get(res)).and_then(quantity::milli_of);
         let mut on_node: Vec<&Value> = pods.iter().filter(|p| s(p, "/spec/nodeName") == node_name && util::is_active(p)).collect();
         let want_ext = extended_requests(&spec);
-        let fits = |on: &[&Value]| {
+        let fits = |on: &[&Value], victims: &[&Value]| {
             let (cpu, mem) = on.iter().map(|p| pod_requests(p.get("spec").unwrap_or(&Value::Null))).fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
             alloc("pods").is_none_or(|m| (on.len() as i128 + 1) * 1000 <= m)
                 && alloc("cpu").is_none_or(|c| cpu + want_cpu <= c)
@@ -482,15 +531,31 @@ fn preempt(api: &ApiState, pod: &Value, nodes: &[Value], pods: &[Value], volume_
                     let used: i128 = on.iter().flat_map(|p| extended_requests(p.get("spec").unwrap_or(&Value::Null))).filter(|(n, _)| n == res).map(|(_, q)| q).sum();
                     used + want <= alloc(res).unwrap_or(0)
                 })
+                && spread.is_none_or(|spread| spread.filter(node, victims).is_ok())
         };
         on_node.sort_by_key(|p| priority(p));
         let mut victims = Vec::new();
         let mut kept = on_node.clone();
-        while !fits(&kept) {
+        while !fits(&kept, &victims) {
             let Some(pos) = kept.iter().position(|p| priority(p) < mine) else { break };
             victims.push(kept.remove(pos));
         }
-        if fits(&kept) && !victims.is_empty() && best.as_ref().is_none_or(|(_, v)| victims.len() < v.len()) {
+        if victims.is_empty() || !fits(&kept, &victims) {
+            continue;
+        }
+        if spread.is_some() {
+            // A low-priority nonmatching Pod may have been removed on the
+            // way to a matching victim. Keep any Pod whose removal can be undone.
+            for i in (0..victims.len()).rev() {
+                let victim = victims.remove(i);
+                kept.push(victim);
+                if !fits(&kept, &victims) {
+                    kept.pop();
+                    victims.insert(i, victim);
+                }
+            }
+        }
+        if best.as_ref().is_none_or(|(_, v)| victims.len() < v.len()) {
             best = Some((node_name, victims));
         }
     }
@@ -666,6 +731,120 @@ mod tests {
 
     fn add_pod(api: &ApiState, name: &str, spec: Value) {
         api.create_object("", "pods", Some("default"), json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name}, "spec": spec})).unwrap();
+    }
+
+    fn zoned_node(name: &str, zone: &str) -> Value {
+        let mut n = node(name);
+        n["metadata"]["labels"] = json!({"topology.kubernetes.io/zone": zone});
+        n
+    }
+
+    fn add_spread_pod(api: &ApiState, name: &str, spec: Value) {
+        api.create_object("", "pods", Some("default"), json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "labels": {"app": "spread"}}, "spec": spec})).unwrap();
+    }
+
+    fn spread_rule(action: &str) -> Value {
+        json!({"whenUnsatisfiable": action, "topologyKey": "topology.kubernetes.io/zone", "maxSkew": 1,
+            "labelSelector": {"matchLabels": {"app": "spread"}}})
+    }
+
+    #[test]
+    fn hard_spread_distinguishes_domains_and_leaves_excess_replicas_pending() {
+        let api = new_api();
+        for (name, zone) in [("a", "east"), ("a2", "east"), ("b", "west"), ("c", "central")] {
+            add_node(&api, zoned_node(name, zone));
+        }
+        add_node(&api, node("unlabeled"));
+        let mut rule = spread_rule("DoNotSchedule");
+        rule["minDomains"] = json!(4);
+        for name in ["p1", "p2", "p3", "p4"] {
+            add_spread_pod(&api, name, json!({"containers": [container("100m", "1Mi")], "topologySpreadConstraints": [rule]}));
+            schedule(&api, "default", name).unwrap();
+        }
+        assert_eq!([node_of(&api, "p1"), node_of(&api, "p2"), node_of(&api, "p3")], ["a", "b", "c"]);
+        assert_eq!(node_of(&api, "p4"), "");
+        let message = scheduled_message(&api, "p4");
+        assert!(message.contains("pod topology spread constraints (missing required label)"), "{message}");
+        assert_eq!(s(&get_pod(&api, "p4").unwrap(), "/status/phase"), "Pending");
+    }
+
+    #[test]
+    fn hard_spread_honors_node_inclusion_policies_independently() {
+        let api = new_api();
+        let mut a = zoned_node("a", "east");
+        a["metadata"]["labels"]["pool"] = json!("chosen");
+        add_node(&api, a);
+        let mut b = zoned_node("b", "west");
+        b["metadata"]["labels"]["pool"] = json!("chosen");
+        b["spec"]["taints"] = json!([{"key": "reserved", "effect": "NoSchedule"}]);
+        add_node(&api, b);
+        add_node(&api, zoned_node("c", "central"));
+        add_spread_pod(&api, "peer", json!({"nodeName": "a", "containers": [container("100m", "1Mi")]}));
+
+        let mut spread_spec = json!({"containers": [container("100m", "1Mi")], "nodeSelector": {"pool": "chosen"},
+            "topologySpreadConstraints": [spread_rule("DoNotSchedule")]});
+        // Ignoring taints includes the empty west domain, which blocks east.
+        add_spread_pod(&api, "default-policy", spread_spec.clone());
+        schedule(&api, "default", "default-policy").unwrap();
+        assert_eq!(node_of(&api, "default-policy"), "");
+        assert!(scheduled_message(&api, "default-policy").contains("topology spread"));
+
+        let rule = &mut spread_spec["topologySpreadConstraints"][0];
+        rule["nodeTaintsPolicy"] = json!("Honor");
+        rule["nodeAffinityPolicy"] = json!("Ignore");
+        add_spread_pod(&api, "ignore-affinity", spread_spec.clone());
+        schedule(&api, "default", "ignore-affinity").unwrap();
+        assert_eq!(node_of(&api, "ignore-affinity"), "");
+        assert!(scheduled_message(&api, "ignore-affinity").contains("topology spread"));
+
+        spread_spec["topologySpreadConstraints"][0]["nodeAffinityPolicy"] = json!("Honor");
+        add_spread_pod(&api, "honor-both", spread_spec);
+        schedule(&api, "default", "honor-both").unwrap();
+        assert_eq!(node_of(&api, "honor-both"), "a");
+    }
+
+    #[test]
+    fn soft_spread_counts_peers_in_a_feasible_zone_on_other_nodes() {
+        let api = new_api();
+        add_node(&api, zoned_node("a", "east"));
+        let mut peer_node = zoned_node("cordoned", "east");
+        peer_node["spec"]["unschedulable"] = json!(true);
+        add_node(&api, peer_node);
+        add_node(&api, zoned_node("b", "west"));
+        add_node(&api, node("unlabeled"));
+
+        add_pod(&api, "load", json!({"nodeName": "b", "containers": [container("1", "1Mi")]}));
+        add_spread_pod(&api, "peer", json!({"nodeName": "cordoned", "containers": [container("100m", "1Mi")]}));
+        add_spread_pod(&api, "incoming", json!({"containers": [container("100m", "1Mi")],
+            "topologySpreadConstraints": [spread_rule("ScheduleAnyway")]}));
+        schedule(&api, "default", "incoming").unwrap();
+        assert_eq!(node_of(&api, "incoming"), "b");
+    }
+
+    #[test]
+    fn preemption_only_evicts_pods_when_remaining_resources_and_spread_fit() {
+        let api = new_api();
+        add_node(&api, zoned_node("a", "east"));
+        add_pod(&api, "nonmatching", json!({"nodeName": "a", "priority": 0, "containers": [container("500m", "1Mi")]}));
+        add_spread_pod(&api, "matching", json!({"nodeName": "a", "priority": 5, "containers": [container("100m", "1Mi")]}));
+
+        let mut rule = spread_rule("DoNotSchedule");
+        rule["minDomains"] = json!(2);
+        add_spread_pod(&api, "lower", json!({"priority": 3, "containers": [container("1800m", "1Mi")],
+            "topologySpreadConstraints": [rule]}));
+        schedule(&api, "default", "lower").unwrap();
+        assert_eq!(node_of(&api, "lower"), "");
+        assert!(!evicted(&api, "nonmatching"));
+        assert!(!evicted(&api, "matching"));
+
+        add_spread_pod(&api, "higher", json!({"priority": 10, "containers": [container("100m", "1Mi")],
+            "topologySpreadConstraints": [rule]}));
+        schedule(&api, "default", "higher").unwrap();
+        assert!(evicted(&api, "matching"));
+        assert!(!evicted(&api, "nonmatching"));
+        schedule(&api, "default", "higher").unwrap();
+        assert_eq!(node_of(&api, "higher"), "a");
     }
 
     fn container(cpu: &str, mem: &str) -> Value {

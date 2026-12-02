@@ -103,6 +103,9 @@ pub(crate) struct Manager {
     deleted: BTreeMap<String, HashSet<String>>,
     /// Pods the scheduler could not place; retried when nodes or pods change.
     unschedulable: BTreeSet<(String, String)>,
+    /// Hard spread can become feasible when an assigned peer in the same
+    /// namespace changes its labels or gains a deletion timestamp.
+    topology_blocked: BTreeSet<(String, String)>,
     /// When each node's Lease was last seen changing.
     health: HashMap<String, node_lifecycle::Health>,
     /// The pending timer of each key: one at a time, the earliest (the
@@ -127,6 +130,7 @@ pub async fn run(api: Arc<ApiState>) {
         timers: BTreeMap::new(),
         deleted: BTreeMap::new(),
         unschedulable: BTreeSet::new(),
+        topology_blocked: BTreeSet::new(),
         health: HashMap::new(),
         pending: HashMap::new(),
         gc_scan: None,
@@ -427,8 +431,15 @@ impl Manager {
                 }
                 // A pod going away or finishing frees room on its node.
                 let freed = event.event == EventType::Deleted || util::is_terminal(obj);
-                if freed && !self.unschedulable.is_empty() {
+                if freed && (!self.unschedulable.is_empty() || !self.topology_blocked.is_empty()) {
                     self.retry_unschedulable();
+                } else if !node.is_empty() && !self.topology_blocked.is_empty() {
+                    for (namespace, name) in self.topology_blocked.range((ns.to_string(), String::new())..) {
+                        if namespace != ns {
+                            break;
+                        }
+                        self.queue.insert(WorkKey::new(Kind::Schedule, namespace, name));
+                    }
                 }
                 self.enqueue_services_for(ns);
             }
@@ -543,7 +554,9 @@ impl Manager {
     }
 
     fn retry_unschedulable(&mut self) {
-        for (ns, name) in std::mem::take(&mut self.unschedulable) {
+        let pending = std::mem::take(&mut self.unschedulable);
+        let topology_blocked = std::mem::take(&mut self.topology_blocked);
+        for (ns, name) in pending.into_iter().chain(topology_blocked) {
             self.enqueue(Kind::Schedule, &ns, &name);
         }
     }
@@ -604,10 +617,23 @@ impl Manager {
             Kind::CronJob => cronjob::reconcile(&api, ns, name),
             Kind::Schedule => match scheduler::schedule(&api, ns, name) {
                 Ok(scheduler::Outcome::Unschedulable) => {
-                    self.unschedulable.insert((ns.to_string(), name.to_string()));
+                    let key = (ns.to_string(), name.to_string());
+                    self.topology_blocked.remove(&key);
+                    self.unschedulable.insert(key);
                     Ok(None)
                 }
-                Ok(scheduler::Outcome::Done) => Ok(None),
+                Ok(scheduler::Outcome::TopologyBlocked) => {
+                    let key = (ns.to_string(), name.to_string());
+                    self.unschedulable.remove(&key);
+                    self.topology_blocked.insert(key);
+                    Ok(None)
+                }
+                Ok(scheduler::Outcome::Done) => {
+                    if !self.topology_blocked.is_empty() {
+                        self.topology_blocked.remove(&(ns.to_string(), name.to_string()));
+                    }
+                    Ok(None)
+                }
                 Err(e) => Err(e),
             },
             Kind::Service => misc::reconcile_service(&api, ns, name),

@@ -299,6 +299,45 @@ where
 }
 
 #[tokio::test]
+async fn topology_spread_retries_after_an_assigned_peer_is_relabeled() -> Result<()> {
+    let addr = start_with_controllers().await?;
+    let (code, node) = post(&addr, "/api/v1/nodes", json!({"metadata": {"name": "a", "labels": {"topology.kubernetes.io/zone": "east"}}})).await?;
+    assert_eq!(code, 201, "{node}");
+    let (code, response) = call(&addr, "PATCH", "/api/v1/nodes/a/status", "application/merge-patch+json",
+        r#"{"status":{"conditions":[{"type":"Ready","status":"True"}]}}"#).await?;
+    assert_eq!(code, 200, "{response}");
+
+    let pods = "/api/v1/namespaces/default/pods";
+    let (code, peer) = post(&addr, pods, json!({"metadata": {"name": "peer", "labels": {"app": "spread"}},
+        "spec": {"nodeName": "a", "containers": [{"name": "c", "image": "nginx"}]}})).await?;
+    assert_eq!(code, 201, "{peer}");
+    let (code, incoming) = post(&addr, pods, json!({"metadata": {"name": "incoming", "labels": {"app": "spread"}},
+        "spec": {"containers": [{"name": "c", "image": "nginx"}], "topologySpreadConstraints": [{
+            "topologyKey": "topology.kubernetes.io/zone", "whenUnsatisfiable": "DoNotSchedule", "maxSkew": 1,
+            "minDomains": 2, "labelSelector": {"matchLabels": {"app": "spread"}}
+        }]}})).await?;
+    assert_eq!(code, 201, "{incoming}");
+    let incoming = format!("{pods}/incoming");
+    eventually("Pending topology spread", || async {
+        let (_, pod) = get(&addr, &incoming).await?;
+        let blocked = pod["status"]["conditions"].as_array().is_some_and(|conditions| conditions.iter().any(|c| {
+            c["type"] == "PodScheduled" && c["status"] == "False"
+                && c["message"].as_str().is_some_and(|message| message.contains("pod topology spread constraints"))
+        }));
+        Ok(blocked.then_some(pod))
+    }).await?;
+
+    let (code, peer) = call(&addr, "PATCH", &format!("{pods}/peer"), "application/merge-patch+json",
+        r#"{"metadata":{"labels":{"app":"other"}}}"#).await?;
+    assert_eq!(code, 200, "{peer}");
+    eventually("binding after an assigned peer label change", || async {
+        let (_, pod) = get(&addr, &incoming).await?;
+        Ok((pod["spec"]["nodeName"] == "a").then_some(pod))
+    }).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn foreground_deletion_of_a_service_finishes() -> Result<()> {
     // Argo CD deletes an Application's resources in the foreground; the
     // Service's EndpointSlice (blockOwnerDeletion) must not come back.

@@ -64,6 +64,10 @@ impl LabelSelector {
         self.0.is_empty()
     }
 
+    pub(crate) fn add_match_label(&mut self, key: &str, value: &str) {
+        self.0.push(LabelRequirement::Equals(key.into(), value.into()));
+    }
+
     pub fn matches(&self, object: &Value) -> bool {
         self.matches_labels(object.pointer("/metadata/labels"))
     }
