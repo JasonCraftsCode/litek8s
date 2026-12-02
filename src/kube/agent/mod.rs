@@ -688,7 +688,7 @@ impl<R: PodRuntime> Agent<R> {
         let known: HashSet<String> = self.workers.lock().unwrap().keys().cloned().collect();
         let node = self.config.node_name.clone();
         let mut live = known.clone();
-        for c in containers {
+        for c in &containers {
             // Another agent's container on a shared runtime is not ours.
             if c.labels.get(runtime::LABEL_NODE).is_some_and(|n| *n != node) {
                 continue;
@@ -696,6 +696,21 @@ impl<R: PodRuntime> Agent<R> {
             let uid = c.labels.get(runtime::LABEL_POD_UID).cloned().unwrap_or_default();
             if !known.contains(&uid) && self.rt.remove(&c.id).await.is_err() {
                 live.insert(uid);
+            }
+        }
+        // A remove that returned success can still leave a workload whose
+        // state the runtime cannot confirm. Keep its devices until a relist
+        // shows it stopped.
+        let Ok(remaining) = self.rt.list().await else { return };
+        for c in remaining {
+            if c.labels.get(runtime::LABEL_NODE).is_some_and(|n| *n != node) {
+                continue;
+            }
+            if c.running || c.state_unknown {
+                let uid = c.labels.get(runtime::LABEL_POD_UID).cloned().unwrap_or_default();
+                if !known.contains(&uid) {
+                    live.insert(uid);
+                }
             }
         }
         if let Some(csi) = &self.csi {

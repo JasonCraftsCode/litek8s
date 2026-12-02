@@ -183,10 +183,21 @@ impl GrpcClient {
         message: impl Into<Bytes>,
         timeout: Duration,
     ) -> Result<Bytes> {
+        self.call(path, message, Some(timeout)).await
+    }
+
+    /// `timeout` of `None` matches kubelet device-plugin `Allocate` and
+    /// `GetPreferredAllocation`: no `grpc-timeout` and no client deadline.
+    pub(crate) async fn call(
+        &self,
+        path: &str,
+        message: impl Into<Bytes>,
+        timeout: Option<Duration>,
+    ) -> Result<Bytes> {
         let message = record(message.into())?;
-        tokio::time::timeout(timeout, async {
+        let receive = async {
             let response = self
-                .request(path, Full::new(message).boxed_unsync(), Some(timeout), None)
+                .request(path, Full::new(message).boxed_unsync(), timeout, None)
                 .await?;
             let mut stream = GrpcStream::new(response, None);
             let payload = stream
@@ -198,9 +209,13 @@ impl GrpcClient {
                 "multiple gRPC unary response messages"
             );
             Ok(payload)
-        })
-        .await
-        .with_context(|| format!("gRPC deadline expired for {path}"))?
+        };
+        match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, receive)
+                .await
+                .with_context(|| format!("gRPC deadline expired for {path}"))?,
+            None => receive.await,
+        }
     }
 
     /// Start a bidirectional stream with an optional initial message. The

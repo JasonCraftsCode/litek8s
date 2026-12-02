@@ -23,6 +23,9 @@ pub(super) struct FakeRuntime {
     pub(super) image_pulls: Mutex<Vec<bool>>,
     pub(super) removal_blocked: std::sync::atomic::AtomicBool,
     pub(super) stop_attempts: std::sync::atomic::AtomicUsize,
+    pub(super) remove_attempts: std::sync::atomic::AtomicUsize,
+    /// List reports the container, but not whether it is still running.
+    pub(super) state_unknown: std::sync::atomic::AtomicBool,
 }
 
 impl PodRuntime for FakeRuntime {
@@ -68,13 +71,18 @@ impl PodRuntime for FakeRuntime {
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
+        self.remove_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         anyhow::ensure!(!self.removal_blocked.load(std::sync::atomic::Ordering::Relaxed), "runtime teardown failed");
+        anyhow::ensure!(!self.state_unknown.load(std::sync::atomic::Ordering::Relaxed), "container state is unknown");
         self.containers.lock().unwrap().remove(id);
         Ok(())
     }
     async fn list(&self) -> Result<Vec<RuntimeContainer>> {
         Ok(self.containers.lock().unwrap().iter().map(|(id, spec)| RuntimeContainer {
-            id: id.clone(), running: true, labels: spec.labels.clone(),
+            id: id.clone(),
+            running: !self.state_unknown.load(std::sync::atomic::Ordering::Relaxed),
+            state_unknown: self.state_unknown.load(std::sync::atomic::Ordering::Relaxed),
+            labels: spec.labels.clone(),
         }).collect())
     }
     async fn exec(&self, _: &str, _: Vec<String>, _: bool, _: bool) -> Result<ExecSession> {

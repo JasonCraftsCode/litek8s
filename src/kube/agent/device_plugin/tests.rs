@@ -7,7 +7,7 @@ use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::json;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::net::UnixListener;
 use tokio::task::JoinSet;
 
@@ -41,6 +41,8 @@ struct Calls {
     starts: AtomicUsize,
     preferences: AtomicUsize,
     empty_preference: AtomicBool,
+    fail_allocate: AtomicBool,
+    allocate_delay_ms: AtomicU64,
 }
 
 struct TestPlugin {
@@ -118,6 +120,10 @@ async fn handle(
             StreamBody::new(initial.chain(updates)).boxed_unsync()
         }
         "GetPreferredAllocation" => {
+            assert!(
+                parts.headers.get("grpc-timeout").is_none(),
+                "GetPreferredAllocation has no stock deadline"
+            );
             calls.preferences.fetch_add(1, Ordering::Relaxed);
             if calls.empty_preference.load(Ordering::Relaxed) {
                 success(api::PreferredAllocationResponse::default())
@@ -136,30 +142,56 @@ async fn handle(
             }
         }
         "Allocate" => {
+            assert!(
+                parts.headers.get("grpc-timeout").is_none(),
+                "Allocate has no stock deadline"
+            );
             calls.allocations.fetch_add(1, Ordering::Relaxed);
-            let request = api::AllocateRequest::decode(bytes).unwrap();
-            let id = request.container_requests[0].devices_ids[0].clone();
-            success(api::AllocateResponse {
-                container_responses: vec![api::ContainerAllocateResponse {
-                    envs: [("DEVICE_ID".into(), id)].into(),
-                    mounts: vec![api::Mount {
-                        host_path: "/host".into(),
-                        container_path: "/mount".into(),
-                        read_only: true,
+            let delay = calls.allocate_delay_ms.load(Ordering::Relaxed);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            if calls.fail_allocate.load(Ordering::Relaxed) {
+                let trailers = [
+                    ("grpc-status".parse().unwrap(), "13".parse().unwrap()),
+                    (
+                        "grpc-message".parse().unwrap(),
+                        "allocate%20rejected".parse().unwrap(),
+                    ),
+                ]
+                .into_iter()
+                .collect();
+                StreamBody::new(futures_util::stream::iter([Ok(Frame::trailers(trailers))]))
+                    .boxed_unsync()
+            } else {
+                let request = api::AllocateRequest::decode(bytes).unwrap();
+                let id = request.container_requests[0].devices_ids[0].clone();
+                success(api::AllocateResponse {
+                    container_responses: vec![api::ContainerAllocateResponse {
+                        envs: [("DEVICE_ID".into(), id)].into(),
+                        mounts: vec![api::Mount {
+                            host_path: "/host".into(),
+                            container_path: "/mount".into(),
+                            read_only: true,
+                        }],
+                        devices: vec![api::DeviceSpec {
+                            host_path: "/dev/null".into(),
+                            container_path: "/dev/plugin".into(),
+                            permissions: "r".into(),
+                        }],
+                        annotations: [("example.com/allocated".into(), "yes".into())].into(),
+                        cdi_devices: vec![api::CdiDevice {
+                            name: "example.com/class=item".into(),
+                        }],
                     }],
-                    devices: vec![api::DeviceSpec {
-                        host_path: "/dev/null".into(),
-                        container_path: "/dev/plugin".into(),
-                        permissions: "r".into(),
-                    }],
-                    annotations: [("example.com/allocated".into(), "yes".into())].into(),
-                    cdi_devices: vec![api::CdiDevice {
-                        name: "example.com/class=item".into(),
-                    }],
-                }],
-            })
+                })
+            }
         }
         "PreStartContainer" => {
+            assert!(
+                parts.headers.get("grpc-timeout").is_some(),
+                "PreStartContainer keeps its own deadline"
+            );
             calls.starts.fetch_add(1, Ordering::Relaxed);
             let request = api::PreStartContainerRequest::decode(bytes).unwrap();
             assert_eq!(request.devices_ids.len(), 1);
@@ -825,4 +857,254 @@ async fn device_plugin_checkpoint_survives_agent_and_plugin_restart() {
         prepare(&reg, "two", "app", &[]).await.unwrap().env,
         ["DEVICE_ID=a"]
     );
+}
+
+#[tokio::test]
+async fn device_plugin_owns_registered_resources_before_allocation() -> Result<()> {
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let _plugin = TestPlugin::start(&f.dir, "sample.sock");
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&reg, 2, 2).await;
+    drop(reg);
+
+    let restarted = f.start().await;
+    let mut spec = ContainerSpec::default();
+    let limits = json!({"resources": {"limits": {RESOURCE: 1, "example.com/license": 2}}});
+    assert!(
+        restarted
+            .manager
+            .prepare("pod", "app", &limits, &[], &mut spec)
+            .await
+            .is_err()
+    );
+    assert!(!restarted.manager.has_allocations("pod"));
+    let license = json!({"resources": {"limits": {"example.com/license": 2}}});
+    restarted
+        .manager
+        .prepare("other", "app", &license, &[], &mut spec)
+        .await?;
+    assert!(!restarted.manager.has_allocations("other"));
+
+    let checkpoint: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        f.root.path().join("device-plugin-allocations.json"),
+    )?)?;
+    let resources = checkpoint["resources"]
+        .as_array()
+        .context("registered resources were not checkpointed")?;
+    assert_eq!(resources, &vec![json!(RESOURCE)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_plugin_reads_a_legacy_allocation_checkpoint() -> Result<()> {
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let _plugin = TestPlugin::start(&f.dir, "sample.sock");
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&reg, 2, 2).await;
+    prepare(&reg, "one", "app", &[]).await?;
+    drop(reg);
+
+    let path = f.root.path().join("device-plugin-allocations.json");
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let legacy = value
+        .get("allocations")
+        .cloned()
+        .context("checkpoint lost its allocations")?;
+    std::fs::write(&path, serde_json::to_vec(&legacy)?)?;
+
+    let restarted = f.start().await;
+    assert!(restarted.manager.has_allocations("one"));
+    assert!(prepare(&restarted, "one", "app", &[]).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_plugin_allocate_waits_past_the_registration_deadline() -> Result<()> {
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    plugin
+        .calls
+        .allocate_delay_ms
+        .store(10_250, Ordering::Relaxed);
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&reg, 2, 2).await;
+    let started = std::time::Instant::now();
+    let spec = prepare(&reg, "pod", "app", &[]).await?;
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert_eq!(spec.env, ["DEVICE_ID=b"]);
+    assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_plugin_admission_blocks_init_until_allocation_succeeds() -> Result<()> {
+    use crate::kube::{
+        ApiState,
+        agent::{Agent, AgentConfig, podcert_e2e::FakeRuntime},
+    };
+
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    plugin.calls.fail_allocate.store(true, Ordering::Relaxed);
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&reg, 2, 2).await;
+    let api = Arc::new(ApiState::open(None, "127.0.0.1:6443".into(), false)?);
+    let agent = Agent::with_overlay(
+        FakeRuntime::default(),
+        AgentConfig {
+            node_name: "n1".into(),
+            root_dir: f.root.path().into(),
+            node: json!({"metadata": {"name": "n1"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: Default::default(),
+            enable_csi: false,
+        },
+        None,
+        Some(reg),
+    );
+    let rt = agent.runtime().clone();
+    let task = tokio::spawn(crate::kube::agent::run_local(api.clone(), agent, 6443));
+    api.create_object("", "pods", Some("default"), json!({
+        "metadata": {"name": "early"},
+        "spec": {
+            "nodeName": "n1", "restartPolicy": "Never", "automountServiceAccountToken": false,
+            "initContainers": [{"name": "setup", "image": "cached:test"}],
+            "containers": [{"name": "app", "image": "cached:test", "resources": {"limits": {RESOURCE: 1}}}]
+        }
+    })).map_err(|e| anyhow::anyhow!("create test Pod: {e:?}"))?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while plugin.calls.allocations.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("device admission")?;
+    assert!(rt.containers.lock().unwrap().is_empty());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        rt.containers.lock().unwrap().is_empty(),
+        "init container started before device allocation succeeded"
+    );
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_plugin_admission_reuses_plain_init_devices() -> Result<()> {
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    plugin.health.send_replace(devices(true, false));
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&reg, 2, 1).await;
+    let init = json!({"name": "setup", "resources": {"limits": {RESOURCE: 1}}});
+    let app = json!({"name": "app", "resources": {"limits": {RESOURCE: 1}}});
+    reg.manager
+        .admit("pod", &[("setup", &init, false)], &[("app", &app)])
+        .await?;
+    assert_eq!(plugin.calls.allocations.load(Ordering::Relaxed), 2);
+    assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), 0);
+    let mut setup = ContainerSpec::default();
+    let mut app_spec = ContainerSpec::default();
+    reg.manager
+        .prepare("pod", "setup", &init, &[], &mut setup)
+        .await?;
+    reg.manager
+        .prepare("pod", "app", &app, &["setup"], &mut app_spec)
+        .await?;
+    assert_eq!(setup.env, ["DEVICE_ID=a"]);
+    assert_eq!(app_spec.env, ["DEVICE_ID=a"]);
+    assert_eq!(plugin.calls.allocations.load(Ordering::Relaxed), 2);
+    assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), 2);
+    let side = json!({"name": "side", "resources": {"limits": {RESOURCE: 1}}});
+    assert!(
+        reg.manager
+            .admit("pod", &[("side", &side, true)], &[])
+            .await
+            .is_err()
+    );
+    assert!(prepare(&reg, "other", "app", &[]).await.is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_plugin_keeps_devices_while_runtime_state_is_unknown() -> Result<()> {
+    use crate::kube::agent::{
+        Agent, AgentConfig, Link,
+        podcert_e2e::FakeRuntime,
+        protocol::{Frame as AgentFrame, Message as AgentMessage},
+        runtime::{LABEL_POD_UID, PodRuntime},
+    };
+
+    let f = Fixture::new();
+    let registration = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    plugin.health.send_replace(devices(true, false));
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&registration, 2, 1).await;
+    let mut spec = prepare(&registration, "first-pod", "app", &[]).await?;
+    spec.labels.insert(LABEL_POD_UID.into(), "first-pod".into());
+    let agent = Agent::with_overlay(
+        FakeRuntime::default(),
+        AgentConfig {
+            node_name: "n1".into(),
+            root_dir: f.root.path().into(),
+            node: json!({"metadata": {"name": "n1"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: Default::default(),
+            enable_csi: false,
+        },
+        None,
+        Some(registration),
+    );
+    let runtime = agent.runtime();
+    runtime.run_container("sandbox", &spec).await?;
+    runtime.state_unknown.store(true, Ordering::Relaxed);
+    let (tx, mut frames) = tokio::sync::mpsc::channel(8);
+    agent.link.send_replace(Some(Arc::new(Link {
+        tx,
+        pending: Default::default(),
+        next_id: Default::default(),
+    })));
+    agent.upsert(json!({
+        "metadata": {
+            "uid": "first-pod", "namespace": "default", "name": "first",
+            "deletionTimestamp": "2026-01-01T00:00:00Z",
+        },
+        "spec": {
+            "nodeName": "n1",
+            "containers": [{"name": "app", "image": "x", "resources": {"limits": {(RESOURCE): 1}}}],
+        },
+    }));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while runtime.remove_attempts.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("removal retry while the runtime state is unknown")?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), frames.recv())
+            .await
+            .is_err()
+    );
+    let registration = agent.device_plugins.as_ref().unwrap();
+    assert!(registration.manager.has_allocations("first-pod"));
+    assert!(
+        prepare(registration, "second-pod", "app", &[])
+            .await
+            .is_err()
+    );
+
+    runtime.state_unknown.store(false, Ordering::Relaxed);
+    let frame = tokio::time::timeout(Duration::from_secs(8), frames.recv()).await?;
+    assert!(
+        matches!(frame, Some(AgentFrame::Control(AgentMessage::PodTerminated { uid, .. })) if uid == "first-pod")
+    );
+    assert!(!registration.manager.has_allocations("first-pod"));
+    Ok(())
 }

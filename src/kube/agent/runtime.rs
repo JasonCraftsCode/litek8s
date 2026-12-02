@@ -276,6 +276,9 @@ pub struct RuntimeContainer {
     pub id: String,
     pub labels: HashMap<String, String>,
     pub running: bool,
+    /// The runtime could not say whether the workload had stopped.
+    /// Teardown must not treat that as an exit.
+    pub state_unknown: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1057,6 +1060,7 @@ impl PodRuntime for DockerPods {
                 id: c.id.unwrap_or_default(),
                 labels: c.labels.unwrap_or_default(),
                 running: c.state.as_deref() == Some("running"),
+                state_unknown: false,
             })
             .collect())
     }

@@ -1,5 +1,6 @@
 //! Kubelet v1beta1 device plugins. The watch owns inventory; the checkpoint
-//! owns container assignments, including the plugin's runtime edits.
+//! owns registered resource names and container assignments, including the
+//! plugin's runtime edits.
 
 mod registration;
 mod registration_io;
@@ -51,23 +52,59 @@ pub(super) fn valid_resource(name: &str) -> bool {
 
 type Allocations = BTreeMap<String, BTreeMap<String, BTreeMap<String, Allocation>>>;
 
+#[derive(Default, Serialize, Deserialize)]
+struct Checkpoint {
+    #[serde(default)]
+    allocations: Allocations,
+    /// Plugin resource names, recorded at registration even when no container
+    /// has been allocated yet. After a restart they stay owned until the
+    /// plugin returns, instead of being skipped.
+    #[serde(default)]
+    resources: BTreeSet<String>,
+}
+
 fn checkpoint(root: &Path) -> PathBuf {
     root.join("device-plugin-allocations.json")
 }
 
-fn read_checkpoint(path: &Path) -> Result<Allocations> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).context("decode device plugin allocation checkpoint")
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Allocations::new()),
-        Err(err) => Err(err).context("read device plugin allocation checkpoint"),
+fn read_checkpoint(path: &Path) -> Result<Checkpoint> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Checkpoint::default()),
+        Err(err) => return Err(err).context("read device plugin allocation checkpoint"),
+    };
+    if bytes.is_empty() {
+        return Ok(Checkpoint::default());
     }
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).context("decode device plugin allocation checkpoint")?;
+    if let Some(object) = value.as_object()
+        && object
+            .get("allocations")
+            .is_some_and(serde_json::Value::is_object)
+        && object
+            .get("resources")
+            .is_some_and(serde_json::Value::is_array)
+    {
+        return serde_json::from_value(value).context("decode device plugin allocation checkpoint");
+    }
+    let allocations: Allocations =
+        serde_json::from_value(value).context("decode device plugin allocation checkpoint")?;
+    let mut resources = BTreeSet::new();
+    for containers in allocations.values() {
+        for kinds in containers.values() {
+            resources.extend(kinds.keys().cloned());
+        }
+    }
+    Ok(Checkpoint {
+        allocations,
+        resources,
+    })
 }
 
 pub(super) fn verify_disabled(root: &Path) -> Result<()> {
     ensure!(
-        read_checkpoint(&checkpoint(root))?.is_empty(),
+        read_checkpoint(&checkpoint(root))?.allocations.is_empty(),
         "device plugin allocations remain; drain the node before disabling device plugins"
     );
     Ok(())
@@ -97,6 +134,7 @@ impl Drop for Plugin {
 struct State {
     plugins: BTreeMap<String, Plugin>,
     held: Allocations,
+    resources: BTreeSet<String>,
 }
 
 pub(super) struct Manager {
@@ -112,20 +150,23 @@ pub(super) struct Manager {
 impl Manager {
     fn new(root: &Path, bundled: Arc<cdi::Devices>) -> Result<Self> {
         let checkpoint = checkpoint(root);
-        let held = read_checkpoint(&checkpoint)?;
-        for containers in held.values() {
-            for resources in containers.values() {
-                for kind in resources.keys() {
-                    ensure!(
-                        !bundled.provides(kind),
-                        "{kind} has checkpointed plugin allocations and is advertised by bundled CDI; drain the node before changing providers"
-                    );
-                }
+        let restored = read_checkpoint(&checkpoint)?;
+        let mut resources = restored.resources;
+        for containers in restored.allocations.values() {
+            for kinds in containers.values() {
+                resources.extend(kinds.keys().cloned());
             }
+        }
+        for kind in &resources {
+            ensure!(
+                !bundled.provides(kind),
+                "{kind} has checkpointed plugin state and is advertised by bundled CDI; drain the node before changing providers"
+            );
         }
         Ok(Self {
             state: Mutex::new(State {
-                held,
+                held: restored.allocations,
+                resources,
                 ..State::default()
             }),
             allocate: Default::default(),
@@ -211,7 +252,7 @@ impl Manager {
             client.clone(),
         ));
         state.plugins.insert(
-            resource,
+            resource.clone(),
             Plugin {
                 client,
                 options,
@@ -220,6 +261,12 @@ impl Manager {
                 healthy: BTreeSet::new(),
             },
         );
+        let inserted = state.resources.insert(resource.clone());
+        if inserted && let Err(error) = self.save(&state) {
+            state.resources.remove(&resource);
+            state.plugins.remove(&resource);
+            return Err(error);
+        }
         self.publish(&state);
         Ok(())
     }
@@ -304,14 +351,14 @@ impl Manager {
             .filter_map(|uid| state.held.remove_entry(&uid))
             .collect();
         if !removed.is_empty()
-            && let Err(error) = self.save(&state.held)
+            && let Err(error) = self.save(&state)
         {
             state.held.extend(removed);
             eprintln!("node-agent: device plugin allocation cleanup: {error:#}");
         }
     }
 
-    fn save(&self, held: &Allocations) -> Result<()> {
+    fn save(&self, state: &State) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
 
         let tmp = self.checkpoint.with_extension("tmp");
@@ -321,12 +368,26 @@ impl Manager {
             .truncate(true)
             .mode(0o600)
             .open(&tmp)?;
-        serde_json::to_writer(&mut file, held)
-            .context("encode device plugin allocation checkpoint")?;
+        serde_json::to_writer(
+            &mut file,
+            &Checkpoint {
+                allocations: state.held.clone(),
+                resources: state.resources.clone(),
+            },
+        )
+        .context("encode device plugin allocation checkpoint")?;
         file.flush()?;
         file.sync_all()?;
         std::fs::rename(&tmp, &self.checkpoint)
-            .context("publish device plugin allocation checkpoint")
+            .context("publish device plugin allocation checkpoint")?;
+        std::fs::File::open(
+            self.checkpoint
+                .parent()
+                .context("device plugin checkpoint has no parent directory")?,
+        )?
+        .sync_all()
+        .context("sync device plugin checkpoint directory")?;
+        Ok(())
     }
 
     pub(super) async fn prepare(
@@ -336,6 +397,53 @@ impl Manager {
         container: &serde_json::Value,
         reusable_init: &[&str],
         spec: &mut ContainerSpec,
+    ) -> Result<()> {
+        let _allocation = self.allocate.lock().await;
+        self.prepare_locked(uid, name, container, reusable_init, spec, true)
+            .await
+    }
+
+    /// Allocate every init and app container before any of them starts.
+    /// Plain init containers lend their devices to later containers, matching
+    /// kubelet admission under the default topology policy. `PreStartContainer`
+    /// stays on the container start path.
+    pub(super) async fn admit(
+        &self,
+        uid: &str,
+        init: &[(&str, &serde_json::Value, bool)],
+        app: &[(&str, &serde_json::Value)],
+    ) -> Result<()> {
+        let _allocation = self.allocate.lock().await;
+        let mut reusable = Vec::new();
+        for &(name, container, sidecar) in init {
+            let prior: Vec<&str> = if sidecar {
+                Vec::new()
+            } else {
+                reusable.clone()
+            };
+            let mut spec = ContainerSpec::default();
+            self.prepare_locked(uid, name, container, &prior, &mut spec, false)
+                .await?;
+            if !sidecar {
+                reusable.push(name);
+            }
+        }
+        for &(name, container) in app {
+            let mut spec = ContainerSpec::default();
+            self.prepare_locked(uid, name, container, &reusable, &mut spec, false)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn prepare_locked(
+        &self,
+        uid: &str,
+        name: &str,
+        container: &serde_json::Value,
+        reusable_init: &[&str],
+        spec: &mut ContainerSpec,
+        pre_start: bool,
     ) -> Result<()> {
         let requests = container
             .pointer("/resources/requests")
@@ -358,6 +466,7 @@ impl Manager {
                 .into_iter()
                 .filter(|kind| {
                     state.plugins.contains_key(*kind)
+                        || state.resources.contains(*kind)
                         || state
                             .held
                             .values()
@@ -388,10 +497,9 @@ impl Manager {
         if wanted.is_empty() {
             return Ok(());
         }
-        let _allocation = self.allocate.lock().await;
         for (kind, count) in wanted {
             let edits = self
-                .allocate_container(uid, name, kind, count, reusable_init)
+                .allocate_container(uid, name, kind, count, reusable_init, pre_start)
                 .await
                 .with_context(|| format!("device plugin allocation for {kind}"))?;
             apply_edits(spec, edits);
@@ -406,6 +514,7 @@ impl Manager {
         kind: &str,
         count: usize,
         reusable_init: &[&str],
+        pre_start: bool,
     ) -> Result<api::ContainerAllocateResponse> {
         let (client, options, previous, preferred, free) = {
             let state = self.state.lock().unwrap();
@@ -483,7 +592,7 @@ impl Manager {
             .await?;
             // Check before Allocate as inventory can change during the preference RPC.
             verify_devices(&self.state.lock().unwrap(), kind, &client, &ids)?;
-            let response: api::AllocateResponse = rpc(
+            let response: api::AllocateResponse = rpc_deadline(
                 &client,
                 "/v1beta1.DevicePlugin/Allocate",
                 api::AllocateRequest {
@@ -491,7 +600,7 @@ impl Manager {
                         devices_ids: ids.clone(),
                     }],
                 },
-                RPC_TIMEOUT,
+                None,
             )
             .await?;
             let [edits] = response
@@ -509,7 +618,7 @@ impl Manager {
                 .entry(name.to_string())
                 .or_default()
                 .insert(kind.to_string(), assignment.clone());
-            if let Err(error) = self.save(&state.held) {
+            if let Err(error) = self.save(&state) {
                 let containers = state.held.get_mut(uid).unwrap();
                 let resources = containers.get_mut(name).unwrap();
                 resources.remove(kind);
@@ -524,7 +633,7 @@ impl Manager {
             assignment
         };
 
-        if options.pre_start_required {
+        if pre_start && options.pre_start_required {
             let _: api::PreStartContainerResponse = rpc(
                 &client,
                 "/v1beta1.DevicePlugin/PreStartContainer",
@@ -546,7 +655,16 @@ async fn rpc<R: Message + Default>(
     request: impl Message,
     timeout: Duration,
 ) -> Result<R> {
-    R::decode(client.unary(path, request.encode_to_vec(), timeout).await?)
+    rpc_deadline(client, path, request, Some(timeout)).await
+}
+
+async fn rpc_deadline<R: Message + Default>(
+    client: &GrpcClient,
+    path: &str,
+    request: impl Message,
+    timeout: Option<Duration>,
+) -> Result<R> {
+    R::decode(client.call(path, request.encode_to_vec(), timeout).await?)
         .context("decode device plugin response")
 }
 
@@ -608,7 +726,7 @@ async fn choose_devices(
         return Ok(reuse);
     }
     if ask_plugin && free.len() > needed {
-        let response: api::PreferredAllocationResponse = rpc(
+        let response: api::PreferredAllocationResponse = rpc_deadline(
             client,
             "/v1beta1.DevicePlugin/GetPreferredAllocation",
             api::PreferredAllocationRequest {
@@ -618,7 +736,7 @@ async fn choose_devices(
                     allocation_size: i32::try_from(count)?,
                 }],
             },
-            RPC_TIMEOUT,
+            None,
         )
         .await?;
         let ids = response

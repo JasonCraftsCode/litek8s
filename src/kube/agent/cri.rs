@@ -394,7 +394,8 @@ impl CriPods {
                     "CRI mounts need an absolute host path"
                 );
                 if matches!(&mount.source, MountSource::ExistingBind(_)) {
-                    std::fs::metadata(path).with_context(|| format!("device plugin bind source {path}"))?;
+                    std::fs::metadata(path)
+                        .with_context(|| format!("device plugin bind source {path}"))?;
                 }
                 path.clone()
             }
@@ -796,6 +797,7 @@ impl PodRuntime for CriPods {
                         id: existing.id.clone(),
                         labels: existing.labels,
                         running: true,
+                        state_unknown: false,
                     });
                     return Ok(SandboxInfo {
                         id: existing.id,
@@ -895,6 +897,7 @@ impl PodRuntime for CriPods {
             id: id.clone(),
             labels,
             running: true,
+            state_unknown: false,
         });
         Ok(SandboxInfo { id, ip })
     }
@@ -970,11 +973,14 @@ impl PodRuntime for CriPods {
         for container in existing {
             if container.labels.get(LABEL_HASH) == labels.get(LABEL_HASH) {
                 match container.state() {
-                    api::ContainerState::ContainerRunning => {
+                    api::ContainerState::ContainerRunning
+                    | api::ContainerState::ContainerUnknown => {
+                        let (running, state_unknown) = observed_container(container.state());
                         self.remember(RuntimeContainer {
                             id: container.id.clone(),
                             labels,
-                            running: true,
+                            running,
+                            state_unknown,
                         });
                         return Ok(container.id);
                     }
@@ -1014,11 +1020,15 @@ impl PodRuntime for CriPods {
                 .collect::<Result<_>>()?,
             labels: labels.clone(),
             annotations: spec.annotations.clone(),
-            devices: spec.devices.iter().map(|device| api::Device {
-                container_path: device.container_path.clone(),
-                host_path: device.host_path.clone(),
-                permissions: device.permissions.clone(),
-            }).collect(),
+            devices: spec
+                .devices
+                .iter()
+                .map(|device| api::Device {
+                    container_path: device.container_path.clone(),
+                    host_path: device.host_path.clone(),
+                    permissions: device.permissions.clone(),
+                })
+                .collect(),
             log_path,
             stdin: spec.stdin,
             stdin_once: spec.stdin_once,
@@ -1162,11 +1172,12 @@ impl PodRuntime for CriPods {
         let items: Vec<_> = containers
             .into_iter()
             .map(|c| {
-                let running = c.state() == api::ContainerState::ContainerRunning;
+                let (running, state_unknown) = observed_container(c.state());
                 RuntimeContainer {
                     id: c.id,
                     labels: c.labels,
                     running,
+                    state_unknown,
                 }
             })
             .chain(sandboxes.into_iter().map(|s| {
@@ -1175,6 +1186,7 @@ impl PodRuntime for CriPods {
                     id: s.id,
                     labels: s.labels,
                     running,
+                    state_unknown: false,
                 }
             }))
             .collect();
@@ -1434,6 +1446,7 @@ impl CriPods {
             id: id.into(),
             labels,
             running: true,
+            state_unknown: false,
         });
         Ok(())
     }
@@ -1582,6 +1595,16 @@ fn limits(spec: &ContainerSpec) -> api::LinuxContainerResources {
     }
 }
 
+/// `(running, state_unknown)` for a CRI container state. `CONTAINER_UNKNOWN`
+/// is not an exit: stop and removal can fail while a relist still returns it.
+fn observed_container(state: api::ContainerState) -> (bool, bool) {
+    match state {
+        api::ContainerState::ContainerRunning => (true, false),
+        api::ContainerState::ContainerUnknown => (false, true),
+        _ => (false, false),
+    }
+}
+
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1601,4 +1624,29 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(tmp);
     }
     Ok(result?)
+}
+
+#[cfg(test)]
+mod observed_state_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_container_state_is_not_a_confirmed_stop() {
+        assert_eq!(
+            observed_container(api::ContainerState::ContainerRunning),
+            (true, false)
+        );
+        assert_eq!(
+            observed_container(api::ContainerState::ContainerUnknown),
+            (false, true)
+        );
+        assert_eq!(
+            observed_container(api::ContainerState::ContainerExited),
+            (false, false)
+        );
+        assert_eq!(
+            observed_container(api::ContainerState::ContainerCreated),
+            (false, false)
+        );
+    }
 }

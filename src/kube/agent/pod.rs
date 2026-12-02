@@ -23,7 +23,7 @@ use super::probe::{self, ProbeKind, ProbeResult, ProbeTarget};
 use super::protocol::Message;
 use super::runtime::{
     ContainerSpec, LABEL_ATTEMPT, LABEL_CONTAINER, LABEL_HASH, LABEL_NODE, LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LABEL_ROLE,
-    MountSource, MountSpec, PodRuntime, Propagation, SandboxInfo, SandboxSpec,
+    MountSource, MountSpec, PodRuntime, Propagation, RuntimeContainer, SandboxInfo, SandboxSpec,
 };
 use super::volumes::{self, Prepared};
 use super::{Agent, ImageError, ImagePull, ImagePullPolicy, PodView};
@@ -160,6 +160,8 @@ struct Worker<R: PodRuntime> {
     /// The pod's `imagePullSecrets` as last read (`None`: read them before
     /// the next pull).
     pull_secrets: Option<Vec<Value>>,
+    /// Device plugins allocated every container before the first start.
+    devices_admitted: bool,
 }
 
 /// An init container waiting for its image shows `PodInitializing`, as
@@ -218,6 +220,7 @@ pub(crate) async fn run<R: PodRuntime>(
         wake_at: None,
         certs_due_now: false,
         pull_secrets: None,
+        devices_admitted: false,
         pod,
     };
     if w.start_time.is_empty() {
@@ -323,7 +326,7 @@ impl<R: PodRuntime> Worker<R> {
                     _ => {}
                 },
                 _ = retry.tick() => {
-                    if self.release_completed_devices().await {
+                    if self.release_devices(true).await {
                         self.notify_stopped().await;
                         if !crate::kube::controllers::csi::pod_protected(&self.pod) {
                             break;
@@ -335,22 +338,40 @@ impl<R: PodRuntime> Worker<R> {
     }
 
     async fn release_completed_devices(&mut self) -> bool {
+        self.release_devices(false).await
+    }
+
+    /// `remove` is the deleting-pod path: retry container removal, which
+    /// escalates past a stuck stop, and only then drop exclusive devices.
+    /// A container whose runtime state is unknown is still in the way.
+    async fn release_devices(&mut self, remove: bool) -> bool {
         let Some(plugins) = &self.agent.device_plugins else { return true };
         if !plugins.manager.has_allocations(&self.uid) {
             return true;
         }
-        let running = |c: &super::runtime::RuntimeContainer| {
-            c.running && c.labels.get(LABEL_POD_UID) == Some(&self.uid)
+        let ours = |c: &RuntimeContainer| {
+            c.labels.get(LABEL_POD_UID) == Some(&self.uid)
                 && c.labels.get(LABEL_ROLE).is_none_or(|role| role != "sandbox")
         };
+        let pending = |c: &RuntimeContainer| ours(c) && (c.running || c.state_unknown);
         let rt = self.agent.runtime();
         let result = async {
-            let live: Vec<_> = rt.list().await?.into_iter().filter(running).collect();
-            if !live.is_empty() {
-                for c in live {
-                    rt.stop(&c.id, Duration::from_secs(1)).await?;
+            let listed = rt.list().await?;
+            let ids: Vec<String> = listed.iter().filter(|c| ours(c) && (remove || c.running || c.state_unknown)).map(|c| c.id.clone()).collect();
+            if !ids.is_empty() {
+                for id in &ids {
+                    if remove {
+                        rt.stop(id, Duration::from_secs(1)).await?;
+                        rt.remove(id).await?;
+                    } else {
+                        rt.stop(id, Duration::from_secs(1)).await?;
+                    }
                 }
-                anyhow::ensure!(!rt.list().await?.iter().any(running), "pod still has running containers");
+                let again = rt.list().await?;
+                anyhow::ensure!(!again.iter().any(pending), "pod still has running containers");
+                if remove {
+                    anyhow::ensure!(!again.iter().any(ours), "pod containers remain after removal");
+                }
             }
             Ok::<_, anyhow::Error>(())
         }.await;
@@ -504,7 +525,7 @@ impl<R: PodRuntime> Worker<R> {
             let hash = c.labels.get(LABEL_HASH).cloned().unwrap_or_default();
             let slot = self.main.iter_mut().chain(self.init.iter_mut()).find(|x| x.name == cname);
             match slot {
-                Some(slot) if c.running && Self::container_hash(&slot.spec) == hash && slot.id.is_none() => {
+                Some(slot) if (c.running || c.state_unknown) && Self::container_hash(&slot.spec) == hash && slot.id.is_none() => {
                     let info = self.agent.runtime().inspect(&c.id).await.ok().flatten().unwrap_or_default();
                     slot.id = Some(c.id.clone());
                     slot.attempts = attempt + 1;
@@ -634,6 +655,20 @@ impl<R: PodRuntime> Worker<R> {
         if let Err(error) = self.agent.runtime().validate_pod(&self.pod) {
             self.blocked = Some(("CreateContainerConfigError".into(), error.to_string()));
             return;
+        }
+        if !self.devices_admitted {
+            if self.init.iter().chain(self.main.iter()).any(|c| c.id.is_some()) {
+                self.devices_admitted = true;
+            } else {
+                match self.admit_devices().await {
+                    Ok(()) => self.devices_admitted = true,
+                    Err(message) => {
+                        self.blocked = Some(("CreateContainerConfigError".into(), message));
+                        self.wake_in(Duration::from_secs(3));
+                        return;
+                    }
+                }
+            }
         }
         if self.volumes.is_none() {
             match self.agent.prepare_volumes(&self.pod, &self.dir, &self.node).await {
@@ -1451,6 +1486,13 @@ impl<R: PodRuntime> Worker<R> {
             set(&mut env, name, value);
         }
         Ok(env.into_iter().map(|(k, v)| format!("{k}={v}")).collect())
+    }
+
+    async fn admit_devices(&self) -> Result<(), String> {
+        let Some(plugins) = &self.agent.device_plugins else { return Ok(()) };
+        let init: Vec<(&str, &Value, bool)> = self.init.iter().map(|c| (c.name.as_str(), &c.spec, c.sidecar)).collect();
+        let app: Vec<(&str, &Value)> = self.main.iter().map(|c| (c.name.as_str(), &c.spec)).collect();
+        plugins.manager.admit(&self.uid, &init, &app).await.map_err(|err| format!("{err:#}"))
     }
 
     async fn container_spec(&self, init: bool, i: usize) -> Result<ContainerSpec, String> {
