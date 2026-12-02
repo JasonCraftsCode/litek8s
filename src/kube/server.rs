@@ -2545,7 +2545,6 @@ impl ApiState {
     /// Custom resources are stored in their CRD's storage version.
     async fn to_storage(&self, rt: &ResourceType, obj: Value) -> Result<Value, ApiError> {
         if super::controllers::hpa::api::versioned(rt) {
-            super::controllers::hpa::api::validate_metric_annotation(&obj).map_err(ApiError::bad_request)?;
             return Ok(super::controllers::hpa::api::canonical(obj));
         }
         if !rt.custom {

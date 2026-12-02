@@ -239,6 +239,9 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
             }
         }
     }
+    if matches!(a.operation, "CREATE" | "UPDATE") && super::controllers::hpa::api::versioned(a.rt) {
+        super::controllers::hpa::api::validate_metric_annotation(&obj).map_err(ApiError::bad_request)?;
+    }
     validating_policies(api, a, &obj)?;
     Ok(obj)
 }
@@ -1031,6 +1034,32 @@ mod tests {
         object["spec"]["containers"] = json!([{"resources": {"requests": {"cpu": "1m"}}}]);
         let out = admit(&api, &attrs(&pods, "CREATE"), object).await.unwrap();
         assert_eq!(out["spec"]["containers"][0]["resources"]["requests"]["cpu"], "2m");
+    }
+
+    #[tokio::test]
+    async fn webhook_hpa_annotation_validation_matches_dry_run_and_persisted_writes() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|_, body| {
+            let metrics = r#"[{"type":"Resource","resource":{"name":"memory","targetAverageValue":1e4294967296}}]"#;
+            let patch = json!([{"op": "add", "path": "/metadata/annotations", "value": {
+                "autoscaling.alpha.kubernetes.io/metrics": metrics
+            }}]);
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(patch)}))
+        })).await;
+        webhook_config(&api, true, "hpa-quantity", json!([url_hook("hpa-quantity.example.com", &s, "/", json!({
+            "rules": [{"operations": ["CREATE", "UPDATE"], "apiGroups": ["autoscaling"],
+                "apiVersions": ["v1"], "resources": ["horizontalpodautoscalers"]}]
+        }))]));
+        let hpa = ResourceType { version: "v1".into(), ..api.resource("autoscaling", "horizontalpodautoscalers").unwrap() };
+        let object = json!({"apiVersion": "autoscaling/v1", "metadata": {"name": "p"}});
+        for operation in ["CREATE", "UPDATE"] {
+            for dry_run in [false, true] {
+                let request = Attributes { dry_run, ..attrs(&hpa, operation) };
+                let error = admit(&api, &request, object.clone()).await.unwrap_err();
+                assert!(error.to_string().contains("numeric quantity exponent is out of range"), "{error}");
+            }
+        }
+        assert_eq!(s.seen.lock().unwrap().len(), 4);
     }
 
     #[tokio::test]

@@ -155,21 +155,38 @@ pub(super) fn apply_resource_numbers(rt: &ResourceType, sub: Option<&str>, obj: 
 }
 
 fn normalized_number(number: &Number, milli_scale: bool) -> String {
-    // Go's JSON encoder chooses fixed notation at these magnitudes. The
-    // notation determines whether Quantity retains a DecimalExponent format.
-    let spelling = if number.is_f64() {
-        let float = number.as_f64().unwrap();
-        if float == 0.0 || (1e-6..1e21).contains(&float.abs()) {
-            float.to_string()
-        } else {
-            format!("{float:e}")
-        }
-    } else {
-        number.to_string()
-    };
+    let spelling = versioned_number_spelling(number);
     json_number_wire(&spelling, milli_scale)
         .expect("a decoded finite JSON number has a valid quantity exponent")
         .into_owned()
+}
+
+fn versioned_number_spelling(number: &Number) -> String {
+    let spelling = number.to_string();
+    // Go's JSON encoder chooses fixed notation at these magnitudes. The
+    // notation determines whether Quantity retains a DecimalExponent format.
+    // Shift the decimal point in serde_json's shortest representation so that
+    // its tie-to-even digits do not change during conversion to fixed notation.
+    if !number.is_f64() || !(1e-6..1e21).contains(&number.as_f64().unwrap().abs()) {
+        return spelling;
+    }
+    let Some((mantissa, exponent)) = spelling.split_once('e') else {
+        return spelling;
+    };
+    let (sign, mantissa) = mantissa.strip_prefix('-').map_or(("", mantissa), |digits| ("-", digits));
+    let point = mantissa.find('.').unwrap_or(mantissa.len()) as i32 + exponent.parse::<i32>().unwrap();
+    let mut digits = mantissa.replace('.', "");
+    if point <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat((-point) as usize))
+    } else {
+        let point = point as usize;
+        if point < digits.len() {
+            digits.insert(point, '.');
+        } else {
+            digits.extend(std::iter::repeat_n('0', point - digits.len()));
+        }
+        format!("{sign}{digits}")
+    }
 }
 
 fn invalid_quantity_number() -> serde_json::Error {
@@ -610,5 +627,19 @@ mod tests {
         );
         let yaml = b"spec:\n  metrics: []\n";
         assert!(matches!(HPA.preserve(yaml), Ok(Cow::Borrowed(_))));
+    }
+
+    #[test]
+    fn versioned_numbers_use_go_ties_and_notation() {
+        for (float, spelling) in [
+            (1000000000000000.25, "1000000000000000.2"),
+            (1e21, "1e+21"),
+            (1e20, "100000000000000000000"),
+            (1e-6, "0.000001"),
+            (-1.01e-6, "-0.00000101"),
+            (1e-7, "1e-7"),
+        ] {
+            assert_eq!(versioned_number_spelling(&Number::from_f64(float).unwrap()), spelling);
+        }
     }
 }
