@@ -102,19 +102,23 @@ spec:
   ports: [{port: 80, targetPort: 8080}]
 EOF_MANIFEST
     client_pod
-    local before after
+    k -n "$NS" rollout status deployment/recover --timeout=60s
+    local before
     before=$(workflow_recovery_pod)
     [[ -n "$before" ]]
     wait_for 30 workflow_recovery_response "$before"
     k -n "$NS" delete pod "$before" --timeout=30s
-    after=$(workflow_recovery_pod)
-    [[ -n "$after" && "$before" != "$after" ]]
-    wait_for 30 workflow_recovery_response "$after"
+    wait_for 60 workflow_recovery_replacement "$before"
 }
 
 workflow_recovery_pod() {
-    k -n "$NS" rollout status deployment/recover --timeout=60s >&2
-    k -n "$NS" get pods -l app=recover -o jsonpath='{.items[0].metadata.name}'
+    k --request-timeout=5s -n "$NS" get pods -l app=recover -o jsonpath='{.items[0].metadata.name}'
+}
+
+workflow_recovery_replacement() {
+    local after
+    after=$(workflow_recovery_pod) || return 1
+    [[ -n "$after" && "$1" != "$after" ]] && workflow_recovery_response "$after"
 }
 
 workflow_recovery_response() {

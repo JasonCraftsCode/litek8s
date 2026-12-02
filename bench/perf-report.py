@@ -54,10 +54,12 @@ def read_result(path):
             if (type(value) not in (float, int) or value < 0
                     or value > sys.float_info.max or not math.isfinite(value)):
                 raise ValueError(f"{path}: missing or invalid {scenario}.{key}")
-        for key, minimum in (("count", 1), ("errors", 0)):
-            value = outcome.get(key)
-            if type(value) is not int or not minimum <= value < 2**64:
-                raise ValueError(f"{path}: missing or invalid {scenario}.{key}")
+        count = outcome.get("count")
+        if type(count) is not int or not 0 < count < 2**64:
+            raise ValueError(f"{path}: missing or invalid {scenario}.count")
+        errors = outcome.get("errors")
+        if type(errors) is not int or errors != 0:
+            raise ValueError(f"{path}: {scenario}.errors must be zero (got {errors!r})")
         if "p999_ms" in outcome and outcome["p999_ms"] is None:
             raise ValueError(f"{path}: invalid {scenario}.p999_ms")
     return result

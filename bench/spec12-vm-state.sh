@@ -6,7 +6,7 @@ spec12_claim() {
     mkdir -p "$work" || return
     for entry in "$work"/vms/* "$work"/lanhub-*.pid "$work"/spec12-profile \
         "$work"/spec12-cluster.uid "$work"/spec12-upstream \
-        "$work"/spec12.kubeconfig "$work"/spec12-tunnel.sock; do
+        "$work"/spec12.kubeconfig "$work"/spec12-tunnel.sock "$work"/spec12-tunnel-dir; do
         if [[ -e "$entry" || -L "$entry" ]]; then
             echo "Fixture state exists at $entry. Use a fresh BENCH_WORK." >&2
             return 1

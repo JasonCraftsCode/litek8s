@@ -83,6 +83,29 @@ class FixtureOwnership(unittest.TestCase):
                     self.assertEqual(self.call(profile, *action).returncode, 91)
                     self.trace.unlink()
 
+    def test_bundled_startup_rolls_back_partial_boot(self):
+        vm = self.root / "vm.sh"
+        for failure, status in (("exit 91", 91), ('kill -TERM "$PPID"', 143)):
+            with self.subTest(failure=failure):
+                vm.write_text(f"""#!/usr/bin/env bash
+printf '%s %s\n' "$1" "${{2:-}}" >> "$VM_TRACE"
+case "$1" in
+    up)
+        mkdir -p "$BENCH_WORK/vms/$2"
+        if [[ "$2" == lk2 ]]; then {failure}; fi
+        ;;
+    down) rm -rf "$BENCH_WORK/vms/$2" ;;
+esac
+""")
+                process = self.call("bundled", "up")
+                self.assertEqual(process.returncode, status, process.stderr)
+                self.assertEqual(self.trace.read_text().splitlines(),
+                                 ["up lk1", "ssh lk1", "up lk2", "down lk1",
+                                  "down lk2", "down lk3", "lanhub-stop "])
+                self.assertFalse((self.work / "spec12-profile").exists())
+                self.assertEqual(list((self.work / "vms").iterdir()), [])
+                self.trace.unlink()
+
 
 class RunValidation(unittest.TestCase):
     def test_default_profile_rejects_opt_in_autoscaling(self):
@@ -118,6 +141,7 @@ class RunValidation(unittest.TestCase):
                 ("count", lambda get: get.pop("count")),
                 ("count", lambda get: get.update(count=0, ops_per_sec=0, p99_ms=0)),
                 ("errors", lambda get: get.pop("errors")),
+                ("errors", lambda get: get.update(errors=2)),
                 ("max_ms", lambda get: get.pop("max_ms")),
             ):
                 with self.subTest(field=field):

@@ -15,7 +15,7 @@ port=${SPEC12_API_PORT:-26453}
 ssh_base=${SPEC12_SSH_BASE:-2450}
 export BENCH_LAN_PORT=${BENCH_LAN_PORT:-47860}
 config="$work/spec12.kubeconfig"
-socket="$work/spec12-tunnel.sock"
+tunnel_state="$work/spec12-tunnel-dir"
 guest=/var/lib/spec12
 
 r() { "$vm" ssh "$@"; }
@@ -31,9 +31,15 @@ for name in lk1 lk2 lk3; do
 done
 
 stop_tunnel() {
-    if [[ -S "$socket" ]]; then
-        ssh -S "$socket" -O exit bench@127.0.0.1 >/dev/null 2>&1 || true
+    [[ -f "$tunnel_state" ]] || return 0
+    local dir
+    dir=$(cat "$tunnel_state") || return
+    [[ "$dir" == /tmp/spec12-ssh.?????? ]] || return 1
+    if [[ -S "$dir/tunnel.sock" ]]; then
+        ssh -F /dev/null -S "$dir/tunnel.sock" -O exit bench@127.0.0.1 >/dev/null 2>&1 || return
+        rm -f "$dir/tunnel.sock" || return
     fi
+    rmdir "$dir" && rm -f "$tunnel_state"
 }
 
 boot() {
@@ -47,13 +53,6 @@ test -n "$iface"
 sudo ip link set "$iface" up
 sudo ip address replace "$ip/24" dev "$iface"
 SH
-}
-
-wait_pair() {
-    local failed=0
-    wait "$1" || failed=$?
-    wait "$2" || failed=$?
-    return "$failed"
 }
 
 start_node() {
@@ -94,26 +93,37 @@ UNIT
         done
         r "$name" "sudo cat '$kubeconfig'" |
             sed -E "s#server: https?://[^/[:space:]]+:6443#server: https://127.0.0.1:$port#" >"$config"
-        ssh -i "$("$vm" key)" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            -o ExitOnForwardFailure=yes -o LogLevel=ERROR -p "$((ssh_base + 1))" \
-            -M -S "$socket" -fNT -L "127.0.0.1:$port:127.0.0.1:6443" bench@127.0.0.1
+        local tunnel_dir
+        # OpenSSH appends a suffix to this path when binding the socket.
+        tunnel_dir=$(mktemp -d /tmp/spec12-ssh.XXXXXX)
+        printf '%s\n' "$tunnel_dir" >"$tunnel_state"
+        ssh -F /dev/null -i "$("$vm" key)" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+            -o ExitOnForwardFailure=yes -o ConnectTimeout=5 -p "$((ssh_base + 1))" \
+            -M -S "$tunnel_dir/tunnel.sock" -fNT -L "127.0.0.1:$port:127.0.0.1:6443" bench@127.0.0.1
     fi
+}
+
+rollback_up() {
+    local status=$?
+    echo "Startup failed; tearing down the bundled cluster" >&2
+    down || echo "Cleanup incomplete; run $0 down to retry" >&2
+    return "$status"
 }
 
 up() {
     [[ -x "${LITEK8S_BIN:-}" ]] || { echo "set LITEK8S_BIN to the Linux binary" >&2; return 2; }
     spec12_claim "$work" bundled
-    boot 1
-    boot 2 & local boot2=$!
-    boot 3 & local boot3=$!
-    wait_pair "$boot2" "$boot3"
+    trap rollback_up EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    # Finish each guest startup before advancing so rollback cannot race it.
+    local i
+    for i in 1 2 3; do boot "$i"; done
     for name in lk2 lk3; do
         r "$name" "ping -q -c 3 -W 1 '$server_ip' >/dev/null"
     done
-    start_node 1
-    start_node 2 & local node2=$!
-    start_node 3 & local node3=$!
-    wait_pair "$node2" "$node3"
+    for i in 1 2 3; do start_node "$i"; done
     local nodes
     for _ in $(seq 1 120); do
         nodes=$(kubectl --kubeconfig "$config" --request-timeout=3s get nodes --no-headers 2>/dev/null |
@@ -121,6 +131,7 @@ up() {
         if [[ $(wc -w <<<"$nodes" | tr -d ' ') == 3 ]]; then
             spec12_save_uid "$work" "$config"
             kubectl --kubeconfig "$config" get nodes -o wide
+            trap - EXIT INT TERM
             return 0
         fi
         sleep 2
@@ -152,9 +163,11 @@ restart() {
 
 down() {
     spec12_owns "$work" bundled || return 0
-    stop_tunnel
-    for i in 1 2 3; do "$vm" down "lk$i"; done
-    "$vm" lanhub-stop
+    local i failed=0
+    stop_tunnel || failed=1
+    for i in 1 2 3; do "$vm" down "lk$i" || failed=1; done
+    "$vm" lanhub-stop || failed=1
+    ((failed == 0)) || return "$failed"
     rm -f "$config" "$work/spec12-cluster.uid" "$work/spec12-profile"
 }
 
