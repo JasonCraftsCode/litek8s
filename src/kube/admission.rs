@@ -217,7 +217,7 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
                                     .decode(p)
                                     .ok()
                                     .and_then(|b| {
-                                        let bytes = super::quantity_json::resource_body(&b, attrs.rt, attrs.sub, true);
+                                        let bytes = super::quantity_json::resource_body(&b, a.rt, a.sub, true);
                                         serde_json::from_slice(&bytes).ok()
                                     })
                                     .unwrap_or(Value::Null);
