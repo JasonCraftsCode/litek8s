@@ -16,6 +16,9 @@ pub(crate) const NAMESPACE_PROTECTION: &str = "storage.litek8s.dev/local-volume-
 pub(crate) const RECLAIM_FINALIZER: &str = "storage.litek8s.dev/local-volume-reclaim";
 pub(crate) const BOUND_VOLUME_UID: &str = "storage.litek8s.dev/bound-volume-uid";
 const BIND_COMPLETED: &str = "pv.kubernetes.io/bind-completed";
+pub(crate) const LOCAL_BACKING: &str = "storage.litek8s.dev/local-backing";
+const DECLARED_PATH: &str = "declared-path";
+const LEGACY_RUNTIME: &str = "legacy-runtime";
 
 fn provisioner(pv: &Value) -> &str {
     s(pv, "/metadata/annotations/pv.kubernetes.io~1provisioned-by")
@@ -35,6 +38,13 @@ pub(crate) fn is_local(pv: &Value) -> bool {
 /// Older bundled volumes, including manually re-created moves, can lack
 /// the provisioner annotation. Their generated path identifies the source.
 pub(crate) fn managed_node(pv: &Value) -> Option<&str> {
+    if backing_choice(pv).is_some() {
+        return None;
+    }
+    bundled_node(pv)
+}
+
+fn bundled_node(pv: &Value) -> Option<&str> {
     let path = s(pv, "/spec/local/path");
     if path.is_empty()
         || !is_local(pv)
@@ -66,9 +76,59 @@ pub(crate) fn managed_node(pv: &Value) -> Option<&str> {
     node.as_str().filter(|node| !node.is_empty())
 }
 
+fn backing_choice(pv: &Value) -> Option<&Value> {
+    pv.get("metadata")?.get("annotations")?.get(LOCAL_BACKING)
+}
+
+fn static_local(pv: &Value) -> bool {
+    is_local(pv)
+        && pv.pointer("/spec/local").is_some_and(Value::is_object)
+        && bundled_node(pv).is_none()
+}
+
+/// An unmarked PV loaded from storage may have had either backing on an
+/// older agent. Only new API objects default to the declared path.
+pub(crate) fn default_backing(pv: &mut Value) {
+    if static_local(pv) {
+        if !pv["metadata"]["annotations"].is_object() {
+            pv["metadata"]["annotations"] = json!({});
+        }
+        pv["metadata"]["annotations"][LOCAL_BACKING] = json!(DECLARED_PATH);
+    } else if let Some(annotations) = pv
+        .pointer_mut("/metadata/annotations")
+        .and_then(Value::as_object_mut)
+    {
+        annotations.remove(LOCAL_BACKING);
+    }
+}
+
+pub(crate) fn backing_update_error(old: &Value, new: &Value) -> Option<&'static str> {
+    let previous = backing_choice(old);
+    let next = backing_choice(new);
+    if let Some(previous) = previous {
+        return (Some(previous) != next).then_some("a selected local backing is immutable");
+    }
+    if static_local(old) && bundled_node(new).is_some() {
+        return Some("cannot turn a static local PV into a bundled volume");
+    }
+    if let Some(next) = next {
+        if !static_local(old) || util::is_deleting(old) {
+            return Some(
+                "local backing can only be selected for an existing static local PV outside deletion",
+            );
+        }
+        if !matches!(next.as_str(), Some(DECLARED_PATH | LEGACY_RUNTIME)) {
+            return Some("choose declared-path or legacy-runtime");
+        }
+    }
+    None
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Backing<'a> {
     Managed(&'a str),
+    LegacyRuntime,
+    UnselectedLocal,
     Path {
         path: &'a str,
         host_path_type: &'a str,
@@ -111,6 +171,13 @@ pub(crate) fn backing(pv: &Value) -> Option<Backing<'_>> {
     }
     if let Some(node) = managed_node(pv) {
         return Some(Backing::Managed(node));
+    }
+    if kind == "local" {
+        match backing_choice(pv).and_then(Value::as_str) {
+            Some(DECLARED_PATH) => {}
+            Some(LEGACY_RUNTIME) => return Some(Backing::LegacyRuntime),
+            _ => return Some(Backing::UnselectedLocal),
+        }
     }
     let path = source.get("path")?.as_str()?;
     let host_path = Path::new(path);
@@ -177,7 +244,9 @@ impl Backing<'_> {
     pub(crate) fn fits_node(&self, pv: &Value, node: &Value) -> bool {
         match self {
             Backing::Managed(owner) => *owner == s(node, "/metadata/name"),
-            Backing::Path { .. } => super::scheduler::volume_fits_node(pv, node),
+            Backing::Path { .. } | Backing::LegacyRuntime | Backing::UnselectedLocal => {
+                super::scheduler::volume_fits_node(pv, node)
+            }
         }
     }
 }
@@ -341,7 +410,7 @@ pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
     };
     let managed = match source {
         Backing::Managed(node) => Some(node.to_owned()),
-        Backing::Path { .. } => None,
+        Backing::Path { .. } | Backing::LegacyRuntime | Backing::UnselectedLocal => None,
     };
     let free = pv["spec"]["claimRef"].is_null();
     if util::is_deleting(claim)

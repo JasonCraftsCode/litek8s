@@ -35,6 +35,8 @@ pub const POD_EVENTS_FEATURE: &str = "pod-events";
 
 /// The agent can remove a node-local PersistentVolume.
 pub const VOLUME_RECLAIM_FEATURE: &str = "local-volume-reclaim";
+/// The agent honors the backing choice on static local PVs.
+pub const LOCAL_BACKING_FEATURE: &str = "local-volume-backing";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

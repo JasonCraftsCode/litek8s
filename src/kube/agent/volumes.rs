@@ -1,6 +1,7 @@
 //! Pod volumes on the node.
 //!
-//! - `emptyDir` and bundled persistent volumes are runtime volumes (they live where
+//! - `emptyDir`, bundled PVs, and legacy local PVs with a runtime backing
+//!   are runtime volumes (they live where
 //!   the containers run, keep ownership semantics, and work the same on a
 //!   Linux host and on a VM-backed Docker); `medium: Memory` is a
 //!   tmpfs-backed one (with Docker), shared by the pod's containers.
@@ -68,6 +69,9 @@ fn local_mount_source<'a>(pv: &'a Value, pvc: &Value, node: &Value) -> Result<Ba
     let source = local_volume::backing(pv).ok_or_else(|| format!("persistentvolume {name:?} has unsupported backing"))?;
     if !local_volume::mountable(pv, pvc) {
         return Err(format!("persistentvolume {name:?} does not match the bound claim"));
+    }
+    if source == Backing::UnselectedLocal {
+        return Err(format!("persistentvolume {name:?} needs an explicit {} choice (legacy-runtime or declared-path)", local_volume::LOCAL_BACKING));
     }
     if !source.fits_node(pv, node) {
         return Err(format!("persistentvolume {name:?} cannot be mounted on this node"));
@@ -237,6 +241,21 @@ impl<R: PodRuntime> Agent<R> {
             .ok_or_else(|| format!("could not read the current Node {name:?} for volume affinity"))
     }
 
+    async fn existing_legacy_volume(&self, pv: &str, volume: &str) -> Result<Option<PathBuf>, String> {
+        let data = self.runtime().volume_path(volume);
+        let exists = if let Some(path) = &data {
+            path.is_dir()
+        } else {
+            self.runtime().list_volumes(&format!("litek8s.pv={pv}")).await
+                .map_err(|e| format!("cannot look up legacy runtime volume {volume:?}: {e:#}"))?
+                .iter().any(|name| name == volume)
+        };
+        if !exists {
+            return Err(format!("legacy runtime volume {volume:?} is missing on this node"));
+        }
+        Ok(data)
+    }
+
     /// A container restart can reuse a prepared volume. Check the live binding
     /// before mounting it again, including after a forced deletion or rebind.
     pub(crate) async fn verify_local_mount(&self, prepared: &Prepared, ns: &str) -> Result<(), String> {
@@ -248,6 +267,9 @@ impl<R: PodRuntime> Agent<R> {
         }
         match (prepared, source) {
             (Prepared::Named { .. }, Backing::Managed(_)) => Ok(()),
+            (Prepared::Named { volume, .. }, Backing::LegacyRuntime) => {
+                self.existing_legacy_volume(s(&pv, "/metadata/name"), volume).await.map(|_| ())
+            }
             (Prepared::Static { path, .. }, Backing::Path { path: current, host_path_type }) if path == current => {
                 static_mount_path(current, host_path_type)
             }
@@ -314,6 +336,12 @@ impl<R: PodRuntime> Agent<R> {
                         let data = self.runtime().volume_path(&v);
                         (Prepared::Named { volume: v, fresh, claim: Some(binding) }, data)
                     }
+                    Backing::LegacyRuntime => {
+                        let v = pv_volume_name(pv);
+                        let data = self.existing_legacy_volume(pv, &v).await?;
+                        (Prepared::Named { volume: v, fresh: false, claim: Some(binding) }, data)
+                    }
+                    Backing::UnselectedLocal => unreachable!("local_mount_source rejects unselected backing"),
                     Backing::Path { path, host_path_type } => {
                         if !matches!(self.runtime().scheme(), "crun" | "containerd") {
                             return Err("static persistent volumes require crun or containerd on the node".into());
@@ -615,6 +643,13 @@ mod tests {
                 }]}},
             },
         });
+        let mut legacy_node = node.clone();
+        legacy_node["metadata"]["labels"]["storage.example.com/disk"] = serde_json::json!("ssd");
+        assert!(local_mount_source(&pv, &pvc, &legacy_node).unwrap_err().contains(local_volume::LOCAL_BACKING));
+        let mut legacy = pv.clone();
+        legacy["metadata"]["annotations"] = serde_json::json!({(local_volume::LOCAL_BACKING): "legacy-runtime"});
+        assert_eq!(local_mount_source(&legacy, &pvc, &legacy_node).unwrap(), Backing::LegacyRuntime);
+        local_volume::default_backing(&mut pv);
         assert!(local_mount_source(&pv, &pvc, &node).is_err());
         node["metadata"]["labels"]["storage.example.com/disk"] = serde_json::json!("ssd");
         assert_eq!(local_mount_source(&pv, &pvc, &node).unwrap(), Backing::Path { path, host_path_type: "Directory" });

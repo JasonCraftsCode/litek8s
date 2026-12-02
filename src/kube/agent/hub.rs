@@ -190,6 +190,7 @@ impl AgentHub {
             _ => bail!("agent did not say hello"),
         };
         let (node, features) = node;
+        let local_backing = features.iter().any(|feature| feature == super::protocol::LOCAL_BACKING_FEATURE);
         let node_name = util::name(&node);
         if node_name.is_empty() {
             bail!("agent sent a Node without a name");
@@ -299,7 +300,7 @@ impl AgentHub {
                             util::record_event_counted(&api, &pod, event_type, &reason, &message, "kubelet");
                         }
                     }
-                    Frame::Control(msg) => handle_message(&api, &node_name, &tx, &streams, msg).await,
+                    Frame::Control(msg) => handle_message(&api, &node_name, &tx, &streams, local_backing, msg).await,
                     Frame::Data { stream, channel, bytes } => {
                         let sender = streams.lock().unwrap().get(&stream).cloned();
                         if let Some(sender) = sender {
@@ -927,6 +928,7 @@ async fn handle_message(
     node: &str,
     tx: &mpsc::Sender<Frame>,
     streams: &Arc<Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>>,
+    local_backing: bool,
     msg: Message,
 ) {
     match msg {
@@ -954,6 +956,13 @@ async fn handle_message(
                     Ok(()) => lookup(api, node, &resource, &namespace, &name),
                     Err(_) => None,
                 };
+            }
+            // Agents from before the backing choice used different defaults.
+            if resource == "persistentvolumes" && !local_backing && object.as_ref().is_some_and(|pv| {
+                local_volume::is_local(pv) && pv.pointer("/spec/local").is_some_and(Value::is_object)
+                    && local_volume::managed_node(pv).is_none()
+            }) {
+                object = None;
             }
             let _ = tx.send(Frame::Control(Message::GetResult { id, object })).await;
         }

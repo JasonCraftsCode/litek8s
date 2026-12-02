@@ -725,6 +725,7 @@ impl<R: PodRuntime> Agent<R> {
         features.push(protocol::MACHINE_FEATURE.into());
         features.push(protocol::POD_EVENTS_FEATURE.into());
         features.push(protocol::VOLUME_RECLAIM_FEATURE.into());
+        features.push(protocol::LOCAL_BACKING_FEATURE.into());
         if self.csi.is_some() {
             features.push(csi::FEATURE.into());
         }

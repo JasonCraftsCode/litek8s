@@ -1342,6 +1342,72 @@ async fn deleting_legacy_pv_and_pvc_adopts_protection_for_every_propagation_poli
 }
 
 #[tokio::test]
+async fn static_local_pv_backing_requires_durable_upgrade_selection() -> Result<()> {
+    use litek8s::kube::store::ObjectKey;
+
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let state = ApiState::open(Some(dir.path()), addr.clone(), false)?;
+    let mut legacy = json!({
+        "apiVersion": "v1", "kind": "PersistentVolume",
+        "metadata": {"name": "legacy", "uid": "original-pv"},
+        "spec": {
+            "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
+            "persistentVolumeReclaimPolicy": "Retain", "local": {"path": "/srv/fixture"},
+            "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "kubernetes.io/hostname", "operator": "In", "values": ["worker"]}
+            ]}]}},
+        }
+    });
+    state.store().create(ObjectKey::new("", "persistentvolumes", "", "legacy"), legacy.clone()).unwrap();
+    drop(state);
+    let state = Arc::new(ApiState::open(Some(dir.path()), addr.clone(), false)?);
+    let server = tokio::spawn(serve_listener(state, listener));
+    let volumes = "/api/v1/persistentvolumes";
+    let path = format!("{volumes}/legacy");
+    let key = "storage.litek8s.dev/local-backing";
+    let merge = "application/merge-patch+json";
+    assert_eq!(get(&addr, &path).await?.1["metadata"]["annotations"][key], Value::Null);
+    let (code, enriched) = call(&addr, "PATCH", &path, merge, r#"{"metadata":{"labels":{"test":"on"}}}"#).await?;
+    assert_eq!(code, 200, "{enriched}");
+    assert_eq!(enriched["metadata"]["annotations"][key], Value::Null);
+
+    legacy["metadata"] = json!({"name": "fresh", "annotations": {(key): "legacy-runtime"}});
+    let (code, fresh) = post(&addr, volumes, legacy.clone()).await?;
+    assert_eq!(code, 201, "{fresh}");
+    assert_eq!(fresh["metadata"]["annotations"][key], "declared-path");
+    legacy["metadata"] = json!({"name": "apply-fresh"});
+    let (code, fresh) = call(&addr, "PATCH", &format!("{volumes}/apply-fresh?fieldManager=fixture"),
+        "application/apply-patch+yaml", &legacy.to_string()).await?;
+    assert_eq!(code, 201, "{fresh}");
+    assert_eq!(fresh["metadata"]["annotations"][key], "declared-path");
+
+    let choice = |value: Value| json!({"metadata": {"annotations": {(key): value}}}).to_string();
+    let (code, invalid) = call(&addr, "PATCH", &path, merge, &choice(json!("other"))).await?;
+    assert_eq!(code, 422, "{invalid}");
+    let (code, selected) = call(&addr, "PATCH", &path, merge, &choice(json!("legacy-runtime"))).await?;
+    assert_eq!(code, 200, "{selected}");
+    assert_eq!(selected["metadata"]["uid"], "original-pv");
+    assert_eq!(selected["metadata"]["annotations"][key], "legacy-runtime");
+
+    let (code, invalid) = call(&addr, "PATCH", &path, merge, &choice(json!("declared-path"))).await?;
+    assert_eq!(code, 422, "{invalid}");
+    let (code, invalid) = call(&addr, "PATCH", &path, "application/json-patch+json",
+        r#"[{"op":"remove","path":"/metadata/annotations/storage.litek8s.dev~1local-backing"}]"#).await?;
+    assert_eq!(code, 422, "{invalid}");
+    let (code, invalid) = call(&addr, "PATCH", &format!("{path}/status"), merge, &choice(Value::Null)).await?;
+    assert_eq!(code, 422, "{invalid}");
+    let mut put = selected;
+    put["metadata"].as_object_mut().unwrap().remove("annotations");
+    let (code, invalid) = call(&addr, "PUT", &path, "application/json", &put.to_string()).await?;
+    assert_eq!(code, 422, "{invalid}");
+    assert_eq!(get(&addr, &path).await?.1["metadata"]["annotations"][key], "legacy-runtime");
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn pvc_volume_name_can_only_be_set_once() -> Result<()> {
     let addr = start().await?;
     let claims = "/api/v1/namespaces/default/persistentvolumeclaims";

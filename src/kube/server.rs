@@ -465,6 +465,7 @@ impl ApiState {
         }
         self.prepare_create(rt, ns, &mut obj, false)
             .map_err(|e| anyhow::anyhow!(e.message))?;
+        default_volume_backing(rt, &mut obj);
         match self.store.create(key, obj) {
             Ok(stored) => {
                 self.after_write(rt, &stored);
@@ -2579,6 +2580,7 @@ impl ApiState {
             user: req.user.as_ref(),
         };
         let mut obj = admission::admit(self, &attrs, obj).await?;
+        default_volume_backing(rt, &mut obj);
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         if is_pods(rt) {
             // Mutating webhooks may add containers: default them too.
@@ -2715,6 +2717,7 @@ impl ApiState {
                         user: req.user.as_ref(),
                     };
                     let mut obj = admission::admit(self, &attrs, obj).await?;
+                    default_volume_backing(rt, &mut obj);
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
                     set_managed_fields(&mut obj, entries);
                     if req.dry_run() {
@@ -5002,6 +5005,7 @@ impl ApiState {
         self.prepare_create(&rt, ns, &mut obj, true)?;
         let name = name_of(&obj);
         let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
+        default_volume_backing(&rt, &mut obj);
         if is_pods(&rt) {
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
@@ -5294,6 +5298,12 @@ fn item_order(obj: &Value) -> (&str, &str) {
     )
 }
 
+fn default_volume_backing(rt: &ResourceType, obj: &mut Value) {
+    if rt.group.is_empty() && rt.plural == "persistentvolumes" {
+        super::controllers::local_volume::default_backing(obj);
+    }
+}
+
 /// Keep binding and reclaim preconditions tied to the same stored revision,
 /// including updates whose request does not supply a resourceVersion.
 fn validate_volume_update(
@@ -5336,6 +5346,11 @@ fn validate_volume_update(
             }
         }
         "persistentvolumes" => {
+            if let Some(error) = super::controllers::local_volume::backing_update_error(old, new) {
+                return Err(ApiError::invalid_fields(rt, name, &[format!(
+                    "metadata.annotations[{}]: {error}", super::controllers::local_volume::LOCAL_BACKING
+                )]));
+            }
             if has_local_source(old) || has_local_source(new) {
                 if !source_fields(old).eq(source_fields(new)) {
                     return Err(ApiError::invalid_fields(

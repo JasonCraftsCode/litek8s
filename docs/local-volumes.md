@@ -36,6 +36,32 @@ with an absolute path below the host root, no `..` components, and
 block devices, and `subPath` mounts are unsupported. Use `Retain` for static
 backing. litek8s manages cleanup of bundled runtime volumes.
 
+### Upgrading existing static local PVs
+
+New static `local` PVs record `storage.litek8s.dev/local-backing: declared-path`
+on creation. Earlier agents used a runtime volume named `litek8s-pv-<pv-name>`
+for arbitrary `spec.local.path` sources. Some development builds mounted the
+declared path. An existing unmarked PV keeps its claim binding and waits for a
+backing choice before the next mount. Older agents cannot mount these PVs through
+the upgraded API server. Upgrade the API server and the affected workers before
+resuming workloads.
+
+Stop writers and verify a known checksum or backup against the data on the
+owning node. Select `legacy-runtime` if the runtime volume contains the data,
+or `declared-path` if `spec.local.path` contains it. For crun, the existing
+runtime volume is under `<node-dir>/crun/volumes/litek8s-pv-<pv-name>`.
+
+```sh
+kubectl annotate pv "$pv" storage.litek8s.dev/local-backing=legacy-runtime
+```
+
+The choice is fixed for the PV's UID. With `legacy-runtime`, a mount fails
+if the named volume is absent from that node. To migrate to declared-path
+backing, stop writers, copy the legacy files into the intended host directory,
+verify the copy against the original, and create a fresh `Retain` PV for the
+directory. Prebind a fresh claim, mount it read-only and verify the checksum
+before resuming writers. Keep the legacy data until the migration is verified.
+
 ## Reclaim policies
 
 - `Retain` leaves the PV `Released` after claim deletion and keeps the files
@@ -134,3 +160,37 @@ show deletion in progress while the worker is offline. The Kubernetes PV
 controller tracks the claim UID, leaves a retained PV `Released`, and
 delegates deletion to the owning volume plugin.
 [Kubernetes v1.33.13 PV controller](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/controller/volume/persistentvolume/pv_controller.go#L528)
+
+### Static local backing upgrade fixture
+
+Run on a disposable crun cluster. Repeat with an independent data directory
+for each starting commit, `608ca9c730775322e65f6745588c4102803b647a` (runtime
+volume) and `16c1f6f4430736cf1e72803948c9c1a1f71b1046` (declared path).
+
+1. On a worker, create an empty `/srv/spec12-static` and make it writable by
+   the fixture. Create a `Retain` PV named `spec12-static` with `local.path`
+   `/srv/spec12-static`, `storageClassName: ""`, `1Gi`, `ReadWriteOnce`, and
+   an `In` expression on `kubernetes.io/hostname` for that worker. Reserve it
+   with `claimRef: {namespace: default, name: spec12-static}`. Create a claim
+   with matching class, size and access modes and `volumeName: spec12-static`.
+   The historical `608ca9c` scheduler accepts this explicit volume name even
+   if the claim reports `Pending`.
+2. Create a BusyBox Pod named `static-writer` mounting the claim as `/data`
+   and running `sh -ec 'printf "%s\n" static-upgrade-sentinel > /data/sentinel;
+   sync; sleep 3600'`. Save the expected digest from
+   `kubectl exec static-writer -- sha256sum /data/sentinel`. On the worker,
+   verify the digest under the runtime directory for `608ca9c` and under
+   `/srv/spec12-static` for `16c1f6f`. Put a same-length different sentinel
+   in the other directory as a control. Delete the writer Pod and wait for
+   it to disappear.
+3. Restart the API server and agent with the candidate binaries, reusing
+   the existing API and node data directories. Create a `static-reader` Pod
+   using the same claim mounted read-only and running `sleep 3600`. Check
+   that it is blocked with the explicit backing choice error. Confirm the
+   API still serves the original PV and claim UIDs.
+4. Annotate the original PV with `legacy-runtime` for `608ca9c` or
+   `declared-path` for `16c1f6f`. Wait for the reader to become Ready and
+   compare `kubectl exec static-reader -- sha256sum /data/sentinel` with the
+   saved digest. Check the control sentinel on the other backing again.
+   Restart the reader and repeat the checksum. A patch changing the recorded
+   choice should return HTTP 422.
