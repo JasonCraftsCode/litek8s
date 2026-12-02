@@ -216,6 +216,12 @@ CSI_DRIVER_NODE=worker bench/csi-integration-e2e.sh "$KUBECONFIG" --setup-only
 bench/csi-storage-handoff-e2e.sh "$KUBECONFIG" /path/to/cluster-hook
 ```
 
+For the disposable Spec 12 VM fixture, start the bundled cluster with
+`SPEC12_BUNDLED_OPTIONS=--enable-csi` and
+`SPEC12_BUNDLED_AGENT_OPTIONS=--enable-csi`. Use `lk2` for
+`CSI_DRIVER_NODE` and pass `bench/spec12-csi-hook.sh` as the hook. The
+same hook also supports the reference fixture's kubelet stop and start.
+
 The hook receives `local disabled` or `local enabled` to restart the API
 server with the corresponding `--local-provisioner` value and wait for
 its API to serve. It receives `agent stop NODE` or `agent start NODE` to
