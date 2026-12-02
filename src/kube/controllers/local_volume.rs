@@ -12,6 +12,7 @@ use crate::kube::quantity;
 use crate::kube::server::{ApiError, ApiState};
 
 pub(crate) const PROVISIONER: &str = "litek8s.dev/local-path";
+pub(crate) const PV_PROVISIONER: &str = "pv.kubernetes.io/provisioned-by";
 pub(crate) const NAMESPACE_PROTECTION: &str = "storage.litek8s.dev/local-volume-namespace-cleanup";
 pub(crate) const RECLAIM_FINALIZER: &str = "storage.litek8s.dev/local-volume-reclaim";
 pub(crate) const BOUND_VOLUME_UID: &str = "storage.litek8s.dev/bound-volume-uid";
@@ -21,7 +22,10 @@ const DECLARED_PATH: &str = "declared-path";
 const LEGACY_RUNTIME: &str = "legacy-runtime";
 
 fn provisioner(pv: &Value) -> &str {
-    s(pv, "/metadata/annotations/pv.kubernetes.io~1provisioned-by")
+    pv.pointer("/metadata/annotations")
+        .and_then(|annotations| annotations.get(PV_PROVISIONER))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
 }
 
 pub(crate) fn has_local_source(pv: &Value) -> bool {
@@ -160,13 +164,18 @@ pub(crate) fn source_fields(pv: &Value) -> impl Iterator<Item = (&String, &Value
 
 /// The binder and agent use the same supported PV sources.
 pub(crate) fn backing(pv: &Value) -> Option<Backing<'_>> {
-    if !is_local(pv) || !filesystem(pv) {
+    if !filesystem(pv) {
         return None;
     }
     let spec = pv.get("spec")?.as_object()?;
     let mut sources = source_fields(pv);
     let (kind, source) = sources.next()?;
     if sources.next().is_some() {
+        return None;
+    }
+    // A provider's annotation governs provisioning and reclaim. The
+    // declared hostPath of an already-bound PV is still a local mount.
+    if kind != "hostPath" && !is_local(pv) {
         return None;
     }
     if let Some(node) = managed_node(pv) {
@@ -243,7 +252,10 @@ pub(crate) fn backing(pv: &Value) -> Option<Backing<'_>> {
 impl Backing<'_> {
     pub(crate) fn fits_node(&self, pv: &Value, node: &Value) -> bool {
         match self {
-            Backing::Managed(owner) => *owner == s(node, "/metadata/name"),
+            Backing::Managed(owner) => {
+                *owner == s(node, "/metadata/name")
+                    && *owner == s(node, "/metadata/labels/kubernetes.io~1hostname")
+            }
             Backing::Path { .. } | Backing::LegacyRuntime | Backing::UnselectedLocal => {
                 super::scheduler::volume_fits_node(pv, node)
             }
@@ -271,7 +283,15 @@ pub(crate) fn has_finalizer(obj: &Value, finalizer: &str) -> bool {
 pub(crate) fn default_finalizers(pv: &mut Value) {
     if managed_node(pv).is_some() {
         add_finalizers(pv, &[VOLUME_PROTECTION, RECLAIM_FINALIZER]);
+    } else if backing(pv).is_some() {
+        add_finalizers(pv, &[VOLUME_PROTECTION]);
     }
+}
+
+pub(crate) fn reclaim_owner_changed(old: &Value, new: &Value) -> bool {
+    has_finalizer(old, RECLAIM_FINALIZER)
+        && managed_node(old).is_some()
+        && !matches!(provisioner(new), "" | PROVISIONER)
 }
 
 fn add_finalizers(obj: &mut Value, finalizers: &[&str]) {
@@ -403,6 +423,9 @@ fn fits_claim(pv: &Value, claim: &Value) -> bool {
 /// Finish an explicit prebind, repair a reservation or finish provisioning.
 /// Commit the PV reservation first, so another claim cannot use those files.
 pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), ApiError> {
+    if !is_local(&pv) {
+        return Ok(());
+    }
     let pv_name = util::name(&pv);
     let requested = s(claim, "/spec/volumeName");
     let Some(source) = backing(&pv) else {
@@ -521,7 +544,11 @@ pub(crate) fn default_claim_protection(api: &ApiState, claim: &mut Value) {
         return;
     }
     let pv = api.get_object("", "persistentvolumes", "", s(claim, "/spec/volumeName"));
-    if local_claim_source(api, claim, pv.as_ref()) {
+    if local_claim_source(api, claim, pv.as_ref())
+        || pv
+            .as_ref()
+            .is_some_and(|pv| backing(pv).is_some() && bound_to(pv, claim))
+    {
         add_finalizers(claim, &[CLAIM_PROTECTION]);
     }
 }
@@ -655,7 +682,7 @@ fn volume_phase(api: &ApiState, mut pv: Value, phase: &str) -> Result<Value, Api
 pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requeue, ApiError> {
     let Some(mut pv) = api
         .get_object("", "persistentvolumes", "", name)
-        .filter(is_local)
+        .filter(|pv| has_local_source(pv) && pv.pointer("/spec/csi").is_none_or(Value::is_null))
     else {
         return Ok(None);
     };
@@ -671,7 +698,12 @@ pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         // removing their API object. Do not change their name or affinity.
         if managed_node(&pv).is_some() {
             pv = protect(api, "persistentvolumes", pv, RECLAIM_FINALIZER, true)?;
+        }
+        if backing(&pv).is_some() {
             pv = protect(api, "persistentvolumes", pv, VOLUME_PROTECTION, true)?;
+        }
+        if !is_local(&pv) {
+            return Ok(None);
         }
         if uid.is_empty() {
             volume_phase(api, pv, "Available")?;
@@ -701,13 +733,15 @@ pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         return Ok(None);
     }
 
-    // Explicit deletion is held while the original claim is bound. A
-    // reservation with an empty UID does not represent a bound claim.
-    if !uid.is_empty()
-        && claim
-            .as_ref()
-            .is_some_and(|claim| s(claim, "/spec/volumeName") == name)
-    {
+    // A name-only reservation normally represents a prebind. A claim
+    // already marked bound can also be waiting for repair of an older PV.
+    if claim.as_ref().is_some_and(|claim| {
+        s(claim, "/spec/volumeName") == name && (!uid.is_empty() || binding_completed(claim))
+    }) {
+        return Ok(None);
+    }
+    if !is_local(&pv) {
+        protect(api, "persistentvolumes", pv, VOLUME_PROTECTION, false)?;
         return Ok(None);
     }
     if managed_node(&pv).is_none() || reclaim_policy(&pv) != "Delete" {
@@ -804,6 +838,68 @@ mod tests {
             api.get_object("", "persistentvolumeclaims", "default", "data")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn external_hostpath_mounts_when_bound_without_adopting_external_reclaim() {
+        let api = open(None);
+        let mut pending = claim(&api, "disk", "1Gi");
+        let pv = api
+            .create_object(
+                "",
+                "persistentvolumes",
+                None,
+                json!({
+                    "metadata": {
+                        "name": "disk",
+                        "annotations": {(PV_PROVISIONER): "rancher.io/local-path"},
+                        "finalizers": ["example.com/external-cleanup"],
+                    },
+                    "spec": {
+                        "hostPath": {"path": "/srv/disk", "type": "Directory"},
+                        "capacity": {"storage": "1Gi"},
+                        "accessModes": ["ReadWriteOnce"],
+                        "storageClassName": "local-path",
+                        "claimRef": {"namespace": "default", "name": "data", "uid": util::uid(&pending)},
+                        "persistentVolumeReclaimPolicy": "Delete",
+                    },
+                }),
+            )
+            .unwrap();
+        assert!(has_finalizer(&pv, VOLUME_PROTECTION));
+        assert!(!has_finalizer(&pv, RECLAIM_FINALIZER));
+        reconcile_claim(&api, "default", "data").unwrap();
+        assert!(!binding_completed(&get_claim(&api)));
+
+        pending["status"]["phase"] = json!("Bound");
+        let bound = api
+            .update_status("", "persistentvolumeclaims", pending)
+            .unwrap();
+        assert!(mountable(&pv, &bound));
+        assert!(matches!(
+            backing(&pv),
+            Some(Backing::Path {
+                path: "/srv/disk",
+                ..
+            })
+        ));
+        api.delete_named("", "persistentvolumes", "", "disk")
+            .unwrap();
+        reconcile_volume(&api, "disk").unwrap();
+        assert!(has_finalizer(&get_pv(&api, "disk"), VOLUME_PROTECTION));
+
+        api.delete_named("", "persistentvolumeclaims", "default", "data")
+            .unwrap();
+        reconcile_claim(&api, "default", "data").unwrap();
+        reconcile_volume(&api, "disk").unwrap();
+        let terminating = get_pv(&api, "disk");
+        assert!(util::is_deleting(&terminating));
+        assert_eq!(
+            terminating["metadata"]["finalizers"],
+            json!(["example.com/external-cleanup"])
+        );
+        assert_eq!(provisioner(&terminating), "rancher.io/local-path");
+        assert!(!reclaim_requested(&terminating, "worker"));
     }
 
     #[test]

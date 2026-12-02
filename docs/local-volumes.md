@@ -21,14 +21,17 @@ sets the claim phase to `Lost` and keeps its `spec.volumeName`.
 - Bundled PVs use the generated `/var/lib/litek8s/volumes/<pv-name>` source
   and a single hostname affinity. This declaration maps to the runtime
   volume, including for existing bundled PVs and manually restored copies
-  that use the same convention.
+  that use the same convention. Placement and mounts require both the
+  owning Node's name and its current hostname label to match.
 - A static `local` PV binds an existing directory at `spec.local.path`.
   Set node affinity to identify the nodes where that path holds the data.
   At mount time the agent checks the current Node object's name and labels.
 - A static `hostPath` PV binds `spec.hostPath.path`. Supported types are
   `Directory`, `DirectoryOrCreate`, `File`, and `FileOrCreate`. An empty
   type accepts an existing directory or regular file. Set node affinity
-  when the path is available only on particular nodes.
+  when the path is available only on particular nodes. An external
+  provisioner can own the lifecycle of a bound `hostPath` PV while
+  litek8s mounts it using the existing claim UID and declared path.
 
 Static path mounts require crun or containerd. They use a single source
 with an absolute path below the host root, no `..` components, and

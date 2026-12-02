@@ -4132,7 +4132,6 @@ impl ApiState {
             }
             ("", "PersistentVolume") if old.is_none() => {
                 use super::controllers::local_volume;
-                local_volume::default_finalizers(obj);
                 if obj.pointer("/status/phase").is_none() {
                     let bound = if local_volume::is_local(obj) {
                         obj.pointer("/spec/claimRef/uid").and_then(Value::as_str).is_some_and(|uid| !uid.is_empty())
@@ -5300,7 +5299,9 @@ fn item_order(obj: &Value) -> (&str, &str) {
 
 fn default_volume_backing(rt: &ResourceType, obj: &mut Value) {
     if rt.group.is_empty() && rt.plural == "persistentvolumes" {
-        super::controllers::local_volume::default_backing(obj);
+        use super::controllers::local_volume;
+        local_volume::default_backing(obj);
+        local_volume::default_finalizers(obj);
     }
 }
 
@@ -5314,7 +5315,7 @@ fn validate_volume_update(
     expected: Option<u64>,
 ) -> Result<Option<u64>, ApiError> {
     use super::controllers::csi::VOLUME_PROTECTION;
-    use super::controllers::local_volume::{RECLAIM_FINALIZER, has_finalizer, has_local_source, source_fields, volume_mode};
+    use super::controllers::local_volume::{PV_PROVISIONER, RECLAIM_FINALIZER, has_finalizer, has_local_source, reclaim_owner_changed, source_fields, volume_mode};
     use super::controllers::util::{is_deleting, s};
 
     if !rt.group.is_empty()
@@ -5346,6 +5347,11 @@ fn validate_volume_update(
             }
         }
         "persistentvolumes" => {
+            if reclaim_owner_changed(old, new) {
+                return Err(ApiError::invalid_fields(rt, name, &[format!(
+                    "metadata.annotations[{PV_PROVISIONER}]: cannot change the owner of a bundled PV with a reclaim finalizer"
+                )]));
+            }
             if let Some(error) = super::controllers::local_volume::backing_update_error(old, new) {
                 return Err(ApiError::invalid_fields(rt, name, &[format!(
                     "metadata.annotations[{}]: {error}", super::controllers::local_volume::LOCAL_BACKING

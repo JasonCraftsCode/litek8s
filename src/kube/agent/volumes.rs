@@ -619,8 +619,16 @@ mod tests {
             assert!(local_mount_source(&pv, &pvc, &node).is_err());
         }
         pv["spec"]["claimRef"] = serde_json::json!({"namespace": "default", "name": "data", "uid": "claim-uid"});
+        assert!(local_mount_source(&pv, &pvc, &node).is_err());
+        let mut node = node;
+        node["metadata"]["labels"] = serde_json::json!({"kubernetes.io/hostname": "worker"});
         assert_eq!(local_mount_source(&pv, &pvc, &node).unwrap(), Backing::Managed("worker"));
-        assert!(local_mount_source(&pv, &pvc, &serde_json::json!({"metadata": {"name": "other"}})).is_err());
+        node["metadata"]["name"] = serde_json::json!("other");
+        assert!(local_mount_source(&pv, &pvc, &node).is_err());
+        node["metadata"]["name"] = serde_json::json!("worker");
+        node["metadata"]["labels"]["kubernetes.io/hostname"] = serde_json::json!("new-label");
+        assert!(local_mount_source(&pv, &pvc, &node).is_err());
+        node["metadata"]["labels"]["kubernetes.io/hostname"] = serde_json::json!("worker");
         pvc["status"]["phase"] = serde_json::json!("Pending");
         assert!(local_mount_source(&pv, &pvc, &node).is_err());
     }
@@ -667,6 +675,7 @@ mod tests {
         assert!(local_mount_source(&pv, &pvc, &node).is_err());
         pv["spec"]["local"] = Value::Null;
         pv["spec"]["hostPath"] = serde_json::json!({"path": missing, "type": "DirectoryOrCreate"});
+        pv["metadata"]["annotations"][local_volume::PV_PROVISIONER] = serde_json::json!("rancher.io/local-path");
         let Backing::Path { path, host_path_type } = local_mount_source(&pv, &pvc, &node).unwrap() else {
             panic!("expected a host path");
         };
