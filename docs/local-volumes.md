@@ -30,7 +30,7 @@ sets the claim phase to `Lost` and keeps its `spec.volumeName`.
   type accepts an existing directory or regular file. Set node affinity
   when the path is available only on particular nodes.
 
-Static PVs require crun or containerd to mount. They use a single source
+Static path mounts require crun or containerd. They use a single source
 with an absolute path below the host root, no `..` components, and
 `Filesystem` volume mode. Static mount options, filesystem formatting,
 block devices, and `subPath` mounts are unsupported. Use `Retain` for static
@@ -163,34 +163,24 @@ delegates deletion to the owning volume plugin.
 
 ### Static local backing upgrade fixture
 
-Run on a disposable crun cluster. Repeat with an independent data directory
-for each starting commit, `608ca9c730775322e65f6745588c4102803b647a` (runtime
-volume) and `16c1f6f4430736cf1e72803948c9c1a1f71b1046` (declared path).
+Use [the upgrade fixture](../bench/spec12-static-upgrade.sh) on an already
+running disposable bundled Spec 12 cluster. Set `BENCH_WORK` to the
+cluster's scratch directory. Use a separate cluster started with the named
+starting binary for each command.
 
-1. On a worker, create an empty `/srv/spec12-static` and make it writable by
-   the fixture. Create a `Retain` PV named `spec12-static` with `local.path`
-   `/srv/spec12-static`, `storageClassName: ""`, `1Gi`, `ReadWriteOnce`, and
-   an `In` expression on `kubernetes.io/hostname` for that worker. Reserve it
-   with `claimRef: {namespace: default, name: spec12-static}`. Create a claim
-   with matching class, size and access modes and `volumeName: spec12-static`.
-   The historical `608ca9c` scheduler accepts this explicit volume name even
-   if the claim reports `Pending`.
-2. Create a BusyBox Pod named `static-writer` mounting the claim as `/data`
-   and running `sh -ec 'printf "%s\n" static-upgrade-sentinel > /data/sentinel;
-   sync; sleep 3600'`. Save the expected digest from
-   `kubectl exec static-writer -- sha256sum /data/sentinel`. On the worker,
-   verify the digest under the runtime directory for `608ca9c` and under
-   `/srv/spec12-static` for `16c1f6f`. Put a same-length different sentinel
-   in the other directory as a control. Delete the writer Pod and wait for
-   it to disappear.
-3. Restart the API server and agent with the candidate binaries, reusing
-   the existing API and node data directories. Create a `static-reader` Pod
-   using the same claim mounted read-only and running `sleep 3600`. Check
-   that it is blocked with the explicit backing choice error. Confirm the
-   API still serves the original PV and claim UIDs.
-4. Annotate the original PV with `legacy-runtime` for `608ca9c` or
-   `declared-path` for `16c1f6f`. Wait for the reader to become Ready and
-   compare `kubectl exec static-reader -- sha256sum /data/sentinel` with the
-   saved digest. Check the control sentinel on the other backing again.
-   Restart the reader and repeat the checksum. A patch changing the recorded
-   choice should return HTTP 422.
+```sh
+# Starting commit 608ca9c730775322e65f6745588c4102803b647a
+bench/spec12-static-upgrade.sh legacy-runtime "$historical_bin" "$candidate_bin"
+# Starting commit 16c1f6f4430736cf1e72803948c9c1a1f71b1046
+bench/spec12-static-upgrade.sh declared-path "$piece2_base_bin" "$candidate_bin"
+```
+
+The fixture checks the kube-system UID, owned VM processes, and running
+binary hashes before using the cluster. It writes distinct same-length
+sentinels to both backings, checks that the upgrade preserves the claim
+and PV UIDs, and verifies the mount guard, immutable selection, and checksum
+after Pod replacement. A fresh static PV checks that a live Node label
+update permits the correct worker to mount the declared path and that the
+same label on a different worker fails the `metadata.name` affinity term.
+The fixture removes its objects, labels and sentinel data and leaves the
+running cluster on the candidate binary.
