@@ -14,7 +14,7 @@ pub(crate) const GROUP: &str = "storage.k8s.io";
 pub(crate) const SELECTED_NODE: &str = "volume.kubernetes.io/selected-node";
 const PROVISIONER: &str = "volume.kubernetes.io/storage-provisioner";
 pub(super) const CLAIM_PROTECTION: &str = "kubernetes.io/pvc-protection";
-pub(super) const VOLUME_PROTECTION: &str = "kubernetes.io/pv-protection";
+pub(crate) const VOLUME_PROTECTION: &str = "kubernetes.io/pv-protection";
 pub(crate) const POD_PROTECTION: &str = "storage.litek8s.dev/csi-pod-cleanup";
 pub(crate) const NAMESPACE_PROTECTION: &str = "storage.litek8s.dev/csi-namespace-cleanup";
 const EXCLUSIVE_CONSUMER: &str = "storage.litek8s.dev/csi-exclusive-consumer";
@@ -361,14 +361,18 @@ pub(crate) fn reconcile_claim(
     let Some(mut claim) = api.get_object("", "persistentvolumeclaims", ns, name) else {
         return Ok(None);
     };
-    if super::local_volume::is_managed_claim(&claim) {
+    let volume = api.get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName"));
+    if volume.as_ref().is_some_and(|pv| driver(pv).is_empty()) {
         return Ok(None);
     }
+    let explicitly_csi = volume.is_some();
     let class = class(api, &claim);
     let external = class.as_ref().is_some_and(external_class);
-    let explicitly_csi = api
-        .get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName"))
-        .is_some_and(|pv| !driver(&pv).is_empty());
+    // The PV and StorageClass decide ownership. A restored PVC may still
+    // carry a provisioner annotation copied from its old StorageClass.
+    if !explicitly_csi && !external && super::local_volume::is_managed_claim(&claim) {
+        return Ok(None);
+    }
     if !external
         && !explicitly_csi
         && matching_volume(api, &claim, None).is_none()
@@ -580,6 +584,31 @@ mod tests {
             }),
         )?;
         Ok((claim, pv))
+    }
+
+    #[test]
+    fn a_stale_local_provisioner_annotation_does_not_override_the_class() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.create_object(GROUP, "storageclasses", None, json!({
+            "metadata": {"name": "external"},
+            "provisioner": "test.csi",
+            "volumeBindingMode": "Immediate"
+        }))?;
+        api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata": {
+                "name": "restored",
+                "annotations": { (PROVISIONER): super::super::local_volume::PROVISIONER }
+            },
+            "spec": {
+                "storageClassName": "external",
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}}
+            }
+        }))?;
+        reconcile_claim(&api, "default", "restored")?;
+        let claim = api.get_object("", "persistentvolumeclaims", "default", "restored").unwrap();
+        assert_eq!(claim["metadata"]["annotations"][PROVISIONER], "test.csi");
+        Ok(())
     }
 
     #[test]

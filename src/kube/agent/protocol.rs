@@ -33,7 +33,8 @@ pub const MACHINE_FEATURE: &str = "machine";
 /// The agent sends [`Message::PodEvent`]s.
 pub const POD_EVENTS_FEATURE: &str = "pod-events";
 
-pub(crate) const VOLUME_RECLAIM_FEATURE: &str = "local-volume-reclaim";
+/// The agent can remove a node-local PersistentVolume.
+pub const VOLUME_RECLAIM_FEATURE: &str = "local-volume-reclaim";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

@@ -2656,6 +2656,7 @@ impl ApiState {
             user: req.user.as_ref(),
         };
         let mut new = admission::admit(self, &attrs, new).await?;
+        let expected = validate_volume_update(rt, &old, &new, name, expected)?;
         self.check_rbac_escalation(rt, ns, &new, req)?;
         self.track_fields(rt, Some(&old), &mut new, incoming, req, sub);
         if req.dry_run() {
@@ -2774,6 +2775,7 @@ impl ApiState {
                 user: req.user.as_ref(),
             };
             let mut new = admission::admit(self, &attrs, new).await?;
+            let expected = validate_volume_update(rt, &old, &new, name, explicit_rv.or(stored_rv))?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
             match applied {
                 Some(entries) => set_managed_fields(&mut new, entries),
@@ -2783,7 +2785,6 @@ impl ApiState {
                 return Ok(json_response(StatusCode::OK, &new));
             }
             let new = self.to_storage(rt, new).await?;
-            let expected = explicit_rv.or(stored_rv);
             match self.commit_http_update(rt, key.clone(), new, expected).await {
                 Ok(stored) => {
                     let stored = self.served_as(rt, vec![stored]).await?.remove(0);
@@ -3406,13 +3407,6 @@ impl ApiState {
                 }
             }
             return Ok(result);
-        }
-        use super::controllers::local_volume::{RECLAIM_FINALIZER, has_finalizer};
-        if rt.group.is_empty() && rt.plural == "persistentvolumes"
-            && meta(old).contains_key("deletionTimestamp") && has_finalizer(old, RECLAIM_FINALIZER)
-            && old.get("spec") != new.get("spec")
-        {
-            return Err(ApiError::bad_request("cannot change the spec of a local persistentvolume during deletion"));
         }
         new["kind"] = json!(rt.kind);
         new["apiVersion"] = json!(rt.api_version());
@@ -5034,6 +5028,7 @@ impl ApiState {
         let expected = resource_version(&obj);
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
         let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;
+        let expected = validate_volume_update(&rt, &old, &new, &name, expected)?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
         self.commit_update(&rt, key, new, expected)
             .map_err(|e| ApiError::from_store(e, &rt, &name))
@@ -5274,6 +5269,58 @@ fn item_order(obj: &Value) -> (&str, &str) {
         m.get("namespace").and_then(Value::as_str).unwrap_or_default(),
         m.get("name").and_then(Value::as_str).unwrap_or_default()
     )
+}
+
+/// Keep binding and reclaim preconditions tied to the same stored revision,
+/// including updates whose request does not supply a resourceVersion.
+fn validate_volume_update(
+    rt: &ResourceType,
+    old: &Value,
+    new: &Value,
+    name: &str,
+    expected: Option<u64>,
+) -> Result<Option<u64>, ApiError> {
+    use super::controllers::csi::VOLUME_PROTECTION;
+    use super::controllers::local_volume::{RECLAIM_FINALIZER, has_finalizer};
+    use super::controllers::util::{is_deleting, s};
+
+    if !rt.group.is_empty() {
+        return Ok(expected);
+    }
+    match rt.plural.as_str() {
+        "persistentvolumeclaims" => {
+            let assigned = s(old, "/spec/volumeName");
+            if !assigned.is_empty() && new.pointer("/spec/volumeName").and_then(Value::as_str) != Some(assigned) {
+                return Err(ApiError::invalid_fields(
+                    rt,
+                    name,
+                    &["spec.volumeName: Forbidden: an assigned volume cannot be changed".into()],
+                ));
+            }
+        }
+        "persistentvolumes" => {
+            if is_deleting(old) && has_finalizer(old, RECLAIM_FINALIZER)
+                && old.get("spec") != new.get("spec")
+            {
+                let mut retain = old["spec"].clone();
+                let can_retain = has_finalizer(old, VOLUME_PROTECTION)
+                    && s(old, "/spec/persistentVolumeReclaimPolicy") == "Delete"
+                    && retain.is_object();
+                if can_retain {
+                    retain["persistentVolumeReclaimPolicy"] = json!("Retain");
+                }
+                if !can_retain || new.get("spec") != Some(&retain) {
+                    return Err(ApiError::bad_request("cannot change the spec of a local persistentvolume during deletion"));
+                }
+            }
+        }
+        _ => return Ok(expected),
+    }
+    let observed = resource_version(old);
+    if expected.is_some() && expected != observed {
+        return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+    }
+    Ok(observed)
 }
 
 /// The `autoscaling/v1` Scale view of a workload.

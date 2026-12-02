@@ -343,11 +343,9 @@ pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
     if !claim_name.is_empty() && current_claim.is_none() && claim_in_use(api, &ns, &claim_name) {
         return Ok(Some(Duration::from_secs(5)));
     }
-    pv = protect(api, "persistentvolumes", pv, VOLUME_PROTECTION, false)?;
-    if let Some(node) = managed_node(&pv).filter(|node| reclaim_requested(&pv, node)) {
-        api.hub.reclaim_volume(node, name, s(&pv, "/metadata/uid"));
-        return Ok(Some(Duration::from_secs(5)));
-    }
+    // Clearing protection commits the reclaim intent for the node's
+    // connection, even when the agent is attached to a different server.
+    protect(api, "persistentvolumes", pv, VOLUME_PROTECTION, false)?;
     Ok(None)
 }
 

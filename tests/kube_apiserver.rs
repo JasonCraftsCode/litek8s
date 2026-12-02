@@ -1287,3 +1287,73 @@ async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
     let _ = tokio::join!(controllers, server);
     Ok(())
 }
+
+#[tokio::test]
+async fn pvc_volume_name_can_only_be_set_once() -> Result<()> {
+    let addr = start().await?;
+    let claims = "/api/v1/namespaces/default/persistentvolumeclaims";
+    let path = format!("{claims}/fixed");
+    let (code, claim) = post(&addr, claims, json!({
+        "metadata": {"name": "fixed"},
+        "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}
+    })).await?;
+    assert_eq!(code, 201, "{claim}");
+
+    let merge = "application/merge-patch+json";
+    let (code, mut assigned) = call(&addr, "PATCH", &path, merge, r#"{"spec":{"volumeName":"disk"}}"#).await?;
+    assert_eq!(code, 200, "{assigned}");
+    for body in [r#"{"spec":{"volumeName":"elsewhere"}}"#, r#"{"spec":{"volumeName":null}}"#] {
+        let (code, status) = call(&addr, "PATCH", &path, merge, body).await?;
+        assert_eq!(code, 422, "{status}");
+        assert_eq!(status["details"]["causes"][0]["field"], "spec.volumeName");
+    }
+    assigned["metadata"].as_object_mut().unwrap().remove("resourceVersion");
+    assigned["spec"]["volumeName"] = json!("elsewhere");
+    let (code, status) = call(&addr, "PUT", &path, "application/json", &assigned.to_string()).await?;
+    assert_eq!(code, 422, "{status}");
+    let (_, current) = get(&addr, &path).await?;
+    assert_eq!(current["spec"]["volumeName"], "disk");
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_local_pv_can_switch_to_retain_only_while_protected() -> Result<()> {
+    let addr = start().await?;
+    let volumes = "/api/v1/persistentvolumes";
+    let merge = "application/merge-patch+json";
+    let retain = r#"{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}"#;
+    for name in ["protected", "reclaiming"] {
+        let (code, pv) = post(&addr, volumes, json!({
+            "metadata": {"name": name, "annotations": {"pv.kubernetes.io/provisioned-by": "litek8s.dev/local-path"}},
+            "spec": {
+                "capacity": {"storage": "1Gi"},
+                "accessModes": ["ReadWriteOnce"],
+                "persistentVolumeReclaimPolicy": "Delete",
+                "local": {"path": format!("/var/lib/litek8s/volumes/{name}")},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                    {"key": "kubernetes.io/hostname", "operator": "In", "values": ["worker"]}
+                ]}]}}
+            }
+        })).await?;
+        assert_eq!(code, 201, "{pv}");
+        let path = format!("{volumes}/{name}");
+        let (code, terminating) = call(&addr, "DELETE", &path, "application/json", "").await?;
+        assert!(matches!(code, 200 | 202), "{terminating}");
+        assert!(terminating["metadata"]["deletionTimestamp"].is_string());
+        if name == "protected" {
+            let other_change = r#"{"spec":{"persistentVolumeReclaimPolicy":"Retain","storageClassName":"other"}}"#;
+            let (code, status) = call(&addr, "PATCH", &path, merge, other_change).await?;
+            assert_eq!(code, 400, "{status}");
+            let (code, retained) = call(&addr, "PATCH", &path, merge, retain).await?;
+            assert_eq!(code, 200, "{retained}");
+            assert_eq!(retained["spec"]["persistentVolumeReclaimPolicy"], "Retain");
+        } else {
+            let remove_protection = r#"{"metadata":{"finalizers":["storage.litek8s.dev/local-volume-reclaim"]}}"#;
+            let (code, reclaiming) = call(&addr, "PATCH", &path, merge, remove_protection).await?;
+            assert_eq!(code, 200, "{reclaiming}");
+            let (code, status) = call(&addr, "PATCH", &path, merge, retain).await?;
+            assert_eq!(code, 400, "{status}");
+        }
+    }
+    Ok(())
+}

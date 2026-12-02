@@ -659,3 +659,73 @@ async fn hpa_resumes_scale_writes_after_leader_failover() {
     }).await;
     eventually("an HPA scale write from the new leader", T, || replicas(survivor.clone(), 3)).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_volume_reclaims_on_a_follower_across_leader_failover() -> anyhow::Result<()> {
+    use litek8s::kube::agent::protocol::{
+        Frame, Message, VOLUME_RECLAIM_FEATURE, read_frame, write_frame,
+    };
+    use litek8s::kube::join::Client;
+
+    async fn reclaim_frame(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> anyhow::Result<(String, String)> {
+        loop {
+            match read_frame(io).await? {
+                Some(Frame::Control(Message::VolumeReclaim { name, uid })) => return Ok((name, uid)),
+                Some(_) => {}
+                None => anyhow::bail!("agent stream closed before receiving a reclaim request"),
+            }
+        }
+    }
+
+    let _serial = SERIAL.lock().await;
+    let root = tempfile::tempdir()?;
+    let mut members = cluster(root.path()).await;
+    let leader = leader_name(&members[0].addr).await.expect("a Raft leader");
+    let follower = members.iter().find(|s| s.name != leader).unwrap().addr.clone();
+    let node = "reclaim-worker";
+    let token = std::fs::read_to_string(root.path().join("s1/join-token"))?;
+    let mut client = Client::new(&format!("https://{follower}"), &token, node, &root.path().join(node))?;
+    client.join().await?;
+    let mut session = client.connect().await?;
+    write_frame(&mut session, &Frame::Control(Message::Hello {
+        node: json!({"metadata":{"name":node},"status":{}}),
+        features: vec![VOLUME_RECLAIM_FEATURE.into()],
+    })).await?;
+    let welcome = tokio::time::timeout(T, read_frame(&mut session)).await??;
+    assert!(matches!(welcome, Some(Frame::Control(Message::Welcome { .. }))));
+
+    let volumes = "/api/v1/persistentvolumes";
+    let name = "follower-disk";
+    let volume = format!("{volumes}/{name}");
+    create(&follower, volumes, &json!({
+        "metadata": {"name": name, "annotations": {"pv.kubernetes.io/provisioned-by": "litek8s.dev/local-path"}},
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "capacity": {"storage": "1Gi"},
+            "persistentVolumeReclaimPolicy": "Delete",
+            "local": {"path": format!("/var/lib/litek8s/volumes/{name}")},
+            "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}
+            ]}]}}
+        }
+    })).await;
+    let (code, deleted) = http(&follower, "DELETE", &volume, None, T).await.map_err(anyhow::Error::msg)?;
+    assert!(matches!(code, 200 | 202), "{deleted}");
+    let (requested, uid) = tokio::time::timeout(T, reclaim_frame(&mut session)).await??;
+    assert_eq!(requested, name);
+    assert_eq!(deleted["metadata"]["uid"], uid);
+    assert_eq!(leader_name(&follower).await.as_deref(), Some(leader.as_str()));
+
+    // Leave the first request unacknowledged across an election.
+    members.iter_mut().find(|s| s.name == leader).unwrap().kill();
+    eventually("a new leader", ELECTION, || async {
+        leader_name(&follower).await.is_some_and(|name| name != leader)
+    }).await;
+    let (retried, retry_uid) = tokio::time::timeout(T, reclaim_frame(&mut session)).await??;
+    assert_eq!((retried.as_str(), retry_uid.as_str()), (name, uid.as_str()));
+    write_frame(&mut session, &Frame::Control(Message::VolumeReclaimed { name: retried, uid: retry_uid })).await?;
+    eventually("acknowledged PV reclaim", T, || async {
+        http(&follower, "GET", &volume, None, T).await.is_ok_and(|(code, _)| code == 404)
+    }).await;
+    Ok(())
+}
