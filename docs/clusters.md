@@ -157,25 +157,32 @@ balance the nodes, move the volume:
 litek8s volume move db/data-postgres-0 --to node-2 --scale
 ```
 
-- Upgrade the API server and both agents before moving a volume. The API
-  server must finish reconciling the claim and record its bound PV UID.
-- `--scale` scales the StatefulSets and Deployments using the claim to 0 for
-  the copy, and back after; without it, stop them yourself first.
-- The data goes from one node to the other over SSH, through this machine
-  (the `cluster.litek8s.dev/ssh` annotation `apply` puts on each Node).
-  The destination directory must be absent. Both nodes need Bash, GNU tar
-  and `sha256sum`. litek8s compares SHA-256 checksums of sorted archives
-  before it replaces the API objects. If the copy fails, it resumes scaled
-  workloads only after confirming their original binding.
-- The PV and the claim are re-created with the same names, the PV with the
-  new node in its affinity. litek8s confirms the new binding and destination
-  before resuming writers or removing the source. If the swap fails, use the
-  original manifests saved at the path printed by the command to investigate.
-- The old copy stays on the old node until `--delete-source` (or remove it
-  yourself once the workload looks right). Nodes before 0.2.19 delete it with
-  the old PV object even with `Retain`.
-- A GitOps controller that heals replicas (Argo CD, litecd) can scale the
-  workload back mid-copy: pause it first.
+- Upgrade the API server and both agents before moving a volume. Both nodes
+  must use the bundled crun runtime. The API server must finish reconciling
+  the claim and record its bound PV UID.
+- `--scale` pauses StatefulSets and Deployments using the claim and restores
+  their replica counts after verification. Stop other consumers yourself.
+  Delete any scheduled finished Pods that still reference the claim. Pause
+  autoscalers, GitOps and other reconcilers that can restart consumers during
+  the move.
+- The data travels over SSH through this machine using the
+  `cluster.litek8s.dev/ssh` annotations set by `cluster apply`. Use the actual
+  agent data directory on both nodes with `--node-dir`. The destination volume
+  directory must be absent. The SSH user needs access to the volume
+  directories and the verifier's mount under `/proc/<pid>/root` on both nodes.
+  Both nodes need Bash, GNU tar and `sha256sum`. The command needs permission
+  to create and delete temporary Pods in the claim's namespace. Both nodes
+  need the `busybox:1.36.1` image available locally or from a registry.
+- litek8s hashes the source claim through a read-only Pod mount and verifies
+  the copy. It sets the original PV to `Retain` and checks the source again
+  after the old claim drains. It then recreates the PV and PVC with the same
+  names and hashes the new claim through a read-only mount on the destination.
+  Only after verification does it resume workloads. `--delete-source` also
+  rechecks the retained data before removing it.
+- If copying fails, litek8s resumes scaled workloads after confirming the
+  original binding. If cutover or mount verification fails, it leaves them
+  paused and reports where it saved the original manifests. Use those
+  manifests and the retained source to recover before resuming writers.
 
 For permanent node loss, see [Backing up and restoring local volumes](local-volumes.md).
 

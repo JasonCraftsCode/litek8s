@@ -187,3 +187,22 @@ update permits the correct worker to mount the declared path and that the
 same label on a different worker fails the `metadata.name` affinity term.
 The fixture removes its objects, labels and sentinel data and leaves the
 running cluster on the candidate binary.
+
+### Planned move fixture
+
+Run [the planned move fixture](../bench/spec12-planned-move.sh) against an owned
+disposable bundled Spec 12 cluster whose nodes run the candidate build. Set
+`BENCH_WORK` and `KUBECONFIG` to that cluster and pass the candidate's host CLI.
+
+```sh
+for scenario in unsupported-source unsupported-target finished-holder late-source-write changed-destination success; do
+  bench/spec12-planned-move.sh "$PWD" "$host_bin" "$BENCH_WORK/move-$scenario" "$scenario" || exit
+done
+```
+
+The negative cases check runtime preflight on either endpoint, a finished
+Pod holding the old claim, a source write during the old claim's drain,
+and destination corruption after the copy but before mount verification.
+The success case checks both replacement UIDs, destination affinity, the
+checksum from the resumed workload and removal of the source. Failure
+cases check the retained copies before deleting their namespace.

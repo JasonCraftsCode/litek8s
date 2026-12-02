@@ -5,8 +5,8 @@
 //! pods that use it there. Moving it: stop those pods (`--scale` scales their
 //! StatefulSet or Deployment to 0 and back), copy the directory over SSH (the
 //! `cluster.litek8s.dev/ssh` annotation `litek8s cluster apply` puts on each
-//! Node), compare archive checksums, and re-create the
-//! PV (same name, same claim) with the new node in its affinity.
+//! Node), check the retained data after the old claim drains, and re-create
+//! the PV and claim. Verify the replacement claim's mount before scaling up.
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,12 +15,13 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use hyper::Method;
+use http_body_util::BodyExt;
+use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use crate::kube::controllers::{local_volume, util};
 use crate::remote::{Ssh, sh_quote};
-use crate::ui::client::{Endpoint, enc};
+use crate::ui::client::{Endpoint, check, enc};
 
 #[derive(Debug, clap::Args)]
 pub struct MoveArgs {
@@ -150,10 +151,10 @@ pub fn moved_pvc(pvc: &Value, pv_name: &str) -> Value {
     json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": meta, "spec": spec})
 }
 
-/// Pods (not finished) with a volume from `claim`.
+/// Live consumers and scheduled terminal Pods that still hold claim protection.
 pub fn pods_using<'a>(pods: &'a [Value], claim: &str) -> Vec<&'a Value> {
     pods.iter()
-        .filter(|p| !matches!(s(p, "/status/phase"), "Succeeded" | "Failed"))
+        .filter(|p| !util::is_terminal(p) || !s(p, "/spec/nodeName").is_empty())
         .filter(|p| {
             p.pointer("/spec/volumes")
                 .and_then(Value::as_array)
@@ -177,29 +178,51 @@ pub fn volume_dir(node_dir: &std::path::Path, pv: &str) -> String {
 pub fn measure_script(dir: &str) -> String {
     let d = sh_quote(dir);
     format!(
-        "test -d {d} || {{ echo missing; exit 0; }}; echo \"$(find {d} | wc -l) $(du -sb {d} | cut -f1)\""
+        "test -d {d} && test ! -L {d} || {{ echo missing; exit 0; }}; echo \"$(find {d} | wc -l) $(du -sb {d} | cut -f1)\""
     )
 }
 
 fn checksum_script(dir: &str) -> String {
-    let archive = format!(
+    bash_script(&archive_checksum(dir))
+}
+
+fn delete_verified_source_script(dir: &str, expected: &str) -> String {
+    let path = sh_quote(dir);
+    let expected = sh_quote(expected);
+    bash_script(&format!(
+        r#"test ! -L {path}
+sum=$({})
+test "${{sum%% *}}" = {expected} || {{ echo 'retained source checksum mismatch' >&2; exit 1; }}
+rm -rf -- {path} {path}.labels"#,
+        archive_checksum(dir)
+    ))
+}
+
+fn bash_script(commands: &str) -> String {
+    format!("LC_ALL=C bash -e -o pipefail -c {}", sh_quote(commands))
+}
+
+fn archive_checksum(dir: &str) -> String {
+    format!(
         "tar --sort=name --format=gnu --numeric-owner -C {} -cf - . | sha256sum",
         sh_quote(dir)
-    );
-    format!("bash -o pipefail -c {}", sh_quote(&archive))
+    )
+}
+
+fn check_checksum(expected: &str, actual: &str, what: &str) -> Result<()> {
+    let valid = |sum: &str| sum.len() == 64 && sum.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !valid(expected) || !valid(actual) {
+        bail!("the {what} checksum command returned an invalid SHA-256 digest");
+    }
+    if actual != expected {
+        bail!("{what} checksum mismatch (expected {expected}, got {actual})");
+    }
+    Ok(())
 }
 
 fn check_copy(before: &str, source: &str, target: &str) -> Result<()> {
-    let valid = |sum: &str| sum.len() == 64 && sum.bytes().all(|byte| byte.is_ascii_hexdigit());
-    if ![before, source, target].into_iter().all(valid) {
-        bail!("the volume checksum command returned an invalid SHA-256 digest");
-    }
-    if before != source || source != target {
-        bail!(
-            "volume checksum mismatch (initial source {before}, current source {source}, destination {target})"
-        );
-    }
-    Ok(())
+    check_checksum(before, source, "source during copy")?;
+    check_checksum(before, target, "destination copy")
 }
 
 fn node_ssh(node: &Value) -> Result<Ssh> {
@@ -212,6 +235,20 @@ fn node_ssh(node: &Value) -> Result<Ssh> {
         serde_json::from_str(raw).with_context(|| format!("node {name}: bad SSH annotation"))?;
     ssh.validate()?;
     Ok(ssh)
+}
+
+fn require_crun(node: &Value) -> Result<()> {
+    let runtime = s(node, "/status/nodeInfo/containerRuntimeVersion");
+    if !runtime
+        .strip_prefix("crun://")
+        .is_some_and(|version| !version.is_empty())
+    {
+        bail!(
+            "node {} reports runtime {runtime:?}. Volume move requires crun on both nodes",
+            s(node, "/metadata/name")
+        );
+    }
+    Ok(())
 }
 
 async fn verify_node(ep: &Endpoint, original: &Value) -> Result<()> {
@@ -228,7 +265,7 @@ async fn verify_node(ep: &Endpoint, original: &Value) -> Result<()> {
     {
         bail!("node {name} changed during the move");
     }
-    Ok(())
+    require_crun(&current)
 }
 
 async fn ssh_output(ssh: &Ssh, script: &str) -> Result<String> {
@@ -262,9 +299,7 @@ async fn copy(from: &Ssh, to: &Ssh, dir: &str) -> Result<()> {
     let out: Stdio = src.stdout.take().context("no tar output")?.try_into()?;
     let dst = tokio::process::Command::new("ssh")
         .args(to.args(true))
-        .arg(format!(
-            "mkdir -p -- \"$(dirname -- {d})\" && mkdir -- {d} && tar -C {d} --numeric-owner -xpf -"
-        ))
+        .arg(format!("mkdir -- {d} && tar -C {d} --numeric-owner -xpf -"))
         .stdin(out)
         .status();
     let (a, b) = tokio::join!(src.wait(), dst);
@@ -279,7 +314,144 @@ async fn copy(from: &Ssh, to: &Ssh, dir: &str) -> Result<()> {
 
 async fn checksum(ssh: &Ssh, dir: &str) -> Result<String> {
     let out = ssh_output(ssh, &checksum_script(dir)).await?;
-    Ok(out.split_whitespace().next().unwrap_or_default().to_owned())
+    Ok(read_digest(&out).to_owned())
+}
+
+fn read_digest(output: &str) -> &str {
+    output.split_whitespace().next().unwrap_or_default()
+}
+
+const VERIFY_MOUNT: &str = "/volume-move-data";
+
+fn verifier(claim: &str, node: &str) -> Value {
+    json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"generateName": "litek8s-volume-move-"},
+        "spec": {
+            "nodeName": node,
+            "automountServiceAccountToken": false,
+            "restartPolicy": "Never",
+            "activeDeadlineSeconds": 900,
+            "terminationGracePeriodSeconds": 1,
+            "securityContext": {
+                "runAsNonRoot": true, "runAsUser": 65534,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+            "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": claim, "readOnly": true}}],
+            "containers": [{
+                "name": "verify", "image": "busybox:1.36.1", "command": ["/bin/sleep", "900"],
+                "securityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}},
+                "volumeMounts": [{"name": "data", "mountPath": VERIFY_MOUNT, "readOnly": true}],
+            }],
+        }
+    })
+}
+
+fn verifier_container(pod: &Value) -> Result<Option<&str>> {
+    let Some(status) = pod
+        .pointer("/status/containerStatuses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|status| s(status, "/name") == "verify")
+    else {
+        return Ok(None);
+    };
+    if status.pointer("/state/running").is_none() {
+        return Ok(None);
+    }
+    let id = s(status, "/containerID")
+        .strip_prefix("crun://")
+        .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .context("verification Pod is not running in a recognized crun container")?;
+    Ok(Some(id))
+}
+
+fn mounted_checksum_script(node_dir: &std::path::Path, id: &str, dir: &str) -> String {
+    // The crun shim writes the container's host PID next to its OCI bundle.
+    // Hash through the mounted volume and prove it is the directory we copy.
+    let init_pid = sh_quote(&format!(
+        "{}/crun/containers/{id}/init.pid",
+        node_dir.display()
+    ));
+    let dir = sh_quote(dir);
+    bash_script(&format!(
+        r#"pid=$(cat -- {init_pid}) || {{ echo 'cannot find verifier in --node-dir' >&2; exit 1; }}
+[[ $pid =~ ^[1-9][0-9]*$ ]]
+cd "/proc/$pid/root{VERIFY_MOUNT}"
+test {dir} -ef . || {{ echo 'verification Pod mounted a different directory' >&2; exit 1; }}
+{}"#,
+        archive_checksum(".")
+    ))
+}
+
+async fn mounted_checksum(
+    ep: &Endpoint,
+    ns: &str,
+    pod: &Value,
+    ssh: &Ssh,
+    node_dir: &std::path::Path,
+    dir: &str,
+) -> Result<String> {
+    let node = s(pod, "/spec/nodeName");
+    let claim = s(pod, "/spec/volumes/0/persistentVolumeClaim/claimName");
+    let collection = format!("/api/v1/namespaces/{}/pods", enc(ns));
+    let created = ep.json(Method::POST, &collection, Some(pod)).await?;
+    let name = s(&created, "/metadata/name");
+    let uid = s(&created, "/metadata/uid");
+    if name.is_empty() || uid.is_empty() {
+        bail!("the verification Pod has no name or UID");
+    }
+    let path = format!("{collection}/{}", enc(name));
+    let verified = async {
+        let start = Instant::now();
+        loop {
+            let current = ep.json(Method::GET, &path, None).await?;
+            if s(&current, "/metadata/uid") != uid
+                || s(&current, "/spec/nodeName") != node
+                || current["spec"]["volumes"] != pod["spec"]["volumes"]
+                || s(&current, "/spec/containers/0/name") != "verify"
+                || current["spec"]["containers"][0]["volumeMounts"]
+                    != pod["spec"]["containers"][0]["volumeMounts"]
+                || util::is_deleting(&current)
+            {
+                bail!("the verification Pod changed or is being deleted");
+            }
+            if let Some(id) = verifier_container(&current)? {
+                let out = ssh_output(ssh, &mounted_checksum_script(node_dir, id, dir)).await?;
+                return Ok(read_digest(&out).to_owned());
+            }
+            if matches!(s(&current, "/status/phase"), "Failed" | "Succeeded")
+                || start.elapsed() > Duration::from_secs(120)
+            {
+                bail!(
+                    "verification Pod {ns}/{name} did not mount {claim} on {node} (phase {})",
+                    s(&current, "/status/phase")
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    .await;
+    let cleanup = async {
+        ep.json(
+            Method::DELETE,
+            &path,
+            Some(&json!({"preconditions": {"uid": uid}})),
+        )
+        .await?;
+        wait_gone(ep, &path, "the verification Pod").await
+    }
+    .await;
+    match (verified, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(cleanup)) => {
+            Err(cleanup).context(format!("removing verification Pod {ns}/{name}"))
+        }
+        (Err(error), Err(cleanup)) => Err(error.context(format!(
+            "could not remove verification Pod {ns}/{name}: {cleanup:#}"
+        ))),
+    }
 }
 
 struct MoveBinding<'a> {
@@ -294,7 +466,7 @@ impl MoveBinding<'_> {
             && !self.claim_uid.is_empty()
             && s(pv, "/metadata/uid") == self.pv_uid
             && s(pvc, "/metadata/uid") == self.claim_uid
-            && local_volume::managed_node(pv) == Some(self.node)
+            && local_volume::backing(pv) == Some(local_volume::Backing::Managed(self.node))
             && !util::is_deleting(pv)
             && !util::is_deleting(pvc)
             && local_volume::bound_to(pv, pvc)
@@ -339,22 +511,44 @@ impl MoveBinding<'_> {
     }
 }
 
-fn gone(e: &anyhow::Error) -> bool {
-    let m = format!("{e:#}").to_ascii_lowercase();
-    m.contains("not found") || m.contains("404")
-}
-
 async fn wait_gone(ep: &Endpoint, path: &str, what: &str) -> Result<()> {
     let start = Instant::now();
     loop {
-        match ep.json(Method::GET, path, None).await {
-            Err(e) if gone(&e) => return Ok(()),
-            Err(e) => return Err(e),
-            Ok(_) if start.elapsed() > Duration::from_secs(120) => {
-                bail!("{what} is still there after 2 minutes")
-            }
-            Ok(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+        let response = tokio::time::timeout(
+            Duration::from_secs(30),
+            ep.send(Method::GET, path, None, Vec::new()),
+        )
+        .await
+        .with_context(|| format!("checking whether {what} was deleted"))??;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(());
         }
+        let status = response.status();
+        check(status, &response.into_body().collect().await?.to_bytes())?;
+        if start.elapsed() > Duration::from_secs(120) {
+            bail!("{what} is still there after 2 minutes");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn wait_released(ep: &Endpoint, path: &str, uid: &str) -> Result<Value> {
+    let start = Instant::now();
+    loop {
+        let pv = ep.json(Method::GET, path, None).await?;
+        if s(&pv, "/metadata/uid") != uid
+            || s(&pv, "/spec/persistentVolumeReclaimPolicy") != "Retain"
+            || util::is_deleting(&pv)
+        {
+            bail!("the old volume changed or is being deleted");
+        }
+        if s(&pv, "/status/phase") == "Released" {
+            return Ok(pv);
+        }
+        if start.elapsed() > Duration::from_secs(120) {
+            bail!("the old volume was not released after 2 minutes");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -366,7 +560,17 @@ async fn list_pods(ep: &Endpoint, ns: &str) -> Result<Vec<Value>> {
             None,
         )
         .await?;
-    Ok(v["items"].as_array().cloned().unwrap_or_default())
+    v["items"]
+        .as_array()
+        .cloned()
+        .context("the Pod list has no items")
+}
+
+async fn require_no_pods(ep: &Endpoint, ns: &str, claim: &str) -> Result<()> {
+    if !pods_using(&list_pods(ep, ns).await?, claim).is_empty() {
+        bail!("pods began using {ns}/{claim} during the move");
+    }
+    Ok(())
 }
 
 /// The StatefulSets and Deployments behind `pods` (a ReplicaSet's owner).
@@ -465,7 +669,14 @@ fn confirm(question: &str) -> Result<bool> {
 
 pub async fn run(args: MoveArgs) -> Result<()> {
     let (ns, claim) = parse_claim(&args.claim, &args.namespace)?;
+    if !args.node_dir.is_absolute() {
+        bail!("--node-dir must be an absolute path on both nodes");
+    }
     let ep = crate::obs::cli::endpoint(args.context.as_deref())?;
+    let version = ep.json(Method::GET, "/version", None).await?;
+    if !crate::mcp::guard::is_litek8s_version(&version) {
+        bail!("volume move requires a litek8s API server");
+    }
     let pvc_path = format!(
         "/api/v1/namespaces/{}/persistentvolumeclaims/{}",
         enc(ns),
@@ -492,7 +703,9 @@ pub async fn run(args: MoveArgs) -> Result<()> {
         bail!("{ns}/{claim} is not bound to {pv_name} on {from}");
     }
     if !original.restored(&pv, &pvc) {
-        bail!("{ns}/{claim} has no matching recorded PV identity. Upgrade the API server and wait for it to reconcile the binding before moving the volume");
+        bail!(
+            "{ns}/{claim} has no matching recorded PV identity. Upgrade the API server and wait for it to reconcile the binding before moving the volume"
+        );
     }
     if from == args.to {
         bail!("{ns}/{claim} is already on {from}");
@@ -509,17 +722,21 @@ pub async fn run(args: MoveArgs) -> Result<()> {
         )
         .await
         .with_context(|| format!("node {}", args.to))?;
+    require_crun(&from_node)?;
+    require_crun(&to_node)?;
     let (from_ssh, to_ssh) = (node_ssh(&from_node)?, node_ssh(&to_node)?);
     let dir = volume_dir(&args.node_dir, &pv_name);
 
     let before = ssh_output(&from_ssh, &measure_script(&dir)).await?;
     if before == "missing" {
-        bail!("{dir} is not on {from} (another --node-dir, or a node runtime other than crun?)");
+        bail!("{from} needs a volume directory at {dir}. Check --node-dir");
     }
     let target = sh_quote(&dir);
     if ssh_output(
         &to_ssh,
-        &format!("if test -e {target} || test -L {target}; then echo exists; fi"),
+        &format!(
+            "test -d \"$(dirname -- {target})\" || {{ echo 'missing crun volume parent on --node-dir' >&2; exit 1; }}; if test -e {target} || test -L {target}; then echo exists; fi"
+        ),
     )
     .await?
         == "exists"
@@ -532,6 +749,17 @@ pub async fn run(args: MoveArgs) -> Result<()> {
 
     let pods = list_pods(&ep, ns).await?;
     let using = pods_using(&pods, claim);
+    let finished: Vec<_> = using
+        .iter()
+        .filter(|pod| util::is_terminal(pod))
+        .map(|pod| s(pod, "/metadata/name"))
+        .collect();
+    if !finished.is_empty() {
+        bail!(
+            "finished Pods still hold {ns}/{claim}: {}. Delete them before moving the volume",
+            finished.join(", ")
+        );
+    }
     let owners = if using.is_empty() {
         Vec::new()
     } else if args.scale {
@@ -570,30 +798,41 @@ pub async fn run(args: MoveArgs) -> Result<()> {
         .mode(0o600)
         .open(&saved)?
         .write_all(&manifest)?;
+    println!("  saved the original PV and claim in {}", saved.display());
 
     let copied = async {
         scale(&ep, ns, &owners, true).await?;
         wait_no_pods(&ep, ns, claim).await?;
         verify_node(&ep, &from_node).await?;
         verify_node(&ep, &to_node).await?;
-        let before = checksum(&from_ssh, &dir).await?;
+        let before = mounted_checksum(
+            &ep,
+            ns,
+            &verifier(claim, &from),
+            &from_ssh,
+            &args.node_dir,
+            &dir,
+        )
+        .await
+        .context("verifying the source claim's mount")?;
+        require_no_pods(&ep, ns, claim).await?;
         copy(&from_ssh, &to_ssh, &dir).await?;
         let (source, target) =
             tokio::try_join!(checksum(&from_ssh, &dir), checksum(&to_ssh, &dir))?;
         check_copy(&before, &source, &target)?;
-        if !pods_using(&list_pods(&ep, ns).await?, claim).is_empty() {
-            bail!("pods began using {ns}/{claim} during the copy");
-        }
+        require_no_pods(&ep, ns, claim).await?;
+        verify_node(&ep, &from_node).await?;
+        verify_node(&ep, &to_node).await?;
         let (current_pv, current_pvc) = original.read(&ep, &pv_path, &pvc_path).await?;
         if !original.restored(&current_pv, &current_pvc) {
             bail!("the source volume and claim are no longer bound");
         }
         println!("  verified the copy on {} (SHA-256 {target})", args.to);
-        anyhow::Ok(current_pv)
+        anyhow::Ok((current_pv, current_pvc, before))
     }
     .await;
-    let current_pv = match copied {
-        Ok(pv) => pv,
+    let (current_pv, current_pvc, expected) = match copied {
+        Ok(copy) => copy,
         Err(error) => {
             let recovery = async {
                 let (pv, pvc) = original.read(&ep, &pv_path, &pvc_path).await?;
@@ -613,105 +852,155 @@ pub async fn run(args: MoveArgs) -> Result<()> {
         }
     };
 
-    println!("  saved the original PV and claim in {}", saved.display());
-    let new_pv = moved_pv(&pv, &args.to);
-    let new_pvc = moved_pvc(&pvc, &pv_name);
-    // Retain: deleting the PV object must not take the old copy with it.
-    let retained = ep.json_typed(
-        Method::PATCH,
-        &pv_path,
-        "application/merge-patch+json",
-        Some(&json!({"metadata": {"resourceVersion": s(&current_pv, "/metadata/resourceVersion")},
-            "spec": {"persistentVolumeReclaimPolicy": "Retain"}})),
-    )
-    .await?;
-    if s(&retained, "/metadata/uid") != original.pv_uid
-        || s(&retained, "/spec/persistentVolumeReclaimPolicy") != "Retain"
-    {
-        bail!("could not confirm Retain on the source volume");
-    }
-    ep.json(
-        Method::DELETE,
-        &pvc_path,
-        Some(&json!({"preconditions": {"uid": original.claim_uid}})),
-    )
-    .await?;
-    wait_gone(&ep, &pvc_path, "the claim").await?;
-    ep.json(
-        Method::DELETE,
-        &pv_path,
-        Some(&json!({"preconditions": {"uid": original.pv_uid}})),
-    )
-    .await?;
-    wait_gone(&ep, &pv_path, "the volume").await?;
-    let replacement_pv = ep
-        .json(Method::POST, "/api/v1/persistentvolumes", Some(&new_pv))
-        .await
-        .with_context(|| {
-            format!(
-                "re-creating {pv_name} (the original is in {})",
-                saved.display()
+    let new_pv = moved_pv(&current_pv, &args.to);
+    let new_pvc = moved_pvc(&current_pvc, &pv_name);
+    let cutover = async {
+        // Retain: deleting the PV object must not take the old copy with it.
+        let retained = ep.json_typed(
+            Method::PATCH,
+            &pv_path,
+            "application/merge-patch+json",
+            Some(&json!({"metadata": {"resourceVersion": s(&current_pv, "/metadata/resourceVersion")},
+                "spec": {"persistentVolumeReclaimPolicy": "Retain"}})),
+        )
+        .await?;
+        if s(&retained, "/metadata/uid") != original.pv_uid
+            || s(&retained, "/spec/persistentVolumeReclaimPolicy") != "Retain"
+        {
+            bail!("could not confirm Retain on the source volume");
+        }
+        ep.json(
+            Method::DELETE,
+            &pvc_path,
+            Some(&json!({"preconditions": {
+                "uid": original.claim_uid, "resourceVersion": s(&current_pvc, "/metadata/resourceVersion"),
+            }})),
+        )
+        .await?;
+        wait_gone(&ep, &pvc_path, "the claim").await?;
+        // A short-lived writer can finish after the last Pod list and before
+        // protection releases the deleting claim. Check the data after that drain.
+        require_no_pods(&ep, ns, claim).await?;
+        verify_node(&ep, &from_node).await?;
+        check_checksum(
+            &expected,
+            &checksum(&from_ssh, &dir).await?,
+            "retained source after claim drain",
+        )?;
+        let retained = wait_released(&ep, &pv_path, original.pv_uid).await?;
+        ep.json(
+            Method::DELETE,
+            &pv_path,
+            Some(&json!({"preconditions": {
+                "uid": original.pv_uid, "resourceVersion": s(&retained, "/metadata/resourceVersion"),
+            }})),
+        )
+        .await?;
+        wait_gone(&ep, &pv_path, "the volume").await?;
+        verify_node(&ep, &to_node).await?;
+        require_no_pods(&ep, ns, claim).await?;
+        let replacement_pv = ep
+            .json(Method::POST, "/api/v1/persistentvolumes", Some(&new_pv))
+            .await
+            .with_context(|| format!("re-creating {pv_name}"))?;
+        let pv_uid = s(&replacement_pv, "/metadata/uid");
+        if pv_uid.is_empty()
+            || pv_uid == original.pv_uid
+            || s(&replacement_pv, "/metadata/name") != pv_name
+            || local_volume::managed_node(&replacement_pv) != Some(args.to.as_str())
+        {
+            bail!("the replacement volume has an unexpected identity or destination");
+        }
+        let replacement_pvc = ep
+            .json(
+                Method::POST,
+                &format!("/api/v1/namespaces/{}/persistentvolumeclaims", enc(ns)),
+                Some(&new_pvc),
             )
-        })?;
-    let pv_uid = s(&replacement_pv, "/metadata/uid");
-    if pv_uid.is_empty()
-        || pv_uid == original.pv_uid
-        || local_volume::managed_node(&replacement_pv) != Some(args.to.as_str())
-    {
-        bail!("the replacement volume has an unexpected identity or destination");
-    }
-    let replacement_pvc = ep
-        .json(
-            Method::POST,
-            &format!("/api/v1/namespaces/{}/persistentvolumeclaims", enc(ns)),
-            Some(&new_pvc),
+            .await
+            .with_context(|| format!("re-creating {ns}/{claim}"))?;
+        let claim_uid = s(&replacement_pvc, "/metadata/uid");
+        if claim_uid.is_empty()
+            || claim_uid == original.claim_uid
+            || s(&replacement_pvc, "/metadata/name") != claim
+        {
+            bail!("the replacement claim has an unexpected identity");
+        }
+        let replacement = MoveBinding {
+            pv_uid,
+            claim_uid,
+            node: &args.to,
+        };
+        replacement.wait_bound(&ep, &pv_path, &pvc_path).await?;
+        verify_node(&ep, &to_node).await?;
+        require_no_pods(&ep, ns, claim).await?;
+        let mounted = mounted_checksum(
+            &ep,
+            ns,
+            &verifier(claim, &args.to),
+            &to_ssh,
+            &args.node_dir,
+            &dir,
         )
         .await
-        .with_context(|| {
-            format!(
-                "re-creating {ns}/{claim} (the original is in {})",
-                saved.display()
-            )
-        })?;
-    let claim_uid = s(&replacement_pvc, "/metadata/uid");
-    if claim_uid.is_empty() || claim_uid == original.claim_uid {
-        bail!("the replacement claim has an unexpected identity");
-    }
-    let replacement = MoveBinding {
-        pv_uid,
-        claim_uid,
-        node: &args.to,
-    };
-    replacement.wait_bound(&ep, &pv_path, &pvc_path).await?;
-    verify_node(&ep, &to_node).await?;
-    println!("  {ns}/{claim} is bound to {pv_name} on {}", args.to);
-
-    scale(&ep, ns, &owners, false).await?;
-    if args.delete_source {
+        .context("verifying the replacement claim's mount")?;
+        check_checksum(&expected, &mounted, "replacement mount")?;
         replacement.wait_bound(&ep, &pv_path, &pvc_path).await?;
         verify_node(&ep, &to_node).await?;
         verify_node(&ep, &from_node).await?;
-        ssh_output(
-            &from_ssh,
-            &format!("rm -rf {d} {d}.labels", d = sh_quote(&dir)),
+        check_checksum(
+            &expected,
+            &checksum(&from_ssh, &dir).await?,
+            "retained source",
+        )?;
+        require_no_pods(&ep, ns, claim).await?;
+        println!(
+            "  {ns}/{claim} is bound to {pv_name} on {} (mounted SHA-256 {mounted})",
+            args.to
+        );
+        anyhow::Ok((pv_uid.to_owned(), claim_uid.to_owned()))
+    }
+    .await;
+    let (pv_uid, claim_uid) = cutover.with_context(|| {
+        format!(
+            "volume cutover stopped with workloads paused. Inspect the volumes and saved manifests at {}",
+            saved.display()
         )
-        .await?;
+    })?;
+
+    scale(&ep, ns, &owners, false).await.with_context(|| {
+        format!(
+            "resuming workloads on {}; the source was kept and original manifests are in {}",
+            args.to,
+            saved.display()
+        )
+    })?;
+    if args.delete_source {
+        // Avoid removing a source that has changed since the retained check.
+        let deletion = async {
+            let replacement = MoveBinding {
+                pv_uid: &pv_uid,
+                claim_uid: &claim_uid,
+                node: &args.to,
+            };
+            let (pv, pvc) = replacement.read(&ep, &pv_path, &pvc_path).await?;
+            if !replacement.restored(&pv, &pvc) {
+                bail!("the replacement volume and claim are no longer bound");
+            }
+            verify_node(&ep, &to_node).await?;
+            verify_node(&ep, &from_node).await?;
+            ssh_output(&from_ssh, &delete_verified_source_script(&dir, &expected)).await
+        }
+        .await;
+        deletion.with_context(|| format!(
+            "removing the source on {from} after resuming workloads on {}. Original manifests are in {}",
+            args.to, saved.display()
+        ))?;
         println!("  removed the old copy on {from}");
     } else {
-        let left = ssh_output(
-            &from_ssh,
-            &format!("test -d {} && echo kept || true", sh_quote(&dir)),
-        )
-        .await?;
-        if left == "kept" {
-            println!(
-                "  the old copy stays on {from} at {dir}: remove it once the workload looks right"
-            );
-        } else {
-            println!(
-                "  {from} removed its old copy with the PV (litek8s before 0.2.19 ignores Retain there)"
-            );
-        }
+        println!(
+            "  the old copy stays on {from} at {dir}: remove it once the workload looks right"
+        );
     }
     let _ = std::fs::remove_file(saved);
     Ok(())
@@ -857,21 +1146,64 @@ mod tests {
     }
 
     #[test]
-    fn only_live_pods_with_the_claim_count() {
-        let pod = |name: &str, claim: &str, phase: &str| {
+    fn scheduled_terminal_pods_still_hold_the_claim() {
+        let pod = |name: &str, claim: &str, phase: &str, node: &str| {
             json!({"metadata": {"name": name}, "status": {"phase": phase},
-                "spec": {"volumes": [{"name": "d", "persistentVolumeClaim": {"claimName": claim}}]}})
+            "spec": {"nodeName": node, "volumes": [
+                {"name": "d", "persistentVolumeClaim": {"claimName": claim}}
+            ]}})
         };
         let pods = vec![
-            pod("a", "data-0", "Running"),
-            pod("b", "data-1", "Running"),
-            pod("c", "data-0", "Succeeded"),
+            pod("active", "data-0", "Running", "n1"),
+            pod("pending", "data-0", "Pending", ""),
+            pod("different-claim", "data-1", "Running", "n1"),
+            pod("finished", "data-0", "Succeeded", "n1"),
+            pod("failed", "data-0", "Failed", "n1"),
+            pod("unscheduled", "data-0", "Failed", ""),
         ];
         let names: Vec<&str> = pods_using(&pods, "data-0")
             .iter()
             .map(|p| s(p, "/metadata/name"))
             .collect();
-        assert_eq!(names, ["a"]);
+        assert_eq!(names, ["active", "pending", "finished", "failed"]);
+    }
+
+    #[test]
+    fn move_requires_positive_crun_runtime_identification() {
+        let mut node = json!({"metadata": {"name": "n2"}});
+        assert!(require_crun(&node).is_err());
+        for runtime in ["docker://28.0", "containerd://2.1", "crun://"] {
+            node["status"] = json!({"nodeInfo": {"containerRuntimeVersion": runtime}});
+            let error = require_crun(&node).unwrap_err().to_string();
+            assert!(error.contains("node n2"));
+            assert!(error.contains(runtime));
+        }
+        node["status"]["nodeInfo"]["containerRuntimeVersion"] = json!("crun://1.21");
+        assert!(require_crun(&node).is_ok());
+    }
+
+    #[test]
+    fn verifier_uses_the_claim_read_only_and_accepts_only_a_running_crun_container() {
+        let mut pod = verifier("db-data", "n2");
+        assert_eq!(s(&pod, "/spec/nodeName"), "n2");
+        assert_eq!(
+            pod["spec"]["volumes"][0]["persistentVolumeClaim"],
+            json!({"claimName": "db-data", "readOnly": true})
+        );
+        assert_eq!(
+            pod["spec"]["containers"][0]["volumeMounts"][0],
+            json!({"name": "data", "mountPath": VERIFY_MOUNT, "readOnly": true})
+        );
+        assert!(verifier_container(&pod).unwrap().is_none());
+        let id = "0123456789abcdef0123456789abcdef";
+        pod["status"]["containerStatuses"] = json!([{
+            "name": "verify", "state": {"running": {}}, "containerID": format!("crun://{id}"),
+        }]);
+        assert_eq!(verifier_container(&pod).unwrap(), Some(id));
+        pod["status"]["containerStatuses"][0]["containerID"] = json!(format!("containerd://{id}"));
+        assert!(verifier_container(&pod).is_err());
+        pod["status"]["containerStatuses"][0]["containerID"] = json!("crun://../bundle");
+        assert!(verifier_container(&pod).is_err());
     }
 
     #[test]
