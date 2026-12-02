@@ -918,6 +918,7 @@ async fn handle_message(
 fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &str) -> Option<Value> {
     match resource {
         "csi-volume-context" if api.integrations().enable_csi => super::csi::server::volume_context(api, node, namespace, name),
+        "csi-inline-volume-context" if api.integrations().enable_csi => super::csi::server::inline_volume_context(api, node, namespace, name),
         // `name`: a `clusterTrustBundle` projection (JSON).
         "clustertrustbundles" => Some(trust_bundles(api, &serde_json::from_str(name).ok()?)),
         "podcertificaterequests" => {

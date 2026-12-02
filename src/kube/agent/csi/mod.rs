@@ -1,6 +1,7 @@
 //! Register CSI drivers and journal filesystem mounts before driver calls,
 //! so cleanup can repeat idempotent operations after a restart.
 
+mod inline;
 pub(super) mod server;
 mod wire;
 
@@ -48,6 +49,8 @@ struct Mount {
     staging: String,
     target: String,
     unpublished: bool,
+    #[serde(default)]
+    inline: bool,
 }
 
 pub(super) struct NodeVolumes {
@@ -251,18 +254,9 @@ impl NodeVolumes {
             },
             target: path_str(&target)?.into(),
             unpublished: false,
+            inline: false,
         };
-        let mut journal = self.load()?;
-        if let Some(old) = journal.iter_mut().find(|m| m.target == intent.target) {
-            ensure!(
-                old.driver == intent.driver && old.id == intent.id && old.staging == intent.staging,
-                "CSI mount path belongs to a different volume"
-            );
-            old.unpublished = false;
-        } else {
-            journal.push(intent.clone());
-        }
-        self.save(&journal)?;
+        self.record_mount(&intent)?;
 
         let modes = pv.pointer("/spec/accessModes").and_then(Value::as_array);
         let mode = if inputs["readWriteOncePod"] == true {
@@ -298,26 +292,9 @@ impl NodeVolumes {
             )
             .await?;
         }
-        if inputs.pointer("/podInfoOnMount").and_then(Value::as_bool) == Some(true) {
-            for (key, value) in [
-                ("csi.storage.k8s.io/pod.name", s(pod, "/metadata/name")),
-                (
-                    "csi.storage.k8s.io/pod.namespace",
-                    s(pod, "/metadata/namespace"),
-                ),
-                ("csi.storage.k8s.io/pod.uid", uid),
-                (
-                    "csi.storage.k8s.io/serviceAccount.name",
-                    s(pod, "/spec/serviceAccountName"),
-                ),
-                ("csi.storage.k8s.io/ephemeral", "false"),
-            ] {
-                context.insert(key.into(), value.into());
-            }
-        }
-        let _: wire::Empty = rpc(
-            &driver.client,
-            "/csi.v1.Node/NodePublishVolume",
+        add_pod_context(&mut context, pod, inputs, "false");
+        publish_mount(
+            &driver,
             wire::Publish {
                 id: intent.id,
                 publish_context,
@@ -328,19 +305,28 @@ impl NodeVolumes {
                 secrets: string_map(inputs.pointer("/publishSecrets")),
                 context,
             },
+            target,
         )
-        .await?;
-        if cfg!(target_os = "linux") {
-            let target = path_str(&target)?;
-            let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+        .await
+    }
+
+    /// Called under the operations lock, before making requests to the driver.
+    fn record_mount(&self, intent: &Mount) -> Result<()> {
+        let mut journal = self.load()?;
+        if let Some(old) = journal.iter_mut().find(|m| m.target == intent.target) {
             ensure!(
-                mounts
-                    .lines()
-                    .any(|line| line.split_ascii_whitespace().nth(4) == Some(target)),
-                "CSI NodePublishVolume completed but its mount is not visible on the node"
+                old.pod == intent.pod
+                    && old.driver == intent.driver
+                    && old.id == intent.id
+                    && old.staging == intent.staging
+                    && old.inline == intent.inline,
+                "CSI mount path belongs to a different volume"
             );
+            old.unpublished = false;
+        } else {
+            journal.push(intent.clone());
         }
-        Ok(target)
+        self.save(&journal)
     }
 
     pub async fn cleanup_pod(&self, uid: &str) -> Result<()> {
@@ -374,7 +360,7 @@ impl NodeVolumes {
                 "unexpected CSI publish path in journal"
             );
             if !mount.unpublished {
-                let _: wire::Empty = rpc(
+                let result = rpc::<wire::Empty>(
                     &driver.client,
                     "/csi.v1.Node/NodeUnpublishVolume",
                     wire::Unmount {
@@ -382,10 +368,29 @@ impl NodeVolumes {
                         path: mount.target.clone(),
                     },
                 )
-                .await?;
+                .await;
+                if let Err(error) = result
+                    && !(mount.inline
+                        && error
+                            .downcast_ref::<GrpcStatus>()
+                            .is_some_and(|s| s.code == 5))
+                {
+                    return Err(error);
+                }
+                // Some drivers return NOT_FOUND after removing an inline volume.
+                // An absent ID is only sufficient once the mount is gone.
+                ensure!(
+                    !mount.inline || !target_is_mounted(&mount.target)?,
+                    "inline CSI mount is still visible after NodeUnpublishVolume"
+                );
                 journal[index].unpublished = true;
                 self.save(&journal)?;
-                let _ = std::fs::remove_dir(&mount.target);
+                if !mount.inline {
+                    let _ = std::fs::remove_dir(&mount.target);
+                }
+            }
+            if mount.inline {
+                inline::remove_target(Path::new(&mount.target))?;
             }
             let shared = journal.iter().enumerate().any(|(i, other)| {
                 i != index && other.driver == mount.driver && other.id == mount.id
@@ -519,12 +524,65 @@ async fn rpc<T: prost::Message + Default>(
         .map_err(|error| {
             // Driver errors can contain mount options or credentials.
             if let Some(status) = error.downcast_ref::<GrpcStatus>() {
-                anyhow::anyhow!("{method}: CSI driver returned gRPC status {}", status.code)
+                let status = GrpcStatus {
+                    code: status.code,
+                    message: String::new(),
+                };
+                let description =
+                    format!("{method}: CSI driver returned gRPC status {}", status.code);
+                anyhow::Error::new(status).context(description)
             } else {
                 anyhow::anyhow!("{method}: CSI driver did not answer")
             }
         })?;
     Ok(T::decode(data)?)
+}
+
+async fn publish_mount(
+    driver: &Driver,
+    request: wire::Publish,
+    target: PathBuf,
+) -> Result<PathBuf> {
+    let _: wire::Empty = rpc(&driver.client, "/csi.v1.Node/NodePublishVolume", request).await?;
+    ensure!(
+        !cfg!(target_os = "linux") || target_is_mounted(path_str(&target)?)?,
+        "CSI NodePublishVolume completed but its mount is not visible on the node"
+    );
+    Ok(target)
+}
+
+fn target_is_mounted(target: &str) -> Result<bool> {
+    if !cfg!(target_os = "linux") {
+        return Ok(false);
+    }
+    Ok(std::fs::read_to_string("/proc/self/mountinfo")?
+        .lines()
+        .any(|line| line.split_ascii_whitespace().nth(4) == Some(target)))
+}
+
+fn add_pod_context(
+    context: &mut BTreeMap<String, String>,
+    pod: &Value,
+    inputs: &Value,
+    ephemeral: &str,
+) {
+    if inputs["podInfoOnMount"] == true {
+        for (key, value) in [
+            ("csi.storage.k8s.io/pod.name", s(pod, "/metadata/name")),
+            (
+                "csi.storage.k8s.io/pod.namespace",
+                s(pod, "/metadata/namespace"),
+            ),
+            ("csi.storage.k8s.io/pod.uid", s(pod, "/metadata/uid")),
+            (
+                "csi.storage.k8s.io/serviceAccount.name",
+                s(pod, "/spec/serviceAccountName"),
+            ),
+            ("csi.storage.k8s.io/ephemeral", ephemeral),
+        ] {
+            context.insert(key.into(), value.into());
+        }
+    }
 }
 
 fn safe_component(value: &str) -> bool {

@@ -45,6 +45,7 @@ pub(crate) fn verify_disabled(store: &crate::kube::store::Store) -> anyhow::Resu
                         "" | super::local_volume::PROVISIONER
                     )
             })
+        || store.list("", "pods", None).0.iter().any(pod_protected)
         || store
             .list("", "namespaces", None)
             .0
@@ -332,7 +333,7 @@ fn update_if_changed(
     }
 }
 
-pub(super) fn protect(
+pub(crate) fn protect(
     api: &ApiState,
     resource: &str,
     mut object: Value,

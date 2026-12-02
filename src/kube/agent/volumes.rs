@@ -254,6 +254,14 @@ impl<R: PodRuntime> Agent<R> {
                         Prepared::Named { volume: v, fresh, empty_dir: false }
                     }
                 }
+            } else if let Some(source) = volume.get("csi").filter(|source| !source.is_null()) {
+                let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
+                let request = serde_json::json!({"pod": s(pod, "/metadata/name"), "uid": uid, "volume": name});
+                let inputs = self.lookup("csi-inline-volume-context", ns, &request.to_string()).await?
+                    .ok_or("inline CSI volume is unavailable for this Pod")?;
+                let path = csi.publish_inline(pod, &name, source, &inputs).await.map_err(|e| e.to_string())?;
+                let read_only = source.get("readOnly").and_then(Value::as_bool) == Some(true);
+                Prepared::Csi { path, read_only }
             } else if let Some(path) = volume.pointer("/hostPath/path").and_then(Value::as_str) {
                 // Where containers see this host's files (crun): the
                 // kubelet's type checks, and DirectoryOrCreate/FileOrCreate.
@@ -299,7 +307,7 @@ impl<R: PodRuntime> Agent<R> {
                 publish(&dir, &stage, fs_group)?;
                 Prepared::Dir(dir)
             } else {
-                // csi, ephemeral and the rest: scratch space.
+                // Generic ephemeral and the remaining sources use scratch space.
                 let v = empty_dir_volume(uid, &name);
                 let fresh = self
                     .runtime()

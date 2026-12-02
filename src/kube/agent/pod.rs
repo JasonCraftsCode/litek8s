@@ -242,7 +242,7 @@ pub(crate) async fn run<R: PodRuntime>(
         if adopted && deleting(&w.pod) {
             break;
         }
-        if adopted && finished && w.sandbox.is_none() {
+        if adopted && finished {
             // The phase survived an agent restart. Finish CSI cleanup
             // without running the pod again or rewriting its status.
             w.release_completed_csi().await;
