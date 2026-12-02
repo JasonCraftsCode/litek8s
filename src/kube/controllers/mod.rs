@@ -154,7 +154,7 @@ pub(crate) struct Manager {
     /// uids of objects deleted since the last garbage collection pass, by
     /// the namespace they lived in.
     deleted: BTreeMap<String, HashSet<String>>,
-    /// Pods the scheduler could not place; retried when nodes or pods change.
+    /// Pods the scheduler could not place; retried when scheduling inputs change.
     unschedulable: BTreeSet<(String, String)>,
     /// When each node's Lease was last seen changing.
     health: HashMap<String, node_lifecycle::Health>,
@@ -175,19 +175,7 @@ pub(crate) struct Manager {
 /// Run the controllers until the store goes away.
 pub async fn run(api: Arc<ApiState>) {
     api.adopt();
-    let mut manager = Manager {
-        api,
-        queue: BTreeSet::new(),
-        timers: BTreeMap::new(),
-        deleted: BTreeMap::new(),
-        unschedulable: BTreeSet::new(),
-        health: HashMap::new(),
-        pending: HashMap::new(),
-        bound_claims: BoundClaims::default(),
-        gc_scan: None,
-        gc_rescan: false,
-        hpa: Default::default(),
-    };
+    let mut manager = Manager::new(api);
     loop {
         // Read before subscribing: an event between the two is seen twice at
         // worst, and observing is idempotent.
@@ -263,6 +251,22 @@ async fn sleep_until(at: Option<Instant>) {
 }
 
 impl Manager {
+    fn new(api: Arc<ApiState>) -> Self {
+        Self {
+            api,
+            queue: BTreeSet::new(),
+            timers: BTreeMap::new(),
+            deleted: BTreeMap::new(),
+            unschedulable: BTreeSet::new(),
+            health: HashMap::new(),
+            pending: HashMap::new(),
+            bound_claims: BoundClaims::default(),
+            gc_scan: None,
+            gc_rescan: false,
+            hpa: Default::default(),
+        }
+    }
+
     fn enqueue(&mut self, kind: Kind, namespace: &str, name: &str) {
         self.queue.insert(WorkKey::new(kind, namespace, name));
     }
@@ -577,6 +581,9 @@ impl Manager {
                 }
                 self.retry_unschedulable();
             }
+            (csi::GROUP, "storageclasses") if event.event != EventType::Deleted => {
+                self.retry_storage_class(name);
+            }
             (csi::GROUP, "volumeattachments") if self.api.integrations().enable_csi => {
                 let volume = util::s(obj, "/spec/source/persistentVolumeName");
                 if !volume.is_empty() {
@@ -634,6 +641,23 @@ impl Manager {
         for (ns, name) in std::mem::take(&mut self.unschedulable) {
             self.enqueue(Kind::Schedule, &ns, &name);
         }
+    }
+
+    fn retry_storage_class(&mut self, class: &str) {
+        self.unschedulable.retain(|(ns, name)| {
+            let Some(pod) = self.api.get_object("", "pods", ns, name).filter(util::needs_scheduling) else {
+                return false;
+            };
+            let affected = csi::claims(&pod).any(|name| {
+                self.api.get_object("", "persistentvolumeclaims", ns, name).is_some_and(|claim| {
+                    util::s(&claim, "/spec/storageClassName") == class && !local_volume::binding_completed(&claim)
+                })
+            });
+            if affected {
+                self.queue.insert(WorkKey::new(Kind::Schedule, ns, name));
+            }
+            !affected
+        });
     }
 
     fn enqueue_csi_claim(&mut self, ns: &str, name: &str) {
