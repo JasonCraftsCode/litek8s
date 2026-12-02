@@ -240,16 +240,17 @@ impl GrpcClient {
         &self,
         path: &str,
         message: impl Into<Bytes>,
-        timeout: Duration,
+        timeout: Option<Duration>,
         deadline: Option<Duration>,
     ) -> Result<GrpcStream> {
         let body = Full::new(record(message.into())?).boxed_unsync();
-        let response = tokio::time::timeout(
-            timeout,
-            self.request(path, body, deadline, None),
-        )
-        .await
-        .with_context(|| format!("gRPC deadline expired opening {path}"))??;
+        let request = self.request(path, body, deadline, None);
+        let response = match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, request)
+                .await
+                .with_context(|| format!("gRPC deadline expired opening {path}"))??,
+            None => request.await?,
+        };
         Ok(GrpcStream::new(response, None))
     }
 }

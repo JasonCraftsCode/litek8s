@@ -19,8 +19,9 @@ use crate::kube::{ApiState, certificates, x509};
 /// Containers "run" forever; their specs are kept for the test to look at.
 #[derive(Default)]
 pub(super) struct FakeRuntime {
-    containers: Mutex<HashMap<String, ContainerSpec>>,
+    pub(super) containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
+    pub(super) removal_blocked: std::sync::atomic::AtomicBool,
 }
 
 impl PodRuntime for FakeRuntime {
@@ -65,11 +66,14 @@ impl PodRuntime for FakeRuntime {
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
+        anyhow::ensure!(!self.removal_blocked.load(std::sync::atomic::Ordering::Relaxed), "runtime teardown failed");
         self.containers.lock().unwrap().remove(id);
         Ok(())
     }
     async fn list(&self) -> Result<Vec<RuntimeContainer>> {
-        Ok(Vec::new())
+        Ok(self.containers.lock().unwrap().iter().map(|(id, spec)| RuntimeContainer {
+            id: id.clone(), running: true, labels: spec.labels.clone(),
+        }).collect())
     }
     async fn exec(&self, _: &str, _: Vec<String>, _: bool, _: bool) -> Result<ExecSession> {
         bail!("no exec in the fake runtime")

@@ -98,15 +98,17 @@ The agent listens on `/var/lib/kubelet/device-plugins/kubelet.sock`. Run the
 plugin as a trusted node service or a privileged DaemonSet with that
 directory mounted at the standard path. The directory must be writable
 only by its owner and the plugin must run as the agent's Unix UID. Reserve
-it for one agent or kubelet. A dedicated node can set `--device-plugin-dir`
+it for one agent or kubelet and its plugins. The agent removes stale
+plugin sockets at startup. A dedicated node can set `--device-plugin-dir`
 to a different absolute host directory and mount it at the path the
 plugin expects. The plugin serves its endpoint in the same directory and
 registers with `v1beta1.Registration/Register`.
 
 The plugin registers a qualified resource such as `vendor.example/gpu`.
 Request a whole number of devices in the container's resource limits, with
-the same request if specified. On a plugin-enabled node, these extended
-resources must be supplied by a registered plugin or bundled CDI.
+the same request if specified. The agent handles resources from registered
+plugins and resources it previously allocated and checkpointed. Other scalar
+resources advertised on the Node are independent of device-plugin allocation.
 Bundled CDI owns any kind it already advertises. For a plugin whose CDI
 spec defines the same kind, pass `--device-plugin-resource vendor.example/gpu`
 to give the plugin ownership of the resource count while leaving that
@@ -124,8 +126,9 @@ kind. Drain devices in use before changing their provider.
   plugin's preferred allocation and calls its pre-start hook. Allocate
   responses can add environment variables, bind mounts, device mappings
   and permissions, runtime annotations, and fully qualified CDI names.
-- **Restart.** The agent recreates `kubelet.sock`. The plugin watches for
-  the new socket and re-registers, as it does with kubelet. A checkpoint
+- **Restart.** The agent recreates `kubelet.sock` and removes stale plugin
+  endpoints. A plugin can re-register when the registrar appears or when
+  its own endpoint is removed. A checkpoint
   in `<node dir>/device-plugin-allocations.json` saves device IDs and the
   Allocate response by Pod UID and container. A running container keeps
   its devices. Starting it again requires a registered plugin reporting

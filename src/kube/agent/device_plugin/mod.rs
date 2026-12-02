@@ -225,24 +225,16 @@ impl Manager {
     async fn watch(manager: Weak<Self>, resource: String, client: Arc<GrpcClient>) {
         let result: Result<()> = async {
             let mut stream = client
-                .server_stream(
-                    "/v1beta1.DevicePlugin/ListAndWatch",
-                    Vec::new(),
-                    RPC_TIMEOUT,
-                    None,
-                )
+                .server_stream("/v1beta1.DevicePlugin/ListAndWatch", Vec::new(), None, None)
                 .await?;
-            let mut inventory =
-                tokio::time::timeout(RPC_TIMEOUT, read_inventory(&mut stream)).await??;
             loop {
+                let inventory = read_inventory(&mut stream).await?;
                 let Some(manager) = manager.upgrade() else {
                     return Ok(());
                 };
                 if !manager.set_inventory(&resource, &client, Some(inventory)) {
                     return Ok(());
                 }
-                drop(manager);
-                inventory = read_inventory(&mut stream).await?;
             }
         }
         .await;
@@ -342,7 +334,7 @@ impl Manager {
         container: &serde_json::Value,
         reusable_init: &[&str],
         spec: &mut ContainerSpec,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let requests = container
             .pointer("/resources/requests")
             .and_then(serde_json::Value::as_object);
@@ -353,12 +345,27 @@ impl Manager {
             .into_iter()
             .chain(requests)
             .flat_map(|values| values.keys())
+            .filter(|kind| is_extended_resource(kind) && !self.bundled.provides(kind))
             .collect::<BTreeSet<_>>();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let owned = {
+            let state = self.state.lock().unwrap();
+            names
+                .into_iter()
+                .filter(|kind| {
+                    state.plugins.contains_key(*kind)
+                        || state
+                            .held
+                            .values()
+                            .flat_map(|containers| containers.values())
+                            .any(|resources| resources.contains_key(*kind))
+                })
+                .collect::<Vec<_>>()
+        };
         let mut wanted = Vec::new();
-        for kind in names {
-            if !is_extended_resource(kind) || self.bundled.provides(kind) {
-                continue;
-            }
+        for kind in owned {
             let milli = |values: Option<&serde_json::Map<String, serde_json::Value>>| {
                 values
                     .and_then(|values| values.get(kind))
@@ -377,7 +384,7 @@ impl Manager {
             }
         }
         if wanted.is_empty() {
-            return Ok(false);
+            return Ok(());
         }
         let _allocation = self.allocate.lock().await;
         for (kind, count) in wanted {
@@ -387,7 +394,7 @@ impl Manager {
                 .with_context(|| format!("device plugin allocation for {kind}"))?;
             apply_edits(spec, edits);
         }
-        Ok(true)
+        Ok(())
     }
 
     async fn allocate_container(

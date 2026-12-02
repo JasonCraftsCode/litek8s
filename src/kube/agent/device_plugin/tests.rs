@@ -56,6 +56,10 @@ impl Drop for TestPlugin {
 
 impl TestPlugin {
     fn start(dir: &Path, endpoint: &str) -> Self {
+        Self::start_with_inventory_delay(dir, endpoint, Duration::ZERO)
+    }
+
+    fn start_with_inventory_delay(dir: &Path, endpoint: &str, delay: Duration) -> Self {
         let (health, reports) = watch::channel(devices(true, true));
         let calls = Arc::new(Calls::default());
         let listener = UnixListener::bind(dir.join(endpoint)).unwrap();
@@ -69,7 +73,7 @@ impl TestPlugin {
                         let reports = reports.clone();
                         let calls = task_calls.clone();
                         connections.spawn(async move {
-                            let service = service_fn(move |request| handle(request, reports.clone(), calls.clone()));
+                            let service = service_fn(move |request| handle(request, reports.clone(), calls.clone(), delay));
                             let _ = http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(socket), service).await;
                         });
                     }
@@ -89,6 +93,7 @@ async fn handle(
     request: Request<Incoming>,
     mut reports: watch::Receiver<api::ListAndWatchResponse>,
     calls: Arc<Calls>,
+    delay: Duration,
 ) -> Result<Response<Body>, Infallible> {
     let (parts, body) = request.into_parts();
     let bytes = body.collect().await.unwrap().to_bytes().slice(5..);
@@ -98,6 +103,9 @@ async fn handle(
             get_preferred_allocation_available: true,
         }),
         "ListAndWatch" => {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let initial = reports.borrow_and_update().clone();
             let initial = futures_util::stream::once(async move { Ok(frame(initial)) });
             let updates = futures_util::stream::unfold(reports, |mut reports| async {
@@ -298,8 +306,13 @@ async fn device_plugin_accepts_go_unix_socket_authority() -> Result<()> {
 
     for (id, authority, allowed) in [
         (1, authority.as_str(), true),
-        (3, authority.as_str(), true),
-        (5, "%2Ftmp%2Fother%2Fkubelet.sock", false),
+        (
+            3,
+            "%2Fvar%2Flib%2Fkubelet%2Fdevice-plugins%2Fkubelet.sock",
+            true,
+        ),
+        (5, authority.as_str(), true),
+        (7, "%2Ftmp%2Fother%2Fkubelet.sock", false),
     ] {
         let id = StreamId::from(id);
         let mut pseudo = Pseudo::request(
@@ -363,6 +376,228 @@ async fn device_plugin_accepts_go_unix_socket_authority() -> Result<()> {
         .await??;
     }
     wait_resources(&registration, 2, 2).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_plugin_re_registers_after_its_endpoint_is_removed() -> Result<()> {
+    let fixture = Fixture::new();
+    let registration = fixture.start().await;
+    let _original = TestPlugin::start(&fixture.dir, "sample.sock");
+    fixture.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&registration, 2, 2).await;
+    let preserved = fixture.dir.join("metadata.json");
+    std::fs::write(&preserved, "{}")?;
+    let alias = fixture.dir.join("alias");
+    std::os::unix::fs::symlink(fixture.dir.join("sample.sock"), &alias)?;
+
+    let dir = fixture.dir.clone();
+    let watcher = tokio::spawn(async move {
+        let socket = dir.join("sample.sock");
+        while socket.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let replacement = TestPlugin::start(&dir, "sample.sock");
+        let _: api::Empty = rpc(
+            &GrpcClient::unix(dir.join("kubelet.sock")),
+            REGISTER,
+            api::RegisterRequest {
+                version: "v1beta1".into(),
+                endpoint: "sample.sock".into(),
+                resource_name: RESOURCE.into(),
+                options: None,
+            },
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(replacement)
+    });
+    drop(registration);
+    let restarted = fixture.start().await;
+    let _replacement = tokio::time::timeout(Duration::from_secs(3), watcher).await???;
+    wait_resources(&restarted, 2, 2).await;
+    assert_eq!(std::fs::read_to_string(preserved)?, "{}");
+    assert!(std::fs::symlink_metadata(alias)?.file_type().is_symlink());
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_plugin_can_report_its_first_inventory_after_the_unary_deadline() -> Result<()> {
+    let fixture = Fixture::new();
+    let registration = fixture.start().await;
+    let _plugin = TestPlugin::start_with_inventory_delay(
+        &fixture.dir,
+        "slow.sock",
+        RPC_TIMEOUT + Duration::from_millis(250),
+    );
+    fixture.register("v1beta1", RESOURCE, "slow.sock").await?;
+    tokio::time::sleep(RPC_TIMEOUT).await;
+    wait_resources(&registration, 2, 2).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_plugin_tracks_only_its_registered_or_checkpointed_resources() -> Result<()> {
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let _plugin = TestPlugin::start(&f.dir, "sample.sock");
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&reg, 2, 2).await;
+    let mut spec = ContainerSpec::default();
+    let limits = json!({"resources": {"limits": {"example.com/license": 2, RESOURCE: 1}}});
+    reg.manager
+        .prepare("one", "app", &limits, &[], &mut spec)
+        .await?;
+    assert_eq!(spec.env, ["DEVICE_ID=b"]);
+    drop(reg);
+
+    let restarted = f.start().await;
+    assert!(
+        restarted
+            .manager
+            .prepare("one", "app", &limits, &[], &mut spec)
+            .await
+            .is_err()
+    );
+    assert!(restarted.manager.has_allocations("one"));
+    let license_only = json!({"resources": {"limits": {"example.com/license": 2}}});
+    restarted
+        .manager
+        .prepare(
+            "two",
+            "app",
+            &license_only,
+            &[],
+            &mut ContainerSpec::default(),
+        )
+        .await?;
+    assert!(!restarted.manager.has_allocations("two"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_plugin_environment_reaches_subpath_and_yields_to_explicit_pod_values() -> Result<()>
+{
+    use crate::kube::{
+        ApiState,
+        agent::{Agent, AgentConfig, podcert_e2e::FakeRuntime},
+    };
+
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let _plugin = TestPlugin::start(&f.dir, "sample.sock");
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&reg, 2, 2).await;
+    let api = Arc::new(ApiState::open(None, "127.0.0.1:6443".into(), false)?);
+    let agent = Agent::with_overlay(
+        FakeRuntime::default(),
+        AgentConfig {
+            node_name: "n1".into(),
+            root_dir: f.root.path().into(),
+            node: json!({"metadata": {"name": "n1"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: Default::default(),
+            enable_csi: false,
+        },
+        None,
+        Some(reg),
+    );
+    let rt = agent.runtime().clone();
+    let task = tokio::spawn(crate::kube::agent::run_local(api.clone(), agent, 6443));
+    let container = |name: &str, env: serde_json::Value| {
+        json!({
+            "name": name, "image": "cached:test", "env": env, "command": ["echo", "$(DEVICE_ID)"],
+            "resources": {"limits": {RESOURCE: 1}},
+            "volumeMounts": [{"name": "data", "mountPath": "/data", "subPathExpr": "$(DEVICE_ID)"}],
+        })
+    };
+    api.create_object("", "pods", Some("default"), json!({
+        "metadata": {"name": "plugin-env"},
+        "spec": {"nodeName": "n1", "automountServiceAccountToken": false,
+            "volumes": [{"name": "data", "emptyDir": {}}],
+            "containers": [container("device", json!([])), container("custom", json!([{"name": "DEVICE_ID", "value": "override"}]))]},
+    })).map_err(|e| anyhow::anyhow!("create test Pod: {e:?}"))?;
+    let configs = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let containers = rt.containers.lock().unwrap().clone();
+            if containers.len() == 2 {
+                break containers;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    task.abort();
+    for spec in configs.values() {
+        let expected = if spec.labels[crate::kube::agent::runtime::LABEL_CONTAINER] == "custom" {
+            "override"
+        } else {
+            "b"
+        };
+        let vars: Vec<_> = spec
+            .env
+            .iter()
+            .filter_map(|e| e.strip_prefix("DEVICE_ID="))
+            .collect();
+        assert_eq!(vars, [expected]);
+        assert_eq!(spec.entrypoint.as_ref().unwrap(), &["echo", expected]);
+        let mount = spec
+            .mounts
+            .iter()
+            .find(|mount| mount.target == "/data")
+            .unwrap();
+        assert!(
+            matches!(&mount.source, MountSource::Volume { subpath: Some(path), .. } if path == expected)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_plugin_orphan_cleanup_keeps_devices_after_failed_runtime_teardown() -> Result<()> {
+    use crate::kube::agent::{
+        Agent, AgentConfig,
+        podcert_e2e::FakeRuntime,
+        runtime::{LABEL_POD_UID, PodRuntime},
+    };
+
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    plugin.health.send_replace(devices(true, false));
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&reg, 2, 1).await;
+    let mut holding = prepare(&reg, "first-pod", "app", &[]).await?;
+    holding
+        .labels
+        .insert(LABEL_POD_UID.into(), "first-pod".into());
+    let agent = Agent::with_overlay(
+        FakeRuntime::default(),
+        AgentConfig {
+            node_name: "n1".into(),
+            root_dir: f.root.path().into(),
+            node: json!({"metadata": {"name": "n1"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: Default::default(),
+            enable_csi: false,
+        },
+        None,
+        Some(reg),
+    );
+    let rt = agent.runtime();
+    rt.run_container("sandbox", &holding).await?;
+    rt.removal_blocked.store(true, Ordering::Relaxed);
+    agent.cleanup_orphans().await;
+    let reg = agent.device_plugins.as_ref().unwrap();
+    assert!(reg.manager.has_allocations("first-pod"));
+    assert!(prepare(reg, "second-pod", "app", &[]).await.is_err());
+
+    rt.removal_blocked.store(false, Ordering::Relaxed);
+    agent.cleanup_orphans().await;
+    assert!(!reg.manager.has_allocations("first-pod"));
+    assert_eq!(
+        prepare(reg, "second-pod", "app", &[]).await?.env,
+        ["DEVICE_ID=a"]
+    );
     Ok(())
 }
 
@@ -442,6 +677,8 @@ async fn device_plugin_checkpoint_survives_agent_and_plugin_restart() {
     let reg = f.start().await;
     assert!(reg.manager.subscribe().borrow().is_empty());
     assert!(prepare(&reg, "one", "app", &[]).await.is_err());
+    assert!(!f.dir.join("original.sock").exists());
+    let restarted_plugin = TestPlugin::start(&f.dir, "original.sock");
     f.register("v1beta1", RESOURCE, "original.sock")
         .await
         .unwrap();
@@ -451,6 +688,10 @@ async fn device_plugin_checkpoint_survives_agent_and_plugin_restart() {
         ["DEVICE_ID=b"]
     );
     assert_eq!(original.calls.allocations.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        restarted_plugin.calls.allocations.load(Ordering::Relaxed),
+        0
+    );
 
     let replacement = TestPlugin::start(&f.dir, "replacement.sock");
     f.register("v1beta1", RESOURCE, "replacement.sock")

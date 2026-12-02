@@ -104,6 +104,7 @@ struct Exec {
 
 struct Inner {
     root: PathBuf,
+    cgroup_root: PathBuf,
     crun: PathBuf,
     state_root: PathBuf,
     images: Arc<image::ImageStore>,
@@ -238,6 +239,7 @@ impl CrunPods {
         let pods = Self {
             inner: Arc::new(Inner {
                 crun: find_crun().context("crun not found")?,
+                cgroup_root: PathBuf::from(CGROUP_ROOT),
                 state_root: run.join("crun"),
                 images: Arc::new(image::ImageStore::open(&root.join("images"))?),
                 ipam,
@@ -256,7 +258,7 @@ impl CrunPods {
             let live: HashSet<String> = pods.sandboxes().into_iter().map(|s| s.id).collect();
             ipam.lock().unwrap().release_unless(&live);
         }
-        for meta in pods.containers() {
+        for meta in pods.containers()? {
             if let Some(pid) = pods.shim_pid(&meta.id) {
                 pods.watch_exit(meta.id.clone(), pid);
             }
@@ -321,13 +323,19 @@ impl CrunPods {
         read_json(&self.sandbox_dir(id).join("meta.json"))
     }
 
-    fn containers(&self) -> Vec<ContainerMeta> {
-        std::fs::read_dir(self.inner.root.join("containers"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| read_json(&e.path().join("meta.json")))
-            .collect()
+    fn containers(&self) -> Result<Vec<ContainerMeta>> {
+        let mut containers = Vec::new();
+        for entry in std::fs::read_dir(self.inner.root.join("containers"))? {
+            let path = entry?.path().join("meta.json");
+            match std::fs::read(&path) {
+                Ok(bytes) => containers.push(serde_json::from_slice(&bytes)
+                    .with_context(|| format!("invalid container metadata in {}", path.display()))?),
+                // The metadata is installed atomically before launching the shim.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+            }
+        }
+        Ok(containers)
     }
 
     fn sandboxes(&self) -> Vec<SandboxMeta> {
@@ -367,7 +375,7 @@ impl CrunPods {
             .arg0("litek8s")
             .arg("crun-pause")
             .arg("--shim-cgroup")
-            .arg(Self::cgroup_dir("/litek8s/shims"))
+            .arg(self.cgroup_dir("/litek8s/shims"))
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .output()
@@ -414,14 +422,22 @@ impl CrunPods {
         run_quiet(&self.inner.crun.to_string_lossy(), &all, None).await
     }
 
-    async fn wait_stopped(&self, id: &str, timeout: Duration) -> bool {
+    fn container_running(&self, meta: &ContainerMeta) -> Result<bool> {
+        if self.shim_pid(&meta.id).is_some() {
+            return Ok(true);
+        }
+        // A dead shim can leave the workload (or its descendants) running.
+        cgroup_populated(&self.cgroup_dir(&meta.cgroup))
+    }
+
+    async fn wait_stopped(&self, meta: &ContainerMeta, timeout: Duration) -> Result<bool> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if self.shim_pid(id).is_none() {
-                return true;
+            if !self.container_running(meta)? {
+                return Ok(true);
             }
             if tokio::time::Instant::now() >= deadline {
-                return false;
+                return Ok(false);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -542,8 +558,8 @@ impl CrunPods {
     }
 
     async fn gc(&self) {
-        let in_use: HashSet<String> = self
-            .containers()
+        let Ok(containers) = self.containers() else { return };
+        let in_use: HashSet<String> = containers
             .into_iter()
             .filter_map(|m| m.image_id.split_once('@').map(|(_, d)| d.to_string()))
             .collect();
@@ -669,8 +685,22 @@ impl CrunPods {
         Path::new(RUN_DIR).join("console").join(format!("{name}.sock"))
     }
 
-    fn cgroup_dir(rel: &str) -> PathBuf {
-        Path::new(CGROUP_ROOT).join(rel.trim_start_matches('/'))
+    fn cgroup_dir(&self, rel: &str) -> PathBuf {
+        self.inner.cgroup_root.join(rel.trim_start_matches('/'))
+    }
+}
+
+fn cgroup_populated(dir: &Path) -> Result<bool> {
+    let path = dir.join("cgroup.events");
+    match std::fs::read_to_string(&path) {
+        Ok(events) => match events.lines().find_map(|line| line.strip_prefix("populated ")) {
+            Some("0") => Ok(false),
+            Some("1") => Ok(true),
+            _ => bail!("invalid population state in {}", path.display()),
+        },
+        // A populated cgroup cannot be removed from the hierarchy.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
     }
 }
 
@@ -972,8 +1002,8 @@ impl PodRuntime for CrunPods {
         } else {
             spec::PidNamespace::New
         };
-        for old in self.containers().into_iter().filter(|c| c.name == spec.name) {
-            let _ = self.remove(&old.id).await;
+        for old in self.containers()?.into_iter().filter(|c| c.name == spec.name) {
+            self.remove(&old.id).await?;
         }
         let id = image::random_hex(16);
         let dir = self.container_dir(&id);
@@ -997,9 +1027,9 @@ impl PodRuntime for CrunPods {
             .arg("--root")
             .arg(&self.inner.state_root)
             .arg("--shim-cgroup")
-            .arg(Self::cgroup_dir("/litek8s/shims"))
+            .arg(self.cgroup_dir("/litek8s/shims"))
             .arg("--cgroup")
-            .arg(Self::cgroup_dir(&meta.cgroup));
+            .arg(self.cgroup_dir(&meta.cgroup));
         if spec.tty {
             cmd.arg("--tty").arg("--console").arg(Self::console_path(&id[..16]));
         }
@@ -1009,8 +1039,7 @@ impl PodRuntime for CrunPods {
         cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
         let out = cmd.output().await.context("failed to start the container shim")?;
         if !out.status.success() {
-            sys::unmount(&dir.join("rootfs"));
-            let _ = std::fs::remove_dir_all(&dir);
+            self.remove(&id).await?;
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
         }
         match std::fs::read_to_string(dir.join("shim.pid")).ok().and_then(|p| p.trim().parse().ok()) {
@@ -1026,8 +1055,8 @@ impl PodRuntime for CrunPods {
         if let Some(meta) = self.container_meta(id) {
             let dir = self.container_dir(id);
             let started_at = std::fs::read_to_string(dir.join("started")).ok();
-            let exit: Option<ExitRecord> = read_json(&dir.join("exit.json"));
-            let running = exit.is_none() && self.shim_pid(id).is_some();
+            let running = self.container_running(&meta)?;
+            let exit: Option<ExitRecord> = if running { None } else { read_json(&dir.join("exit.json")) };
             let mut info = ContainerInfo { running, started_at, image_id: meta.image_id, ..Default::default() };
             match exit {
                 Some(e) => {
@@ -1053,13 +1082,14 @@ impl PodRuntime for CrunPods {
             }
             return Ok(());
         }
-        if self.shim_pid(id).is_none() {
+        let Some(meta) = self.container_meta(id) else { return Ok(()) };
+        if !self.container_running(&meta)? {
             return Ok(());
         }
         let _ = self.crun(&["kill", id, "TERM"]).await;
-        if !self.wait_stopped(id, grace).await {
+        if !self.wait_stopped(&meta, grace).await? {
             let _ = self.crun(&["kill", id, "KILL"]).await;
-            self.wait_stopped(id, Duration::from_secs(10)).await;
+            anyhow::ensure!(self.wait_stopped(&meta, Duration::from_secs(10)).await?, "container {id} still has live processes");
         }
         Ok(())
     }
@@ -1068,22 +1098,23 @@ impl PodRuntime for CrunPods {
         if let Some(mut meta) = self.sandbox_meta(id) {
             self.stop_sandbox(&mut meta).await?;
             let pod_uid = meta.labels.get(LABEL_POD_UID).cloned().unwrap_or_else(|| meta.id.clone());
-            let _ = std::fs::remove_dir(Self::cgroup_dir(&format!("/litek8s/pod{}", pod_uid.replace('-', "_"))));
+            let _ = std::fs::remove_dir(self.cgroup_dir(&format!("/litek8s/pod{}", pod_uid.replace('-', "_"))));
             let _ = std::fs::remove_dir_all(self.sandbox_dir(id));
             return Ok(());
         }
         let Some(meta) = self.container_meta(id) else { return Ok(()) };
-        if self.shim_pid(id).is_some() {
+        if self.container_running(&meta)? {
             let _ = self.crun(&["kill", id, "KILL"]).await;
-            self.wait_stopped(id, Duration::from_secs(10)).await;
         }
         let dir = self.container_dir(id);
-        if !dir.join("exit.json").exists() {
-            // The shim is gone without cleaning up (killed, or a reboot).
+        let stopped = self.wait_stopped(&meta, Duration::from_secs(10)).await?;
+        if !stopped || !dir.join("exit.json").exists() {
+            // Retry forced cleanup for a failed or interrupted shim teardown.
             let _ = self.crun(&["delete", "-f", id]).await;
+            anyhow::ensure!(self.wait_stopped(&meta, Duration::from_secs(1)).await?, "container {id} still has live processes");
         }
         sys::unmount(&dir.join("rootfs"));
-        let _ = std::fs::remove_dir(Self::cgroup_dir(&meta.cgroup));
+        let _ = std::fs::remove_dir(self.cgroup_dir(&meta.cgroup));
         // Its logs outlive it, in the node's log archive (crate::obs::logs).
         if let Err(e) = crate::obs::logs::archive(&self.log_archive(), &meta.labels, &[dir.join("log.1"), dir.join("log")]) {
             eprintln!("node-agent: cannot archive the logs of container {id}: {e:#}");
@@ -1098,8 +1129,8 @@ impl PodRuntime for CrunPods {
             .into_iter()
             .map(|s| RuntimeContainer { running: Self::sandbox_running(&s), id: s.id, labels: s.labels })
             .collect();
-        for c in self.containers() {
-            out.push(RuntimeContainer { running: self.shim_pid(&c.id).is_some(), id: c.id, labels: c.labels });
+        for c in self.containers()? {
+            out.push(RuntimeContainer { running: self.container_running(&c)?, id: c.id, labels: c.labels });
         }
         Ok(out)
     }
@@ -1277,7 +1308,7 @@ impl PodRuntime for CrunPods {
 
     async fn stats(&self, id: &str) -> Result<Option<(u64, u64)>> {
         let Some(meta) = self.container_meta(id) else { return Ok(None) };
-        let dir = Self::cgroup_dir(&meta.cgroup);
+        let dir = self.cgroup_dir(&meta.cgroup);
         let Ok(cpu) = std::fs::read_to_string(dir.join("cpu.stat")) else { return Ok(None) };
         let usage_usec: u64 = cpu.lines().find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse().ok()).unwrap_or(0);
         let current: u64 = std::fs::read_to_string(dir.join("memory.current")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
@@ -1305,7 +1336,7 @@ impl PodRuntime for CrunPods {
     }
 
     fn container_cgroup(&self, id: &str) -> Option<PathBuf> {
-        Some(Self::cgroup_dir(&self.container_meta(id)?.cgroup))
+        Some(self.cgroup_dir(&self.container_meta(id)?.cgroup))
     }
 
     fn sandbox_netdev(&self, sandbox: &str) -> Option<String> {
@@ -1330,5 +1361,59 @@ impl PodRuntime for CrunPods {
             .map_err(std::io::Error::other)??;
         stream.set_nonblocking(true)?;
         Ok(Some(tokio::net::TcpStream::from_std(stream)?))
+    }
+}
+
+#[cfg(test)]
+mod device_plugin_teardown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn device_plugin_crun_teardown_preserves_a_live_container_without_its_shim() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (exits_tx, exits_rx) = mpsc::unbounded_channel();
+        let runtime = CrunPods {
+            inner: Arc::new(Inner {
+                root: root.path().into(),
+                cgroup_root: root.path().join("cgroups"),
+                crun: "/bin/sh".into(), // Rejects both kill and forced delete.
+                state_root: root.path().join("state"),
+                images: Arc::new(image::ImageStore::open(&root.path().join("images"))?),
+                ipam: None,
+                cni: None,
+                subnet: net::Subnet::parse("10.42.0.0/24")?,
+                mtu: 1500,
+                exits_tx,
+                exits_rx: Mutex::new(Some(exits_rx)),
+                execs: Mutex::default(),
+                hostports: tokio::sync::Mutex::default(),
+                apparmor: false,
+            }),
+        };
+        let id = "live";
+        let bundle = runtime.container_dir(id);
+        let cgroup = runtime.cgroup_dir("/litek8s/pod/live");
+        std::fs::create_dir_all(&bundle)?;
+        std::fs::create_dir_all(&cgroup)?;
+        let events = cgroup.join("cgroup.events");
+        std::fs::write(&events, "populated 1\nfrozen 0\n")?;
+        let file = bundle.join("meta.json");
+        write_json(&file, &ContainerMeta {
+            id: id.into(), name: "app".into(), labels: HashMap::from([(LABEL_POD_UID.into(), "holding".into())]),
+            sandbox: "sandbox".into(), image_id: "image".into(), cgroup: "/litek8s/pod/live".into(), process: Value::Null,
+        })?;
+
+        assert!(runtime.remove(id).await.unwrap_err().to_string().contains("still has live processes"));
+        assert!(file.exists());
+        let live = runtime.list().await?;
+        assert_eq!(live.len(), 1);
+        assert!(live[0].running);
+        assert_eq!(live[0].labels[LABEL_POD_UID], "holding");
+
+        std::fs::write(&events, "populated 0\nfrozen 0\n")?;
+        runtime.remove(id).await?;
+        assert!(!file.exists());
+        assert!(runtime.list().await?.is_empty());
+        Ok(())
     }
 }

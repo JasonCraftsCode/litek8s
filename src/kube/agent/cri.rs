@@ -1381,7 +1381,7 @@ impl CriPods {
         loop {
             let stream = tokio::select! {
                 _ = tx.closed() => return,
-                stream = self.inner.client.server_stream(PATH, Bytes::new(), Duration::from_secs(30), Some(Duration::from_secs(86_400))) => stream,
+                stream = self.inner.client.server_stream(PATH, Bytes::new(), Some(Duration::from_secs(30)), Some(Duration::from_secs(86_400))) => stream,
             };
             match stream {
                 Ok(mut stream) => loop {

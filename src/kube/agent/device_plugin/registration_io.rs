@@ -1,6 +1,6 @@
 //! The stock Go device plugin dials a Unix socket by filesystem path. It
 //! also uses that percent-escaped path as its HTTP/2 authority. Normalize
-//! that exact local authority before Hyper's URI validation.
+//! the registrar's host or standard container path before Hyper's URI validation.
 
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
@@ -24,13 +24,13 @@ const MAX_HEADER_BLOCK: usize = 32 * 1024;
 pub(super) async fn bridge(
     stream: UnixStream,
     server: DuplexStream,
-    authority: &str,
+    authorities: &[String],
     registration_method: &str,
 ) -> Result<()> {
     let (requests, mut responses) = stream.into_split();
     let (mut from_server, to_server) = io::split(server);
     tokio::try_join!(
-        forward_requests(requests, to_server, authority, registration_method),
+        forward_requests(requests, to_server, authorities, registration_method),
         async {
             io::copy(&mut from_server, &mut responses).await?;
             responses.shutdown().await?;
@@ -43,7 +43,7 @@ pub(super) async fn bridge(
 async fn forward_requests(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
-    authority: &str,
+    authorities: &[String],
     registration_method: &str,
 ) -> Result<()> {
     let mut preface = [0; PREFACE.len()];
@@ -88,10 +88,11 @@ async fn forward_requests(
                     .path
                     .as_ref()
                     .is_some_and(|path| path.as_ref() == registration_method.as_bytes())
-                && pseudo
-                    .authority
-                    .as_ref()
-                    .is_some_and(|value| value.as_ref() == authority.as_bytes())
+                && pseudo.authority.as_ref().is_some_and(|value| {
+                    authorities
+                        .iter()
+                        .any(|authority| value.as_ref() == authority.as_bytes())
+                })
             {
                 pseudo.set_authority(BytesStr::try_from(Bytes::from_static(b"localhost"))?);
             }

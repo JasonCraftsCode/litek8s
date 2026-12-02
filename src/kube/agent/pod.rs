@@ -1436,7 +1436,29 @@ impl<R: PodRuntime> Worker<R> {
     async fn container_spec(&self, init: bool, i: usize) -> Result<ContainerSpec, String> {
         let c = if init { &self.init[i] } else { &self.main[i] };
         let spec = &c.spec;
-        let env = self.container_env(spec).await?;
+        let pod_env = self.container_env(spec).await?;
+        let mut device_spec = ContainerSpec {
+            cdi_devices: self.cdi_devices(init, i)?,
+            ..ContainerSpec::default()
+        };
+        if let Some(plugins) = &self.agent.device_plugins {
+            let reusable = self.init.iter().take(if init { i } else { self.init.len() })
+                .filter(|c| !c.sidecar && c.exit_code() == Some(0))
+                .map(|c| c.name.as_str()).collect::<Vec<_>>();
+            plugins.manager.prepare(&self.uid, &c.name, spec, &reusable, &mut device_spec).await
+                .map_err(|err| format!("{err:#}"))?;
+        }
+        let env = if device_spec.env.is_empty() {
+            pod_env
+        } else {
+            let mut provided = device_spec.env;
+            provided.retain(|entry| {
+                let name = entry.split_once('=').map(|(key, _)| key);
+                !pod_env.iter().any(|kv| kv.split_once('=').map(|(key, _)| key) == name)
+            });
+            provided.extend(pod_env);
+            provided
+        };
         let env_pairs: Vec<(String, String)> = env
             .iter()
             .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
@@ -1548,7 +1570,8 @@ impl<R: PodRuntime> Worker<R> {
                 supplemental_groups.push(g as u32);
             }
         }
-        let cdi_devices = self.cdi_devices(init, i)?;
+        mounts.retain(|mount| !device_spec.mounts.iter().any(|device| device.target == mount.target));
+        mounts.extend(device_spec.mounts);
         let mut labels = self.labels();
         labels.insert(LABEL_CONTAINER.into(), c.name.clone());
         labels.insert(LABEL_ATTEMPT.into(), c.attempts.to_string());
@@ -1607,21 +1630,10 @@ impl<R: PodRuntime> Worker<R> {
             sysctls: HashMap::new(),
             share_process_namespace: self.pod.pointer("/spec/shareProcessNamespace").and_then(Value::as_bool) == Some(true),
             host_pid: self.pod.pointer("/spec/hostPID").and_then(Value::as_bool) == Some(true),
-            cdi_devices,
-            devices: Vec::new(),
-            annotations: HashMap::new(),
+            cdi_devices: device_spec.cdi_devices,
+            devices: device_spec.devices,
+            annotations: device_spec.annotations,
         };
-        let mut env_pairs = env_pairs;
-        if let Some(plugins) = &self.agent.device_plugins {
-            let reusable = self.init.iter().take(if init { i } else { self.init.len() })
-                .filter(|c| !c.sidecar && c.exit_code() == Some(0))
-                .map(|c| c.name.as_str()).collect::<Vec<_>>();
-            if plugins.manager.prepare(&self.uid, &c.name, spec, &reusable, &mut run).await
-                .map_err(|err| format!("{err:#}"))?
-            {
-                env_pairs = run.env.iter().filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
-            }
-        }
         let strings = |field: &str| -> Option<Vec<String>> {
             spec.get(field)
                 .and_then(Value::as_array)
