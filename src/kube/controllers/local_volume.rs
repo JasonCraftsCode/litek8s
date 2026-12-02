@@ -21,9 +21,13 @@ fn provisioner(pv: &Value) -> &str {
     s(pv, "/metadata/annotations/pv.kubernetes.io~1provisioned-by")
 }
 
+pub(crate) fn has_local_source(pv: &Value) -> bool {
+    pv.pointer("/spec/local").is_some_and(Value::is_object)
+        || pv.pointer("/spec/hostPath").is_some_and(Value::is_object)
+}
+
 pub(crate) fn is_local(pv: &Value) -> bool {
-    (pv.pointer("/spec/local").is_some_and(Value::is_object)
-        || pv.pointer("/spec/hostPath").is_some_and(Value::is_object))
+    has_local_source(pv)
         && pv.pointer("/spec/csi").is_none_or(Value::is_null)
         && matches!(provisioner(pv), "" | PROVISIONER)
 }
@@ -179,7 +183,14 @@ impl Backing<'_> {
 }
 
 fn filesystem(obj: &Value) -> bool {
-    matches!(s(obj, "/spec/volumeMode"), "" | "Filesystem")
+    volume_mode(obj) == "Filesystem"
+}
+
+pub(crate) fn volume_mode(obj: &Value) -> &str {
+    match s(obj, "/spec/volumeMode") {
+        "" => "Filesystem",
+        mode => mode,
+    }
 }
 
 pub(crate) fn has_finalizer(obj: &Value, finalizer: &str) -> bool {

@@ -5304,7 +5304,7 @@ fn validate_volume_update(
     expected: Option<u64>,
 ) -> Result<Option<u64>, ApiError> {
     use super::controllers::csi::VOLUME_PROTECTION;
-    use super::controllers::local_volume::{RECLAIM_FINALIZER, has_finalizer, is_local, source_fields};
+    use super::controllers::local_volume::{RECLAIM_FINALIZER, has_finalizer, has_local_source, source_fields, volume_mode};
     use super::controllers::util::{is_deleting, s};
 
     if !rt.group.is_empty()
@@ -5336,7 +5336,7 @@ fn validate_volume_update(
             }
         }
         "persistentvolumes" => {
-            if is_local(old) || is_local(new) {
+            if has_local_source(old) || has_local_source(new) {
                 if !source_fields(old).eq(source_fields(new)) {
                     return Err(ApiError::invalid_fields(
                         rt,
@@ -5350,6 +5350,13 @@ fn validate_volume_update(
                         rt,
                         name,
                         &["spec.nodeAffinity: Forbidden: field is immutable".into()],
+                    ));
+                }
+                if volume_mode(old) != volume_mode(new) {
+                    return Err(ApiError::invalid_fields(
+                        rt,
+                        name,
+                        &["spec.volumeMode: Forbidden: field is immutable".into()],
                     ));
                 }
             }

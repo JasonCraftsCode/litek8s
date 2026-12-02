@@ -1447,12 +1447,26 @@ async fn local_pv_source_and_existing_affinity_cannot_change() -> Result<()> {
     assert_eq!(code, 422, "{status}");
     assert_eq!(status["details"]["causes"][0]["field"], "spec.nodeAffinity");
 
-    let retain_and_reserve = r#"{"spec":{"persistentVolumeReclaimPolicy":"Retain","claimRef":{"namespace":"default","name":"fixed"}}}"#;
+    let retain_and_reserve = r#"{"spec":{"persistentVolumeReclaimPolicy":"Retain","claimRef":{"namespace":"default","name":"fixed"},"volumeMode":"Filesystem"}}"#;
     let (code, retained) = call(&addr, "PATCH", &path, merge, retain_and_reserve).await?;
     assert_eq!(code, 200, "{retained}");
     assert_eq!(retained["spec"]["local"], volume["spec"]["local"]);
     assert_eq!(retained["spec"]["nodeAffinity"], volume["spec"]["nodeAffinity"]);
     assert_eq!(retained["spec"]["claimRef"]["name"], "fixed");
     assert_eq!(retained["spec"]["persistentVolumeReclaimPolicy"], "Retain");
+
+    let change_mode = r#"{"spec":{"volumeMode":"Block"}}"#;
+    let (code, status) = call(&addr, "PATCH", &path, merge, change_mode).await?;
+    assert_eq!(code, 422, "{status}");
+    assert_eq!(status["details"]["causes"][0]["field"], "spec.volumeMode");
+
+    let provisioner = r#"{"metadata":{"annotations":{"pv.kubernetes.io/provisioned-by":"external.local.example"}}}"#;
+    let (code, annotated) = call(&addr, "PATCH", &path, merge, provisioner).await?;
+    assert_eq!(code, 200, "{annotated}");
+    let (code, status) = call(
+        &addr, "PATCH", &path, merge, r#"{"spec":{"local":{"path":"/srv/other"}}}"#,
+    ).await?;
+    assert_eq!(code, 422, "{status}");
+    assert_eq!(status["details"]["causes"][0]["field"], "spec.persistentvolumesource");
     Ok(())
 }
