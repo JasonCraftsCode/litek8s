@@ -30,6 +30,7 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         ("", "Pod") => pod_spec(obj.get("spec"), "spec", &mut errs),
         ("", "Service") => service(obj, &mut errs),
         ("autoscaling", "HorizontalPodAutoscaler") => errs.extend(super::controllers::hpa::api::validate(obj)),
+        (super::apf::GROUP, kind) => errs.extend(super::apf::validate(kind, obj).err()),
         _ => {}
     }
     match (group, kind) {
@@ -147,14 +148,14 @@ fn go_map(map: Option<&Value>) -> String {
 }
 
 /// The name rule `ValidateObjectMeta` applies per kind. Kinds whose names
-/// only have to be path segments (RBAC, HPA, flow control) or have a
+/// only have to be path segments (RBAC, HPA) or have a
 /// format of their own (CRDs, APIServices, IPAddresses, ...) are left to
 /// the path-segment check in `prepare_create`.
 fn name_rule(group: &str, kind: &str) -> Option<fn(&str) -> Vec<String>> {
     Some(match (group, kind) {
         ("", "Namespace") => is_dns1123_label,
         ("", "Service") => is_dns1035_label,
-        ("rbac.authorization.k8s.io" | "flowcontrol.apiserver.k8s.io" | "apiextensions.k8s.io" | "apiregistration.k8s.io", _)
+        ("rbac.authorization.k8s.io" | "apiextensions.k8s.io" | "apiregistration.k8s.io", _)
         | ("certificates.k8s.io" | "authentication.k8s.io" | "authorization.k8s.io", _)
         | ("autoscaling", "HorizontalPodAutoscaler")
         | ("networking.k8s.io", "IPAddress" | "ServiceCIDR") => return None,

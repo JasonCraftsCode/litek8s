@@ -297,6 +297,13 @@ pub struct Store {
     replicator: OnceLock<Arc<dyn Replicator>>,
     /// Woken on every commit (waits for a resourceVersion).
     committed: tokio::sync::Notify,
+    /// Local generation of the APF configuration snapshot.
+    apf_changes: tokio::sync::watch::Sender<u64>,
+}
+
+pub(crate) struct ApfSnapshot {
+    pub generation: u64,
+    pub objects: Vec<(&'static str, Arc<[u8]>)>,
 }
 
 /// One watch subscription: the backlog to replay first, then the live feed.
@@ -353,6 +360,7 @@ impl Store {
             }),
             replicator: OnceLock::new(),
             committed: tokio::sync::Notify::new(),
+            apf_changes: tokio::sync::watch::Sender::new(0),
         })
     }
 
@@ -439,6 +447,32 @@ impl Store {
             .take_while(|event| event.rv > after)
             .find(|event| event.rv <= through && event.key == *key && event.event == EventType::Deleted)
             .map(|event| event.rv)
+    }
+
+    pub(crate) fn apf_generation(&self) -> u64 {
+        *self.apf_changes.borrow()
+    }
+
+    pub(crate) fn apf_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.apf_changes.subscribe()
+    }
+
+    /// Take both admission resource kinds from the same store revision.
+    pub(crate) fn apf_snapshot(&self) -> ApfSnapshot {
+        let inner = self.inner.lock().unwrap();
+        let group = super::apf::GROUP;
+        let objects = inner.objects.range(range_start(group, "", None)..)
+            .take_while(|(key, _)| key.group == group)
+            .filter_map(|(key, object)| {
+                let kind = match key.resource.as_str() {
+                    "flowschemas" => "FlowSchema",
+                    "prioritylevelconfigurations" => "PriorityLevelConfiguration",
+                    _ => return None,
+                };
+                Some((kind, object.json.clone()))
+            })
+            .collect();
+        ApfSnapshot { generation: self.apf_generation(), objects }
     }
 
     /// All objects of one resource, optionally restricted to a namespace, in
@@ -619,6 +653,7 @@ impl Store {
         inner.history_floor = rv;
         inner.history_bytes = 0;
         inner.events = broadcast::channel(FEED_CAPACITY).0;
+        self.apf_changes.send_modify(|generation| *generation += 1);
         drop(inner);
         self.committed.notify_waiters();
     }
@@ -712,6 +747,10 @@ impl Store {
         let json: Arc<[u8]> = serde_json::to_vec(&stored).unwrap_or_default().into();
         if event != EventType::Deleted {
             inner.objects.insert(key.clone(), Stored { rv, json: json.clone() });
+        }
+
+        if key.group == super::apf::GROUP {
+            self.apf_changes.send_modify(|generation| *generation += 1);
         }
 
         let object_count = inner.objects.len();

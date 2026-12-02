@@ -36,6 +36,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use super::admission;
 use super::agent::AgentHub;
+use super::apf;
 use super::defaults;
 use super::discovery;
 use super::join;
@@ -53,6 +54,7 @@ use super::tls;
 pub(crate) type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a list continue token stays valid (etcd's default compaction
 /// interval in the API server).
 const CONTINUE_TTL_SECS: i64 = 300;
@@ -201,6 +203,7 @@ pub struct ApiState {
     pub(crate) image_loader: std::sync::OnceLock<ImageLoader>,
     /// kube-apiserver's request counters, also served at `/metrics`.
     request_metrics: super::metrics::RequestMetrics,
+    apf: apf::Apf,
     /// Parsed CRDs by name. Every custom resource read, write and watch
     /// event needs its CRD and schema, and some are megabytes when parsed
     /// (Argo CD's Application): share one copy per CRD resourceVersion.
@@ -278,6 +281,7 @@ impl ApiState {
             pod_port: std::sync::atomic::AtomicU16::new(0),
             image_loader: std::sync::OnceLock::new(),
             request_metrics: Default::default(),
+            apf: Default::default(),
             crd_cache: Default::default(),
             obs: std::sync::OnceLock::new(),
             authz: Default::default(),
@@ -390,6 +394,9 @@ impl ApiState {
         }
         for (plural, ns, obj) in super::rbac::bootstrap_namespaced() {
             self.ensure(&self.builtin(super::rbac::GROUP, plural), Some(ns), obj)?;
+        }
+        for (plural, obj) in apf::bootstrap_objects() {
+            self.ensure(&self.builtin(apf::GROUP, plural), None, obj)?;
         }
         super::rbac::reconcile_aggregation(self);
         Ok(())
@@ -974,6 +981,7 @@ pub async fn serve_listener(state: Arc<ApiState>, listener: TcpListener) -> Resu
 }
 
 async fn serve_listener_filtered(state: Arc<ApiState>, listener: TcpListener, loopback_only: bool) -> Result<()> {
+    state.apf.follow(&state.store);
     loop {
         let (stream, peer) = listener.accept().await?;
         if loopback_only && !peer.ip().is_loopback() {
@@ -1099,6 +1107,8 @@ pub(crate) struct Req {
     path: String,
     query: HashMap<String, String>,
     raw_query: String,
+    watching: bool,
+    deadline: Option<tokio::time::Instant>,
     accept: String,
     content_type: String,
     body: Bytes,
@@ -1117,9 +1127,8 @@ impl Req {
     pub(crate) fn query_all(&self, key: &str) -> Vec<String> {
         self.raw_query
             .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .filter(|(k, _)| percent_decode(k) == key)
-            .map(|(_, v)| percent_decode(v))
+            .filter_map(decode_query_pair)
+            .filter_map(|(k, v)| (k == key).then_some(v))
             .collect()
     }
 
@@ -1144,6 +1153,10 @@ impl Req {
         &self.method
     }
 
+    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.deadline
+    }
+
     pub(crate) fn raw_query(&self) -> &str {
         &self.raw_query
     }
@@ -1166,6 +1179,8 @@ impl Req {
             path: self.path.clone(),
             query,
             raw_query: self.raw_query.clone(),
+            watching: self.watching,
+            deadline: self.deadline,
             accept: self.accept.clone(),
             content_type: self.content_type.clone(),
             body: self.body.clone(),
@@ -1355,18 +1370,21 @@ fn bytes_response(body: Vec<u8>, content_type: &'static str) -> Response<Body> {
 
 /// Builds an OpenAPI document on the blocking pool: it takes a few
 /// milliseconds and waits for other OpenAPI requests (`openapi::render`).
-async fn openapi_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(f).await.expect("OpenAPI document")
+async fn openapi_blocking<T: Send + 'static>(seat: Option<apf::Seat>, render: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(move || {
+        let _seat = seat;
+        render()
+    }).await.expect("OpenAPI document")
 }
 
 /// A per-group-version OpenAPI v3 document. Asked for with the current hash
 /// (the URL `/openapi/v3` lists), it never changes, so clients may cache it
 /// (kubectl's disk cache does), as the API server allows.
-async fn openapi_v3_response(state: &Arc<ApiState>, req: &Req, group: &str, version: &str) -> Result<Response<Body>, ApiError> {
+async fn openapi_v3_response(state: &Arc<ApiState>, req: &Req, group: &str, version: &str, seat: Option<apf::Seat>) -> Result<Response<Body>, ApiError> {
     let crds = state.crds();
     let hash = openapi::registry_hash(&state.registry, &crds);
     let (st, group, version) = (state.clone(), group.to_string(), version.to_string());
-    let doc = openapi_blocking(move || openapi::openapi_group_version(&st.registry, &crds, &group, &version))
+    let doc = openapi_blocking(seat, move || openapi::openapi_group_version(&st.registry, &crds, &group, &version))
         .await
         .ok_or_else(ApiError::not_found_path)?;
     let mut resp = bytes_response(doc, "application/json");
@@ -1387,17 +1405,24 @@ fn text_response(body: &'static str) -> Response<Body> {
 }
 
 fn parse_query(raw: Option<&str>) -> HashMap<String, String> {
-    raw.unwrap_or_default()
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (percent_decode(k), percent_decode(v))
-        })
-        .collect()
+    let mut query = HashMap::new();
+    for (k, v) in raw.unwrap_or_default().split('&').filter_map(decode_query_pair) {
+        query.entry(k).or_insert(v);
+    }
+    query
 }
 
-fn percent_decode(s: &str) -> String {
+fn decode_query_pair(pair: &str) -> Option<(String, String)> {
+    // Go's URL.Query discards malformed pairs independently, including
+    // unescaped semicolons. The proxy forwards this same query verbatim.
+    if pair.is_empty() || pair.contains(';') {
+        return None;
+    }
+    let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+    Some((percent_decode(key)?, percent_decode(value)?))
+}
+
+fn percent_decode(s: &str) -> Option<String> {
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1405,18 +1430,17 @@ fn percent_decode(s: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < bytes.len() => match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                (Some(hi), Some(lo)) => {
-                    out.push(hi << 4 | lo);
-                    i += 2;
-                }
-                _ => out.push(b'%'),
-            },
+            b'%' => {
+                let hi = hex(*bytes.get(i + 1)?)?;
+                let lo = hex(*bytes.get(i + 2)?)?;
+                out.push(hi << 4 | lo);
+                i += 2;
+            }
             b => out.push(b),
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::authn::Conn) -> Response<Body> {
@@ -1425,18 +1449,31 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         return super::ha::serve(&state, req).await;
     }
     let query = parse_query(req.uri().query());
-    if let Some(backend) = &state.etcd {
-        let path = req.uri().path();
+    let (method, path, headers) = (req.method(), req.uri().path(), req.headers());
+    let attrs = super::rbac::attributes_of(method.as_str(), path, &query);
+    let watching = attrs.verb == "watch";
+    let streaming = matches!(attrs.subresource.as_str(), "log" | "exec" | "attach" | "portforward" | "proxy");
+    let deadline = if watching || streaming {
+        None
+    } else {
+        match ordinary_request_deadline(started, query.get("timeout").map(String::as_str)) {
+            Ok(deadline) => Some(deadline),
+            Err(error) => return error.into_response(),
+        }
+    };
+    let access = async {
         // Authentication and authorization look up persisted RBAC objects,
         // so they need the same current view as the ensuing handler.
-        if !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations") {
+        if let Some(backend) = &state.etcd
+            && !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations")
+        {
             let minimum = query.get("resourceVersion").and_then(|rv| rv.parse().ok());
-            if let Err(error) = backend.barrier(minimum).await {
-                return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", error.to_string()).into_response();
-            }
+            backend.barrier(minimum).await.map_err(|error|
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", error.to_string()))?;
         }
-    }
-    let user = match super::authn::check(&state, req.method(), req.uri().path(), &query, req.headers(), conn).await {
+        super::authn::check(&state, method, path, &query, headers, conn).await
+    };
+    let user = match before_deadline(deadline, access).await {
         Ok(user) => user,
         Err(e) => {
             if state.log_requests {
@@ -1479,11 +1516,37 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
             .unwrap_or_default()
             .to_string()
     };
-    let body = match Limited::new(body, MAX_BODY_BYTES).collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => {
-            return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "RequestEntityTooLarge", "request body too large")
-                .into_response();
+    // Queue before collecting the body. A queued write retains its request
+    // head, not up to MAX_BODY_BYTES of decoded application data.
+    let apf = if super::authn::is_agent_rpc(&parts.method, &path) || path == "/cacerts" || (streaming && !watching) {
+        None
+    } else {
+        let received = tokio::time::Instant::from_std(started);
+        let wait_until = received + deadline.map_or(apf::WAIT_LIMIT, |deadline| (deadline - received) / 4);
+        let admission = state.apf.admit(&state.store, user.as_ref(), &attrs, Some(wait_until));
+        Some(admission.await)
+    };
+    let (classification, seat) = match apf {
+        Some((classification, Ok(seat))) => (Some(classification), seat),
+        Some((classification, Err(_))) => {
+            let mut resp = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests", "Too many requests, please try again later.").into_response();
+            classification.set_headers(resp.headers_mut());
+            resp.headers_mut().insert(hyper::header::RETRY_AFTER, HeaderValue::from_static("1"));
+            let info = super::metrics::request_info(&parts.method, &path, &query, &header(CONTENT_TYPE), upgrade.is_some());
+            let (parts, body) = resp.into_parts();
+            return Response::from_parts(parts, state.request_metrics.observe(info, 429, body));
+        }
+        None => (None, None),
+    };
+    let body_deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + DEFAULT_REQUEST_TIMEOUT);
+    let body = match read_request_body(body, body_deadline).await {
+        Ok(body) => body,
+        Err(error) => {
+            let mut resp = error.into_response();
+            if let Some(classification) = classification {
+                classification.set_headers(resp.headers_mut());
+            }
+            return resp;
         }
     };
     let req = Req {
@@ -1491,6 +1554,8 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         path: path.clone(),
         query,
         raw_query: parts.uri.query().unwrap_or_default().to_string(),
+        watching,
+        deadline,
         accept: header(ACCEPT),
         content_type: header(CONTENT_TYPE),
         body,
@@ -1498,10 +1563,14 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         upgrade: std::sync::Mutex::new(upgrade),
         user,
     };
-    if let Some(resp) = crate::obs::api::route(&state, &req.method, &path, &req.raw_query, &req.body, &req.content_type).await {
-        return resp;
-    }
-    let mut resp = match route(&state, &path, &req).await {
+    let mut seat = seat;
+    let routed = async {
+        if let Some(resp) = crate::obs::api::route_with_seat(&state, &req.method, &path, &req.raw_query, &req.body, &req.content_type, &mut seat).await {
+            return Ok(resp);
+        }
+        route(&state, &path, &req, seat).await
+    };
+    let mut resp = match before_deadline(deadline, routed).await {
         Ok(resp) => resp,
         Err(error) => error.into_response(),
     };
@@ -1518,9 +1587,11 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
             }
         }
     }
+    if let Some(classification) = classification {
+        classification.set_headers(resp.headers_mut());
+    }
     let code = resp.status().as_u16();
-    let watch = path.contains("/watch/") || matches!(req.q("watch"), Some("true" | "1"));
-    if !watch && !path.starts_with("/apis/agent.litek8s.dev/") && path != "/metrics" {
+    if !watching && !path.starts_with("/apis/agent.litek8s.dev/") && path != "/metrics" {
         state.metrics.observe(Metrics::verb(&parts.method, false, request_names_object(&path)), started.elapsed());
     }
     if state.log_requests {
@@ -1537,6 +1608,50 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
     let info = super::metrics::request_info(&req.method, &path, &req.query, &req.content_type, parts.headers.contains_key(hyper::header::UPGRADE));
     let (resp_parts, body) = resp.into_parts();
     Response::from_parts(resp_parts, state.request_metrics.observe(info, code, body))
+}
+
+async fn before_deadline<T>(deadline: Option<tokio::time::Instant>, task: impl std::future::Future<Output = Result<T, ApiError>>) -> Result<T, ApiError> {
+    if let Some(deadline) = deadline {
+        if deadline <= tokio::time::Instant::now() {
+            return Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "request deadline expired"));
+        }
+        tokio::time::timeout_at(deadline, task).await.map_err(|_| {
+            ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "request deadline expired")
+        })?
+    } else {
+        task.await
+    }
+}
+
+fn ordinary_request_deadline(started: Instant, timeout: Option<&str>) -> Result<tokio::time::Instant, ApiError> {
+    let limit = match timeout.filter(|timeout| !timeout.is_empty()) {
+        Some(timeout) => {
+            let nanos = super::cel::eval::parse_go_duration(timeout)
+                .map_err(|error| ApiError::bad_request(format!("invalid timeout: {error}")))?;
+            if nanos > 0 {
+                DEFAULT_REQUEST_TIMEOUT.min(Duration::from_nanos(nanos as u64))
+            } else {
+                DEFAULT_REQUEST_TIMEOUT
+            }
+        }
+        None => DEFAULT_REQUEST_TIMEOUT,
+    };
+    Ok(tokio::time::Instant::from_std(started) + limit)
+}
+
+async fn read_request_body<B>(body: B, deadline: tokio::time::Instant) -> Result<Bytes, ApiError>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    if body.is_end_stream() {
+        return Ok(Bytes::new());
+    }
+    match tokio::time::timeout_at(deadline, Limited::new(body, MAX_BODY_BYTES).collect()).await {
+        Ok(Ok(body)) => Ok(body.to_bytes()),
+        Ok(Err(_)) => Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "RequestEntityTooLarge", "request body too large")),
+        Err(_) => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "timed out reading the request body")),
+    }
 }
 
 /// Whether a resource path names one object (`get`) rather than a
@@ -1746,7 +1861,7 @@ async fn ha_route(state: &Arc<ApiState>, cluster: &super::ha::Cluster, path: &st
     Ok(None)
 }
 
-async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<Body>, ApiError> {
+async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Option<apf::Seat>) -> Result<Response<Body>, ApiError> {
     if let Some(cluster) = state.ha() {
         if let Some(resp) = ha_route(state, &cluster, path, req).await? {
             return Ok(resp);
@@ -1806,17 +1921,17 @@ async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<
             }
         }
         ["openapi", "v3"] if get => Ok(json_response(StatusCode::OK, &openapi::openapi_root(&state.registry, &state.crds()))),
-        ["openapi", "v3", "api", version] if get => openapi_v3_response(state, req, "", version).await,
-        ["openapi", "v3", "apis", group, version] if get => openapi_v3_response(state, req, group, version).await,
+        ["openapi", "v3", "api", version] if get => openapi_v3_response(state, req, "", version, seat).await,
+        ["openapi", "v3", "apis", group, version] if get => openapi_v3_response(state, req, group, version, seat).await,
         // client-go's OpenAPISchema() (kubectl, Argo CD) asks for the gnostic
         // protobuf form.
         ["openapi", "v2"] if get && req.accept.contains("protobuf") => {
             let crds = state.crds();
-            Ok(bytes_response(openapi_blocking(move || openapi::openapi_v2_protobuf(&crds)).await, openapi::PROTOBUF_TYPE))
+            Ok(bytes_response(openapi_blocking(seat, move || openapi::openapi_v2_protobuf(&crds)).await, openapi::PROTOBUF_TYPE))
         }
         ["openapi", "v2"] if get => {
             let crds = state.crds();
-            Ok(bytes_response(openapi_blocking(move || openapi::openapi_v2(&crds)).await, "application/json"))
+            Ok(bytes_response(openapi_blocking(seat, move || openapi::openapi_v2(&crds)).await, "application/json"))
         }
         ["apis", "agent.litek8s.dev", "v1", "connect"] if get => agent_connect(state, req),
         ["apis", "agent.litek8s.dev", "v1", "join"] if req.method == Method::POST => {
@@ -1840,8 +1955,8 @@ async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<
         }
         [".well-known", "openid-configuration"] if get => Ok(json_response(StatusCode::OK, &super::sa_token::openid_configuration())),
         ["openid", "v1", "jwks"] if get => Ok(json_response_typed(StatusCode::OK, &state.openid_jwks(), "application/jwk-set+json")),
-        ["api", "v1", rest @ ..] => resource_request(state, req, "", "v1", rest).await,
-        ["apis", group, version, rest @ ..] => resource_request(state, req, group, version, rest).await,
+        ["api", "v1", rest @ ..] => resource_request(state, req, "", "v1", rest, seat).await,
+        ["apis", group, version, rest @ ..] => resource_request(state, req, group, version, rest, seat).await,
         _ => Err(ApiError::not_found_path()),
     }
 }
@@ -1927,19 +2042,38 @@ async fn resource_request(
     group: &str,
     version: &str,
     rest: &[&str],
+    seat: Option<apf::Seat>,
 ) -> Result<Response<Body>, ApiError> {
     // A group version an APIService delegates to an extension API server.
     if let Some(api) = super::aggregator::service_for(state, group, version) {
-        return super::aggregator::proxy(state, &api, &req.path, req).await;
+        let seat = if req.watching {
+            drop(seat);
+            None
+        } else {
+            seat
+        };
+        return super::aggregator::proxy(state, &api, &req.path, req, seat).await;
     }
     if group == crate::obs::resource_metrics::GROUP && version == crate::obs::resource_metrics::VERSION {
         return state.resource_metrics(req, rest);
     }
     // Legacy `/api/v1/watch/...` form.
-    let (legacy_watch, rest) = match rest {
-        ["watch", tail @ ..] => (true, tail),
-        other => (false, other),
-    };
+    if let ["watch", tail @ ..] = rest {
+        if req.method != Method::GET {
+            return Err(ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "legacy watch URLs require GET"));
+        }
+        let target = resolve_target(state, group, version, tail)?;
+        if target.sub.is_some() || !target.rt.verbs().contains(&"watch") {
+            return Err(ApiError::not_found_path());
+        }
+        let ns = target.namespace.as_deref();
+        if let Some(name) = target.name {
+            let mut query = req.query.clone();
+            query.insert("fieldSelector".into(), format!("metadata.name={name}"));
+            return state.watch(&target.rt, ns, &req.clone_with_query(query), seat).await;
+        }
+        return state.watch(&target.rt, ns, req, seat).await;
+    }
     if group.is_empty() {
         // `.../pods/<name>[:port]/proxy/<path>`: the rest of the URL is the
         // path on the pod, trailing slash included.
@@ -1978,16 +2112,11 @@ async fn resource_request(
     let rt = &target.rt;
     match (&req.method, target.name.as_deref(), target.sub.as_deref()) {
         (&Method::GET, None, None) => {
-            if legacy_watch || matches!(req.q("watch"), Some("true" | "1")) {
-                state.watch(rt, ns, req)
+            if req.watching {
+                state.watch(rt, ns, req, seat).await
             } else {
                 state.list(rt, ns, req).await
             }
-        }
-        (&Method::GET, Some(name), None) if legacy_watch => {
-            let mut query = req.query.clone();
-            query.insert("fieldSelector".into(), format!("metadata.name={name}"));
-            state.watch(rt, ns, &req.clone_with_query(query))
         }
         (&Method::POST, None, None) if is_review(rt) => state.review(rt, ns, req).await,
         (&Method::GET, Some(name), Some("log")) if is_pods(rt) => {
@@ -2239,7 +2368,7 @@ impl ApiState {
         };
         let historical = self.etcd.as_ref().zip(exact);
         if historical.is_none() && !rt.custom && !versioned_builtin(rt) && !req.wants_table() && !req.wants_partial() {
-            return self.list_stored(rt, ns, req, &labels, &fields, continuation);
+            return self.list_stored(rt, ns, req, &labels, &fields, continuation).await;
         }
         let (items, rv) = if let Some((backend, rv)) = historical {
             let namespace = if rt.namespaced { ns } else { Some("") };
@@ -2288,7 +2417,7 @@ impl ApiState {
     /// object as compact JSON, so the items are copied into the response
     /// without being parsed and serialized again. Only selectors parse, and
     /// a label selector alone only `metadata.labels`.
-    fn list_stored(&self, rt: &ResourceType, ns: Option<&str>, req: &Req, labels: &LabelSelector, fields: &FieldSelector, continuation: Option<ListContinuation>) -> Result<Response<Body>, ApiError> {
+    async fn list_stored(&self, rt: &ResourceType, ns: Option<&str>, req: &Req, labels: &LabelSelector, fields: &FieldSelector, continuation: Option<ListContinuation>) -> Result<Response<Body>, ApiError> {
         let (mut items, rv) = match fields.exact_name() {
             Some(name) if ns.is_some() || !rt.namespaced => {
                 let key = key_for(rt, ns, name);
@@ -2298,7 +2427,19 @@ impl ApiState {
             _ => self.store.list_raw(&rt.group, &rt.plural, if rt.namespaced { ns } else { None }),
         };
         if !labels.is_empty() || !fields.is_empty() {
-            items.retain(|(_, json)| stored_selected(json, labels, fields));
+            let mut selected = Vec::new();
+            let mut work = 0;
+            for item in items {
+                work += item.1.len();
+                if stored_selected(&item.1, labels, fields) {
+                    selected.push(item);
+                }
+                if work >= 256 * 1024 {
+                    tokio::task::yield_now().await;
+                    work = 0;
+                }
+            }
+            items = selected;
         }
         let mut list_rv = rv;
         let (cont, remaining) = paginate(&mut items, |(k, _)| (&k.namespace, &k.name), req, continuation, &mut list_rv);
@@ -2313,11 +2454,17 @@ impl ApiState {
         out.extend_from_slice(br#"{"apiVersion":"#);
         serde_json::to_writer(&mut out, &rt.api_version()).unwrap_or_default();
         out.extend_from_slice(br#","items":["#);
+        let mut work = 0;
         for (i, (_, json)) in items.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
             out.extend_from_slice(json);
+            work += json.len();
+            if work >= 256 * 1024 {
+                tokio::task::yield_now().await;
+                work = 0;
+            }
         }
         out.extend_from_slice(br#"],"kind":"#);
         serde_json::to_writer(&mut out, &rt.list_kind()).unwrap_or_default();
@@ -2343,7 +2490,7 @@ impl ApiState {
             ["namespaces", ns, "pods", name] => (Some(*ns), "pods", Some(*name)),
             _ => return Err(ApiError::not_found_path()),
         };
-        if req.method != Method::GET || matches!(req.q("watch"), Some("true" | "1")) {
+        if req.method != Method::GET || req.watching {
             return Err(ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "the server does not allow this method on the requested resource"));
         }
         let labels = LabelSelector::parse(req.q("labelSelector").unwrap_or_default()).map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -4038,6 +4185,7 @@ impl ApiState {
             }
             ("", "Service") => self.default_service(obj, old),
             ("autoscaling", "HorizontalPodAutoscaler") => super::controllers::hpa::api::defaults(obj),
+            (apf::GROUP, kind) => apf::default_kind(kind, obj),
             (super::certificates::GROUP, "PodCertificateRequest") if old.is_none() => super::certificates::default_pcr(obj),
             ("", "Node") => {
                 // The API server stamps when a NoExecute taint was added.
@@ -4439,7 +4587,15 @@ impl ApiState {
     // -----------------------------------------------------------------------
     // Watch
 
-    fn watch(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
+    async fn watch(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, req: &Req, seat: Option<apf::Seat>) -> Result<Response<Body>, ApiError> {
+        let timeout = req.q("timeoutSeconds")
+            .and_then(|t| t.parse::<u64>().ok())
+            .filter(|&seconds| seconds != 0)
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_WATCH_TIMEOUT);
+        let deadline = tokio::time::Instant::now().checked_add(timeout)
+            .ok_or_else(|| ApiError::bad_request("timeoutSeconds is out of range"))?;
+        let initialization_timeout = || ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "timed out initializing the watch");
         let labels = LabelSelector::parse(req.q("labelSelector").unwrap_or_default())
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let fields = FieldSelector::parse(req.q("fieldSelector").unwrap_or_default())
@@ -4495,13 +4651,6 @@ impl ApiState {
             }
         };
         let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-        if selective && !resumed {
-            let (items, _) = self.store.list(&rt.group, &rt.plural, filter_ns.as_deref());
-            for o in items.iter().filter(|o| labels.matches(o) && fields.matches(o)) {
-                seen.insert(item_cursor(o), true);
-            }
-        }
-
         let wanted = {
             let (group, plural, filter_ns) = (rt.group.clone(), rt.plural.clone(), filter_ns.clone());
             move |k: &ObjectKey| k.group == group && k.resource == plural && filter_ns.as_ref().is_none_or(|ns| &k.namespace == ns)
@@ -4528,10 +4677,25 @@ impl ApiState {
                 // Subscribe before listing so nothing falls in between; events
                 // already covered by the list are skipped by rv below.
                 let sub = self.store.subscribe(None).map_err(|e| ApiError::from_store(e, rt, ""))?;
-                let (items, list_rv) = self.store.list(&rt.group, &rt.plural, filter_ns.as_deref());
-                // Custom resources are converted (then selected) in the task.
-                for obj in items.into_iter().filter(|o| rt.custom || (labels.matches(o) && fields.matches(o))) {
-                    initial.push_back(json!({"type": "ADDED", "object": obj}));
+                let (items, list_rv) = self.store.list_raw(&rt.group, &rt.plural, filter_ns.as_deref());
+                // Parse large snapshots cooperatively so controller writes
+                // and agent heartbeats can run on the same runtime.
+                for (i, (_, raw)) in items.into_iter().enumerate() {
+                    if i % 128 == 0 {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(initialization_timeout());
+                        }
+                        if i > 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    let Ok(obj) = serde_json::from_slice(&raw) else { continue };
+                    if rt.custom || (labels.matches(&obj) && fields.matches(&obj)) {
+                        if selective && !rt.custom {
+                            seen.insert(item_cursor(&obj), true);
+                        }
+                        initial.push_back(json!({"type": "ADDED", "object": obj}));
+                    }
                 }
                 if send_initial {
                     initial.push_back(json!({"type": "BOOKMARK", "object": {
@@ -4543,11 +4707,9 @@ impl ApiState {
             }
         };
 
-        let timeout = req
-            .q("timeoutSeconds")
-            .and_then(|t| t.parse::<u64>().ok())
-            .map(Duration::from_secs)
-            .unwrap_or(DEFAULT_WATCH_TIMEOUT);
+        if tokio::time::Instant::now() >= deadline {
+            return Err(initialization_timeout());
+        }
         let bookmarks = req.q("allowWatchBookmarks") == Some("true");
         let as_table = req.wants_table();
         let as_partial = req.wants_partial();
@@ -4574,25 +4736,6 @@ impl ApiState {
                     WatchEvent { rv, key, event, object }
                 }
             };
-            let mut initial = initial;
-            if rt.custom {
-                let mut kept = VecDeque::new();
-                for mut ev in initial {
-                    if ev["type"] == "ADDED" {
-                        let obj = ev["object"].take();
-                        let obj = state.served_as(&rt, vec![obj.clone()]).await.map(|mut v| v.remove(0)).unwrap_or(obj);
-                        if !(sel_labels.matches(&obj) && sel_fields.matches(&obj)) {
-                            continue;
-                        }
-                        if selective {
-                            seen.insert(item_cursor(&obj), true);
-                        }
-                        ev["object"] = obj;
-                    }
-                    kept.push_back(ev);
-                }
-                initial = kept;
-            }
             let encode = |mut event: Value| -> Bytes {
                 if versioned_builtin(&rt) && event["type"] != "ERROR" && event["type"] != "BOOKMARK" {
                     event["object"] = serve_builtin(&rt, event["object"].take());
@@ -4610,40 +4753,74 @@ impl ApiState {
                 line.push(b'\n');
                 Bytes::from(line)
             };
-            for event in initial {
-                if tx.send(encode(event)).await.is_err() {
-                    return;
+            // APF counts a watch until the initial snapshot or replay is
+            // enqueued. The live stream does not occupy a seat.
+            let initialized = async {
+                let mut initial = initial;
+                if rt.custom {
+                    let mut kept = VecDeque::new();
+                    for (i, mut ev) in initial.into_iter().enumerate() {
+                        if i > 0 && i % 128 == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                        if ev["type"] == "ADDED" {
+                            let obj = ev["object"].take();
+                            let obj = state.served_as(&rt, vec![obj.clone()]).await.map(|mut v| v.remove(0)).unwrap_or(obj);
+                            if !(sel_labels.matches(&obj) && sel_fields.matches(&obj)) {
+                                continue;
+                            }
+                            if selective {
+                                seen.insert(item_cursor(&obj), true);
+                            }
+                            ev["object"] = obj;
+                        }
+                        kept.push_back(ev);
+                    }
+                    initial = kept;
                 }
-            }
-            let mut last_rv = floor;
-            let super::store::Subscription { backlog, live } = subscription;
-            for e in &backlog {
-                last_rv = last_rv.max(e.rv);
-                if e.rv > floor {
-                    let converted;
-                    let e = if rt.custom && e.key.resource == rt.plural && e.key.group == rt.group {
-                        converted = view(e).await;
-                        &converted
-                    } else {
-                        e
-                    };
-                    if let Some(kind) = classify(e, &mut seen) {
-                        let event = json!({"type": kind, "object": e.object});
-                        if tx.send(encode(event)).await.is_err() {
-                            return;
+                for event in initial {
+                    if tx.send(encode(event)).await.is_err() {
+                        return None;
+                    }
+                }
+                let mut last_rv = floor;
+                let super::store::Subscription { backlog, live } = subscription;
+                for (i, e) in backlog.iter().enumerate() {
+                    if i > 0 && i % 128 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    last_rv = last_rv.max(e.rv);
+                    if e.rv > floor {
+                        let converted;
+                        let e = if rt.custom && e.key.resource == rt.plural && e.key.group == rt.group {
+                            converted = view(e).await;
+                            &converted
+                        } else {
+                            e
+                        };
+                        if let Some(kind) = classify(e, &mut seen) {
+                            let event = json!({"type": kind, "object": e.object});
+                            if tx.send(encode(event)).await.is_err() {
+                                return None;
+                            }
                         }
                     }
                 }
-            }
-            // Not kept for the life of the watch.
-            drop(backlog);
-            let mut live = live;
-            let deadline = tokio::time::Instant::now() + timeout;
+                Some((last_rv, live))
+            };
+            let result = tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep_until(deadline) => return,
+                result = initialized => result,
+            };
+            let Some((mut last_rv, mut live)) = result else { return };
+            drop(seat);
             let mut tick = tokio::time::interval(Duration::from_secs(if bookmarks { 30 } else { 5 }));
             tick.tick().await;
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => return,
+                    _ = tx.closed() => return,
                     _ = tick.tick() => {
                         if tx.is_closed() {
                             return;
@@ -5068,6 +5245,7 @@ impl ApiState {
         let mut out = String::new();
         self.metrics.render(&mut out);
         out.push_str(&self.request_metrics.render());
+        self.apf.render(&mut out);
         if self.integrations().enable_rollout_policy {
             super::controllers::rollout::render_metrics(self, &mut out);
         }
@@ -5287,6 +5465,52 @@ fn scale_of(obj: &Value) -> Value {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn apf_openapi_render_keeps_its_seat_when_the_caller_cancels() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let apf = apf::Apf::default();
+        let attrs = super::super::rbac::Attributes::non_resource("get", "/openapi/v2");
+        let seat = apf.admit(api.store(), None, &attrs, None).await.1.unwrap().unwrap();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let caller = tokio::spawn(openapi_blocking(Some(seat), move || {
+            let _ = started.send(());
+            let _ = hold.blocking_recv();
+        }));
+        let executing = || {
+            let mut metrics = String::new();
+            apf.render(&mut metrics);
+            metrics.lines().any(|line| line.starts_with("litek8s_apf_executing_requests{") && line.ends_with(" 1"))
+        };
+        tokio::time::timeout(Duration::from_secs(2), running).await??;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(executing());
+        let _ = release.send(());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while executing() {
+                tokio::task::yield_now().await;
+            }
+        }).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apf_body_read_is_bounded_by_its_deadline() {
+        let stalled = StreamBody::new(futures_util::stream::pending::<Result<Frame<Bytes>, Infallible>>());
+        let received = Instant::now() - Duration::from_secs(5);
+        let deadline = ordinary_request_deadline(received, Some("3s")).unwrap();
+        assert_eq!(deadline.into_std(), received + Duration::from_secs(3));
+        let access = std::future::pending::<Result<(), ApiError>>();
+        assert_eq!(before_deadline(Some(deadline), access).await.unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
+        let result = read_request_body(stalled, deadline).await;
+        assert_eq!(result.unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
+        let regular = Full::new(Bytes::from_static(b"{}"));
+        let deadline = ordinary_request_deadline(Instant::now(), Some("1s")).unwrap();
+        assert_eq!(read_request_body(regular, deadline).await.unwrap(), "{}");
+        assert!(ordinary_request_deadline(received, Some("invalid")).is_err());
+    }
+
     #[test]
     fn stale_namespace_delete_leaves_its_contents_intact() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
@@ -5319,6 +5543,11 @@ mod tests {
         assert_eq!(q["labelSelector"], "app=web,tier in (a)");
         assert_eq!(q["watch"], "true");
         assert_eq!(q["x"], "");
+        assert_eq!(parse_query(Some("watch=True&watch=false"))["watch"], "True");
+        let q = parse_query(Some("watch=%xy&watch=false&timeout=5ms;bad&ok=%3B&err=%"));
+        assert_eq!(q["watch"], "false");
+        assert_eq!(q["ok"], ";");
+        assert!(!q.contains_key("timeout") && !q.contains_key("err"));
     }
 
     #[tokio::test]

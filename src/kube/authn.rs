@@ -90,7 +90,7 @@ pub fn is_public(method: &Method, path: &str) -> bool {
 }
 
 /// Agent RPCs authenticate at their handlers, including first-time joins.
-fn is_agent_rpc(method: &Method, path: &str) -> bool {
+pub(crate) fn is_agent_rpc(method: &Method, path: &str) -> bool {
     matches!(
         (method, path.trim_end_matches('/')),
         (&Method::GET, "/apis/agent.litek8s.dev/v1/connect") | (&Method::POST, "/apis/agent.litek8s.dev/v1/join")

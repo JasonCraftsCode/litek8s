@@ -12,6 +12,7 @@ pub mod certificates;
 pub mod controllers;
 pub(crate) mod etcd;
 pub mod crd_schema;
+pub(crate) mod apf;
 pub mod defaults;
 pub mod discovery;
 pub mod dns;

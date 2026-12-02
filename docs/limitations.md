@@ -32,6 +32,7 @@ Honest list; more in [skills/litek8s/references/differences.md](../skills/litek8
   clientAuth`). Keep the API port (and the Raft port, 6444) off untrusted
   networks anyway. Upgrading a cluster made with an earlier release, and
   fixing 401/403: [auth.md](auth.md).
+- API Priority and Fairness uses one seat per executing limited request, opportunistic seat lending and shuffle-sharded queues. See the [APF policy and compatibility notes](api-priority-and-fairness.md).
 - One person's project, weeks old: APIs, flags and on-disk formats may
   change between 0.x releases without migration.
 - Not every kubelet behavior: probe failure events say what was checked,
