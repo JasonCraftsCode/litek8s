@@ -6,6 +6,7 @@
 //! `format` checks of CRD schemas reuse these.
 
 use std::cmp::Ordering;
+use std::fmt;
 use std::net::IpAddr;
 
 // ---------------------------------------------------------------------------
@@ -158,6 +159,189 @@ fn canonical(m: i128, e: i32) -> String {
         -9 => format!("{m}n"),
         e if e > 0 => format!("{m}e{e}"),
         e => format!("{m}e{e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Semantic versions (SemVer 2.0.0, matching k8s.io/apiserver/pkg/cel/library/semverlib.go)
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prerelease {
+    Numeric(u64),
+    AlphaNum(String),
+}
+
+impl Prerelease {
+    fn cmp_id(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Prerelease::Numeric(a), Prerelease::Numeric(b)) => a.cmp(b),
+            (Prerelease::Numeric(_), Prerelease::AlphaNum(_)) => Ordering::Less,
+            (Prerelease::AlphaNum(_), Prerelease::Numeric(_)) => Ordering::Greater,
+            (Prerelease::AlphaNum(a), Prerelease::AlphaNum(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl fmt::Display for Prerelease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Prerelease::Numeric(n) => write!(f, "{n}"),
+            Prerelease::AlphaNum(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Semver {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Vec<Prerelease>,
+    pub build: Vec<String>,
+}
+
+fn parse_semver_num(s: &str) -> Result<u64, String> {
+    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(format!("invalid semantic version number {s:?}"));
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return Err(format!("leading zero in semantic version number {s:?}"));
+    }
+    s.parse::<u64>().map_err(|_| format!("semantic version number out of range: {s:?}"))
+}
+
+fn valid_semver_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+impl Semver {
+    /// Parse a strict SemVer 2.0.0 string (matching `blang/semver/v4.Parse`).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let (rest, build) = match s.split_once('+') {
+            Some((before, b)) => {
+                if b.is_empty() {
+                    return Err("build metadata must not be empty".into());
+                }
+                let mut ids = Vec::new();
+                for id in b.split('.') {
+                    if !valid_semver_ident(id) {
+                        return Err(format!("invalid build metadata identifier {id:?}"));
+                    }
+                    ids.push(id.to_string());
+                }
+                (before, ids)
+            }
+            None => (s, Vec::new()),
+        };
+
+        let (core, pre) = match rest.split_once('-') {
+            Some((before, p)) => {
+                if p.is_empty() {
+                    return Err("prerelease must not be empty".into());
+                }
+                let mut ids = Vec::new();
+                for id in p.split('.') {
+                    if !valid_semver_ident(id) {
+                        return Err(format!("invalid prerelease identifier {id:?}"));
+                    }
+                    if id.bytes().all(|c| c.is_ascii_digit()) {
+                        ids.push(Prerelease::Numeric(parse_semver_num(id)?));
+                    } else {
+                        ids.push(Prerelease::AlphaNum(id.to_string()));
+                    }
+                }
+                (before, ids)
+            }
+            None => (rest, Vec::new()),
+        };
+
+        let mut parts = core.split('.');
+        let (Some(maj), Some(min), Some(pat), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            return Err(format!("invalid semantic version {s:?}"));
+        };
+        Ok(Self {
+            major: parse_semver_num(maj)?,
+            minor: parse_semver_num(min)?,
+            patch: parse_semver_num(pat)?,
+            pre,
+            build,
+        })
+    }
+
+    /// Parse with Kubernetes CEL `normalizeAndParse`: strips one leading `v`,
+    /// trims leading zeros on core numeric parts, and pads missing minor/patch
+    /// with `0`.
+    pub fn parse_normalized(s: &str) -> Result<Self, String> {
+        let s = s.strip_prefix('v').unwrap_or(s);
+        let mut parts: Vec<String> = s
+            .splitn(3, '.')
+            .map(|p| {
+                if p.len() > 1 {
+                    let trimmed = p.trim_start_matches('0');
+                    if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_digit() {
+                        format!("0{trimmed}")
+                    } else {
+                        trimmed.to_string()
+                    }
+                } else {
+                    p.to_string()
+                }
+            })
+            .collect();
+        if parts.len() < 3 {
+            if parts.last().is_some_and(|p| p.contains('+') || p.contains('-')) {
+                return Err("short version cannot contain PreRelease/Build meta data".into());
+            }
+            while parts.len() < 3 {
+                parts.push("0".into());
+            }
+        }
+        Self::parse(&parts.join("."))
+    }
+
+    /// SemVer 2.0.0 precedence comparison (build metadata is ignored).
+    pub fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)).then_with(|| {
+            match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    for (a, b) in self.pre.iter().zip(&other.pre) {
+                        let o = a.cmp_id(b);
+                        if o != Ordering::Equal {
+                            return o;
+                        }
+                    }
+                    self.pre.len().cmp(&other.pre.len())
+                }
+            }
+        })
+    }
+}
+
+impl fmt::Display for Semver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        if !self.pre.is_empty() {
+            write!(f, "-")?;
+            for (i, id) in self.pre.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ".")?;
+                }
+                write!(f, "{id}")?;
+            }
+        }
+        if !self.build.is_empty() {
+            write!(f, "+")?;
+            for (i, id) in self.build.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ".")?;
+                }
+                write!(f, "{id}")?;
+            }
+        }
+        Ok(())
     }
 }
 

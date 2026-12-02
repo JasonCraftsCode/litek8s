@@ -15,6 +15,8 @@ pub(crate) const CLAIMS: &str = "resourceclaims";
 pub(crate) const POD_PROTECTION: &str = "resource.litek8s.dev/dra-pod-cleanup";
 pub(crate) const NAMESPACE_PROTECTION: &str = "resource.litek8s.dev/dra-namespace-cleanup";
 const CLAIM_PROTECTION: &str = "resource.kubernetes.io/delete-protection";
+const MAX_CLAIM_RESULTS: usize = 32;
+const MAX_POD_RESULTS: usize = 128;
 const MAX_SEARCH_STEPS: usize = 10_000;
 
 fn list<'a>(v: &'a Value, path: &str) -> &'a [Value] {
@@ -336,11 +338,12 @@ fn device_env(id: DeviceId<'_>, device: &Value) -> cel::Env {
                     .insert(name.into(), value);
             }
         }
-        Val::Map(
+        Val::DefaultMap(
             domains
                 .into_iter()
                 .map(|(domain, values)| (domain, Val::Map(values)))
                 .collect(),
+            Box::new(Val::Map(BTreeMap::new())),
         )
     }
     let attributes = qualified(device.pointer("/basic/attributes"), id.driver, |value| {
@@ -359,7 +362,8 @@ fn device_env(id: DeviceId<'_>, device: &Value) -> cel::Env {
                 value
                     .get("version")
                     .and_then(Value::as_str)
-                    .map(|v| Val::Str(v.into()))
+                    .and_then(|v| cel::lib::Semver::parse(v).ok())
+                    .map(Val::Semver)
             })
     });
     let capacity = qualified(device.pointer("/basic/capacity"), id.driver, |value| {
@@ -423,7 +427,9 @@ impl Claims {
     pub fn load(api: &ApiState, pod: &Value) -> Result<Self, String> {
         let (ns, _) = util::ns_name(pod);
         let mut allocated = Vec::new();
+        let mut allocated_results: usize = 0;
         let mut pending = Vec::new();
+        let mut min_pending_results: usize = 0;
         let mut seen = BTreeSet::new();
         for entry in list(pod, "/spec/resourceClaims") {
             let name =
@@ -449,6 +455,13 @@ impl Claims {
                         "ResourceClaim {name:?} has no room for additional consumers"
                     ));
                 }
+                let count = list(&claim, "/status/allocation/devices/results").len();
+                if count > MAX_CLAIM_RESULTS {
+                    return Err(format!(
+                        "ResourceClaim {name:?} exceeds {MAX_CLAIM_RESULTS} allocated DRA devices"
+                    ));
+                }
+                allocated_results = allocated_results.saturating_add(count);
                 allocated.push(claim);
                 continue;
             }
@@ -460,6 +473,7 @@ impl Claims {
             let mut config = Vec::new();
             let mut requests = Vec::new();
             let mut request_names = BTreeSet::new();
+            let mut min_claim_results: usize = 0;
             for request in list(&claim, "/spec/devices/requests") {
                 let req_name = s(request, "/name");
                 if req_name.is_empty()
@@ -483,13 +497,18 @@ impl Claims {
                         Value::Null => 1,
                         raw => match raw.as_u64() {
                             Some(0) => 1,
-                            Some(count @ 1..=32) => count as usize,
-                            _ => return Err("DRA device count must be at most 32".into()),
+                            Some(count) if count <= MAX_CLAIM_RESULTS as u64 => count as usize,
+                            _ => {
+                                return Err(format!(
+                                    "DRA device count must be at most {MAX_CLAIM_RESULTS}"
+                                ));
+                            }
                         },
                     }),
                     "All" => None,
                     _ => return Err("unsupported DRA allocation mode".into()),
                 };
+                min_claim_results = min_claim_results.saturating_add(count.unwrap_or(1));
                 config.extend(config_entries(
                     "FromClass",
                     list(&class, "/spec/config"),
@@ -501,11 +520,17 @@ impl Claims {
                     count,
                 });
             }
-            if requests.is_empty() || requests.len() > 32 {
+            if requests.is_empty() || requests.len() > MAX_CLAIM_RESULTS {
                 return Err(format!(
-                    "ResourceClaim {name:?} needs 1 to 32 device requests"
+                    "ResourceClaim {name:?} needs 1 to {MAX_CLAIM_RESULTS} device requests"
                 ));
             }
+            if min_claim_results > MAX_CLAIM_RESULTS {
+                return Err(format!(
+                    "ResourceClaim {name:?} may allocate at most {MAX_CLAIM_RESULTS} DRA devices"
+                ));
+            }
+            min_pending_results = min_pending_results.saturating_add(min_claim_results);
             config.extend(config_entries(
                 "FromClaim",
                 list(&claim, "/spec/devices/config"),
@@ -519,6 +544,11 @@ impl Claims {
         }
         if allocated.is_empty() && pending.is_empty() {
             return Err("Pod does not resolve to a ResourceClaim".into());
+        }
+        if allocated_results.saturating_add(min_pending_results) > MAX_POD_RESULTS {
+            return Err(format!(
+                "a Pod may allocate at most {MAX_POD_RESULTS} DRA devices"
+            ));
         }
         let (all_claims, slices) = if pending.is_empty() {
             (Vec::new(), Vec::new())
@@ -546,6 +576,7 @@ impl Claims {
             return Err("node does not have Dynamic Resource Allocation enabled".into());
         }
         let mut plan = self.allocated.clone();
+        let mut allocated_results: usize = 0;
         for claim in &plan {
             let selector = claim.pointer("/status/allocation/nodeSelector");
             if selector
@@ -553,6 +584,18 @@ impl Claims {
             {
                 return Err("node does not match allocated ResourceClaim topology".into());
             }
+            let count = list(claim, "/status/allocation/devices/results").len();
+            if count > MAX_CLAIM_RESULTS {
+                return Err(format!(
+                    "a ResourceClaim may allocate at most {MAX_CLAIM_RESULTS} DRA devices"
+                ));
+            }
+            allocated_results = allocated_results.saturating_add(count);
+        }
+        if allocated_results > MAX_POD_RESULTS {
+            return Err(format!(
+                "a Pod may allocate at most {MAX_POD_RESULTS} DRA devices"
+            ));
         }
         if self.pending.is_empty() {
             return Ok(plan);
@@ -568,7 +611,9 @@ impl Claims {
             })
             .collect();
         let mut candidates = Vec::new();
+        let mut total_results = allocated_results;
         for claim in &self.pending {
+            let mut claim_results: usize = 0;
             for request in &claim.requests {
                 let mut matches = Vec::new();
                 for (&id, device) in &inventory {
@@ -592,14 +637,23 @@ impl Claims {
                     }
                 }
                 let count = request.count.unwrap_or(matches.len());
-                if count == 0 || count > 32 || matches.len() < count {
+                if count == 0 || matches.len() < count {
                     return Err("insufficient Dynamic Resource Allocation devices".into());
+                }
+                claim_results = claim_results.saturating_add(count);
+                if claim_results > MAX_CLAIM_RESULTS {
+                    return Err(format!(
+                        "a ResourceClaim may allocate at most {MAX_CLAIM_RESULTS} DRA devices"
+                    ));
                 }
                 candidates.push((matches, count));
             }
-        }
-        if candidates.iter().map(|(_, count)| count).sum::<usize>() > 128 {
-            return Err("a Pod may allocate at most 128 DRA devices".into());
+            total_results = total_results.saturating_add(claim_results);
+            if total_results > MAX_POD_RESULTS {
+                return Err(format!(
+                    "a Pod may allocate at most {MAX_POD_RESULTS} DRA devices"
+                ));
+            }
         }
         let mut selected = vec![Vec::new(); candidates.len()];
         let mut remaining = MAX_SEARCH_STEPS;
@@ -1076,5 +1130,197 @@ mod tests {
         ));
         assert_eq!(selected[0][0].device, "b");
         assert_eq!(selected[1][0].device, "a");
+    }
+
+    fn message(api: &ApiState, name: &str) -> String {
+        let pod = api.get_object("", "pods", "default", name).unwrap();
+        util::condition(&pod, "PodScheduled")
+            .map(|condition| s(condition, "/message").to_string())
+            .unwrap_or_default()
+    }
+
+    fn slice_with(name: &str, devices: Vec<Value>) -> Value {
+        json!({
+            "metadata": {"name": name},
+            "spec": {"nodeName": "node-b", "driver": "gpu.example.com",
+                "pool": {"name": "node-b", "generation": 1, "resourceSliceCount": 1},
+                "devices": devices},
+        })
+    }
+
+    fn device(name: &str, basic: Value) -> Value {
+        json!({"name": name, "basic": basic})
+    }
+
+    fn claim(api: &ApiState, name: &str, spec: Value) -> Value {
+        create(api, GROUP, CLAIMS, Some("default"), json!({"metadata": {"name": name}, "spec": spec}))
+    }
+
+    fn pod_for(api: &ApiState, name: &str, claims: &[&str]) -> Value {
+        let entries: Vec<_> = claims.iter().map(|claim| json!({"name": claim, "resourceClaimName": claim})).collect();
+        let uses: Vec<_> = claims.iter().map(|claim| json!({"name": claim})).collect();
+        create(
+            api,
+            "",
+            "pods",
+            Some("default"),
+            json!({
+                "metadata": {"name": name},
+                "spec": {"containers": [{"name": "test", "image": "busybox", "resources": {"claims": uses}}],
+                    "resourceClaims": entries},
+            }),
+        )
+    }
+
+    fn allocated_claim(api: &ApiState, name: &str, count: usize) {
+        let mut claim = claim(api, name, claim_spec());
+        let results: Vec<_> = (0..count)
+            .map(|index| json!({"driver": "gpu.example.com", "pool": "node-b", "device": format!("{name}-{index}"), "request": "gpu"}))
+            .collect();
+        claim["status"]["allocation"] = json!({
+            "devices": {"results": results},
+            "nodeSelector": {"nodeSelectorTerms": [{"matchFields": [{
+                "key": "metadata.name", "operator": "In", "values": ["node-b"],
+            }]}]},
+        });
+        api.update_status(GROUP, CLAIMS, claim).unwrap();
+    }
+
+    #[test]
+    fn dra_version_selector_uses_typed_semver() {
+        let api = api(None);
+        setup(&api);
+        create(
+            &api,
+            GROUP,
+            "resourceslices",
+            None,
+            slice_with(
+                "gpus",
+                vec![
+                    device("old", json!({"attributes": {"driverVersion": {"version": "1.9.0"}}})),
+                    device("new", json!({"attributes": {"driverVersion": {"version": "1.10.0"}}})),
+                ],
+            ),
+        );
+        claim(
+            &api,
+            "gpu",
+            json!({"devices": {"requests": [{
+                "name": "gpu", "deviceClassName": "gpu.example.com",
+                "selectors": [{"cel": {"expression": "device.attributes['gpu.example.com'].driverVersion.isGreaterThan(semver('1.9.0'))"}}],
+            }]}}),
+        );
+        pod_for(&api, "consumer", &["gpu"]);
+        let bound = schedule(&api, "consumer");
+        assert_eq!(bound["spec"]["nodeName"], "node-b");
+        let allocated = api.get_object(GROUP, CLAIMS, "default", "gpu").unwrap();
+        assert_eq!(allocated["status"]["allocation"]["devices"]["results"][0]["device"], "new");
+    }
+
+    #[test]
+    fn dra_missing_attribute_domain_skips_only_that_device() {
+        let api = api(None);
+        setup(&api);
+        create(
+            &api,
+            GROUP,
+            "resourceslices",
+            None,
+            slice_with(
+                "gpus",
+                vec![
+                    device("plain", json!({})),
+                    device("other", json!({"attributes": {"other.example.com/model": {"string": "other"}}})),
+                    device("gpu", json!({"attributes": {"model": {"string": "A100"}}})),
+                ],
+            ),
+        );
+        claim(
+            &api,
+            "gpu",
+            json!({"devices": {"requests": [{
+                "name": "gpu", "deviceClassName": "gpu.example.com",
+                "selectors": [{"cel": {"expression": "has(device.attributes['gpu.example.com'].model) && device.attributes['gpu.example.com'].model == 'A100'"}}],
+            }]}}),
+        );
+        pod_for(&api, "consumer", &["gpu"]);
+        let bound = schedule(&api, "consumer");
+        assert_eq!(bound["spec"]["nodeName"], "node-b", "{}", message(&api, "consumer"));
+        let allocated = api.get_object(GROUP, CLAIMS, "default", "gpu").unwrap();
+        assert_eq!(allocated["status"]["allocation"]["devices"]["results"][0]["device"], "gpu");
+    }
+
+    #[test]
+    fn dra_claim_limit_is_the_sum_of_its_requests() {
+        let api = api(None);
+        setup(&api);
+        let devices = (0..32).map(|index| device(&format!("gpu-{index}"), json!({}))).collect();
+        create(&api, GROUP, "resourceslices", None, slice_with("gpus", devices));
+        claim(
+            &api,
+            "pair",
+            json!({"devices": {"requests": [
+                {"name": "first", "deviceClassName": "gpu.example.com", "count": 16},
+                {"name": "second", "deviceClassName": "gpu.example.com", "count": 16},
+            ]}}),
+        );
+        pod_for(&api, "fits", &["pair"]);
+        let bound = schedule(&api, "fits");
+        assert_eq!(bound["spec"]["nodeName"], "node-b", "{}", message(&api, "fits"));
+        let allocated = api.get_object(GROUP, CLAIMS, "default", "pair").unwrap();
+        assert_eq!(allocated["status"]["allocation"]["devices"]["results"].as_array().unwrap().len(), 32);
+
+        claim(
+            &api,
+            "over",
+            json!({"devices": {"requests": [
+                {"name": "first", "deviceClassName": "gpu.example.com", "count": 17},
+                {"name": "second", "deviceClassName": "gpu.example.com", "count": 16},
+            ]}}),
+        );
+        pod_for(&api, "over", &["over"]);
+        schedule(&api, "over");
+        assert!(api.get_object("", "pods", "default", "over").unwrap()["spec"]["nodeName"].is_null());
+        assert!(message(&api, "over").contains("at most 32"), "{}", message(&api, "over"));
+    }
+
+    #[test]
+    fn dra_pod_limit_counts_reused_allocations() {
+        let api = api(None);
+        setup(&api);
+        for name in ["a", "b", "c", "d"] {
+            allocated_claim(&api, name, 32);
+        }
+        pod_for(&api, "full", &["a", "b", "c", "d"]);
+        let bound = schedule(&api, "full");
+        assert_eq!(bound["spec"]["nodeName"], "node-b", "{}", message(&api, "full"));
+
+        allocated_claim(&api, "extra", 1);
+        pod_for(&api, "over", &["a", "b", "c", "d", "extra"]);
+        schedule(&api, "over");
+        assert!(api.get_object("", "pods", "default", "over").unwrap()["spec"]["nodeName"].is_null());
+        assert!(message(&api, "over").contains("at most 128"), "{}", message(&api, "over"));
+    }
+
+    #[test]
+    fn dra_disabled_rejects_new_claims_and_accepts_an_empty_cluster() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        assert!(verify_disabled(api.store()).is_ok());
+        let error = api
+            .create_object(
+                "",
+                "pods",
+                Some("default"),
+                json!({
+                    "metadata": {"name": "blocked"},
+                    "spec": {
+                        "containers": [{"name": "test", "image": "busybox"}],
+                        "resourceClaims": [{"name": "gpu", "resourceClaimName": "gpu"}],
+                    },
+                }),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Dynamic Resource Allocation is disabled"), "{error}");
     }
 }

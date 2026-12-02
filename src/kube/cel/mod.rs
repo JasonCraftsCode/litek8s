@@ -11,8 +11,8 @@
 //!   `m[?k]`).
 //! - [`eval`]: the interpreter and the function library: the standard
 //!   functions, the cel-go string extensions, and the Kubernetes libraries
-//!   (lists, regex, URLs, quantities, IPs and CIDRs, sets, named formats,
-//!   optionals, timestamps and durations).
+//!   (lists, regex, URLs, quantities, semantic versions, IPs and CIDRs, sets,
+//!   named formats, optionals, timestamps and durations).
 //! - [`check`]: static type checking against declared variable types.
 //! - [`cost`]: cel-go's static cost estimate with the Kubernetes size
 //!   estimator, which decides whether a CRD rule is admitted.
@@ -43,6 +43,11 @@ pub enum Val {
     Bytes(Vec<u8>),
     List(Vec<Val>),
     Map(BTreeMap<String, Val>),
+    /// A map that returns a default value on lookup (`m[k]` / `m.k`) for
+    /// missing keys while keeping membership (`k in m`), `has()`, `size()`,
+    /// and comprehensions scoped to the present keys. Used for DRA
+    /// `device.attributes` and `device.capacity` domain maps.
+    DefaultMap(BTreeMap<String, Val>, Box<Val>),
     /// Nanoseconds.
     Duration(i64),
     Timestamp(chrono::DateTime<chrono::Utc>),
@@ -50,6 +55,7 @@ pub enum Val {
     /// A type value (`type(x)`, `int`, `string`, ...), by name.
     Type(String),
     Quantity(lib::Quantity),
+    Semver(lib::Semver),
     Url(lib::Url),
     Ip(std::net::IpAddr),
     Cidr(std::net::IpAddr, u8),
@@ -90,12 +96,13 @@ impl Val {
             Val::Str(_) => "string".into(),
             Val::Bytes(_) => "bytes".into(),
             Val::List(_) => "list".into(),
-            Val::Map(_) => "map".into(),
+            Val::Map(_) | Val::DefaultMap(..) => "map".into(),
             Val::Duration(_) => "google.protobuf.Duration".into(),
             Val::Timestamp(_) => "google.protobuf.Timestamp".into(),
             Val::Optional(_) => "optional_type".into(),
             Val::Type(_) => "type".into(),
             Val::Quantity(_) => "kubernetes.Quantity".into(),
+            Val::Semver(_) => "kubernetes.Semver".into(),
             Val::Url(_) => "kubernetes.URL".into(),
             Val::Ip(_) => "net.IP".into(),
             Val::Cidr(..) => "net.CIDR".into(),
@@ -124,7 +131,7 @@ impl fmt::Display for Val {
                 }
                 write!(f, "]")
             }
-            Val::Map(m) => {
+            Val::Map(m) | Val::DefaultMap(m, _) => {
                 write!(f, "{{")?;
                 for (i, (k, v)) in m.iter().enumerate() {
                     if i > 0 {
@@ -140,6 +147,7 @@ impl fmt::Display for Val {
             Val::Optional(Some(v)) => write!(f, "optional.of({v})"),
             Val::Type(t) => write!(f, "{t}"),
             Val::Quantity(q) => write!(f, "{}", q.raw),
+            Val::Semver(v) => write!(f, "{v}"),
             Val::Url(u) => write!(f, "{}", u.raw),
             Val::Ip(ip) => write!(f, "{ip}"),
             Val::Cidr(ip, bits) => write!(f, "{ip}/{bits}"),

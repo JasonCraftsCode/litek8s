@@ -47,6 +47,12 @@ fn libraries() {
     t("url('https://example.com:8080/p').getPort() == '8080' && url('https://x.io/a?b=c&b=d').getQuery()['b'] == ['c', 'd']");
     t("!isURL('::') && !isURL('example.com') && isURL('/absolute/path')");
     t("quantity('1Gi').isGreaterThan(quantity('1G')) && quantity('500m').compareTo(quantity('0.5')) == 0");
+    t("semver('1.10.0').isGreaterThan(semver('1.9.0')) && !semver('1.9.0').isGreaterThan(semver('1.9.0'))");
+    t("semver('1.0.0-rc.1').isLessThan(semver('1.0.0')) && semver('1.0.0').compareTo(semver('1.0.0+build')) == 0");
+    t("semver('1.0.0+a') == semver('1.0.0+b') && semver('1.2.3').major() == 1 && semver('1.2.3').minor() == 2 && semver('1.2.3').patch() == 3");
+    t("isSemver('1.2.3-beta.1+build.1') && !isSemver('v1.0.0') && !isSemver('01.0.0') && !isSemver('1.2')");
+    t("isSemver('v1.0.0', true) && isSemver('v1.0', true) && isSemver('01.02.03', true) && isSemver('1.2', true) && semver('v01.02', true) == semver('1.2.0')");
+    t("!isSemver('', true) && !isSemver(' 1.0.0', true) && !isSemver('1.0-alpha', true) && !isSemver('1+build', true)");
     t("quantity('2').add(quantity('500m')) == quantity('2.5') && quantity('1k').asInteger() == 1000 && !isQuantity('1.2.3')");
     t("isIP('10.0.0.1') && ip('10.0.0.1').family() == 4 && ip('::1').isLoopback() && !isIP('::ffff:1.2.3.4')");
     t("cidr('10.0.0.0/8').containsIP('10.1.2.3') && !cidr('10.0.0.0/8').containsIP(ip('11.0.0.1')) && cidr('10.1.0.0/16').masked() == cidr('10.1.0.0/16')");
@@ -116,6 +122,8 @@ fn type_checks() {
     bad("math.greatest(1, 2) == 2", "1:1: undeclared reference to 'math'");
     bad("cel.bind(x, 1, x > 0)", "undeclared reference to 'cel'");
     bad("self.o['x'] == 'a'", "found no matching overload for '_[_]' applied to '(selfType1.o, string)'");
+    ok("semver('1.10.0').isGreaterThan(semver('1.9.0')) && semver('1.2.3').compareTo(semver('1.0.0')) > 0");
+    bad("semver(1).major() == 1", "found no matching overload for 'semver'");
 }
 
 #[test]

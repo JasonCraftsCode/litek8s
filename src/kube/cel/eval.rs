@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 
-use super::lib::{self, Quantity};
+use super::lib::{self, Quantity, Semver};
 use super::parse::{Comp, Expr, Kind, Program};
 use super::Val;
 
@@ -83,6 +83,7 @@ fn no_overload(name: &str, args: &[&Val]) -> String {
 fn select(base: Val, field: &str) -> Result<Val, String> {
     match base {
         Val::Map(mut m) => m.remove(field).ok_or_else(|| format!("no such key: {field}")),
+        Val::DefaultMap(mut m, def) => Ok(m.remove(field).unwrap_or(*def)),
         Val::Null => Err(format!("no such key: {field}")),
         other => Err(format!("type '{}' does not support field selection", other.type_name())),
     }
@@ -117,15 +118,17 @@ pub(super) fn eval(e: &Expr, env: &Env, scope: &mut Scope) -> Result<Val, String
             lookup(env, scope, name)
         }
         Kind::Select { operand, field, test: true, .. } => Ok(Val::Bool(match eval(operand, env, scope)? {
-            Val::Map(m) => m.contains_key(field),
+            Val::Map(m) | Val::DefaultMap(m, _) => m.contains_key(field),
             Val::Null => false,
             other => return Err(format!("invalid type for field selection: {}", other.type_name())),
         })),
         Kind::Select { operand, field, optional: true, .. } => match eval(operand, env, scope)? {
             Val::Map(mut m) => Ok(opt(m.remove(field))),
+            Val::DefaultMap(mut m, def) => Ok(opt(Some(m.remove(field).unwrap_or(*def)))),
             Val::Optional(None) => Ok(Val::Optional(None)),
             Val::Optional(Some(inner)) => match *inner {
                 Val::Map(mut m) => Ok(opt(m.remove(field))),
+                Val::DefaultMap(mut m, def) => Ok(opt(Some(m.remove(field).unwrap_or(*def)))),
                 other => Err(format!("type '{}' does not support field selection", other.type_name())),
             },
             Val::Null => Ok(Val::Optional(None)),
@@ -157,6 +160,8 @@ pub(super) fn eval(e: &Expr, env: &Env, scope: &mut Scope) -> Result<Val, String
                     m.remove(&k).ok_or_else(|| format!("no such key: {k}"))
                 }
                 (Val::Map(mut m), true) => Ok(opt(m.remove(&map_key(&idx)))),
+                (Val::DefaultMap(mut m, def), false) => Ok(m.remove(&map_key(&idx)).unwrap_or(*def)),
+                (Val::DefaultMap(mut m, def), true) => Ok(opt(Some(m.remove(&map_key(&idx)).unwrap_or(*def)))),
                 (b, _) => Err(no_overload("_[_]", &[&b, &idx])),
             }
         }
@@ -255,7 +260,7 @@ fn comprehension(c: &Comp, env: &Env, scope: &mut Scope) -> Result<Val, String> 
     }
     let pairs: Vec<(Val, Val)> = match range {
         Val::List(l) => l.into_iter().enumerate().map(|(i, v)| (Val::Int(i as i64), v)).collect(),
-        Val::Map(m) => m.into_iter().map(|(k, v)| (Val::Str(k), v)).collect(),
+        Val::Map(m) | Val::DefaultMap(m, _) => m.into_iter().map(|(k, v)| (Val::Str(k), v)).collect(),
         other => return Err(format!("expression of type '{}' cannot be range of a comprehension (must be list, map, or dynamic)", other.type_name())),
     };
     let two = c.v2.is_some();
@@ -392,7 +397,7 @@ fn binary(op: &str, a: Val, b: Val) -> Result<Val, String> {
         }
         "in" => match &b {
             List(l) => Ok(Bool(l.iter().any(|x| equal(x, &a)))),
-            Map(m) => Ok(Bool(m.contains_key(&map_key(&a)))),
+            Map(m) | DefaultMap(m, _) => Ok(Bool(m.contains_key(&map_key(&a)))),
             _ => Err(overload(&a, &b)),
         },
         "+" => match (a, b) {
@@ -462,13 +467,16 @@ fn check_ts_range(t: DateTime<Utc>) -> Result<Val, String> {
 pub fn equal(a: &Val, b: &Val) -> bool {
     match (a, b) {
         (Val::List(x), Val::List(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| equal(p, q)),
-        (Val::Map(x), Val::Map(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| equal(v, w))),
+        (Val::Map(x) | Val::DefaultMap(x, _), Val::Map(y) | Val::DefaultMap(y, _)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| equal(v, w)))
+        }
         (Val::Optional(x), Val::Optional(y)) => match (x, y) {
             (None, None) => true,
             (Some(p), Some(q)) => equal(p, q),
             _ => false,
         },
         (Val::Quantity(x), Val::Quantity(y)) => x.cmp(y).is_eq(),
+        (Val::Semver(x), Val::Semver(y)) => x.cmp(y).is_eq(),
         (Val::Url(x), Val::Url(y)) => x.raw == y.raw,
         (x, y) if num(x).is_some() && num(y).is_some() => num_cmp(x, y) == Some(std::cmp::Ordering::Equal),
         (Val::Null, Val::Null) => true,
@@ -490,7 +498,7 @@ fn size(v: &Val) -> Result<Val, String> {
         Val::Str(s) => s.chars().count() as i64,
         Val::Bytes(b) => b.len() as i64,
         Val::List(l) => l.len() as i64,
-        Val::Map(m) => m.len() as i64,
+        Val::Map(m) | Val::DefaultMap(m, _) => m.len() as i64,
         other => return Err(no_overload("size", &[other])),
     }))
 }
@@ -745,7 +753,7 @@ fn string_format(fmt: &str, args: &[Val]) -> Result<String, String> {
             Ok(match v {
                 Val::Str(s) if !top => quote(s),
                 Val::List(l) => format!("[{}]", l.iter().map(|x| inner(x, false)).collect::<Result<Vec<_>, _>>()?.join(", ")),
-                Val::Map(m) => format!(
+                Val::Map(m) | Val::DefaultMap(m, _) => format!(
                     "{{{}}}",
                     m.iter().map(|(k, x)| Ok(format!("{}: {}", quote(k), inner(x, false)?))).collect::<Result<Vec<_>, String>>()?.join(", ")
                 ),
@@ -811,6 +819,22 @@ fn string_format(fmt: &str, args: &[Val]) -> Result<String, String> {
     Ok(out)
 }
 
+fn semver_arg<'a>(v: Option<&'a Val>, name: &str) -> Result<&'a Semver, String> {
+    match v {
+        Some(Val::Semver(s)) => Ok(s),
+        Some(other) => Err(no_overload(name, &[other])),
+        None => Err(format!("{name}: missing argument")),
+    }
+}
+
+fn bool_arg(v: Option<&Val>, name: &str) -> Result<bool, String> {
+    match v {
+        Some(Val::Bool(b)) => Ok(*b),
+        Some(other) => Err(no_overload(name, &[other])),
+        None => Err(format!("{name}: missing argument")),
+    }
+}
+
 fn quantity_arg(v: Option<&Val>, name: &str) -> Result<Quantity, String> {
     match v {
         Some(Val::Quantity(q)) => Ok(q.clone()),
@@ -830,7 +854,7 @@ fn call(target: Option<&Expr>, name: &str, args: &[Expr], env: &Env, scope: &mut
             "contains" | "lowerAscii" | "upperAscii" | "trim" | "replace" | "split" | "substring" | "indexOf" | "lastIndexOf" => env.charge(t)?,
             _ => {}
         }
-    } else if matches!(name, "quantity" | "isQuantity") && let Some(arg) = args.first() {
+    } else if matches!(name, "quantity" | "isQuantity" | "semver" | "isSemver") && let Some(arg) = args.first() {
         env.charge(traversal(arg))?;
     }
     call_values(recv, name, &args)
@@ -1010,6 +1034,31 @@ pub(super) fn call_values(recv: Option<Val>, name: &str, args: &[Val]) -> Result
             std::cmp::Ordering::Equal => 0,
             std::cmp::Ordering::Greater => 1,
         })),
+        // Semantic versions.
+        (None, "semver", 1) => lib::Semver::parse(str_arg(a0, name)?).map(Val::Semver),
+        (None, "semver", 2) => {
+            let s = str_arg(a0, name)?;
+            if bool_arg(a1, name)? {
+                lib::Semver::parse_normalized(s).map(Val::Semver)
+            } else {
+                lib::Semver::parse(s).map(Val::Semver)
+            }
+        }
+        (None, "isSemver", 1) => Ok(Bool(lib::Semver::parse(str_arg(a0, name)?).is_ok())),
+        (None, "isSemver", 2) => {
+            let s = str_arg(a0, name)?;
+            Ok(Bool(if bool_arg(a1, name)? { lib::Semver::parse_normalized(s).is_ok() } else { lib::Semver::parse(s).is_ok() }))
+        }
+        (Some(Val::Semver(v)), "major", 0) => i64::try_from(v.major).map(Int).map_err(|_| "integer overflow".into()),
+        (Some(Val::Semver(v)), "minor", 0) => i64::try_from(v.minor).map(Int).map_err(|_| "integer overflow".into()),
+        (Some(Val::Semver(v)), "patch", 0) => i64::try_from(v.patch).map(Int).map_err(|_| "integer overflow".into()),
+        (Some(Val::Semver(v)), "isGreaterThan", 1) => Ok(Bool(v.cmp(semver_arg(a0, name)?).is_gt())),
+        (Some(Val::Semver(v)), "isLessThan", 1) => Ok(Bool(v.cmp(semver_arg(a0, name)?).is_lt())),
+        (Some(Val::Semver(v)), "compareTo", 1) => Ok(Int(match v.cmp(semver_arg(a0, name)?) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        })),
         // IPs and CIDRs.
         (None, "ip", 1) => lib::parse_ip(str_arg(a0, name)?).map(Ip),
         (None, "isIP", 1) => Ok(Bool(lib::parse_ip(str_arg(a0, name)?).is_ok())),
@@ -1070,7 +1119,7 @@ pub(super) fn call_values(recv: Option<Val>, name: &str, args: &[Val]) -> Result
                 Str(s) => s.is_empty(),
                 Bytes(b) => b.is_empty(),
                 List(l) => l.is_empty(),
-                Map(m) => m.is_empty(),
+                Map(m) | DefaultMap(m, _) => m.is_empty(),
                 Duration(d) => *d == 0,
                 _ => false,
             };
