@@ -48,6 +48,12 @@ pub(crate) fn has_node_ports(service: &Value) -> bool {
     )
 }
 
+pub(crate) fn externally_accessible(service: &Value) -> bool {
+    has_node_ports(service)
+        || (service.pointer("/spec/type").and_then(Value::as_str) == Some("ClusterIP")
+            && service.pointer("/spec/externalIPs").and_then(Value::as_array).is_some_and(|ips| !ips.is_empty()))
+}
+
 pub(crate) fn port_number(object: &Value, field: &str) -> Option<u16> {
     object
         .pointer(field)?

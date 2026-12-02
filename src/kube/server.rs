@@ -11,7 +11,7 @@
 //! validation, managedFields, and admission webhooks for writes made by the
 //! in-process controllers.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -172,7 +172,7 @@ pub struct ApiState {
     /// ClusterIPs and nodePorts handed out but maybe not stored yet. Helm
     /// creates a chart's Services concurrently; each allocation looks at the
     /// stored Services, so without this two could get the same address.
-    allocated: std::sync::Mutex<Vec<(String, std::time::Instant)>>,
+    allocated: std::sync::Mutex<HashSet<String>>,
     /// The secret of join tokens; node agents authenticate with it.
     join_secret: String,
     /// Serializes pod CIDR allocation.
@@ -221,6 +221,25 @@ struct CachedCrd {
     crd: Arc<Value>,
     /// `openAPIV3Schema` by version name.
     schemas: HashMap<String, Option<Arc<Value>>>,
+}
+
+/// Tentative Service allocations belong to the request until its write
+/// finishes. Dry-run requests inspect the pool without reserving entries.
+pub(super) struct ServiceAllocation<'a> {
+    pool: &'a std::sync::Mutex<HashSet<String>>,
+    reserved: Vec<String>,
+    dry_run: bool,
+}
+
+impl Drop for ServiceAllocation<'_> {
+    fn drop(&mut self) {
+        if !self.reserved.is_empty() {
+            let mut pool = self.pool.lock().unwrap();
+            for entry in &self.reserved {
+                pool.remove(entry);
+            }
+        }
+    }
 }
 
 enum UpdateAction {
@@ -464,6 +483,9 @@ impl ApiState {
             return Ok(());
         }
         self.prepare_create(rt, ns, &mut obj, false)
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let mut allocation = self.service_allocation(false);
+        self.finish_service_write(rt, None, ns, None, &mut obj, &mut allocation)
             .map_err(|e| anyhow::anyhow!(e.message))?;
         match self.store.create(key, obj) {
             Ok(stored) => {
@@ -2083,6 +2105,10 @@ fn is_pods(rt: &ResourceType) -> bool {
     rt.group.is_empty() && rt.plural == "pods"
 }
 
+fn is_service(rt: &ResourceType) -> bool {
+    rt.group.is_empty() && rt.plural == "services"
+}
+
 fn versioned_builtin(rt: &ResourceType) -> bool {
     super::certificates::versioned(rt) || super::controllers::hpa::api::versioned(rt)
 }
@@ -2582,7 +2608,8 @@ impl ApiState {
             dry_run: req.dry_run(),
             user: req.user.as_ref(),
         };
-        let mut obj = admission::admit(self, &attrs, obj).await?;
+        let mut allocation = self.service_allocation(req.dry_run());
+        let mut obj = admission::admit_write(self, &attrs, obj, &mut allocation).await?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         if is_pods(rt) {
             // Mutating webhooks may add containers: default them too.
@@ -2659,7 +2686,8 @@ impl ApiState {
             dry_run: req.dry_run(),
             user: req.user.as_ref(),
         };
-        let mut new = admission::admit(self, &attrs, new).await?;
+        let mut allocation = self.service_allocation(req.dry_run());
+        let mut new = admission::admit_write(self, &attrs, new, &mut allocation).await?;
         self.check_rbac_escalation(rt, ns, &new, req)?;
         self.track_fields(rt, Some(&old), &mut new, incoming, req, sub);
         if req.dry_run() {
@@ -2717,7 +2745,8 @@ impl ApiState {
                         dry_run: req.dry_run(),
                         user: req.user.as_ref(),
                     };
-                    let mut obj = admission::admit(self, &attrs, obj).await?;
+                    let mut allocation = self.service_allocation(req.dry_run());
+                    let mut obj = admission::admit_write(self, &attrs, obj, &mut allocation).await?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
                     set_managed_fields(&mut obj, entries);
                     if req.dry_run() {
@@ -2777,7 +2806,8 @@ impl ApiState {
                 dry_run: req.dry_run(),
                 user: req.user.as_ref(),
             };
-            let mut new = admission::admit(self, &attrs, new).await?;
+            let mut allocation = self.service_allocation(req.dry_run());
+            let mut new = admission::admit_write(self, &attrs, new, &mut allocation).await?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
             match applied {
                 Some(entries) => set_managed_fields(&mut new, entries),
@@ -3213,7 +3243,8 @@ impl ApiState {
         let current = scale_of(old);
         let mut desired = current.clone();
         desired["spec"]["replicas"] = json!(replicas);
-        let desired = self.admit_internal(&rt, "UPDATE", ns, &name, Some("scale"), Some(&current), desired)?;
+        let mut allocation = self.service_allocation(false);
+        let desired = self.admit_internal(&rt, "UPDATE", ns, &name, Some("scale"), Some(&current), desired, &mut allocation)?;
         if desired.pointer("/spec/replicas").and_then(Value::as_i64) != Some(replicas) {
             return Err(ApiError::bad_request("admission changed the autoscaler's replica decision"));
         }
@@ -3309,7 +3340,14 @@ impl ApiState {
             map.remove("status");
         }
         self.default_by_kind(rt, obj, None)?;
+        if is_service(rt) {
+            return Ok(());
+        }
         self.enforce_crd_schema(rt, obj, None)?;
+        self.validate_create(rt, ns, obj)
+    }
+
+    fn validate_create(&self, rt: &ResourceType, ns: Option<&str>, obj: &Value) -> Result<(), ApiError> {
         let errs = super::validation::validate(&rt.group, &rt.kind, obj, None);
         if !errs.is_empty() {
             return Err(ApiError::invalid_fields(rt, &name_of(obj), &errs));
@@ -3445,8 +3483,16 @@ impl ApiState {
             new["metadata"]["generation"] = json!(bumped);
         }
         self.default_by_kind(rt, &mut new, Some(old))?;
+        if is_service(rt) {
+            return Ok(new);
+        }
         self.enforce_crd_schema(rt, &mut new, Some(old))?;
-        let mut errs = super::validation::validate(&rt.group, &rt.kind, &new, Some(old));
+        Self::validate_update(rt, url_name, old, &new)?;
+        Ok(new)
+    }
+
+    fn validate_update(rt: &ResourceType, name: &str, old: &Value, new: &Value) -> Result<(), ApiError> {
+        let mut errs = super::validation::validate(&rt.group, &rt.kind, new, Some(old));
         if !errs.is_empty() {
             // Ratcheting: what the stored object already got wrong (stored
             // before a check existed) does not block its updates, its
@@ -3455,9 +3501,9 @@ impl ApiState {
             errs.retain(|e| !before.contains(e));
         }
         if !errs.is_empty() {
-            return Err(ApiError::invalid_fields(rt, url_name, &errs));
+            return Err(ApiError::invalid_fields(rt, name, &errs));
         }
-        Ok(new)
+        Ok(())
     }
 
     /// A signed token for a service account, optionally bound to an object.
@@ -4040,7 +4086,7 @@ impl ApiState {
                     obj["type"] = json!("Opaque");
                 }
             }
-            ("", "Service") => self.default_service(rt, obj, old)?,
+            ("", "Service") => Self::default_service_fields(rt, obj)?,
             ("autoscaling", "HorizontalPodAutoscaler") => super::controllers::hpa::api::defaults(obj),
             (super::certificates::GROUP, "PodCertificateRequest") if old.is_none() => super::certificates::default_pcr(obj),
             ("", "Node") => {
@@ -4244,20 +4290,21 @@ impl ApiState {
         Ok(())
     }
 
-    fn default_service(&self, rt: &ResourceType, obj: &mut Value, old: Option<&Value>) -> Result<(), ApiError> {
-        use super::service;
-
+    fn default_service_fields(rt: &ResourceType, obj: &mut Value) -> Result<(), ApiError> {
         let name = name_of(obj);
-        let spec = obj.as_object_mut().unwrap().entry("spec").or_insert_with(|| json!({}));
+        let map = obj.as_object_mut().ok_or_else(|| ApiError::bad_request("expected a Service object"))?;
+        let spec = map.entry("spec").or_insert_with(|| json!({}));
+        if !spec.is_object() {
+            return Err(ApiError::invalid_fields(rt, &name, &["spec: Invalid value: must be an object".into()]));
+        }
         if spec.get("type").and_then(Value::as_str).unwrap_or_default().is_empty() {
             spec["type"] = json!("ClusterIP");
         }
-        let svc_type = spec["type"].as_str().unwrap_or("ClusterIP").to_string();
-        let load_balancer = svc_type == "LoadBalancer";
-        let node_ports = load_balancer || svc_type == "NodePort";
-        let needs_health = load_balancer && spec["externalTrafficPolicy"] == "Local";
         if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
             for port in ports {
+                if !port.is_object() {
+                    return Err(ApiError::invalid_fields(rt, &name, &["spec.ports: Invalid value: entries must be objects".into()]));
+                }
                 if port.get("protocol").is_none() {
                     port["protocol"] = json!("TCP");
                 }
@@ -4267,6 +4314,44 @@ impl ApiState {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn service_allocation(&self, dry_run: bool) -> ServiceAllocation<'_> {
+        ServiceAllocation { pool: &self.allocated, reserved: Vec::new(), dry_run }
+    }
+
+    pub(super) fn finish_service_write(&self, rt: &ResourceType, old: Option<&Value>, ns: Option<&str>, sub: Option<&str>, obj: &mut Value, allocation: &mut ServiceAllocation<'_>) -> Result<(), ApiError> {
+        if !is_service(rt) {
+            return Ok(());
+        }
+        if sub == Some("status") {
+            if let Some(old) = old {
+                obj["spec"] = old["spec"].clone();
+            }
+            return Ok(());
+        }
+        Self::default_service_fields(rt, obj)?;
+        self.default_service(rt, obj, old, allocation)?;
+        if let Some(old) = old {
+            let generation = meta(old).get("generation").and_then(Value::as_i64).unwrap_or(1);
+            obj["metadata"]["generation"] = json!(generation + i64::from(spec_part(old) != spec_part(obj)));
+            Self::validate_update(rt, &name_of(obj), old, obj)
+        } else {
+            self.validate_create(rt, ns, obj)
+        }
+    }
+
+    fn default_service(&self, rt: &ResourceType, obj: &mut Value, old: Option<&Value>, allocation: &mut ServiceAllocation<'_>) -> Result<(), ApiError> {
+        use super::service;
+
+        let name = name_of(obj);
+        let svc_type = obj["spec"]["type"].as_str().unwrap_or_default().to_owned();
+        let load_balancer = svc_type == "LoadBalancer";
+        let node_ports = service::has_node_ports(obj);
+        let externally_accessible = service::externally_accessible(obj);
+        let needs_health = service::needs_health_check(obj);
+        let spec = &mut obj["spec"];
         // Drop inherited fields when switching away from the feature that used them.
         let old_lb = old.is_some_and(service::is_load_balancer);
         let old_local_lb = old.is_some_and(service::needs_health_check);
@@ -4285,14 +4370,13 @@ impl ApiState {
         if load_balancer {
             spec_fields.entry("allocateLoadBalancerNodePorts").or_insert(json!(true));
         }
-        if !node_ports
-            && old.is_some_and(|o| matches!(o.pointer("/spec/type").and_then(Value::as_str), Some("NodePort" | "LoadBalancer")))
-            && spec_fields.get("externalIPs").and_then(Value::as_array).is_none_or(Vec::is_empty)
+        if !externally_accessible
+            && old.is_some_and(service::externally_accessible)
             && spec_fields.get("externalTrafficPolicy") == old.and_then(|o| o.pointer("/spec/externalTrafficPolicy"))
         {
             spec_fields.remove("externalTrafficPolicy");
         }
-        if node_ports && spec_fields.get("externalTrafficPolicy").is_none_or(|p| p.is_null() || p.as_str() == Some("")) {
+        if externally_accessible && spec_fields.get("externalTrafficPolicy").is_none_or(|p| p.is_null() || p.as_str() == Some("")) {
             spec_fields.insert("externalTrafficPolicy".into(), json!("Cluster"));
         }
         if !node_ports {
@@ -4304,9 +4388,8 @@ impl ApiState {
                 }
             }
         }
-        if old.is_none() {
-            obj["status"] = json!({"loadBalancer": {}});
-        } else if !load_balancer && let Some(status) = obj.get_mut("status").and_then(Value::as_object_mut) {
+        obj["status"] = old.and_then(|o| o.get("status")).cloned().unwrap_or_else(|| json!({"loadBalancer": {}}));
+        if !load_balancer && let Some(status) = obj.get_mut("status").and_then(Value::as_object_mut) {
             status.insert("loadBalancer".into(), json!({}));
         }
         let spec = &mut obj["spec"];
@@ -4324,7 +4407,7 @@ impl ApiState {
         if current.is_empty() {
             let ip = match old_ip {
                 Some(Value::String(ip)) if !ip.is_empty() => ip,
-                _ => self.allocate_cluster_ip(),
+                _ => self.allocate_cluster_ip(allocation),
             };
             spec["clusterIP"] = json!(ip);
         }
@@ -4340,39 +4423,46 @@ impl ApiState {
         if node_ports {
             let auto = !load_balancer || spec.get("allocateLoadBalancerNodePorts").and_then(Value::as_bool) != Some(false);
             let old_ports = old.and_then(|o| o.pointer("/spec/ports")).and_then(Value::as_array);
-            let mut allocated = self.recent_allocations();
+            let mut pool = allocation.pool.lock().unwrap();
             let mut used = self.used_node_ports();
-            let mut requested = Vec::new();
+            let mut requested = HashSet::new();
+            let mut new_ports = HashSet::new();
             for (port, index) in service::allocated_ports(obj) {
-                if used.contains(&port) && !old.is_some_and(|o| service::allocated_ports(o).any(|(p, _)| p == port)) {
-                    return Err(ApiError::from_store(StoreError::ServicePortInUse(port, index), rt, &name));
+                if !old.is_some_and(|o| service::allocated_ports(o).any(|(p, _)| p == port)) {
+                    if used.contains(&port) || pool.contains(&format!("port:{port}")) {
+                        return Err(ApiError::from_store(StoreError::ServicePortInUse(port, index), rt, &name));
+                    }
+                    new_ports.insert(port);
                 }
-                requested.push(port);
+                requested.insert(port);
             }
-            used.extend(requested);
-            used.extend(allocated.iter().filter_map(|(a, _)| a.strip_prefix("port:")?.parse::<i64>().ok()));
+            used.extend(requested.iter().copied());
+            used.extend(pool.iter().filter_map(|a| a.strip_prefix("port:")?.parse::<i64>().ok()));
             let mut allocate = || {
                 let start = i64::from(self.node_port_offset) % NODE_PORTS;
                 let np = (0..NODE_PORTS).map(|i| 30000 + (start + i) % NODE_PORTS).find(|p| !used.contains(p))
                     .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "no Service NodePorts available"))?;
-                used.push(np);
-                allocated.push((format!("port:{np}"), std::time::Instant::now()));
+                used.insert(np);
+                new_ports.insert(np);
                 Ok::<_, ApiError>(np)
             };
             let spec = &mut obj["spec"];
+            let old_health = old.filter(|o| service::needs_health_check(o)).and_then(|o| o.pointer("/spec/healthCheckNodePort")).and_then(Value::as_i64).unwrap_or_default();
+            if needs_health && old_health != 0 {
+                requested.insert(old_health);
+            }
             if auto && let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
                 for port in ports {
-                    if port.get("nodePort").and_then(Value::as_i64).unwrap_or(0) != 0 {
+                    if port.get("nodePort").is_some_and(|p| !p.is_null() && p.as_i64() != Some(0)) {
                         continue;
                     }
                     let reuse = old_ports.into_iter().flatten()
                         .find(|p| p.get("port") == port.get("port") && p.get("protocol") == port.get("protocol"))
                         .and_then(|p| p.get("nodePort"))
-                        .and_then(Value::as_i64).filter(|&p| p != 0);
+                        .and_then(Value::as_i64).filter(|&p| p != 0 && requested.insert(p));
                     port["nodePort"] = json!(match reuse { Some(np) => np, None => allocate()? });
                 }
             }
-            let old_health = old.filter(|o| service::needs_health_check(o)).and_then(|o| o.pointer("/spec/healthCheckNodePort")).and_then(Value::as_i64).unwrap_or_default();
             if needs_health
                 && spec.get("healthCheckNodePort").is_none_or(|v| v.is_null() || v.as_i64() == Some(0))
             {
@@ -4382,37 +4472,40 @@ impl ApiState {
                     old_health
                 });
             }
+            if !allocation.dry_run {
+                for port in new_ports {
+                    let entry = format!("port:{port}");
+                    pool.insert(entry.clone());
+                    allocation.reserved.push(entry);
+                }
+            }
         }
         Ok(())
     }
 
-    /// The recent allocations, locked: allocate while holding it. Entries
-    /// expire after a minute, long after the Service is stored or rejected.
-    fn recent_allocations(&self) -> std::sync::MutexGuard<'_, Vec<(String, std::time::Instant)>> {
-        let mut allocated = self.allocated.lock().unwrap();
-        allocated.retain(|(_, at)| at.elapsed() < std::time::Duration::from_secs(60));
-        allocated
-    }
-
-    fn allocate_cluster_ip(&self) -> String {
-        let mut allocated = self.recent_allocations();
+    fn allocate_cluster_ip(&self, allocation: &mut ServiceAllocation<'_>) -> String {
+        let mut pool = allocation.pool.lock().unwrap();
         let (services, _) = self.store.list("", "services", None);
         let mut used: Vec<String> = services
             .iter()
             .filter_map(|s| s.pointer("/spec/clusterIP").and_then(Value::as_str).map(str::to_string))
             .collect();
-        used.extend(allocated.iter().filter_map(|(a, _)| a.strip_prefix("ip:").map(str::to_string)));
+        used.extend(pool.iter().filter_map(|a| a.strip_prefix("ip:").map(str::to_string)));
         for n in 10u32..65_000 {
             let ip = format!("{SERVICE_CIDR_PREFIX}.{}.{}", n / 256, n % 256);
             if !used.contains(&ip) {
-                allocated.push((format!("ip:{ip}"), std::time::Instant::now()));
+                if !allocation.dry_run {
+                    let entry = format!("ip:{ip}");
+                    pool.insert(entry.clone());
+                    allocation.reserved.push(entry);
+                }
                 return ip;
             }
         }
         format!("{SERVICE_CIDR_PREFIX}.255.254")
     }
 
-    fn used_node_ports(&self) -> Vec<i64> {
+    fn used_node_ports(&self) -> HashSet<i64> {
         let (services, _) = self.store.list("", "services", None);
         services
             .iter()
@@ -4977,10 +5070,13 @@ impl ApiState {
     /// Webhooks are awaited on this thread (`block_in_place`), so a
     /// controller waits for them as it would for an API call.
     #[allow(clippy::too_many_arguments)]
-    fn admit_internal(&self, rt: &ResourceType, operation: &'static str, ns: &str, name: &str, sub: Option<&str>, old: Option<&Value>, obj: Value) -> Result<Value, ApiError> {
+    fn admit_internal(&self, rt: &ResourceType, operation: &'static str, ns: &str, name: &str, sub: Option<&str>, old: Option<&Value>, mut obj: Value, allocation: &mut ServiceAllocation<'_>) -> Result<Value, ApiError> {
         let user = super::rbac::UserInfo { username: INTERNAL_USER.into(), ..Default::default() }.authenticated();
         let attrs = admission::Attributes { rt, operation, namespace: ns, name, sub, old, dry_run: false, user: Some(&user) };
         if !admission::webhooks_configured(self) {
+            if operation != "DELETE" {
+                self.finish_service_write(rt, old, Some(ns), sub, &mut obj, allocation)?;
+            }
             admission::validating_policies(self, &attrs, &obj)?;
             return Ok(obj);
         }
@@ -4988,10 +5084,19 @@ impl ApiState {
         let handle = tokio::runtime::Handle::try_current().ok().filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
         let (Some(me), Some(handle)) = (me, handle) else {
             // Only tests run the server this way.
+            if operation != "DELETE" {
+                self.finish_service_write(rt, old, Some(ns), sub, &mut obj, allocation)?;
+            }
             admission::validating_policies(self, &attrs, &obj)?;
             return Ok(obj);
         };
-        tokio::task::block_in_place(|| handle.block_on(admission::admit(&me, &attrs, obj)))
+        tokio::task::block_in_place(|| handle.block_on(async {
+            if operation == "DELETE" {
+                admission::admit(&me, &attrs, obj).await
+            } else {
+                admission::admit_write(&me, &attrs, obj, allocation).await
+            }
+        }))
     }
 
     fn internal_rt(&self, group: &str, plural: &str) -> Result<ResourceType, ApiError> {
@@ -5008,7 +5113,8 @@ impl ApiState {
         let generated = name_of(&obj).is_empty();
         self.prepare_create(&rt, ns, &mut obj, true)?;
         let name = name_of(&obj);
-        let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
+        let mut allocation = self.service_allocation(false);
+        let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj, &mut allocation)?;
         if is_pods(&rt) {
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
@@ -5057,7 +5163,8 @@ impl ApiState {
         let old = if super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
         let expected = resource_version(&obj);
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
-        let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;
+        let mut allocation = self.service_allocation(false);
+        let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new, &mut allocation)?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
         self.commit_update(&rt, key, new, expected)
             .map_err(|e| ApiError::from_store(e, &rt, &name))
@@ -5072,7 +5179,8 @@ impl ApiState {
             .store
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, name))?;
-        self.admit_internal(&rt, "DELETE", ns, name, None, Some(&old), old.clone())?;
+        let mut allocation = self.service_allocation(false);
+        self.admit_internal(&rt, "DELETE", ns, name, None, Some(&old), old.clone(), &mut allocation)?;
         self.delete_object(&rt, &key, old, None)
             .map_err(|e| ApiError::from_store(e, &rt, name))
     }

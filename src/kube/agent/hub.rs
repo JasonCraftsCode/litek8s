@@ -202,6 +202,11 @@ impl AgentHub {
         if network_profile != expected {
             bail!("agent Pod network profile {network_profile} does not match cluster profile {expected}");
         }
+        if api.integrations().loadbalancer_owner == crate::integrations::LoadBalancerOwner::External
+            && !features.iter().any(|f| f == super::protocol::LOAD_BALANCER_OWNER_FEATURE)
+        {
+            eprintln!("apiserver: upgrade node {node_name} to enforce external LoadBalancer ownership on its listeners");
+        }
         if api.integrations().enable_csi && !features.iter().any(|feature| feature == super::csi::FEATURE)
             && api.get_object(crate::kube::controllers::csi::GROUP, "csinodes", "", &node_name).is_some()
         {

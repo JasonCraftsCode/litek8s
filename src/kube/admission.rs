@@ -35,7 +35,7 @@ use super::controllers::util;
 use super::patch;
 use super::registry::ResourceType;
 use super::selector::LabelSelector;
-use super::server::{ApiError, ApiState};
+use super::server::{ApiError, ApiState, ServiceAllocation};
 
 pub(crate) struct Attributes<'a> {
     pub rt: &'a ResourceType,
@@ -172,19 +172,21 @@ fn webhook_matches(api: &ApiState, hook: &Value, a: &Attributes, obj: &Value) ->
 
 /// Run mutating then validating webhooks on `obj`; returns the (possibly
 /// patched) object.
-pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Value) -> Result<Value, ApiError> {
+pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, obj: Value) -> Result<Value, ApiError> {
+    admit_inner(api, a, obj, None).await
+}
+
+pub(super) async fn admit_write(api: &Arc<ApiState>, a: &Attributes<'_>, obj: Value, allocation: &mut ServiceAllocation<'_>) -> Result<Value, ApiError> {
+    admit_inner(api, a, obj, Some(allocation)).await
+}
+
+async fn admit_inner(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Value, mut allocation: Option<&mut ServiceAllocation<'_>>) -> Result<Value, ApiError> {
     // Webhook configurations themselves are never subject to webhooks.
     if a.rt.group == "admissionregistration.k8s.io" {
         return Ok(obj);
     }
     for (plural, mutating) in [("mutatingwebhookconfigurations", true), ("validatingwebhookconfigurations", false)] {
         let (mut configs, _) = api.store().list("admissionregistration.k8s.io", plural, None);
-        if configs.is_empty() {
-            continue;
-        }
-        let ownership = |obj: &Value| (super::service::is_load_balancer(obj), super::service::load_balancer_class(obj).cloned());
-        let original_ownership = (mutating && a.rt.group.is_empty() && a.rt.kind == "Service" && matches!(a.operation, "CREATE" | "UPDATE"))
-            .then(|| ownership(&obj));
         configs.sort_by_key(util::name);
         for config in &configs {
             for hook in config.get("webhooks").and_then(Value::as_array).into_iter().flatten() {
@@ -244,16 +246,8 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
                 }
             }
         }
-        if original_ownership.is_some_and(|original| original != ownership(&obj)) {
-            if a.sub == Some("status") && let Some(old) = a.old {
-                obj["spec"] = old["spec"].clone();
-            } else {
-                let mut errs = Vec::new();
-                super::validation::service_class(&obj, a.old, &mut errs);
-                if !errs.is_empty() {
-                    return Err(ApiError::invalid_fields(a.rt, a.name, &errs));
-                }
-            }
+        if mutating && let Some(allocation) = allocation.take() {
+            api.finish_service_write(a.rt, a.old, Some(a.namespace), a.sub, &mut obj, allocation)?;
         }
     }
     validating_policies(api, a, &obj)?;
@@ -1028,6 +1022,49 @@ mod tests {
         assert_eq!(req["options"]["kind"], "CreateOptions");
         assert_eq!(req["userInfo"]["username"], "system:admin");
         assert!(req.get("subResource").is_none());
+    }
+
+    #[tokio::test]
+    async fn service_allocations_follow_mutation_and_status_preserves_the_spec() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|path: &str, body: &Value| {
+            if path.starts_with("/validate") {
+                return review(body, json!({"allowed": true}));
+            }
+            let ops = if body.pointer("/request/subResource").and_then(Value::as_str) == Some("status") {
+                json!([{"op": "replace", "path": "/spec/ports/0/port", "value": 9000}])
+            } else {
+                json!([
+                    {"op": "replace", "path": "/spec/type", "value": "LoadBalancer"},
+                    {"op": "add", "path": "/spec/externalTrafficPolicy", "value": "Local"},
+                ])
+            };
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(ops)}))
+        })).await;
+        let rules = json!([{
+            "operations": ["CREATE", "UPDATE"], "apiGroups": [""], "apiVersions": ["v1"],
+            "resources": ["services", "services/status"],
+        }]);
+        webhook_config(&api, true, "mutate", json!([url_hook("mutate.example.com", &s, "/mutate", json!({"rules": rules}))]));
+        webhook_config(&api, false, "validate", json!([url_hook("validate.example.com", &s, "/validate", json!({"rules": rules}))]));
+        let rt = api.resource("", "services").unwrap();
+        let object = json!({
+            "metadata": {"name": "svc", "namespace": "default"},
+            "spec": {"type": "ClusterIP", "ports": [{"port": 80}]},
+        });
+        let mut allocation = api.service_allocation(false);
+        let object = admit_write(&api, &attrs(&rt, "CREATE"), object, &mut allocation).await.unwrap();
+        assert_eq!(object["spec"]["type"], "LoadBalancer");
+        assert!(object["spec"]["healthCheckNodePort"].is_number(), "{object}");
+        assert!(object["spec"]["ports"][0]["nodePort"].is_number(), "{object}");
+        let status = Attributes { sub: Some("status"), old: Some(&object), ..attrs(&rt, "UPDATE") };
+        let updated = admit_write(&api, &status, object.clone(), &mut allocation).await.unwrap();
+        assert_eq!(updated["spec"], object["spec"]);
+        let seen = s.seen.lock().unwrap();
+        for (_, request) in seen.iter().filter(|(path, _)| path.starts_with("/validate")) {
+            assert_eq!(request.pointer("/request/object/spec"), Some(&object["spec"]));
+        }
+        assert_eq!(seen.len(), 4);
     }
 
     #[tokio::test]

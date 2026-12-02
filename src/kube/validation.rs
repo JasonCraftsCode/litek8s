@@ -395,6 +395,7 @@ fn service(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
         errs.push("spec.ports: Required value".to_string());
     }
     let mut names = std::collections::HashSet::new();
+    let mut node_ports = std::collections::HashSet::new();
     for (i, p) in ports.iter().enumerate() {
         let path = format!("spec.ports[{i}]");
         let name = p.get("name").and_then(Value::as_str).unwrap_or_default();
@@ -410,6 +411,18 @@ fn service(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
         }
         port_number(p.get("port").and_then(Value::as_i64).unwrap_or(0), &format!("{path}.port"), errs);
         protocol(p, &path, errs);
+        if let Some(node_port) = p.get("nodePort").filter(|v| !v.is_null()) {
+            match node_port.as_i64() {
+                None => errs.push(format!("{path}.nodePort: Invalid value: must be an integer")),
+                Some(port) if port != 0 => {
+                    let protocol = p.get("protocol").and_then(Value::as_str).unwrap_or("TCP");
+                    if !node_ports.insert((protocol, port)) {
+                        errs.push(format!("{path}.nodePort: Duplicate value: {port}"));
+                    }
+                }
+                _ => {}
+            }
+        }
         match p.get("targetPort") {
             Some(Value::String(t)) => {
                 for msg in port_name(t) {
@@ -438,10 +451,12 @@ fn service(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
             errs.push("spec.allocateLoadBalancerNodePorts: Invalid value: must be a boolean".into());
         }
     }
-    if matches!(svc_type, "NodePort" | "LoadBalancer")
-        && obj.pointer("/spec/externalTrafficPolicy").is_some_and(|policy| !matches!(policy.as_str(), Some("Cluster" | "Local")))
-    {
-        errs.push("spec.externalTrafficPolicy: Unsupported value: supported values: \"Cluster\", \"Local\"".into());
+    if let Some(policy) = obj.pointer("/spec/externalTrafficPolicy").filter(|v| !v.is_null() && v.as_str() != Some("")) {
+        if !super::service::externally_accessible(obj) {
+            errs.push("spec.externalTrafficPolicy: Forbidden: may only be set for externally accessible Services".into());
+        } else if !matches!(policy.as_str(), Some("Cluster" | "Local")) {
+            errs.push("spec.externalTrafficPolicy: Unsupported value: supported values: \"Cluster\", \"Local\"".into());
+        }
     }
     let health = |svc: &Value| svc.pointer("/spec/healthCheckNodePort").and_then(Value::as_i64).unwrap_or_default();
     if obj.pointer("/spec/healthCheckNodePort").is_some_and(|v| !v.is_null() && !v.is_i64()) {
@@ -466,7 +481,7 @@ fn service(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
     }
 }
 
-pub(super) fn service_class(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
+fn service_class(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
     use super::service::{is_load_balancer, load_balancer_class};
 
     let class = load_balancer_class(obj);

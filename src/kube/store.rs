@@ -545,7 +545,7 @@ impl Store {
     fn mutate(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>) -> Result<Value, StoreError> {
         match self.replicator.get() {
             Some(replicator) => replicator.replicate(Mutation::new(kind, key, object, expected_rv)?),
-            None => self.apply_local(kind, key, object, expected_rv),
+            None => self.apply_local(kind, key, object, expected_rv, true),
         }
     }
 
@@ -557,17 +557,21 @@ impl Store {
             Some(raw) => Some(serde_json::from_str(raw.get()).unwrap_or(Value::Null)),
             None => None,
         };
-        self.apply_local(mutation.kind, mutation.key.clone(), object, mutation.expected_rv)
+        // Older leaders accepted overlapping explicit NodePorts. Keep their
+        // committed entries and resourceVersions identical on every replica.
+        self.apply_local(mutation.kind, mutation.key.clone(), object, mutation.expected_rv, false)
     }
 
-    fn apply_local(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>) -> Result<Value, StoreError> {
+    fn apply_local(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>, check_ports: bool) -> Result<Value, StoreError> {
         let mut inner = self.inner.lock().unwrap();
         let result = match kind {
             MutationKind::Create => {
                 if inner.objects.contains_key(&key) {
                     return Err(StoreError::AlreadyExists);
                 }
-                check_service_ports(&inner, &key, object.as_ref())?;
+                if check_ports {
+                    check_service_ports(&inner, &key, object.as_ref())?;
+                }
                 self.commit(&mut inner, key, Some(object.unwrap_or(Value::Null)), EventType::Added)
             }
             MutationKind::Update | MutationKind::Delete => {
@@ -578,7 +582,9 @@ impl Store {
                     return Err(StoreError::Conflict);
                 }
                 if kind == MutationKind::Update {
-                    check_service_ports(&inner, &key, object.as_ref())?;
+                    if check_ports {
+                        check_service_ports(&inner, &key, object.as_ref())?;
+                    }
                     self.commit(&mut inner, key, Some(object.unwrap_or(Value::Null)), EventType::Modified)
                 } else {
                     self.commit(&mut inner, key, None, EventType::Deleted)

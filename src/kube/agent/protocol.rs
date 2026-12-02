@@ -32,6 +32,8 @@ pub const PROTOCOL_VERSION: &str = "litek8s-agent/v1";
 pub const MACHINE_FEATURE: &str = "machine";
 /// The agent sends [`Message::PodEvent`]s.
 pub const POD_EVENTS_FEATURE: &str = "pod-events";
+/// The agent respects the cluster's LoadBalancer owner.
+pub const LOAD_BALANCER_OWNER_FEATURE: &str = "load-balancer-owner";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

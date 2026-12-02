@@ -722,6 +722,7 @@ impl<R: PodRuntime> Agent<R> {
         }
         features.push(protocol::MACHINE_FEATURE.into());
         features.push(protocol::POD_EVENTS_FEATURE.into());
+        features.push(protocol::LOAD_BALANCER_OWNER_FEATURE.into());
         if self.csi.is_some() {
             features.push(csi::FEATURE.into());
         }

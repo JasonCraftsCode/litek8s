@@ -134,6 +134,7 @@ pub struct DevIntegrations {
     #[arg(long, value_enum, default_value = "disabled")]
     pub hpa_controller: HpaController,
     #[arg(long, value_enum, default_value = "bundled")]
+    #[serde(alias = "loadBalancerOwner")]
     pub loadbalancer_owner: LoadBalancerOwner,
     #[arg(long)]
     pub enable_rollout_policy: bool,

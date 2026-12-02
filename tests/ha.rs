@@ -213,6 +213,34 @@ fn cm(name: &str, data: Value) -> Value {
     json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}, "data": data})
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raft_serializes_new_service_node_port_acquisitions() {
+    const SERVICES: &str = "/api/v1/namespaces/default/services";
+    let root = tempfile::tempdir().unwrap();
+    let servers = cluster(root.path()).await;
+    let service = |name| json!({
+        "metadata": {"name": name},
+        "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 32080}]},
+    });
+    let first = service("first");
+    let second = service("second");
+    let (a, b) = tokio::join!(
+        http(&servers[1].addr, "POST", SERVICES, Some(&first), T),
+        http(&servers[2].addr, "POST", SERVICES, Some(&second), T),
+    );
+    let a = a.unwrap();
+    let b = b.unwrap();
+    assert!(matches!((a.0, b.0), (201, 422) | (422, 201)), "{a:?} {b:?}");
+    let (accepted, rejected) = if a.0 == 201 { ("first", "second") } else { ("second", "first") };
+    for server in &servers {
+        let (status, existing) = http(&server.addr, "GET", &format!("{SERVICES}/{accepted}"), None, T).await.unwrap();
+        assert_eq!(status, 200, "{existing}");
+        assert_eq!(existing["spec"]["ports"][0]["nodePort"], 32080);
+        let (status, response) = http(&server.addr, "GET", &format!("{SERVICES}/{rejected}"), None, T).await.unwrap();
+        assert_eq!(status, 404, "{response}");
+    }
+}
+
 /// Follow a watch from `rv`, appending (type, name, rv) and returning the
 /// last resourceVersion seen when the stream ends.
 async fn watch_once(addr: &str, rv: u64, out: &Arc<std::sync::Mutex<Vec<(String, String, u64)>>>, stop: &AtomicBool) -> Result<u64, String> {

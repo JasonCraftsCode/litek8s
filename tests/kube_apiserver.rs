@@ -476,6 +476,30 @@ async fn concurrent_service_creates_get_distinct_addresses() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn dry_run_and_rejected_services_release_their_allocations() -> Result<()> {
+    const PATH: &str = "/api/v1/namespaces/default/services";
+    let addr = start().await?;
+    let service = |name, port| json!({
+        "metadata": {"name": name},
+        "spec": {
+            "type": "LoadBalancer", "externalTrafficPolicy": "Local",
+            "ports": [{"port": port}],
+        },
+    });
+    let (code, dry) = post(&addr, &format!("{PATH}?dryRun=All"), service("dry", 80)).await?;
+    assert_eq!(code, 201, "{dry}");
+    let (code, invalid) = post(&addr, PATH, service("invalid", 0)).await?;
+    assert_eq!(code, 422, "{invalid}");
+    let (code, stored) = post(&addr, PATH, service("actual", 80)).await?;
+    assert_eq!(code, 201, "{stored}");
+    for field in ["/spec/clusterIP", "/spec/ports/0/nodePort", "/spec/healthCheckNodePort"] {
+        assert!(dry.pointer(field).is_some(), "{dry}");
+        assert_eq!(dry.pointer(field), stored.pointer(field), "{field}");
+    }
+    Ok(())
+}
+
 async fn patch_service(addr: &str, name: &str, subresource: &str, patch: Value) -> Result<(u16, Value)> {
     call(addr, "PATCH", &format!("/api/v1/namespaces/default/services/{name}{subresource}"), "application/merge-patch+json", &patch.to_string()).await
 }
