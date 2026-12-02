@@ -1235,15 +1235,19 @@ impl PodRuntime for CriPods {
             self.owned_sandbox(id).await? == Some(false),
             "CRI exec check requires an owned container"
         );
+        let command_timeout = timeout
+            .as_secs()
+            .saturating_add(u64::from(timeout.subsec_nanos() != 0))
+            .min(i32::MAX as u64);
         let result: Result<api::ExecSyncResponse> = self
             .runtime(
                 "ExecSync",
                 api::ExecSyncRequest {
                     container_id: id.into(),
                     cmd: command,
-                    timeout: timeout.as_secs().min(i32::MAX as u64) as i64,
+                    timeout: command_timeout as i64,
                 },
-                timeout.saturating_add(RPC_TIMEOUT),
+                Duration::from_secs(command_timeout).saturating_add(RPC_TIMEOUT),
             )
             .await;
         match result {
@@ -1663,13 +1667,13 @@ mod tests {
                         *count += 1;
                         *count
                     };
-                    if exec.cmd[2] == "slow-success" {
+                    if matches!(exec.cmd[2].as_str(), "slow-success" | "slow-hook") {
                         // Command completed, but process setup and output
                         // delivery together exceed the command's one second.
                         tokio::time::sleep(Duration::from_millis(1250)).await;
                     }
                     let code = match exec.cmd[2].as_str() {
-                        "unavailable" => "14",
+                        "unavailable" | "hook-error" => "14",
                         "transient" if count < 3 => "14",
                         "command-timeout" => "4",
                         _ => "0",
@@ -1782,6 +1786,24 @@ mod tests {
                 .is_err()
         );
         task.abort();
+
+        let target = ProbeTarget {
+            container: "app".into(),
+            container_id: "container".into(),
+            sandbox_id: None,
+            host_network: false,
+            host: "127.0.0.1".into(),
+            ports: Vec::new(),
+        };
+        for (command, expected) in [("slow-hook", true), ("hook-error", false)] {
+            let hook = serde_json::json!({"exec": {"command": ["sh", "-c", command]}});
+            assert_eq!(
+                probe::run_handler(&*runtime, &hook, &target, Duration::from_millis(999)).await,
+                expected,
+                "{command}"
+            );
+            assert_eq!(attempts.lock().unwrap()[command], 1);
+        }
         server.abort();
     }
 }

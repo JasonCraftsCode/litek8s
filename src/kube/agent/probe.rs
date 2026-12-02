@@ -176,13 +176,13 @@ fn exec_command(handler: &Value) -> Option<Vec<String>> {
 /// Run a lifecycle hook handler (`postStart`/`preStop`: exec, httpGet,
 /// tcpSocket or sleep); true when it succeeded.
 pub(crate) async fn run_handler<R: PodRuntime>(rt: &R, handler: &Value, target: &ProbeTarget, timeout: Duration) -> bool {
+    if let Some(command) = exec_command(handler) {
+        return rt.exec_check(&target.container_id, command, timeout).await.unwrap_or(false);
+    }
     tokio::time::timeout(timeout, async {
         if let Some(seconds) = handler.pointer("/sleep/seconds").and_then(Value::as_u64) {
             tokio::time::sleep(Duration::from_secs(seconds)).await;
             return true;
-        }
-        if let Some(command) = exec_command(handler) {
-            return rt.exec_check(&target.container_id, command, timeout).await.unwrap_or(false);
         }
         check_network(rt, handler, target, timeout).await
     }).await.unwrap_or(false)

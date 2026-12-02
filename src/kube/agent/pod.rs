@@ -1862,23 +1862,31 @@ impl<R: PodRuntime> Worker<R> {
             .min(30);
         let rt = self.agent.runtime().clone();
         // preStop hooks of running containers, within the grace period.
+        let hook_start = Instant::now();
         let hooks: Vec<_> = self
             .main
             .iter()
             .chain(self.init.iter())
-            .filter(|c| c.running())
+            .filter(|c| grace != 0 && c.running())
             .filter_map(|c| {
                 let hook = c.spec.pointer("/lifecycle/preStop").filter(|h| h.is_object())?.clone();
                 let target = self.hook_target(c, c.id.as_deref()?);
                 let rt = rt.clone();
                 Some(tokio::spawn(async move {
-                    probe::run_handler(&*rt, &hook, &target, Duration::from_secs(grace.max(1))).await;
+                    let budget = Duration::from_secs(grace);
+                    let _ = tokio::time::timeout(budget, probe::run_handler(&*rt, &hook, &target, budget)).await;
                 }))
             })
             .collect();
+        let ran_hooks = !hooks.is_empty();
         for h in hooks {
             let _ = h.await;
         }
+        let grace = if ran_hooks {
+            grace.saturating_sub(hook_start.elapsed().as_secs())
+        } else {
+            grace
+        };
         let mut ids = Vec::new();
         for c in self.main.iter_mut().chain(self.init.iter_mut()) {
             c.stop_probes();

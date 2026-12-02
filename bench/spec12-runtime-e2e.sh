@@ -12,6 +12,8 @@ if [[ $# != 2 || ! -r "$2" ]]; then
 fi
 # shellcheck source=bench/integrations-network-fixture.sh
 source "$here/integrations-network-fixture.sh"
+# shellcheck source=bench/spec12-runtime-probes.sh
+source "$here/spec12-runtime-probes.sh"
 
 namespace="spec12-runtime-$(date +%s)-$$"
 release=workflow-helm
@@ -19,7 +21,7 @@ chart="$here/../compat/fixtures/spec12/$release"
 cri_socket=/run/litek8s-external-network-fixture/containerd.sock
 cri_service=litek8s-fixture-containerd
 created=false
-stopped_runtime=false
+stopped_runtime=''
 stream_blocked=false
 cordoned=false
 rule="-d 127.0.0.1 -p tcp --dport 10010 -m comment --comment $namespace -j REJECT"
@@ -38,7 +40,7 @@ cleanup() {
   trap - EXIT
   set +e
   if "$stream_blocked"; then allow_streaming; fi
-  if "$stopped_runtime"; then on_b "sudo systemctl start $cri_service"; fi
+  if [[ -n "$stopped_runtime" ]]; then vm ssh "$stopped_runtime" "sudo systemctl start $cri_service"; fi
   if "$cordoned"; then k uncordon "$node_a"; fi
   if (( rc != 0 )); then
     log 'qualification failed'
@@ -146,54 +148,23 @@ k cordon "$node_a"
 h install "$release" "$state/chart" --wait --timeout 3m
 
 if [[ "$profile" == cri ]]; then
-  # CRI gRPC stays reachable. The initial startup and readiness commands
+  # CRI gRPC stays reachable. The postStart, startup and readiness commands
   # must succeed via ExecSync while the interactive transport is blocked.
   stream_blocked=true
   on_a "sudo iptables -w 5 -I OUTPUT $rule"
 fi
 
-kn apply -f - <<YAML
-apiVersion: v1
-kind: Pod
-metadata: {name: peer}
-spec:
-  nodeName: $node_a
-  terminationGracePeriodSeconds: 2
-  containers:
-    - name: peer
-      image: $(sed -n 's/^image: //p' "$chart/values.yaml")
-      imagePullPolicy: Always
-      command:
-        - sh
-        - -ec
-        - |
-          echo runtime-peer-started
-          touch /tmp/started /tmp/ready
-          while sleep 1; do echo runtime-peer-follow; done
-      startupProbe:
-        exec: {command: [test, -f, /tmp/started]}
-        periodSeconds: 2
-        timeoutSeconds: 3
-        failureThreshold: 15
-      readinessProbe:
-        exec: {command: [test, -f, /tmp/ready]}
-        periodSeconds: 1
-        timeoutSeconds: 3
-        failureThreshold: 1
-YAML
-
-kn wait --for=condition=Ready pod/peer --timeout=180s
+peer_image=$(sed -n 's/^image: //p' "$chart/values.yaml")
+runtime_peer_start "$node_a" "$peer_image"
 kn get pod peer -o json | jq -e '.status.containerStatuses[0] | .started == true and .ready == true and (.imageID | length) > 0'
 if "$stream_blocked"; then
   if exec_pod peer -- true; then fail 'interactive CRI exec unexpectedly succeeded with the streaming port blocked'; fi
   allow_streaming
-  log 'CRI startup and readiness probes passed while interactive streaming was blocked'
+  log 'CRI postStart, startup and readiness probes passed while interactive streaming was blocked'
 fi
 
-kn exec peer -- rm /tmp/ready
-kn wait --for=condition=Ready=false pod/peer --timeout=30s
-kn exec peer -- touch /tmp/ready
-kn wait --for=condition=Ready pod/peer --timeout=30s
+runtime_peer_readiness
+log 'verified postStart exec, nonzero-command and timeout probes'
 kn logs peer | grep -Fx runtime-peer-started
 # grep stops the follow stream after the first new line. The guest timeout
 # also terminates kubectl if a broken stream stops producing output.
@@ -297,15 +268,19 @@ on_b "sudo systemctl restart litek8s-fixture-$profile-agent"
 verify_recovery
 
 if [[ "$profile" == cri ]]; then
-  stopped_runtime=true
-  on_b "sudo systemctl stop $cri_service"
-  k wait --for=condition=Ready=false "node/$node_b" --timeout=60s
-  assert_owner
-  verify_reservations
-  on_b "sudo systemctl start $cri_service"
-  stopped_runtime=false
-  k wait --for=condition=Ready "node/$node_b" --timeout=120s
-  verify_recovery
+  for node in "$node_b" "$node_a"; do
+    stopped_runtime=$node
+    vm ssh "$node" "sudo systemctl stop $cri_service"
+    k wait --for=condition=Ready=false "node/$node" --timeout=60s
+    assert_owner
+    verify_reservations
+    vm ssh "$node" "sudo systemctl start $cri_service"
+    stopped_runtime=''
+    k wait --for=condition=Ready "node/$node" --timeout=120s
+    verify_recovery
+  done
+  runtime_peer_readiness
+  log 'verified exec probes resumed on the same peer container after containerd recovery'
 fi
 log 'verified runtime recovery with the same Pod UIDs, IPs and container IDs'
 
