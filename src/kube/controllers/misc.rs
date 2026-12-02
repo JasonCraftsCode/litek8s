@@ -312,7 +312,11 @@ pub(crate) const LOCAL_PROVISIONER: &str = "litek8s.dev/local-path";
 
 /// A claim was deleted: delete (or release) the volume that was bound to it.
 pub(crate) fn reclaim_volumes(api: &ApiState, ns: &str, claim: &str, uid: &str) -> Result<Requeue, ApiError> {
-    if uid.is_empty() || api.get_object("", "persistentvolumeclaims", ns, claim).is_some() {
+    if uid.is_empty()
+        || api
+            .get_object("", "persistentvolumeclaims", ns, claim)
+            .is_some_and(|current| util::uid(&current) == uid)
+    {
         return Ok(None);
     }
     let (pvs, _) = api.store().list("", "persistentvolumes", None);

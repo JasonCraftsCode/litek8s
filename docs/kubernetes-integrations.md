@@ -191,9 +191,9 @@ server. Keep the node's CSI journal through restarts.
    CSI disabled. The controller repairs interrupted bindings and checks
    the claim UID before a Pod can use the volume. Upgrade the API servers
    before the agents so mount checks can read the current Node labels.
-   A completed claim becomes \`Lost\` if its named PV has a different or
-   missing reservation. Restoring the original claim UID to the intended
-   PV lets reconciliation recover the binding.
+   A completed claim becomes `Lost` if its named PV is missing or no longer
+   has this claim's reservation. Restoring the original claim UID to the
+   intended PV lets reconciliation recover the binding.
    An explicit `storageClassName: ""` requests a classless PV.
 
 Keep the old StorageClass, PVs, PVCs and node data. The switch affects

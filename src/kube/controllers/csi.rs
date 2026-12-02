@@ -338,11 +338,25 @@ pub(crate) fn protect_claim(api: &ApiState, claim: &Value) -> Result<Value, ApiE
     )
 }
 
-pub(crate) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), ApiError> {
+pub(crate) fn bind(api: &ApiState, claim: &Value, pv: Value) -> Result<(), ApiError> {
+    let install_protection = api.integrations().enable_csi || has_csi_source(&pv);
+    bind_with_protection(api, claim, pv, install_protection)
+}
+
+fn bind_with_protection(
+    api: &ApiState,
+    claim: &Value,
+    mut pv: Value,
+    install_protection: bool,
+) -> Result<(), ApiError> {
     if s(claim, "/spec/volumeMode") == "Block" || s(&pv, "/spec/volumeMode") == "Block" {
         return Err(ApiError::bad_request("raw block volumes are unsupported"));
     }
-    let claim = protect_claim(api, claim)?;
+    let claim = if install_protection {
+        protect_claim(api, claim)?
+    } else {
+        claim.clone()
+    };
     let (ns, name) = util::ns_name(&claim);
     let pv_name = util::name(&pv);
     let reference = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "namespace": ns, "name": name, "uid": util::uid(&claim)});
@@ -409,6 +423,20 @@ fn protect(
     api.update_object("", resource, object)
 }
 
+fn claim_expects_csi(api: &ApiState, claim: &Value) -> bool {
+    if class(api, claim).as_ref().is_some_and(external_class) {
+        return true;
+    }
+    let provisioner = s(
+        claim,
+        "/metadata/annotations/volume.kubernetes.io~1storage-provisioner",
+    );
+    !matches!(
+        provisioner,
+        "" | "kubernetes.io/no-provisioner" | super::misc::LOCAL_PROVISIONER
+    )
+}
+
 pub(crate) fn reconcile_claim(
     api: &ApiState,
     ns: &str,
@@ -443,43 +471,60 @@ pub(crate) fn reconcile_claim(
     }
 
     if let Some(pv) = reserved_bundled_volume(api, &claim) {
-        bind(api, &claim, pv)?;
+        bind_with_protection(api, &claim, pv, enable_csi)?;
         return Ok(None);
     }
-    let volume = api.get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName"));
-    if let Some(pv) = &volume
-        && (has_local_source(pv) || (enable_csi && has_csi_source(pv)))
-        && binding_completed(&claim)
-        && (s(pv, "/spec/claimRef/uid") != s(&claim, "/metadata/uid")
-            || s(pv, "/spec/claimRef/name") != name
-            || s(pv, "/spec/claimRef/namespace") != ns)
-    {
-        if s(&claim, "/status/phase") != "Lost" {
-            // The current PV may be a same-name replacement. Keep the
-            // binding name for diagnosis and require the original identity.
-            util::write_status(
-                api,
-                "",
-                "persistentvolumeclaims",
-                &claim,
-                json!({"phase": "Lost"}),
-            )?;
-            util::record_event(
-                api,
-                &claim,
-                "Warning",
-                "ClaimMisbound",
-                "The named volume no longer has this claim's reservation",
-                "persistentvolume-controller",
-            );
+    let volume_name = s(&claim, "/spec/volumeName");
+    let volume = api.get_object("", "persistentvolumes", "", volume_name);
+    if !volume_name.is_empty() && binding_completed(&claim) {
+        let missing = volume.is_none() && (enable_csi || !claim_expects_csi(api, &claim));
+        let misbound = volume.as_ref().is_some_and(|pv| {
+            (has_local_source(pv) || (enable_csi && has_csi_source(pv)))
+                && (s(pv, "/spec/claimRef/uid") != s(&claim, "/metadata/uid")
+                    || s(pv, "/spec/claimRef/name") != name
+                    || s(pv, "/spec/claimRef/namespace") != ns)
+        });
+        if missing || misbound {
+            if s(&claim, "/status/phase") != "Lost" {
+                // The current PV may be gone or a same-name replacement. Keep the
+                // binding name for diagnosis and require the original identity.
+                util::write_status(
+                    api,
+                    "",
+                    "persistentvolumeclaims",
+                    &claim,
+                    json!({"phase": "Lost"}),
+                )?;
+                let (reason, message) = if missing {
+                    (
+                        "ClaimLost",
+                        "Bound claim has lost its PersistentVolume. Data on the volume is lost!",
+                    )
+                } else {
+                    (
+                        "ClaimMisbound",
+                        "The named volume no longer has this claim's reservation",
+                    )
+                };
+                util::record_event(
+                    api,
+                    &claim,
+                    "Warning",
+                    reason,
+                    message,
+                    "persistentvolume-controller",
+                );
+            }
+            return Ok(None);
         }
-        return Ok(None);
     }
     if let Some(pv) = volume.as_ref().filter(|pv| !has_csi_source(pv)) {
         if util::claim_bound_to_volume(&claim, pv) && s(pv, "/status/phase") == "Bound" {
-            protect_claim(api, &claim)?;
+            if enable_csi {
+                protect_claim(api, &claim)?;
+            }
         } else if let Some(candidate) = matching_volume(api, &claim, None) {
-            bind(api, &claim, candidate)?;
+            bind_with_protection(api, &claim, candidate, enable_csi)?;
         }
         return Ok(None);
     }
@@ -510,7 +555,7 @@ pub(crate) fn reconcile_claim(
     }
     let node = api.get_object("", "nodes", "", selected_node(&claim));
     if let Some(pv) = matching_volume(api, &claim, node.as_ref()) {
-        bind(api, &claim, pv)?;
+        bind_with_protection(api, &claim, pv, true)?;
     }
     Ok(None)
 }
@@ -539,9 +584,13 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
     let bound = claim
         .as_ref()
         .is_some_and(|claim| util::claim_bound_to_volume(claim, &pv));
-    // The scheduler rejects deleting claims. A Pod already assigned to a
-    // protected claim can still finish attachment after a restart, even if
-    // the controller did not persist the Pod's own finalizer yet.
+    // The scheduler and pod assignment endpoints reject deleting claims. A Pod
+    // already assigned before claim deletion can still finish attachment after
+    // a restart, even if the controller did not persist the Pod's finalizer yet.
+    let claim_deleting = claim.as_ref().is_some_and(util::is_deleting);
+    let claim_deleted_at = claim
+        .as_ref()
+        .and_then(|c| util::parse_time(s(c, "/metadata/deletionTimestamp")));
     let usable_by_assigned_pods = bound
         && claim
             .as_ref()
@@ -564,8 +613,17 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         .filter_map(|pod| {
             let node = s(pod, "/spec/nodeName");
             let protected = pod_protected(pod);
+            // An attachment already published for this node belongs to the
+            // holder that created it. A pod created after deletion is a new
+            // consumer even when it lands on that same node.
+            let admitted_before_claim_deletion = !claim_deleting
+                || protected
+                || util::parse_time(s(pod, "/metadata/creationTimestamp"))
+                    .zip(claim_deleted_at)
+                    .is_some_and(|(created, deleted)| created <= deleted);
             let eligible = util::is_active(pod)
                 && usable_by_assigned_pods
+                && admitted_before_claim_deletion
                 && (super::scheduler::volume_node_selector(&pv).is_none()
                     || api
                         .get_object("", "nodes", "", node)
@@ -640,6 +698,7 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
             current.insert((*node).into(), attachment);
         }
     } else if claim.is_none() && !uid.is_empty() && desired.is_empty() && current.is_empty() {
+        let pv_uid = util::uid(&pv).to_string();
         pv = protect(api, "persistentvolumes", pv, VOLUME_PROTECTION, false)?;
         if s(&pv, "/status/phase") != "Released" {
             util::write_status(
@@ -650,24 +709,43 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
                 json!({"phase": "Released"}),
             )?;
         }
+        let Some(released) = api.get_object("", "persistentvolumes", "", name) else {
+            return Ok(None);
+        };
+        if util::uid(&released) != pv_uid
+            || s(&released, "/status/phase") != "Released"
+            || s(&released, "/spec/claimRef/namespace") != ns
+            || s(&released, "/spec/claimRef/name") != claim_name
+            || s(&released, "/spec/claimRef/uid") != uid
+        {
+            return Ok(None);
+        }
         // Keep Delete reclaim behind the sidecar's finalizer. A static PV
         // may have no external provisioner and must be retained in that case.
-        if s(&pv, "/spec/persistentVolumeReclaimPolicy") == "Delete"
+        if s(&released, "/spec/persistentVolumeReclaimPolicy") == "Delete"
             && !s(
-                &pv,
+                &released,
                 "/metadata/annotations/pv.kubernetes.io~1provisioned-by",
             )
             .is_empty()
-            && pv
+            && released
                 .pointer("/metadata/finalizers")
                 .and_then(Value::as_array)
                 .is_some_and(|f| {
                     f.iter()
                         .any(|f| f == "external-provisioner.volume.kubernetes.io/finalizer")
                 })
-            && !util::is_deleting(&pv)
+            && !util::is_deleting(&released)
+            && let Err(error) = api.delete_named_at_version(
+                "",
+                "persistentvolumes",
+                "",
+                name,
+                crate::kube::store::resource_version(&released),
+            )
+            && !error.is_not_found()
         {
-            api.delete_named("", "persistentvolumes", "", name)?;
+            return Err(error);
         }
     }
     Ok(None)
@@ -1090,6 +1168,394 @@ mod tests {
         assert!(!pod_protected(&get("first")));
         assert!(pod_protected(&get("second")));
         assert_eq!(get("first")["status"]["phase"], "Succeeded");
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_csi_does_not_install_pvc_protection_on_local_claims() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        assert!(!api.integrations().enable_csi);
+        let claim = api.create_object(
+            "",
+            "persistentvolumeclaims",
+            Some("default"),
+            json!({
+                "metadata": {"name": "local-data"},
+                "spec": {
+                    "storageClassName": "local-path",
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}}
+                }
+            }),
+        )?;
+        super::super::scheduler::provision(&api, &claim, "worker")?;
+        let pv_name = format!("pvc-{}", util::uid(&claim));
+        let pv = api
+            .get_object("", "persistentvolumes", "", &pv_name)
+            .expect("local provisioner creates the reserved PV");
+        assert_eq!(s(&pv, "/status/phase"), "Bound");
+        let bound = api
+            .get_object("", "persistentvolumeclaims", "default", "local-data")
+            .unwrap();
+        assert_eq!(s(&bound, "/status/phase"), "Bound");
+        assert!(!claim_protected(&bound));
+        reconcile_claim(&api, "default", "local-data", false)?;
+        let after = api
+            .get_object("", "persistentvolumeclaims", "default", "local-data")
+            .unwrap();
+        assert!(!claim_protected(&after));
+        // Deleting the PVC succeeds immediately without needing a CSI-disabled
+        // leader to strip a finalizer.
+        api.delete_named("", "persistentvolumeclaims", "default", "local-data")?;
+        assert!(
+            api.get_object("", "persistentvolumeclaims", "default", "local-data")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn csi_reclaim_checks_persisted_released_policy_and_deletes_at_version() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let (claim, pv) = claim_and_volume(&api, "ReadWriteOnce")?;
+        let mut pv = pv;
+        pv["metadata"]["annotations"] = json!({"pv.kubernetes.io/provisioned-by": "test.csi"});
+        pv["metadata"]["finalizers"] =
+            json!(["external-provisioner.volume.kubernetes.io/finalizer"]);
+        pv["spec"]["persistentVolumeReclaimPolicy"] = json!("Delete");
+        let pv = api.update_object("", "persistentvolumes", pv)?;
+        bind(&api, &claim, pv)?;
+        api.delete_named("", "persistentvolumeclaims", "default", "data")?;
+        reconcile_claim(&api, "default", "data", true)?;
+        assert!(
+            api.get_object("", "persistentvolumeclaims", "default", "data")
+                .is_none()
+        );
+
+        // Changing policy to Retain keeps the Released PV intact.
+        let mut retained = api.get_object("", "persistentvolumes", "", "disk").unwrap();
+        retained["spec"]["persistentVolumeReclaimPolicy"] = json!("Retain");
+        api.update_object("", "persistentvolumes", retained)?;
+        reconcile_volume(&api, "disk")?;
+        let after_retain = api.get_object("", "persistentvolumes", "", "disk").unwrap();
+        assert_eq!(s(&after_retain, "/status/phase"), "Released");
+        assert!(!util::is_deleting(&after_retain));
+
+        // Switching back to Delete on the Released revision deletes at that revision.
+        let mut deletable = after_retain;
+        deletable["spec"]["persistentVolumeReclaimPolicy"] = json!("Delete");
+        api.update_object("", "persistentvolumes", deletable)?;
+        reconcile_volume(&api, "disk")?;
+        let deleting = api.get_object("", "persistentvolumes", "", "disk").unwrap();
+        assert!(util::is_deleting(&deleting));
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_claim_rejects_late_consumers_without_disrupting_existing_holder()
+    -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let (claim, pv) = claim_and_volume(&api, "ReadWriteMany")?;
+        bind(&api, &claim, pv)?;
+        for node in ["node-a", "node-b"] {
+            api.create_object("", "nodes", None, json!({"metadata": {"name": node}}))?;
+            api.create_object(
+                GROUP,
+                "csinodes",
+                None,
+                json!({"metadata": {"name": node}, "spec": {"drivers": [{"name": "test.csi", "nodeID": node}]}}),
+            )?;
+        }
+        // Existing holder assigned before claim deletion.
+        api.create_object(
+            "",
+            "pods",
+            Some("default"),
+            json!({
+                "metadata": {"name": "holder"},
+                "spec": {
+                    "nodeName": "node-a",
+                    "containers": [{"name": "app", "image": "busybox"}],
+                    "volumes": [{"name": "disk", "persistentVolumeClaim": {"claimName": "data"}}]
+                }
+            }),
+        )?;
+        api.delete_named("", "persistentvolumeclaims", "default", "data")?;
+        let deleting_claim = api
+            .get_object("", "persistentvolumeclaims", "default", "data")
+            .unwrap();
+        assert!(util::is_deleting(&deleting_claim));
+        reconcile_volume(&api, "disk")?;
+        let holder = api.get_object("", "pods", "default", "holder").unwrap();
+        assert!(pod_protected(&holder));
+
+        // Direct creation of a new assigned Pod targeting the deleting PVC is rejected.
+        let err = api
+            .create_object(
+                "",
+                "pods",
+                Some("default"),
+                json!({
+                    "metadata": {"name": "late-direct"},
+                    "spec": {
+                        "nodeName": "node-b",
+                        "containers": [{"name": "app", "image": "busybox"}],
+                        "volumes": [{"name": "disk", "persistentVolumeClaim": {"claimName": "data"}}]
+                    }
+                }),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("being deleted"), "{}", err.message);
+
+        // Defense-in-depth: a pod inserted after deletion gets neither
+        // protection nor an attachment, including one placed on the node
+        // that already has the holder's attachment.
+        let late_ts = util::parse_time(s(&deleting_claim, "/metadata/deletionTimestamp"))
+            .unwrap()
+            + chrono::Duration::seconds(5);
+        let late_pod = |name, node| {
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": name,
+                    "namespace": "default",
+                    "uid": format!("{name}-uid"),
+                    "creationTimestamp": late_ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                },
+                "spec": {
+                    "nodeName": node,
+                    "containers": [{"name": "app", "image": "busybox"}],
+                    "volumes": [{"name": "disk", "persistentVolumeClaim": {"claimName": "data"}}]
+                }
+            })
+        };
+        for (name, node) in [("late-stored", "node-b"), ("late-same-node", "node-a")] {
+            api.store()
+                .create(
+                    crate::kube::store::ObjectKey::new("", "pods", "default", name),
+                    late_pod(name, node),
+                )
+                .unwrap();
+        }
+        reconcile_volume(&api, "disk")?;
+        let holder = api.get_object("", "pods", "default", "holder").unwrap();
+        let late = api.get_object("", "pods", "default", "late-stored").unwrap();
+        let late_same = api.get_object("", "pods", "default", "late-same-node").unwrap();
+        assert!(pod_protected(&holder));
+        assert!(!pod_protected(&late));
+        assert!(!pod_protected(&late_same));
+        let attachments = api.store().list(GROUP, "volumeattachments", None).0;
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(s(&attachments[0], "/spec/nodeName"), "node-a");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn old_uid_local_reclaim_runs_after_same_name_recreation_and_resync() -> anyhow::Result<()>
+    {
+        let api = std::sync::Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let old_claim = api.create_object(
+            "",
+            "persistentvolumeclaims",
+            Some("default"),
+            json!({
+                "metadata": {"name": "data"},
+                "spec": {"storageClassName": "local-path", "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}}}
+            }),
+        )?;
+        let old_uid = util::uid(&old_claim).to_string();
+        super::super::scheduler::provision(&api, &old_claim, "worker")?;
+        let old_pv = format!("pvc-{old_uid}");
+        api.delete_named("", "persistentvolumeclaims", "default", "data")?;
+        // Same-name PVC recreated with a new UID before reclaim runs.
+        let new_claim = api.create_object(
+            "",
+            "persistentvolumeclaims",
+            Some("default"),
+            json!({
+                "metadata": {"name": "data"},
+                "spec": {"storageClassName": "local-path", "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}}}
+            }),
+        )?;
+        assert_ne!(util::uid(&new_claim), old_uid);
+        super::super::misc::reclaim_volumes(&api, "default", "data", &old_uid)?;
+        assert!(api.get_object("", "persistentvolumes", "", &old_pv).is_none());
+        assert!(
+            api.get_object("", "persistentvolumeclaims", "default", "data")
+                .is_some()
+        );
+
+        // Resync recovers a finished local binding after leadership change / restart.
+        // The claim is deleted before the controller starts, so the delete event is gone.
+        let gone = api.create_object(
+            "",
+            "persistentvolumeclaims",
+            Some("default"),
+            json!({
+                "metadata": {"name": "gone"},
+                "spec": {"storageClassName": "", "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}}}
+            }),
+        )?;
+        let gone_uid = util::uid(&gone);
+        let orphan_pv = format!("pvc-{gone_uid}");
+        api.create_object(
+            "",
+            "persistentvolumes",
+            None,
+            json!({
+                "metadata": {
+                    "name": orphan_pv,
+                    "annotations": {"pv.kubernetes.io/provisioned-by": super::super::misc::LOCAL_PROVISIONER}
+                },
+                "spec": {
+                    "storageClassName": "local-path",
+                    "persistentVolumeReclaimPolicy": "Delete",
+                    "accessModes": ["ReadWriteOnce"],
+                    "capacity": {"storage": "1Gi"},
+                    "local": {"path": format!("/var/lib/litek8s/volumes/{orphan_pv}")},
+                    "claimRef": {"namespace": "default", "name": "gone", "uid": gone_uid}
+                }
+            }),
+        )?;
+        assert_eq!(
+            s(
+                &api.get_object("", "persistentvolumes", "", &orphan_pv).unwrap(),
+                "/status/phase"
+            ),
+            "Bound"
+        );
+        api.delete_named("", "persistentvolumeclaims", "default", "gone")?;
+        // A UID pre-bind whose claim does not exist yet is not a finished binding.
+        api.create_object(
+            "",
+            "persistentvolumes",
+            None,
+            json!({
+                "metadata": {"name": "prebound"},
+                "spec": {
+                    "persistentVolumeReclaimPolicy": "Delete",
+                    "accessModes": ["ReadWriteOnce"],
+                    "capacity": {"storage": "1Gi"},
+                    "hostPath": {"path": "/vol/prebound"},
+                    "claimRef": {"namespace": "default", "name": "future", "uid": "future-uid"}
+                }
+            }),
+        )?;
+        assert_eq!(
+            s(
+                &api.get_object("", "persistentvolumes", "", "prebound").unwrap(),
+                "/status/phase"
+            ),
+            "Available"
+        );
+        let manager = tokio::spawn(super::super::run(api.clone()));
+        let mut reclaimed = false;
+        for _ in 0..40 {
+            if api.get_object("", "persistentvolumes", "", &orphan_pv).is_none() {
+                reclaimed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        manager.abort();
+        assert!(reclaimed, "resync should reclaim orphaned local PV");
+        let prebound = api.get_object("", "persistentvolumes", "", "prebound").unwrap();
+        assert_eq!(s(&prebound, "/status/phase"), "Available");
+        assert!(!util::is_deleting(&prebound));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_or_replaced_pv_marks_completed_claim_lost_via_controller() -> anyhow::Result<()>
+    {
+        let api = std::sync::Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let claim_a = api.create_object(
+            "",
+            "persistentvolumeclaims",
+            Some("default"),
+            json!({
+                "metadata": {"name": "claim-a"},
+                "spec": {"storageClassName": "", "volumeName": "disk-a", "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}}}
+            }),
+        )?;
+        let claim_b = api.create_object(
+            "",
+            "persistentvolumeclaims",
+            Some("default"),
+            json!({
+                "metadata": {"name": "claim-b"},
+                "spec": {"storageClassName": "", "volumeName": "disk-b", "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}}}
+            }),
+        )?;
+        let pv_a = api.create_object(
+            "",
+            "persistentvolumes",
+            None,
+            json!({
+                "metadata": {"name": "disk-a"},
+                "spec": {
+                    "hostPath": {"path": "/vol-a"},
+                    "accessModes": ["ReadWriteOnce"],
+                    "capacity": {"storage": "1Gi"},
+                    "claimRef": {"namespace": "default", "name": "claim-a", "uid": util::uid(&claim_a)}
+                }
+            }),
+        )?;
+        let pv_b = api.create_object(
+            "",
+            "persistentvolumes",
+            None,
+            json!({
+                "metadata": {"name": "disk-b"},
+                "spec": {
+                    "hostPath": {"path": "/vol-b"},
+                    "accessModes": ["ReadWriteOnce"],
+                    "capacity": {"storage": "1Gi"},
+                    "claimRef": {"namespace": "default", "name": "claim-b", "uid": util::uid(&claim_b)}
+                }
+            }),
+        )?;
+        bind(&api, &claim_a, pv_a)?;
+        bind(&api, &claim_b, pv_b)?;
+
+        let manager = tokio::spawn(super::super::run(api.clone()));
+        // Case 1: PV deleted -> claim-a becomes Lost.
+        api.delete_named("", "persistentvolumes", "", "disk-a")?;
+        // Case 2: PV replaced referencing another claim -> claim-b becomes Lost via PV event.
+        api.delete_named("", "persistentvolumes", "", "disk-b")?;
+        api.create_object(
+            "",
+            "persistentvolumes",
+            None,
+            json!({
+                "metadata": {"name": "disk-b"},
+                "spec": {
+                    "hostPath": {"path": "/vol-b"},
+                    "accessModes": ["ReadWriteOnce"],
+                    "capacity": {"storage": "1Gi"},
+                    "claimRef": {"namespace": "default", "name": "other-claim", "uid": "other-uid"}
+                }
+            }),
+        )?;
+
+        let mut both_lost = false;
+        for _ in 0..40 {
+            let a = api.get_object("", "persistentvolumeclaims", "default", "claim-a").unwrap();
+            let b = api.get_object("", "persistentvolumeclaims", "default", "claim-b").unwrap();
+            if s(&a, "/status/phase") == "Lost" && s(&b, "/status/phase") == "Lost" {
+                both_lost = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        manager.abort();
+        assert!(both_lost, "both missing-PV and replaced-PV claims should transition to Lost");
         Ok(())
     }
 }

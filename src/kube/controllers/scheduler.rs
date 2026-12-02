@@ -576,7 +576,11 @@ pub(crate) fn provision(api: &ApiState, pvc: &Value, node: &str) -> Result<(), A
     {
         return Ok(());
     }
-    let pvc = super::csi::protect_claim(api, pvc)?;
+    let pvc = if api.integrations().enable_csi {
+        super::csi::protect_claim(api, pvc)?
+    } else {
+        pvc.clone()
+    };
     let pv_name = format!("pvc-{}", util::uid(&pvc));
     let storage = pvc.pointer("/spec/resources/requests/storage").cloned().unwrap_or_else(|| json!("1Gi"));
     let access_modes = pvc.pointer("/spec/accessModes").cloned().unwrap_or_else(|| json!(["ReadWriteOnce"]));

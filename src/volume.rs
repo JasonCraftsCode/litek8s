@@ -17,6 +17,7 @@ use hyper::Method;
 use serde_json::{Value, json};
 
 use crate::kube::controllers::util::is_terminal;
+use crate::kube::controllers::{scheduler, util};
 use crate::remote::{Ssh, sh_quote};
 use crate::ui::client::{Endpoint, enc};
 
@@ -123,6 +124,96 @@ fn fresh_metadata(meta: &Value, drop_annotations: &[&str]) -> Value {
         m.insert("annotations".into(), Value::Object(annotations));
     }
     Value::Object(m)
+}
+
+/// Verify that `pvc` and `pv` are actively bound to each other by UID.
+pub(crate) fn verify_bound<'a>(
+    pvc: &'a Value,
+    pv: &'a Value,
+    ns: &str,
+    claim: &str,
+    pv_name: &str,
+) -> Result<(&'a str, &'a str)> {
+    if s(pvc, "/metadata/namespace") != ns || s(pvc, "/metadata/name") != claim {
+        bail!("claim {ns}/{claim} metadata does not match the requested claim");
+    }
+    if util::is_deleting(pvc) || util::is_deleting(pv) {
+        bail!("claim {ns}/{claim} or volume {pv_name} is being deleted");
+    }
+    if s(pv, "/metadata/name") != pv_name
+        || s(pv, "/status/phase") != "Bound"
+        || !util::claim_bound_to_volume(pvc, pv)
+    {
+        bail!("claim {ns}/{claim} is not actively bound to {pv_name}");
+    }
+    let claim_uid = s(pvc, "/metadata/uid");
+    let pv_uid = s(pv, "/metadata/uid");
+    if claim_uid.is_empty() || pv_uid.is_empty() {
+        bail!("claim {ns}/{claim} or volume {pv_name} is missing a UID");
+    }
+    Ok((claim_uid, pv_uid))
+}
+
+/// Resolve the single cluster Node selected by `pv`'s node affinity.
+pub(crate) fn resolve_source_node<'a>(pv: &Value, nodes: &'a [Value]) -> Result<&'a Value> {
+    let pv_name = s(pv, "/metadata/name");
+    if scheduler::volume_node_selector(pv).is_none() {
+        bail!("{pv_name}: its node affinity does not pin it to one node");
+    }
+    let matched: Vec<&Value> = nodes
+        .iter()
+        .filter(|node| scheduler::volume_fits_node(pv, node))
+        .collect();
+    match matched.as_slice() {
+        [node] => Ok(*node),
+        [] => bail!("{pv_name}: its node affinity matches no node"),
+        many => {
+            let names: Vec<&str> = many.iter().map(|n| s(n, "/metadata/name")).collect();
+            bail!(
+                "{pv_name}: its node affinity matches multiple nodes ({})",
+                names.join(", ")
+            );
+        }
+    }
+}
+
+/// Build the replacement PV manifest for `to_node` and verify that its node
+/// affinity uniquely selects `to_node` among `nodes`.
+pub(crate) fn moved_pv_for_destination(
+    pv: &Value,
+    to_node: &Value,
+    nodes: &[Value],
+) -> Result<Value> {
+    let to_name = s(to_node, "/metadata/name");
+    if to_name.is_empty() || util::is_deleting(to_node) {
+        bail!("destination node {to_name:?} is unavailable");
+    }
+    let selector_value = if scheduler::bundled_volume_node(pv).is_some() {
+        to_name.to_string()
+    } else {
+        let key = pv
+            .pointer("/spec/nodeAffinity/required/nodeSelectorTerms/0/matchExpressions/0/key")
+            .and_then(Value::as_str)
+            .unwrap_or("kubernetes.io/hostname");
+        util::labels_of(to_node)
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .with_context(|| {
+                format!("destination node {to_name} has no {key:?} label for volume affinity")
+            })?
+    };
+    let candidate = moved_pv(pv, &selector_value);
+    let selected = resolve_source_node(&candidate, nodes).with_context(|| {
+        format!("proposed affinity for destination node {to_name} is not unique")
+    })?;
+    if s(selected, "/metadata/name") != to_name {
+        bail!(
+            "proposed affinity selected node {} instead of destination {to_name}",
+            s(selected, "/metadata/name")
+        );
+    }
+    Ok(candidate)
 }
 
 /// The PV again, on `node`, bound in advance to its claim.
@@ -265,6 +356,11 @@ async fn wait_gone(ep: &Endpoint, path: &str, what: &str) -> Result<()> {
     }
 }
 
+async fn list_nodes(ep: &Endpoint) -> Result<Vec<Value>> {
+    let v = ep.json(Method::GET, "/api/v1/nodes", None).await?;
+    Ok(v["items"].as_array().cloned().unwrap_or_default())
+}
+
 async fn list_pods(ep: &Endpoint, ns: &str) -> Result<Vec<Value>> {
     let v = ep
         .json(
@@ -389,26 +485,24 @@ pub async fn run(args: MoveArgs) -> Result<()> {
     }
     let pv_path = format!("/api/v1/persistentvolumes/{}", enc(&pv_name));
     let pv = ep.json(Method::GET, &pv_path, None).await?;
+    let (claim_uid, pv_uid) = verify_bound(&pvc, &pv, ns, claim, &pv_name)?;
+    let (claim_uid, pv_uid) = (claim_uid.to_string(), pv_uid.to_string());
     if pv.pointer("/spec/local").is_none() && pv.pointer("/spec/hostPath").is_none() {
         bail!("{pv_name} is not a local volume: nothing on a node to move");
     }
-    let from = pv_node(&pv)
-        .with_context(|| format!("{pv_name}: its node affinity does not name one node"))?;
+    let nodes = list_nodes(&ep).await?;
+    let from_node = resolve_source_node(&pv, &nodes)?.clone();
+    let from = s(&from_node, "/metadata/name").to_string();
     if from == args.to {
         bail!("{ns}/{claim} is already on {from}");
     }
-    let from_node = ep
-        .json(Method::GET, &format!("/api/v1/nodes/{}", enc(&from)), None)
-        .await
-        .with_context(|| format!("node {from}"))?;
-    let to_node = ep
-        .json(
-            Method::GET,
-            &format!("/api/v1/nodes/{}", enc(&args.to)),
-            None,
-        )
-        .await
+    let to_node = nodes
+        .iter()
+        .find(|n| s(n, "/metadata/name") == args.to)
+        .cloned()
         .with_context(|| format!("node {}", args.to))?;
+    let to_uid = s(&to_node, "/metadata/uid").to_string();
+    let _ = moved_pv_for_destination(&pv, &to_node, &nodes)?;
     let (from_ssh, to_ssh) = (node_ssh(&from_node)?, node_ssh(&to_node)?);
     let dir = volume_dir(&args.node_dir, &pv_name);
 
@@ -485,33 +579,89 @@ pub async fn run(args: MoveArgs) -> Result<()> {
             bail!("pods began using {ns}/{claim} while the data was being copied");
         }
         println!("  copied and checked: {after} (files bytes)");
-        anyhow::Ok(())
+        let current_pvc = ep.json(Method::GET, &pvc_path, None).await?;
+        let current_pv = ep.json(Method::GET, &pv_path, None).await?;
+        if verify_bound(&current_pvc, &current_pv, ns, claim, &pv_name)?
+            != (claim_uid.as_str(), pv_uid.as_str())
+        {
+            bail!("claim {ns}/{claim} or volume {pv_name} changed during the copy");
+        }
+        let current_nodes = list_nodes(&ep).await?;
+        if s(resolve_source_node(&current_pv, &current_nodes)?, "/metadata/name") != from {
+            bail!("source node affinity for {pv_name} changed during the copy");
+        }
+        let current_to_node = current_nodes
+            .iter()
+            .find(|n| s(n, "/metadata/name") == args.to && s(n, "/metadata/uid") == to_uid)
+            .with_context(|| format!("destination node {} changed during the copy", args.to))?;
+        let new_pv = moved_pv_for_destination(&current_pv, current_to_node, &current_nodes)?;
+        let new_pvc = moved_pvc(&current_pvc, &pv_name);
+        anyhow::Ok((current_pvc, current_pv, new_pv, new_pvc))
     }
     .await;
-    if let Err(e) = moved {
-        let _ = scale(&ep, ns, &owners, false).await;
-        return Err(e);
-    }
+    let (current_pvc, current_pv, new_pv, new_pvc) = match moved {
+        Ok(state) => state,
+        Err(e) => {
+            let _ = scale(&ep, ns, &owners, false).await;
+            return Err(e);
+        }
+    };
 
     // Keep the original manifests where a person can find them if the swap stops halfway.
     let saved = std::env::temp_dir().join(format!("litek8s-volume-move-{pv_name}.json"));
     std::fs::write(
         &saved,
-        serde_json::to_vec_pretty(&json!({"pv": pv, "pvc": pvc}))?,
+        serde_json::to_vec_pretty(&json!({"pv": current_pv, "pvc": current_pvc}))?,
     )?;
-    let new_pv = moved_pv(&pv, &args.to);
-    let new_pvc = moved_pvc(&pvc, &pv_name);
     // Retain: deleting the PV object must not take the old copy with it.
-    ep.json_typed(
-        Method::PATCH,
-        &pv_path,
-        "application/merge-patch+json",
-        Some(&json!({"spec": {"persistentVolumeReclaimPolicy": "Retain"}})),
+    let retained = ep
+        .json_typed(
+            Method::PATCH,
+            &pv_path,
+            "application/merge-patch+json",
+            Some(&json!({
+                "metadata": {"resourceVersion": s(&current_pv, "/metadata/resourceVersion")},
+                "spec": {"persistentVolumeReclaimPolicy": "Retain"},
+            })),
+        )
+        .await?;
+    if s(&retained, "/metadata/uid") != pv_uid
+        || s(&retained, "/spec/persistentVolumeReclaimPolicy") != "Retain"
+        || s(&retained, "/spec/claimRef/uid") != claim_uid
+        || s(&retained, "/spec/claimRef/name") != claim
+        || s(&retained, "/spec/claimRef/namespace") != ns
+    {
+        bail!("could not confirm {pv_name} is still bound to {ns}/{claim}");
+    }
+    ep.json(
+        Method::DELETE,
+        &pvc_path,
+        Some(&json!({"preconditions": {
+            "uid": claim_uid,
+            "resourceVersion": s(&current_pvc, "/metadata/resourceVersion"),
+        }})),
     )
     .await?;
-    ep.json(Method::DELETE, &pvc_path, None).await?;
     wait_gone(&ep, &pvc_path, "the claim").await?;
-    ep.json(Method::DELETE, &pv_path, None).await?;
+    let released_pv = ep.json(Method::GET, &pv_path, None).await?;
+    if s(&released_pv, "/metadata/uid") != pv_uid
+        || s(&released_pv, "/spec/persistentVolumeReclaimPolicy") != "Retain"
+        || s(&released_pv, "/spec/claimRef/uid") != claim_uid
+        || s(&released_pv, "/spec/claimRef/name") != claim
+        || s(&released_pv, "/spec/claimRef/namespace") != ns
+        || util::is_deleting(&released_pv)
+    {
+        bail!("volume {pv_name} changed before deletion");
+    }
+    ep.json(
+        Method::DELETE,
+        &pv_path,
+        Some(&json!({"preconditions": {
+            "uid": pv_uid,
+            "resourceVersion": s(&released_pv, "/metadata/resourceVersion"),
+        }})),
+    )
+    .await?;
     wait_gone(&ep, &pv_path, "the volume").await?;
     ep.json(Method::POST, "/api/v1/persistentvolumes", Some(&new_pv))
         .await
@@ -668,5 +818,65 @@ mod tests {
             "/var/lib/litek8s/node-agent/crun/volumes/litek8s-pv-pvc-1"
         );
         assert!(measure_script("/a b").contains("'/a b'"));
+    }
+
+    #[test]
+    fn verify_bound_rejects_lost_or_mismatched_claim_uid() {
+        let bound_pv = pv();
+        let bound_pvc = json!({
+            "metadata": {
+                "name": "data-0", "namespace": "db", "uid": "c",
+                "annotations": {"pv.kubernetes.io/bind-completed": "yes"}
+            },
+            "spec": {"volumeName": "pvc-1"},
+            "status": {"phase": "Bound"}
+        });
+        assert_eq!(
+            verify_bound(&bound_pvc, &bound_pv, "db", "data-0", "pvc-1").unwrap(),
+            ("c", "u")
+        );
+
+        let mut lost = bound_pvc.clone();
+        lost["status"]["phase"] = json!("Lost");
+        assert!(verify_bound(&lost, &bound_pv, "db", "data-0", "pvc-1").is_err());
+
+        let mut other_uid = bound_pv.clone();
+        other_uid["spec"]["claimRef"]["uid"] = json!("other-claim-uid");
+        assert!(verify_bound(&bound_pvc, &other_uid, "db", "data-0", "pvc-1").is_err());
+    }
+
+    #[test]
+    fn static_volume_move_resolves_and_pins_aliased_nodes_uniquely() {
+        let mut static_pv = pv();
+        static_pv["metadata"]["annotations"] = json!({});
+        static_pv["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"][0]["matchExpressions"]
+            [0]["values"] = json!(["alias-a"]);
+        let node_a = json!({
+            "metadata": {"name": "node-a", "uid": "na", "labels": {"kubernetes.io/hostname": "alias-a"}}
+        });
+        let node_b = json!({
+            "metadata": {"name": "node-b", "uid": "nb", "labels": {"kubernetes.io/hostname": "alias-b"}}
+        });
+        let nodes = vec![node_a.clone(), node_b.clone()];
+
+        let src = resolve_source_node(&static_pv, &nodes).unwrap();
+        assert_eq!(s(src, "/metadata/name"), "node-a");
+
+        let moved = moved_pv_for_destination(&static_pv, &node_b, &nodes).unwrap();
+        assert_eq!(pv_node(&moved).as_deref(), Some("alias-b"));
+        assert_eq!(
+            s(resolve_source_node(&moved, &nodes).unwrap(), "/metadata/name"),
+            "node-b"
+        );
+
+        // Duplicate label on another node makes destination selection ambiguous.
+        let dup_node = json!({
+            "metadata": {"name": "node-c", "uid": "nc", "labels": {"kubernetes.io/hostname": "alias-b"}}
+        });
+        assert!(moved_pv_for_destination(&static_pv, &node_b, &[node_a.clone(), node_b.clone(), dup_node]).is_err());
+
+        // Missing affinity label on destination is rejected before changing resources.
+        let unlabeled = json!({"metadata": {"name": "node-d", "uid": "nd", "labels": {}}});
+        assert!(moved_pv_for_destination(&static_pv, &unlabeled, &[node_a, unlabeled.clone()]).is_err());
     }
 }

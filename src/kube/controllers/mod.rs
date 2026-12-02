@@ -288,6 +288,26 @@ impl Manager {
         for key in store.keys_of_resource("", "persistentvolumeclaims") {
             self.enqueue(Kind::BindClaim, &key.namespace, &key.name);
         }
+        for pv in store.list("", "persistentvolumes", None).0 {
+            if csi::has_csi_source(&pv) {
+                continue;
+            }
+            let claim_ns = util::s(&pv, "/spec/claimRef/namespace");
+            let claim_name = util::s(&pv, "/spec/claimRef/name");
+            let claim_uid = util::s(&pv, "/spec/claimRef/uid");
+            // Only a finished binding is reclaimable. A pre-bound volume stays
+            // Available until the claim exists, so a restart must not release it.
+            if util::s(&pv, "/status/phase") == "Bound"
+                && !claim_ns.is_empty()
+                && !claim_name.is_empty()
+                && !claim_uid.is_empty()
+                && !api
+                    .get_object("", "persistentvolumeclaims", claim_ns, claim_name)
+                    .is_some_and(|c| util::uid(&c) == claim_uid)
+            {
+                self.enqueue(Kind::VolumeClaim, claim_ns, &format!("{claim_name}|{claim_uid}"));
+            }
+        }
         if api.integrations().enable_csi {
             self.csi_node_labels = store.list("", "nodes", None).0.iter().map(|node| {
                 (util::name(node), node["metadata"]["labels"].clone())
@@ -502,14 +522,16 @@ impl Manager {
                         }
                     }
                 }
-                if !claim_name.is_empty() && (!storage_csi || self.api.integrations().enable_csi) {
-                    self.enqueue(Kind::BindClaim, util::s(obj, "/spec/claimRef/namespace"), claim_name);
-                } else if !storage_csi && event.event != EventType::Deleted && !util::is_deleting(obj) {
-                    // A PVC can name a static PV before the PV is usable.
+                if !storage_csi || self.api.integrations().enable_csi {
+                    if !claim_name.is_empty() {
+                        self.enqueue(Kind::BindClaim, util::s(obj, "/spec/claimRef/namespace"), claim_name);
+                    }
+                    // A PV deletion, replacement, or claimRef change can affect any PVC
+                    // naming this PV (including a bound claim transitioning to Lost).
                     for pvc in self.api.store().list("", "persistentvolumeclaims", None).0 {
                         if util::s(&pvc, "/spec/volumeName") == name {
-                            let (ns, claim_name) = util::ns_name(&pvc);
-                            self.enqueue(Kind::BindClaim, &ns, &claim_name);
+                            let (pvc_ns, pvc_name) = util::ns_name(&pvc);
+                            self.enqueue(Kind::BindClaim, &pvc_ns, &pvc_name);
                         }
                     }
                 }

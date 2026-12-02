@@ -2473,6 +2473,29 @@ impl ApiState {
         }
     }
 
+    /// Reject assigning a Pod to a node while any referenced PVC is deleting.
+    /// Existing holders that already have the same nodeName are unaffected.
+    fn check_pod_deleting_claims(&self, ns: &str, old: Option<&Value>, new: &Value) -> Result<(), ApiError> {
+        let new_node = new.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
+        if new_node.is_empty() {
+            return Ok(());
+        }
+        if old.is_some_and(|o| o.pointer("/spec/nodeName").and_then(Value::as_str) == Some(new_node)) {
+            return Ok(());
+        }
+        for claim in super::controllers::csi::claims(new) {
+            if self
+                .get_object("", "persistentvolumeclaims", ns, claim)
+                .is_some_and(|pvc| super::controllers::util::is_deleting(&pvc))
+            {
+                return Err(ApiError::bad_request(format!(
+                    "persistentvolumeclaim \"{claim}\" is being deleted"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// `pods/binding`: what an external scheduler posts.
     fn bind(&self, ns: &str, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
         let binding = parse_body(req)?;
@@ -2489,6 +2512,7 @@ impl ApiState {
             return Err(ApiError::new(StatusCode::CONFLICT, "Conflict", format!("pod {name} is already assigned to a node")));
         }
         pod["spec"]["nodeName"] = json!(node);
+        self.check_pod_deleting_claims(ns, None, &pod)?;
         self.update_object("", "pods", pod)?;
         Ok(json_response(StatusCode::CREATED, &json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success", "code": 201})))
     }
@@ -2581,6 +2605,7 @@ impl ApiState {
         let mut obj = admission::admit(self, &attrs, obj).await?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         if is_pods(rt) {
+            self.check_pod_deleting_claims(ns.unwrap_or_default(), None, &obj)?;
             // Mutating webhooks may add containers: default them too.
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
@@ -2657,6 +2682,9 @@ impl ApiState {
         };
         let mut new = admission::admit(self, &attrs, new).await?;
         self.check_rbac_escalation(rt, ns, &new, req)?;
+        if is_pods(rt) && sub.is_none() {
+            self.check_pod_deleting_claims(ns.unwrap_or_default(), Some(&old), &new)?;
+        }
         self.track_fields(rt, Some(&old), &mut new, incoming, req, sub);
         if req.dry_run() {
             return Ok(json_response(StatusCode::OK, &new));
@@ -2715,6 +2743,9 @@ impl ApiState {
                     };
                     let mut obj = admission::admit(self, &attrs, obj).await?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
+                    if is_pods(rt) {
+                        self.check_pod_deleting_claims(ns.unwrap_or_default(), None, &obj)?;
+                    }
                     set_managed_fields(&mut obj, entries);
                     if req.dry_run() {
                         return Ok(json_response(StatusCode::CREATED, &obj));
@@ -2775,6 +2806,9 @@ impl ApiState {
             };
             let mut new = admission::admit(self, &attrs, new).await?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
+            if is_pods(rt) && sub.is_none() {
+                self.check_pod_deleting_claims(ns.unwrap_or_default(), Some(&old), &new)?;
+            }
             match applied {
                 Some(entries) => set_managed_fields(&mut new, entries),
                 None => self.track_fields(rt, Some(&old), &mut new, incoming, req, sub),
@@ -4094,7 +4128,24 @@ impl ApiState {
             }
             ("", "PersistentVolume") if old.is_none() => {
                 if obj.pointer("/status/phase").is_none() {
-                    obj["status"] = json!({"phase": if obj.pointer("/spec/claimRef").is_some() { "Bound" } else { "Available" }});
+                    // A claimRef without a live matching UID is a pre-bind, not a
+                    // finished binding. Reclaim on restart only considers Bound.
+                    let bound = {
+                        let claim_ref = obj.pointer("/spec/claimRef");
+                        let uid = claim_ref.and_then(|r| r.get("uid")).and_then(Value::as_str).unwrap_or("");
+                        match claim_ref {
+                            None => false,
+                            Some(_) if uid.is_empty() => true,
+                            Some(reference) => {
+                                let ns = reference.get("namespace").and_then(Value::as_str).unwrap_or("");
+                                let name = reference.get("name").and_then(Value::as_str).unwrap_or("");
+                                self.get_object("", "persistentvolumeclaims", ns, name).is_some_and(|claim| {
+                                    claim.pointer("/metadata/uid").and_then(Value::as_str) == Some(uid)
+                                })
+                            }
+                        }
+                    };
+                    obj["status"] = json!({"phase": if bound { "Bound" } else { "Available" }});
                 }
             }
             ("batch", "Job") => {
@@ -4961,6 +5012,7 @@ impl ApiState {
         let name = name_of(&obj);
         let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
         if is_pods(&rt) {
+            self.check_pod_deleting_claims(ns.unwrap_or_default(), None, &obj)?;
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
                     defaults::containers(list);
@@ -5472,5 +5524,57 @@ mod tests {
         assert!(api.get_object("", "events", "default", "old").is_none());
         assert!(api.get_object("events.k8s.io", "events", "default", "old").is_none());
         assert!(api.get_object("", "events", "default", "new").is_some());
+    }
+
+    #[test]
+    fn pod_binding_endpoint_rejects_deleting_pvc() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.create_object(
+            "",
+            "persistentvolumeclaims",
+            Some("default"),
+            json!({
+                "metadata": {"name": "data", "finalizers": ["kubernetes.io/pvc-protection"]},
+                "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}
+            }),
+        )
+        .unwrap();
+        api.create_object(
+            "",
+            "pods",
+            Some("default"),
+            json!({
+                "metadata": {"name": "pending"},
+                "spec": {
+                    "containers": [{"name": "app", "image": "busybox"}],
+                    "volumes": [{"name": "d", "persistentVolumeClaim": {"claimName": "data"}}]
+                }
+            }),
+        )
+        .unwrap();
+        api.delete_named("", "persistentvolumeclaims", "default", "data").unwrap();
+        let req = Req {
+            method: Method::POST,
+            path: "/api/v1/namespaces/default/pods/pending/binding".into(),
+            query: HashMap::new(),
+            raw_query: String::new(),
+            content_type: "application/json".into(),
+            accept: String::new(),
+            body: serde_json::to_vec(&json!({
+                "apiVersion": "v1",
+                "kind": "Binding",
+                "metadata": {"name": "pending", "namespace": "default"},
+                "target": {"kind": "Node", "name": "worker"}
+            }))
+            .unwrap()
+            .into(),
+            headers: hyper::HeaderMap::new(),
+            upgrade: std::sync::Mutex::new(None),
+            user: None,
+        };
+        let err = api.bind("default", "pending", &req).unwrap_err();
+        assert!(err.message.contains("being deleted"), "{}", err.message);
+        let pod = api.get_object("", "pods", "default", "pending").unwrap();
+        assert_eq!(pod.pointer("/spec/nodeName"), None);
     }
 }
