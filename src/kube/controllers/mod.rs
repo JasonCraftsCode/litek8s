@@ -34,7 +34,7 @@ use serde_json::Value;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::Instant;
 
-use super::server::{ApiState, CRD_GROUP, CRD_RESOURCE};
+use super::server::{ApiState, CRD_GROUP, CRD_RESOURCE, EVENT_GROUPS, event_delete_pending};
 use super::store::{EventType, WatchEvent};
 
 pub use node_lifecycle::NodeLifecycle;
@@ -66,6 +66,8 @@ pub(crate) enum Kind {
     Node,
     /// Delete Events older than the event TTL (as kube-apiserver does).
     EventTtl,
+    /// Resume deletion of both API representations of an Event.
+    EventCleanup,
     /// `status.used` of a ResourceQuota.
     Quota,
     /// Status of a PodDisruptionBudget.
@@ -292,6 +294,13 @@ impl Manager {
             self.enqueue_csi_volumes();
         }
         self.enqueue(Kind::EventTtl, "", "");
+        for group in EVENT_GROUPS {
+            let (events, _) = store.list(group, "events", None);
+            for event in events.iter().filter(|event| event_delete_pending(event)) {
+                let (ns, name) = util::ns_name(event);
+                self.enqueue(Kind::EventCleanup, &ns, &name);
+            }
+        }
         // Heartbeat clocks start now: a restart must not expire anyone.
         for key in store.keys_of_resource("", "nodes") {
             if !self.health.contains_key(&key.name) {
@@ -373,6 +382,9 @@ impl Manager {
         match (key.group.as_str(), key.resource.as_str()) {
             (CRD_GROUP, CRD_RESOURCE) if event.event != EventType::Deleted && util::is_deleting(obj) => {
                 self.enqueue(Kind::CrdCleanup, "", name);
+            }
+            ("" | "events.k8s.io", "events") if event.event != EventType::Deleted && event_delete_pending(obj) => {
+                self.enqueue(Kind::EventCleanup, ns, name);
             }
             ("apps", "deployments") => {
                 self.enqueue(Kind::Deployment, ns, name);
@@ -630,6 +642,7 @@ impl Manager {
             Kind::CsiVolume => csi::reconcile_volume(&api, name),
             Kind::Node => node_lifecycle::reconcile(&api, name, self.health.get(name)),
             Kind::EventTtl => misc::expire_events(&api),
+            Kind::EventCleanup => api.reconcile_event_delete(ns, name),
             Kind::Quota => misc::reconcile_quota(&api, ns, name),
             Kind::Pdb => misc::reconcile_pdb(&api, ns, name),
             Kind::Taints => scheduler::evict_for_taints(&api, name),

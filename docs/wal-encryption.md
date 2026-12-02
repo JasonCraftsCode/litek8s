@@ -105,8 +105,10 @@ If startup fails, preserve the live WAL and correct the policy or restore a
 known-good backup. Removing the encryption flag while encrypted records remain
 also stops startup. An append I/O error returns an error to the API caller
 and fences future writes until restart. Earlier appends in a multi-object
-operation can already be committed. For example, a mirrored Event can
-have its primary write committed before the mirror fails. While writes
+operation can already be committed. An Event create or update can commit
+before writing its other API representation. Event deletion records the
+deletion timestamp before removing either representation. After restart,
+cleanup resumes from that record and removes the two copies by UID. While writes
 are fenced, `/readyz` returns `503 Service Unavailable` and the integrations endpoint reports
 `storageReady: false`. Routine appends use the WAL's existing OS-buffered
 durability model. The compaction and migration boundaries sync to disk.
