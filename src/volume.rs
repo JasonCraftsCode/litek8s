@@ -5,9 +5,11 @@
 //! pods that use it there. Moving it: stop those pods (`--scale` scales their
 //! StatefulSet or Deployment to 0 and back), copy the directory over SSH (the
 //! `cluster.litek8s.dev/ssh` annotation `litek8s cluster apply` puts on each
-//! Node), check both copies hold the same files and bytes, and re-create the
+//! Node), compare archive checksums, and re-create the
 //! PV (same name, same claim) with the new node in its affinity.
 
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -16,6 +18,7 @@ use anyhow::{Context, Result, bail};
 use hyper::Method;
 use serde_json::{Value, json};
 
+use crate::kube::controllers::{local_volume, util};
 use crate::remote::{Ssh, sh_quote};
 use crate::ui::client::{Endpoint, enc};
 
@@ -88,19 +91,7 @@ pub fn parse_claim<'a>(claim: &'a str, namespace: &'a str) -> Result<(&'a str, &
 
 /// The node a local volume lives on (its node affinity's single hostname).
 pub fn pv_node(pv: &Value) -> Option<String> {
-    let terms = pv
-        .pointer("/spec/nodeAffinity/required/nodeSelectorTerms")?
-        .as_array()?;
-    let [term] = terms.as_slice() else {
-        return None;
-    };
-    let exprs = term["matchExpressions"].as_array()?;
-    let [e] = exprs.as_slice() else { return None };
-    let values = e["values"].as_array()?;
-    match (e["operator"].as_str(), values.as_slice()) {
-        (Some("In"), [v]) => v.as_str().map(str::to_string),
-        _ => None,
-    }
+    local_volume::managed_node(pv).map(str::to_string)
 }
 
 /// Object metadata to create again: no server-set fields.
@@ -153,6 +144,7 @@ pub fn moved_pvc(pvc: &Value, pv_name: &str) -> Value {
             "pv.kubernetes.io/bind-completed",
             "pv.kubernetes.io/bound-by-controller",
             "volume.kubernetes.io/selected-node",
+            local_volume::BOUND_VOLUME_UID,
         ],
     );
     json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": meta, "spec": spec})
@@ -189,6 +181,27 @@ pub fn measure_script(dir: &str) -> String {
     )
 }
 
+fn checksum_script(dir: &str) -> String {
+    let archive = format!(
+        "tar --sort=name --format=gnu --numeric-owner -C {} -cf - . | sha256sum",
+        sh_quote(dir)
+    );
+    format!("bash -o pipefail -c {}", sh_quote(&archive))
+}
+
+fn check_copy(before: &str, source: &str, target: &str) -> Result<()> {
+    let valid = |sum: &str| sum.len() == 64 && sum.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if ![before, source, target].into_iter().all(valid) {
+        bail!("the volume checksum command returned an invalid SHA-256 digest");
+    }
+    if before != source || source != target {
+        bail!(
+            "volume checksum mismatch (initial source {before}, current source {source}, destination {target})"
+        );
+    }
+    Ok(())
+}
+
 fn node_ssh(node: &Value) -> Result<Ssh> {
     let name = s(node, "/metadata/name");
     let raw = node
@@ -199,6 +212,23 @@ fn node_ssh(node: &Value) -> Result<Ssh> {
         serde_json::from_str(raw).with_context(|| format!("node {name}: bad SSH annotation"))?;
     ssh.validate()?;
     Ok(ssh)
+}
+
+async fn verify_node(ep: &Endpoint, original: &Value) -> Result<()> {
+    let name = s(original, "/metadata/name");
+    let current = ep
+        .json(Method::GET, &format!("/api/v1/nodes/{}", enc(name)), None)
+        .await?;
+    let uid = s(original, "/metadata/uid");
+    if uid.is_empty()
+        || s(&current, "/metadata/uid") != uid
+        || util::is_deleting(&current)
+        || current.pointer("/metadata/annotations/cluster.litek8s.dev~1ssh")
+            != original.pointer("/metadata/annotations/cluster.litek8s.dev~1ssh")
+    {
+        bail!("node {name} changed during the move");
+    }
+    Ok(())
 }
 
 async fn ssh_output(ssh: &Ssh, script: &str) -> Result<String> {
@@ -224,7 +254,7 @@ async fn copy(from: &Ssh, to: &Ssh, dir: &str) -> Result<()> {
     let d = sh_quote(dir);
     let mut src = tokio::process::Command::new("ssh")
         .args(from.args(true))
-        .arg(format!("tar -C {d} --numeric-owner -cf - ."))
+        .arg(format!("tar -C {d} --format=gnu --numeric-owner -cf - ."))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
@@ -232,7 +262,9 @@ async fn copy(from: &Ssh, to: &Ssh, dir: &str) -> Result<()> {
     let out: Stdio = src.stdout.take().context("no tar output")?.try_into()?;
     let dst = tokio::process::Command::new("ssh")
         .args(to.args(true))
-        .arg(format!("mkdir -p {d} && tar -C {d} --numeric-owner -xpf -"))
+        .arg(format!(
+            "mkdir -p -- \"$(dirname -- {d})\" && mkdir -- {d} && tar -C {d} --numeric-owner -xpf -"
+        ))
         .stdin(out)
         .status();
     let (a, b) = tokio::join!(src.wait(), dst);
@@ -243,6 +275,68 @@ async fn copy(from: &Ssh, to: &Ssh, dir: &str) -> Result<()> {
         bail!("writing the volume on {} failed", to.display());
     }
     Ok(())
+}
+
+async fn checksum(ssh: &Ssh, dir: &str) -> Result<String> {
+    let out = ssh_output(ssh, &checksum_script(dir)).await?;
+    Ok(out.split_whitespace().next().unwrap_or_default().to_owned())
+}
+
+struct MoveBinding<'a> {
+    pv_uid: &'a str,
+    claim_uid: &'a str,
+    node: &'a str,
+}
+
+impl MoveBinding<'_> {
+    fn is_bound(&self, pv: &Value, pvc: &Value) -> bool {
+        !self.pv_uid.is_empty()
+            && !self.claim_uid.is_empty()
+            && s(pv, "/metadata/uid") == self.pv_uid
+            && s(pvc, "/metadata/uid") == self.claim_uid
+            && local_volume::managed_node(pv) == Some(self.node)
+            && !util::is_deleting(pv)
+            && !util::is_deleting(pvc)
+            && local_volume::bound_to(pv, pvc)
+    }
+
+    fn restored(&self, pv: &Value, pvc: &Value) -> bool {
+        self.is_bound(pv, pvc) && local_volume::recorded_volume_uid(pvc) == self.pv_uid
+    }
+
+    async fn read(&self, ep: &Endpoint, pv_path: &str, pvc_path: &str) -> Result<(Value, Value)> {
+        let (pv, pvc) = tokio::try_join!(
+            ep.json(Method::GET, pv_path, None),
+            ep.json(Method::GET, pvc_path, None),
+        )?;
+        if s(&pv, "/metadata/uid") != self.pv_uid
+            || s(&pvc, "/metadata/uid") != self.claim_uid
+            || local_volume::managed_node(&pv) != Some(self.node)
+        {
+            bail!("the volume, claim or node changed during the move");
+        }
+        Ok((pv, pvc))
+    }
+
+    async fn wait_bound(&self, ep: &Endpoint, pv_path: &str, pvc_path: &str) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let (pv, pvc) = self.read(ep, pv_path, pvc_path).await?;
+            if self.restored(&pv, &pvc) {
+                return Ok(());
+            }
+            if util::is_deleting(&pv)
+                || util::is_deleting(&pvc)
+                || s(&pvc, "/status/phase") == "Lost"
+            {
+                bail!("the replacement volume or claim is being deleted or has lost its binding");
+            }
+            if start.elapsed() > Duration::from_secs(120) {
+                bail!("the replacement volume and claim did not bind after 2 minutes");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
 }
 
 fn gone(e: &anyhow::Error) -> bool {
@@ -362,7 +456,6 @@ async fn wait_no_pods(ep: &Endpoint, ns: &str, claim: &str) -> Result<()> {
 }
 
 fn confirm(question: &str) -> Result<bool> {
-    use std::io::Write;
     print!("{question} [y/N] ");
     std::io::stdout().flush()?;
     let mut line = String::new();
@@ -388,11 +481,16 @@ pub async fn run(args: MoveArgs) -> Result<()> {
     }
     let pv_path = format!("/api/v1/persistentvolumes/{}", enc(&pv_name));
     let pv = ep.json(Method::GET, &pv_path, None).await?;
-    if pv.pointer("/spec/local").is_none() && pv.pointer("/spec/hostPath").is_none() {
-        bail!("{pv_name} is not a local volume: nothing on a node to move");
-    }
     let from = pv_node(&pv)
-        .with_context(|| format!("{pv_name}: its node affinity does not name one node"))?;
+        .with_context(|| format!("{pv_name}: volume move requires a bundled local-path PV"))?;
+    let original = MoveBinding {
+        pv_uid: s(&pv, "/metadata/uid"),
+        claim_uid: s(&pvc, "/metadata/uid"),
+        node: &from,
+    };
+    if !original.is_bound(&pv, &pvc) {
+        bail!("{ns}/{claim} is not bound to {pv_name} on {from}");
+    }
     if from == args.to {
         bail!("{ns}/{claim} is already on {from}");
     }
@@ -415,17 +513,16 @@ pub async fn run(args: MoveArgs) -> Result<()> {
     if before == "missing" {
         bail!("{dir} is not on {from} (another --node-dir, or a node runtime other than crun?)");
     }
-    let target = ssh_output(
+    let target = sh_quote(&dir);
+    if ssh_output(
         &to_ssh,
-        &format!(
-            "test -e {d} && ls -A {d} | head -1; true",
-            d = sh_quote(&dir)
-        ),
+        &format!("if test -e {target} || test -L {target}; then echo exists; fi"),
     )
-    .await?;
-    if !target.is_empty() {
+    .await?
+        == "exists"
+    {
         bail!(
-            "{dir} already exists on {} and is not empty: remove it first",
+            "{dir} already exists on {}: choose a target with no copy of this volume",
             args.to
         );
     }
@@ -459,45 +556,93 @@ pub async fn run(args: MoveArgs) -> Result<()> {
         bail!("nothing moved");
     }
 
-    scale(&ep, ns, &owners, true).await?;
-    let moved = async {
+    let saved = std::env::temp_dir().join(format!(
+        "litek8s-volume-move-{pv_name}-{}.json",
+        std::process::id()
+    ));
+    let manifest = serde_json::to_vec_pretty(&json!({"pv": pv, "pvc": pvc}))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&saved)?
+        .write_all(&manifest)?;
+
+    let copied = async {
+        scale(&ep, ns, &owners, true).await?;
         wait_no_pods(&ep, ns, claim).await?;
+        verify_node(&ep, &from_node).await?;
+        verify_node(&ep, &to_node).await?;
+        let before = checksum(&from_ssh, &dir).await?;
         copy(&from_ssh, &to_ssh, &dir).await?;
-        let after = ssh_output(&to_ssh, &measure_script(&dir)).await?;
-        let source = ssh_output(&from_ssh, &measure_script(&dir)).await?;
-        if after != source {
-            bail!("the copy on {} ({after}) differs from the original ({source}); nothing else changed", args.to);
+        let (source, target) =
+            tokio::try_join!(checksum(&from_ssh, &dir), checksum(&to_ssh, &dir))?;
+        check_copy(&before, &source, &target)?;
+        if !pods_using(&list_pods(&ep, ns).await?, claim).is_empty() {
+            bail!("pods began using {ns}/{claim} during the copy");
         }
-        println!("  copied and checked: {after} (files bytes)");
-        anyhow::Ok(())
+        let (current_pv, current_pvc) = original.read(&ep, &pv_path, &pvc_path).await?;
+        if !original.is_bound(&current_pv, &current_pvc) {
+            bail!("the source volume and claim are no longer bound");
+        }
+        println!("  verified the copy on {} (SHA-256 {target})", args.to);
+        anyhow::Ok(current_pv)
     }
     .await;
-    if let Err(e) = moved {
-        let _ = scale(&ep, ns, &owners, false).await;
-        return Err(e);
-    }
+    let current_pv = match copied {
+        Ok(pv) => pv,
+        Err(error) => {
+            let recovery = async {
+                let (pv, pvc) = original.read(&ep, &pv_path, &pvc_path).await?;
+                if !original.is_bound(&pv, &pvc) {
+                    bail!("the source volume and claim are no longer bound");
+                }
+                verify_node(&ep, &from_node).await?;
+                scale(&ep, ns, &owners, false).await
+            }
+            .await;
+            return match recovery {
+                Ok(()) => Err(error),
+                Err(recovery) => {
+                    Err(error.context(format!("could not resume writers on {from}: {recovery:#}")))
+                }
+            };
+        }
+    };
 
-    // Keep the original manifests where a person can find them if the swap stops halfway.
-    let saved = std::env::temp_dir().join(format!("litek8s-volume-move-{pv_name}.json"));
-    std::fs::write(
-        &saved,
-        serde_json::to_vec_pretty(&json!({"pv": pv, "pvc": pvc}))?,
-    )?;
+    println!("  saved the original PV and claim in {}", saved.display());
     let new_pv = moved_pv(&pv, &args.to);
     let new_pvc = moved_pvc(&pvc, &pv_name);
     // Retain: deleting the PV object must not take the old copy with it.
-    ep.json_typed(
+    let retained = ep.json_typed(
         Method::PATCH,
         &pv_path,
         "application/merge-patch+json",
-        Some(&json!({"spec": {"persistentVolumeReclaimPolicy": "Retain"}})),
+        Some(&json!({"metadata": {"resourceVersion": s(&current_pv, "/metadata/resourceVersion")},
+            "spec": {"persistentVolumeReclaimPolicy": "Retain"}})),
     )
     .await?;
-    ep.json(Method::DELETE, &pvc_path, None).await?;
+    if s(&retained, "/metadata/uid") != original.pv_uid
+        || s(&retained, "/spec/persistentVolumeReclaimPolicy") != "Retain"
+    {
+        bail!("could not confirm Retain on the source volume");
+    }
+    ep.json(
+        Method::DELETE,
+        &pvc_path,
+        Some(&json!({"preconditions": {"uid": original.claim_uid}})),
+    )
+    .await?;
     wait_gone(&ep, &pvc_path, "the claim").await?;
-    ep.json(Method::DELETE, &pv_path, None).await?;
+    ep.json(
+        Method::DELETE,
+        &pv_path,
+        Some(&json!({"preconditions": {"uid": original.pv_uid}})),
+    )
+    .await?;
     wait_gone(&ep, &pv_path, "the volume").await?;
-    ep.json(Method::POST, "/api/v1/persistentvolumes", Some(&new_pv))
+    let replacement_pv = ep
+        .json(Method::POST, "/api/v1/persistentvolumes", Some(&new_pv))
         .await
         .with_context(|| {
             format!(
@@ -505,22 +650,44 @@ pub async fn run(args: MoveArgs) -> Result<()> {
                 saved.display()
             )
         })?;
-    ep.json(
-        Method::POST,
-        &format!("/api/v1/namespaces/{}/persistentvolumeclaims", enc(ns)),
-        Some(&new_pvc),
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "re-creating {ns}/{claim} (the original is in {})",
-            saved.display()
+    let pv_uid = s(&replacement_pv, "/metadata/uid");
+    if pv_uid.is_empty()
+        || pv_uid == original.pv_uid
+        || local_volume::managed_node(&replacement_pv) != Some(args.to.as_str())
+    {
+        bail!("the replacement volume has an unexpected identity or destination");
+    }
+    let replacement_pvc = ep
+        .json(
+            Method::POST,
+            &format!("/api/v1/namespaces/{}/persistentvolumeclaims", enc(ns)),
+            Some(&new_pvc),
         )
-    })?;
-    println!("  {pv_name} now on {}", args.to);
+        .await
+        .with_context(|| {
+            format!(
+                "re-creating {ns}/{claim} (the original is in {})",
+                saved.display()
+            )
+        })?;
+    let claim_uid = s(&replacement_pvc, "/metadata/uid");
+    if claim_uid.is_empty() || claim_uid == original.claim_uid {
+        bail!("the replacement claim has an unexpected identity");
+    }
+    let replacement = MoveBinding {
+        pv_uid,
+        claim_uid,
+        node: &args.to,
+    };
+    replacement.wait_bound(&ep, &pv_path, &pvc_path).await?;
+    verify_node(&ep, &to_node).await?;
+    println!("  {ns}/{claim} is bound to {pv_name} on {}", args.to);
 
     scale(&ep, ns, &owners, false).await?;
     if args.delete_source {
+        replacement.wait_bound(&ep, &pv_path, &pvc_path).await?;
+        verify_node(&ep, &to_node).await?;
+        verify_node(&ep, &from_node).await?;
         ssh_output(
             &from_ssh,
             &format!("rm -rf {d} {d}.labels", d = sh_quote(&dir)),
@@ -610,7 +777,7 @@ mod tests {
     fn the_moved_claim_asks_for_the_volume_by_name() {
         let pvc = json!({
             "metadata": {"name": "data-0", "namespace": "db", "uid": "c", "labels": {"app": "db"},
-                "annotations": {"pv.kubernetes.io/bind-completed": "yes", "keep": "me", "volume.kubernetes.io/selected-node": "n1"}},
+                "annotations": {"pv.kubernetes.io/bind-completed": "yes", "pv.kubernetes.io/bound-by-controller": "yes", "keep": "me", "volume.kubernetes.io/selected-node": "n1", (local_volume::BOUND_VOLUME_UID): "u"}},
             "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "5Gi"}},
                 "storageClassName": "local-path", "volumeName": "pvc-1"},
             "status": {"phase": "Bound"}
@@ -622,6 +789,68 @@ mod tests {
         );
         assert_eq!(m["spec"]["volumeName"], "pvc-1");
         assert_eq!(m["spec"]["resources"]["requests"]["storage"], "5Gi");
+    }
+
+    #[test]
+    fn a_move_requires_the_replacement_binding_and_destination() {
+        let mut pv = moved_pv(&pv(), "n2");
+        pv["metadata"]["uid"] = json!("replacement-pv");
+        pv["spec"]["claimRef"]["uid"] = json!("replacement-claim");
+        pv["status"]["phase"] = json!("Bound");
+        let mut pvc = json!({
+            "metadata": {"name": "data-0", "namespace": "db", "uid": "replacement-claim",
+                "annotations": {(local_volume::BOUND_VOLUME_UID): "replacement-pv"}},
+            "spec": {"volumeName": "pvc-1"}, "status": {"phase": "Bound"},
+        });
+        let binding = MoveBinding {
+            pv_uid: "replacement-pv",
+            claim_uid: "replacement-claim",
+            node: "n2",
+        };
+        assert!(binding.restored(&pv, &pvc));
+        assert!(
+            !MoveBinding {
+                node: "n1",
+                ..binding
+            }
+            .restored(&pv, &pvc)
+        );
+        assert!(
+            !MoveBinding {
+                pv_uid: "old-pv",
+                ..binding
+            }
+            .restored(&pv, &pvc)
+        );
+        assert!(
+            !MoveBinding {
+                claim_uid: "old-claim",
+                ..binding
+            }
+            .restored(&pv, &pvc)
+        );
+        pv["spec"]["claimRef"]["uid"] = json!("old-claim");
+        assert!(!binding.restored(&pv, &pvc));
+        pv["spec"]["claimRef"]["uid"] = json!("replacement-claim");
+        pvc["metadata"]["annotations"][local_volume::BOUND_VOLUME_UID] = json!("old-pv");
+        assert!(!binding.restored(&pv, &pvc));
+        pvc["metadata"]["annotations"] = json!({});
+        assert!(!binding.restored(&pv, &pvc));
+        pvc["metadata"]["annotations"][local_volume::BOUND_VOLUME_UID] = json!("replacement-pv");
+        pvc["status"]["phase"] = json!("Lost");
+        assert!(!binding.restored(&pv, &pvc));
+    }
+
+    #[test]
+    fn checksum_verification_rejects_same_size_corruption_and_source_changes() {
+        use sha2::{Digest, Sha256};
+
+        let before = format!("{:x}", Sha256::digest(b"original"));
+        let corrupt = format!("{:x}", Sha256::digest(b"changed!"));
+        assert!(check_copy(&before, &before, &before).is_ok());
+        assert!(check_copy(&before, &before, &corrupt).is_err());
+        assert!(check_copy(&before, &corrupt, &corrupt).is_err());
+        assert!(check_copy("", "", "").is_err());
     }
 
     #[test]

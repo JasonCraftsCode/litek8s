@@ -14,7 +14,7 @@ use crate::kube::server::{ApiError, ApiState};
 pub(crate) const PROVISIONER: &str = "litek8s.dev/local-path";
 pub(crate) const NAMESPACE_PROTECTION: &str = "storage.litek8s.dev/local-volume-namespace-cleanup";
 pub(crate) const RECLAIM_FINALIZER: &str = "storage.litek8s.dev/local-volume-reclaim";
-const BOUND_VOLUME_UID: &str = "storage.litek8s.dev/bound-volume-uid";
+pub(crate) const BOUND_VOLUME_UID: &str = "storage.litek8s.dev/bound-volume-uid";
 const BIND_COMPLETED: &str = "pv.kubernetes.io/bind-completed";
 
 fn provisioner(pv: &Value) -> &str {
@@ -262,7 +262,7 @@ fn reserved_uid_matches(pv: &Value, claim: &Value) -> bool {
     !s(pv, "/spec/claimRef/uid").is_empty() && reserved_for(pv, claim)
 }
 
-pub(super) fn recorded_volume_uid(claim: &Value) -> &str {
+pub(crate) fn recorded_volume_uid(claim: &Value) -> &str {
     claim
         .pointer("/metadata/annotations")
         .map_or("", |annotations| {

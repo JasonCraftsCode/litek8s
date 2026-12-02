@@ -160,11 +160,15 @@ litek8s volume move db/data-postgres-0 --to node-2 --scale
 - `--scale` scales the StatefulSets and Deployments using the claim to 0 for
   the copy, and back after; without it, stop them yourself first.
 - The data goes from one node to the other over SSH, through this machine
-  (the `cluster.litek8s.dev/ssh` annotation `apply` puts on each Node), and
-  the copy is checked (files and bytes) before anything else changes. If the
-  copy fails, the workloads are scaled back and nothing else changed.
+  (the `cluster.litek8s.dev/ssh` annotation `apply` puts on each Node).
+  The destination directory must be absent. Both nodes need Bash, GNU tar
+  and `sha256sum`. litek8s compares SHA-256 checksums of sorted archives
+  before it replaces the API objects. If the copy fails, it resumes scaled
+  workloads only after confirming their original binding.
 - The PV and the claim are re-created with the same names, the PV with the
-  new node in its affinity, so the StatefulSet's pod starts there.
+  new node in its affinity. litek8s confirms the new binding and destination
+  before resuming writers or removing the source. If the swap fails, use the
+  original manifests saved at the path printed by the command to investigate.
 - The old copy stays on the old node until `--delete-source` (or remove it
   yourself once the workload looks right). Nodes before 0.2.19 delete it with
   the old PV object even with `Retain`.
