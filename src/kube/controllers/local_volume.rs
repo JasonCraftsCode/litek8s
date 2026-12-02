@@ -74,6 +74,9 @@ pub(crate) fn default_finalizers(pv: &mut Value) {
         .unwrap()
         .entry("finalizers")
         .or_insert_with(|| json!([]));
+    if entries.is_null() {
+        *entries = json!([]);
+    }
     if let Some(entries) = entries.as_array_mut() {
         for finalizer in [VOLUME_PROTECTION, RECLAIM_FINALIZER] {
             if !entries.iter().any(|entry| entry == finalizer) {
@@ -400,6 +403,23 @@ mod tests {
     fn get_claim(api: &ApiState) -> Value {
         api.get_object("", "persistentvolumeclaims", "default", "data")
             .unwrap()
+    }
+
+    #[test]
+    fn old_volume_is_protected_when_deleted_before_controller_adoption() {
+        let api = open(None);
+        let mut pv = volume(&api, "original", "Delete");
+        pv["metadata"]["finalizers"] = Value::Null;
+        api.update_object("", "persistentvolumes", pv).unwrap();
+
+        api.delete_named("", "persistentvolumes", "", "original")
+            .unwrap();
+        let deleting = get_pv(&api, "original");
+        assert!(util::is_deleting(&deleting));
+        assert!(has_finalizer(&deleting, VOLUME_PROTECTION));
+        assert!(has_finalizer(&deleting, RECLAIM_FINALIZER));
+        reconcile_volume(&api, "original").unwrap();
+        assert!(reclaim_requested(&get_pv(&api, "original"), "worker"));
     }
 
     #[test]

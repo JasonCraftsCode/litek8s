@@ -2914,7 +2914,7 @@ impl ApiState {
         &self,
         rt: &ResourceType,
         key: &ObjectKey,
-        old: Value,
+        mut old: Value,
         expected: Option<u64>,
         grace: Option<i64>,
     ) -> Result<Value, StoreError> {
@@ -2925,6 +2925,13 @@ impl ApiState {
         }
         if rt.group.is_empty() && rt.plural == "namespaces" {
             return self.delete_namespace(key, old, expected);
+        }
+        if rt.group.is_empty() && rt.plural == "persistentvolumes"
+            && !meta(&old).contains_key("deletionTimestamp")
+        {
+            // Adopt a bundled PV from an older server even if DELETE wins
+            // the race with the controller's startup reconcile.
+            super::controllers::local_volume::default_finalizers(&mut old);
         }
         if has_finalizers(&old) {
             if meta(&old).contains_key("deletionTimestamp") {
