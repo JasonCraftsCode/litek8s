@@ -35,6 +35,7 @@ cleanup() {
 }
 trap cleanup EXIT
 k label namespace "$NS" pod-security.kubernetes.io/enforce=privileged >/dev/null
+kn create serviceaccount fixture >/dev/null
 
 plugin() {
     kn create -f - <<YAML
@@ -43,6 +44,7 @@ kind: Pod
 metadata: {name: sample}
 spec:
   nodeName: $NODE
+  serviceAccountName: fixture
   terminationGracePeriodSeconds: 2
   containers:
   - name: plugin
@@ -67,6 +69,7 @@ metadata: {name: $1}
 spec:
   nodeSelector:
     kubernetes.io/hostname: "$HOSTNAME_LABEL"
+  serviceAccountName: fixture
   terminationGracePeriodSeconds: 2
   containers:
   - name: app
@@ -119,8 +122,10 @@ device() {
 }
 container_id() { kn get pod "$1" -o json | jq -er '.status.containerStatuses[0].containerID'; }
 
+start=$SECONDS
 plugin
 resources 2 2
+printf 'initial_registration_seconds=%s\n' "$((SECONDS - start))"
 consumer first
 consumer second
 wait_ready first
@@ -132,24 +137,36 @@ first_id=$(container_id first)
 second_id=$(container_id second)
 consumer third
 kn wait pod/third --for=condition=PodScheduled=false --timeout=45s
-[[ -z $(kn get pod third -o jsonpath='{.spec.nodeName}') ]]
+kn get pod third -o json | jq -e --arg resource "$RESOURCE" '
+    (.spec.nodeName // "") == "" and any(.status.conditions[]?;
+        .type == "PodScheduled" and .status == "False" and .reason == "Unschedulable"
+        and (.message | contains("Insufficient " + $resource)))
+' >/dev/null
 
+start=$SECONDS
 "$@"
 resources 2 2
 wait_ready first
 wait_ready second
 [[ $(container_id first) == "$first_id" && $(container_id second) == "$second_id" ]]
 [[ $(device first) == "$first_device" && $(device second) == "$second_device" ]]
+printf 'agent_recovery_seconds=%s\n' "$((SECONDS - start))"
 echo "agent restart kept running containers and their devices"
 
+start=$SECONDS
 kn delete pod sample --timeout=45s
 resources 2 0
+printf 'withdrawal_seconds=%s\n' "$((SECONDS - start))"
 [[ $(device first) == "$first_device" && $(device second) == "$second_device" ]]
+start=$SECONDS
 plugin
 resources 2 2
+printf 'plugin_reregistration_seconds=%s\n' "$((SECONDS - start))"
 [[ -z $(kn get pod third -o jsonpath='{.spec.nodeName}') ]]
+start=$SECONDS
 kn delete pod first --timeout=45s
 wait_ready third
+printf 'device_reuse_seconds=%s\n' "$((SECONDS - start))"
 [[ $(device third) == "$first_device" && $(device second) == "$second_device" ]]
 echo "plugin restart recovered capacity and Pod teardown recycled only the released device"
 
