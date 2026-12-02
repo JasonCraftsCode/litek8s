@@ -294,7 +294,7 @@ impl ApiState {
     }
 
     pub(crate) fn storage_ready(&self) -> bool {
-        self.etcd.as_ref().is_none_or(|backend| backend.ready())
+        self.store.write_ready() && self.etcd.as_ref().is_none_or(|backend| backend.ready())
     }
 
     /// `--authorization-mode` (before serving).
@@ -1786,6 +1786,9 @@ async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<
         ["readyz", ..] if get && state.ha().is_some_and(|c| !c.ready()) => {
             Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "this server has no cluster leader"))
         }
+        ["readyz", ..] if get && !state.storage_ready() => {
+            Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "API storage is not ready"))
+        }
         [probe, ..] if get && matches!(*probe, "healthz" | "livez" | "readyz") => Ok(text_response("ok")),
         ["api"] if get && aggregated => Ok(json_response_typed(
             StatusCode::OK,
@@ -2899,8 +2902,11 @@ impl ApiState {
             }
             let o_ns = meta(&obj).get("namespace").and_then(Value::as_str).map(str::to_string);
             let key = key_for(rt, o_ns.as_deref(), &name_of(&obj));
-            if let Ok(d) = self.delete_object(rt, &key, obj, None) {
-                deleted.push(d);
+            match self.delete_object(rt, &key, obj, None) {
+                Ok(item) => deleted.push(item),
+                // A concurrent deletion already removed this item.
+                Err(StoreError::NotFound) => {}
+                Err(error) => return Err(ApiError::from_store(error, rt, &key.name)),
             }
         }
         Ok(json_response(
@@ -5289,6 +5295,70 @@ fn scale_of(obj: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn wal_append_failure_rejects_collection_deletes_and_readiness() -> anyhow::Result<()> {
+        use hyper::client::conn::http1::{SendRequest, handshake};
+        use tokio::net::TcpStream;
+
+        async fn request(
+            client: &mut SendRequest<Full<Bytes>>,
+            method: Method,
+            path: &str,
+        ) -> anyhow::Result<(StatusCode, Value)> {
+            let response = client
+                .send_request(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(hyper::header::HOST, "localhost")
+                        .body(Full::default())?,
+                )
+                .await?;
+            let status = response.status();
+            let body = response.into_body().collect().await?.to_bytes();
+            Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+        }
+
+        let dir = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let api = Arc::new(ApiState::open(Some(dir.path()), addr.to_string(), false)?);
+        let secret = api.create_object("", "secrets", Some("default"), json!({
+            "metadata": { "name": "retained", "labels": { "test": "wal-failure" } },
+            "type": "Opaque"
+        }))?;
+        let rv = api.store.current_rv();
+        let server = tokio::spawn(serve_listener(api.clone(), listener));
+        let (mut client, connection) = handshake(TokioIo::new(TcpStream::connect(addr).await?)).await?;
+        let connection = tokio::spawn(connection);
+        assert_eq!(request(&mut client, Method::GET, "/readyz").await?.0, StatusCode::OK);
+
+        api.store.make_wal_appender_read_only();
+        let (status, body) = request(
+            &mut client,
+            Method::DELETE,
+            "/api/v1/namespaces/default/secrets?labelSelector=test%3Dwal-failure",
+        ).await?;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body["kind"], "Status");
+        assert_eq!(body["status"], "Failure");
+        assert_eq!(body["details"]["name"], "retained");
+        assert_eq!(api.store.current_rv(), rv);
+
+        assert_eq!(request(&mut client, Method::GET, "/readyz").await?.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(request(&mut client, Method::GET, "/livez").await?.0, StatusCode::OK);
+        let (status, integrations) = request(&mut client, Method::GET, "/litek8s/v1/integrations").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(integrations["storageReady"], false);
+        let (status, stored) = request(&mut client, Method::GET, "/api/v1/namespaces/default/secrets/retained").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stored["metadata"]["uid"], secret["metadata"]["uid"]);
+        assert_eq!(stored["metadata"]["resourceVersion"], secret["metadata"]["resourceVersion"]);
+        connection.abort();
+        server.abort();
+        Ok(())
+    }
 
     #[test]
     fn stale_namespace_delete_leaves_its_contents_intact() -> anyhow::Result<()> {

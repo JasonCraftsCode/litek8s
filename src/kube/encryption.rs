@@ -384,8 +384,12 @@ impl KeyConfig {
             !self.name.is_empty() && !self.name.chars().any(char::is_control),
             "invalid AES-GCM key name"
         );
+        // Kubernetes decodes keys with Go's standard base64 decoder, which
+        // ignores CR and LF in wrapped keys and YAML literal blocks.
+        let mut encoded = self.secret;
+        encoded.retain(|ch| ch != '\r' && ch != '\n');
         let secret = STANDARD
-            .decode(self.secret)
+            .decode(encoded)
             .map_err(|_| anyhow::anyhow!("key secret must be valid base64"))?;
         let algorithm = match secret.len() {
             16 => &aead::AES_128_GCM,
@@ -439,6 +443,37 @@ mod tests {
 
     fn aes(name: &str, key_len: usize) -> Value {
         json!({ "aesgcm": { "keys": [{ "name": name, "secret": STANDARD.encode(vec![7; key_len]) }] } })
+    }
+
+    #[test]
+    fn accepts_a_wrapped_aes_key_in_a_yaml_literal_block() {
+        let encoded = STANDARD.encode([7; 32]);
+        let (first, rest) = encoded.split_at(20);
+        let yaml = format!(
+            r#"apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+- resources: [secrets]
+  providers:
+  - aesgcm:
+      keys:
+      - name: wrapped
+        secret: |
+          {first}
+          {rest}
+"#
+        );
+        let encryption = Encryption::parse(yaml.as_bytes()).unwrap();
+        let key = ObjectKey::new("", "secrets", "default", "wrapped");
+        let record = encryption.seal(1, &key, Some(b"{}")).unwrap().unwrap();
+        let plain = Encryption::parse(&config(json!([
+            { "resources": ["secrets"], "providers": [aes("wrapped", 32)] }
+        ])))
+        .unwrap();
+        assert_eq!(
+            Encryption::open_record(Some(&plain), &record).unwrap(),
+            (key, 1, Some(json!({})))
+        );
     }
 
     #[test]

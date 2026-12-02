@@ -406,6 +406,18 @@ impl Store {
         }
     }
 
+    pub(super) fn write_ready(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.wal.as_ref().is_none_or(|wal| !wal.write_fenced)
+    }
+
+    #[cfg(test)]
+    pub(super) fn make_wal_appender_read_only(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let wal = inner.wal.as_mut().unwrap();
+        wal.writer = File::open(&wal.path).unwrap();
+    }
+
     pub fn current_rv(&self) -> u64 {
         self.inner.lock().unwrap().rv
     }
@@ -830,16 +842,8 @@ fn replay_wal(
     let mut objects = BTreeMap::new();
     let mut rv = 0;
     let mut line = Vec::new();
-    let mut index = 0;
-    loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            break;
-        }
-        index += 1;
-        if line.last() != Some(&b'\n') {
-            // Only a crash-interrupted append can lack its record delimiter.
-            eprintln!("apiserver: ignoring incomplete WAL tail at line {index}");
+    for index in 1.. {
+        if !read_complete_wal_line(&mut reader, &mut line, index)? {
             break;
         }
         if line.iter().all(u8::is_ascii_whitespace) {
@@ -854,6 +858,24 @@ fn replay_wal(
         };
     }
     Ok((objects, rv))
+}
+
+/// Read a complete, newline-terminated WAL record. A crash can leave a JSON
+/// value without its delimiter, so an unterminated tail is always discarded.
+pub(crate) fn read_complete_wal_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    index: usize,
+) -> std::io::Result<bool> {
+    line.clear();
+    if reader.read_until(b'\n', line)? == 0 {
+        return Ok(false);
+    }
+    if line.last() != Some(&b'\n') {
+        eprintln!("apiserver: ignoring incomplete WAL tail at line {index}");
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn encode_wal_line(
@@ -1441,7 +1463,7 @@ mod tests {
             store.settle_compaction();
             assert_eq!(store.stats().compactions, 1);
             let mut watch = store.subscribe(None).unwrap();
-            store.inner.lock().unwrap().wal.as_mut().unwrap().writer = File::open(&path).unwrap();
+            store.make_wal_appender_read_only();
             assert!(matches!(
                 store.delete(&b, None),
                 Err(StoreError::Unavailable(_))

@@ -16,7 +16,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::integrations::{ServerIntegrations, StorageBackend};
-use crate::kube::store::{ObjectKey, Store, parse_wal_line, resource_version, wal_line};
+use crate::kube::store::{
+    ObjectKey, Store, parse_wal_line, read_complete_wal_line, resource_version, wal_line,
+};
 
 use super::{Backend, modification, point, put, stamp, value, version, wire};
 
@@ -221,37 +223,46 @@ fn normalized(object: &Value) -> Value {
 }
 
 fn read_local(path: &Path, raft: bool) -> Result<Archive> {
-    let file = BufReader::new(File::open(path)?);
-    let mut lines = file.lines();
+    let mut file = BufReader::new(File::open(path)?);
+    let mut line = Vec::new();
     let mut revision = 0;
     if raft {
-        let header: Value = serde_json::from_str(&lines.next().context("empty Raft snapshot")??)?;
+        ensure!(
+            file.read_until(b'\n', &mut line)? != 0,
+            "empty Raft snapshot"
+        );
+        let header: Value = serde_json::from_slice(&line)?;
         revision = header
             .pointer("/rv")
             .and_then(Value::as_u64)
             .context("Raft snapshot has no resourceVersion")?;
     }
     let mut objects = BTreeMap::new();
-    for (index, line) in lines.enumerate() {
-        let line = line.with_context(|| {
-            if raft {
-                format!("cannot read snapshot record at line {}", index + 2)
-            } else {
-                format!(
-                    "cannot read object record at line {}; offline export requires a plaintext WAL",
-                    index + 1
-                )
-            }
-        })?;
-        if line.is_empty() {
+    for index in (1 + usize::from(raft)).. {
+        let has_record = if raft {
+            line.clear();
+            file.read_until(b'\n', &mut line)
+                .with_context(|| format!("cannot read snapshot record at line {index}"))?
+                != 0
+        } else {
+            read_complete_wal_line(&mut file, &mut line, index)
+                .with_context(|| format!("cannot read WAL record at line {index}"))?
+        };
+        if !has_record {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let (key, rv, object) = parse_wal_line(&line).with_context(|| {
-            format!(
-                "invalid object record at line {}",
-                index + 1 + usize::from(raft)
-            )
+        let line = std::str::from_utf8(&line).with_context(|| {
+            if raft {
+                format!("cannot read snapshot record at line {index}")
+            } else {
+                format!("cannot read object record at line {index}; offline export requires a plaintext WAL")
+            }
         })?;
+        let (key, rv, object) = parse_wal_line(line)
+            .with_context(|| format!("invalid object record at line {index}"))?;
         revision = revision.max(rv);
         match object {
             Some(object) => {
@@ -428,4 +439,48 @@ fn write_new(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>
     })();
     let _ = std::fs::remove_file(tmp);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_export_and_startup_agree_on_final_record_boundaries() -> Result<()> {
+        let key = ObjectKey::new("", "secrets", "default", "test");
+        for (delimiter, revision) in [(b"".as_slice(), 1), (b"\n".as_slice(), 2)] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("objects.wal");
+            let store = Store::open(Some(dir.path()))?;
+            let original = store
+                .create(
+                    key.clone(),
+                    serde_json::json!({
+                        "apiVersion": "v1", "kind": "Secret",
+                        "metadata": { "name": "test", "namespace": "default", "uid": "uid" }
+                    }),
+                )
+                .unwrap();
+            drop(store);
+            let mut tail = OpenOptions::new().append(true).open(&path)?;
+            tail.write_all(&wal_line(2, &key, None))?;
+            tail.write_all(delimiter)?;
+            drop(tail);
+
+            let archive = read_local(&path, false)?;
+            let restarted = Store::open(Some(dir.path()))?;
+            let expected = (revision == 1).then_some(original);
+            assert_eq!(archive.revision, revision);
+            assert_eq!(restarted.current_rv(), revision);
+            assert_eq!(restarted.get(&key), expected);
+            assert_eq!(
+                archive.objects,
+                expected
+                    .into_iter()
+                    .map(|obj| (key.clone(), obj))
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
 }
