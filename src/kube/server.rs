@@ -2254,6 +2254,15 @@ fn same_event_identity(a: &Value, b: &Value) -> bool {
     uid.is_some_and(|uid| !uid.is_empty() && b.pointer("/metadata/uid").and_then(Value::as_str) == Some(uid))
 }
 
+fn event_followup_error(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Conflict | StoreError::AlreadyExists | StoreError::NotFound => StoreError::Unavailable(
+            "the Event write committed, but a concurrent change interrupted synchronization of its API representations".into(),
+        ),
+        error => error,
+    }
+}
+
 pub(crate) const CRD_GROUP: &str = "apiextensions.k8s.io";
 pub(crate) const CRD_RESOURCE: &str = "customresourcedefinitions";
 const CRD_CLEANUP: &str = "customresourcecleanup.apiextensions.k8s.io";
@@ -4616,7 +4625,11 @@ impl ApiState {
             ("", "namespaces") => {
                 let _ = self.ensure_default_service_account(&name_of(stored));
             }
-            ("", "events") | ("events.k8s.io", "events") => self.mirror_event(&rt.group, stored)?,
+            ("" | "events.k8s.io", "events") => {
+                // The primary write is already committed. In particular, a
+                // PATCH must not reapply its operations after a mirror conflict.
+                self.mirror_event(&rt.group, stored).map_err(event_followup_error)?;
+            }
             _ => {}
         }
         Ok(())
@@ -4667,7 +4680,7 @@ impl ApiState {
         } else {
             self.store.update(key.clone(), event, Some(revision))?
         };
-        self.finish_event_delete(key, marked)
+        self.finish_event_delete(key, marked).map_err(event_followup_error)
     }
 
     fn finish_event_delete(&self, key: &ObjectKey, event: Value) -> Result<Value, StoreError> {
@@ -4716,7 +4729,7 @@ impl ApiState {
             if let Some(mirror) = self.store.get(&key).filter(|mirror| same_event_identity(gone, mirror)) {
                 match self.store.delete(&key, resource_version(&mirror)) {
                     Ok(_) | Err(StoreError::NotFound) => {}
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(event_followup_error(error)),
                 }
             }
         }
@@ -5758,6 +5771,32 @@ mod tests {
         api.update_object("", "events", held)?;
         assert!(api.get_object("events.k8s.io", "events", "default", "event").is_none());
         assert!(api.get_object("", "events", "default", "event").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_patch_does_not_retry_after_a_mirror_conflict() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let rt = api.resource("", "events").unwrap();
+        api.create_object("", "events", Some("default"), json!({"metadata":{
+            "name":"event", "finalizers":["example.dev/first", "example.dev/second"]
+        }}))?;
+        let mirror = ObjectKey::new("events.k8s.io", "events", "default", "event");
+        let mut divergent = api.store.get(&mirror).unwrap();
+        divergent["metadata"]["uid"] = json!("older-event");
+        api.store.update(mirror, divergent, None).unwrap();
+        let req = Req {
+            method: Method::PATCH, path: "/api/v1/namespaces/default/events/event".into(),
+            query: HashMap::new(), raw_query: String::new(), accept: String::new(),
+            content_type: "application/json-patch+json".into(),
+            body: Bytes::from_static(br#"[{"op":"remove","path":"/metadata/finalizers/0"}]"#),
+            headers: Default::default(), upgrade: Default::default(), user: None,
+        };
+        let error = api.patch(&rt, Some("default"), "event", None, &req).await.unwrap_err();
+        assert_eq!(error.code, StatusCode::GATEWAY_TIMEOUT);
+        assert!(error.message.contains("the Event write committed"));
+        let stored = api.get_object("", "events", "default", "event").unwrap();
+        assert_eq!(stored["metadata"]["finalizers"], json!(["example.dev/second"]));
         Ok(())
     }
 
