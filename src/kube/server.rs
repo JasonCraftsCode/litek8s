@@ -2237,12 +2237,18 @@ fn has_finalizers(obj: &Value) -> bool {
 
 pub(crate) const EVENT_GROUPS: [&str; 2] = ["", "events.k8s.io"];
 
-fn event_mirror_group(key: &ObjectKey) -> Option<&'static str> {
-    match (key.group.as_str(), key.resource.as_str()) {
+fn event_mirror_group(group: &str, resource: &str) -> Option<&'static str> {
+    match (group, resource) {
         ("", "events") => Some("events.k8s.io"),
         ("events.k8s.io", "events") => Some(""),
         _ => None,
     }
+}
+
+struct EventAlternate {
+    source: ObjectKey,
+    key: ObjectKey,
+    object: Value,
 }
 
 pub(crate) fn event_delete_pending(event: &Value) -> bool {
@@ -2893,12 +2899,17 @@ impl ApiState {
     }
 
     async fn commit_http_create(
-        &self, key: ObjectKey, obj: Value, precondition: Option<(ObjectKey, u64)>,
+        &self, mut key: ObjectKey, mut obj: Value, precondition: Option<(ObjectKey, u64)>,
     ) -> Result<Value, StoreError> {
-        let Some(backend) = &self.etcd else { return self.store.create_checked(key, obj, precondition) };
-        let mut mutation = Mutation::new(MutationKind::Create, key, Some(obj), None)?;
-        mutation.precondition = precondition;
-        backend.write(mutation).await
+        let alternate = self.event_create_storage(&mut key, &mut obj)?;
+        let stored = if let Some(backend) = &self.etcd {
+            let mut mutation = Mutation::new(MutationKind::Create, key, Some(obj), None)?;
+            mutation.precondition = precondition;
+            backend.write(mutation).await?
+        } else {
+            self.store.create_checked(key, obj, precondition)?
+        };
+        self.finish_event_create(stored, alternate)
     }
 
     fn crd_create_precondition(&self, rt: &ResourceType) -> Result<Option<(ObjectKey, u64)>, ApiError> {
@@ -3342,7 +3353,7 @@ impl ApiState {
 
     fn resumable_event(&self, key: &ObjectKey) -> bool {
         // etcd needs to preserve delete-only transactions during a space alarm.
-        self.etcd.is_none() && event_mirror_group(key).is_some()
+        self.etcd.is_none() && event_mirror_group(&key.group, &key.resource).is_some()
     }
 
     fn validate_cleanup_update(&self, key: &ObjectKey, current: &Value, new: &Value) -> Result<(), StoreError> {
@@ -3646,7 +3657,20 @@ impl ApiState {
         if !new.get("metadata").is_some_and(Value::is_object) {
             new["metadata"] = json!({});
         }
-        let old_meta = meta(old).clone();
+        let mut old_meta = meta(old).clone();
+        if let Some(group) = event_mirror_group(&rt.group, &rt.plural)
+            && !super::controllers::util::is_deleting(old)
+            && let Some(namespace) = old_meta.get("namespace").and_then(Value::as_str)
+            && let Some(mirror) = self.store.get(&ObjectKey::new(group, "events", namespace, url_name))
+            && same_event_identity(old, &mirror)
+            && super::controllers::util::is_deleting(&mirror)
+        {
+            for field in ["deletionTimestamp", "deletionGracePeriodSeconds"] {
+                if let Some(value) = meta(&mirror).get(field) {
+                    old_meta.insert(field.into(), value.clone());
+                }
+            }
+        }
         {
             let m = new["metadata"].as_object_mut().unwrap();
             m.insert("name".into(), json!(url_name));
@@ -4635,6 +4659,32 @@ impl ApiState {
         Ok(())
     }
 
+    /// Both Event APIs create the core key first. The store's normal create
+    /// check therefore reserves the logical name across both APIs and all
+    /// frontends without adding a new Raft mutation format.
+    fn event_create_storage(&self, key: &mut ObjectKey, obj: &mut Value) -> Result<Option<EventAlternate>, StoreError> {
+        if event_mirror_group(&key.group, &key.resource).is_none() {
+            return Ok(None);
+        }
+        let alternate = ObjectKey::new("events.k8s.io", "events", &key.namespace, &key.name);
+        // Retain names from older WALs that contain only the alternate copy.
+        if self.store.resource_version_of(&alternate).is_some() {
+            return Err(StoreError::AlreadyExists);
+        }
+        if key.group.is_empty() {
+            return Ok(None);
+        }
+        let core = super::defaults::event_to_core(obj);
+        key.group.clear();
+        Ok(Some(EventAlternate { source: key.clone(), key: alternate, object: std::mem::replace(obj, core) }))
+    }
+
+    fn finish_event_create(&self, stored: Value, alternate: Option<EventAlternate>) -> Result<Value, StoreError> {
+        let Some(alternate) = alternate else { return Ok(stored) };
+        let revision = resource_version(&stored).ok_or_else(|| event_followup_error(StoreError::Conflict))?;
+        self.store.create_checked(alternate.key, alternate.object, Some((alternate.source, revision))).map_err(event_followup_error)
+    }
+
     /// core/v1 and events.k8s.io/v1 Events are one resource in Kubernetes:
     /// each write is mirrored, converted, into the other group.
     fn mirror_event(&self, group: &str, stored: &Value) -> Result<(), StoreError> {
@@ -4655,7 +4705,9 @@ impl ApiState {
         }
         match self.store.get(&key) {
             Some(current) if same_content(&current, &mirrored) => Ok(()),
-            Some(current) if !same_event_identity(&current, stored) || event_delete_pending(&current) => Err(StoreError::Conflict),
+            Some(current) if !same_event_identity(&current, stored)
+                || event_delete_pending(&current)
+                || (super::controllers::util::is_deleting(&current) && !super::controllers::util::is_deleting(stored)) => Err(StoreError::Conflict),
             Some(current) => self.store.mutate(
                 MutationKind::Update, key, Some(mirrored), resource_version(&current), precondition,
             ).map(|_| ()),
@@ -4684,7 +4736,7 @@ impl ApiState {
     }
 
     fn finish_event_delete(&self, key: &ObjectKey, event: Value) -> Result<Value, StoreError> {
-        let group = event_mirror_group(key).expect("Event storage key");
+        let group = event_mirror_group(&key.group, &key.resource).expect("Event storage key");
         let mirror_key = ObjectKey::new(group, "events", &key.namespace, &key.name);
         let revision = resource_version(&event).ok_or(StoreError::Conflict)?;
         let result = (|| {
@@ -5275,7 +5327,14 @@ impl ApiState {
         self.track_fields_as(&rt, None, &mut obj, None, CONTROLLER_MANAGER, None);
         for _ in 0..5 {
             let name = name_of(&obj);
-            match self.store.create_checked(key_for(&rt, ns, &name), obj.clone(), precondition.clone()) {
+            let mut key = key_for(&rt, ns, &name);
+            let mut input = obj.clone();
+            let committed = self.event_create_storage(&mut key, &mut input)
+                .and_then(|alternate| {
+                    let stored = self.store.create_checked(key, input, precondition.clone())?;
+                    self.finish_event_create(stored, alternate)
+                });
+            match committed {
                 Ok(stored) => {
                     self.after_write(&rt, &stored).map_err(|e| ApiError::from_store(e, &rt, &name))?;
                     return Ok(stored);
@@ -5709,7 +5768,7 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let open = || ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false);
             let key = ObjectKey::new(group, "events", "default", "mirrored");
-            let mirror = ObjectKey::new(event_mirror_group(&key).unwrap(), "events", "default", "mirrored");
+            let mirror = ObjectKey::new(event_mirror_group(&key.group, &key.resource).unwrap(), "events", "default", "mirrored");
             {
                 let api = open()?;
                 api.create_object(group, "events", Some("default"), json!({"metadata":{"name":"mirrored"}}))?;
@@ -5759,18 +5818,51 @@ mod tests {
     #[test]
     fn event_cleanup_waits_for_a_user_finalizer() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
-        api.create_object("", "events", Some("default"), json!({"metadata":{
-            "name":"event", "finalizers":["example.dev/hold"]
-        }}))?;
-        let mut held = api.delete_named("", "events", "default", "event")?;
-        api.reconcile_event_delete("default", "event")?;
-        assert_eq!(api.get_object("", "events", "default", "event"), Some(held.clone()));
-        assert!(api.get_object("events.k8s.io", "events", "default", "event").is_some());
+        for group in EVENT_GROUPS {
+            let other = event_mirror_group(group, "events").unwrap();
+            api.create_object(group, "events", Some("default"), json!({"metadata":{
+                "name":"event", "finalizers":["example.dev/hold"]
+            }}))?;
+            let held = api.delete_named(group, "events", "default", "event")?;
+            api.reconcile_event_delete("default", "event")?;
+            assert_eq!(api.get_object(group, "events", "default", "event"), Some(held));
 
-        held["metadata"]["finalizers"] = json!([]);
-        api.update_object("", "events", held)?;
-        assert!(api.get_object("events.k8s.io", "events", "default", "event").is_none());
-        assert!(api.get_object("", "events", "default", "event").is_none());
+            let mut mirror = api.get_object(other, "events", "default", "event").unwrap();
+            mirror["metadata"]["finalizers"] = json!([]);
+            api.update_object(other, "events", mirror)?;
+            assert!(api.get_object(other, "events", "default", "event").is_none());
+            assert!(api.get_object(group, "events", "default", "event").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn event_creates_reserve_the_name_across_api_groups() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "event");
+        let alternate = ObjectKey::new("events.k8s.io", "events", "default", "event");
+        let legacy = api.store.create(alternate.clone(), json!({"metadata":{"name":"event","uid":"old"}})).unwrap();
+        let event = json!({"metadata":{"name":"event"}});
+        assert!(api.create_object("", "events", Some("default"), event.clone()).unwrap_err().is_already_exists());
+        assert!(api.store.get(&core).is_none());
+        assert_eq!(api.store.get(&alternate), Some(legacy));
+        api.store.delete(&alternate, None).unwrap();
+
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            EVENT_GROUPS.map(|group| {
+                let event = &event;
+                let api = &api;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    api.create_object(group, "events", Some("default"), event.clone())
+                })
+            }).map(|attempt| attempt.join().unwrap())
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(results.iter().filter_map(|result| result.as_ref().err()).all(ApiError::is_already_exists));
+        assert!(same_event_identity(&api.store.get(&core).unwrap(), &api.store.get(&alternate).unwrap()));
         Ok(())
     }
 
