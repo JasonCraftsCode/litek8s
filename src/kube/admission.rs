@@ -1003,6 +1003,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn controller_retries_when_a_victim_status_webhook_returns_404() {
+        controller_retries_after_victim_denial("UPDATE", "pods/status").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn controller_retries_when_a_victim_delete_webhook_returns_404() {
+        controller_retries_after_victim_denial("DELETE", "pods").await;
+    }
+
+    async fn controller_retries_after_victim_denial(operation: &'static str, resource: &str) {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let api = api();
@@ -1018,11 +1027,13 @@ mod tests {
             "spec":{"priority":10,"containers":[container]}}));
         let rejected = AtomicBool::new(false);
         let s = server(Duration::ZERO, Box::new(move |_, request| {
-            let first_victim_status = request["request"]["name"] == "victim"
-                && request["request"]["object"]["status"]["conditions"].as_array().is_some_and(|conditions| {
+            let preempting = operation == "DELETE"
+                || request["request"]["object"]["status"]["conditions"].as_array().is_some_and(|conditions| {
                     conditions.iter().any(|condition| condition["type"] == "DisruptionTarget")
-                }) && !rejected.swap(true, Ordering::SeqCst);
-            let response = if first_victim_status {
+                });
+            let first_attempt = request["request"]["name"] == "victim"
+                && preempting && !rejected.swap(true, Ordering::SeqCst);
+            let response = if first_attempt {
                 json!({"allowed":false,"status":{"code":404,"message":"retry after temporary denial"}})
             } else {
                 json!({"allowed":true})
@@ -1030,7 +1041,7 @@ mod tests {
             review(request, response)
         })).await;
         webhook_config(&api, false, "victim", json!([url_hook("victim.example.com", &s, "/", json!({
-            "rules":[{"operations":["UPDATE"],"apiGroups":[""],"apiVersions":["v1"],"resources":["pods/status"]}]
+            "rules":[{"operations":[operation],"apiGroups":[""],"apiVersions":["v1"],"resources":[resource]}]
         }))]));
         let worker = tokio::spawn(super::super::controllers::run(api.clone()));
         let result = tokio::time::timeout(Duration::from_secs(3), async {
@@ -1043,7 +1054,9 @@ mod tests {
             }
         }).await;
         worker.abort();
-        result.expect("controller never retried the pending Pod after the victim status denial");
+        result.expect("controller never retried the pending Pod after the victim admission denial");
+        let victim = api.get_object("", "pods", "default", "victim");
+        assert!(victim.is_none_or(|pod| pod["metadata"]["deletionTimestamp"].is_string()));
         assert!(s.seen.lock().unwrap().iter().filter(|(_, request)| request["request"]["name"] == "victim").count() >= 2);
     }
 

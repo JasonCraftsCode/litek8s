@@ -536,15 +536,12 @@ fn preempt(api: &ApiState, pod: &Value, nodes: &[Value], pods: &[Value], volume_
         util::set_condition(&mut conditions, "DisruptionTarget", "True", "PreemptionByScheduler",
             "default-scheduler: preempting to accommodate a higher priority pod");
         status["conditions"] = json!(conditions);
-        // A 404 here could also be an admission denial. Retry from current
-        // scheduling state before deleting a victim or nominating this node.
+        // A 404 from either write can be an admission denial. Retry against
+        // fresh scheduling state before nominating this node.
         util::write_status(api, "", "pods", victim, status)?;
         let (vns, vname) = util::ns_name(victim);
-        match api.delete_named_with_uid("", "pods", &vns, &vname, Some(s(victim, "/metadata/uid"))) {
-            Ok(_) => util::record_event(api, victim, "Normal", "Preempted", &format!("Preempted by pod {}", util::uid(pod)), "default-scheduler"),
-            Err(err) if err.is_not_found() => continue,
-            Err(err) => return Err(err),
-        }
+        api.delete_named_with_uid("", "pods", &vns, &vname, Some(s(victim, "/metadata/uid")))?;
+        util::record_event(api, victim, "Normal", "Preempted", &format!("Preempted by pod {}", util::uid(pod)), "default-scheduler");
     }
     let mut status = pod.get("status").cloned().unwrap_or_else(|| json!({}));
     status["nominatedNodeName"] = json!(node);
