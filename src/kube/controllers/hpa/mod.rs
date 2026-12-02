@@ -38,10 +38,12 @@ struct Target<'a> {
 impl<'a> Target<'a> {
     fn from_hpa(hpa: &'a Value) -> Option<Self> {
         let reference = &hpa["spec"]["scaleTargetRef"];
-        if !matches!(
-            reference["apiVersion"].as_str().unwrap_or_default(),
-            "" | "apps/v1"
-        ) {
+        // Kubernetes resolves HPA targets by group and kind, even when the
+        // reference uses a version the API server no longer serves.
+        let version = reference["apiVersion"].as_str().unwrap_or_default();
+        if !version.is_empty()
+            && version.strip_prefix("apps/").is_none_or(|version| version.contains('/'))
+        {
             return None;
         }
         let plural = match reference["kind"].as_str()? {
@@ -164,7 +166,7 @@ impl Controller {
                 api,
                 &hpa,
                 "FailedGetScale",
-                "supported targets are apps/v1 Deployments and StatefulSets",
+                "supported targets are Deployments and StatefulSets in the apps group",
             );
         };
         let Some(workload) = api
@@ -540,6 +542,24 @@ mod tests {
     use super::*;
     use crate::kube::store::ObjectKey;
     use crate::obs::server::{Obs, ObsConfig};
+
+    #[test]
+    fn target_reference_resolves_removed_apps_versions() {
+        for (version, expected) in [
+            ("", Some("deployments")),
+            ("apps/v1", Some("deployments")),
+            ("apps/v1beta2", Some("deployments")),
+            ("example.org/v1", None),
+            ("apps/v1beta2/invalid", None),
+        ] {
+            let hpa = json!({"spec": {"scaleTargetRef": {
+                "apiVersion": version,
+                "kind": "Deployment",
+                "name": "web"
+            }}});
+            assert_eq!(Target::from_hpa(&hpa).map(|target| target.plural), expected);
+        }
+    }
 
     #[tokio::test]
     async fn controller_scales_only_the_subresource_with_current_resource_metrics()
