@@ -36,6 +36,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use super::admission;
 use super::agent::AgentHub;
+use super::apf;
 use super::defaults;
 use super::discovery;
 use super::join;
@@ -201,6 +202,7 @@ pub struct ApiState {
     pub(crate) image_loader: std::sync::OnceLock<ImageLoader>,
     /// kube-apiserver's request counters, also served at `/metrics`.
     request_metrics: super::metrics::RequestMetrics,
+    apf: apf::Apf,
     /// Parsed CRDs by name. Every custom resource read, write and watch
     /// event needs its CRD and schema, and some are megabytes when parsed
     /// (Argo CD's Application): share one copy per CRD resourceVersion.
@@ -278,6 +280,7 @@ impl ApiState {
             pod_port: std::sync::atomic::AtomicU16::new(0),
             image_loader: std::sync::OnceLock::new(),
             request_metrics: Default::default(),
+            apf: Default::default(),
             crd_cache: Default::default(),
             obs: std::sync::OnceLock::new(),
             authz: Default::default(),
@@ -390,6 +393,9 @@ impl ApiState {
         }
         for (plural, ns, obj) in super::rbac::bootstrap_namespaced() {
             self.ensure(&self.builtin(super::rbac::GROUP, plural), Some(ns), obj)?;
+        }
+        for (plural, obj) in apf::bootstrap_objects() {
+            self.ensure(&self.builtin(apf::GROUP, plural), None, obj)?;
         }
         super::rbac::reconcile_aggregation(self);
         Ok(())
@@ -974,6 +980,7 @@ pub async fn serve_listener(state: Arc<ApiState>, listener: TcpListener) -> Resu
 }
 
 async fn serve_listener_filtered(state: Arc<ApiState>, listener: TcpListener, loopback_only: bool) -> Result<()> {
+    state.apf.follow(&state.store);
     loop {
         let (stream, peer) = listener.accept().await?;
         if loopback_only && !peer.ip().is_loopback() {
@@ -1479,11 +1486,40 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
             .unwrap_or_default()
             .to_string()
     };
+    // Queue before collecting the body. A queued write retains its request
+    // head, not up to MAX_BODY_BYTES of decoded application data.
+    let apf = if super::authn::is_agent_rpc(&parts.method, &path) || path == "/cacerts" {
+        None
+    } else {
+        let attrs = super::rbac::attributes_of(parts.method.as_str(), &path, &query);
+        let long_running = attrs.verb != "watch"
+            && matches!(attrs.subresource.as_str(), "log" | "exec" | "attach" | "portforward" | "proxy");
+        if long_running {
+            None
+        } else {
+            Some(state.apf.admit(&state.store, user.as_ref(), &attrs).await)
+        }
+    };
+    let (classification, seat) = match apf {
+        Some((classification, Ok(seat))) => (Some(classification), seat),
+        Some((classification, Err(_))) => {
+            let mut resp = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests", "Too many requests, please try again later.").into_response();
+            classification.set_headers(resp.headers_mut());
+            resp.headers_mut().insert(hyper::header::RETRY_AFTER, HeaderValue::from_static("1"));
+            let info = super::metrics::request_info(&parts.method, &path, &query, &header(CONTENT_TYPE), upgrade.is_some());
+            let (parts, body) = resp.into_parts();
+            return Response::from_parts(parts, state.request_metrics.observe(info, 429, body));
+        }
+        None => (None, None),
+    };
     let body = match Limited::new(body, MAX_BODY_BYTES).collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
-            return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "RequestEntityTooLarge", "request body too large")
-                .into_response();
+            let mut resp = ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "RequestEntityTooLarge", "request body too large").into_response();
+            if let Some(classification) = classification {
+                classification.set_headers(resp.headers_mut());
+            }
+            return resp;
         }
     };
     let req = Req {
@@ -1499,9 +1535,13 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         user,
     };
     if let Some(resp) = crate::obs::api::route(&state, &req.method, &path, &req.raw_query, &req.body, &req.content_type).await {
+        let mut resp = resp;
+        if let Some(classification) = classification {
+            classification.set_headers(resp.headers_mut());
+        }
         return resp;
     }
-    let mut resp = match route(&state, &path, &req).await {
+    let mut resp = match route(&state, &path, &req, seat).await {
         Ok(resp) => resp,
         Err(error) => error.into_response(),
     };
@@ -1517,6 +1557,9 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
                 resp.headers_mut().insert(super::ha::net::SERVED_BY_HEADER, v);
             }
         }
+    }
+    if let Some(classification) = classification {
+        classification.set_headers(resp.headers_mut());
     }
     let code = resp.status().as_u16();
     let watch = path.contains("/watch/") || matches!(req.q("watch"), Some("true" | "1"));
@@ -1746,7 +1789,7 @@ async fn ha_route(state: &Arc<ApiState>, cluster: &super::ha::Cluster, path: &st
     Ok(None)
 }
 
-async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<Body>, ApiError> {
+async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Option<apf::Seat>) -> Result<Response<Body>, ApiError> {
     if let Some(cluster) = state.ha() {
         if let Some(resp) = ha_route(state, &cluster, path, req).await? {
             return Ok(resp);
@@ -1840,8 +1883,8 @@ async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<
         }
         [".well-known", "openid-configuration"] if get => Ok(json_response(StatusCode::OK, &super::sa_token::openid_configuration())),
         ["openid", "v1", "jwks"] if get => Ok(json_response_typed(StatusCode::OK, &state.openid_jwks(), "application/jwk-set+json")),
-        ["api", "v1", rest @ ..] => resource_request(state, req, "", "v1", rest).await,
-        ["apis", group, version, rest @ ..] => resource_request(state, req, group, version, rest).await,
+        ["api", "v1", rest @ ..] => resource_request(state, req, "", "v1", rest, seat).await,
+        ["apis", group, version, rest @ ..] => resource_request(state, req, group, version, rest, seat).await,
         _ => Err(ApiError::not_found_path()),
     }
 }
@@ -1927,6 +1970,7 @@ async fn resource_request(
     group: &str,
     version: &str,
     rest: &[&str],
+    seat: Option<apf::Seat>,
 ) -> Result<Response<Body>, ApiError> {
     // A group version an APIService delegates to an extension API server.
     if let Some(api) = super::aggregator::service_for(state, group, version) {
@@ -1979,7 +2023,7 @@ async fn resource_request(
     match (&req.method, target.name.as_deref(), target.sub.as_deref()) {
         (&Method::GET, None, None) => {
             if legacy_watch || matches!(req.q("watch"), Some("true" | "1")) {
-                state.watch(rt, ns, req)
+                state.watch(rt, ns, req, seat).await
             } else {
                 state.list(rt, ns, req).await
             }
@@ -1987,7 +2031,7 @@ async fn resource_request(
         (&Method::GET, Some(name), None) if legacy_watch => {
             let mut query = req.query.clone();
             query.insert("fieldSelector".into(), format!("metadata.name={name}"));
-            state.watch(rt, ns, &req.clone_with_query(query))
+            state.watch(rt, ns, &req.clone_with_query(query), seat).await
         }
         (&Method::POST, None, None) if is_review(rt) => state.review(rt, ns, req).await,
         (&Method::GET, Some(name), Some("log")) if is_pods(rt) => {
@@ -2239,7 +2283,7 @@ impl ApiState {
         };
         let historical = self.etcd.as_ref().zip(exact);
         if historical.is_none() && !rt.custom && !versioned_builtin(rt) && !req.wants_table() && !req.wants_partial() {
-            return self.list_stored(rt, ns, req, &labels, &fields, continuation);
+            return self.list_stored(rt, ns, req, &labels, &fields, continuation).await;
         }
         let (items, rv) = if let Some((backend, rv)) = historical {
             let namespace = if rt.namespaced { ns } else { Some("") };
@@ -2288,7 +2332,7 @@ impl ApiState {
     /// object as compact JSON, so the items are copied into the response
     /// without being parsed and serialized again. Only selectors parse, and
     /// a label selector alone only `metadata.labels`.
-    fn list_stored(&self, rt: &ResourceType, ns: Option<&str>, req: &Req, labels: &LabelSelector, fields: &FieldSelector, continuation: Option<ListContinuation>) -> Result<Response<Body>, ApiError> {
+    async fn list_stored(&self, rt: &ResourceType, ns: Option<&str>, req: &Req, labels: &LabelSelector, fields: &FieldSelector, continuation: Option<ListContinuation>) -> Result<Response<Body>, ApiError> {
         let (mut items, rv) = match fields.exact_name() {
             Some(name) if ns.is_some() || !rt.namespaced => {
                 let key = key_for(rt, ns, name);
@@ -2298,7 +2342,19 @@ impl ApiState {
             _ => self.store.list_raw(&rt.group, &rt.plural, if rt.namespaced { ns } else { None }),
         };
         if !labels.is_empty() || !fields.is_empty() {
-            items.retain(|(_, json)| stored_selected(json, labels, fields));
+            let mut selected = Vec::new();
+            let mut work = 0;
+            for item in items {
+                work += item.1.len();
+                if stored_selected(&item.1, labels, fields) {
+                    selected.push(item);
+                }
+                if work >= 256 * 1024 {
+                    tokio::task::yield_now().await;
+                    work = 0;
+                }
+            }
+            items = selected;
         }
         let mut list_rv = rv;
         let (cont, remaining) = paginate(&mut items, |(k, _)| (&k.namespace, &k.name), req, continuation, &mut list_rv);
@@ -2313,11 +2369,17 @@ impl ApiState {
         out.extend_from_slice(br#"{"apiVersion":"#);
         serde_json::to_writer(&mut out, &rt.api_version()).unwrap_or_default();
         out.extend_from_slice(br#","items":["#);
+        let mut work = 0;
         for (i, (_, json)) in items.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
             out.extend_from_slice(json);
+            work += json.len();
+            if work >= 256 * 1024 {
+                tokio::task::yield_now().await;
+                work = 0;
+            }
         }
         out.extend_from_slice(br#"],"kind":"#);
         serde_json::to_writer(&mut out, &rt.list_kind()).unwrap_or_default();
@@ -4038,6 +4100,7 @@ impl ApiState {
             }
             ("", "Service") => self.default_service(obj, old),
             ("autoscaling", "HorizontalPodAutoscaler") => super::controllers::hpa::api::defaults(obj),
+            (apf::GROUP, kind) => apf::default_kind(kind, obj),
             (super::certificates::GROUP, "PodCertificateRequest") if old.is_none() => super::certificates::default_pcr(obj),
             ("", "Node") => {
                 // The API server stamps when a NoExecute taint was added.
@@ -4439,7 +4502,7 @@ impl ApiState {
     // -----------------------------------------------------------------------
     // Watch
 
-    fn watch(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
+    async fn watch(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, req: &Req, seat: Option<apf::Seat>) -> Result<Response<Body>, ApiError> {
         let labels = LabelSelector::parse(req.q("labelSelector").unwrap_or_default())
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let fields = FieldSelector::parse(req.q("fieldSelector").unwrap_or_default())
@@ -4495,13 +4558,6 @@ impl ApiState {
             }
         };
         let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-        if selective && !resumed {
-            let (items, _) = self.store.list(&rt.group, &rt.plural, filter_ns.as_deref());
-            for o in items.iter().filter(|o| labels.matches(o) && fields.matches(o)) {
-                seen.insert(item_cursor(o), true);
-            }
-        }
-
         let wanted = {
             let (group, plural, filter_ns) = (rt.group.clone(), rt.plural.clone(), filter_ns.clone());
             move |k: &ObjectKey| k.group == group && k.resource == plural && filter_ns.as_ref().is_none_or(|ns| &k.namespace == ns)
@@ -4528,10 +4584,20 @@ impl ApiState {
                 // Subscribe before listing so nothing falls in between; events
                 // already covered by the list are skipped by rv below.
                 let sub = self.store.subscribe(None).map_err(|e| ApiError::from_store(e, rt, ""))?;
-                let (items, list_rv) = self.store.list(&rt.group, &rt.plural, filter_ns.as_deref());
-                // Custom resources are converted (then selected) in the task.
-                for obj in items.into_iter().filter(|o| rt.custom || (labels.matches(o) && fields.matches(o))) {
-                    initial.push_back(json!({"type": "ADDED", "object": obj}));
+                let (items, list_rv) = self.store.list_raw(&rt.group, &rt.plural, filter_ns.as_deref());
+                // Parse large snapshots cooperatively so controller writes
+                // and agent heartbeats can run on the same runtime.
+                for (i, (_, raw)) in items.into_iter().enumerate() {
+                    if i > 0 && i % 128 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    let Ok(obj) = serde_json::from_slice(&raw) else { continue };
+                    if rt.custom || (labels.matches(&obj) && fields.matches(&obj)) {
+                        if selective && !rt.custom {
+                            seen.insert(item_cursor(&obj), true);
+                        }
+                        initial.push_back(json!({"type": "ADDED", "object": obj}));
+                    }
                 }
                 if send_initial {
                     initial.push_back(json!({"type": "BOOKMARK", "object": {
@@ -4574,25 +4640,6 @@ impl ApiState {
                     WatchEvent { rv, key, event, object }
                 }
             };
-            let mut initial = initial;
-            if rt.custom {
-                let mut kept = VecDeque::new();
-                for mut ev in initial {
-                    if ev["type"] == "ADDED" {
-                        let obj = ev["object"].take();
-                        let obj = state.served_as(&rt, vec![obj.clone()]).await.map(|mut v| v.remove(0)).unwrap_or(obj);
-                        if !(sel_labels.matches(&obj) && sel_fields.matches(&obj)) {
-                            continue;
-                        }
-                        if selective {
-                            seen.insert(item_cursor(&obj), true);
-                        }
-                        ev["object"] = obj;
-                    }
-                    kept.push_back(ev);
-                }
-                initial = kept;
-            }
             let encode = |mut event: Value| -> Bytes {
                 if versioned_builtin(&rt) && event["type"] != "ERROR" && event["type"] != "BOOKMARK" {
                     event["object"] = serve_builtin(&rt, event["object"].take());
@@ -4610,40 +4657,75 @@ impl ApiState {
                 line.push(b'\n');
                 Bytes::from(line)
             };
-            for event in initial {
-                if tx.send(encode(event)).await.is_err() {
-                    return;
+            let deadline = tokio::time::Instant::now() + timeout;
+            // APF counts a watch until the initial snapshot or replay is
+            // enqueued. The live stream does not occupy a seat.
+            let initialized = async {
+                let mut initial = initial;
+                if rt.custom {
+                    let mut kept = VecDeque::new();
+                    for (i, mut ev) in initial.into_iter().enumerate() {
+                        if i > 0 && i % 128 == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                        if ev["type"] == "ADDED" {
+                            let obj = ev["object"].take();
+                            let obj = state.served_as(&rt, vec![obj.clone()]).await.map(|mut v| v.remove(0)).unwrap_or(obj);
+                            if !(sel_labels.matches(&obj) && sel_fields.matches(&obj)) {
+                                continue;
+                            }
+                            if selective {
+                                seen.insert(item_cursor(&obj), true);
+                            }
+                            ev["object"] = obj;
+                        }
+                        kept.push_back(ev);
+                    }
+                    initial = kept;
                 }
-            }
-            let mut last_rv = floor;
-            let super::store::Subscription { backlog, live } = subscription;
-            for e in &backlog {
-                last_rv = last_rv.max(e.rv);
-                if e.rv > floor {
-                    let converted;
-                    let e = if rt.custom && e.key.resource == rt.plural && e.key.group == rt.group {
-                        converted = view(e).await;
-                        &converted
-                    } else {
-                        e
-                    };
-                    if let Some(kind) = classify(e, &mut seen) {
-                        let event = json!({"type": kind, "object": e.object});
-                        if tx.send(encode(event)).await.is_err() {
-                            return;
+                for event in initial {
+                    if tx.send(encode(event)).await.is_err() {
+                        return None;
+                    }
+                }
+                let mut last_rv = floor;
+                let super::store::Subscription { backlog, live } = subscription;
+                for (i, e) in backlog.iter().enumerate() {
+                    if i > 0 && i % 128 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    last_rv = last_rv.max(e.rv);
+                    if e.rv > floor {
+                        let converted;
+                        let e = if rt.custom && e.key.resource == rt.plural && e.key.group == rt.group {
+                            converted = view(e).await;
+                            &converted
+                        } else {
+                            e
+                        };
+                        if let Some(kind) = classify(e, &mut seen) {
+                            let event = json!({"type": kind, "object": e.object});
+                            if tx.send(encode(event)).await.is_err() {
+                                return None;
+                            }
                         }
                     }
                 }
-            }
-            // Not kept for the life of the watch.
-            drop(backlog);
-            let mut live = live;
-            let deadline = tokio::time::Instant::now() + timeout;
+                Some((last_rv, live))
+            };
+            let result = tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep_until(deadline) => return,
+                result = initialized => result,
+            };
+            let Some((mut last_rv, mut live)) = result else { return };
+            drop(seat);
             let mut tick = tokio::time::interval(Duration::from_secs(if bookmarks { 30 } else { 5 }));
             tick.tick().await;
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => return,
+                    _ = tx.closed() => return,
                     _ = tick.tick() => {
                         if tx.is_closed() {
                             return;
@@ -5060,6 +5142,7 @@ impl ApiState {
         let mut out = String::new();
         self.metrics.render(&mut out);
         out.push_str(&self.request_metrics.render());
+        self.apf.render(&mut out);
         if self.integrations().enable_rollout_policy {
             super::controllers::rollout::render_metrics(self, &mut out);
         }

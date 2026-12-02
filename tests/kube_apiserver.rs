@@ -1287,3 +1287,120 @@ async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
     let _ = tokio::join!(controllers, server);
     Ok(())
 }
+
+#[tokio::test]
+async fn apf_http_overload_reconfiguration_and_watch_initialization() -> Result<()> {
+    use litek8s::kube::rbac::Mode;
+
+    let (addr, token, _) = start_authorized(Mode::AlwaysAllow).await?;
+    let admin = bearer(&token);
+    let privileged = [("Authorization", admin.as_str())];
+    let api = "/apis/flowcontrol.apiserver.k8s.io/v1";
+    let levels = format!("{api}/prioritylevelconfigurations");
+    let schemas = format!("{api}/flowschemas");
+    let pods = "/api/v1/namespaces/default/pods";
+    let configmaps = "/api/v1/namespaces/default/configmaps";
+    let watch_path = format!("{pods}?watch=1&resourceVersion=0&sendInitialEvents=true&resourceVersionMatch=NotOlderThan");
+    let (code, priority) = call_as(&addr, "POST", &levels, &privileged, Some(json!({
+        "metadata": {"name": "apf-test"},
+        "spec": {"type": "Limited", "limited": {"nominalConcurrencyShares": 1, "limitResponse": {"type": "Queue",
+            "queuing": {"queues": 1, "handSize": 1, "queueLengthLimit": 1}}}}
+    }))).await?;
+    assert_eq!(code, 201, "{priority}");
+    let (code, flow) = call_as(&addr, "POST", &schemas, &privileged, Some(json!({
+        "metadata": {"name": "apf-test"},
+        "spec": {"priorityLevelConfiguration": {"name": "apf-test"}, "rules": [{
+            "subjects": [{"kind": "User", "user": {"name": "system:anonymous"}}],
+            "resourceRules": [{"apiGroups": [""], "resources": ["pods", "configmaps"], "verbs": ["*"], "namespaces": ["default"]}]
+        }]}
+    }))).await?;
+    assert_eq!(code, 201, "{flow}");
+    assert_eq!(flow["spec"]["matchingPrecedence"], 1000);
+
+    let wait_for = |metric, value| {
+        let addr = addr.clone();
+        let admin = admin.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let expected = format!("litek8s_apf_{metric}{{priority_level=\"apf-test\"}} {value}");
+                loop {
+                    let (_, metrics) = call_as(&addr, "GET", "/metrics", &[("Authorization", &admin)], None).await?;
+                    if metrics.as_str().unwrap_or_default().lines().any(|line| line == expected) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await?
+        }
+    };
+    let open = |method, path: &str, length: usize| {
+        let addr = addr.clone();
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n");
+        async move {
+            let mut stream = TcpStream::connect(addr).await?;
+            stream.write_all(head.as_bytes()).await?;
+            Ok::<_, anyhow::Error>(stream)
+        }
+    };
+
+    // Stall an executing request before body collection so dispatch,
+    // rejection and cancellation can be tested without CPU timing races.
+    let active = open("POST", configmaps, 200).await?;
+    wait_for("executing_requests", 1).await?;
+    let queued = open("GET", &watch_path, 0).await?;
+    wait_for("queued_requests", 1).await?;
+    let rejected = open("GET", pods, 0).await?;
+    let mut rejected = BufReader::new(rejected);
+    let head = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            if rejected.read_line(&mut line).await? == 0 || line == "\r\n" {
+                return Ok::<_, std::io::Error>(head.to_ascii_lowercase());
+            }
+            head.push_str(&line);
+        }
+    }).await??;
+    assert!(head.starts_with("http/1.1 429"), "{head}");
+    assert!(head.contains("retry-after: 1"), "{head}");
+    for (header, object) in [
+        ("x-kubernetes-pf-flowschema-uid", &flow),
+        ("x-kubernetes-pf-prioritylevel-uid", &priority),
+    ] {
+        assert!(head.contains(&format!("{header}: {}", object["metadata"]["uid"].as_str().unwrap())), "{head}");
+    }
+
+    // An authenticated controller can write through its default priority
+    // levels while this lane has a full queue.
+    let controller = [("Authorization", admin.as_str()), ("Impersonate-User", "system:kube-controller-manager")];
+    let (code, lease) = call_as(&addr, "POST", "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases", &controller, Some(json!({
+        "metadata": {"name": "apf-probe"}, "spec": {"holderIdentity": "apf-test"}
+    }))).await?;
+    assert_eq!(code, 201, "{lease}");
+    let (code, cm) = call_as(&addr, "POST", configmaps, &controller, Some(cm("apf-probe", json!({})))).await?;
+    assert_eq!(code, 201, "{cm}");
+
+    drop(queued);
+    wait_for("queued_requests", 0).await?;
+    let queued = open("GET", &watch_path, 0).await?;
+    wait_for("queued_requests", 1).await?;
+
+    // A share-only update dispatches the pending watch while the earlier
+    // request still occupies the first seat.
+    let mut update = priority.clone();
+    update["spec"]["limited"]["nominalConcurrencyShares"] = json!(8);
+    let (code, level) = call_as(&addr, "PUT", &format!("{levels}/apf-test"), &privileged, Some(update)).await?;
+    assert_eq!(code, 200, "{level}");
+    let mut queued = BufReader::new(queued);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), queued.read_line(&mut line)).await??;
+    assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+
+    // The live watch occupies no seat after sending its initialization.
+    wait_for("queued_requests", 0).await?;
+    wait_for("executing_requests", 1).await?;
+    assert_eq!(get(&addr, pods).await?.0, 200);
+    drop((active, queued));
+    wait_for("executing_requests", 0).await?;
+    Ok(())
+}
