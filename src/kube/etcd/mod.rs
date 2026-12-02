@@ -524,6 +524,14 @@ impl Backend {
     }
 
     pub(crate) async fn write(&self, mutation: Mutation) -> Result<Value, StoreError> {
+        self.write_with_event_mirror(mutation, None).await
+    }
+
+    pub(crate) async fn delete_event(&self, mutation: Mutation, mirror: ObjectKey) -> Result<Value, StoreError> {
+        self.write_with_event_mirror(mutation, Some(mirror)).await
+    }
+
+    async fn write_with_event_mirror(&self, mutation: Mutation, mirror: Option<ObjectKey>) -> Result<Value, StoreError> {
         let unavailable = |e: anyhow::Error| StoreError::Unavailable(e.to_string());
         let _permit = tokio::time::timeout(DEADLINE, self.write_lock.lock())
             .await
@@ -595,6 +603,28 @@ impl Backend {
         }
         let mut compares = vec![fence, precondition];
         compares.extend(other);
+        // Both Event representations must disappear at the same etcd revision.
+        // An unrelated legacy Event under the same name keeps its own UID.
+        let mirror = if let Some(mirror) = mirror {
+            let mirror_key = self.keys.object(&mirror);
+            match store.get(&mirror) {
+                Some(peer) if super::server::same_event_identity(&object, &peer) => {
+                    let rv = super::store::resource_version(&peer).ok_or(StoreError::Conflict)?;
+                    compares.push(modification(&mirror_key, self.etcd_rv(rv).map_err(unavailable)?));
+                    ops.push(wire::Op {
+                        request: Some(wire::op::Request::Delete(wire::Delete { key: mirror_key.clone() })),
+                    });
+                    Some((mirror, mirror_key))
+                }
+                Some(_) => None,
+                None => {
+                    compares.push(version(&mirror_key, 0));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let committed = match self.client.txn(compares, ops).await {
             Ok(result) => {
                 let revision = self.revision(result.header).map_err(unavailable)?;
@@ -630,14 +660,27 @@ impl Backend {
                 if !response.kvs.is_empty() {
                     return Err(indeterminate());
                 }
+                if let Some((_, key)) = &mirror {
+                    let response = self.client.range(point(key)).await.map_err(|_| indeterminate())?;
+                    self.revision(response.header).map_err(|_| indeterminate())?;
+                    if !response.kvs.is_empty() {
+                        return Err(indeterminate());
+                    }
+                }
                 self.progress.notify_one();
                 if !store.wait_for_rv(through, DEADLINE).await {
                     self.watch_restart.notify_one();
                     return Err(indeterminate());
                 }
-                store
+                let deleted = store
                     .deletion_revision(&mutation.key, before, through)
-                    .ok_or_else(indeterminate)?
+                    .ok_or_else(indeterminate)?;
+                if let Some((mirror, _)) = &mirror
+                    && store.deletion_revision(mirror, before, through) != Some(deleted)
+                {
+                    return Err(indeterminate());
+                }
+                deleted
             }
             Err(_) => {
                 // The write might have committed. The receipt is written in
@@ -671,23 +714,31 @@ impl Backend {
         stamp(&mut object, committed).map_err(unavailable)?;
         Ok(object)
     }
-}
 
-impl Replicator for Backend {
-    fn replicate(&self, mutation: Mutation) -> Result<Value, StoreError> {
+    pub(crate) fn delete_event_blocking(&self, mutation: Mutation, mirror: ObjectKey) -> Result<Value, StoreError> {
+        self.write_blocking(mutation, Some(mirror))
+    }
+
+    fn write_blocking(&self, mutation: Mutation, mirror: Option<ObjectKey>) -> Result<Value, StoreError> {
         let backend = self
             .me
             .upgrade()
             .ok_or_else(|| StoreError::Unavailable("etcd is shutting down".into()))?;
         let task = self
             .runtime
-            .spawn(async move { backend.write(mutation).await });
+            .spawn(async move { backend.write_with_event_mirror(mutation, mirror).await });
         let result = if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::block_in_place(|| self.runtime.block_on(task))
         } else {
             self.runtime.block_on(task)
         };
         result.map_err(|_| StoreError::Unavailable("etcd writer stopped".into()))?
+    }
+}
+
+impl Replicator for Backend {
+    fn replicate(&self, mutation: Mutation) -> Result<Value, StoreError> {
+        self.write_blocking(mutation, None)
     }
 }
 
@@ -720,6 +771,7 @@ async fn maintain_lease(backend: Weak<Backend>) {
 }
 
 async fn watch(backend: Weak<Backend>, mut stream: super::grpc::GrpcStream) {
+    let mut fragments = Vec::new();
     loop {
         let Some(active) = backend.upgrade() else {
             return;
@@ -736,8 +788,7 @@ async fn watch(backend: Weak<Backend>, mut stream: super::grpc::GrpcStream) {
             }
             _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
         };
-        let result =
-            received.and_then(|data| apply_watch(&active, wire::WatchResponse::decode(data)?));
+        let result = received.and_then(|data| apply_watch(&active, wire::WatchResponse::decode(data)?, &mut fragments));
         match &result {
             Ok(false) => continue,
             Ok(true) => {
@@ -745,6 +796,7 @@ async fn watch(backend: Weak<Backend>, mut stream: super::grpc::GrpcStream) {
             }
             Err(error) => eprintln!("apiserver: etcd watch disconnected: {error:#}"),
         }
+        fragments.clear();
         active.watch_ready.store(false, Ordering::Release);
         active.client.rotate();
         let mut rebuild = result.unwrap_or(false);
@@ -796,7 +848,7 @@ async fn watch(backend: Weak<Backend>, mut stream: super::grpc::GrpcStream) {
     }
 }
 
-fn apply_watch(backend: &Backend, response: wire::WatchResponse) -> Result<bool> {
+fn apply_watch(backend: &Backend, mut response: wire::WatchResponse, fragments: &mut Vec<wire::Event>) -> Result<bool> {
     if response.compact_revision != 0 {
         // etcd can cancel a historical watch with a zero header revision.
         // The replacement snapshot must still verify the cluster identity.
@@ -808,14 +860,19 @@ fn apply_watch(backend: &Backend, response: wire::WatchResponse) -> Result<bool>
         response.cancel_reason
     );
     let revision = backend.revision(response.header)?;
+    if response.fragment {
+        fragments.append(&mut response.events);
+        return Ok(false);
+    }
     let store = backend
         .store
         .upgrade()
         .context("etcd read view is closed")?;
-    if response.events.is_empty() && !response.created {
+    if fragments.is_empty() && response.events.is_empty() && !response.created {
         store.external_progress(backend.kubernetes_rv(revision)?);
+        return Ok(false);
     }
-    for event in response.events {
+    let events = fragments.drain(..).chain(response.events).map(|event| {
         let kv = event.kv.context("etcd watch event has no object key")?;
         let key = backend.keys.object_key(&kv.key)?;
         let object = match event.kind {
@@ -823,8 +880,9 @@ fn apply_watch(backend: &Backend, response: wire::WatchResponse) -> Result<bool>
             1 => None,
             _ => bail!("unrecognized etcd watch event"),
         };
-        store.apply_external(key, object, backend.kubernetes_rv(kv.mod_revision)?);
-    }
+        Ok((key, object, backend.kubernetes_rv(kv.mod_revision)?))
+    }).collect::<Result<Vec<_>>>()?;
+    store.apply_external(events);
     Ok(false)
 }
 

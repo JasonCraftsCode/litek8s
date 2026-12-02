@@ -34,7 +34,7 @@ use serde_json::Value;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::Instant;
 
-use super::server::{ApiState, CRD_GROUP, CRD_RESOURCE, EVENT_GROUPS, event_delete_pending};
+use super::server::{ApiState, CRD_GROUP, CRD_RESOURCE, EVENT_GROUPS};
 use super::store::{EventType, WatchEvent};
 
 pub use node_lifecycle::NodeLifecycle;
@@ -140,7 +140,9 @@ pub async fn run(api: Arc<ApiState>) {
     loop {
         // Read before subscribing: an event between the two is seen twice at
         // worst, and observing is idempotent.
-        let mut last_rv = manager.api.store().current_rv();
+        let mut skip_through = manager.api.store().current_rv();
+        let mut completed_rv = skip_through;
+        let mut pending_rv = skip_through;
         let mut live = match manager.api.store().subscribe(None) {
             Ok(sub) => sub.live,
             Err(_) => return,
@@ -167,7 +169,7 @@ pub async fn run(api: Arc<ApiState>) {
             }
             let mut lagged = false;
             match received {
-                Some(Ok(event)) => manager.observe_at(&event, &mut last_rv),
+                Some(Ok(event)) => manager.observe_at(&event, skip_through, &mut completed_rv, &mut pending_rv),
                 Some(Err(RecvError::Lagged(_))) => lagged = true,
                 Some(Err(RecvError::Closed)) => break 'feed,
                 None => {}
@@ -175,8 +177,11 @@ pub async fn run(api: Arc<ApiState>) {
             // Batch whatever else is already queued before reconciling.
             while !lagged {
                 match live.try_recv() {
-                    Ok(event) => manager.observe_at(&event, &mut last_rv),
-                    Err(TryRecvError::Empty) => break,
+                    Ok(event) => manager.observe_at(&event, skip_through, &mut completed_rv, &mut pending_rv),
+                    Err(TryRecvError::Empty) => {
+                        completed_rv = pending_rv;
+                        break;
+                    }
                     Err(TryRecvError::Lagged(_)) => lagged = true,
                     Err(TryRecvError::Closed) => break 'feed,
                 }
@@ -185,11 +190,13 @@ pub async fn run(api: Arc<ApiState>) {
             // the store's history, as watches do. Only when the history no
             // longer reaches back does it take a full resync.
             if lagged {
-                let Ok(caught_up) = manager.api.store().subscribe(Some(last_rv)) else { break 'feed };
+                let Ok(caught_up) = manager.api.store().subscribe(Some(completed_rv)) else { break 'feed };
                 live = caught_up.live;
                 for event in &caught_up.backlog {
-                    manager.observe_at(event, &mut last_rv);
+                    manager.observe_at(event, skip_through, &mut completed_rv, &mut pending_rv);
                 }
+                completed_rv = pending_rv;
+                skip_through = pending_rv;
             }
         }
         // Fell behind the change feed: start over from a full resync.
@@ -296,7 +303,7 @@ impl Manager {
         self.enqueue(Kind::EventTtl, "", "");
         for group in EVENT_GROUPS {
             let (events, _) = store.list(group, "events", None);
-            for event in events.iter().filter(|event| event_delete_pending(event)) {
+            for event in events.iter().filter(|event| util::is_deleting(event)) {
                 let (ns, name) = util::ns_name(event);
                 self.enqueue(Kind::EventCleanup, &ns, &name);
             }
@@ -341,13 +348,17 @@ impl Manager {
         }
     }
 
-    /// [`observe`](Self::observe) a feed event once: skip what `last_rv`
-    /// already covers (the history replays from it), and advance it.
-    fn observe_at(&mut self, event: &WatchEvent, last_rv: &mut u64) {
-        if event.rv <= *last_rv {
+    /// [`observe`](Self::observe) a feed event once: skip what `skip_through`
+    /// already covers, keep observing multiple keys that share a revision, and
+    /// advance `completed_rv` once a higher revision starts.
+    fn observe_at(&mut self, event: &WatchEvent, skip_through: u64, completed_rv: &mut u64, pending_rv: &mut u64) {
+        if event.rv <= skip_through {
             return;
         }
-        *last_rv = event.rv;
+        if event.rv > *pending_rv {
+            *completed_rv = *pending_rv;
+            *pending_rv = event.rv;
+        }
         self.observe(event);
     }
 
@@ -383,7 +394,7 @@ impl Manager {
             (CRD_GROUP, CRD_RESOURCE) if event.event != EventType::Deleted && util::is_deleting(obj) => {
                 self.enqueue(Kind::CrdCleanup, "", name);
             }
-            ("" | "events.k8s.io", "events") if event.event != EventType::Deleted && event_delete_pending(obj) => {
+            ("" | "events.k8s.io", "events") if event.event != EventType::Deleted && util::is_deleting(obj) => {
                 self.enqueue(Kind::EventCleanup, ns, name);
             }
             ("apps", "deployments") => {
@@ -658,5 +669,49 @@ impl Manager {
                 Some(Duration::from_secs(5))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kube::store::ObjectKey;
+    use serde_json::json;
+
+    #[test]
+    fn observe_at_keeps_every_event_at_the_same_revision() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let mut manager = Manager {
+            api,
+            queue: BTreeSet::new(),
+            timers: BTreeMap::new(),
+            deleted: BTreeMap::new(),
+            unschedulable: BTreeSet::new(),
+            health: HashMap::new(),
+            pending: HashMap::new(),
+            gc_scan: None,
+            gc_rescan: false,
+            hpa: Default::default(),
+        };
+        let first = WatchEvent {
+            rv: 5,
+            key: ObjectKey::new("", "events", "default", "first"),
+            event: EventType::Modified,
+            object: json!({"metadata":{"name":"first","namespace":"default","deletionTimestamp":"2026-01-01T00:00:00Z"}}),
+        };
+        let second = WatchEvent {
+            rv: 5,
+            key: ObjectKey::new("events.k8s.io", "events", "default", "second"),
+            event: EventType::Modified,
+            object: json!({"metadata":{"name":"second","namespace":"default","deletionTimestamp":"2026-01-01T00:00:00Z"}}),
+        };
+        let mut completed_rv = 4;
+        let mut pending_rv = 4;
+        manager.observe_at(&first, 4, &mut completed_rv, &mut pending_rv);
+        manager.observe_at(&second, 4, &mut completed_rv, &mut pending_rv);
+        assert_eq!(completed_rv, 4);
+        assert_eq!(pending_rv, 5);
+        assert!(manager.queue.contains(&WorkKey { kind: Kind::EventCleanup, namespace: "default".into(), name: "first".into() }));
+        assert!(manager.queue.contains(&WorkKey { kind: Kind::EventCleanup, namespace: "default".into(), name: "second".into() }));
     }
 }

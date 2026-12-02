@@ -719,23 +719,29 @@ impl Store {
         self.commit_at(inner, key, object, event, rv)
     }
 
-    /// Feed one ordered external object change into the indexed read view.
-    /// Only the external watch calls this, after the write has committed.
-    pub(crate) fn apply_external(&self, key: ObjectKey, object: Option<Value>, rv: u64) {
+    /// Apply ordered external watch changes. Several keys can change at the
+    /// same revision. Publish the entire batch before readers can observe it.
+    pub(crate) fn apply_external(&self, changes: Vec<(ObjectKey, Option<Value>, u64)>) {
         let mut inner = self.inner.lock().unwrap();
-        if rv <= inner.rv {
-            return;
+        let before = inner.rv;
+        for (key, object, rv) in changes {
+            if rv <= before {
+                continue;
+            }
+            let event = if object.is_none() {
+                EventType::Deleted
+            } else if inner.objects.contains_key(&key) {
+                EventType::Modified
+            } else {
+                EventType::Added
+            };
+            self.commit_at(&mut inner, key, object, event, rv).expect("external read view has no WAL");
         }
-        let event = if object.is_none() {
-            EventType::Deleted
-        } else if inner.objects.contains_key(&key) {
-            EventType::Modified
-        } else {
-            EventType::Added
-        };
-        self.commit_at(&mut inner, key, object, event, rv).expect("external read view has no WAL");
+        let advanced = inner.rv > before;
         drop(inner);
-        self.committed.notify_waiters();
+        if advanced {
+            self.committed.notify_waiters();
+        }
     }
 
     /// A watch progress response certifies that unseen revisions in this
@@ -1213,18 +1219,31 @@ mod tests {
         let store = Store::open(None).unwrap();
         store.restore(Vec::new(), 20);
         store.external_progress(28);
-        store.apply_external(key("added"), Some(cm("added")), 33);
+        store.apply_external(vec![(key("added"), Some(cm("added")), 33)]);
         let events = store.subscribe(Some(20)).unwrap().backlog;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].rv, 33);
         assert_eq!(resource_version(&events[0].object), Some(33));
-        store.apply_external(key("added"), None, 41);
+        store.apply_external(vec![(key("added"), None, 41)]);
         let deleted = store.subscribe(Some(33)).unwrap().backlog;
         assert_eq!(deleted[0].event, EventType::Deleted);
         assert_eq!(resource_version(&deleted[0].object), Some(41));
         store.restore(Vec::new(), 55);
         assert!(matches!(store.subscribe(Some(41)), Err(StoreError::Gone)));
         assert!(store.subscribe(Some(55)).is_ok());
+    }
+
+    #[test]
+    fn external_transaction_keeps_each_deletion_at_the_same_revision() {
+        let store = Store::open(None).unwrap();
+        let core = key("core");
+        let mirror = key("mirror");
+        store.apply_external(vec![(core.clone(), Some(cm("core")), 3), (mirror.clone(), Some(cm("mirror")), 4)]);
+        store.apply_external(vec![(core.clone(), None, 5), (mirror.clone(), None, 5)]);
+        assert!(store.get(&core).is_none() && store.get(&mirror).is_none());
+        assert_eq!(store.deletion_revision(&core, 4, 5), Some(5));
+        assert_eq!(store.deletion_revision(&mirror, 4, 5), Some(5));
+        assert_eq!(store.subscribe(Some(4)).unwrap().backlog.len(), 2);
     }
 
     #[test]
