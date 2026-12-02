@@ -54,6 +54,7 @@ use super::tls;
 pub(crate) type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a list continue token stays valid (etcd's default compaction
 /// interval in the API server).
 const CONTINUE_TTL_SECS: i64 = 300;
@@ -1512,10 +1513,10 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         }
         None => (None, None),
     };
-    let body = match Limited::new(body, MAX_BODY_BYTES).collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => {
-            let mut resp = ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "RequestEntityTooLarge", "request body too large").into_response();
+    let body = match read_request_body(body, DEFAULT_REQUEST_TIMEOUT).await {
+        Ok(body) => body,
+        Err(error) => {
+            let mut resp = error.into_response();
             if let Some(classification) = classification {
                 classification.set_headers(resp.headers_mut());
             }
@@ -1580,6 +1581,21 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
     let info = super::metrics::request_info(&req.method, &path, &req.query, &req.content_type, parts.headers.contains_key(hyper::header::UPGRADE));
     let (resp_parts, body) = resp.into_parts();
     Response::from_parts(resp_parts, state.request_metrics.observe(info, code, body))
+}
+
+async fn read_request_body<B>(body: B, timeout: Duration) -> Result<Bytes, ApiError>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    if body.is_end_stream() {
+        return Ok(Bytes::new());
+    }
+    match tokio::time::timeout(timeout, Limited::new(body, MAX_BODY_BYTES).collect()).await {
+        Ok(Ok(body)) => Ok(body.to_bytes()),
+        Ok(Err(_)) => Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "RequestEntityTooLarge", "request body too large")),
+        Err(_) => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "timed out reading the request body")),
+    }
 }
 
 /// Whether a resource path names one object (`get`) rather than a
@@ -1974,7 +1990,9 @@ async fn resource_request(
 ) -> Result<Response<Body>, ApiError> {
     // A group version an APIService delegates to an extension API server.
     if let Some(api) = super::aggregator::service_for(state, group, version) {
-        return super::aggregator::proxy(state, &api, &req.path, req).await;
+        let watching = matches!(req.q("watch"), Some("true" | "1")) || rest.first() == Some(&"watch");
+        let seat = if watching { drop(seat); None } else { seat };
+        return super::aggregator::proxy(state, &api, &req.path, req, seat).await;
     }
     if group == crate::obs::resource_metrics::GROUP && version == crate::obs::resource_metrics::VERSION {
         return state.resource_metrics(req, rest);
@@ -4503,6 +4521,14 @@ impl ApiState {
     // Watch
 
     async fn watch(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, req: &Req, seat: Option<apf::Seat>) -> Result<Response<Body>, ApiError> {
+        let timeout = req.q("timeoutSeconds")
+            .and_then(|t| t.parse::<u64>().ok())
+            .filter(|&seconds| seconds != 0)
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_WATCH_TIMEOUT);
+        let deadline = tokio::time::Instant::now().checked_add(timeout)
+            .ok_or_else(|| ApiError::bad_request("timeoutSeconds is out of range"))?;
+        let initialization_timeout = || ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "timed out initializing the watch");
         let labels = LabelSelector::parse(req.q("labelSelector").unwrap_or_default())
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let fields = FieldSelector::parse(req.q("fieldSelector").unwrap_or_default())
@@ -4588,8 +4614,13 @@ impl ApiState {
                 // Parse large snapshots cooperatively so controller writes
                 // and agent heartbeats can run on the same runtime.
                 for (i, (_, raw)) in items.into_iter().enumerate() {
-                    if i > 0 && i % 128 == 0 {
-                        tokio::task::yield_now().await;
+                    if i % 128 == 0 {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(initialization_timeout());
+                        }
+                        if i > 0 {
+                            tokio::task::yield_now().await;
+                        }
                     }
                     let Ok(obj) = serde_json::from_slice(&raw) else { continue };
                     if rt.custom || (labels.matches(&obj) && fields.matches(&obj)) {
@@ -4609,11 +4640,9 @@ impl ApiState {
             }
         };
 
-        let timeout = req
-            .q("timeoutSeconds")
-            .and_then(|t| t.parse::<u64>().ok())
-            .map(Duration::from_secs)
-            .unwrap_or(DEFAULT_WATCH_TIMEOUT);
+        if tokio::time::Instant::now() >= deadline {
+            return Err(initialization_timeout());
+        }
         let bookmarks = req.q("allowWatchBookmarks") == Some("true");
         let as_table = req.wants_table();
         let as_partial = req.wants_partial();
@@ -4657,7 +4686,6 @@ impl ApiState {
                 line.push(b'\n');
                 Bytes::from(line)
             };
-            let deadline = tokio::time::Instant::now() + timeout;
             // APF counts a watch until the initial snapshot or replay is
             // enqueued. The live stream does not occupy a seat.
             let initialized = async {
@@ -5361,6 +5389,15 @@ fn scale_of(obj: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn apf_body_read_is_bounded_by_its_deadline() {
+        let stalled = StreamBody::new(futures_util::stream::pending::<Result<Frame<Bytes>, Infallible>>());
+        let result = read_request_body(stalled, Duration::ZERO).await;
+        assert_eq!(result.unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
+        let regular = Full::new(Bytes::from_static(b"{}"));
+        assert_eq!(read_request_body(regular, Duration::from_secs(1)).await.unwrap(), "{}");
+    }
 
     #[test]
     fn stale_namespace_delete_leaves_its_contents_intact() -> anyhow::Result<()> {

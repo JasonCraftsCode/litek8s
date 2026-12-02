@@ -1300,7 +1300,7 @@ async fn apf_http_overload_reconfiguration_and_watch_initialization() -> Result<
     let schemas = format!("{api}/flowschemas");
     let pods = "/api/v1/namespaces/default/pods";
     let configmaps = "/api/v1/namespaces/default/configmaps";
-    let watch_path = format!("{pods}?watch=1&resourceVersion=0&sendInitialEvents=true&resourceVersionMatch=NotOlderThan");
+    let watch_path = format!("{pods}?watch=1&resourceVersion=0&timeoutSeconds=0&sendInitialEvents=true&resourceVersionMatch=NotOlderThan");
     let (code, priority) = call_as(&addr, "POST", &levels, &privileged, Some(json!({
         "metadata": {"name": "apf-test"},
         "spec": {"type": "Limited", "limited": {"nominalConcurrencyShares": 1, "borrowingLimitPercent": 0,
@@ -1317,6 +1317,11 @@ async fn apf_http_overload_reconfiguration_and_watch_initialization() -> Result<
     }))).await?;
     assert_eq!(code, 201, "{flow}");
     assert_eq!(flow["spec"]["matchingPrecedence"], 1000);
+    let mut conflicting = flow.clone();
+    conflicting["spec"]["rules"][0]["subjects"][0]["group"] = json!({"name": "system:authenticated"});
+    let (code, error) = call_as(&addr, "PUT", &format!("{schemas}/apf-test"), &privileged, Some(conflicting)).await?;
+    assert_eq!(code, 422, "{error}");
+    assert!(error["message"].as_str().is_some_and(|message| message.contains("subjects[0].group")), "{error}");
 
     let wait_for = |metric, value| {
         let addr = addr.clone();
@@ -1396,6 +1401,15 @@ async fn apf_http_overload_reconfiguration_and_watch_initialization() -> Result<
     let mut line = String::new();
     tokio::time::timeout(Duration::from_secs(5), queued.read_line(&mut line)).await??;
     assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            line.clear();
+            assert_ne!(queued.read_line(&mut line).await?, 0, "watch ended before its initial bookmark");
+            if line.contains("k8s.io/initial-events-end") {
+                return Ok::<_, std::io::Error>(());
+            }
+        }
+    }).await??;
 
     // The live watch occupies no seat after sending its initialization.
     wait_for("queued_requests", 0).await?;

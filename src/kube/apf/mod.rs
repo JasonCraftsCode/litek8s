@@ -91,6 +91,7 @@ struct Level {
     executing: usize,
     waiting: usize,
     queues: BTreeMap<usize, VecDeque<Entry>>,
+    next_hand_offset: usize,
     last_dispatch: usize,
 }
 
@@ -444,7 +445,8 @@ impl State {
         };
         let name = name.clone();
         let level = self.levels.get_mut(&name).unwrap();
-        let index = choose_queue(config, hash, &level.queues);
+        let index = choose_queue(config, hash, &level.queues, level.next_hand_offset);
+        level.next_hand_offset = (level.next_hand_offset + 1) % config.hand_size;
         let queue = level.queues.entry(index).or_default();
         if queue.len() >= config.queue_length_limit {
             return (classification, Admission::Reject(Rejection::QueueFull));
@@ -553,12 +555,14 @@ impl Level {
             executing: 0,
             waiting: 0,
             queues: BTreeMap::new(),
+            next_hand_offset: 0,
             last_dispatch: usize::MAX,
         }
     }
 
     fn clear_queues(&mut self) -> usize {
         self.queues.clear();
+        self.next_hand_offset = 0;
         self.last_dispatch = usize::MAX;
         std::mem::take(&mut self.waiting)
     }
@@ -582,6 +586,7 @@ fn choose_queue(
     config: Queuing,
     mut hash: u64,
     queues: &BTreeMap<usize, VecDeque<Entry>>,
+    offset: usize,
 ) -> usize {
     if config.queues == 1 {
         return 0;
@@ -594,8 +599,11 @@ fn choose_queue(
         hash /= divisor;
     }
     let mut best = (usize::MAX, 0);
-    for (i, &remainder) in hand.iter().enumerate() {
-        let mut card = remainder;
+    // A priority level rotates the first card to avoid favoring shared
+    // queues when different flows deal overlapping hands.
+    for step in 0..hand.len() {
+        let i = (offset + step) % hand.len();
+        let mut card = hand[i];
         for &prior in hand[..i].iter().rev() {
             if card >= prior {
                 card += 1;
@@ -947,6 +955,32 @@ mod tests {
             .unwrap()
             .start(shared, user, &Attributes::non_resource("get", "/test"))
             .1
+    }
+
+    #[test]
+    fn apf_rotates_queue_ties_for_an_unchanged_hand() {
+        let shared = queue_fixture(8, 1);
+        shared
+            .lock()
+            .unwrap()
+            .levels
+            .get_mut("catch-all")
+            .unwrap()
+            .mode = Mode::Queue(Queuing {
+            queues: 8,
+            hand_size: 3,
+            queue_length_limit: 1,
+        });
+        let _seat = executing(take(&shared, &ANONYMOUS));
+        let queues: Vec<_> = (0..4)
+            .map(|_| {
+                let (waiter, _receiver) = waiting(take(&shared, &ANONYMOUS));
+                waiter.queue
+            })
+            .collect();
+        let first_rotation: std::collections::BTreeSet<_> = queues[..3].iter().collect();
+        assert_eq!(first_rotation.len(), 3);
+        assert_eq!(queues[0], queues[3]);
     }
 
     #[test]

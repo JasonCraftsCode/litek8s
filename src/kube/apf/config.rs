@@ -232,6 +232,24 @@ impl Flow {
             if let Err(error) = rule.validate() {
                 return Err(format!("spec.rules[{i}].{error}"));
             }
+            for (j, subject) in obj["spec"]["rules"][i]["subjects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                for (kind, field) in [
+                    ("User", "user"),
+                    ("Group", "group"),
+                    ("ServiceAccount", "serviceAccount"),
+                ] {
+                    if subject["kind"] != kind && !subject[field].is_null() {
+                        return Err(format!(
+                            "spec.rules[{i}].subjects[{j}].{field}: forbidden for this subject kind"
+                        ));
+                    }
+                }
+            }
         }
         if matches!(schema.name.as_str(), "exempt" | "catch-all")
             && obj["spec"] != mandatory_flow(&schema.name)["spec"]
