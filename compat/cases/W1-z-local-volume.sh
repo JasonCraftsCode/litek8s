@@ -12,7 +12,7 @@ local_pvc_setup() {
     [[ "$source_node" != "$target_node" ]]
     "$SPEC12_VOLUME_HOOK" check "$source_node"
     "$SPEC12_VOLUME_HOOK" check "$target_node"
-    use_ns
+    use_ns workload
     provisioner=$(k get sc local-path -o jsonpath='{.provisioner}')
     [[ -n "$provisioner" ]]
 }
