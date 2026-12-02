@@ -95,6 +95,58 @@ impl WorkKey {
 /// What a reconcile asks for next.
 pub(crate) type Requeue = Option<Duration>;
 
+/// The PVC references to enqueue when a PV vanishes or changes its reservation.
+/// Kept with the controller's change feed and rebuilt on a full resync.
+#[derive(Default)]
+struct BoundClaims {
+    volume_by_claim: HashMap<WorkKey, String>,
+    claims_by_volume: HashMap<String, BTreeSet<WorkKey>>,
+}
+
+impl BoundClaims {
+    fn set(&mut self, claim: WorkKey, volume: &str) {
+        if self.volume_by_claim.get(&claim).map_or("", String::as_str) == volume {
+            return;
+        }
+        if let Some(old) = self.volume_by_claim.remove(&claim)
+            && let std::collections::hash_map::Entry::Occupied(mut entry) = self.claims_by_volume.entry(old)
+        {
+            entry.get_mut().remove(&claim);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+        if !volume.is_empty() {
+            self.volume_by_claim.insert(claim.clone(), volume.to_owned());
+            self.claims_by_volume.entry(volume.to_owned()).or_default().insert(claim);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pvc_volume_index_removes_only_the_departed_claim() {
+        let mut index = BoundClaims::default();
+        let a = WorkKey::new(Kind::LocalClaim, "a", "data");
+        let b = WorkKey::new(Kind::LocalClaim, "b", "data");
+        index.set(a.clone(), "disk");
+        index.set(b.clone(), "disk");
+        index.set(a.clone(), "disk");
+        assert_eq!(index.claims_by_volume["disk"], BTreeSet::from([a.clone(), b.clone()]));
+
+        index.set(a.clone(), "");
+        assert_eq!(index.claims_by_volume["disk"], BTreeSet::from([b.clone()]));
+        assert!(!index.volume_by_claim.contains_key(&a));
+
+        index.set(b.clone(), "new-disk");
+        assert!(!index.claims_by_volume.contains_key("disk"));
+        assert_eq!(index.claims_by_volume["new-disk"], BTreeSet::from([b]));
+    }
+}
+
 pub(crate) struct Manager {
     pub(crate) api: Arc<ApiState>,
     queue: BTreeSet<WorkKey>,
@@ -110,6 +162,7 @@ pub(crate) struct Manager {
     /// reconcile it runs asks for the next), so periodic reconciles started
     /// by many events do not multiply.
     pending: HashMap<WorkKey, Instant>,
+    bound_claims: BoundClaims,
     /// The resync's garbage collection pass, on a blocking thread: over a
     /// big store it takes long enough that the loop would fall behind the
     /// change feed again (and hold a runtime worker) if it ran inline.
@@ -130,6 +183,7 @@ pub async fn run(api: Arc<ApiState>) {
         unschedulable: BTreeSet::new(),
         health: HashMap::new(),
         pending: HashMap::new(),
+        bound_claims: BoundClaims::default(),
         gc_scan: None,
         gc_rescan: false,
         hpa: Default::default(),
@@ -283,10 +337,14 @@ impl Manager {
                 }
             }
         }
-        for key in store.keys_of_resource("", "persistentvolumeclaims") {
-            self.enqueue(Kind::LocalClaim, &key.namespace, &key.name);
+        self.bound_claims = BoundClaims::default();
+        for claim in store.list("", "persistentvolumeclaims", None).0 {
+            let (namespace, name) = util::ns_name(&claim);
+            let key = WorkKey::new(Kind::LocalClaim, &namespace, &name);
+            self.bound_claims.set(key.clone(), util::s(&claim, "/spec/volumeName"));
+            self.queue.insert(key);
             if api.integrations().enable_csi {
-                self.enqueue(Kind::CsiClaim, &key.namespace, &key.name);
+                self.enqueue(Kind::CsiClaim, &namespace, &name);
             }
         }
         for key in store.keys_of_resource("", "persistentvolumes") {
@@ -474,11 +532,14 @@ impl Manager {
             ("", "configmaps") if name == super::defaults::ROOT_CA_CONFIGMAP => self.enqueue(Kind::Namespace, "", ns),
             ("", "persistentvolumeclaims") => {
                 let volume = util::s(obj, "/spec/volumeName");
+                let claim = WorkKey::new(Kind::LocalClaim, ns, name);
                 if event.event == EventType::Deleted {
+                    self.bound_claims.set(claim, "");
                     let pv_name = if volume.is_empty() { format!("pvc-{}", util::uid(obj)) } else { volume.to_owned() };
                     self.enqueue(Kind::LocalVolume, "", &pv_name);
                 } else {
-                    self.enqueue(Kind::LocalClaim, ns, name);
+                    self.bound_claims.set(claim.clone(), volume);
+                    self.queue.insert(claim);
                     if !volume.is_empty() {
                         self.enqueue(Kind::LocalVolume, "", volume);
                     }
@@ -500,13 +561,8 @@ impl Manager {
                     self.enqueue(Kind::LocalClaim, util::s(obj, "/spec/claimRef/namespace"), claim_name);
                 }
                 // The PV can vanish or its reservation can be cleared or moved.
-                for claim in self.api.store().list("", "persistentvolumeclaims", None).0 {
-                    if util::s(&claim, "/spec/volumeName") == name
-                        && (local_volume::is_local(obj) || local_volume::is_managed_claim(&claim))
-                    {
-                        let (ns, claim_name) = util::ns_name(&claim);
-                        self.enqueue(Kind::LocalClaim, &ns, &claim_name);
-                    }
+                if let Some(claims) = self.bound_claims.claims_by_volume.get(name) {
+                    self.queue.extend(claims.iter().cloned());
                 }
                 if self.api.integrations().enable_csi {
                     self.enqueue(Kind::CsiVolume, "", name);
