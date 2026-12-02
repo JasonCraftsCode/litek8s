@@ -205,6 +205,8 @@ pub struct ApiState {
     /// event needs its CRD and schema, and some are megabytes when parsed
     /// (Argo CD's Application): share one copy per CRD resourceVersion.
     crd_cache: std::sync::Mutex<HashMap<String, CachedCrd>>,
+    /// Latest external CRD change reflected in the resource registry.
+    external_crds_rv: std::sync::Mutex<u64>,
     /// Metrics, log search and alerts, when on (crate::obs).
     pub(crate) obs: std::sync::OnceLock<Arc<crate::obs::server::Obs>>,
     /// `--authorization-mode` and the audit log's bookkeeping.
@@ -279,6 +281,7 @@ impl ApiState {
             image_loader: std::sync::OnceLock::new(),
             request_metrics: Default::default(),
             crd_cache: Default::default(),
+            external_crds_rv: Default::default(),
             obs: std::sync::OnceLock::new(),
             authz: Default::default(),
             me: Default::default(),
@@ -321,9 +324,22 @@ impl ApiState {
         self.registry.replace_custom(types);
     }
 
+    fn sync_external_crds(&self) {
+        let mut registered = self.external_crds_rv.lock().unwrap();
+        let revision = self.store.external_crds_rv();
+        if *registered != revision {
+            self.register_stored_crds();
+            *registered = revision;
+        }
+    }
+
     /// Re-register stored CRDs and create the objects every cluster has.
     fn bootstrap(&self) -> Result<()> {
-        self.register_stored_crds();
+        if self.etcd_multi().is_some() {
+            self.sync_external_crds();
+        } else {
+            self.register_stored_crds();
+        }
         if self.integrations().enable_rollout_policy {
             self.ensure(
                 &self.builtin("apiextensions.k8s.io", "customresourcedefinitions"),
@@ -496,6 +512,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     }
     super::etcd::validate_data_dir(config.data_dir.as_deref(), &config.integrations)?;
     let external = config.integrations.storage_backend == StorageBackend::Etcd;
+    if config.integrations.etcd_api_endpoint.is_some() {
+        anyhow::ensure!(!config.run_node, "multi-server etcd requires --no-node; run node agents separately");
+    }
     let listener = match config.listener.take() {
         Some(l) => {
             l.set_nonblocking(true)?;
@@ -511,6 +530,44 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     } else {
         addr
     };
+    let multi = config.integrations.etcd_api_endpoint.map(|endpoint| {
+        let address = match &config.advertise_address {
+            Some(host) if host.parse::<hyper::http::uri::Authority>().is_ok_and(|a| a.port().is_some()) => host.clone(),
+            Some(host) if host.parse::<std::net::Ipv6Addr>().is_ok() => format!("[{host}]:{}", addr.port()),
+            Some(host) => format!("{host}:{}", addr.port()),
+            None => {
+                let ip = config.node_ip.unwrap_or_else(|| {
+                    if addr.ip().is_unspecified() {
+                        super::agent::local_ip().parse().unwrap_or(client_addr.ip())
+                    } else {
+                        addr.ip()
+                    }
+                });
+                SocketAddr::new(ip, addr.port()).to_string()
+            }
+        };
+        super::etcd::multi::Options {
+            address,
+            endpoint,
+            token: config.token.clone(),
+            settings: json!({
+                "clusterCIDR": config.network.cluster_cidr,
+                "nodeCIDRMask": config.network.node_mask,
+                "nodePortOffset": config.node_port_offset,
+                "networkProfile": config.node_integrations.network_profile(),
+                "nodeMonitorGrace": config.lifecycle.grace,
+                "notReadyToleration": config.lifecycle.not_ready_toleration_secs,
+                "unreachableToleration": config.lifecycle.unreachable_toleration_secs,
+                "csi": config.integrations.enable_csi,
+                "hpa": config.integrations.hpa_controller,
+                "localProvisioner": config.integrations.local_provisioner,
+                "rolloutPolicy": config.integrations.enable_rollout_policy,
+                "authorizationMode": config.authorization_mode.as_str(),
+                "kubernetesAuthentication": config.token_auth.kubernetes_authentication,
+            }),
+        }
+    });
+    let etcd_multi = multi.is_some();
     if ha_mode && config.data_dir.is_none() {
         anyhow::bail!("--cluster-init and --server need --data-dir (the Raft log and snapshots live there)");
     }
@@ -523,7 +580,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     }
     let store = Arc::new(Store::open(if ha_mode || external { None } else { config.data_dir.as_deref() })?);
     let etcd = if external {
-        Some(super::etcd::Backend::open(&config.integrations, &store, config.data_dir.as_deref().unwrap()).await?)
+        Some(super::etcd::Backend::open(&config.integrations, &store, config.data_dir.as_deref().unwrap(), multi).await?)
     } else {
         None
     };
@@ -547,13 +604,13 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     state.node_integrations = config.node_integrations.clone();
     state.integrations = config.integrations;
     state.etcd = etcd;
-    if !ha_mode && let Err(error) = state.bootstrap() {
+    if !ha_mode && !etcd_multi && let Err(error) = state.bootstrap() {
         if let Some(backend) = &state.etcd {
             backend.revoke().await;
         }
         return Err(error);
     }
-    if config.token.is_some() && !(ha_mode && config.join_server.is_some()) {
+    if config.token.is_some() && !(etcd_multi || ha_mode && config.join_server.is_some()) {
         state.join_secret = join::server_secret(config.data_dir.as_deref(), config.token.as_deref())?;
     }
     state.network = config.network.clone();
@@ -573,9 +630,13 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     state.adopt();
     let token = state.join_token();
     if let Some(dir) = &config.data_dir {
-        // The whole token (with the CA hash); reading it back yields the secret.
-        let path = dir.join("join-token");
-        std::fs::write(&path, &token).with_context(|| format!("failed to write {}", path.display()))?;
+        if !etcd_multi {
+            // The whole token (with the CA hash); reading it back yields the secret.
+            let path = dir.join("join-token");
+            std::fs::write(&path, &token).with_context(|| format!("failed to write {}", path.display()))?;
+        } else {
+            anyhow::ensure!(state.tls().is_some(), "multi-server etcd needs TLS between frontends");
+        }
         write_private(&dir.join("agent-token"), &state.agent_token())?;
     }
     let node_ip = config.node_ip.map(|ip| ip.to_string()).unwrap_or_else(super::agent::local_ip);
@@ -658,6 +719,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         tokio::spawn(follow_crds(state.clone()));
         let leader_state = state.clone();
         tokio::spawn(cluster.clone().run_while_leader(move || leader_tasks(leader_state.clone())));
+    } else if etcd_multi {
+        state.sync_external_crds();
+        tokio::spawn(follow_crds(state.clone()));
     } else {
         if external {
             tokio::spawn(follow_crds(state.clone()));
@@ -772,8 +836,13 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             let _ = state.overlay_endpoint.set((gw.to_string(), pod_port));
         }
     }
-    let advertise = config.advertise_address.clone().unwrap_or_else(|| node_ip.clone());
-    eprintln!("apiserver: join nodes with: litek8s agent --join https://{advertise}:{} --token {}", addr.port(), state.agent_token());
+    let join_address = if let Some(multi) = state.etcd_multi() {
+        multi.endpoint.to_string()
+    } else {
+        let advertise = config.advertise_address.clone().unwrap_or_else(|| node_ip.clone());
+        format!("{advertise}:{}", addr.port())
+    };
+    eprintln!("apiserver: join nodes with: litek8s agent --join https://{join_address} --token {}", state.agent_token());
     if let (Some(agent), Some(settings)) = (&agent, config.docker.take()) {
         match agent.runtime().image_store() {
             Some(images) => match crate::docker::start(settings, images).await {
@@ -790,11 +859,16 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         // the node's address.
         let ip = state.overlay_endpoint.get().map(|(ip, _)| ip.clone()).unwrap_or_else(|| node_ip.clone());
         tokio::spawn(renew_server_lease(state.clone(), ip, pod_port));
-    } else if let Err(e) = state.publish_api_endpoints(&api_ip, pod_port) {
+    } else if !etcd_multi && let Err(e) = state.publish_api_endpoints(&api_ip, pod_port) {
         eprintln!("apiserver: failed to publish the kubernetes endpoints: {e:#}");
     }
     // Cluster DNS, the overlay endpoint and the pod port are known.
     state.agents_welcome.send_replace(true);
+    if let Some(backend) = state.etcd.clone().filter(|backend| backend.multi().is_some()) {
+        backend.start_election();
+        let owner = state.clone();
+        tokio::spawn(backend.run_while_writer(move || etcd_writer_tasks(owner.clone())));
+    }
     if let Some(agent) = agent {
         eprintln!("apiserver: running local node {}", agent.config().node_name);
         let rt = agent.runtime().clone();
@@ -834,6 +908,29 @@ async fn leader_tasks(state: Arc<ApiState>) {
         super::controllers::run(state.clone()),
         expire_events(state.clone()),
         publish_server_endpoints(state.clone()),
+        super::rbac::run_aggregation(state.clone()),
+    );
+}
+
+async fn etcd_writer_tasks(state: Arc<ApiState>) {
+    let multi = state.etcd_multi().expect("multi-server etcd");
+    let term = super::etcd::multi::current_term().expect("etcd writer term");
+    let endpoint = multi.endpoint;
+    loop {
+        let bootstrapped = state.bootstrap().and_then(|()| state.publish_api_endpoints(&endpoint.ip().to_string(), endpoint.port()));
+        match bootstrapped {
+            Ok(()) => break,
+            Err(error) => eprintln!("apiserver: bootstrap etcd cluster objects: {error:#}"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if state.obs.get().is_some() {
+        crate::obs::server::install_crds(&state);
+    }
+    multi.mark_bootstrapped(term);
+    tokio::join!(
+        super::controllers::run(state.clone()),
+        expire_events(state.clone()),
         super::rbac::run_aggregation(state.clone()),
     );
 }
@@ -911,11 +1008,17 @@ async fn follow_crds(state: Arc<ApiState>) {
     loop {
         let Ok(sub) = state.store.subscribe(None) else { return };
         let mut live = sub.live;
-        state.register_stored_crds();
+        if state.etcd_multi().is_some() {
+            state.sync_external_crds();
+        } else {
+            state.register_stored_crds();
+        }
         loop {
             match live.recv().await {
                 Ok(event) if event.key.group == "apiextensions.k8s.io" && event.key.resource == "customresourcedefinitions" => {
-                    if event.event == super::store::EventType::Deleted {
+                    if state.etcd_multi().is_some() {
+                        state.sync_external_crds();
+                    } else if event.event == super::store::EventType::Deleted {
                         if let Ok(types) = super::registry::crd_types(&event.object) {
                             state.registry.unregister_crd(&types[0].group, &types[0].plural);
                         }
@@ -1287,6 +1390,7 @@ impl ApiError {
                 ),
             ),
             StoreError::Gone => Self::new(StatusCode::GONE, "Expired", "too old resource version"),
+            StoreError::Fenced => etcd_unavailable("this API server no longer owns that etcd writer term"),
             StoreError::Unavailable(message) => Self::new(
                 StatusCode::GATEWAY_TIMEOUT,
                 "Timeout",
@@ -1421,18 +1525,42 @@ fn percent_decode(s: &str) -> String {
 
 async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::authn::Conn) -> Response<Body> {
     let started = Instant::now();
+    if state.etcd_multi().is_some() && req.method() == Method::POST && req.uri().path() == "/apis/server.litek8s.dev/v1/tunnel" {
+        let presented = req.headers().get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or_default();
+        if !state.trusts_etcd_peer(presented, conn) {
+            return ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "invalid frontend credentials").into_response();
+        }
+        match state.etcd_agent_peer().await {
+            Ok(None) => {}
+            Ok(Some(_)) => return etcd_unavailable("this frontend does not own agent connections").into_response(),
+            Err(error) => return etcd_unavailable(error.to_string()).into_response(),
+        }
+        let upgrade = hyper::upgrade::on(&mut req);
+        return super::ha::serve_tunnel(&state, req.uri().query(), Some(upgrade)).await;
+    }
     if req.uri().path().starts_with(super::ha::net::PREFIX) {
         return super::ha::serve(&state, req).await;
     }
     let query = parse_query(req.uri().query());
+    let mut etcd_writer = None;
     if let Some(backend) = &state.etcd {
         let path = req.uri().path();
         // Authentication and authorization look up persisted RBAC objects,
         // so they need the same current view as the ensuing handler.
         if !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations") {
             let minimum = query.get("resourceVersion").and_then(|rv| rv.parse().ok());
-            if let Err(error) = backend.barrier(minimum).await {
-                return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", error.to_string()).into_response();
+            match backend.barrier(minimum).await {
+                Ok(writer) => etcd_writer = writer,
+                Err(error) => return etcd_unavailable(error.to_string()).into_response(),
+            }
+            if let Some(multi) = backend.multi()
+                && (path == "/readyz" || path.starts_with("/readyz/"))
+                && !etcd_writer.as_ref().is_some_and(|writer| writer.address != multi.address || multi.serves_term(writer.term))
+            {
+                return etcd_unavailable("there is no ready etcd writer").into_response();
+            }
+            if backend.multi().is_some() {
+                state.sync_external_crds();
             }
         }
     }
@@ -1449,7 +1577,23 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         .headers()
         .contains_key(hyper::header::UPGRADE)
         .then(|| hyper::upgrade::on(&mut req));
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
+    let forwarded_term = if state.etcd_multi().is_some() {
+        use super::{authn::{FORWARDED_AUTH_HEADER, FORWARDED_USER_HEADER}, etcd::multi::TERM_HEADER};
+        let peer = parts.headers.remove(FORWARDED_AUTH_HEADER);
+        parts.headers.remove(FORWARDED_USER_HEADER);
+        let term = parts.headers.remove(TERM_HEADER);
+        if peer.as_ref().and_then(|v| v.to_str().ok()).is_some_and(|secret| state.trusts_etcd_peer(secret, conn)) {
+            let Some(term) = term.and_then(|v| v.to_str().ok()?.parse::<i64>().ok()).filter(|term| *term > 0) else {
+                return ApiError::bad_request("invalid forwarded etcd writer term").into_response();
+            };
+            Some(term)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let path = parts.uri.path().to_string();
     if path == IMAGES_PATH && parts.method == Method::POST {
         return load_images(&state, body).await;
@@ -1501,7 +1645,11 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
     if let Some(resp) = crate::obs::api::route(&state, &req.method, &path, &req.raw_query, &req.body, &req.content_type).await {
         return resp;
     }
-    let mut resp = match route(&state, &path, &req).await {
+    let routed = match state.etcd_multi() {
+        Some(multi) if uses_etcd_writer(&req) => route_to_etcd_writer(&state, multi, etcd_writer, forwarded_term, &req).await,
+        _ => route(&state, &path, &req).await,
+    };
+    let mut resp = match routed {
         Ok(resp) => resp,
         Err(error) => error.into_response(),
     };
@@ -1662,6 +1810,104 @@ async fn load_images(state: &Arc<ApiState>, mut body: Incoming) -> Response<Body
 
 /// Lease annotation naming the server a node's agent is connected to (HA).
 pub(crate) const NODE_SERVER_ANNOTATION: &str = "litek8s.dev/server";
+
+fn forwarded_request(req: &Req, addr: &str, path: &str, peer_secret: &str, term: Option<i64>) -> Result<Request<super::ha::net::ClientBody>> {
+    use super::authn::{FORWARDED_AUTH_HEADER, FORWARDED_USER_HEADER};
+    let uri = if req.raw_query.is_empty() { path.to_string() } else { format!("{path}?{}", req.raw_query) };
+    let upgrading = req.headers.contains_key(hyper::header::UPGRADE);
+    let mut builder = Request::builder().method(req.method.clone()).uri(&uri);
+    for (k, v) in req.headers.iter() {
+        let hop = matches!(k.as_str(), "host" | "content-length" | "transfer-encoding" | "keep-alive" | "te" | "trailer" | "proxy-connection")
+            || (k.as_str() == "connection" && !upgrading)
+            || matches!(k.as_str(), FORWARDED_USER_HEADER | FORWARDED_AUTH_HEADER)
+            || (term.is_some() && (k.as_str().starts_with("impersonate-") || k.as_str() == super::etcd::multi::TERM_HEADER));
+        if !hop {
+            builder = builder.header(k, v);
+        }
+    }
+    if let Some(user) = &req.user {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(user)?);
+        builder = builder.header(FORWARDED_USER_HEADER, encoded);
+    }
+    if let Some(term) = term {
+        builder = builder.header(super::etcd::multi::TERM_HEADER, term);
+    }
+    if term.is_some() || req.user.is_some() {
+        builder = builder.header(FORWARDED_AUTH_HEADER, peer_secret);
+    }
+    Ok(builder.header(hyper::header::HOST, addr).body(super::ha::net::body(req.body.clone()))?)
+}
+
+fn forward_error(addr: &str, error: anyhow::Error) -> (ApiError, bool) {
+    let not_sent = super::ha::net::not_sent(&error);
+    let error = if not_sent {
+        etcd_unavailable(format!("cannot reach the API server at {addr}: {error:#}"))
+    } else {
+        ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", format!("no answer from the API server at {addr}: {error:#}"))
+    };
+    (error, not_sent)
+}
+
+fn relay_response(req: &Req, mut resp: Response<Incoming>) -> Response<Body> {
+    let upgrade = req.take_upgrade();
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let peer = hyper::upgrade::on(&mut resp);
+        if let Some(client) = upgrade {
+            tokio::spawn(async move {
+                if let (Ok(p), Ok(c)) = (peer.await, client.await) {
+                    let (mut p, mut c) = (TokioIo::new(p), TokioIo::new(c));
+                    let _ = tokio::io::copy_bidirectional(&mut p, &mut c).await;
+                }
+            });
+        }
+        let (parts, _) = resp.into_parts();
+        return Response::from_parts(parts, full(Bytes::new()));
+    }
+    let (parts, body) = resp.into_parts();
+    Response::from_parts(parts, body.map_err(std::io::Error::other).boxed_unsync())
+}
+
+fn etcd_unavailable(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", message)
+}
+
+fn uses_etcd_writer(req: &Req) -> bool {
+    let segs: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
+    if !matches!(segs.first(), Some(&("api" | "apis"))) {
+        return false;
+    }
+    if matches!(req.method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
+        return true;
+    }
+    // The writer owns agent sessions and the pod streams that use them.
+    matches!(segs.as_slice(),
+        ["apis", "agent.litek8s.dev", _, "connect"]
+        | ["api", _, "namespaces", _, "pods", _, "log" | "exec" | "attach" | "portforward" | "proxy", ..]
+        | ["api", _, "namespaces", _, "services", _, "proxy", ..])
+}
+
+async fn route_to_etcd_writer(
+    state: &Arc<ApiState>,
+    multi: &super::etcd::multi::Multi,
+    writer: Option<super::etcd::multi::Writer>,
+    forwarded_term: Option<i64>,
+    req: &Req,
+) -> Result<Response<Body>, ApiError> {
+    let writer = writer.ok_or_else(|| etcd_unavailable("there is no active etcd writer"))?;
+    if forwarded_term.is_some_and(|term| term != writer.term) {
+        return Err(etcd_unavailable("the etcd writer changed before serving the request"));
+    }
+    if writer.address == multi.address {
+        if !multi.serves_term(writer.term) {
+            return Err(etcd_unavailable("the etcd writer is catching up or stepping down"));
+        }
+        return super::etcd::multi::in_term(writer.term, route(state, &req.path, req)).await;
+    }
+    if forwarded_term.is_some() {
+        return Err(etcd_unavailable("this frontend no longer owns the etcd writer lease"));
+    }
+    state.forward_etcd(&multi.peers, &writer, req).await
+}
 
 /// HA routing before the request is served here: writes go to the leader,
 /// pod streams to the server the pod's node is connected to, and
@@ -2112,6 +2358,9 @@ pub(crate) async fn wait_agents_welcome(state: &ApiState) {
 /// Where pods on an agent's node reach this server: over the pod overlay
 /// when there is one, else at the address the agent dialed (`Host`).
 fn agent_api_endpoint(state: &ApiState, host_header: &str) -> (String, u16) {
+    if let Some(multi) = state.etcd_multi() {
+        return (multi.endpoint.ip().to_string(), multi.endpoint.port());
+    }
     let (mut api_host, mut api_port) = match (state.overlay_endpoint.get(), host_header.rsplit_once(':')) {
         (Some((host, port)), _) => (host.clone(), *port),
         (None, Some((h, p))) => (h.trim_matches(['[', ']']).to_string(), p.parse().unwrap_or(6443)),
@@ -2138,6 +2387,7 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
     let host_header = req.header("host").to_string();
     let servers = join::server_list(state);
     let state = state.clone();
+    let term = super::etcd::multi::current_term();
     tokio::spawn(async move {
         let Ok(upgraded) = on_upgrade.await else { return };
         // What the agent is told (and, from it, every pod it starts: their
@@ -2145,7 +2395,12 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
         // looked like before its DNS was up.
         wait_agents_welcome(&state).await;
         let (api_host, api_port) = agent_api_endpoint(&state, &host_header);
-        if let Err(e) = AgentHub::serve_agent(state, TokioIo::new(upgraded), api_host, api_port, Some(node)).await {
+        let serve = AgentHub::serve_agent(state, TokioIo::new(upgraded), api_host, api_port, Some(node));
+        let result = match term {
+            Some(term) => super::etcd::multi::in_term(term, serve).await,
+            None => serve.await,
+        };
+        if let Err(e) = result {
             eprintln!("apiserver: agent connection failed: {e:#}");
         }
     });
@@ -4378,7 +4633,9 @@ impl ApiState {
         }
         match (rt.group.as_str(), rt.plural.as_str()) {
             ("apiextensions.k8s.io", "customresourcedefinitions") => {
-                if let Err(error) = self.registry.register_crd(stored) {
+                if self.etcd_multi().is_some() {
+                    self.sync_external_crds();
+                } else if let Err(error) = self.registry.register_crd(stored) {
                     eprintln!("apiserver: failed to register CRD {}: {error:#}", name_of(stored));
                 }
             }
@@ -4425,13 +4682,17 @@ impl ApiState {
             let ns = meta(gone).get("namespace").and_then(Value::as_str).unwrap_or_default();
             let _ = self.store.delete(&ObjectKey::new(other, "events", ns, &name_of(gone)), None);
         }
-        if rt.group == "apiextensions.k8s.io" && rt.plural == "customresourcedefinitions" {
-            if let Ok(types) = super::registry::crd_types(gone) {
-                let (group, plural) = (types[0].group.clone(), types[0].plural.clone());
+        if rt.group == "apiextensions.k8s.io" && rt.plural == "customresourcedefinitions"
+            && let Ok(types) = super::registry::crd_types(gone)
+        {
+            let (group, plural) = (types[0].group.clone(), types[0].plural.clone());
+            if self.etcd_multi().is_some() {
+                self.sync_external_crds();
+            } else {
                 self.registry.unregister_crd(&group, &plural);
-                for key in self.store.keys_of_resource(&group, &plural) {
-                    let _ = self.store.delete(&key, None);
-                }
+            }
+            for key in self.store.keys_of_resource(&group, &plural) {
+                let _ = self.store.delete(&key, None);
             }
         }
     }
@@ -4801,9 +5062,34 @@ impl ApiState {
         self.ha.get().cloned()
     }
 
+    pub(crate) fn etcd_multi(&self) -> Option<&super::etcd::multi::Multi> {
+        self.etcd.as_ref()?.multi()
+    }
+
+    pub(crate) async fn etcd_agent_peer(&self) -> Result<Option<(&super::ha::net::Peers, String)>> {
+        let Some((backend, multi)) = self.etcd.as_ref().and_then(|backend| Some((backend, backend.multi()?))) else {
+            return Ok(None);
+        };
+        let writer = backend.barrier(None).await?.context("there is no active etcd writer")?;
+        if writer.address != multi.address {
+            return Ok(Some((&multi.peers, writer.address)));
+        }
+        anyhow::ensure!(multi.term() == Some(writer.term), "the etcd writer is catching up or stepping down");
+        Ok(None)
+    }
+
+    pub(super) fn trusts_etcd_peer(&self, presented: &str, conn: &super::authn::Conn) -> bool {
+        conn.encrypted && self.etcd_multi().is_some_and(|multi| {
+            super::authn::constant_time_eq(presented.as_bytes(), multi.peers.secret().as_bytes())
+        })
+    }
+
     /// Whether this server runs the cluster's singletons (and writes their
     /// status): always on a single server, the leader in HA.
     pub(crate) fn leads(&self) -> bool {
+        if let Some(multi) = self.etcd_multi() {
+            return multi.term().is_some_and(|term| super::etcd::multi::current_term() == Some(term));
+        }
         self.ha.get().is_none_or(|c| c.is_leader())
     }
 
@@ -4844,39 +5130,12 @@ impl ApiState {
     pub(crate) async fn forward_to(&self, addr: &str, req: &Req, path: Option<String>, write: bool) -> Result<Response<Body>, (ApiError, bool)> {
         use super::ha::net::{APPLIED_HEADER, FORWARDED_HEADER};
         let cluster = self.ha().ok_or_else(|| (ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "not a cluster member"), true))?;
-        let path = path.unwrap_or_else(|| req.path.clone());
-        let uri = if req.raw_query.is_empty() { path } else { format!("{path}?{}", req.raw_query) };
-        let upgrading = req.headers.contains_key(hyper::header::UPGRADE);
-        let build = || -> Result<Request<super::ha::net::ClientBody>> {
-            let mut builder = Request::builder().method(req.method.clone()).uri(&uri);
-            for (k, v) in req.headers.iter() {
-                let hop = matches!(k.as_str(), "host" | "content-length" | "transfer-encoding" | "keep-alive" | "te" | "trailer" | "proxy-connection")
-                    || (k.as_str() == "connection" && !upgrading)
-                    || k.as_str() == super::authn::FORWARDED_USER_HEADER
-                    || k.as_str() == super::authn::FORWARDED_AUTH_HEADER;
-                if !hop {
-                    builder = builder.header(k, v);
-                }
-            }
-            // Who the client is, as authenticated here (a client
-            // certificate does not travel with the request).
-            if let Some(user) = &req.user {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(user)?);
-                builder = builder.header(super::authn::FORWARDED_USER_HEADER, encoded).header(super::authn::FORWARDED_AUTH_HEADER, cluster.peers.secret());
-            }
-            Ok(builder.header(hyper::header::HOST, addr).header(FORWARDED_HEADER, &cluster.name).body(super::ha::net::body(req.body.clone()))?)
+        let build = || {
+            let mut request = forwarded_request(req, addr, path.as_deref().unwrap_or(&req.path), cluster.peers.secret(), None)?;
+            request.headers_mut().insert(FORWARDED_HEADER, HeaderValue::from_str(&cluster.name)?);
+            Ok(request)
         };
-        let unreachable = |e: anyhow::Error| {
-            // 503 when the request surely never got there; else it may
-            // have been applied (504, as an etcd timeout).
-            let not_sent = super::ha::net::not_sent(&e);
-            let error = if not_sent {
-                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", format!("cannot reach the API server at {addr}: {e:#}"))
-            } else {
-                ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", format!("no answer from the API server at {addr}: {e:#}"))
-            };
-            (error, not_sent)
-        };
+        let unreachable = |e| forward_error(addr, e);
         if write {
             let (mut parts, bytes) = cluster.peers.send(addr, Duration::from_secs(60), build).await.map_err(unreachable)?;
             if let Some(index) = parts.headers.get(APPLIED_HEADER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()) {
@@ -4886,23 +5145,26 @@ impl ApiState {
             parts.headers.remove(hyper::header::CONTENT_LENGTH);
             return Ok(Response::from_parts(parts, full(bytes)));
         }
-        let upgrade = req.take_upgrade();
-        let mut resp = cluster.peers.open(addr, build().map_err(unreachable)?).await.map_err(unreachable)?;
-        if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-            let peer = hyper::upgrade::on(&mut resp);
-            if let Some(client) = upgrade {
-                tokio::spawn(async move {
-                    if let (Ok(p), Ok(c)) = (peer.await, client.await) {
-                        let (mut p, mut c) = (TokioIo::new(p), TokioIo::new(c));
-                        let _ = tokio::io::copy_bidirectional(&mut p, &mut c).await;
-                    }
-                });
-            }
-            let (parts, _) = resp.into_parts();
-            return Ok(Response::from_parts(parts, full(Bytes::new())));
+        let resp = cluster.peers.open(addr, build().map_err(unreachable)?).await.map_err(unreachable)?;
+        Ok(relay_response(req, resp))
+    }
+
+    async fn forward_etcd(&self, peers: &super::ha::net::Peers, writer: &super::etcd::multi::Writer, req: &Req) -> Result<Response<Body>, ApiError> {
+        let addr = &writer.address;
+        let build = || forwarded_request(req, addr, &req.path, peers.secret(), Some(writer.term));
+        let timeout = Duration::from_secs(60);
+        if req.headers.contains_key(hyper::header::UPGRADE) || req.method == Method::GET || req.method == Method::HEAD {
+            let request = build().map_err(|e| forward_error(addr, e).0)?;
+            let resp = tokio::time::timeout(timeout, peers.open(addr, request)).await
+                .context("waiting for the etcd writer")
+                .and_then(|result| result)
+                .map_err(|e| forward_error(addr, e).0)?;
+            return Ok(relay_response(req, resp));
         }
-        let (parts, body) = resp.into_parts();
-        Ok(Response::from_parts(parts, body.map_err(std::io::Error::other).boxed_unsync()))
+        let (mut parts, bytes) = peers.send(addr, timeout, build).await.map_err(|e| forward_error(addr, e).0)?;
+        parts.headers.remove(hyper::header::TRANSFER_ENCODING);
+        parts.headers.remove(hyper::header::CONTENT_LENGTH);
+        Ok(Response::from_parts(parts, full(bytes)))
     }
 
     pub(crate) fn resource(&self, group: &str, plural: &str) -> Option<ResourceType> {

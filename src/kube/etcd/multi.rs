@@ -1,0 +1,428 @@
+//! The leased writer key selects a frontend. Its etcd mod_revision is the
+//! epoch carried through request handling, including admission and writes.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use hyper::http::uri::Authority;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::{Mutex, watch};
+
+use super::super::{ha::net::Peers, join, sa_token::TokenSigner, tls::ServerTls};
+use super::{Backend, point, put, uuid, version, wire};
+
+pub(crate) const TERM_HEADER: &str = "x-litek8s-etcd-writer";
+const POLL: Duration = Duration::from_secs(2);
+const KEEPALIVE: Duration = Duration::from_secs(3);
+
+tokio::task_local! {
+    pub(super) static TERM: i64;
+}
+
+pub(crate) fn current_term() -> Option<i64> {
+    TERM.try_with(|term| *term).ok()
+}
+
+pub(crate) async fn in_term<T>(term: i64, task: impl Future<Output = T>) -> T {
+    TERM.scope(term, task).await
+}
+
+pub(crate) fn in_term_sync<T>(term: i64, task: impl FnOnce() -> T) -> T {
+    TERM.sync_scope(term, task)
+}
+
+pub(crate) struct Options {
+    pub address: String,
+    pub endpoint: SocketAddr,
+    pub settings: Value,
+    pub token: Option<String>,
+}
+
+pub(crate) struct Multi {
+    pub address: String,
+    pub endpoint: SocketAddr,
+    pub peers: Peers,
+    pub(super) record: Vec<u8>,
+    active: watch::Sender<Option<i64>>,
+    bootstrapped: AtomicI64,
+    election: Mutex<bool>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Identity {
+    tls: Vec<u8>,
+    sa_key: Vec<u8>,
+    secret: String,
+    endpoint: SocketAddr,
+    settings: Value,
+}
+
+fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(dir.join(name)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read cluster identity file {name}")),
+    }
+}
+
+impl Identity {
+    fn candidate(dir: &Path, opts: &Options, has_objects: bool) -> Result<Self> {
+        let local = (
+            read_file(dir, "tls.json")?,
+            read_file(dir, "sa.key")?,
+            read_file(dir, "join-token")?,
+        );
+        let (tls, sa_key, token) = match local {
+            (Some(tls), Some(sa_key), Some(token)) => (
+                tls,
+                sa_key,
+                join::Token::parse(std::str::from_utf8(&token)?)?,
+            ),
+            (None, None, None) if !has_objects => (
+                ServerTls::generate_identity()?,
+                TokenSigner::generate_key()?,
+                join::Token::parse(opts.token.as_deref().unwrap_or(&uuid()))?,
+            ),
+            _ => bail!("seed multi-server etcd with the existing tls.json, sa.key and join-token"),
+        };
+        let signer = TokenSigner::from_key(&sa_key)?;
+        let serving = ServerTls::from_identity(&tls, signer.seed("client-ca"))?;
+        let expected = join::sha256_hex(serving.ca_pem());
+        ensure!(
+            token.ca_hash.as_ref().is_none_or(|hash| hash == &expected),
+            "join token does not match the cluster CA"
+        );
+        let identity = Self {
+            tls,
+            sa_key,
+            secret: token.secret,
+            endpoint: opts.endpoint,
+            settings: opts.settings.clone(),
+        };
+        identity.check_options(opts, &serving)?;
+        Ok(identity)
+    }
+
+    fn check_options(&self, opts: &Options, tls: &ServerTls) -> Result<()> {
+        ensure!(
+            self.endpoint == opts.endpoint && self.settings == opts.settings,
+            "multi-server etcd cluster settings differ from its stored identity"
+        );
+        if let Some(token) = &opts.token {
+            let token = join::Token::parse(token)?;
+            ensure!(
+                token.secret == self.secret
+                    && token
+                        .ca_hash
+                        .is_none_or(|hash| hash == join::sha256_hex(tls.ca_pem())),
+                "--token does not match the shared etcd cluster identity"
+            );
+        }
+        Ok(())
+    }
+
+    fn install(&self, dir: &Path, tls: &ServerTls) -> Result<()> {
+        let token = join::Token::format(Some(tls.ca_pem()), &self.secret);
+        for (name, bytes) in [
+            ("tls.json", self.tls.as_slice()),
+            ("sa.key", &self.sa_key),
+            ("join-token", token.as_bytes()),
+        ] {
+            if let Some(existing) = read_file(dir, name)? {
+                let matches = if name == "join-token" {
+                    let old = join::Token::parse(std::str::from_utf8(&existing)?)?;
+                    old.secret == self.secret
+                        && old
+                            .ca_hash
+                            .is_none_or(|hash| hash == join::sha256_hex(tls.ca_pem()))
+                } else {
+                    existing == bytes
+                };
+                ensure!(
+                    matches,
+                    "local {name} does not match the shared etcd cluster identity"
+                );
+            }
+        }
+        std::fs::create_dir_all(dir)?;
+        for (name, bytes) in [
+            ("tls.json", self.tls.as_slice()),
+            ("sa.key", &self.sa_key),
+            ("join-token", token.as_bytes()),
+        ] {
+            use std::io::Write;
+            let tmp = dir.join(format!(".{name}.{}.tmp", uuid()));
+            let result = (|| {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                std::fs::rename(&tmp, dir.join(name))
+            })();
+            if let Err(error) = result {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error).with_context(|| format!("install cluster identity file {name}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct WriterRecord {
+    address: String,
+    instance: String,
+}
+
+pub(crate) struct Writer {
+    pub address: String,
+    pub term: i64,
+}
+
+fn check_authority(address: &str) -> Result<()> {
+    let authority: Authority = address.parse().context("invalid etcd frontend address")?;
+    ensure!(
+        !address.contains('@')
+            && !authority.host().is_empty()
+            && authority.port_u16().is_some_and(|port| port != 0),
+        "etcd frontend address needs a host and a nonzero port"
+    );
+    Ok(())
+}
+
+impl Writer {
+    pub(super) fn decode(kv: wire::KeyValue) -> Result<Self> {
+        let WriterRecord { address, .. } =
+            serde_json::from_slice(&kv.value).context("invalid etcd writer record")?;
+        check_authority(&address)?;
+        Ok(Self {
+            address,
+            term: kv.mod_revision,
+        })
+    }
+}
+
+impl Multi {
+    pub(super) async fn open(backend: &Backend, dir: &Path, opts: Options) -> Result<Self> {
+        check_authority(&opts.address)?;
+        let keys = &backend.keys;
+        let read = || async {
+            let response = backend.client.range(point(&keys.identity)).await?;
+            backend.revision(response.header)?;
+            Ok::<_, anyhow::Error>(response.kvs.into_iter().next())
+        };
+        let identity: Identity = if let Some(kv) = read().await? {
+            serde_json::from_slice(&kv.value)?
+        } else {
+            let response = backend
+                .client
+                .range(wire::Range {
+                    key: keys.objects.clone(),
+                    range_end: keys.end(),
+                    limit: 1,
+                    ..Default::default()
+                })
+                .await?;
+            backend.revision(response.header)?;
+            let candidate = Identity::candidate(dir, &opts, !response.kvs.is_empty())?;
+            let result = backend
+                .client
+                .txn(
+                    vec![
+                        version(&keys.identity, 0),
+                        version(&keys.writer, 0),
+                        version(&keys.importing, 0),
+                    ],
+                    vec![put(&keys.identity, serde_json::to_vec(&candidate)?, 0)],
+                )
+                .await;
+            if let Ok(response) = &result {
+                backend.revision(response.header.clone())?;
+                if response.succeeded {
+                    return Self::install(candidate, dir, opts);
+                }
+            }
+            // Resolve concurrent creation or a lost reply from the CAS.
+            match read().await? {
+                Some(kv) => serde_json::from_slice(&kv.value)?,
+                None => {
+                    result?;
+                    bail!(
+                        "stop the existing etcd writer and finish any offline import before enabling multi-server etcd"
+                    );
+                }
+            }
+        };
+        Self::install(identity, dir, opts)
+    }
+
+    fn install(identity: Identity, dir: &Path, opts: Options) -> Result<Self> {
+        let signer = TokenSigner::from_key(&identity.sa_key)?;
+        let tls = ServerTls::from_identity(&identity.tls, signer.seed("client-ca"))?;
+        identity.check_options(&opts, &tls)?;
+        identity.install(dir, &tls)?;
+        let peers = Peers::new(tls.ca_pem(), &hex::encode(signer.seed("etcd-frontend")))?;
+        let record = serde_json::to_vec(&WriterRecord {
+            address: opts.address.clone(),
+            instance: uuid(),
+        })?;
+        Ok(Self {
+            address: opts.address,
+            endpoint: opts.endpoint,
+            peers,
+            record,
+            active: watch::Sender::new(None),
+            bootstrapped: AtomicI64::new(0),
+            election: Mutex::new(true),
+        })
+    }
+
+    pub(crate) fn term(&self) -> Option<i64> {
+        *self.active.borrow()
+    }
+
+    pub(crate) fn mark_bootstrapped(&self, term: i64) {
+        self.bootstrapped.store(term, Ordering::Release);
+    }
+
+    pub(crate) fn serves_term(&self, term: i64) -> bool {
+        self.term() == Some(term) && self.bootstrapped.load(Ordering::Acquire) == term
+    }
+
+    pub(crate) async fn lost(&self, term: i64) {
+        let _ = self
+            .active
+            .subscribe()
+            .wait_for(|active| *active != Some(term))
+            .await;
+    }
+
+    pub(super) async fn stop(&self, backend: &Backend) {
+        let mut running = self.election.lock().await;
+        *running = false;
+        self.set_term(None);
+        backend
+            .revoke_lease(backend.lease.swap(0, super::Ordering::AcqRel))
+            .await;
+    }
+
+    fn set_term(&self, term: Option<i64>) {
+        self.active.send_if_modified(|active| {
+            if *active == term {
+                return false;
+            }
+            *active = term;
+            true
+        });
+    }
+
+    async fn refresh(&self, backend: &Backend, held: &mut Option<(i64, i64)>) -> Result<()> {
+        let running = self.election.lock().await;
+        if !*running {
+            return Ok(());
+        }
+        if let Some((id, term)) = *held {
+            // Renew only after confirming that this writer can still serve
+            // from a current view. A stuck watch must let the lease expire.
+            let writer = backend.barrier(None).await?;
+            if writer.is_some_and(|writer| writer.term == term) {
+                let ttl = backend
+                    .client
+                    .keep_alive(id)
+                    .await
+                    .inspect_err(|_| backend.client.rotate())?;
+                if ttl > 0 {
+                    self.set_term(Some(term));
+                    return Ok(());
+                }
+            }
+            self.set_term(None);
+            *held = None;
+            backend.revoke_lease(id).await;
+            backend.lease.store(0, super::Ordering::Release);
+        }
+        if backend.barrier(None).await?.is_some() {
+            return Ok(());
+        }
+        let id = backend.grant().await?;
+        let result = backend
+            .client
+            .txn(
+                vec![version(&backend.keys.writer, 0)],
+                vec![put(&backend.keys.writer, self.record.clone(), id)],
+            )
+            .await;
+        let term = match result {
+            Ok(response) => {
+                let term = backend.revision(response.header)?;
+                if !response.succeeded {
+                    backend.revoke_lease(id).await;
+                    return Ok(());
+                }
+                term
+            }
+            Err(error) => {
+                backend.revoke_lease(id).await;
+                return Err(error);
+            }
+        };
+        backend.lease.store(id, super::Ordering::Release);
+        *held = Some((id, term));
+        if backend
+            .barrier(None)
+            .await?
+            .is_some_and(|writer| writer.term == term)
+        {
+            self.set_term(Some(term));
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn elect(backend: Weak<Backend>) {
+    let mut held = None;
+    while let Some(backend) = backend.upgrade() {
+        let multi = backend.multi.as_ref().expect("multi-server etcd");
+        if let Err(error) = multi.refresh(&backend, &mut held).await {
+            multi.set_term(None);
+            eprintln!("apiserver: etcd writer election or renewal failed: {error:#}");
+        }
+        drop(backend);
+        tokio::time::sleep(if held.is_some() { KEEPALIVE } else { POLL }).await;
+    }
+}
+
+impl Backend {
+    pub(crate) async fn run_while_writer<F, Fut>(self: Arc<Self>, make: F)
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let multi = self.multi.as_ref().expect("multi-server etcd");
+        let mut active = multi.active.subscribe();
+        loop {
+            let Ok(term) = active
+                .wait_for(Option::is_some)
+                .await
+                .map(|term| term.unwrap())
+            else {
+                return;
+            };
+            eprintln!("apiserver: acquired etcd writer term {term}; starting controllers");
+            tokio::select! {
+                _ = in_term(term, make()) => return,
+                _ = multi.lost(term) => eprintln!("apiserver: lost etcd writer term {term}; stopped controllers"),
+            }
+        }
+    }
+}

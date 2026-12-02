@@ -300,7 +300,16 @@ async fn offline(
     config.validate(Some(dir), super::super::ha::is_member(dir))?;
     super::validate_data_dir(Some(dir), config)?;
     let store = Arc::new(Store::open(None)?);
-    let backend = Backend::open_inner(config, &store, dir, import).await?;
+    ensure!(
+        config.etcd_api_endpoint.is_none(),
+        "storage migration does not take --etcd-api-endpoint"
+    );
+    let mode = if import {
+        super::Mode::Import
+    } else {
+        super::Mode::Export
+    };
+    let backend = Backend::open_inner(config, &store, dir, mode).await?;
     Ok((store, backend))
 }
 

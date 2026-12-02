@@ -255,6 +255,21 @@ fn local_types(state: &ApiState, group: &str, version: &str) -> Vec<ResourceType
     }
 }
 
+async fn availability(state: &ApiState, api: &Value) -> Option<(String, String)> {
+    // One slow APIService must never stop the others from being checked.
+    match tokio::time::timeout(CHECK_TIMEOUT, check(state, api)).await {
+        Ok(result) => result,
+        Err(_) => {
+            let gv = (util::s(api, "/spec/group").to_string(), util::s(api, "/spec/version").to_string());
+            state.registry.set_aggregated(&gv.0, &gv.1, Vec::new());
+            if let Some(current) = state.get_object(GROUP, PLURAL, "", &util::name(api)) {
+                set_available(state, &current, false, "FailedDiscoveryCheck", "availability check timed out");
+            }
+            Some(gv)
+        }
+    }
+}
+
 /// The availability loop.
 pub async fn run(state: Arc<ApiState>) {
     let mut served: HashSet<(String, String)> = HashSet::new();
@@ -262,22 +277,12 @@ pub async fn run(state: Arc<ApiState>) {
         let (apis, _) = state.store().list(GROUP, PLURAL, None);
         let mut now = HashSet::new();
         for api in &apis {
-            // Belt and braces: whatever a check waits on, one slow APIService
-            // must never stop the others from being checked.
-            match tokio::time::timeout(CHECK_TIMEOUT, check(&state, api)).await {
-                Ok(Some(gv)) => {
-                    now.insert(gv);
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    let gv = (util::s(api, "/spec/group").to_string(), util::s(api, "/spec/version").to_string());
-                    state.registry.set_aggregated(&gv.0, &gv.1, Vec::new());
-                    if let Some(current) = state.get_object(GROUP, PLURAL, "", &util::name(api)) {
-                        set_available(&state, &current, false, "FailedDiscoveryCheck", "availability check timed out");
-                    }
-                    now.insert(gv);
-                }
-            }
+            let probe = availability(&state, api);
+            let group_version = match state.etcd_multi().and_then(|multi| multi.term()) {
+                Some(term) => super::etcd::multi::in_term(term, probe).await,
+                None => probe.await,
+            };
+            now.extend(group_version);
         }
         for (group, version) in served.difference(&now) {
             state.registry.set_aggregated(group, version, local_types(&state, group, version));

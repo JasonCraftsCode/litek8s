@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Real etcd 3.6.5 with mTLS and prefix-scoped access on throwaway data.
 set -euo pipefail
-LK=${1:?usage: etcd-integration-e2e.sh /path/to/litek8s}
+LK=${1:?usage: etcd-integration-e2e.sh /path/to/litek8s [--multi-server-only]}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/litek8s-etcd-e2e.XXXXXX")
 export LITEK8S_HOME="$WORK/home" KUBECONFIG="$WORK/kubeconfig"
@@ -10,13 +10,15 @@ api_pid=
 etcd_pid=
 proxy_pid=
 pending_delete_pid=
+multi_pids=()
+traffic_pids=()
 cleanup() {
     local rc=$?
-    for pid in "$pending_delete_pid" "$api_pid" "$proxy_pid" "$etcd_pid"; do
-        if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+    for pid in "$pending_delete_pid" ${traffic_pids[@]+"${traffic_pids[@]}"} ${multi_pids[@]+"${multi_pids[@]}"} "$api_pid" "$proxy_pid" "$etcd_pid"; do
+        if [[ -n "$pid" ]]; then kill -CONT "$pid" 2>/dev/null || true; kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
     done
     if [[ "$rc" != 0 ]]; then
-        tail -12 "$WORK/api.log" "$WORK/etcd.log" 2>/dev/null | sed -E 's/(--token ).*/\1[redacted]/' || true
+        tail -12 "$WORK/api.log" "$WORK"/multi-*.log "$WORK/etcd.log" 2>/dev/null | sed -E 's/(--token ).*/\1[redacted]/' || true
         echo "logs kept at $WORK" >&2
     else
         rm -rf "$WORK"
@@ -167,11 +169,13 @@ async def admit(reader, writer):
         length = next(int(line.split(":", 1)[1]) for line in header.splitlines()
                       if line.lower().startswith("content-length:"))
         request = json.loads(await reader.readexactly(length))["request"]
-        if header.split()[1].split("?", 1)[0] == "/pause-delete":
-            first = work / "delete-paused"
+        path = header.split()[1].split("?", 1)[0]
+        if path in ("/pause-delete", "/pause-writer"):
+            name = path.removeprefix("/pause-")
+            first = work / f"{name}-paused"
             if not first.exists():
                 first.touch()
-                while not (work / "release-delete").exists():
+                while not (work / f"release-{name}").exists():
                     await asyncio.sleep(0.02)
         else:
             # Delay the response after the transaction reaches real etcd.
@@ -198,6 +202,11 @@ for _ in $(seq 1 40); do
     if (exec 3<>"/dev/tcp/127.0.0.1/$proxy_port") 2>/dev/null; then break; fi
     sleep 0.1
 done
+if [[ "${2:-}" == --multi-server-only ]]; then
+    source "$ROOT/bench/etcd-multi-server-cases.sh"
+    exit 0
+fi
+
 etcd_opts=(--etcd-endpoints "https://127.0.0.1:$proxy_port" --etcd-prefix "$prefix" --etcd-ca-file "$WORK/ca.crt" --etcd-cert-file "$WORK/litek8s.crt" --etcd-key-file "$WORK/litek8s.key")
 start_api "$WORK/wal"
 kubectl create cm migrate --from-literal=revision=before

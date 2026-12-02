@@ -763,6 +763,7 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
         Command::Apiserver { listen, data_dir, kubeconfig, no_node, node_name, node_dir, runtime, node_ip, advertise_address, no_wireguard, cluster_init, server, raft_port, integrations, node_integrations, .. } => {
             ensure!(data_dir.is_some(), "a server installed as a service needs --data-dir");
             integrations.validate(data_dir.as_deref(), cluster_init || server.is_some())?;
+            ensure!(no_node || integrations.etcd_api_endpoint.is_none(), "multi-server etcd requires --no-node; run node agents separately");
             crate::kube::etcd::validate_data_dir(data_dir.as_deref(), &integrations)?;
             if !no_node {
                 node_integrations.validate(runtime)?;

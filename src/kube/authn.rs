@@ -46,6 +46,7 @@ pub const NODES: &str = "system:nodes";
 #[derive(Debug, Clone, Default)]
 pub struct Conn {
     pub cert_user: Option<UserInfo>,
+    pub encrypted: bool,
 }
 
 impl Conn {
@@ -54,7 +55,7 @@ impl Conn {
         let cert_user = certs.and_then(|c| c.first()).and_then(|c| super::tls::certificate_subject(c)).map(|(user, groups)| {
             UserInfo { username: user, groups, ..Default::default() }.authenticated()
         });
-        Self { cert_user }
+        Self { cert_user, encrypted: true }
     }
 }
 
@@ -97,7 +98,7 @@ fn is_agent_rpc(method: &Method, path: &str) -> bool {
     )
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -109,9 +110,11 @@ fn unauthorized() -> ApiError {
 /// `Err` with invalid ones.
 pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) -> Result<Option<UserInfo>, String> {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    if let Some(cluster) = state.ha() {
-        let presented = header(FORWARDED_AUTH_HEADER);
-        if !presented.is_empty() && constant_time_eq(presented.as_bytes(), cluster.peers.secret().as_bytes()) {
+    let presented = header(FORWARDED_AUTH_HEADER);
+    if !presented.is_empty() {
+        let trusted = state.ha().is_some_and(|cluster| constant_time_eq(presented.as_bytes(), cluster.peers.secret().as_bytes()))
+            || state.trusts_etcd_peer(presented, conn);
+        if trusted {
             let user = base64::engine::general_purpose::STANDARD
                 .decode(header(FORWARDED_USER_HEADER))
                 .ok()

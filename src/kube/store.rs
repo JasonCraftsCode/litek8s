@@ -92,6 +92,8 @@ pub enum StoreError {
     Conflict,
     /// A watch asked to resume from a resourceVersion older than the history.
     Gone,
+    /// The etcd writer term changed before this mutation could commit.
+    Fenced,
     /// A replicated store could not commit the change (no leader, no
     /// quorum, timed out); it may or may not have been applied.
     Unavailable(String),
@@ -221,6 +223,7 @@ impl Stored {
 struct Inner {
     objects: BTreeMap<ObjectKey, Stored>,
     rv: u64,
+    external_crds_rv: u64,
     history: VecDeque<HistoryEntry>,
     /// The greatest revision no longer replayable. External revisions can
     /// skip numbers when another prefix changes.
@@ -344,6 +347,7 @@ impl Store {
             inner: Mutex::new(Inner {
                 objects,
                 rv,
+                external_crds_rv: 0,
                 history: VecDeque::new(),
                 history_floor: rv,
                 history_bytes: 0,
@@ -399,6 +403,10 @@ impl Store {
 
     pub fn current_rv(&self) -> u64 {
         self.inner.lock().unwrap().rv
+    }
+
+    pub(crate) fn external_crds_rv(&self) -> u64 {
+        self.inner.lock().unwrap().external_crds_rv
     }
 
     pub(crate) fn bookmark_progress(&self, live: &broadcast::Receiver<Arc<WatchEvent>>) -> Result<Option<u64>, StoreError> {
@@ -615,6 +623,7 @@ impl Store {
         let mut inner = self.inner.lock().unwrap();
         inner.objects = objects.into_iter().map(|(k, v)| (k, Stored::new(&v))).collect();
         inner.rv = rv;
+        inner.external_crds_rv = rv;
         inner.history.clear();
         inner.history_floor = rv;
         inner.history_bytes = 0;
@@ -684,6 +693,9 @@ impl Store {
             EventType::Added
         };
         inner.rv = rv;
+        if key.group == "apiextensions.k8s.io" && key.resource == "customresourcedefinitions" {
+            inner.external_crds_rv = rv;
+        }
         self.commit_at(&mut inner, key, object, event, rv);
         drop(inner);
         self.committed.notify_waiters();

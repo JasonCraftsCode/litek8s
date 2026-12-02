@@ -900,10 +900,10 @@ fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Response<Bod
 
 /// A byte stream to a pod's port through `addr`, the server its node's
 /// agent is connected to.
-pub async fn tunnel(cluster: &Cluster, addr: &str, node: &str, pod_uid: &str, port: u16) -> Result<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>> {
+pub async fn tunnel(peers: &Peers, addr: &str, node: &str, pod_uid: &str, port: u16) -> Result<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>> {
     let path = format!("{PREFIX}/tunnel?node={node}&pod={pod_uid}&port={port}");
-    let req = cluster.peers.request(addr, Method::POST, &path, &[("connection", "Upgrade".into()), ("upgrade", TUNNEL_PROTOCOL.into())], net::body(Vec::new()))?;
-    let mut resp = cluster.peers.open(addr, req).await?;
+    let req = peers.request(addr, Method::POST, &path, &[("connection", "Upgrade".into()), ("upgrade", TUNNEL_PROTOCOL.into())], net::body(Vec::new()))?;
+    let mut resp = peers.open(addr, req).await?;
     if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
         let status = resp.status();
         let body = resp.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
@@ -913,6 +913,40 @@ pub async fn tunnel(cluster: &Cluster, addr: &str, node: &str, pod_uid: &str, po
 }
 
 const TUNNEL_PROTOCOL: &str = "litek8s-tunnel";
+
+pub(super) async fn serve_tunnel(
+    state: &ApiState,
+    query: Option<&str>,
+    upgrade: Option<hyper::upgrade::OnUpgrade>,
+) -> Response<Body> {
+    let query: std::collections::HashMap<String, String> = query
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let (node, pod, port) = (query.get("node").cloned().unwrap_or_default(), query.get("pod").cloned().unwrap_or_default(), query.get("port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(0));
+    if !state.hub.is_connected(&node) {
+        return error(StatusCode::SERVICE_UNAVAILABLE, format!("node {node} is not connected to this server"));
+    }
+    let Some(upgrade) = upgrade else { return error(StatusCode::BAD_REQUEST, "a tunnel needs an upgrade") };
+    let stream = match crate::kube::admission::pod_stream(state, &node, &pod, port).await {
+        Ok(s) => s,
+        Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
+    };
+    tokio::spawn(async move {
+        if let Ok(up) = upgrade.await {
+            let mut up = hyper_util::rt::TokioIo::new(up);
+            let mut stream = stream;
+            let _ = tokio::io::copy_bidirectional(&mut up, &mut stream).await;
+        }
+    });
+    let mut resp = Response::new(full(Vec::new()));
+    *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    resp.headers_mut().insert(hyper::header::UPGRADE, hyper::header::HeaderValue::from_static(TUNNEL_PROTOCOL));
+    resp.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("Upgrade"));
+    resp
+}
 
 /// Serve a `server.litek8s.dev` request.
 pub async fn serve(state: &Arc<ApiState>, mut req: Request<Incoming>) -> Response<Body> {
@@ -1043,37 +1077,7 @@ pub async fn serve(state: &Arc<ApiState>, mut req: Request<Incoming>) -> Respons
             json_reply(StatusCode::OK, &cluster.status())
         }
         (Method::POST, "/status") => json_reply(StatusCode::OK, &cluster.status()),
-        (Method::POST, "/tunnel") => {
-            let query: std::collections::HashMap<String, String> = parts
-                .uri
-                .query()
-                .unwrap_or_default()
-                .split('&')
-                .filter_map(|kv| kv.split_once('='))
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
-            let (node, pod, port) = (query.get("node").cloned().unwrap_or_default(), query.get("pod").cloned().unwrap_or_default(), query.get("port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(0));
-            if !state.hub.is_connected(&node) {
-                return error(StatusCode::SERVICE_UNAVAILABLE, format!("node {node} is not connected to this server"));
-            }
-            let Some(upgrade) = upgrade else { return error(StatusCode::BAD_REQUEST, "a tunnel needs an upgrade") };
-            let stream = match crate::kube::admission::pod_stream(state, &node, &pod, port).await {
-                Ok(s) => s,
-                Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
-            };
-            tokio::spawn(async move {
-                if let Ok(up) = upgrade.await {
-                    let mut up = hyper_util::rt::TokioIo::new(up);
-                    let mut stream = stream;
-                    let _ = tokio::io::copy_bidirectional(&mut up, &mut stream).await;
-                }
-            });
-            let mut resp = Response::new(full(Vec::new()));
-            *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-            resp.headers_mut().insert(hyper::header::UPGRADE, hyper::header::HeaderValue::from_static(TUNNEL_PROTOCOL));
-            resp.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("Upgrade"));
-            resp
-        }
+        (Method::POST, "/tunnel") => serve_tunnel(state, parts.uri.query(), upgrade).await,
         // Fault injection for tests (LITEK8S_HA_FAULTS=1): cut or restore
         // this server's links to the servers at `addrs`.
         (Method::POST, "/debug/partition") if std::env::var_os("LITEK8S_HA_FAULTS").is_some() => {
