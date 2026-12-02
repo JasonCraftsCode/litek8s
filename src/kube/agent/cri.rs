@@ -1086,15 +1086,15 @@ impl PodRuntime for CriPods {
         match self.owned_sandbox(id).await? {
             Some(true) => self.stop_sandbox(id).await,
             Some(false) => {
-                let grace = grace.min(Duration::from_secs(300));
+                let timeout = i64::try_from(grace.as_secs()).context("container shutdown grace is out of range")?;
                 let _: api::StopContainerResponse = self
                     .runtime(
                         "StopContainer",
                         api::StopContainerRequest {
                             container_id: id.into(),
-                            timeout: grace.as_secs() as i64,
+                            timeout,
                         },
-                        grace + RPC_TIMEOUT,
+                        grace.saturating_add(RPC_TIMEOUT),
                     )
                     .await?;
                 Ok(())

@@ -2920,10 +2920,11 @@ impl ApiState {
     ) -> Result<Value, StoreError> {
         let mut marked_force = false;
         if is_pods(rt) {
+            let grace = grace.map(|seconds| if seconds < 0 { 1 } else { seconds });
             if let Some(marked) = self.graceful_pod_delete(key, &old, expected, grace)? {
                 return Ok(marked);
             }
-            if grace.is_some_and(|seconds| seconds <= 0)
+            if grace == Some(0)
                 && old.pointer("/spec/nodeName").and_then(Value::as_str).is_some_and(|node| !node.is_empty())
                 && meta(&old).get("deletionGracePeriodSeconds").and_then(Value::as_i64) != Some(0)
             {
@@ -5294,6 +5295,24 @@ fn scale_of(obj: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_delete_grace_is_one_second() -> anyhow::Result<()> {
+        use super::super::controllers::util;
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let node = api.create_object("", "nodes", None, json!({"metadata": {"name": "worker"}}))?;
+        util::write_status(&api, "", "nodes", &node, json!({"conditions": [{"type": "Ready", "status": "True"}]}))?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "example"},
+            "spec": {"nodeName": "worker", "containers": [{"name": "app", "image": "busybox"}]}
+        }))?;
+        let key = ObjectKey::new("", "pods", "default", "example");
+        let expected = resource_version(&pod);
+        let marked = api.delete_object_grace(&api.builtin("", "pods"), &key, pod, expected, Some(-1))?;
+        assert_eq!(marked["metadata"]["deletionGracePeriodSeconds"], 1);
+        assert!(api.store().get(&key).is_some());
+        Ok(())
+    }
 
     #[test]
     fn stale_namespace_delete_leaves_its_contents_intact() -> anyhow::Result<()> {
