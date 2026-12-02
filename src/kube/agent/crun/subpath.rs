@@ -182,11 +182,31 @@ mod linux {
     }
 
     fn open_beneath(base: &File, relative: &Path, flags: i32) -> io::Result<File> {
+        match resolve_beneath(base, relative, flags, 0) {
+            Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+                // An absolute symlink needs a containment check even if its
+                // destination is still inside the volume. Reopen the resolved
+                // path relative to the pinned root with all symlinks disabled.
+                let root = fs::read_link(fd_path(base))?;
+                let resolved = fs::canonicalize(fd_path(base).join(relative))?;
+                let inside = resolved.strip_prefix(&root).map_err(|_| error)?;
+                let inside = if inside.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    inside
+                };
+                resolve_beneath(base, inside, flags, libc::RESOLVE_NO_SYMLINKS)
+            }
+            result => result,
+        }
+    }
+
+    fn resolve_beneath(base: &File, relative: &Path, flags: i32, resolve: u64) -> io::Result<File> {
         let path = CString::new(relative.as_os_str().as_encoded_bytes())?;
         // SAFETY: open_how is a Linux UAPI struct with integer fields.
         let mut how: libc::open_how = unsafe { std::mem::zeroed() };
         how.flags = (libc::O_PATH | libc::O_CLOEXEC | flags) as u64;
-        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_NO_XDEV;
+        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS | resolve;
         // SAFETY: base stays open, and path and how are valid pointers.
         let fd = unsafe {
             libc::syscall(
@@ -246,9 +266,16 @@ mod linux {
             fs::create_dir(&volume).unwrap();
             fs::create_dir(volume.join("inside")).unwrap();
             symlink("inside", volume.join("relative")).unwrap();
+            symlink(volume.join("inside"), volume.join("absolute")).unwrap();
             symlink(dir.path(), volume.join("outside")).unwrap();
 
             assert!(open_subpath(&volume, Path::new("relative")).is_ok());
+            let inside = fs::metadata(volume.join("inside")).unwrap();
+            let opened = open_subpath(&volume, Path::new("absolute"))
+                .unwrap()
+                .metadata()
+                .unwrap();
+            assert_eq!((opened.dev(), opened.ino()), (inside.dev(), inside.ino()));
             for path in ["/", "../", "outside", "outside/missing"] {
                 assert!(open_subpath(&volume, Path::new(path)).is_err(), "{path}");
             }
