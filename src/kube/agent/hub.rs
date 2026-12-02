@@ -655,6 +655,7 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
     let mut sent: HashMap<String, Value> = HashMap::new();
     let track_services = api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
     let mut service_names = HashSet::new();
+    let mut observed_rv = api.store().current_rv();
     loop {
         let Ok(sub) = api.store().subscribe(None) else { return };
         let mut live = sub.live;
@@ -671,7 +672,7 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                 return;
             }
         }
-        let (pods, _) = api.store().list("", "pods", None);
+        let (pods, listed_rv) = api.store().list("", "pods", None);
         for pod in pods.iter().filter(|p| util::s(p, "/spec/nodeName") == node) {
             let uid = util::uid(pod);
             previous_pods.remove(&uid);
@@ -681,9 +682,24 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                 return;
             }
         }
-        // A snapshot replacement can skip the individual delete events.
+        // Recover zero grace if both the update and the deletion fell out of
+        // the live feed. A replaced snapshot may also have dropped history.
+        let forced_deletions: HashSet<_> = if previous_pods.is_empty() {
+            HashSet::new()
+        } else {
+            api.store().subscribe_for(Some(observed_rv), |key| key.group.is_empty() && key.resource == "pods")
+                .into_iter()
+                .flat_map(|replay| replay.backlog)
+                .filter(|event| event.rv <= listed_rv
+                    && event.event == EventType::Deleted
+                    && util::s(&event.object, "/spec/nodeName") == node
+                    && event.object.pointer("/metadata/deletionGracePeriodSeconds").and_then(Value::as_i64) == Some(0))
+                .map(|event| util::uid(&event.object))
+                .collect()
+        };
+        observed_rv = listed_rv;
         for (uid, pod) in previous_pods {
-            let force = pod["deletionGracePeriodSeconds"].as_i64() == Some(0);
+            let force = pod["deletionGracePeriodSeconds"].as_i64() == Some(0) || forced_deletions.contains(&uid);
             if tx.send(Frame::Control(Message::PodDelete { uid, force })).await.is_err() {
                 return;
             }
@@ -731,6 +747,7 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                 Ok(e) => e,
                 Err(RecvError::Lagged(_) | RecvError::Closed) => break,
             };
+            observed_rv = observed_rv.max(event.rv);
             if let Some(p) = policy.as_mut() {
                 p.observe(&event.key.group, &event.key.resource, event.event, &event.object);
             }
@@ -1239,6 +1256,41 @@ mod tests {
                 }
             }
             panic!("feed stopped during resync");
+        }).await.unwrap();
+        feed.abort();
+    }
+
+    #[tokio::test]
+    async fn a_lagged_feed_recovers_explicit_zero_grace_from_history() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        api.create_object("", "namespaces", None, json!({"metadata": {"name": "shop"}})).unwrap();
+        let mut pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
+        let uid = util::uid(&pod);
+        let (tx, mut rx) = mpsc::channel(1);
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Frame::Control(Message::PodUpsert { .. }) = rx.recv().await.unwrap() {
+                    break;
+                }
+            }
+            let key = ObjectKey::new("", "pods", "shop", "web");
+            pod["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+            api.store().update(key.clone(), pod, None).unwrap();
+            api.store().delete(&key, None).unwrap();
+            // Overwrite the 256-slot live feed while the agent is still
+            // consuming its initial sync, within the store's replay window.
+            for n in 0..300 {
+                let name = format!("lag-{n}");
+                api.create_object("", "configmaps", Some("shop"), json!({"metadata": {"name": name}})).unwrap();
+            }
+            loop {
+                if let Frame::Control(Message::PodDelete { uid: removed, force }) = rx.recv().await.unwrap() {
+                    assert_eq!(removed, uid);
+                    assert!(force);
+                    break;
+                }
+            }
         }).await.unwrap();
         feed.abort();
     }
