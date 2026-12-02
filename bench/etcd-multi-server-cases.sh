@@ -1,5 +1,27 @@
 # shellcheck shell=bash disable=SC2154
 # Sourced by etcd-integration-e2e.sh with a disposable etcd 3.6.5.
+stable="127.0.0.1:$api_port"
+conversion_prefix="$prefix/conversion"
+conversion=(--etcd-endpoints "$endpoint" --etcd-prefix "$conversion_prefix"
+    --etcd-ca-file "$WORK/ca.crt" --etcd-cert-file "$WORK/litek8s.crt" --etcd-key-file "$WORK/litek8s.key")
+start_api "$WORK/conversion" --storage-backend=etcd "${conversion[@]}" --enable-csi
+kubectl create -f - >/dev/null <<'JSON'
+{"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"protected","annotations":{"volume.kubernetes.io/storage-provisioner":"conversion.spec12.test"},"finalizers":["kubernetes.io/pvc-protection"]},"spec":{"storageClassName":"","accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}}}
+JSON
+stop_api
+reject_server "$WORK/conversion-reject.log" 'cluster still has CSI claims or finalizers' \
+    "${conversion[@]}" --data-dir "$WORK/conversion" --etcd-api-endpoint "$stable"
+ctl get "$conversion_prefix/v1/identity" -w json | jq -e '.count == null or .count == 0' >/dev/null
+start_api "$WORK/conversion" --storage-backend=etcd "${conversion[@]}" --enable-csi
+kubectl create configmap conversion-retry >/dev/null
+stop_api
+start_api "$WORK/conversion" --storage-backend=etcd "${conversion[@]}" --enable-csi --etcd-api-endpoint "$stable"
+kubectl get pvc protected >/dev/null
+kubectl get configmap conversion-retry >/dev/null
+ctl get "$conversion_prefix/v1/identity" -w json | jq -e '.count == 1' >/dev/null
+stop_api
+echo 'failed multi-server conversion left the single-frontend prefix writable and allowed a corrected conversion'
+
 multi_prefix="$prefix/multi"
 args=(--storage-backend=etcd --etcd-endpoints "$endpoint" --etcd-prefix "$multi_prefix"
     --etcd-ca-file "$WORK/ca.crt" --etcd-cert-file "$WORK/litek8s.crt" --etcd-key-file "$WORK/litek8s.key")
@@ -33,7 +55,6 @@ wait_writer() {
     done
     return 1
 }
-stable="127.0.0.1:$api_port"
 frontend 1 "$api_port" --etcd-api-endpoint "$stable" &
 multi_pids[1]=$!
 frontend 2 "$other_port" --etcd-api-endpoint "$stable" &

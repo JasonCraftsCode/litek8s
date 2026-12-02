@@ -77,12 +77,16 @@ pub(super) mod op {
 
 #[derive(Clone, prost::Message)]
 pub(super) struct Compare {
+    #[prost(int32, tag = "1")]
+    pub result: i32,
     #[prost(int32, tag = "2")]
     pub target: i32,
     #[prost(bytes, tag = "3")]
     pub key: Vec<u8>,
     #[prost(oneof = "compare::Value", tags = "4, 6, 7")]
     pub value: Option<compare::Value>,
+    #[prost(bytes, tag = "64")]
+    pub range_end: Vec<u8>,
 }
 
 pub(super) mod compare {

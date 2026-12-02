@@ -297,10 +297,11 @@ impl Backend {
                 backend.revision(importing.header)?;
                 ensure!(importing.kvs.is_empty(), "etcd import is incomplete; finish the offline import before starting the API server");
             }
-            if let Mode::Multi(options) = mode {
-                backend.multi = Some(multi::Multi::open(&backend, dir, options).await?);
-            }
             backend.snapshot().await?;
+            if let Mode::Multi(options) = mode {
+                let base_revision = base.kvs.first().map_or(0, |kv| kv.mod_revision);
+                backend.multi = Some(multi::Multi::open(&backend, store, dir, options, config.enable_csi, base_revision).await?);
+            }
             let mut stream = backend.open_watch().await?;
             backend.confirm_watch(&mut stream).await?;
             std::fs::create_dir_all(dir)?;
@@ -1037,6 +1038,7 @@ fn version(key: &[u8], version: i64) -> wire::Compare {
         target: 0,
         key: key.to_vec(),
         value: Some(wire::compare::Value::Version(version)),
+        ..Default::default()
     }
 }
 
@@ -1045,6 +1047,7 @@ fn modification(key: &[u8], revision: i64) -> wire::Compare {
         target: 2,
         key: key.to_vec(),
         value: Some(wire::compare::Value::Modification(revision)),
+        ..Default::default()
     }
 }
 
@@ -1053,6 +1056,7 @@ fn value(key: &[u8], bytes: Vec<u8>) -> wire::Compare {
         target: 3,
         key: key.to_vec(),
         value: Some(wire::compare::Value::Bytes(bytes)),
+        ..Default::default()
     }
 }
 

@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, watch};
 
-use super::super::{ha::net::Peers, join, sa_token::TokenSigner, tls::ServerTls};
-use super::{Backend, point, put, uuid, version, wire};
+use super::super::{controllers::csi, ha::net::Peers, join, sa_token::TokenSigner, store::Store, tls::ServerTls};
+use super::{Backend, modification, point, put, uuid, version, wire};
 
 pub(crate) const TERM_HEADER: &str = "x-litek8s-etcd-writer";
 const POLL: Duration = Duration::from_secs(2);
@@ -213,7 +213,14 @@ impl Writer {
 }
 
 impl Multi {
-    pub(super) async fn open(backend: &Backend, dir: &Path, opts: Options) -> Result<Self> {
+    pub(super) async fn open(
+        backend: &Backend,
+        store: &Store,
+        dir: &Path,
+        opts: Options,
+        enable_csi: bool,
+        base_revision: i64,
+    ) -> Result<Self> {
         check_authority(&opts.address)?;
         let keys = &backend.keys;
         let read = || async {
@@ -224,17 +231,20 @@ impl Multi {
         let identity: Identity = if let Some(kv) = read().await? {
             serde_json::from_slice(&kv.value)?
         } else {
-            let response = backend
-                .client
-                .range(wire::Range {
-                    key: keys.objects.clone(),
-                    range_end: keys.end(),
-                    limit: 1,
-                    ..Default::default()
-                })
-                .await?;
-            backend.revision(response.header)?;
-            let candidate = Identity::candidate(dir, &opts, !response.kvs.is_empty())?;
+            if !enable_csi {
+                csi::verify_disabled(store)?;
+            }
+            let candidate = Identity::candidate(dir, &opts, store.stats().objects != 0)?;
+            // A legacy writer may acquire and release its lease while we check
+            // the snapshot. Require the surviving objects to be no newer than
+            // that snapshot before publishing irreversible cluster settings.
+            let upper_bound = backend.etcd_rv(store.current_rv())?.checked_add(1)
+                .context("etcd snapshot revision overflow")?;
+            let snapshot_fence = wire::Compare {
+                result: 2, // LESS
+                range_end: keys.end(),
+                ..modification(&keys.objects, upper_bound)
+            };
             let result = backend
                 .client
                 .txn(
@@ -242,6 +252,8 @@ impl Multi {
                         version(&keys.identity, 0),
                         version(&keys.writer, 0),
                         version(&keys.importing, 0),
+                        modification(&keys.revision_base, base_revision),
+                        snapshot_fence,
                     ],
                     vec![put(&keys.identity, serde_json::to_vec(&candidate)?, 0)],
                 )
@@ -258,7 +270,7 @@ impl Multi {
                 None => {
                     result?;
                     bail!(
-                        "stop the existing etcd writer and finish any offline import before enabling multi-server etcd"
+                        "stop the existing etcd writer, finish any offline import, and retry enabling multi-server etcd"
                     );
                 }
             }
