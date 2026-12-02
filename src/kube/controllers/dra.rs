@@ -651,8 +651,7 @@ fn choose<'a>(
     if devices.len() < needed {
         return false;
     }
-    for index in start..=devices.len() - needed {
-        let id = devices[index];
+    for (index, &id) in devices.iter().enumerate().take(devices.len() - needed + 1).skip(start) {
         if used.insert(id) {
             selected[request].push(id);
             if choose(candidates, selected, used, request, index + 1, remaining) {
@@ -737,7 +736,7 @@ pub(super) fn reconcile_claim(
         return Ok(None);
     };
     let claim = release(api, claim, |entry| {
-        s(entry, "/apiGroup") != ""
+        !s(entry, "/apiGroup").is_empty()
             || entry["resource"] != "pods"
             || api
                 .get_object("", "pods", ns, s(entry, "/name"))

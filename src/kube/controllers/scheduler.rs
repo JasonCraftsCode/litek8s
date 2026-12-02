@@ -358,7 +358,12 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let want_ext = extended_requests(&spec);
     let mut reasons: Vec<String> = Vec::new();
     let owner = controller_uid(&pod);
-    let mut best: Option<((usize, f64, usize), String, Vec<Value>)> = None;
+    struct Placement {
+        score: (usize, f64, usize),
+        node: String,
+        claims: Vec<Value>,
+    }
+    let mut best: Option<Placement> = None;
     let volume_constraints = |node: &Value| {
         let node_name = util::name(node);
         if pinned.as_ref().is_some_and(|p| *p != node_name) {
@@ -424,7 +429,12 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         let load = cpu_cap.map(|cap| (used_cpu + want_cpu) as f64 / cap.max(1) as f64).unwrap_or(0.0);
         let siblings = owner.as_ref().map_or(0, |o| on_node.iter().filter(|p| controller_uid(p).as_ref() == Some(o)).count());
         let score = (siblings, load, on_node.len());
-        let better = best.as_ref().is_none_or(|(b, _, _)| score.0 < b.0 || (score.0 == b.0 && (score.1 < b.1 || (score.1 == b.1 && score.2 < b.2))));
+        let better = best.as_ref().is_none_or(|placement| {
+            let other = placement.score;
+            score.0 < other.0
+                || (score.0 == other.0
+                    && (score.1 < other.1 || (score.1 == other.1 && score.2 < other.2)))
+        });
         if better {
             let plan = match dra_claims.as_ref().map(|claims| claims.on_node(node)).transpose() {
                 Ok(plan) => plan.unwrap_or_default(),
@@ -433,10 +443,10 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                     continue;
                 }
             };
-            best = Some((score, node_name, plan));
+            best = Some(Placement { score, node: node_name, claims: plan });
         }
     }
-    let Some((_, node, dra_plan)) = best else {
+    let Some(Placement { node, claims: dra_plan, .. }) = best else {
         reasons.sort();
         reasons.dedup();
         let message = format!("0/{} nodes are available: {}.", nodes.len(), reasons.join(", "));
