@@ -82,6 +82,11 @@ keys. The identity files include `tls.json`, `sa.key` and
 `join-token`. Use a separate operator identity for etcd member health,
 compaction, snapshots and maintenance. [etcd authentication and authorization](https://etcd.io/docs/v3.6/op-guide/authentication/rbac/)
 
+Use `--encryption-provider-config` to protect selected object values. The
+same policy can be used with offline import, export and rewrite. See
+[API object encryption in external etcd](etcd-encryption.md) for rollout,
+rotation and restore.
+
 ### Offline cutover
 
 1. Quiesce writes, including controllers. Stop the WAL server or follow

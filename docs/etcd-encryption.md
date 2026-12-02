@@ -1,0 +1,150 @@
+# API object encryption in external etcd
+
+Start the etcd-backed API server with `--encryption-provider-config FILE`.
+This uses the [WAL policy's Kubernetes EncryptionConfiguration
+schema](wal-encryption.md), resource selectors and provider order. Use
+`aesgcm` with 16- or 32-byte keys and `identity` to read or write plaintext.
+Use a unique name and fresh key material for each rotation. Protect the
+policy file and keep recoverable copies of the keys separately from all
+etcd snapshots. Follow the same 200,000-encryption rotation cadence as the
+WAL, including all API writes, imports and rewrites under each key.
+
+Each protected value includes its entire JSON object, including data,
+metadata, annotations and managed fields. etcd keys and MVCC metadata
+remain visible. The value uses the Kubernetes AES-GCM envelope and
+authenticates the full etcd key path. litek8s retains its own key layout
+and JSON object encoding. Move data between backends using the documented
+[storage archive procedure](kubernetes-integrations.md#offline-cutover).
+[Upstream AES-GCM transformer](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/apiserver/pkg/storage/value/encrypt/aes/aes.go) ·
+[Upstream etcd key authentication](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go)
+
+## Enable encryption and migrate live values
+
+1. Back up the etcd prefix and local API identity. Prepare a policy
+   with the selected resources, an AES-GCM writer, and a trailing
+   `identity` reader for existing plaintext. With that policy the API
+   can read plaintext and writes encrypted values. Startup verifies
+   every live object before serving. Missing and incorrect keys, invalid
+   ciphertext, or a missing plaintext reader stop startup.
+2. Stop the API server. Run the rewrite with the same five etcd connection
+   options as the API server.
+
+   ```sh
+   litek8s storage rewrite-etcd --data-dir /srv/litek8s/lab \
+     --etcd-endpoints=https://etcd1.example:2379 --etcd-prefix=/clusters/lab \
+     --etcd-ca-file=/etc/litek8s/etcd-ca.pem \
+     --etcd-cert-file=/etc/litek8s/etcd-client.pem --etcd-key-file=/etc/litek8s/etcd-client.key \
+     --encryption-provider-config /etc/litek8s/encryption.yaml
+   ```
+
+   The command acquires the API server's writer lease and verifies the
+   live snapshot before writing. It replaces only values written with
+   a different provider or key, comparing the source revision and
+   writer token in each transaction. If interrupted or fenced, run it
+   again with the original readers. Already migrated values are skipped.
+   Each replacement gets a new etcd resourceVersion and preserves the
+   object's Kubernetes UID and contents. Stop every API process using the
+   prefix for the duration of the rewrite.
+3. Restart with the same policy. Verify readiness and read representative
+   objects. Have watchers relist at the new revision after an expired
+   cursor. Continued and exact lists use the stored etcd revision, so
+   retain readers for versions that are still accessible. After the
+   rewrite, compact etcd through a post-rewrite revision before removing
+   the plaintext reader. Coordinate compaction across every client of
+   the etcd cluster. Older list cursors receive HTTP 410 after compaction.
+
+The rewrite covers current object values. Earlier values can persist in
+etcd history, WALs, snapshots and storage blocks. Follow the etcd
+maintenance procedures for compaction and defragmentation, and retain or
+dispose of older backups under the controls their contents require.
+[etcd maintenance](https://etcd.io/docs/v3.6/op-guide/maintenance/)
+
+## Rotate keys, restore a snapshot, or return to plaintext
+
+To rotate a key, put the new key first and retain every key needed for
+live and historical reads. Run the same quiesced rewrite, restart and
+verify access. Once earlier revisions are compacted, remove the old
+key from the serving policy. Keep any keys required by retained backups.
+
+Restore the snapshot into an isolated etcd cluster using a revision
+bump and `--mark-compacted`. Keep the original etcd prefix because it is
+authenticated by the ciphertext. Copy the backed-up API identity into a
+fresh data directory and supply the policy and keys that read the snapshot.
+The backend marker in the source directory binds it to its original etcd
+cluster ID. Verify readiness, readable objects, and client relists before
+resuming traffic. [Recovery procedure](kubernetes-integrations.md#offline-cutover) ·
+[etcd revision bump](https://etcd.io/docs/v3.6/op-guide/recovery/)
+
+To return to plaintext, move `identity` to the front of each affected
+rule and keep its AES-GCM keys as readers. Run the quiesced rewrite and
+verify current values. Compact earlier revisions before removing the
+encryption flag or starting an older binary.
+
+`storage import-etcd` and `storage export-etcd` accept the same
+`--encryption-provider-config` flag. An encrypted import uses the
+destination's write providers. For a resumed import, keep its original
+archive and all readers for objects already committed. Exported archives
+are plaintext and created with mode `0600`; protect them as you would
+the decrypted data.
+
+## Piece 14c qualification
+
+Run in a disposable, quiet Linux environment with etcd, etcdctl and
+etcdutl **3.6.5**, kubectl **v1.33.13**, Python 3, OpenSSL and jq. Use
+the [fixture](../bench/etcd-encryption-e2e.sh) from the candidate revision
+for all runs. Prepare release binaries with the same toolchain, build
+flags, architecture and PGO setting. Use qualification-owned Cargo target
+directories and fresh fixture state for each invocation. Build each litek8s
+revision with `cargo build --release --locked --bin litek8s` and record its
+binary size and SHA.
+
+| Binary | Revision | Fixture mode |
+| --- | --- | --- |
+| Fixed Spec 12 baseline | `9957e58db63f89eb5461bc0b66014456870ce702` | `plain` |
+| Piece 14a only | `fc3ac990cb49196d4f69b17945b5ede99b07b7c0` | `plain` |
+| Piece 14c candidate | Record the full implementation SHA | `plain`, `encrypted` |
+| Stock kube-apiserver | `v1.33.13` | `upstream` |
+
+```sh
+export ETCD_ENCRYPTION_SAMPLES=1000
+bench/etcd-encryption-e2e.sh plain /absolute/bin/litek8s-fixed
+bench/etcd-encryption-e2e.sh plain /absolute/bin/litek8s-14a
+bench/etcd-encryption-e2e.sh plain /absolute/bin/litek8s-14c
+bench/etcd-encryption-e2e.sh encrypted /absolute/bin/litek8s-14c
+bench/etcd-encryption-e2e.sh upstream /absolute/bin/kube-apiserver-v1.33.13
+```
+
+All modes use the same mTLS etcd version, sample count, API Secret
+workload, ConfigMap control, snapshot restore and HTTPS timing client.
+The candidate verifies writer exclusion, plaintext migration and
+idempotency, old-key reads during rotation, revision-pinned lists across
+restart, watch events and relist on restore, rejection of unreadable
+values, and imports and exports. Stock Kubernetes uses API replacements
+to migrate and the same AES-GCM policies to verify storage and read
+semantics.
+
+For the interruption check, seed enough selected values on a disposable
+prefix to observe a rewrite in progress. Revoke its writer lease after
+the first replacement. Verify the command fails and the remaining values
+keep their original revisions. Rerun with both readers and verify that
+only the remaining stale values are rewritten.
+
+Repeat the litek8s comparisons for at least three paired trials, rotating
+the execution order. Save the fixture's JSON samples, release SHAs and
+tool versions. Report median, spread and absolute delta for write and
+write-to-watch p50/p99 and operations per second by phase. Compare
+candidate plaintext to each plaintext control and candidate AES-GCM to
+candidate plaintext. Record snapshot and rewrite duration and startup
+to readiness with the same object population. Also run the standalone
+WAL and external etcd regression gates.
+
+```sh
+cargo nextest run
+bench/etcd-integration-e2e.sh /absolute/bin/litek8s-14c
+bench/perf-compare.sh --pairs 3 9957e58db63f89eb5461bc0b66014456870ce702
+bench/perf-compare.sh --pairs 3 fc3ac990cb49196d4f69b17945b5ede99b07b7c0
+```
+
+Record the process and full profile resource costs and the remaining
+[Spec 12 gates](specs/12-kubernetes-workflow-coverage.md#validation-and-resource-gates)
+with the candidate's review evidence.

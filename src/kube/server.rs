@@ -492,7 +492,6 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     super::encryption::validate_backend(
         config.encryption_provider_config.as_deref(),
         config.data_dir.as_deref(),
-        config.integrations.storage_backend,
         ha_mode,
     )?;
     config.integrations.validate(config.data_dir.as_deref(), ha_mode)?;
@@ -529,12 +528,15 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             eprintln!("apiserver: got the cluster's certificates and keys from {server}");
         }
     }
-    let store = Arc::new(match (&config.encryption_provider_config, &config.data_dir) {
-        (Some(policy), Some(dir)) => Store::open_encrypted(dir, policy)?,
-        _ => Store::open(if ha_mode || external { None } else { config.data_dir.as_deref() })?,
+    let store = Arc::new(match (ha_mode || external, &config.encryption_provider_config, &config.data_dir) {
+        (true, _, _) => Store::open(None)?,
+        (false, Some(policy), Some(dir)) => Store::open_encrypted(dir, policy)?,
+        (false, _, dir) => Store::open(dir.as_deref())?,
     });
     let etcd = if external {
-        Some(super::etcd::Backend::open(&config.integrations, &store, config.data_dir.as_deref().unwrap()).await?)
+        let encryption = config.encryption_provider_config.as_deref()
+            .map(super::encryption::Encryption::load).transpose()?;
+        Some(super::etcd::Backend::open(&config.integrations, &store, config.data_dir.as_deref().unwrap(), encryption).await?)
     } else {
         None
     };

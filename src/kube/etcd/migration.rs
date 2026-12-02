@@ -16,11 +16,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::integrations::{ServerIntegrations, StorageBackend};
+use crate::kube::encryption::Encryption;
 use crate::kube::store::{
     ObjectKey, Store, parse_wal_line, read_complete_wal_line, resource_version, wal_line,
 };
 
-use super::{Backend, modification, point, put, stamp, value, version, wire};
+use super::{
+    Backend, OpenMode, modification, object_range, point, put, stamp, value, version, wire,
+};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -50,6 +53,8 @@ pub(crate) enum Command {
         input: PathBuf,
         #[arg(long)]
         data_dir: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        encryption_provider_config: Option<PathBuf>,
         #[command(flatten)]
         etcd: ServerIntegrations,
     },
@@ -59,6 +64,17 @@ pub(crate) enum Command {
         output: PathBuf,
         #[arg(long)]
         data_dir: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        encryption_provider_config: Option<PathBuf>,
+        #[command(flatten)]
+        etcd: ServerIntegrations,
+    },
+    /// Rewrite live etcd values with the current encryption providers while the API server is stopped.
+    RewriteEtcd {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        encryption_provider_config: PathBuf,
         #[command(flatten)]
         etcd: ServerIntegrations,
     },
@@ -88,11 +104,18 @@ impl Command {
             Self::ImportEtcd {
                 input,
                 data_dir,
+                encryption_provider_config,
                 mut etcd,
             } => {
                 let archive = Archive::read(&input)?;
                 etcd.storage_backend = StorageBackend::Etcd;
-                let (store, backend) = offline(&etcd, &data_dir, true).await?;
+                let (store, backend) = offline(
+                    &etcd,
+                    &data_dir,
+                    encryption_provider_config.as_deref(),
+                    OpenMode::Import,
+                )
+                .await?;
                 let result = import_etcd(&archive, &store, &backend).await;
                 backend.revoke().await;
                 result?;
@@ -101,15 +124,39 @@ impl Command {
             Self::ExportEtcd {
                 output,
                 data_dir,
+                encryption_provider_config,
                 mut etcd,
             } => {
                 etcd.storage_backend = StorageBackend::Etcd;
-                let (store, backend) = offline(&etcd, &data_dir, false).await?;
+                let (store, backend) = offline(
+                    &etcd,
+                    &data_dir,
+                    encryption_provider_config.as_deref(),
+                    OpenMode::Offline,
+                )
+                .await?;
                 let archive = from_store(&store);
                 backend.revoke().await;
                 let archive = archive?;
                 archive.export(&output)?;
                 println!("exported {} objects", archive.objects.len());
+            }
+            Self::RewriteEtcd {
+                data_dir,
+                encryption_provider_config,
+                mut etcd,
+            } => {
+                etcd.storage_backend = StorageBackend::Etcd;
+                let (_store, backend) = offline(
+                    &etcd,
+                    &data_dir,
+                    Some(&encryption_provider_config),
+                    OpenMode::Offline,
+                )
+                .await?;
+                let result = rewrite_etcd(&backend).await;
+                backend.revoke().await;
+                println!("rewrote {} objects in etcd", result?);
             }
         }
         Ok(())
@@ -315,12 +362,14 @@ fn import_wal(archive: &Archive, dir: &Path) -> Result<()> {
 async fn offline(
     config: &ServerIntegrations,
     dir: &Path,
-    import: bool,
+    policy: Option<&Path>,
+    mode: OpenMode,
 ) -> Result<(Arc<Store>, Arc<Backend>)> {
     config.validate(Some(dir), super::super::ha::is_member(dir))?;
     super::validate_data_dir(Some(dir), config)?;
+    let encryption = policy.map(Encryption::load).transpose()?;
     let store = Arc::new(Store::open(None)?);
-    let backend = Backend::open_inner(config, &store, dir, import).await?;
+    let backend = Backend::open_inner(config, &store, dir, encryption, mode).await?;
     Ok((store, backend))
 }
 
@@ -375,18 +424,22 @@ async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend) -> Res
         if store.get(key).is_some() {
             continue;
         }
-        let key = keys.object(key);
+        let path = keys.object(key);
+        let bytes = backend.object_value(key, &path, &serde_json::to_vec(object)?)?;
         let response = backend
             .client
-            .txn(
-                vec![fence(), version(&key, 0)],
-                vec![put(&key, serde_json::to_vec(object)?, 0)],
-            )
+            .txn(vec![fence(), version(&path, 0)], vec![put(&path, bytes, 0)])
             .await?;
         backend.revision(response.header)?;
         ensure!(response.succeeded, "etcd import write conflicted");
     }
-    backend.barrier(None).await?;
+    if backend.encryption.is_some() {
+        // A resumed import may already contain values written with another
+        // allowed reader. Finalize only after applying the current writers.
+        rewrite_etcd(backend).await?;
+    } else {
+        backend.barrier(None).await?;
+    }
     archive.compare(&from_store(store)?, false)?;
     let marker = backend
         .client
@@ -410,6 +463,48 @@ async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend) -> Res
     backend.revision(done.header)?;
     ensure!(done.succeeded, "etcd import finalization conflicted");
     Ok(())
+}
+
+async fn rewrite_etcd(backend: &Backend) -> Result<usize> {
+    // Opening the backend verified the entire live snapshot before the
+    // first rewrite. Page a pinned revision and compare each source revision
+    // plus the same writer token before replacing a value.
+    let revision = backend.writer_revision().await?;
+    let mut request = object_range(backend.keys.objects.clone(), revision);
+    let mut rewritten = 0;
+    loop {
+        let (page, more) = backend.object_page(&mut request).await?;
+        for kv in page {
+            let key = backend.keys.object_key(&kv.key)?;
+            let (json, current) =
+                Encryption::open_etcd(backend.encryption.as_ref(), &key, &kv.key, &kv.value)?;
+            if current {
+                continue;
+            }
+            let bytes = backend.object_value(&key, &kv.key, &json)?;
+            let result = backend
+                .client
+                .txn(
+                    vec![
+                        value(&backend.keys.writer, backend.token.clone()),
+                        modification(&kv.key, kv.mod_revision),
+                    ],
+                    vec![put(&kv.key, bytes, 0)],
+                )
+                .await?;
+            backend.revision(result.header)?;
+            ensure!(
+                result.succeeded,
+                "etcd rewrite lost its writer lease or the object changed; rerun the rewrite"
+            );
+            rewritten += 1;
+        }
+        if !more {
+            break;
+        }
+    }
+    backend.barrier(None).await?;
+    Ok(rewritten)
 }
 
 fn write_new(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {

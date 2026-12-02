@@ -18,6 +18,7 @@ use tokio::sync::Notify;
 
 use crate::integrations::{ServerIntegrations, StorageBackend};
 
+use super::encryption::Encryption;
 use super::grpc::{GrpcClient, GrpcStatus};
 use super::store::{Mutation, MutationKind, ObjectKey, Replicator, Store, StoreError};
 
@@ -198,6 +199,7 @@ pub(crate) struct Backend {
     me: Weak<Backend>,
     client: Client,
     keys: Keys,
+    encryption: Option<Encryption>,
     cluster_id: u64,
     revision_base: u64,
     token: Vec<u8>,
@@ -211,20 +213,29 @@ pub(crate) struct Backend {
     runtime: tokio::runtime::Handle,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    Live,
+    Import,
+    Offline,
+}
+
 impl Backend {
-    pub async fn open(
+    pub(super) async fn open(
         config: &ServerIntegrations,
         store: &Arc<Store>,
         dir: &Path,
+        encryption: Option<Encryption>,
     ) -> Result<Arc<Self>> {
-        Self::open_inner(config, store, dir, false).await
+        Self::open_inner(config, store, dir, encryption, OpenMode::Live).await
     }
 
     async fn open_inner(
         config: &ServerIntegrations,
         store: &Arc<Store>,
         dir: &Path,
-        import: bool,
+        encryption: Option<Encryption>,
+        mode: OpenMode,
     ) -> Result<Arc<Self>> {
         let client = Client::new(config)?;
         let prefix = config
@@ -250,6 +261,7 @@ impl Backend {
             me: Weak::new(),
             client,
             keys,
+            encryption,
             cluster_id,
             revision_base: 0,
             token: uuid().into_bytes(),
@@ -263,36 +275,59 @@ impl Backend {
             runtime: tokio::runtime::Handle::current(),
         };
         backend.acquire().await?;
-        let result = async {
+        let prepare = async {
             // An offline importer can set the revision base and finish
             // between the initial connection and writer acquisition.
-            let base = backend.client.range(point(&backend.keys.revision_base)).await?;
+            let base = backend
+                .client
+                .range(point(&backend.keys.revision_base))
+                .await?;
             backend.revision(base.header)?;
             if let Some(kv) = base.kvs.first() {
                 backend.revision_base = std::str::from_utf8(&kv.value)?
                     .parse::<u64>()
                     .context("invalid etcd revision base")?;
             }
-            if !import {
+            if mode != OpenMode::Import {
                 let importing = backend.client.range(point(&backend.keys.importing)).await?;
                 backend.revision(importing.header)?;
-                ensure!(importing.kvs.is_empty(), "etcd import is incomplete; finish the offline import before starting the API server");
+                ensure!(
+                    importing.kvs.is_empty(),
+                    "etcd import is incomplete; finish the offline import before starting the API server"
+                );
             }
-            backend.snapshot().await?;
-            let mut stream = backend.open_watch().await?;
-            backend.confirm_watch(&mut stream).await?;
+            // Reading and authenticating a large prefix can outlast the
+            // initial lease. Renew it during startup without reacquiring.
+            let initialize_view = async {
+                backend.snapshot().await?;
+                let mut stream = backend.open_watch().await?;
+                backend.confirm_watch(&mut stream).await?;
+                backend.writer_revision().await?;
+                Ok::<_, anyhow::Error>(stream)
+            };
+            let stream = tokio::select! {
+                result = initialize_view => result?,
+                error = backend.startup_lease_error() => return Err(error),
+            };
             std::fs::create_dir_all(dir)?;
             if !marker_path.exists() {
                 use std::io::Write;
-                let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&marker_path)?;
+                let mut file = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&marker_path)?;
                 file.write_all(marker.as_bytes())?;
                 file.sync_all()?;
             } else {
-                ensure!(std::fs::read_to_string(&marker_path)? == marker, "the data directory belongs to a different etcd cluster or prefix");
+                ensure!(
+                    std::fs::read_to_string(&marker_path)? == marker,
+                    "the data directory belongs to a different etcd cluster or prefix"
+                );
             }
             backend.watch_ready.store(true, Ordering::Release);
             Ok::<_, anyhow::Error>(stream)
-        }.await;
+        };
+        let result = prepare.await;
         let stream = match result {
             Ok(stream) => stream,
             Err(error) => {
@@ -305,9 +340,24 @@ impl Backend {
             ..backend
         });
         store.set_replicator(backend.clone());
-        tokio::spawn(maintain_lease(Arc::downgrade(&backend)));
+        tokio::spawn(maintain_lease(
+            Arc::downgrade(&backend),
+            mode == OpenMode::Live,
+        ));
         tokio::spawn(watch(Arc::downgrade(&backend), stream));
         Ok(backend)
+    }
+
+    async fn startup_lease_error(&self) -> anyhow::Error {
+        let id = self.lease.load(Ordering::Acquire);
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            match self.client.keep_alive(id).await {
+                Ok(ttl) if ttl > 0 => {}
+                Ok(_) => return anyhow::anyhow!("etcd writer lease expired during startup"),
+                Err(error) => return error.context("renew etcd writer lease during startup"),
+            }
+        }
     }
 
     async fn acquire(&self) -> Result<()> {
@@ -377,17 +427,21 @@ impl Backend {
             .try_into()?)
     }
 
+    async fn writer_revision(&self) -> Result<i64> {
+        let result = self.client.range(point(&self.keys.writer)).await?;
+        ensure!(
+            result.kvs.first().is_some_and(|kv| kv.value == self.token),
+            "this API server has lost its etcd writer lease"
+        );
+        self.revision(result.header)
+    }
+
     pub async fn barrier(&self, minimum: Option<u64>) -> Result<()> {
         ensure!(
             self.ready(),
             "external etcd is unavailable or its read view is catching up"
         );
-        let result = self.client.range(point(&self.keys.writer)).await?;
-        let rv = self.kubernetes_rv(self.revision(result.header)?)?;
-        ensure!(
-            result.kvs.first().is_some_and(|kv| kv.value == self.token),
-            "this API server has lost its etcd writer lease"
-        );
+        let rv = self.kubernetes_rv(self.writer_revision().await?)?;
         let store = self.store.upgrade().context("etcd read view is closed")?;
         let target = rv.max(minimum.unwrap_or(0));
         if store.current_rv() < target {
@@ -448,44 +502,57 @@ impl Backend {
         revision: i64,
     ) -> Result<(Vec<(ObjectKey, Value)>, u64)> {
         let mut objects = Vec::new();
-        let mut request = wire::Range {
-            range_end: prefix_end(&prefix),
-            key: prefix,
-            revision,
-            limit: 256,
-            sort_order: 1,
-        };
+        let mut request = object_range(prefix, revision);
         loop {
-            let response = match self.client.range(request.clone()).await {
-                Ok(response) => response,
-                Err(error) if request.limit > 1 && range_too_large(&error) => {
-                    request.limit /= 2;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let revision = self.revision(response.header)?;
-            if request.revision == 0 {
-                request.revision = revision;
-            }
-            for kv in &response.kvs {
+            let (page, more) = self.object_page(&mut request).await?;
+            for kv in page {
                 let key = self.keys.object_key(&kv.key)?;
-                let mut object: Value = serde_json::from_slice(&kv.value)?;
+                let mut object = self.decode_object(&key, &kv)?;
                 stamp(&mut object, self.kubernetes_rv(kv.mod_revision)?)?;
                 objects.push((key, object));
             }
-            if !response.more {
+            if !more {
                 break;
             }
-            request.key = response
-                .kvs
-                .last()
-                .context("empty etcd snapshot page with more results")?
-                .key
-                .clone();
-            request.key.push(0);
         }
         Ok((objects, self.kubernetes_rv(request.revision)?))
+    }
+
+    async fn object_page(&self, request: &mut wire::Range) -> Result<(Vec<wire::KeyValue>, bool)> {
+        let response = loop {
+            match self.client.range(request.clone()).await {
+                Ok(response) => break response,
+                Err(error) if request.limit > 1 && range_too_large(&error) => request.limit /= 2,
+                Err(error) => return Err(error),
+            }
+        };
+        let revision = self.revision(response.header)?;
+        if request.revision == 0 {
+            request.revision = revision;
+        }
+        if response.more {
+            let last = response
+                .kvs
+                .last()
+                .context("empty etcd snapshot page with more results")?;
+            request.key.clone_from(&last.key);
+            request.key.push(0);
+        }
+        Ok((response.kvs, response.more))
+    }
+
+    fn decode_object(&self, key: &ObjectKey, kv: &wire::KeyValue) -> Result<Value> {
+        let (bytes, _) = Encryption::open_etcd(self.encryption.as_ref(), key, &kv.key, &kv.value)?;
+        serde_json::from_slice(&bytes).context("invalid etcd object JSON")
+    }
+
+    fn object_value(&self, key: &ObjectKey, path: &[u8], json: &[u8]) -> Result<Vec<u8>> {
+        if let Some(config) = &self.encryption
+            && let Some(sealed) = config.seal_etcd(key, path, json)?
+        {
+            return Ok(sealed);
+        }
+        Ok(json.to_vec())
     }
 
     async fn open_watch(&self) -> Result<super::grpc::GrpcStream> {
@@ -549,9 +616,12 @@ impl Backend {
                 let raw = mutation
                     .object
                     .ok_or_else(|| StoreError::Unavailable("missing object".into()))?;
+                let bytes = self
+                    .object_value(&mutation.key, &key, raw.get().as_bytes())
+                    .map_err(unavailable)?;
                 (
                     version(&key, 0),
-                    put(&key, raw.get().as_bytes().to_vec(), 0),
+                    put(&key, bytes, 0),
                     serde_json::from_str(raw.get()).map_err(|e| unavailable(e.into()))?,
                 )
             }
@@ -566,9 +636,12 @@ impl Backend {
                     let raw = mutation
                         .object
                         .ok_or_else(|| StoreError::Unavailable("missing object".into()))?;
+                    let bytes = self
+                        .object_value(&mutation.key, &key, raw.get().as_bytes())
+                        .map_err(unavailable)?;
                     (
                         precondition,
-                        put(&key, raw.get().as_bytes().to_vec(), 0),
+                        put(&key, bytes, 0),
                         serde_json::from_str(raw.get()).map_err(|e| unavailable(e.into()))?,
                     )
                 } else {
@@ -679,7 +752,7 @@ impl Replicator for Backend {
     }
 }
 
-async fn maintain_lease(backend: Weak<Backend>) {
+async fn maintain_lease(backend: Weak<Backend>, reacquire: bool) {
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
         let Some(backend) = backend.upgrade() else {
@@ -693,6 +766,9 @@ async fn maintain_lease(backend: Weak<Backend>) {
             Ok(ttl) if ttl > 0 => backend.owns_lease.store(true, Ordering::Release),
             Ok(_) => {
                 backend.owns_lease.store(false, Ordering::Release);
+                if !reacquire {
+                    return;
+                }
                 let _lock = backend.write_lock.lock().await;
                 if let Err(error) = backend.acquire().await {
                     eprintln!("apiserver: etcd writer lease unavailable: {error:#}");
@@ -807,7 +883,7 @@ fn apply_watch(backend: &Backend, response: wire::WatchResponse) -> Result<bool>
         let kv = event.kv.context("etcd watch event has no object key")?;
         let key = backend.keys.object_key(&kv.key)?;
         let object = match event.kind {
-            0 => Some(serde_json::from_slice(&kv.value)?),
+            0 => Some(backend.decode_object(&key, &kv)?),
             1 => None,
             _ => bail!("unrecognized etcd watch event"),
         };
@@ -867,6 +943,16 @@ fn point(key: &[u8]) -> wire::Range {
     wire::Range {
         key: key.to_vec(),
         ..Default::default()
+    }
+}
+
+fn object_range(prefix: Vec<u8>, revision: i64) -> wire::Range {
+    wire::Range {
+        range_end: prefix_end(&prefix),
+        key: prefix,
+        revision,
+        limit: 256,
+        sort_order: 1,
     }
 }
 

@@ -33,7 +33,7 @@ Kubernetes:
   uninstall      Stop and remove the litek8s systemd service and its pods
   cluster        Clusters of machines over SSH from a cluster file (apply, status, delete)
   volume         Move a local volume to another node (its pods stopped, the data copied over SSH)
-  storage        Export and import cluster objects for offline storage migration
+  storage        Export, import, and rewrite cluster objects for offline storage migration
 
 Observability (built into the API server):
   logs           Search and follow pod logs, including containers that are gone
@@ -429,7 +429,7 @@ enum Command {
         listen: std::net::SocketAddr,
         #[arg(long, help = "Directory for the object log; omit to keep objects in memory only")]
         data_dir: Option<PathBuf>,
-        #[arg(long, value_name = "FILE", help = "Kubernetes EncryptionConfiguration for standalone WAL objects; read at startup")]
+        #[arg(long, value_name = "FILE", help = "Kubernetes EncryptionConfiguration for WAL or external etcd objects; read at startup")]
         encryption_provider_config: Option<PathBuf>,
         #[arg(long, help = "Write a kubeconfig that points at this server to this path")]
         kubeconfig: Option<PathBuf>,
@@ -654,7 +654,7 @@ enum Command {
         #[command(subcommand)]
         command: ServerCommand,
     },
-    #[command(about = "Export and import cluster objects for offline storage migration", help_template = HELP_TEMPLATE)]
+    #[command(about = "Export, import, and rewrite cluster objects for offline storage migration", help_template = HELP_TEMPLATE)]
     Storage {
         #[command(subcommand)]
         command: crate::kube::etcd::migration::Command,
@@ -767,7 +767,6 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
             crate::kube::encryption::validate_backend(
                 encryption_provider_config.as_deref(),
                 data_dir.as_deref(),
-                integrations.storage_backend,
                 cluster_init || server.is_some(),
             )?;
             integrations.validate(data_dir.as_deref(), cluster_init || server.is_some())?;
@@ -914,7 +913,6 @@ pub async fn run() -> Result<()> {
             crate::kube::encryption::validate_backend(
                 encryption_provider_config.as_deref(),
                 data_dir.as_deref(),
-                integrations.storage_backend,
                 cluster_init || server.is_some(),
             )?;
             integrations.validate(data_dir.as_deref(), cluster_init || server.is_some())?;
