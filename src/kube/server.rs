@@ -2696,7 +2696,7 @@ impl ApiState {
         let ct = req.content_type.split(';').next().unwrap_or_default().trim();
         let is_apply = ct == "application/apply-patch+yaml" || ct == "application/apply-patch+cbor";
         let invalid_patch = |e| ApiError::bad_request(format!("invalid patch: {e}"));
-        let (json_patch, body): (_, Value) = if ct == "application/json-patch+json" {
+        let (json_patch, mut body): (_, Value) = if ct == "application/json-patch+json" {
             (Some(JsonPatch::decode(&req.body, rt, sub).map_err(invalid_patch)?), Value::Null)
         } else if is_apply || ct.contains("yaml") {
             (None, serde_yaml::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?)
@@ -2711,6 +2711,7 @@ impl ApiState {
             (None, serde_json::from_slice(&bytes).map_err(invalid_patch)?)
         };
         if is_apply {
+            quantity_json::normalize_resource(rt, sub, &mut body);
             self.strict_fields(rt, req, &body, true)?;
         }
         let key = key_for(rt, ns, name);
@@ -2724,7 +2725,6 @@ impl ApiState {
                 if is_apply && sub.is_none() {
                     // Server-side apply creates missing objects.
                     let (mut obj, entries) = self.apply_config(rt, None, &body, req, sub)?;
-                    quantity_json::normalize_resource(rt, sub, &mut obj);
                     if name_of(&obj).is_empty() {
                         obj["metadata"]["name"] = json!(name);
                     }
@@ -2757,7 +2757,10 @@ impl ApiState {
                 return Err(ApiError::from_store(StoreError::NotFound, rt, name));
             };
             let stored_rv = resource_version(&old);
-            let old = self.served_as(rt, vec![old]).await?.remove(0);
+            let mut old = self.served_as(rt, vec![old]).await?.remove(0);
+            if is_apply {
+                quantity_json::normalize_resource(rt, sub, &mut old);
+            }
             let mut target = old.clone();
             let mut applied: Option<Vec<super::managed::Entry>> = None;
             match ct {
@@ -2787,7 +2790,7 @@ impl ApiState {
                     ));
                 }
             }
-            if json_patch.is_none() {
+            if !is_apply && json_patch.is_none() {
                 quantity_json::normalize_resource(rt, sub, &mut target);
             }
             let incoming = target.pointer("/metadata/managedFields").cloned().filter(|m| Some(m) != old.pointer("/metadata/managedFields"));

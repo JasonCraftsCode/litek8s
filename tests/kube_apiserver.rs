@@ -1221,6 +1221,15 @@ async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
             assert_eq!(object.pointer(quantity_path).and_then(Value::as_str), Some(expected), "{object}");
         }
 
+        let (_, earlier) = get(&addr, &path).await?;
+        let other_manager = format!("{path}?fieldManager=second");
+        let (code, unchanged) = call(
+            &addr, "PATCH", &other_manager, "application/apply-patch+yaml", &body.replace("QUANTITY", token),
+        ).await?;
+        assert_eq!(code, 200, "{unchanged}");
+        assert_eq!(unchanged.pointer(quantity_path).and_then(Value::as_str), Some("1m"), "{unchanged}");
+        assert_eq!(unchanged["metadata"]["generation"], earlier["metadata"]["generation"]);
+
         for (index, marker) in ["", "---\n"].into_iter().enumerate() {
             let name = format!("yaml-precision-{index}");
             let payload = body.replace("precise", &name).replace("QUANTITY", token);
