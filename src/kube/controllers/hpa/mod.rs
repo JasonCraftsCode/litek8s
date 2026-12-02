@@ -29,33 +29,6 @@ const INTERVAL: Duration = Duration::from_secs(15);
 const AGGREGATE_POLL: Duration = Duration::from_millis(250);
 const MAX_AGGREGATE_REQUESTS: usize = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Target<'a> {
-    plural: &'static str,
-    name: &'a str,
-}
-
-impl<'a> Target<'a> {
-    fn from_hpa(hpa: &'a Value) -> Option<Self> {
-        let reference = &hpa["spec"]["scaleTargetRef"];
-        // Kubernetes resolves HPA targets by group and kind, even when the
-        // reference uses a version the API server no longer serves.
-        let (group, version) = reference["apiVersion"].as_str()?.split_once('/')?;
-        if group != "apps" || version.contains('/') {
-            return None;
-        }
-        let plural = match reference["kind"].as_str()? {
-            "Deployment" => "deployments",
-            "StatefulSet" => "statefulsets",
-            _ => return None,
-        };
-        Some(Self {
-            plural,
-            name: reference["name"].as_str()?,
-        })
-    }
-}
-
 struct Request {
     version: Value,
     task: JoinHandle<()>,
@@ -143,7 +116,7 @@ impl Controller {
         None
     }
 
-    pub(crate) fn reconcile(
+    pub(crate) async fn reconcile(
         &mut self,
         api: &Arc<ApiState>,
         namespace: &str,
@@ -158,27 +131,40 @@ impl Controller {
         };
         let hpa = api::canonical(hpa);
         let mut status = Status::new(&hpa);
-        let Some(target) = Target::from_hpa(&hpa) else {
+        let reference = &hpa["spec"]["scaleTargetRef"];
+        let target_name = reference["name"].as_str().unwrap_or_default();
+        let Some(resource) = api.hpa_scale_resource(reference) else {
             self.forget(namespace, name);
             return status.failed_target(
                 api,
                 &hpa,
                 "FailedGetScale",
-                "supported targets are Deployments and StatefulSets in the apps group",
+                "discovery has no eligible namespaced /scale endpoint for this target",
             );
         };
-        let Some(workload) = api
-            .get_object("apps", target.plural, namespace, target.name)
-            .filter(|o| !util::is_deleting(o))
-        else {
-            self.forget(namespace, name);
-            return status.failed_target(
-                api,
-                &hpa,
-                "FailedGetScale",
-                "the scale target is missing or being deleted",
-            );
+        let snapshot = match api
+            .load_scale(&resource, Some(namespace), target_name)
+            .await
+        {
+            Ok(snapshot) if !snapshot.is_deleting() => snapshot,
+            result => {
+                self.forget(namespace, name);
+                let message = match result {
+                    Err(error) => error.to_string(),
+                    Ok(_) => "the scale target is being deleted".into(),
+                };
+                return status.failed_target(api, &hpa, "FailedGetScale", &message);
+            }
         };
+        let scale = match snapshot.view() {
+            Ok(scale) => scale,
+            Err(error) => {
+                self.forget(namespace, name);
+                return status.failed_target(api, &hpa, "FailedGetScale", &error.to_string());
+            }
+        };
+        let current = util::i(scale, "/spec/replicas").unwrap_or(0);
+        status.current = current;
         // One HPA may write any given scale. Select the earliest HPA
         // deterministically on every leader.
         let order = |hpa: &Value| {
@@ -195,12 +181,16 @@ impl Controller {
             .iter()
             .any(|candidate| {
                 !util::is_deleting(candidate)
-                    && Target::from_hpa(candidate) == Some(target)
                     && order(candidate) < ours
+                    && candidate["spec"]["scaleTargetRef"]["name"] == target_name
+                    && api
+                        .hpa_scale_resource(&candidate["spec"]["scaleTargetRef"])
+                        .is_some_and(|other| {
+                            other.group == resource.group && other.plural == resource.plural
+                        })
             });
         if duplicate {
             self.forget(namespace, name);
-            status.current = util::i(&workload, "/spec/replicas").unwrap_or(1);
             return status.failed_target(
                 api,
                 &hpa,
@@ -208,21 +198,8 @@ impl Controller {
                 "another HorizontalPodAutoscaler already controls this target",
             );
         }
-        let Some(selector) = LabelSelector::from_object(workload.pointer("/spec/selector"))
-            .filter(|s| !s.is_empty())
-        else {
-            self.forget(namespace, name);
-            return status.failed_target(
-                api,
-                &hpa,
-                "InvalidSelector",
-                "the target needs a nonempty Pod selector",
-            );
-        };
-        let current = util::i(&workload, "/spec/replicas").unwrap_or(1);
         let min = util::i(&hpa, "/spec/minReplicas").unwrap_or(1);
         let max = util::i(&hpa, "/spec/maxReplicas").unwrap_or(0);
-        status.current = current;
         status.condition(
             "AbleToScale",
             "True",
@@ -258,7 +235,7 @@ impl Controller {
         let now = tsdb::now_ms();
         let key = (namespace.into(), name.into());
         let uid = util::s(&hpa, "/metadata/uid");
-        let target_uid = util::s(&workload, "/metadata/uid");
+        let target_uid = util::s(scale, "/metadata/uid");
         if self
             .history
             .get(&key)
@@ -266,6 +243,12 @@ impl Controller {
         {
             self.forget(namespace, name);
         }
+        self.history.entry(key.clone()).or_insert_with(|| Entry {
+            uid: uid.into(),
+            target_uid: target_uid.into(),
+            history: History::start(&hpa, now, current),
+            sampled_at: None,
+        });
         let update = current.clamp(min, max);
         let (desired, reason) = if update != current {
             // Explicit replica bounds take precedence over metric decisions.
@@ -285,6 +268,26 @@ impl Controller {
                 },
             )
         } else {
+            let Some(selector) = LabelSelector::parse(util::s(scale, "/status/selector"))
+                .ok()
+                .filter(|selector| !selector.is_empty())
+            else {
+                self.forget(namespace, name);
+                status.warning(
+                    api,
+                    &hpa,
+                    "ScalingActive",
+                    "InvalidSelector",
+                    "the target scale needs a valid, nonempty Pod selector",
+                );
+                status.condition(
+                    "ScalingLimited",
+                    "False",
+                    "DesiredWithinRange",
+                    "replicas are unchanged",
+                );
+                return status.write(api, &hpa, current);
+            };
             if let Some(previous) = self.history.get(&key).and_then(|entry| entry.sampled_at) {
                 let remaining = INTERVAL.saturating_sub(previous.elapsed());
                 if !remaining.is_zero() {
@@ -294,12 +297,7 @@ impl Controller {
             let Some(samples) = self.samples(api, namespace, name) else {
                 return Ok(Some(AGGREGATE_POLL));
             };
-            let entry = self.history.entry(key.clone()).or_insert_with(|| Entry {
-                uid: uid.into(),
-                target_uid: target_uid.into(),
-                history: History::start(&hpa, now, current),
-                sampled_at: None,
-            });
+            let entry = self.history.get_mut(&key).unwrap();
             entry.sampled_at = Some(Instant::now());
             let desired = match samples {
                 Ok(samples) => status.metrics(api, namespace, &hpa, &selector, &samples, now),
@@ -359,22 +357,14 @@ impl Controller {
             },
         );
         if desired != current {
-            let live = api.get_object(GROUP, PLURAL, namespace, name);
-            if live.as_ref().and_then(crate::kube::store::resource_version)
-                != crate::kube::store::resource_version(&hpa)
+            match api
+                .update_hpa_scale(&resource, &snapshot, &hpa, desired)
+                .await
             {
-                return Ok(Some(Duration::ZERO));
-            }
-            match api.update_hpa_scale(target.plural, &workload, desired) {
                 Ok(()) => {
                     self.history
-                        .entry(key)
-                        .or_insert_with(|| Entry {
-                            uid: uid.into(),
-                            target_uid: target_uid.into(),
-                            history: History::start(&hpa, now, current),
-                            sampled_at: None,
-                        })
+                        .get_mut(&key)
+                        .unwrap()
                         .history
                         .record_scale(now, desired - current);
                     status.last_scale_time = Some(json!(util::rfc3339(util::now())));
@@ -394,7 +384,11 @@ impl Controller {
                         "the target scale was updated",
                     );
                 }
-                Err(error) if error.is_conflict() => return Err(error),
+                Err(error) if error.is_conflict() => {
+                    self.history.get_mut(&key).unwrap().sampled_at = None;
+                    return Err(error);
+                }
+
                 Err(error) => {
                     status.warning(
                         api,
@@ -542,9 +536,10 @@ mod tests {
     use crate::obs::server::{Obs, ObsConfig};
 
     #[test]
-    fn target_reference_resolves_removed_apps_versions() {
+    fn target_reference_resolves_removed_apps_versions() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
         for (version, expected) in [
-            ("", None),
+            ("", Some("deployments")),
             ("v1", None),
             ("apps/v1", Some("deployments")),
             ("apps/v1beta2", Some("deployments")),
@@ -556,8 +551,14 @@ mod tests {
                 "kind": "Deployment",
                 "name": "web"
             }}});
-            assert_eq!(Target::from_hpa(&hpa).map(|target| target.plural), expected);
+            assert_eq!(
+                api.hpa_scale_resource(&hpa["spec"]["scaleTargetRef"])
+                    .as_ref()
+                    .map(|target| target.plural.as_str()),
+                expected
+            );
         }
+        Ok(())
     }
 
     #[tokio::test]
@@ -607,7 +608,7 @@ mod tests {
 
         let mut controller = Controller::default();
         assert_eq!(
-            controller.reconcile(&api, "default", "web")?,
+            controller.reconcile(&api, "default", "web").await?,
             Some(INTERVAL)
         );
         let scaled = api
@@ -633,10 +634,12 @@ mod tests {
             126
         );
 
+        let resource = api.resource("apps", "deployments").unwrap();
+        let snapshot = api.load_scale(&resource, Some("default"), "web").await?;
         let mut rollout = scaled.clone();
         rollout["spec"]["template"]["spec"]["containers"][0]["image"] = json!("nginx:1.27-alpine");
         api.update_object("apps", "deployments", rollout)?;
-        let stale = api.update_hpa_scale("deployments", &scaled, 2);
+        let stale = api.update_hpa_scale(&resource, &snapshot, &hpa, 2).await;
         assert!(stale.is_err_and(|e| e.is_conflict()));
         let current = api
             .get_object("apps", "deployments", "default", "web")
@@ -647,12 +650,134 @@ mod tests {
         );
         drop(controller);
         let mut after_restart = Controller::default();
-        after_restart.reconcile(&api, "default", "web")?;
+        after_restart.reconcile(&api, "default", "web").await?;
         assert_eq!(
             api.get_object("apps", "deployments", "default", "web")
                 .unwrap()["spec"]["replicas"],
             3
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hpa_scales_a_discovered_custom_target_and_discards_replaced_targets()
+    -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let obs = Arc::new(Obs::open(ObsConfig {
+            interval: Duration::from_secs(1),
+            ..Default::default()
+        })?);
+        api.obs.set(obs.clone()).ok().unwrap();
+        const CUSTOM_GROUP: &str = "tests.example";
+        const CUSTOM_PLURAL: &str = "workers";
+        api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, json!({
+            "metadata": {"name": "workers.tests.example"},
+            "spec": {"group": CUSTOM_GROUP, "scope": "Namespaced",
+                "names": {"kind": "WorkerPool", "plural": CUSTOM_PLURAL},
+                "versions": [{"name": "v1", "served": true, "storage": true,
+                    "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}},
+                    "subresources": {"status": {}, "scale": {
+                        "specReplicasPath": ".spec.capacity.wanted",
+                        "statusReplicasPath": ".status.capacity.ready",
+                        "labelSelectorPath": ".status.workloadSelector"
+                    }}
+                }]
+            }
+        }))?;
+        let create_target = || -> anyhow::Result<Value> {
+            Ok(api.create_object(CUSTOM_GROUP, CUSTOM_PLURAL, Some("default"), json!({
+                "metadata": {"name": "web"},
+                "spec": {"capacity": {"wanted": 1}, "replicas": 4, "selector": {"matchLabels": {"role": "noise"}}}
+            }))?)
+        };
+        let mut target = create_target()?;
+        target["status"] =
+            json!({"capacity": {"ready": 1}, "workloadSelector": "role in (selected),!disabled"});
+        api.update_status(CUSTOM_GROUP, CUSTOM_PLURAL, target)?;
+        let hpa = api.create_object(GROUP, PLURAL, Some("default"), json!({
+            "metadata": {"name": "web"},
+            "spec": {"scaleTargetRef": {"apiVersion": "tests.example/v1beta1", "kind": "WorkerPool", "name": "web"},
+                "maxReplicas": 3, "metrics": [{"type": "Resource", "resource": {
+                    "name": "memory", "target": {"type": "Utilization", "averageUtilization": 50}
+                }}]
+            }
+        }))?;
+        let earlier = util::rfc3339(util::now() - chrono::Duration::seconds(30));
+        for (role, requests) in [
+            ("selected", json!({"memory": "16Mi"})),
+            ("noise", json!({})),
+        ] {
+            let mut pod = api.create_object("", "pods", Some("default"), json!({
+                "metadata": {"name": role, "labels": {"role": role}},
+                "spec": {"containers": [{"name": "app", "image": "nginx", "resources": {"requests": requests}}]}
+            }))?;
+            pod["metadata"]["creationTimestamp"] = json!(earlier);
+            pod["status"] = json!({"phase": "Running"});
+            api.store()
+                .update(ObjectKey::new("", "pods", "default", role), pod, None)
+                .expect("set the test Pod's creation timestamp");
+            let labels = |metric: &str| {
+                [
+                    ("__name__", metric),
+                    ("namespace", "default"),
+                    ("pod", role),
+                    ("container", "app"),
+                ]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .to_vec()
+            };
+            let now = tsdb::now_ms();
+            for at in [now - 1000, now] {
+                obs.db.append(
+                    role,
+                    at,
+                    vec![
+                        (labels("container_cpu_usage_seconds_total"), 1.0),
+                        (
+                            labels("container_memory_working_set_bytes"),
+                            16.0 * 1024.0 * 1024.0,
+                        ),
+                    ],
+                )?;
+            }
+        }
+
+        let mut controller = Controller::default();
+        controller.reconcile(&api, "default", "web").await?;
+        let resource = api
+            .hpa_scale_resource(&hpa["spec"]["scaleTargetRef"])
+            .unwrap();
+        assert_eq!(resource.plural, CUSTOM_PLURAL);
+        let snapshot = api.load_scale(&resource, Some("default"), "web").await?;
+        assert_eq!(snapshot.view()?["spec"]["replicas"], 2);
+        assert_eq!(snapshot.view()?["status"]["replicas"], 1);
+        assert_eq!(
+            api.get_object(CUSTOM_GROUP, CUSTOM_PLURAL, "default", "web")
+                .unwrap()["spec"]["replicas"],
+            4
+        );
+        let hpa = api.get_object(GROUP, PLURAL, "default", "web").unwrap();
+        assert_eq!(hpa["status"]["desiredReplicas"], 2);
+
+        api.delete_named(CUSTOM_GROUP, CUSTOM_PLURAL, "default", "web")?;
+        let replacement = create_target()?;
+        assert_ne!(
+            snapshot.view()?["metadata"]["uid"],
+            replacement["metadata"]["uid"]
+        );
+        let stale = api.update_hpa_scale(&resource, &snapshot, &hpa, 3).await;
+        assert!(stale.is_err_and(|e| e.is_conflict()));
+        controller.reconcile(&api, "default", "web").await?;
+        let replacement = api
+            .get_object(CUSTOM_GROUP, CUSTOM_PLURAL, "default", "web")
+            .unwrap();
+        assert_eq!(replacement["spec"]["capacity"]["wanted"], 1);
+        let hpa = api.get_object(GROUP, PLURAL, "default", "web").unwrap();
+        assert_eq!(
+            util::condition(&hpa, "ScalingActive").unwrap()["reason"],
+            "InvalidSelector"
+        );
+        assert!(controller.history.is_empty());
         Ok(())
     }
 
@@ -729,7 +854,7 @@ mod tests {
             let now = tsdb::now_ms();
             let mib = 1024.0 * 1024.0;
             let mut controller = Controller::default();
-            let mut scale = |expected| -> anyhow::Result<()> {
+            let mut scale = async |expected| -> anyhow::Result<()> {
                 // Drive each reconcile directly without waiting for the work queue timer.
                 if let Some(entry) = controller
                     .history
@@ -738,7 +863,7 @@ mod tests {
                     entry.sampled_at = None;
                 }
                 assert_eq!(
-                    controller.reconcile(&api, "default", "web")?,
+                    controller.reconcile(&api, "default", "web").await?,
                     Some(INTERVAL)
                 );
                 let deployment = api
@@ -763,13 +888,13 @@ mod tests {
             add_pod("web-0")?;
             sample("web-0", now - 8_000, Some(1.0), Some(16.0 * mib))?;
             sample("web-0", now - 7_000, Some(1.125), Some(16.0 * mib))?;
-            scale(2)?;
+            scale(2).await?;
 
             add_pod("web-1")?;
             sample("web-0", now - 6_000, Some(1.125), Some(mib))?;
             sample("web-1", now - 46_000, Some(1.0), Some(mib))?;
             sample("web-1", now - 45_000, Some(1.0), Some(mib))?;
-            scale(2)?;
+            scale(2).await?;
 
             // Omitting the selected resource produces a stale marker even
             // when the other resource is still reported by the same source.
@@ -777,11 +902,11 @@ mod tests {
             let memory = (resource != "memory").then_some(mib);
             sample("web-1", now - 5_000, cpu, memory)?;
             sample("web-1", now - 4_000, cpu, memory)?;
-            scale(2)?;
+            scale(2).await?;
 
             sample("web-1", now - 3_000, Some(1.0), Some(mib))?;
             sample("web-1", now - 2_000, Some(1.0), Some(mib))?;
-            scale(1)?;
+            scale(1).await?;
         }
         Ok(())
     }

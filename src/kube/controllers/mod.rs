@@ -144,7 +144,7 @@ pub async fn run(api: Arc<ApiState>) {
         manager.resync();
         'feed: loop {
             let next_timer = if manager.api.storage_ready() {
-                manager.process();
+                manager.process().await;
                 manager.timers.keys().next().copied()
             } else {
                 Some(Instant::now() + Duration::from_secs(1))
@@ -566,7 +566,7 @@ impl Manager {
 
     /// Run due timers, the garbage collector and every queued reconcile,
     /// until nothing is left to do right now.
-    fn process(&mut self) {
+    async fn process(&mut self) {
         let now = Instant::now();
         let due: Vec<Instant> = self.timers.range(..=now).map(|(t, _)| *t).collect();
         for t in due {
@@ -582,19 +582,19 @@ impl Manager {
             gc::collect(&self.api, &deleted);
         }
         while let Some(key) = self.queue.pop_first() {
-            let requeue = self.reconcile(&key);
+            let requeue = self.reconcile(&key).await;
             if let Some(delay) = requeue {
                 self.after(delay, key);
             }
         }
     }
 
-    fn reconcile(&mut self, key: &WorkKey) -> Requeue {
+    async fn reconcile(&mut self, key: &WorkKey) -> Requeue {
         let (ns, name) = (key.namespace.as_str(), key.name.as_str());
         let api = self.api.clone();
         let result = match key.kind {
             Kind::Deployment => deployment::reconcile(&api, ns, name),
-            Kind::Hpa => self.hpa.reconcile(&api, ns, name),
+            Kind::Hpa => self.hpa.reconcile(&api, ns, name).await,
             Kind::Rollout => rollout::reconcile(&api, ns, name),
             Kind::ReplicaSet => replicaset::reconcile(&api, ns, name),
             Kind::ReplicationController => replicaset::reconcile_rc(&api, ns, name),

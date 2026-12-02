@@ -50,6 +50,8 @@ use super::store::{Mutation, MutationKind, ObjectKey, Store, StoreError, WatchEv
 use super::table;
 use super::tls;
 
+mod scale;
+
 pub(crate) type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -2061,7 +2063,7 @@ async fn resource_request(
             state.patch(rt, ns, name, target.sub.as_deref(), req).await
         }
         (&Method::DELETE, Some(name), None) => state.delete(rt, ns, name, req).await,
-        (m, Some(name), Some("scale")) if rt.has_scale => state.scale(rt, ns, name, m, req),
+        (m, Some(name), Some("scale")) if rt.has_scale => state.scale(rt, ns, name, m, req).await,
         (_, _, Some(sub)) => Err(ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "MethodNotAllowed",
@@ -3133,90 +3135,6 @@ impl ApiState {
             }
         }
         UpdateAction::Write
-    }
-
-    fn scale(
-        &self,
-        rt: &ResourceType,
-        ns: Option<&str>,
-        name: &str,
-        method: &Method,
-        req: &Req,
-    ) -> Result<Response<Body>, ApiError> {
-        let key = key_for(rt, ns, name);
-        // Like GuaranteedUpdate, an unconditional change retries while
-        // controllers keep writing the object.
-        for attempt in 0..64 {
-            let old = self
-                .store
-                .get(&key)
-                .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
-            let current = scale_of(&old);
-            let desired = match *method {
-                Method::GET => return Ok(json_response(StatusCode::OK, &current)),
-                Method::PUT => parse_body(req)?,
-                Method::PATCH => {
-                    let body: Value = serde_json::from_slice(&req.body)
-                        .map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?;
-                    let mut s = current.clone();
-                    if req.content_type.starts_with("application/json-patch+json") {
-                        patch::json_patch(&mut s, &body).map_err(|e| ApiError::bad_request(e.to_string()))?;
-                    } else {
-                        patch::merge_patch(&mut s, &body);
-                    }
-                    s
-                }
-                _ => {
-                    return Err(ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "unsupported verb on scale"));
-                }
-            };
-            let mut new = self.prepare_scale_update(rt, &old, &desired, name)?;
-            self.track_fields(rt, Some(&old), &mut new, None, req, Some("scale"));
-            if req.dry_run() {
-                return Ok(json_response(StatusCode::OK, &scale_of(&new)));
-            }
-            // A resourceVersion in the request is a precondition; without one
-            // the change applies to whatever is current.
-            let explicit = desired
-                .pointer("/metadata/resourceVersion")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty() && *method == Method::PUT)
-                .and_then(|v| v.parse::<u64>().ok());
-            match self.commit_update(rt, key.clone(), new, explicit.or(resource_version(&old))) {
-                Ok(stored) => return Ok(json_response(StatusCode::OK, &scale_of(&stored))),
-                Err(StoreError::Conflict) if explicit.is_none() && attempt < 63 => continue,
-                Err(e) => return Err(ApiError::from_store(e, rt, name)),
-            }
-        }
-        Err(ApiError::from_store(StoreError::Conflict, rt, name))
-    }
-
-    fn prepare_scale_update(&self, rt: &ResourceType, old: &Value, scale: &Value, name: &str) -> Result<Value, ApiError> {
-        let replicas = scale.pointer("/spec/replicas").and_then(Value::as_i64)
-            .ok_or_else(|| ApiError::bad_request("scale needs spec.replicas"))?;
-        let mut updated = old.clone();
-        updated["spec"]["replicas"] = json!(replicas);
-        self.prepare_update(rt, old, updated, None, name)
-    }
-
-    /// Apply the autoscaler's decision through the scale subresource,
-    /// with the target version the calculation used as a precondition.
-    pub(crate) fn update_hpa_scale(&self, plural: &str, old: &Value, replicas: i64) -> Result<(), ApiError> {
-        let rt = self.internal_rt("apps", plural)?;
-        let name = name_of(old);
-        let ns = meta(old).get("namespace").and_then(Value::as_str).unwrap_or_default();
-        let expected = resource_version(old).ok_or_else(|| ApiError::from_store(StoreError::Conflict, &rt, &name))?;
-        let current = scale_of(old);
-        let mut desired = current.clone();
-        desired["spec"]["replicas"] = json!(replicas);
-        let desired = self.admit_internal(&rt, "UPDATE", ns, &name, Some("scale"), Some(&current), desired)?;
-        if desired.pointer("/spec/replicas").and_then(Value::as_i64) != Some(replicas) {
-            return Err(ApiError::bad_request("admission changed the autoscaler's replica decision"));
-        }
-        let mut new = self.prepare_scale_update(&rt, old, &desired, &name)?;
-        self.track_fields_as(&rt, Some(old), &mut new, None, "horizontal-pod-autoscaler", Some("scale"));
-        self.commit_update(&rt, key_for(&rt, Some(ns), &name), new, Some(expected))
-            .map(|_| ()).map_err(|e| ApiError::from_store(e, &rt, &name))
     }
 
     // -----------------------------------------------------------------------
@@ -5241,38 +5159,6 @@ fn item_order(obj: &Value) -> (&str, &str) {
         m.get("namespace").and_then(Value::as_str).unwrap_or_default(),
         m.get("name").and_then(Value::as_str).unwrap_or_default()
     )
-}
-
-/// The `autoscaling/v1` Scale view of a workload.
-fn scale_of(obj: &Value) -> Value {
-    let m = meta(obj);
-    let selector = obj
-        .pointer("/spec/selector/matchLabels")
-        .and_then(Value::as_object)
-        .map(|labels| {
-            labels
-                .iter()
-                .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .unwrap_or_default();
-    json!({
-        "kind": "Scale",
-        "apiVersion": "autoscaling/v1",
-        "metadata": {
-            "name": m.get("name"),
-            "namespace": m.get("namespace"),
-            "uid": m.get("uid"),
-            "resourceVersion": m.get("resourceVersion"),
-            "creationTimestamp": m.get("creationTimestamp"),
-        },
-        "spec": {"replicas": obj.pointer("/spec/replicas").and_then(Value::as_i64).unwrap_or(0)},
-        "status": {
-            "replicas": obj.pointer("/status/replicas").and_then(Value::as_i64).unwrap_or(0),
-            "selector": selector,
-        },
-    })
 }
 
 #[cfg(test)]

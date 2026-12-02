@@ -221,6 +221,14 @@ impl Registry {
             .cloned()
     }
 
+    /// Namespaced local resources with a discoverable Scale endpoint, in
+    /// discovery order. The HPA resolves a GroupKind to these REST mappings.
+    pub(crate) fn scale_resources(&self, group: &str, kind: &str) -> Vec<ResourceType> {
+        self.types.read().unwrap().iter().filter(|rt| {
+            rt.group == group && rt.kind == kind && rt.namespaced && rt.has_scale && !rt.aggregated
+        }).cloned().collect()
+    }
+
     /// API groups in registration order, each with its versions (the first
     /// is the preferred one). The core group is `""`.
     pub fn groups(&self) -> Vec<(String, Vec<String>)> {
@@ -289,6 +297,40 @@ impl Registry {
     }
 }
 
+/// CRD Scale paths use dot-separated object fields.
+pub(super) struct ScalePaths {
+    pub spec: Vec<String>,
+    pub status: Vec<String>,
+    pub selector: Option<Vec<String>>,
+}
+
+impl ScalePaths {
+    pub(super) fn of_version(version: &Value) -> Result<Option<Self>> {
+        let Some(scale) = version.pointer("/subresources/scale").filter(|s| !s.is_null()) else {
+            return Ok(None);
+        };
+        let parse = |field: &str, roots: &[&str]| {
+            let path = scale[field].as_str().unwrap_or_default();
+            let fields = path.strip_prefix('.').unwrap_or_default().split('.').collect::<Vec<_>>();
+            if fields.len() < 2 || !roots.contains(&fields[0])
+                || fields.iter().any(|f| f.is_empty() || f.contains(['[', ']']))
+            {
+                bail!("subresources.scale.{field} must be a dot-separated path under {}", roots.join(" or "));
+            }
+            Ok(fields.into_iter().map(str::to_owned).collect::<Vec<_>>())
+        };
+        Ok(Some(Self {
+            spec: parse("specReplicasPath", &["spec"])?,
+            status: parse("statusReplicasPath", &["status"])?,
+            selector: match scale.get("labelSelectorPath") {
+                None | Some(Value::Null) => None,
+                Some(value) if value == "" => None,
+                Some(_) => Some(parse("labelSelectorPath", &["spec", "status"])?),
+            },
+        }))
+    }
+}
+
 /// The resource types a CRD defines, one per served version.
 pub fn crd_types(crd: &Value) -> Result<Vec<ResourceType>> {
     let spec = crd.get("spec").context("CRD has no spec")?;
@@ -312,6 +354,7 @@ pub fn crd_types(crd: &Value) -> Result<Vec<ResourceType>> {
         .context("CRD spec.versions is required")?;
     let mut types = Vec::new();
     for version in versions {
+        let scale = ScalePaths::of_version(version)?;
         if version.get("served").and_then(Value::as_bool) != Some(true) {
             continue;
         }
@@ -344,7 +387,7 @@ pub fn crd_types(crd: &Value) -> Result<Vec<ResourceType>> {
             short_names: short_names.clone(),
             categories: categories.clone(),
             has_status: version.pointer("/subresources/status").is_some(),
-            has_scale: version.pointer("/subresources/scale").is_some(),
+            has_scale: scale.is_some(),
             printer_columns,
             custom: true,
             aggregated: false,

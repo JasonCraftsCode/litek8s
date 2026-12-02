@@ -1291,3 +1291,90 @@ async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
     let _ = tokio::join!(controllers, server);
     Ok(())
 }
+
+#[tokio::test]
+async fn custom_scale_uses_discovered_paths_and_rejects_stale_writes() -> Result<()> {
+    let addr = start().await?;
+    let version = "/apis/scaling.example.test/v1";
+    let objects = format!("{version}/namespaces/default/workerpools");
+    let target = format!("{objects}/workers");
+    let scale_path = format!("{target}/scale");
+    let crds = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+    let mut crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": "workerpools.scaling.example.test"},
+        "spec": {"group": "scaling.example.test", "scope": "Namespaced",
+            "names": {"kind": "WorkerPool", "plural": "workerpools"},
+            "versions": [{"name": "v1", "served": true, "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}},
+                "subresources": {"status": {}, "scale": {
+                    "specReplicasPath": ".spec.capacity.desired",
+                    "statusReplicasPath": ".status.capacity.running",
+                    "labelSelectorPath": ".status.workloadSelector"
+                }}
+            }]
+        }
+    });
+    crd["spec"]["versions"][0]["subresources"]["scale"]["specReplicasPath"] = json!(".status.replicas");
+    let (code, response) = post(&addr, crds, crd.clone()).await?;
+    assert_eq!(code, 422, "{response}");
+    crd["spec"]["versions"][0]["subresources"]["scale"]["specReplicasPath"] = json!(".spec.capacity.desired");
+    let (code, response) = post(&addr, crds, crd).await?;
+    assert_eq!(code, 201, "{response}");
+    let (_, discovery) = get(&addr, version).await?;
+    assert!(discovery["resources"].as_array().unwrap().iter().any(|r|
+        r["name"] == "workerpools/scale" && r["kind"] == "Scale" && r["namespaced"] == true
+    ));
+
+    let create = |desired: i64| json!({
+        "apiVersion": "scaling.example.test/v1", "kind": "WorkerPool",
+        "metadata": {"name": "workers"},
+        "spec": {"capacity": {"desired": desired, "pool": "keep"}, "replicas": 100}
+    });
+    let (code, _) = post(&addr, &objects, json!({
+        "apiVersion": "scaling.example.test/v1", "kind": "WorkerPool",
+        "metadata": {"name": "workers"}
+    })).await?;
+    assert_eq!(code, 201);
+    assert_eq!(get(&addr, &scale_path).await?.0, 500);
+    let (code, repaired) = call(&addr, "PATCH", &scale_path, "application/merge-patch+json",
+        r#"{"spec":{"replicas":1}}"#).await?;
+    assert_eq!(code, 200, "{repaired}");
+    assert_eq!(repaired["status"], json!({"replicas": 0, "selector": ""}));
+    let status = json!({"status": {"capacity": {"running": 1}, "workloadSelector": "app in (worker,batch),!paused"}});
+    let (code, response) = call(&addr, "PATCH", &format!("{target}/status"), "application/merge-patch+json", &status.to_string()).await?;
+    assert_eq!(code, 200, "{response}");
+    let (_, mut stale) = get(&addr, &scale_path).await?;
+    assert_eq!(stale["status"], json!({"replicas": 1, "selector": "app in (worker,batch),!paused"}));
+    stale["spec"]["replicas"] = json!(9);
+
+    // A parent edit wins over a stale Scale update.
+    let (code, response) = call(&addr, "PATCH", &target, "application/merge-patch+json",
+        r#"{"spec":{"capacity":{"pool":"edited"},"replicas":100}}"#).await?;
+    assert_eq!(code, 200, "{response}");
+    let (code, response) = call(&addr, "PUT", &scale_path, "application/json", &stale.to_string()).await?;
+    assert_eq!(code, 409, "{response}");
+    let (_, mut current) = get(&addr, &scale_path).await?;
+    current["spec"]["replicas"] = json!(2);
+    let (code, response) = call(&addr, "PUT", &format!("{scale_path}?fieldManager=scale-test"),
+        "application/json", &current.to_string()).await?;
+    assert_eq!(code, 200, "{response}");
+    let (_, stored) = get(&addr, &target).await?;
+    assert_eq!(stored["spec"], json!({"capacity": {"desired": 2, "pool": "edited"}, "replicas": 100}));
+    assert_eq!(stored["status"], status["status"]);
+    let fields = stored["metadata"]["managedFields"].as_array().unwrap().iter()
+        .find(|m| m["manager"] == "scale-test" && m["subresource"] == "scale").unwrap();
+    assert_eq!(fields["fieldsV1"], json!({"f:spec": {"f:capacity": {"f:desired": {}}}}));
+
+    let (code, response) = call(&addr, "DELETE", &target, "application/json", "{}").await?;
+    assert_eq!(code, 200, "{response}");
+    let (code, replacement) = post(&addr, &objects, create(3)).await?;
+    assert_eq!(code, 201, "{replacement}");
+    assert_ne!(replacement["metadata"]["uid"], current["metadata"]["uid"]);
+    // A UID alone can also pin an update to the old object.
+    current["metadata"].as_object_mut().unwrap().remove("resourceVersion");
+    let (code, response) = call(&addr, "PUT", &scale_path, "application/json", &current.to_string()).await?;
+    assert_eq!(code, 409, "{response}");
+    assert_eq!(get(&addr, &scale_path).await?.1["spec"]["replicas"], 3);
+    Ok(())
+}
