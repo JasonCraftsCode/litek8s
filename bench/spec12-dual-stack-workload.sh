@@ -66,7 +66,7 @@ for pod in web allowed denied; do
   kn get pod "$pod" -o json | jq -e '
     .status.podIP == .status.podIPs[0].ip and .status.hostIP == .status.hostIPs[0].ip and
     all(([.status.podIPs[].ip], [.status.hostIPs[].ip]);
-      length == 2 and (.[0] | contains(".")) and (.[1] | contains(":"))'
+      length == 2 and (.[0] | contains(".")) and (.[1] | contains(":")))'
 done
 
 pod4=$(kn get pod web -o jsonpath='{.status.podIPs[0].ip}')

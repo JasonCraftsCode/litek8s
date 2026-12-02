@@ -45,7 +45,7 @@ Node Pod CIDR and default routes for both families.
 Use the profile flags above on the server and agents, adding
 `--service-dataplane=external` and each node's `--node-ip-v6`. The server
 also takes both `--cluster-cidr-v6` and `--service-cidr-v6`. IPv4 remains
-the primary Node and Pod family. For example, a server can use:
+the primary Node and Pod family.
 
 ```bash
 --node-ip=192.168.77.41 --node-ip-v6=fd77:77:77::41 \
