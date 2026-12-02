@@ -576,7 +576,7 @@ impl Store {
         self.mutate(MutationKind::Delete, key.clone(), None, expected_rv, None)
     }
 
-    fn mutate(
+    pub(crate) fn mutate(
         &self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>,
         precondition: Option<(ObjectKey, u64)>,
     ) -> Result<Value, StoreError> {

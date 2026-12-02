@@ -377,6 +377,12 @@ async fn crds_serve_custom_resources() -> Result<()> {
         r#"{"apiVersion":"example.dev/v1","kind":"Widget","metadata":{"name":"late"}}"#).await?.0, 405);
     let (code, _) = call(&addr, "PATCH", definition, patch_type, r#"{"metadata":{"finalizers":[]}}"#).await?;
     assert_eq!(code, 409);
+    let dry_run = format!("{definition}?dryRun=All");
+    assert_eq!(call(&addr, "PATCH", &dry_run, patch_type, r#"{"metadata":{"finalizers":[]}}"#).await?.0, 409);
+    let mut finalizer_removal = get(&addr, definition).await?.1;
+    finalizer_removal["metadata"].as_object_mut().unwrap().remove("resourceVersion");
+    finalizer_removal["metadata"]["finalizers"] = json!([]);
+    assert_eq!(call(&addr, "PUT", &dry_run, "application/json", &finalizer_removal.to_string()).await?.0, 409);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let (code, child) = get(&addr, &instance).await?;
