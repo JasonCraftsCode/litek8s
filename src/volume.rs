@@ -491,6 +491,9 @@ pub async fn run(args: MoveArgs) -> Result<()> {
     if !original.is_bound(&pv, &pvc) {
         bail!("{ns}/{claim} is not bound to {pv_name} on {from}");
     }
+    if !original.restored(&pv, &pvc) {
+        bail!("{ns}/{claim} has no matching recorded PV identity. Upgrade the API server and wait for it to reconcile the binding before moving the volume");
+    }
     if from == args.to {
         bail!("{ns}/{claim} is already on {from}");
     }
@@ -582,7 +585,7 @@ pub async fn run(args: MoveArgs) -> Result<()> {
             bail!("pods began using {ns}/{claim} during the copy");
         }
         let (current_pv, current_pvc) = original.read(&ep, &pv_path, &pvc_path).await?;
-        if !original.is_bound(&current_pv, &current_pvc) {
+        if !original.restored(&current_pv, &current_pvc) {
             bail!("the source volume and claim are no longer bound");
         }
         println!("  verified the copy on {} (SHA-256 {target})", args.to);

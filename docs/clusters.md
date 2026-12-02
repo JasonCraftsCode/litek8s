@@ -157,6 +157,8 @@ balance the nodes, move the volume:
 litek8s volume move db/data-postgres-0 --to node-2 --scale
 ```
 
+- Upgrade the API server and both agents before moving a volume. The API
+  server must finish reconciling the claim and record its bound PV UID.
 - `--scale` scales the StatefulSets and Deployments using the claim to 0 for
   the copy, and back after; without it, stop them yourself first.
 - The data goes from one node to the other over SSH, through this machine
