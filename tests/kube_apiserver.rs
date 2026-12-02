@@ -1217,6 +1217,20 @@ async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
             assert_eq!(object.pointer(quantity_path).and_then(Value::as_str), Some(expected), "{object}");
         }
 
+        for (index, marker) in ["", "---\n"].into_iter().enumerate() {
+            let name = format!("yaml-precision-{index}");
+            let payload = body.replace("precise", &name).replace("QUANTITY", token);
+            let payload = format!("{marker}{payload}");
+            let (code, created) = call(&addr, "POST", collection, "application/yaml", &payload).await?;
+            assert_eq!(code, 201, "{created}");
+            assert_eq!(created.pointer(quantity_path).and_then(Value::as_str), Some("0.001"), "{created}");
+
+            let yaml_path = format!("{collection}/{name}");
+            let (code, replaced) = call(&addr, "PUT", &yaml_path, "application/yaml", &payload).await?;
+            assert_eq!(code, 200, "{replaced}");
+            assert_eq!(replaced.pointer(quantity_path).and_then(Value::as_str), Some("0.001"), "{replaced}");
+        }
+
         let token = "100.000000000000000001E-5";
         let patch = format!(r#"[
             {{"op":"replace","path":"{quantity_path}","value":1}},

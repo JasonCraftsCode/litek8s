@@ -1884,6 +1884,11 @@ fn parse_body(req: &Req) -> Result<Value, ApiError> {
 }
 
 fn parse_resource_body(req: &Req, rt: &ResourceType, sub: Option<&str>) -> Result<Value, ApiError> {
+    if req.content_type.contains("yaml") {
+        let mut object = parse_body(req)?;
+        quantity_json::normalize_resource(rt, sub, &mut object);
+        return Ok(object);
+    }
     let body = quantity_json::resource_body(&req.body, rt, sub);
     parse_body_bytes(req, &body)
 }
