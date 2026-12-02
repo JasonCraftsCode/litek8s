@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail};
 use hyper::Method;
 use serde_json::{Value, json};
 
+use crate::kube::controllers::util::is_terminal;
 use crate::remote::{Ssh, sh_quote};
 use crate::ui::client::{Endpoint, enc};
 
@@ -158,10 +159,10 @@ pub fn moved_pvc(pvc: &Value, pv_name: &str) -> Value {
     json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": meta, "spec": spec})
 }
 
-/// Pods (not finished) with a volume from `claim`.
+/// Pods with a volume from `claim`, including finished Pods assigned to a node.
 pub fn pods_using<'a>(pods: &'a [Value], claim: &str) -> Vec<&'a Value> {
     pods.iter()
-        .filter(|p| !matches!(s(p, "/status/phase"), "Succeeded" | "Failed"))
+        .filter(|p| !is_terminal(p) || !s(p, "/spec/nodeName").is_empty())
         .filter(|p| {
             p.pointer("/spec/volumes")
                 .and_then(Value::as_array)
@@ -432,6 +433,17 @@ pub async fn run(args: MoveArgs) -> Result<()> {
 
     let pods = list_pods(&ep, ns).await?;
     let using = pods_using(&pods, claim);
+    let finished: Vec<&str> = using
+        .iter()
+        .filter(|pod| is_terminal(pod))
+        .map(|pod| s(pod, "/metadata/name"))
+        .collect();
+    if !finished.is_empty() {
+        bail!(
+            "finished Pods still hold {ns}/{claim}: {}. Delete them before moving the volume",
+            finished.join(", ")
+        );
+    }
     let owners = if using.is_empty() {
         Vec::new()
     } else if args.scale {
@@ -467,6 +479,10 @@ pub async fn run(args: MoveArgs) -> Result<()> {
         let source = ssh_output(&from_ssh, &measure_script(&dir)).await?;
         if after != source {
             bail!("the copy on {} ({after}) differs from the original ({source}); nothing else changed", args.to);
+        }
+        let pods = list_pods(&ep, ns).await?;
+        if !pods_using(&pods, claim).is_empty() {
+            bail!("pods began using {ns}/{claim} while the data was being copied");
         }
         println!("  copied and checked: {after} (files bytes)");
         anyhow::Ok(())
@@ -625,21 +641,24 @@ mod tests {
     }
 
     #[test]
-    fn only_live_pods_with_the_claim_count() {
+    fn live_and_assigned_finished_pods_with_the_claim_count() {
         let pod = |name: &str, claim: &str, phase: &str| {
             json!({"metadata": {"name": name}, "status": {"phase": phase},
                 "spec": {"volumes": [{"name": "d", "persistentVolumeClaim": {"claimName": claim}}]}})
         };
+        let mut finished = pod("d", "data-0", "Succeeded");
+        finished["spec"]["nodeName"] = json!("n1");
         let pods = vec![
             pod("a", "data-0", "Running"),
             pod("b", "data-1", "Running"),
             pod("c", "data-0", "Succeeded"),
+            finished,
         ];
         let names: Vec<&str> = pods_using(&pods, "data-0")
             .iter()
             .map(|p| s(p, "/metadata/name"))
             .collect();
-        assert_eq!(names, ["a"]);
+        assert_eq!(names, ["a", "d"]);
     }
 
     #[test]
