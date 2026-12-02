@@ -124,6 +124,82 @@ fn quantity_text(value: &Value) -> Option<Cow<'_, str>> {
     }
 }
 
+/// Encode a numeric JSON token as a Kubernetes quantity string. A typed
+/// ResourceList is rounded to milli precision just as core API defaulting does.
+/// Other quantities retain nanounit precision, including HPA targets.
+pub(super) fn json_number_wire(text: &str, milli_scale: bool) -> Cow<'_, str> {
+    let Some(parts) = QuantityParts::parse(text) else {
+        return Cow::Borrowed(text);
+    };
+    let mut scale = i64::from(parts.exponent) - parts.fraction.len() as i64;
+    let minimum = if milli_scale { -3 } else { -9 };
+    if parts.digits().all(|digit| digit == 0) {
+        return Cow::Borrowed("0");
+    }
+    // Kubernetes reuses the original spelling on its small-integer path.
+    if scale >= minimum
+        && scale % 3 == 0
+        && parts.integer.len() + parts.fraction.len() <= 18
+        && !parts.integer.starts_with('0')
+        && parts.digits().rev().take(3).any(|digit| digit != 0)
+    {
+        return Cow::Borrowed(text);
+    }
+    let mut digits = [parts.integer, parts.fraction].concat().into_bytes();
+    if scale < minimum {
+        let drop = usize::try_from(minimum - scale).unwrap_or(usize::MAX);
+        let keep = digits.len().saturating_sub(drop);
+        let round_up = digits[keep..].iter().any(|digit| *digit != b'0');
+        digits.truncate(keep);
+        if round_up {
+            if let Some(index) = digits.iter().rposition(|digit| *digit != b'9') {
+                digits[index] += 1;
+                digits[index + 1..].fill(b'0');
+            } else {
+                digits.resize(digits.len() + 1, b'0');
+                digits.fill(b'0');
+                digits[0] = b'1';
+            }
+        }
+        scale = minimum;
+    }
+
+    let first = digits
+        .iter()
+        .position(|digit| *digit != b'0')
+        .unwrap_or(digits.len());
+    let last = digits
+        .iter()
+        .rposition(|digit| *digit != b'0')
+        .map_or(first, |index| index + 1);
+    if first == last {
+        return Cow::Borrowed("0");
+    }
+    scale += (digits.len() - last) as i64;
+    let exponent = scale.div_euclid(3) * 3;
+    let sign = if parts.negative { "-" } else { "" };
+    let mantissa = std::str::from_utf8(&digits[first..last]).expect("quantity digits are ASCII");
+    let padding = &"00"[..(scale - exponent) as usize];
+    if text.contains(['e', 'E']) && exponent != 0 {
+        return Cow::Owned(format!("{sign}{mantissa}{padding}e{exponent}"));
+    }
+    let suffix = match exponent {
+        -9 => "n",
+        -6 => "u",
+        -3 => "m",
+        0 => "",
+        3 => "k",
+        6 => "M",
+        9 => "G",
+        12 => "T",
+        15 => "P",
+        18 => "E",
+        // Keep the value if it is larger than the largest DecimalSI unit.
+        _ => return Cow::Owned(format!("{sign}{mantissa}{padding}e{exponent}")),
+    };
+    Cow::Owned(format!("{sign}{mantissa}{padding}{suffix}"))
+}
+
 pub(super) fn is_positive_quantity(value: &Value) -> bool {
     quantity_text(value)
         .as_deref()
@@ -183,6 +259,26 @@ mod tests {
         assert_eq!(parse_units("1G"), Some(1_000_000_000));
         assert_eq!(parse_units("1e3"), Some(1000));
         assert_eq!(parse_milli("x"), None);
+    }
+
+    #[test]
+    fn numeric_quantities_use_kubernetes_wire_spelling() {
+        for (token, quantity, resource_list) in [
+            ("1.5", "1500m", "1500m"),
+            ("1.500", "1.500", "1.500"),
+            ("1E+3", "1E+3", "1E+3"),
+            ("1.000e-3", "1e-3", "1e-3"),
+            ("0.0010000000000000001025", "1000001n", "2m"),
+            ("100.000000000000000001E-5", "1000001e-9", "2e-3"),
+            ("0.0001", "100u", "1m"),
+            ("-0", "0", "0"),
+            ("1e-1000", "1e-9", "1e-3"),
+            ("-1.00000001", "-1000000010n", "-1001m"),
+            ("999.99999999999", "1k", "1k"),
+        ] {
+            assert_eq!(json_number_wire(token, false), quantity, "{token}");
+            assert_eq!(json_number_wire(token, true), resource_list, "{token}");
+        }
     }
 
     #[test]

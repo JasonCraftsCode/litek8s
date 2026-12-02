@@ -1,5 +1,5 @@
 //! Preserve JSON numbers at the typed quantity fields that feed the HPA.
-//! Quantities enter the object store as strings, like protobuf quantities.
+//! Newly decoded numbers enter the object store as typed quantity strings.
 
 use std::{
     borrow::Cow,
@@ -8,18 +8,20 @@ use std::{
 
 use serde_json::{Number, Value, value::RawValue};
 
-use super::{patch, registry::ResourceType};
+use super::{patch, quantity::json_number_wire, registry::ResourceType};
 
 #[derive(Clone, Copy)]
 pub(super) enum Fields {
     Object(&'static [(&'static str, Self)]),
     Array(&'static Self),
-    Quantity,
+    Quantity { milli_scale: bool },
 }
 
 use Fields::{Array, Object, Quantity};
 
-const CPU_MEMORY: Fields = Object(&[("cpu", Quantity), ("memory", Quantity)]);
+const TYPED_QUANTITY: Fields = Quantity { milli_scale: false };
+const RESOURCE_QUANTITY: Fields = Quantity { milli_scale: true };
+const CPU_MEMORY: Fields = Object(&[("cpu", RESOURCE_QUANTITY), ("memory", RESOURCE_QUANTITY)]);
 const CONTAINERS: Fields = Array(&Object(&[(
     "resources",
     // A missing request defaults to the limit.
@@ -43,7 +45,7 @@ const LIMIT_RANGE: Fields = Object(&[(
 
 const TARGET: Fields = Object(&[(
     "target",
-    Object(&[("averageValue", Quantity), ("value", Quantity)]),
+    Object(&[("averageValue", TYPED_QUANTITY), ("value", TYPED_QUANTITY)]),
 )]);
 const HPA: Fields = Object(&[(
     "spec",
@@ -58,18 +60,24 @@ const HPA: Fields = Object(&[(
         ])),
     )]),
 )]);
-const LEGACY_TARGET: Fields = Object(&[("targetAverageValue", Quantity)]);
+const LEGACY_TARGET: Fields = Object(&[("targetAverageValue", TYPED_QUANTITY)]);
 pub(super) const HPA_V1_METRICS: Fields = Array(&Object(&[
     ("resource", LEGACY_TARGET),
     ("containerResource", LEGACY_TARGET),
     (
         "object",
-        Object(&[("targetValue", Quantity), ("averageValue", Quantity)]),
+        Object(&[
+            ("targetValue", TYPED_QUANTITY),
+            ("averageValue", TYPED_QUANTITY),
+        ]),
     ),
     ("pods", LEGACY_TARGET),
     (
         "external",
-        Object(&[("targetValue", Quantity), ("targetAverageValue", Quantity)]),
+        Object(&[
+            ("targetValue", TYPED_QUANTITY),
+            ("targetAverageValue", TYPED_QUANTITY),
+        ]),
     ),
 ]));
 
@@ -77,7 +85,10 @@ pub(super) const POD_METRICS: Fields = Object(&[(
     "items",
     Array(&Object(&[(
         "containers",
-        Array(&Object(&[("usage", CPU_MEMORY)])),
+        Array(&Object(&[(
+            "usage",
+            Object(&[("cpu", TYPED_QUANTITY), ("memory", TYPED_QUANTITY)]),
+        )])),
     )])),
 )]);
 
@@ -98,14 +109,14 @@ pub(super) fn strategic_body(
         return serde_json::from_slice(bytes);
     };
     let mut tokens = Vec::new();
-    let encoded = fields.rewrite_numbers(bytes, |token, output| {
+    let encoded = fields.rewrite_numbers(bytes, |token, _, output| {
         output.extend_from_slice(tokens.len().to_string().as_bytes());
         tokens.push(token);
     });
     let mut body = serde_json::from_slice(&encoded)?;
     // Kubernetes' unstructured JSON decoder keeps i64 integers and otherwise
     // rounds once to f64. serde_json's default parser can round differently.
-    fields.transform_numbers(&mut body, &mut |id| {
+    fields.transform_numbers(&mut body, &mut |id, _| {
         let token = tokens[id.as_u64().unwrap() as usize];
         if let Ok(integer) = token.parse::<i64>() {
             return Ok(Value::Number(integer.into()));
@@ -122,17 +133,20 @@ pub(super) fn strategic_body(
 
 pub(super) fn normalize_resource(rt: &ResourceType, sub: Option<&str>, obj: &mut Value) {
     if let Some(fields) = resource_fields(rt, sub) {
-        fields.normalize(obj, &|number| {
+        fields.normalize(obj, &|number, milli_scale| {
             // The apply YAML decoder can retain unsigned integers that the
             // upstream unstructured representation passes through f64.
             if number.is_u64() && !number.is_i64() {
-                return Number::from_f64(number.as_f64().unwrap())
-                    .unwrap()
-                    .to_string();
+                let number = Number::from_f64(number.as_f64().unwrap()).unwrap();
+                return normalized_number(&number, milli_scale);
             }
-            number.to_string()
+            normalized_number(number, milli_scale)
         });
     }
+}
+
+fn normalized_number(number: &Number, milli_scale: bool) -> String {
+    json_number_wire(&number.to_string(), milli_scale).into_owned()
 }
 
 fn resource_fields(rt: &ResourceType, sub: Option<&str>) -> Option<Fields> {
@@ -189,17 +203,19 @@ impl<'a> JsonPatch<'a> {
             return patch::json_patch(target, &self.ops);
         };
         if tokens.entries.is_empty() {
+            fields.normalize(target, &normalized_number);
             patch::json_patch(target, &self.ops)?;
-            fields.normalize(target, &Number::to_string);
+            fields.normalize(target, &normalized_number);
             return Ok(());
         }
 
         let mut tokens = tokens.clone();
         let mut patched = target.clone();
+        fields.normalize(&mut patched, &normalized_number);
         tokens.encode_document(&mut patched);
         patch::json_patch(&mut patched, &self.ops)?;
-        fields.normalize(&mut patched, &|number| {
-            tokens.token(number).spelling.to_string()
+        fields.normalize(&mut patched, &|number, milli_scale| {
+            json_number_wire(&tokens.token(number).spelling, milli_scale).into_owned()
         });
         tokens.restore_document(&mut patched)?;
         *target = patched;
@@ -318,13 +334,12 @@ fn visit_numbers<E>(
 type RawObject<'a> = BTreeMap<String, &'a RawValue>;
 
 impl Fields {
-    /// Quote numeric tokens before the regular JSON or YAML decoder sees them.
-    /// The rest of the input goes through the original decoder, including syntax
-    /// errors and YAML input outside the JSON subset.
+    /// Encode numeric tokens before the regular JSON decoder loses precision.
+    /// Syntax errors and all other fields go through the original decoder.
     pub(super) fn preserve(self, bytes: &[u8]) -> Cow<'_, [u8]> {
-        self.rewrite_numbers(bytes, |token, output| {
+        self.rewrite_numbers(bytes, |token, milli_scale, output| {
             output.push(b'"');
-            output.extend_from_slice(token.as_bytes());
+            output.extend_from_slice(json_number_wire(token, milli_scale).as_bytes());
             output.push(b'"');
         })
     }
@@ -332,7 +347,7 @@ impl Fields {
     fn rewrite_numbers<'a>(
         self,
         bytes: &'a [u8],
-        mut write: impl FnMut(&'a str, &mut Vec<u8>),
+        mut write: impl FnMut(&'a str, bool, &mut Vec<u8>),
     ) -> Cow<'a, [u8]> {
         let Ok(root) = serde_json::from_slice::<&RawValue>(bytes) else {
             return Cow::Borrowed(bytes);
@@ -344,25 +359,27 @@ impl Fields {
         }
         // Borrowed RawValues point into the original input. A map lookup orders
         // its keys independently of their position in that input.
-        numbers.sort_unstable_by_key(|token| token.as_ptr());
+        numbers.sort_unstable_by_key(|(token, _)| token.as_ptr());
         let mut output = Vec::with_capacity(bytes.len() + 2 * numbers.len());
         let mut cursor = 0;
-        for token in numbers {
+        for (token, milli_scale) in numbers {
             let start = token.as_ptr() as usize - bytes.as_ptr() as usize;
             let end = start + token.len();
             output.extend_from_slice(&bytes[cursor..start]);
-            write(token, &mut output);
+            write(token, milli_scale, &mut output);
             cursor = end;
         }
         output.extend_from_slice(&bytes[cursor..]);
         Cow::Owned(output)
     }
 
-    fn numbers<'a>(self, raw: &'a RawValue, numbers: &mut Vec<&'a str>) {
+    fn numbers<'a>(self, raw: &'a RawValue, numbers: &mut Vec<(&'a str, bool)>) {
         let text = raw.get();
         match self {
-            Quantity if text.starts_with(|ch: char| ch.is_ascii_digit() || ch == '-') => {
-                numbers.push(text);
+            Quantity { milli_scale }
+                if text.starts_with(|ch: char| ch.is_ascii_digit() || ch == '-') =>
+            {
+                numbers.push((text, milli_scale));
             }
             Object(fields) if text.starts_with('{') => {
                 if let Ok(object) = serde_json::from_str::<RawObject>(text) {
@@ -384,9 +401,9 @@ impl Fields {
         }
     }
 
-    fn normalize(self, val: &mut Value, spelling: &impl Fn(&Number) -> String) {
-        self.transform_numbers(val, &mut |number| {
-            Ok::<_, std::convert::Infallible>(Value::String(spelling(number)))
+    fn normalize(self, val: &mut Value, spelling: &impl Fn(&Number, bool) -> String) {
+        self.transform_numbers(val, &mut |number, milli_scale| {
+            Ok::<_, std::convert::Infallible>(Value::String(spelling(number, milli_scale)))
         })
         .unwrap();
     }
@@ -394,12 +411,12 @@ impl Fields {
     fn transform_numbers<E>(
         self,
         val: &mut Value,
-        f: &mut impl FnMut(&Number) -> Result<Value, E>,
+        f: &mut impl FnMut(&Number, bool) -> Result<Value, E>,
     ) -> Result<(), E> {
         match (self, val) {
-            (Quantity, value) => {
+            (Quantity { milli_scale }, value) => {
                 if let Value::Number(number) = value {
-                    *value = f(number)?;
+                    *value = f(number, milli_scale)?;
                 }
             }
             (Object(fields), Value::Object(object)) => {
@@ -506,10 +523,7 @@ mod tests {
             .unwrap()
             .apply(&mut object)
             .unwrap();
-        assert_eq!(
-            object.pointer(quantity).unwrap(),
-            "100.000000000000000001E-5"
-        );
+        assert_eq!(object.pointer(quantity).unwrap(), "1000001e-9");
         assert_eq!(
             nonnegative_milli_value(object.pointer(quantity).unwrap()),
             Some(2)
@@ -536,6 +550,21 @@ mod tests {
     }
 
     #[test]
+    fn json_patch_reads_the_typed_wire_form_of_an_existing_number() {
+        let rt = Registry::with_builtins().find("", "v1", "pods").unwrap();
+        let mut object = json!({"spec":{"containers":[{"resources":{"requests":{"cpu":1.5}}}]}});
+        let body = br#"[{"op":"test","path":"/spec/containers/0/resources/requests/cpu","value":"1500m"}]"#;
+        JsonPatch::decode(body, &rt, None)
+            .unwrap()
+            .apply(&mut object)
+            .unwrap();
+        assert_eq!(
+            object["spec"]["containers"][0]["resources"]["requests"]["cpu"],
+            "1500m"
+        );
+    }
+
+    #[test]
     fn preserves_only_the_typed_quantity_paths() {
         let body = br#"{"metadata":{"cpu":1.23},"spec":{"metrics":[{"resource":{"target":{
             "averageValue":0.00100000000000000001,"averageUtilization":80,"other":0.00100000000000000001
@@ -545,7 +574,7 @@ mod tests {
             rewritten,
             std::str::from_utf8(body).unwrap().replace(
                 "\"averageValue\":0.00100000000000000001",
-                "\"averageValue\":\"0.00100000000000000001\""
+                "\"averageValue\":\"1000001n\""
             ),
         );
         let yaml = b"spec:\n  metrics: []\n";

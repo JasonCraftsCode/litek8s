@@ -1186,19 +1186,23 @@ async fn pod_security_and_untrusted_namespaces() -> Result<()> {
 #[tokio::test]
 async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
     let addr = start().await?;
-    for (collection, body, quantity_path) in [
+    for (collection, body, quantity_path, exact, exponent) in [
         (
             "/apis/autoscaling/v2/namespaces/default/horizontalpodautoscalers",
             r#"{"apiVersion":"autoscaling/v2","kind":"HorizontalPodAutoscaler","metadata":{"name":"precise"},
                 "spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"Deployment","name":"web"},"maxReplicas":4,
                 "metrics":[{"type":"Resource","resource":{"name":"cpu","target":{"type":"AverageValue","averageValue":QUANTITY}}}]}}"#,
             "/spec/metrics/0/resource/target/averageValue",
+            "1000001n",
+            "1000001e-9",
         ),
         (
             "/api/v1/namespaces/default/pods",
             r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"precise"},
                 "spec":{"containers":[{"name":"app","image":"nginx","resources":{"requests":{"cpu":QUANTITY}}}]}}"#,
             "/spec/containers/0/resources/requests/cpu",
+            "2m",
+            "2e-3",
         ),
     ] {
         let path = format!("{collection}/precise");
@@ -1206,11 +1210,11 @@ async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
         // v1.33.13's unstructured conversion rounds this down to 0.001.
         let token = "0.0010000000000000001025";
         for (method, url, content_type, expected, code) in [
-            ("POST", collection, "application/json", token, 201),
-            ("PUT", &path, "application/json", token, 200),
-            ("PATCH", &path, "application/merge-patch+json", token, 200),
-            ("PATCH", &path, "application/strategic-merge-patch+json", "0.001", 200),
-            ("PATCH", &apply_path, "application/apply-patch+yaml", "0.001", 200),
+            ("POST", collection, "application/json", exact, 201),
+            ("PUT", &path, "application/json", exact, 200),
+            ("PATCH", &path, "application/merge-patch+json", exact, 200),
+            ("PATCH", &path, "application/strategic-merge-patch+json", "1m", 200),
+            ("PATCH", &apply_path, "application/apply-patch+yaml", "1m", 200),
         ] {
             let (actual, object) = call(&addr, method, url, content_type, &body.replace("QUANTITY", token)).await?;
             assert_eq!(actual, code, "{method} {url} {content_type}: {object}");
@@ -1223,12 +1227,12 @@ async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
             let payload = format!("{marker}{payload}");
             let (code, created) = call(&addr, "POST", collection, "application/yaml", &payload).await?;
             assert_eq!(code, 201, "{created}");
-            assert_eq!(created.pointer(quantity_path).and_then(Value::as_str), Some("0.001"), "{created}");
+            assert_eq!(created.pointer(quantity_path).and_then(Value::as_str), Some("1m"), "{created}");
 
             let yaml_path = format!("{collection}/{name}");
             let (code, replaced) = call(&addr, "PUT", &yaml_path, "application/yaml", &payload).await?;
             assert_eq!(code, 200, "{replaced}");
-            assert_eq!(replaced.pointer(quantity_path).and_then(Value::as_str), Some("0.001"), "{replaced}");
+            assert_eq!(replaced.pointer(quantity_path).and_then(Value::as_str), Some("1m"), "{replaced}");
         }
 
         let token = "100.000000000000000001E-5";
@@ -1240,10 +1244,20 @@ async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
         ]"#);
         let (code, object) = call(&addr, "PATCH", &path, "application/json-patch+json", &patch).await?;
         assert_eq!(code, 200, "{object}");
-        assert_eq!(object.pointer(quantity_path).and_then(Value::as_str), Some(token), "{object}");
+        assert_eq!(object.pointer(quantity_path).and_then(Value::as_str), Some(exponent), "{object}");
         let (code, stored) = get(&addr, &path).await?;
         assert_eq!(code, 200, "{stored}");
-        assert_eq!(stored.pointer(quantity_path).and_then(Value::as_str), Some(token), "{stored}");
+        assert_eq!(stored.pointer(quantity_path).and_then(Value::as_str), Some(exponent), "{stored}");
+
+        let (code, object) = call(&addr, "PUT", &path, "application/json", &body.replace("QUANTITY", "1.5")).await?;
+        assert_eq!(code, 200, "{object}");
+        assert_eq!(object.pointer(quantity_path).and_then(Value::as_str), Some("1500m"), "{object}");
+        let patch = format!(r#"[{{"op":"test","path":"{quantity_path}","value":"1500m"}}]"#);
+        let (code, object) = call(&addr, "PATCH", &path, "application/json-patch+json", &patch).await?;
+        assert_eq!(code, 200, "{object}");
+        let patch = format!(r#"[{{"op":"test","path":"{quantity_path}","value":"1.5"}}]"#);
+        let (code, object) = call(&addr, "PATCH", &path, "application/json-patch+json", &patch).await?;
+        assert_eq!(code, 422, "{object}");
     }
     Ok(())
 }

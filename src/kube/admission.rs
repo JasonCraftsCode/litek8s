@@ -1030,7 +1030,7 @@ mod tests {
         let mut object = pod();
         object["spec"]["containers"] = json!([{"resources": {"requests": {"cpu": "1m"}}}]);
         let out = admit(&api, &attrs(&pods, "CREATE"), object).await.unwrap();
-        assert_eq!(out["spec"]["containers"][0]["resources"]["requests"]["cpu"], "0.00100000000000000001");
+        assert_eq!(out["spec"]["containers"][0]["resources"]["requests"]["cpu"], "2m");
     }
 
     #[tokio::test]
