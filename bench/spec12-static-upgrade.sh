@@ -263,7 +263,8 @@ if [[ "$choice" == legacy-runtime ]]; then wrong_choice='declared-path'; fi
 if response=$(k annotate "pv/$pv" "$annotation=$wrong_choice" --overwrite 2>&1); then
     fail "the API accepted a backing change for $pv"
 fi
-[[ "$response" == *Invalid* && "$response" == *"a selected local backing is immutable"* ]] || fail "unexpected backing change result: $response"
+[[ "$response" == *"metadata.annotations[$annotation]: a selected local backing is immutable"* ]] ||
+    fail "unexpected backing change result: $response"
 expect "$(pv_choice "$pv")" "$choice" "immutable backing"
 k -n "$ns" delete pod reader --timeout=45s
 pod reader "$pv" "$worker" true
