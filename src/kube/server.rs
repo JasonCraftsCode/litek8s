@@ -36,6 +36,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use super::admission;
 use super::agent::AgentHub;
+use super::audit::{self, RequestAudit};
 use super::defaults;
 use super::discovery;
 use super::join;
@@ -52,7 +53,7 @@ use super::tls;
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 
-const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// How long a list continue token stays valid (etcd's default compaction
 /// interval in the API server).
 const CONTINUE_TTL_SECS: i64 = 300;
@@ -139,6 +140,8 @@ pub struct ApiServerConfig {
     pub authorization_mode: super::rbac::Mode,
     /// Bearer authentication settings, including the optional Kubernetes behavior.
     pub token_auth: super::token_auth::TokenAuthConfig,
+    /// Request audit policy and local log, disabled by default.
+    pub audit: audit::Options,
 }
 
 /// Loads an image archive into the local node (`litek8s dev load`).
@@ -207,8 +210,9 @@ pub struct ApiState {
     crd_cache: std::sync::Mutex<HashMap<String, CachedCrd>>,
     /// Metrics, log search and alerts, when on (crate::obs).
     pub(crate) obs: std::sync::OnceLock<Arc<crate::obs::server::Obs>>,
-    /// `--authorization-mode` and the audit log's bookkeeping.
+    /// `--authorization-mode` and RBAC decision diagnostics.
     pub(crate) authz: super::authn::Authz,
+    audit: Option<Arc<audit::Audit>>,
     /// This state, for the admission of its own writes (`admit_internal`),
     /// which calls webhooks with an `Arc`. Set by [`ApiState::adopt`].
     me: std::sync::OnceLock<std::sync::Weak<ApiState>>,
@@ -281,6 +285,7 @@ impl ApiState {
             crd_cache: Default::default(),
             obs: std::sync::OnceLock::new(),
             authz: Default::default(),
+            audit: None,
             me: Default::default(),
             rbac: Default::default(),
         };
@@ -303,6 +308,12 @@ impl ApiState {
     /// Load bearer authentication settings before serving.
     pub fn configure_token_auth(&mut self, config: &super::token_auth::TokenAuthConfig) -> Result<()> {
         self.authz.tokens = super::token_auth::TokenAuth::load(config)?;
+        Ok(())
+    }
+
+    /// Open the request audit sink before serving.
+    pub fn configure_audit(&mut self, options: &audit::Options) -> Result<()> {
+        self.audit = audit::Audit::open(options)?;
         Ok(())
     }
 
@@ -488,6 +499,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     use crate::integrations::StorageBackend;
     let ha_mode = config.cluster_init || config.join_server.is_some() || config.data_dir.as_deref().is_some_and(super::ha::is_member);
     config.integrations.validate(config.data_dir.as_deref(), ha_mode)?;
+    let audit = audit::Audit::open(&config.audit)?;
     if config.run_node {
         config.node_integrations.validate(config.runtime)?;
         config.node_integrations.check_node_host(config.runtime)?;
@@ -568,6 +580,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     state.lifecycle = config.lifecycle.clone();
     state.set_authorization_mode(config.authorization_mode);
     state.configure_token_auth(&config.token_auth)?;
+    state.audit = audit;
     state.agents_welcome.send_replace(false);
     let state = Arc::new(state);
     state.adopt();
@@ -992,7 +1005,7 @@ async fn serve_listener_filtered(state: Arc<ApiState>, listener: TcpListener, lo
                 service_fn(move |req| {
                     let state = service_state.clone();
                     let conn = conn.clone();
-                    async move { Ok::<_, Infallible>(handle(state, req, &conn).await) }
+                    async move { Ok::<_, Infallible>(handle(state, req, &conn, peer.ip()).await) }
                 })
             };
             match state.tls().filter(|_| is_tls) {
@@ -1103,9 +1116,21 @@ pub(crate) struct Req {
     content_type: String,
     body: Bytes,
     headers: hyper::HeaderMap,
-    upgrade: std::sync::Mutex<Option<hyper::upgrade::OnUpgrade>>,
+    upgrade: std::sync::Mutex<Option<PendingUpgrade>>,
+    audit: Option<audit::CaptureRequest>,
     /// Who sent it (`None`: no credentials, authorization mode AlwaysAllow).
     pub(crate) user: Option<super::rbac::UserInfo>,
+}
+
+pub(crate) struct PendingUpgrade {
+    upgrade: hyper::upgrade::OnUpgrade,
+    audit: Option<audit::UpgradeAudit>,
+}
+
+impl PendingUpgrade {
+    pub(crate) async fn wait(self) -> Result<(hyper::upgrade::Upgraded, Option<audit::UpgradeAudit>), hyper::Error> {
+        Ok((self.upgrade.await?, self.audit))
+    }
 }
 
 impl Req {
@@ -1156,7 +1181,7 @@ impl Req {
         &self.body
     }
 
-    pub(crate) fn take_upgrade(&self) -> Option<hyper::upgrade::OnUpgrade> {
+    pub(crate) fn take_upgrade(&self) -> Option<PendingUpgrade> {
         self.upgrade.lock().unwrap().take()
     }
 
@@ -1171,6 +1196,7 @@ impl Req {
             body: self.body.clone(),
             headers: self.headers.clone(),
             upgrade: std::sync::Mutex::new(None),
+            audit: None,
             user: self.user.clone(),
         }
     }
@@ -1419,11 +1445,53 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::authn::Conn) -> Response<Body> {
+async fn handle(state: Arc<ApiState>, req: Request<Incoming>, conn: &super::authn::Conn, peer: IpAddr) -> Response<Body> {
     let started = Instant::now();
     if req.uri().path().starts_with(super::ha::net::PREFIX) {
         return super::ha::serve(&state, req).await;
     }
+    if let Some(audit) = &state.audit
+        && !super::authn::is_agent_rpc(req.method(), req.uri().path())
+    {
+        return Box::pin(handle_audited(audit.clone(), state, req, conn, peer, started)).await;
+    }
+    handle_http(state, req, conn, started, None).await
+}
+
+async fn handle_audited(
+    audit: Arc<audit::Audit>,
+    state: Arc<ApiState>,
+    mut req: Request<Incoming>,
+    conn: &super::authn::Conn,
+    peer: IpAddr,
+    started: Instant,
+) -> Response<Body> {
+    use futures_util::FutureExt;
+    let mut audit = RequestAudit::new(audit, &req, peer);
+    let id = audit.id().clone();
+    req.headers_mut().insert(audit::ID_HEADER, id.clone());
+    let result = std::panic::AssertUnwindSafe(handle_http(state, req, conn, started, Some(&mut audit)))
+        .catch_unwind().await;
+    match result {
+        Ok(response) => {
+            let mut response = audit.finish(response).await;
+            response.headers_mut().insert(audit::ID_HEADER, id);
+            response
+        }
+        Err(panic) => {
+            audit.panic().await;
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+async fn handle_http(
+    state: Arc<ApiState>,
+    mut req: Request<Incoming>,
+    conn: &super::authn::Conn,
+    started: Instant,
+    mut audit: Option<&mut RequestAudit>,
+) -> Response<Body> {
     let query = parse_query(req.uri().query());
     if let Some(backend) = &state.etcd {
         let path = req.uri().path();
@@ -1432,11 +1500,16 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         if !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations") {
             let minimum = query.get("resourceVersion").and_then(|rv| rv.parse().ok());
             if let Err(error) = backend.barrier(minimum).await {
+                if let Some(audit) = audit
+                    && !Box::pin(audit.begin(req.method().as_str(), path, &query, None, None)).await
+                {
+                    return audit::unavailable().into_response();
+                }
                 return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", error.to_string()).into_response();
             }
         }
     }
-    let user = match super::authn::check(&state, req.method(), req.uri().path(), &query, req.headers(), conn).await {
+    let user = match super::authn::check(&state, req.method(), req.uri().path(), &query, req.headers(), conn, audit.as_deref_mut()).await {
         Ok(user) => user,
         Err(e) => {
             if state.log_requests {
@@ -1448,7 +1521,10 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
     let upgrade = req
         .headers()
         .contains_key(hyper::header::UPGRADE)
-        .then(|| hyper::upgrade::on(&mut req));
+        .then(|| PendingUpgrade {
+            upgrade: hyper::upgrade::on(&mut req),
+            audit: audit.as_deref_mut().and_then(RequestAudit::upgrade),
+        });
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_string();
     if path == IMAGES_PATH && parts.method == Method::POST {
@@ -1486,6 +1562,7 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
                 .into_response();
         }
     };
+    let capture = audit.and_then(|audit| audit.capture(!body.is_empty()));
     let req = Req {
         method: parts.method.clone(),
         path: path.clone(),
@@ -1496,6 +1573,7 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         body,
         headers: parts.headers.clone(),
         upgrade: std::sync::Mutex::new(upgrade),
+        audit: capture,
         user,
     };
     if let Some(resp) = crate::obs::api::route(&state, &req.method, &path, &req.raw_query, &req.body, &req.content_type).await {
@@ -1882,14 +1960,29 @@ fn parse_body(req: &Req) -> Result<Value, ApiError> {
     if req.body.is_empty() {
         return Err(ApiError::bad_request("the request body is empty"));
     }
-    if protobuf::is_protobuf(&req.body) {
-        return protobuf::decode(&req.body).map_err(|e| ApiError::bad_request(format!("{e:#}")));
-    }
-    if req.content_type.contains("yaml") {
+    let object = if protobuf::is_protobuf(&req.body) {
+        protobuf::decode(&req.body).map_err(|e| ApiError::bad_request(format!("{e:#}")))
+    } else if req.content_type.contains("yaml") {
         serde_yaml::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid YAML body: {e}")))
     } else {
         serde_json::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))
+    }?;
+    if let Some(audit) = &req.audit {
+        audit.object(&object);
     }
+    Ok(object)
+}
+
+fn parse_patch(req: &Req, yaml: bool) -> Result<Value, ApiError> {
+    let body = if yaml {
+        serde_yaml::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))
+    } else {
+        serde_json::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))
+    }?;
+    if let Some(audit) = &req.audit {
+        audit.patch(&body);
+    }
+    Ok(body)
 }
 
 fn token_request_invalid(name: &str, field: &str, message: &str) -> ApiError {
@@ -1930,6 +2023,9 @@ async fn resource_request(
 ) -> Result<Response<Body>, ApiError> {
     // A group version an APIService delegates to an extension API server.
     if let Some(api) = super::aggregator::service_for(state, group, version) {
+        if let Some(audit) = &req.audit {
+            audit.skip_response();
+        }
         return super::aggregator::proxy(state, &api, &req.path, req).await;
     }
     if group == crate::obs::resource_metrics::GROUP && version == crate::obs::resource_metrics::VERSION {
@@ -1965,9 +2061,15 @@ async fn resource_request(
         }
         match rest {
             ["namespaces", ns, "pods", name, "proxy", tail @ ..] => {
+                if let Some(audit) = &req.audit {
+                    audit.skip_response();
+                }
                 return super::proxy::pod(state, ns, name, &proxied(tail), req).await;
             }
             ["namespaces", ns, "services", name, "proxy", tail @ ..] => {
+                if let Some(audit) = &req.audit {
+                    audit.skip_response();
+                }
                 return super::proxy::service(state, ns, name, &proxied(tail), req).await;
             }
             _ => {}
@@ -2025,6 +2127,9 @@ async fn resource_request(
             state.token_request(ns.unwrap_or_default(), name, req)
         }
         (&Method::POST, Some(name), Some("eviction")) if is_pods(rt) => {
+            if req.audit.is_some() && !req.body.is_empty() {
+                let _ = parse_body(req);
+            }
             let key = key_for(rt, ns, name);
             let old = self_get(state, &key, rt, name)?;
             state.check_disruption_budgets(ns.unwrap_or_default(), &old)?;
@@ -2139,7 +2244,7 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
     let servers = join::server_list(state);
     let state = state.clone();
     tokio::spawn(async move {
-        let Ok(upgraded) = on_upgrade.await else { return };
+        let Ok((upgraded, _audit)) = on_upgrade.wait().await else { return };
         // What the agent is told (and, from it, every pod it starts: their
         // resolver, where they reach the API) must not be what this server
         // looked like before its DNS was up.
@@ -2680,11 +2785,7 @@ impl ApiState {
     ) -> Result<Response<Body>, ApiError> {
         let ct = req.content_type.split(';').next().unwrap_or_default().trim();
         let is_apply = ct == "application/apply-patch+yaml" || ct == "application/apply-patch+cbor";
-        let body: Value = if is_apply || ct.contains("yaml") {
-            serde_yaml::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?
-        } else {
-            serde_json::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?
-        };
+        let body = parse_patch(req, is_apply || ct.contains("yaml"))?;
         if is_apply {
             self.strict_fields(rt, req, &body, true)?;
         }
@@ -2873,6 +2974,9 @@ impl ApiState {
     }
 
     async fn delete_collection(&self, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
+        if req.audit.is_some() && !req.body.is_empty() {
+            let _ = parse_body(req);
+        }
         let labels = LabelSelector::parse(req.q("labelSelector").unwrap_or_default())
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let fields = FieldSelector::parse(req.q("fieldSelector").unwrap_or_default())
@@ -3156,8 +3260,7 @@ impl ApiState {
                 Method::GET => return Ok(json_response(StatusCode::OK, &current)),
                 Method::PUT => parse_body(req)?,
                 Method::PATCH => {
-                    let body: Value = serde_json::from_slice(&req.body)
-                        .map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?;
+                    let body = parse_patch(req, false)?;
                     let mut s = current.clone();
                     if req.content_type.starts_with("application/json-patch+json") {
                         patch::json_patch(&mut s, &body).map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -4879,6 +4982,15 @@ impl ApiState {
         };
         if write {
             let (mut parts, bytes) = cluster.peers.send(addr, Duration::from_secs(60), build).await.map_err(unreachable)?;
+            if parts.status.is_success() && !req.body.is_empty() && req.audit.is_some() {
+                // The handler on the serving peer decoded the payload. Keep
+                // the same request metadata on the ingress audit event.
+                if req.method == Method::PATCH {
+                    let _ = parse_patch(req, req.content_type.contains("yaml") || req.content_type.contains("cbor"));
+                } else {
+                    let _ = parse_body(req);
+                }
+            }
             if let Some(index) = parts.headers.get(APPLIED_HEADER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()) {
                 cluster.wait_applied(index, Duration::from_secs(10)).await;
             }
@@ -4892,7 +5004,7 @@ impl ApiState {
             let peer = hyper::upgrade::on(&mut resp);
             if let Some(client) = upgrade {
                 tokio::spawn(async move {
-                    if let (Ok(p), Ok(c)) = (peer.await, client.await) {
+                    if let (Ok(p), Ok((c, _audit))) = (peer.await, client.wait().await) {
                         let (mut p, mut c) = (TokioIo::new(p), TokioIo::new(c));
                         let _ = tokio::io::copy_bidirectional(&mut p, &mut c).await;
                     }
@@ -5060,6 +5172,9 @@ impl ApiState {
         let mut out = String::new();
         self.metrics.render(&mut out);
         out.push_str(&self.request_metrics.render());
+        if let Some(audit) = &self.audit {
+            audit.render_metrics(&mut out);
+        }
         if self.integrations().enable_rollout_policy {
             super::controllers::rollout::render_metrics(self, &mut out);
         }

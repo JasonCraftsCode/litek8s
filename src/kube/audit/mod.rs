@@ -1,0 +1,847 @@
+//! Request auditing for the Kubernetes HTTP frontend. One local writer per
+//! enabled server, with stock v1 policies and JSON Lines v1 events.
+
+mod file;
+mod policy;
+
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, SecondsFormat, Utc};
+use http_body_util::BodyExt;
+use hyper::body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint};
+use hyper::header::{CONTENT_TYPE, HeaderValue, USER_AGENT};
+use hyper::{Request, Response, StatusCode};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+use super::rbac::{Attributes, UserInfo, attributes_of};
+use super::server::{ApiError, Body, MAX_BODY_BYTES, full, random_uid};
+use file::LogFile;
+use policy::{Level, Policy, Selection, Stage};
+
+pub(crate) const ID_HEADER: &str = "audit-id";
+const BUFFER: usize = 128;
+
+pub(super) fn unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "InternalError",
+        "failed to store audit event",
+    )
+}
+
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct Options {
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "audit_log_path",
+        help = "Audit policy (audit.k8s.io/v1 Policy)"
+    )]
+    pub audit_policy_file: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "audit_policy_file",
+        help = "Local audit event log (JSON Lines)"
+    )]
+    pub audit_log_path: Option<PathBuf>,
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Rotate the audit log at this size in MiB (0 uses 100 MiB)"
+    )]
+    pub audit_log_maxsize: u64,
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Keep at most this many rotated audit logs (0 is unlimited)"
+    )]
+    pub audit_log_maxbackup: usize,
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Keep rotated audit logs for this many days (0 is unlimited)"
+    )]
+    pub audit_log_maxage: u64,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "blocking",
+        help = "Audit file failure mode"
+    )]
+    pub audit_log_mode: Mode,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Wait for the file write and allow the request if the sink fails.
+    #[default]
+    Blocking,
+    /// Reject the request if the selected RequestReceived event cannot be written.
+    BlockingStrict,
+}
+
+pub(crate) struct Audit {
+    policy: Policy,
+    mode: Mode,
+    writer: mpsc::Sender<WriteEvent>,
+    stats: Arc<Stats>,
+    max_response_bytes: u64,
+}
+
+#[derive(Default)]
+struct Stats {
+    events: AtomicU64,
+    errors: AtomicU64,
+    dropped: AtomicU64,
+    rejected: AtomicU64,
+    last_error: Mutex<Option<Instant>>,
+}
+
+impl Stats {
+    fn error(&self, error: impl std::fmt::Display) {
+        self.errors.fetch_add(1, Relaxed);
+        let mut last = self.last_error.lock().unwrap();
+        if last.is_none_or(|time| time.elapsed() >= Duration::from_secs(60)) {
+            *last = Some(Instant::now());
+            eprintln!("apiserver: audit log: {error}");
+        }
+    }
+}
+
+struct WriteEvent {
+    event: Event,
+    written: Option<oneshot::Sender<bool>>,
+}
+
+impl Audit {
+    pub fn open(options: &Options) -> Result<Option<Arc<Self>>> {
+        let (policy, path) = match (&options.audit_policy_file, &options.audit_log_path) {
+            (None, None) => return Ok(None),
+            (Some(policy), Some(path)) => (Policy::load(policy)?, path),
+            _ => {
+                anyhow::bail!("--audit-policy-file and --audit-log-path must be supplied together")
+            }
+        };
+        ensure!(
+            path != std::path::Path::new("-"),
+            "--audit-log-path requires a local file path"
+        );
+        let size = if options.audit_log_maxsize == 0 {
+            file::DEFAULT_MAX_SIZE_MIB
+        } else {
+            options.audit_log_maxsize
+        };
+        let max_record_bytes = size
+            .checked_mul(1024 * 1024)
+            .context("audit log size is too large")?;
+        let max_age = if options.audit_log_maxage == 0 {
+            None
+        } else {
+            Some(
+                chrono::Duration::try_days(options.audit_log_maxage.try_into()?)
+                    .context("audit log age is too large")?,
+            )
+        };
+        let mut log = LogFile::open(path, max_record_bytes, options.audit_log_maxbackup, max_age)
+            .with_context(|| format!("open audit log {}", path.display()))?;
+        let (writer, mut pending) = mpsc::channel::<WriteEvent>(BUFFER);
+        let stats = Arc::new(Stats::default());
+        let writer_stats = stats.clone();
+        std::thread::Builder::new()
+            .name("litek8s-audit".into())
+            .spawn(move || {
+                let mut line = Vec::new();
+                while let Some(WriteEvent { event, written }) = pending.blocking_recv() {
+                    line.clear();
+                    let result = serde_json::to_writer(&mut line, &event)
+                        .map_err(io::Error::other)
+                        .and_then(|()| {
+                            line.push(b'\n');
+                            log.write(&line)
+                        });
+                    // Drop the event's allocation before notifying its caller.
+                    drop(event);
+                    let success = result.is_ok();
+                    if let Err(error) = result {
+                        writer_stats.error(error);
+                    }
+                    if let Some(written) = written {
+                        let _ = written.send(success);
+                    }
+                    if line.capacity() > 64 * 1024 {
+                        line = Vec::new();
+                    }
+                }
+            })
+            .context("start audit log writer")?;
+        let max_response_bytes = max_record_bytes.min(MAX_BODY_BYTES as u64);
+        Ok(Some(Arc::new(Self {
+            policy,
+            mode: options.audit_log_mode,
+            writer,
+            stats,
+            max_response_bytes,
+        })))
+    }
+
+    async fn emit(&self, event: Event) -> bool {
+        self.stats.events.fetch_add(1, Relaxed);
+        let (written, wait) = oneshot::channel();
+        if self
+            .writer
+            .send(WriteEvent {
+                event,
+                written: Some(written),
+            })
+            .await
+            .is_err()
+        {
+            self.stats.error("writer stopped");
+            return false;
+        }
+        wait.await.unwrap_or_else(|_| {
+            self.stats.error("writer stopped");
+            false
+        })
+    }
+
+    fn emit_on_drop(&self, event: Event) {
+        self.stats.events.fetch_add(1, Relaxed);
+        if let Err(error) = self.writer.try_send(WriteEvent {
+            event,
+            written: None,
+        }) {
+            self.stats.dropped.fetch_add(1, Relaxed);
+            self.stats.error(error);
+        }
+    }
+
+    pub fn render_metrics(&self, out: &mut String) {
+        use std::fmt::Write;
+        for (name, value) in [
+            (
+                "apiserver_audit_event_total",
+                self.stats.events.load(Relaxed),
+            ),
+            (
+                "apiserver_audit_requests_rejected_total",
+                self.stats.rejected.load(Relaxed),
+            ),
+            (
+                "litek8s_audit_log_queue_dropped_total",
+                self.stats.dropped.load(Relaxed),
+            ),
+        ] {
+            let _ = writeln!(out, "# TYPE {name} counter\n{name} {value}");
+        }
+        let _ = writeln!(
+            out,
+            "# TYPE apiserver_audit_error_total counter\napiserver_audit_error_total{{plugin=\"log\"}} {}",
+            self.stats.errors.load(Relaxed)
+        );
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Event {
+    kind: &'static str,
+    api_version: &'static str,
+    #[serde(rename = "auditID")]
+    id: String,
+    level: Level,
+    stage: Stage,
+    #[serde(rename = "requestURI")]
+    request_uri: String,
+    verb: String,
+    user: UserInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    impersonated_user: Option<UserInfo>,
+    #[serde(rename = "sourceIPs")]
+    source_ips: Vec<IpAddr>,
+    user_agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    object_ref: Option<ObjectRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_status: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_object: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_object: Option<Value>,
+    request_received_timestamp: String,
+    stage_timestamp: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    annotations: BTreeMap<&'static str, String>,
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ObjectRef {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    resource: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    subresource: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    namespace: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    api_group: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    api_version: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    uid: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    resource_version: String,
+}
+
+pub(crate) struct RequestAudit {
+    audit: Arc<Audit>,
+    id: HeaderValue,
+    received: DateTime<Utc>,
+    uri: String,
+    source_ips: Vec<IpAddr>,
+    user_agent: String,
+    record: Option<Record>,
+}
+
+struct Record {
+    audit: Arc<Audit>,
+    selection: Selection,
+    event: Event,
+    long_running: bool,
+    failed_authentication: bool,
+    capture: Option<Arc<Mutex<Capture>>>,
+    upgrade: Option<Arc<Mutex<UpgradeState>>>,
+}
+
+#[derive(Default)]
+struct Capture {
+    metadata: ObjectRef,
+    request_object: Option<Value>,
+    skip_response_object: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct CaptureRequest {
+    selection: Selection,
+    capture: Arc<Mutex<Capture>>,
+}
+
+impl CaptureRequest {
+    pub fn object(&self, value: &Value) {
+        let mut capture = self.capture.lock().unwrap();
+        let metadata = &mut capture.metadata;
+        for (field, target) in [
+            ("name", &mut metadata.name),
+            ("namespace", &mut metadata.namespace),
+            ("uid", &mut metadata.uid),
+            ("resourceVersion", &mut metadata.resource_version),
+        ] {
+            if let Some(value) = value
+                .get("metadata")
+                .and_then(|m| m.get(field))
+                .and_then(Value::as_str)
+            {
+                value.clone_into(target);
+            }
+        }
+        self.capture_body(&mut capture, value, true);
+    }
+
+    pub fn patch(&self, value: &Value) {
+        if self.selection.level >= Level::Request {
+            self.capture_body(&mut self.capture.lock().unwrap(), value, false);
+        }
+    }
+
+    pub fn skip_response(&self) {
+        self.capture.lock().unwrap().skip_response_object = true;
+    }
+
+    fn capture_body(&self, capture: &mut Capture, value: &Value, remove_managed_fields: bool) {
+        if self.selection.level >= Level::Request && capture.request_object.is_none() {
+            let mut value = value.clone();
+            if remove_managed_fields && self.selection.omit_managed_fields {
+                omit_managed_fields(&mut value);
+            }
+            capture.request_object = Some(value);
+        }
+    }
+}
+
+impl RequestAudit {
+    pub fn new(audit: Arc<Audit>, req: &Request<Incoming>, peer: IpAddr) -> Self {
+        let received = Utc::now();
+        let id = req
+            .headers()
+            .get(ID_HEADER)
+            .filter(|id| !id.is_empty())
+            .cloned()
+            .unwrap_or_else(new_id);
+        let uri = req
+            .uri()
+            .path_and_query()
+            .map_or("/", |uri| uri.as_str())
+            .to_owned();
+        let mut user_agent = req
+            .headers()
+            .get(USER_AGENT)
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+            .unwrap_or_default();
+        if user_agent.len() > 1024 {
+            let mut end = 1024;
+            while !user_agent.is_char_boundary(end) {
+                end -= 1;
+            }
+            user_agent.truncate(end);
+            user_agent.push_str("...TRUNCATED");
+        }
+        let mut source_ips: Vec<IpAddr> = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .into_iter()
+            .flat_map(|v| v.split(','))
+            .filter_map(|v| v.trim().parse().ok())
+            .collect();
+        if let Some(real) = req
+            .headers()
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok())
+            && !source_ips.contains(&real)
+        {
+            source_ips.push(real);
+        }
+        if source_ips.last() != Some(&peer) {
+            source_ips.push(peer);
+        }
+        Self {
+            audit,
+            id,
+            received,
+            uri,
+            source_ips,
+            user_agent,
+            record: None,
+        }
+    }
+
+    pub fn id(&self) -> &HeaderValue {
+        &self.id
+    }
+
+    pub async fn begin(
+        &mut self,
+        method: &str,
+        path: &str,
+        query: &HashMap<String, String>,
+        user: Option<&UserInfo>,
+        auth_failure: Option<String>,
+    ) -> bool {
+        let attrs = audit_attributes(method, path, query);
+        let Some(selection) = self.audit.policy.select(&attrs, user) else {
+            return true;
+        };
+        let failed_authentication = auth_failure.is_some();
+        let long_running = !failed_authentication
+            && (matches!(attrs.verb.as_str(), "watch" | "proxy")
+                || matches!(
+                    attrs.subresource.as_str(),
+                    "attach" | "exec" | "log" | "portforward" | "proxy"
+                ));
+        let object_ref = attrs.resource_request.then_some(ObjectRef {
+            namespace: attrs.namespace,
+            name: attrs.name,
+            resource: attrs.resource,
+            subresource: attrs.subresource,
+            api_group: attrs.api_group,
+            api_version: attrs.api_version,
+            ..Default::default()
+        });
+        let received = timestamp(self.received);
+        let event = Event {
+            kind: "Event",
+            api_version: "audit.k8s.io/v1",
+            id: String::from_utf8_lossy(self.id.as_bytes()).into_owned(),
+            level: selection.level,
+            stage: Stage::RequestReceived,
+            verb: attrs.verb,
+            request_uri: std::mem::take(&mut self.uri),
+            user: user.cloned().unwrap_or_default(),
+            source_ips: std::mem::take(&mut self.source_ips),
+            user_agent: std::mem::take(&mut self.user_agent),
+            object_ref,
+            request_received_timestamp: received.clone(),
+            stage_timestamp: received,
+            response_status: auth_failure.map(|message| json!({"message": message})),
+            impersonated_user: None,
+            request_object: None,
+            response_object: None,
+            annotations: BTreeMap::new(),
+        };
+        self.record = Some(Record {
+            audit: self.audit.clone(),
+            selection,
+            event,
+            long_running,
+            failed_authentication,
+            capture: None,
+            upgrade: None,
+        });
+        if !failed_authentication
+            && !selection.omits(Stage::RequestReceived)
+            && !self
+                .audit
+                .emit(self.record.as_ref().unwrap().event.clone())
+                .await
+            && self.audit.mode == Mode::BlockingStrict
+        {
+            self.record = None;
+            self.audit.stats.rejected.fetch_add(1, Relaxed);
+            return false;
+        }
+        true
+    }
+
+    pub fn impersonated(&mut self, user: &UserInfo) {
+        if let Some(record) = &mut self.record {
+            record.event.impersonated_user = Some(user.clone());
+        }
+    }
+
+    pub fn authorize(&mut self, decision: &'static str, reason: &str) {
+        if let Some(record) = &mut self.record {
+            record
+                .event
+                .annotations
+                .insert("authorization.k8s.io/decision", decision.into());
+            record
+                .event
+                .annotations
+                .insert("authorization.k8s.io/reason", reason.into());
+        }
+    }
+
+    pub fn capture(&mut self, has_body: bool) -> Option<CaptureRequest> {
+        let record = self.record.as_mut()?;
+        record.event.object_ref.as_ref()?;
+        if !has_body && record.selection.level != Level::RequestResponse {
+            return None;
+        }
+        let capture = record.capture.get_or_insert_with(Default::default).clone();
+        Some(CaptureRequest {
+            selection: record.selection,
+            capture,
+        })
+    }
+
+    pub fn upgrade(&mut self) -> Option<UpgradeAudit> {
+        let record = self.record.as_mut()?;
+        if !record.long_running || record.selection.omits(Stage::ResponseComplete) {
+            return None;
+        }
+        let state = Arc::new(Mutex::new(UpgradeState::Waiting));
+        record.upgrade = Some(state.clone());
+        Some(UpgradeAudit(state))
+    }
+
+    pub async fn finish(mut self, response: Response<Body>) -> Response<Body> {
+        let Some(mut record) = self.record.take() else {
+            return response;
+        };
+        let code = response.status();
+        if record.failed_authentication {
+            record.event.response_status.as_mut().unwrap()["code"] = json!(code.as_u16());
+            record.emit(Stage::ResponseStarted).await;
+            return response;
+        }
+        record.apply_capture();
+        let (parts, mut body) = response.into_parts();
+        record.event.response_status = Some(json!({"code": code.as_u16()}));
+        let local_response = !record
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.lock().unwrap().skip_response_object);
+        let wants_response_object = record.event.object_ref.is_some()
+            && record.selection.level == Level::RequestResponse
+            && (!record.long_running || code.is_client_error() || code.is_server_error())
+            && local_response;
+        let may_be_status = code.is_client_error() || code.is_server_error();
+        let json = parts
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("application/json"));
+        if (wants_response_object || (may_be_status && local_response))
+            && json
+            && body
+                .size_hint()
+                .exact()
+                .is_some_and(|size| size <= self.audit.max_response_bytes)
+        {
+            // Locally produced JSON replies are already buffered. This keeps
+            // all streaming and arbitrary upstream bodies on their normal path.
+            body = match body.collect().await {
+                Ok(data) => {
+                    let data = data.to_bytes();
+                    if let Ok(mut value) = serde_json::from_slice::<Value>(&data) {
+                        if value["kind"] == "Status" {
+                            for field in ["status", "reason"] {
+                                if let Some(field_value) = value.get(field).and_then(Value::as_str)
+                                {
+                                    record.event.response_status.as_mut().unwrap()[field] =
+                                        json!(field_value);
+                                }
+                            }
+                        }
+                        if wants_response_object {
+                            if record.selection.omit_managed_fields {
+                                omit_managed_fields(&mut value);
+                            }
+                            record.event.response_object = Some(value);
+                        }
+                    }
+                    full(data)
+                }
+                Err(error) => StreamError(Some(error)).boxed_unsync(),
+            };
+        } else if wants_response_object
+            && json
+            && body.size_hint().lower() > self.audit.max_response_bytes
+        {
+            record.event.annotations.insert(
+                "audit.litek8s.dev/response-object",
+                "omitted: size limit".into(),
+            );
+        }
+        if record.long_running && !record.selection.omits(Stage::ResponseStarted) {
+            record.event.set_stage(Stage::ResponseStarted);
+            self.audit.emit(record.event.clone()).await;
+        }
+        let body = if record.selection.omits(Stage::ResponseComplete) {
+            body
+        } else if code == StatusCode::SWITCHING_PROTOCOLS
+            && let Some(upgrade) = record.upgrade.take()
+        {
+            let mut state = upgrade.lock().unwrap();
+            if matches!(*state, UpgradeState::Waiting) {
+                *state = UpgradeState::Ready(Box::new(record));
+            } else {
+                record.finish_on_drop(Stage::ResponseComplete);
+            }
+            body
+        } else if record.long_running && body.size_hint().exact().is_none() {
+            StreamBody {
+                inner: body,
+                record: Some(record),
+            }
+            .boxed_unsync()
+        } else {
+            record.emit(Stage::ResponseComplete).await;
+            body
+        };
+        Response::from_parts(parts, body)
+    }
+
+    pub async fn panic(mut self) {
+        if let Some(mut record) = self.record.take() {
+            record.apply_capture();
+            record.event.response_status = Some(panic_status());
+            record.emit(Stage::Panic).await;
+        }
+    }
+}
+
+impl Drop for RequestAudit {
+    fn drop(&mut self) {
+        if let Some(mut record) = self.record.take()
+            && !record.failed_authentication
+        {
+            record.apply_capture();
+            record.event.response_status = Some(
+                json!({"code": 200, "status": "Success", "message": "Connection closed early"}),
+            );
+            if record.long_running && !record.selection.omits(Stage::ResponseStarted) {
+                record.event.set_stage(Stage::ResponseStarted);
+                record.audit.emit_on_drop(record.event.clone());
+            }
+            record.finish_on_drop(Stage::ResponseComplete);
+        }
+    }
+}
+
+impl Event {
+    fn set_stage(&mut self, stage: Stage) {
+        self.stage = stage;
+        self.stage_timestamp = timestamp(Utc::now());
+    }
+}
+
+impl Record {
+    fn apply_capture(&mut self) {
+        let (Some(capture), Some(object_ref)) = (&self.capture, self.event.object_ref.as_mut())
+        else {
+            return;
+        };
+        let mut capture = capture.lock().unwrap();
+        let metadata = std::mem::take(&mut capture.metadata);
+        if object_ref.name.is_empty() {
+            object_ref.name = metadata.name;
+        }
+        if object_ref.namespace.is_empty() {
+            object_ref.namespace = metadata.namespace;
+        }
+        object_ref.uid = metadata.uid;
+        object_ref.resource_version = metadata.resource_version;
+        self.event.request_object = capture.request_object.take();
+    }
+
+    async fn emit(mut self, stage: Stage) {
+        if !self.selection.omits(stage) {
+            self.event.set_stage(stage);
+            self.audit.emit(self.event).await;
+        }
+    }
+
+    fn finish_on_drop(mut self, stage: Stage) {
+        if !self.selection.omits(stage) {
+            self.event.set_stage(stage);
+            self.audit.emit_on_drop(self.event);
+        }
+    }
+}
+
+fn panic_status() -> Value {
+    json!({"code": 500, "status": "Failure", "reason": "InternalError", "message": "APIServer panicked"})
+}
+
+fn finish_stream(mut record: Record) {
+    if std::thread::panicking() {
+        record.event.response_status = Some(panic_status());
+        record.finish_on_drop(Stage::Panic);
+    } else {
+        record.finish_on_drop(Stage::ResponseComplete);
+    }
+}
+
+enum UpgradeState {
+    Waiting,
+    Ready(Box<Record>),
+    Closed,
+}
+
+pub(crate) struct UpgradeAudit(Arc<Mutex<UpgradeState>>);
+
+impl Drop for UpgradeAudit {
+    fn drop(&mut self) {
+        let state = std::mem::replace(&mut *self.0.lock().unwrap(), UpgradeState::Closed);
+        if let UpgradeState::Ready(record) = state {
+            finish_stream(*record);
+        }
+    }
+}
+
+struct StreamBody {
+    inner: Body,
+    record: Option<Record>,
+}
+
+impl HttpBody for StreamBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for StreamBody {
+    fn drop(&mut self) {
+        if let Some(record) = self.record.take() {
+            finish_stream(record);
+        }
+    }
+}
+
+struct StreamError(Option<io::Error>);
+
+impl HttpBody for StreamError {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        Poll::Ready(self.0.take().map(Err))
+    }
+}
+
+fn timestamp(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn new_id() -> HeaderValue {
+    HeaderValue::from_str(&random_uid()).unwrap()
+}
+
+fn audit_attributes(method: &str, path: &str, query: &HashMap<String, String>) -> Attributes {
+    let mut attrs = attributes_of(method, path, query);
+    if !attrs.resource_request {
+        attrs.verb = method.to_ascii_lowercase();
+    } else if method == "GET"
+        && attrs.resource == "pods"
+        && matches!(
+            attrs.subresource.as_str(),
+            "exec" | "attach" | "portforward"
+        )
+    {
+        // RBAC additionally checks create permission on WebSocket upgrades.
+        attrs.verb = "get".into();
+    }
+    attrs
+}
+
+fn omit_managed_fields(value: &mut Value) {
+    if let Some(metadata) = value.get_mut("metadata").and_then(Value::as_object_mut) {
+        metadata.remove("managedFields");
+    }
+    if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            omit_managed_fields(item);
+        }
+    }
+    if value["kind"] == "Table"
+        && let Some(rows) = value.get_mut("rows").and_then(Value::as_array_mut)
+    {
+        for row in rows {
+            if let Some(object) = row.get_mut("object") {
+                omit_managed_fields(object);
+            }
+        }
+    }
+}

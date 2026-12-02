@@ -490,6 +490,8 @@ enum Command {
         #[command(flatten)]
         authn: AuthnArgs,
         #[command(flatten)]
+        audit: crate::kube::audit::Options,
+        #[command(flatten)]
         obs: ObsArgs,
     },
     #[command(
@@ -899,6 +901,7 @@ pub async fn run() -> Result<()> {
             raft_port,
             authorization_mode,
             authn,
+            audit,
             obs,
         } => {
             integrations.enable_csi = node_integrations.enable_csi;
@@ -965,6 +968,7 @@ pub async fn run() -> Result<()> {
                 obs: obs.config()?,
                 authorization_mode,
                 token_auth: authn.config()?,
+                audit,
             })
             .await
         }

@@ -81,6 +81,7 @@ impl Server {
             raft_listener: Some(raft_listener),
             authorization_mode: litek8s::kube::rbac::Mode::AlwaysAllow,
             token_auth: Default::default(),
+            audit: Default::default(),
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let label = name.to_string();

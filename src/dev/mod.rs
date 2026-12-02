@@ -1600,6 +1600,7 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
         // credentials, and every client is an administrator.
         authorization_mode: crate::kube::rbac::Mode::AlwaysAllow,
         token_auth: Default::default(),
+        audit: Default::default(),
     })
     .await
 }

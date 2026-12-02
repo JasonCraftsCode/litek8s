@@ -1,0 +1,136 @@
+# API request audit logging
+
+Enable request audit logging on a server with `--audit-policy-file` and
+`--audit-log-path`. The server reads an `audit.k8s.io/v1` Policy (YAML or
+JSON) at startup and appends one Kubernetes `audit.k8s.io/v1` Event per
+line. The policy and stage semantics follow Kubernetes v1.33.13.
+[Policy matching](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/apiserver/pkg/audit/policy/checker.go) · [Request stages](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/apiserver/pkg/endpoints/filters/audit.go)
+
+```sh
+litek8s install server \
+  --audit-policy-file /etc/litek8s/audit-policy.yaml \
+  --audit-log-path /var/log/litek8s/audit.jsonl \
+  --audit-log-maxsize 100 --audit-log-maxbackup 7 --audit-log-maxage 14
+```
+
+Supply those same flags to `litek8s apiserver` when you start it directly.
+Audit logging is off by default. The server validates the policy and opens
+the file before serving. Unknown policy keys fail validation. Restart to
+reload a policy. On HA clusters, configure
+each API server and collect its file separately. If the ingress and serving
+peers both audit a forwarded request, their events share an `auditID`.
+
+## Policy example
+
+Put rules for Secrets and requests that carry other credentials before broader
+rules. This policy logs Secret accesses and other common writes as metadata.
+It drops the entry stage to reduce volume. A request that matches no rule is
+skipped.
+
+```yaml
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: [RequestReceived]
+rules:
+- level: Metadata
+  resources:
+  - group: ""
+    resources: [secrets, serviceaccounts/token]
+  - group: authentication.k8s.io
+    resources: [tokenreviews]
+- level: Metadata
+  verbs: [create, update, patch, delete, deletecollection]
+```
+
+The first matching rule wins. Rules can match users, groups, verbs,
+namespaces, API group, resource, subresource, resource name, or non-resource
+URL. A `None` rule skips logging. `Metadata` records the URI, verb,
+authenticated user, impersonated user when applicable, source addresses,
+object reference and HTTP outcome. `Request` also includes the decoded
+request object or patch for resource requests. `RequestResponse` adds the
+buffered JSON response object. Watch events, stream data, and proxied response
+bodies are excluded. Buffered responses over 8 MiB or the configured rotation
+size, whichever is smaller, omit the response object. Set `omitManagedFields:
+true` at policy or rule level to remove managed fields from API objects in
+request and response events. The policy matches the authenticated user before
+impersonation.
+
+The request URI includes its query string and object names. Avoid putting
+credentials in URLs or names. Body logging can expose Secrets, token payloads,
+or credentials stored in other objects. Metadata logs include the HTTP status
+code and, for a Kubernetes Status error, its status and reason. The message
+and details can include input data and are excluded from `responseStatus`.
+`sourceIPs` includes supplied forwarding headers and the socket peer. Trust
+the forwarded addresses only when a trusted proxy manages those headers.
+
+## Stages and file handling
+
+- `RequestReceived` is recorded before authorization and routing.
+- `ResponseStarted` records the HTTP outcome at the start of a long-lived
+  response such as watch, exec, log, or port-forward. Failed authentication
+  produces only this stage and records the attempted credential types.
+- `ResponseComplete` records the final HTTP outcome. For streams and
+  upgrades it is recorded on completion or disconnect.
+- `Panic` records an internal panic after audit processing has started.
+- Global and rule `omitStages` are combined. An enabled frontend echoes the
+  supplied `Audit-ID` header or generates one for correlation. Internal
+  controller writes, agent protocol traffic, and Raft RPCs bypass HTTP
+  request auditing.
+
+New files are created with mode `0600` and missing directories with mode
+`0700`. The server rotates at `--audit-log-maxsize` MiB (100 by default),
+and names backups using a UTC timestamp, such as
+`audit-2026-12-01T17-00-00.000.jsonl`. `--audit-log-maxbackup` limits the
+number of backups and `--audit-log-maxage` limits their age in days. Zero
+means unlimited. Retention is applied at startup and rotation. Use a
+separate path per server and let litek8s rotate the active file. Writes
+complete when accepted by the operating system. The sink does not fsync
+each event.
+
+The default `--audit-log-mode blocking` waits for the local file write
+and serves the request if that write fails. `blocking-strict` returns
+HTTP 500 before routing if writing a selected `RequestReceived` event
+fails. Keep that stage when using strict mode. Later failures cannot undo
+an API response or an already applied mutation. Stream closure events
+are queued without waiting and can be dropped if the queue is full. The
+server emits rate-limited diagnostics without event payloads and reports
+`apiserver_audit_event_total`, `apiserver_audit_error_total`,
+`apiserver_audit_requests_rejected_total`, and
+`litek8s_audit_log_queue_dropped_total` on `/metrics`. Alert on failures
+and provision disk space for the policy's volume.
+
+The local file output uses v1 JSON with size-based rotation. Audit webhook
+delivery is a separate follow-up.
+
+## Verification
+
+`cargo test --test audit` exercises real HTTP requests and a temporary file
+for identity, Secret redaction, outcomes, stage filtering, watch shutdown,
+rotation, and the two sink failure modes.
+
+Run the paired benchmark with a release build and an optional base binary.
+It uses a temporary `LITEK8S_HOME` and WAL, sends synthetic Secret writes
+over a persistent connection, verifies both events per write, and reports
+p50/p95/p99 latency and bytes per write. `--in-memory` removes WAL cost.
+Use `--rotate-mib 1` to measure rotation during the workload. The fixture
+verifies records across the active file and rotated backups in that run.
+
+```sh
+python3 bench/audit-log.py target/release/litek8s --pairs 3 --writes 1000
+```
+
+To compare against stock Kubernetes, start a disposable v1.33.13 API server
+with the example policy and local log flags. Remove the global `omitStages`
+line so both stages are visible. Repeat with litek8s, using an authenticated
+administrator context for each server.
+
+```sh
+kubectl --kubeconfig "$TEST_KUBECONFIG" create secret generic audit-reference \
+  --from-literal=sample=synthetic-audit-reference-value --dry-run=server
+jq -c 'select(.objectRef.resource == "secrets" and .verb == "create") |
+       {auditID, stage, user, objectRef, responseStatus, requestObject, responseObject}' "$AUDIT_LOG"
+```
+
+The records for that request should share an audit ID and report the
+authenticated actor. The completion should name `audit-reference` and
+report HTTP 201. Both records should omit the request and response objects.

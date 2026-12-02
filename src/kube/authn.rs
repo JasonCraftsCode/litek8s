@@ -90,7 +90,7 @@ pub fn is_public(method: &Method, path: &str) -> bool {
 }
 
 /// Agent RPCs authenticate at their handlers, including first-time joins.
-fn is_agent_rpc(method: &Method, path: &str) -> bool {
+pub(crate) fn is_agent_rpc(method: &Method, path: &str) -> bool {
     matches!(
         (method, path.trim_end_matches('/')),
         (&Method::GET, "/apis/agent.litek8s.dev/v1/connect") | (&Method::POST, "/apis/agent.litek8s.dev/v1/join")
@@ -238,7 +238,15 @@ pub(crate) async fn authenticate_bearer(
 
 /// Authenticate and authorize a request. `Ok(user)`: go ahead, as `user`
 /// (`None`: no credentials under AlwaysAllow, the old unrestricted mode).
-pub(crate) async fn check(state: &Arc<ApiState>, method: &Method, path: &str, query: &HashMap<String, String>, headers: &HeaderMap, conn: &Conn) -> Result<Option<UserInfo>, ApiError> {
+pub(crate) async fn check(
+    state: &Arc<ApiState>,
+    method: &Method,
+    path: &str,
+    query: &HashMap<String, String>,
+    headers: &HeaderMap,
+    conn: &Conn,
+    mut audit: Option<&mut super::audit::RequestAudit>,
+) -> Result<Option<UserInfo>, ApiError> {
     let kubernetes = state.authz.tokens.kubernetes_authentication;
     if kubernetes && is_agent_rpc(method, path) {
         return Ok(None);
@@ -251,6 +259,10 @@ pub(crate) async fn check(state: &Arc<ApiState>, method: &Method, path: &str, qu
         Err(reason) => match mode {
             Mode::Rbac if kubernetes || !public => {
                 log_once(state, format!("401 {reason} {method} {path}"), || format!("apiserver: authentication failed ({reason}): {method} {path}"));
+                if let Some(audit) = audit {
+                    let failure = authentication_attempt(headers, query, conn);
+                    Box::pin(audit.begin(method.as_str(), path, query, None, Some(failure))).await;
+                }
                 return Err(unauthorized());
             }
             Mode::RbacAudit if !public => {
@@ -260,22 +272,52 @@ pub(crate) async fn check(state: &Arc<ApiState>, method: &Method, path: &str, qu
             _ => None,
         },
     };
+    if let Some(audit) = &mut audit {
+        let missing_credentials = user.is_none() && mode == Mode::Rbac && !public;
+        let anonymous = UserInfo::anonymous();
+        let actor = user.as_ref().or_else(|| (!missing_credentials).then_some(&anonymous));
+        let failure = missing_credentials.then(|| authentication_attempt(headers, query, conn));
+        if !Box::pin(audit.begin(method.as_str(), path, query, actor, failure)).await {
+            return Err(super::audit::unavailable());
+        }
+    }
     let user = match user {
-        Some(u) => Some(impersonate(state, u, headers)?),
+        Some(u) => {
+            let effective = impersonate(state, u, headers)?;
+            if let Some(audit) = &mut audit
+                && headers.get("impersonate-user").and_then(|v| v.to_str().ok()).is_some_and(|name| !name.is_empty())
+            {
+                audit.impersonated(&effective);
+            }
+            Some(effective)
+        }
         None => None,
     };
     if mode == Mode::AlwaysAllow || public {
+        if let Some(audit) = &mut audit {
+            audit.authorize("allow", if public { "public API path" } else { "AlwaysAllow" });
+        }
         return Ok(user);
     }
     let Some(user) = user else {
         if mode == Mode::Rbac {
             return Err(unauthorized());
         }
+        if let Some(audit) = &mut audit {
+            audit.authorize("allow", "RBAC-audit: missing credentials");
+        }
         log_once(state, format!("anon {method} {path}"), || format!("apiserver: RBAC-audit: would reject an anonymous request: {method} {path}"));
         return Ok(Some(UserInfo::anonymous()));
     };
     let attrs = rbac::attributes_of(method.as_str(), path, query);
     let decision = state.rbac.policy(state).authorize(&user, &attrs);
+    if let Some(audit) = audit {
+        if !decision.allowed && mode == Mode::RbacAudit {
+            audit.authorize("allow", "RBAC-audit: would deny");
+        } else {
+            audit.authorize(if decision.allowed { "allow" } else { "forbid" }, &decision.reason);
+        }
+    }
     if decision.allowed {
         if mode == Mode::RbacAudit && !user.is_master() {
             let key = format!("allow {} {}", user.username, attrs_key(&attrs));
@@ -294,6 +336,34 @@ pub(crate) async fn check(state: &Arc<ApiState>, method: &Method, path: &str, qu
             });
             Err(forbidden(&user, &attrs))
         }
+    }
+}
+
+/// Audit the category of credentials attempted without recording their
+/// values or the errors returned by authenticators.
+fn authentication_attempt(headers: &HeaderMap, query: &HashMap<String, String>, conn: &Conn) -> String {
+    let mut methods = Vec::new();
+    let authorization = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().trim();
+    if let Some((scheme, value)) = authorization.split_once(' ') {
+        if scheme.eq_ignore_ascii_case("basic")
+            && base64::engine::general_purpose::STANDARD.decode(value).is_ok_and(|v| v.contains(&b':'))
+        {
+            methods.push("basic");
+        }
+        if scheme.eq_ignore_ascii_case("bearer") {
+            methods.push("bearer");
+        }
+    }
+    if query.get("access_token").is_some_and(|token| !token.trim().is_empty()) {
+        methods.push("access_token");
+    }
+    if conn.cert_user.is_some() {
+        methods.push("x509");
+    }
+    if methods.is_empty() {
+        "Authentication failed, no credentials provided".into()
+    } else {
+        format!("Authentication failed, attempted: {}", methods.join(", "))
     }
 }
 
