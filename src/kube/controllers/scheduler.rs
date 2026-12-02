@@ -287,7 +287,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             return unschedulable(api, &pod, &format!("persistentvolume {pv_name:?} not found"));
         }
         if api.integrations().enable_csi {
-            let class = super::csi::class(api, &pvc);
+            let class = pv.is_none().then(|| super::csi::class(api, &pvc)).flatten();
             let external = pv.as_ref().is_some_and(|pv| !super::csi::driver(pv).is_empty())
                 || class.as_ref().is_some_and(super::csi::external_class);
             if external && s(&pvc, "/spec/volumeMode") == "Block" {

@@ -1,12 +1,28 @@
 #!/usr/bin/env bash
-# Runs on an isolated, privileged Linux litek8s cluster with CSI enabled.
+# Runs on an isolated, privileged Linux cluster.
 set -euo pipefail
-KCFG=${1:?usage: csi-integration-e2e.sh /path/to/isolated-kubeconfig}
+KCFG=${1:?usage: csi-integration-e2e.sh KUBECONFIG [--setup-only|--reference-setup-only]}
+mode=${2:-}
 NS=spec11-csi
 DRIVER=hostpath.csi.k8s.io
 k() { kubectl --kubeconfig "$KCFG" "$@"; }
 ns() { k -n "$NS" "$@"; }
-[[ $(k get --raw /litek8s/v1/integrations | jq -r .enableCsi) == true ]]
+case "$mode" in
+    ""|--setup-only)
+        k get --raw /litek8s/v1/integrations | jq -e '.enableCsi' >/dev/null
+        ;;
+    --reference-setup-only)
+        k get --raw /version | jq -e '.gitVersion == "v1.33.13"' >/dev/null
+        ;;
+    *) echo "Unknown fixture mode: $mode" >&2; exit 2 ;;
+esac
+placement=
+if [[ -n ${CSI_DRIVER_NODE:-} ]]; then
+    hostname_label=$(k get "node/$CSI_DRIVER_NODE" -o json | jq -er '.metadata.labels["kubernetes.io/hostname"]')
+    placement="nodeSelector: {kubernetes.io/hostname: $(jq -Rn --arg name "$hostname_label" '$name')}"
+fi
+lifecycle_arg=
+if [[ -n "$mode" ]]; then lifecycle_arg=', "--check-volume-lifecycle=true"'; fi
 k create namespace "$NS" --dry-run=client -o yaml | k apply -f -
 
 # Use the controller sidecars' published permissions and bind both roles
@@ -34,11 +50,12 @@ apiVersion: v1
 kind: Pod
 metadata: {name: driver}
 spec:
+  $placement
   serviceAccountName: csi
   containers:
   - name: hostpath
     image: registry.k8s.io/sig-storage/hostpathplugin:v1.15.0
-    args: ["--drivername=$DRIVER", "--endpoint=unix:///csi/csi.sock", "--nodeid=\$(NODE_NAME)", "--enable-attach=true"]
+    args: ["--drivername=$DRIVER", "--endpoint=unix:///csi/csi.sock", "--nodeid=\$(NODE_NAME)", "--enable-attach=true"$lifecycle_arg]
     env:
     - name: NODE_NAME
       valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
@@ -84,6 +101,7 @@ spec:
 YAML
 ns wait pod/driver --for=condition=Ready --timeout=3m
 NODE=$(ns get pod driver -o jsonpath='{.spec.nodeName}')
+[[ "$NODE" == "${CSI_DRIVER_NODE:-$NODE}" ]]
 k wait "csinode/$NODE" --for=create --timeout=90s
 k wait "csinode/$NODE" --for="jsonpath={.spec.drivers[?(@.name==\"$DRIVER\")].name}=$DRIVER" --timeout=90s
 for policy in Retain Delete; do
@@ -102,6 +120,10 @@ allowedTopologies:
     values: [$NODE]
 YAML
 done
+if [[ -n "$mode" ]]; then
+    echo "CSI hostpath fixture ready on $NODE"
+    exit 0
+fi
 
 claim() {
     ns apply -f - <<YAML
