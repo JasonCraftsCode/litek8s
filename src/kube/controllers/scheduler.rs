@@ -516,20 +516,38 @@ fn preempt(
     volume_fits: impl Fn(&Value) -> bool,
     spread: Option<&topology::Spread<'_>>,
 ) -> Result<(), ApiError> {
-    if s(pod, "/spec/preemptionPolicy") == "Never" || !s(pod, "/status/nominatedNodeName").is_empty() {
+    if s(pod, "/spec/preemptionPolicy") == "Never" {
         return Ok(());
     }
     let spec = pod.get("spec").cloned().unwrap_or_else(|| json!({}));
-    let (want_cpu, want_mem) = pod_requests(&spec);
     let mine = priority(pod);
+    let eligible_node = |node: &Value| {
+        volume_fits(node)
+            && node_fits_constraints(&spec, node, false).is_ok()
+            && spread.is_none_or(|spread| spread.has_hard_labels(node))
+    };
+    let nominated = s(pod, "/status/nominatedNodeName");
+    // A nomination delays a new attempt while the previous victims drain.
+    if let Some(peers) = assigned.get(nominated)
+        && nodes.iter().any(|node| s(node, "/metadata/name") == nominated && eligible_node(node))
+        && peers.iter().any(|peer| {
+            priority(peer) < mine
+                && !util::is_terminal(peer)
+                && util::is_deleting(peer)
+                && util::condition(peer, "DisruptionTarget").is_some_and(|condition| {
+                    s(condition, "/status") == "True" && s(condition, "/reason") == "PreemptionByScheduler"
+                })
+        })
+    {
+        return Ok(());
+    }
+    let (want_cpu, want_mem) = pod_requests(&spec);
     let mut best: Option<(String, Vec<&Value>)> = None;
     for node in nodes {
-        let node_name = util::name(node);
-        if !volume_fits(node) || node_fits_constraints(&spec, node, false).is_err()
-            || spread.is_some_and(|spread| !spread.has_hard_labels(node))
-        {
+        if !eligible_node(node) {
             continue;
         }
+        let node_name = util::name(node);
         let alloc = |res: &str| node.pointer("/status/allocatable").and_then(|m| m.get(res)).and_then(quantity::milli_of);
         let mut on_node: Vec<&Value> = assigned.get(node_name.as_str()).into_iter().flatten().copied()
             .filter(|p| util::is_active(p))
@@ -836,6 +854,29 @@ mod tests {
     }
 
     #[test]
+    fn hard_spread_releases_capacity_when_a_peer_finishes() {
+        for phase in ["Succeeded", "Failed"] {
+            let api = new_api();
+            add_node(&api, zoned_node("a", "east"));
+            add_spread_pod(&api, "peer", json!({"nodeName": "a", "containers": [container("100m", "1Mi")]}));
+            let mut rule = spread_rule("DoNotSchedule");
+            rule["minDomains"] = json!(2);
+            add_spread_pod(&api, "waiting", json!({"containers": [container("100m", "1Mi")],
+                "topologySpreadConstraints": [rule]}));
+            schedule(&api, "default", "waiting").unwrap();
+            assert_eq!(node_of(&api, "waiting"), "");
+            assert!(scheduled_message(&api, "waiting").contains("topology spread"));
+
+            let mut peer = get_pod(&api, "peer").unwrap();
+            peer["status"]["phase"] = json!(phase);
+            api.update_status("", "pods", peer).unwrap();
+            schedule(&api, "default", "waiting").unwrap();
+            assert_eq!(node_of(&api, "waiting"), "a");
+            assert_eq!(util::phase(&get_pod(&api, "peer").unwrap()), phase);
+        }
+    }
+
+    #[test]
     fn preemption_only_evicts_pods_when_remaining_resources_and_spread_fit() {
         let api = new_api();
         add_node(&api, zoned_node("a", "east"));
@@ -856,6 +897,39 @@ mod tests {
         schedule(&api, "default", "higher").unwrap();
         assert!(evicted(&api, "matching"));
         assert!(!evicted(&api, "nonmatching"));
+        schedule(&api, "default", "higher").unwrap();
+        assert_eq!(node_of(&api, "higher"), "a");
+    }
+
+    #[test]
+    fn topology_preemption_retries_after_a_nominated_victim_drains() {
+        let api = new_api();
+        add_node(&api, zoned_node("a", "east"));
+        let victim = json!({"nodeName": "a", "priority": 5, "containers": [container("100m", "1Mi")]});
+        add_spread_pod(&api, "victim", victim.clone());
+        let mut held = get_pod(&api, "victim").unwrap();
+        held["metadata"]["finalizers"] = json!(["example.com/draining"]);
+        api.update_object("", "pods", held).unwrap();
+
+        let mut rule = spread_rule("DoNotSchedule");
+        rule["minDomains"] = json!(2);
+        add_spread_pod(&api, "higher", json!({"priority": 10, "containers": [container("100m", "1Mi")],
+            "topologySpreadConstraints": [rule]}));
+        schedule(&api, "default", "higher").unwrap();
+        let mut held = get_pod(&api, "victim").unwrap();
+        assert!(util::is_deleting(&held));
+        assert_eq!(s(&get_pod(&api, "higher").unwrap(), "/status/nominatedNodeName"), "a");
+
+        add_spread_pod(&api, "replacement", victim);
+        schedule(&api, "default", "higher").unwrap();
+        assert!(!evicted(&api, "replacement"));
+        assert_eq!(node_of(&api, "higher"), "");
+
+        held["metadata"]["finalizers"] = json!([]);
+        api.update_object("", "pods", held).unwrap();
+        assert!(get_pod(&api, "victim").is_none());
+        schedule(&api, "default", "higher").unwrap();
+        assert!(evicted(&api, "replacement"));
         schedule(&api, "default", "higher").unwrap();
         assert_eq!(node_of(&api, "higher"), "a");
     }
