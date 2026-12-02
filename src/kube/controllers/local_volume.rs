@@ -251,7 +251,7 @@ fn reserved_uid_matches(pv: &Value, claim: &Value) -> bool {
     !s(pv, "/spec/claimRef/uid").is_empty() && reserved_for(pv, claim)
 }
 
-fn recorded_volume_uid(claim: &Value) -> &str {
+pub(super) fn recorded_volume_uid(claim: &Value) -> &str {
     claim
         .pointer("/metadata/annotations")
         .map_or("", |annotations| {
@@ -475,11 +475,24 @@ pub(super) fn reconcile_claim(
     let Some(mut claim) = api.get_object("", "persistentvolumeclaims", ns, name) else {
         return Ok(None);
     };
-    let requested = s(&claim, "/spec/volumeName");
-    let pv = api.get_object("", "persistentvolumes", "", requested);
-    let local = local_claim_source(api, &claim, pv.as_ref());
     if util::is_deleting(&claim) {
-        if local && !claim_in_use(api, ns, name) {
+        if !has_finalizer(&claim, CLAIM_PROTECTION) {
+            return Ok(None);
+        }
+        // A protected pending claim may have lost its StorageClass. Its
+        // finalizer follows Pod usage even when provisioning ownership is
+        // unknown. CSI keeps its separate unpublish rules.
+        let in_use =
+            if api.integrations().enable_csi && super::csi::claim_uses_csi(api.store(), &claim) {
+                api.store()
+                    .list("", "pods", Some(ns))
+                    .0
+                    .iter()
+                    .any(|pod| super::csi::uses_volume(pod, name))
+            } else {
+                claim_in_use(api, ns, name)
+            };
+        if !in_use {
             protect(
                 api,
                 "persistentvolumeclaims",
@@ -488,7 +501,12 @@ pub(super) fn reconcile_claim(
                 false,
             )?;
         }
-    } else if local && binding_completed(&claim) {
+        return Ok(None);
+    }
+
+    let requested = s(&claim, "/spec/volumeName");
+    let pv = api.get_object("", "persistentvolumes", "", requested);
+    if binding_completed(&claim) && local_claim_source(api, &claim, pv.as_ref()) {
         claim = protect(api, "persistentvolumeclaims", claim, CLAIM_PROTECTION, true)?;
         match pv {
             None => claim_lost(
@@ -706,6 +724,75 @@ mod tests {
             api.get_object("", "persistentvolumeclaims", "default", "data")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn pending_claim_protection_follows_pod_use_after_its_class_disappears() {
+        for scheduled in [false, true] {
+            let api = open(None);
+            let pending = claim(&api, "", "1Gi");
+            assert!(has_finalizer(&pending, CLAIM_PROTECTION));
+            assert!(!is_managed_claim(&pending));
+            let pod = scheduled.then(|| consumer(&api, "Pending"));
+            api.delete_named("storage.k8s.io", "storageclasses", "", "local-path")
+                .unwrap();
+            api.delete_named("", "persistentvolumeclaims", "default", "data")
+                .unwrap();
+            reconcile_claim(&api, "default", "data").unwrap();
+
+            if let Some(pod) = pod {
+                let held = get_claim(&api);
+                assert!(util::is_deleting(&held));
+                assert!(has_finalizer(&held, CLAIM_PROTECTION));
+                api.delete_current("", "pods", &pod).unwrap();
+                reconcile_claim(&api, "default", "data").unwrap();
+            }
+            assert!(
+                api.get_object("", "persistentvolumeclaims", "default", "data")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn namespace_delete_protects_legacy_bound_and_current_pending_claims_without_csi() {
+        for legacy in [false, true] {
+            let api = open(None);
+            if legacy {
+                volume(&api, "original", "Retain");
+                claim(&api, "original", "1Gi");
+                reconcile_claim(&api, "default", "data").unwrap();
+                let mut bound = get_claim(&api);
+                assert_eq!(s(&bound, "/status/phase"), "Bound");
+                bound["metadata"]["finalizers"] = Value::Null;
+                bound["metadata"]["annotations"] = json!({});
+                api.update_object("", "persistentvolumeclaims", bound)
+                    .unwrap();
+            } else {
+                let pending = claim(&api, "", "1Gi");
+                assert!(has_finalizer(&pending, CLAIM_PROTECTION));
+                assert!(!is_managed_claim(&pending));
+            }
+            consumer(&api, "Running");
+            let namespace = api.delete_named("", "namespaces", "", "default").unwrap();
+            assert!(util::is_deleting(&namespace));
+            assert!(has_finalizer(&namespace, NAMESPACE_PROTECTION));
+            reconcile_claim(&api, "default", "data").unwrap();
+            let held = get_claim(&api);
+            assert!(util::is_deleting(&held));
+            assert!(has_finalizer(&held, CLAIM_PROTECTION));
+            assert!(api.get_object("", "pods", "default", "consumer").is_some());
+
+            super::super::csi::reconcile_namespace(&api, "default").unwrap();
+            assert!(api.get_object("", "pods", "default", "consumer").is_none());
+            reconcile_claim(&api, "default", "data").unwrap();
+            assert!(
+                api.get_object("", "persistentvolumeclaims", "default", "data")
+                    .is_none()
+            );
+            super::super::csi::reconcile_namespace(&api, "default").unwrap();
+            assert!(api.get_object("", "namespaces", "", "default").is_none());
+        }
     }
 
     #[test]

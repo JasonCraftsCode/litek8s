@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use super::util::{self, s};
 use crate::kube::quantity;
 use crate::kube::server::{ApiError, ApiState};
+use crate::kube::store::{ObjectKey, Store};
 
 pub(crate) const GROUP: &str = "storage.k8s.io";
 pub(crate) const SELECTED_NODE: &str = "volume.kubernetes.io/selected-node";
@@ -19,42 +20,49 @@ pub(crate) const POD_PROTECTION: &str = "storage.litek8s.dev/csi-pod-cleanup";
 pub(crate) const NAMESPACE_PROTECTION: &str = "storage.litek8s.dev/csi-namespace-cleanup";
 const EXCLUSIVE_CONSUMER: &str = "storage.litek8s.dev/csi-exclusive-consumer";
 
-pub(crate) fn verify_disabled(store: &crate::kube::store::Store) -> anyhow::Result<()> {
-    let protected = |object: &Value, finalizer: &str| {
-        object
-            .pointer("/metadata/finalizers")
-            .and_then(Value::as_array)
-            .is_some_and(|entries| entries.iter().any(|entry| entry == finalizer))
-    };
+pub(crate) fn verify_disabled(store: &Store) -> anyhow::Result<()> {
+    use super::local_volume::has_finalizer;
     let live = store
         .list("", "persistentvolumes", None)
         .0
         .iter()
-        .any(|pv| !driver(pv).is_empty() && protected(pv, VOLUME_PROTECTION))
+        .any(|pv| !driver(pv).is_empty() && has_finalizer(pv, VOLUME_PROTECTION))
         || store
             .list("", "persistentvolumeclaims", None)
             .0
             .iter()
-            .any(|claim| {
-                protected(claim, CLAIM_PROTECTION)
-                    && !matches!(
-                        s(
-                            claim,
-                            "/metadata/annotations/volume.kubernetes.io~1storage-provisioner"
-                        ),
-                        "" | super::local_volume::PROVISIONER
-                    )
-            })
+            .any(|claim| has_finalizer(claim, CLAIM_PROTECTION) && claim_uses_csi(store, claim))
         || store
             .list("", "namespaces", None)
             .0
             .iter()
-            .any(|namespace| protected(namespace, NAMESPACE_PROTECTION));
+            .any(|namespace| has_finalizer(namespace, NAMESPACE_PROTECTION));
     anyhow::ensure!(
         !live,
         "the cluster still has CSI claims or finalizers; finish CSI cleanup before disabling it"
     );
     Ok(())
+}
+
+/// Prefer the named volume and current class over provisioner metadata
+/// copied from another claim or retained after a class change.
+pub(super) fn claim_uses_csi(store: &Store, claim: &Value) -> bool {
+    let name = s(claim, "/spec/volumeName");
+    if !name.is_empty()
+        && let Some(pv) = store.get(&ObjectKey::new("", "persistentvolumes", "", name))
+    {
+        return !driver(&pv).is_empty();
+    }
+    if !super::local_volume::recorded_volume_uid(claim).is_empty() {
+        return false;
+    }
+    if let Some(class) = stored_class(store, claim) {
+        return external_class(&class);
+    }
+    let provisioner = claim["metadata"]["annotations"][PROVISIONER]
+        .as_str()
+        .unwrap_or_default();
+    is_external_provisioner(provisioner)
 }
 
 pub(crate) fn protected_children(
@@ -187,16 +195,23 @@ pub(crate) fn selected_node(claim: &Value) -> &str {
 }
 
 pub(crate) fn class(api: &ApiState, claim: &Value) -> Option<Value> {
-    api.get_object(
+    stored_class(api.store(), claim)
+}
+
+fn stored_class(store: &Store, claim: &Value) -> Option<Value> {
+    store.get(&ObjectKey::new(
         GROUP,
         "storageclasses",
         "",
         s(claim, "/spec/storageClassName"),
-    )
+    ))
 }
 
 pub(crate) fn external_class(class: &Value) -> bool {
-    let provisioner = s(class, "/provisioner");
+    is_external_provisioner(s(class, "/provisioner"))
+}
+
+fn is_external_provisioner(provisioner: &str) -> bool {
     !matches!(
         provisioner,
         "" | "kubernetes.io/no-provisioner" | super::local_volume::PROVISIONER
@@ -361,6 +376,11 @@ pub(crate) fn reconcile_claim(
     let Some(mut claim) = api.get_object("", "persistentvolumeclaims", ns, name) else {
         return Ok(None);
     };
+    // The always-on claim reconciler removes PVC protection for both local
+    // and CSI claims, using the corresponding Pod cleanup rules.
+    if util::is_deleting(&claim) {
+        return Ok(None);
+    }
     let volume = api.get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName"));
     if volume.as_ref().is_some_and(|pv| driver(pv).is_empty())
         || super::local_volume::local_claim_source(api, &claim, volume.as_ref())
@@ -378,24 +398,6 @@ pub(crate) fn reconcile_claim(
             .and_then(Value::as_array)
             .is_none_or(|f| !f.iter().any(|v| v == CLAIM_PROTECTION))
     {
-        return Ok(None);
-    }
-    if util::is_deleting(&claim) {
-        let used = api
-            .store()
-            .list("", "pods", Some(ns))
-            .0
-            .iter()
-            .any(|p| uses_volume(p, name));
-        if !used {
-            protect(
-                api,
-                "persistentvolumeclaims",
-                claim,
-                CLAIM_PROTECTION,
-                false,
-            )?;
-        }
         return Ok(None);
     }
     claim = protect(api, "persistentvolumeclaims", claim, CLAIM_PROTECTION, true)?;
@@ -620,6 +622,72 @@ mod tests {
         let current = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
         assert_eq!(current["status"]["phase"], "Bound");
         assert_eq!(current["spec"]["volumeName"], "disk");
+        Ok(())
+    }
+
+    #[test]
+    fn csi_disabled_restart_checks_current_volume_and_class_ownership() -> anyhow::Result<()> {
+        let local = super::super::local_volume::PROVISIONER;
+        for (class_provisioner, source, stale_provisioner, can_restart) in [
+            (local, None, "test.csi", true),
+            (
+                "test.csi",
+                Some(json!({"hostPath": {"path": "/data"}})),
+                "test.csi",
+                true,
+            ),
+            ("test.csi", None, local, false),
+            (
+                local,
+                Some(json!({"csi": {"driver": "test.csi", "volumeHandle": "disk"}})),
+                local,
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let api = ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false)?;
+            api.create_object(
+                GROUP,
+                "storageclasses",
+                None,
+                json!({
+                    "metadata": {"name": "current"},
+                    "provisioner": class_provisioner,
+                }),
+            )?;
+            let mut claim = json!({
+                "metadata": {
+                    "name": "restored",
+                    "annotations": {(PROVISIONER): stale_provisioner},
+                    "finalizers": [CLAIM_PROTECTION],
+                },
+                "spec": {
+                    "storageClassName": "current",
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}},
+                }
+            });
+            if let Some(source) = source {
+                let mut pv = json!({
+                    "metadata": {"name": "disk"},
+                    "spec": {"accessModes": ["ReadWriteOnce"], "capacity": {"storage": "1Gi"}},
+                });
+                pv["spec"]
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(source.as_object().unwrap().clone());
+                api.create_object("", "persistentvolumes", None, pv)?;
+                claim["spec"]["volumeName"] = json!("disk");
+            }
+            let claim = api.create_object("", "persistentvolumeclaims", Some("default"), claim)?;
+            drop(api);
+
+            // serve() runs this guard against the recovered store before
+            // bootstrapping or starting controllers.
+            let recovered = Store::open(Some(dir.path()))?;
+            let result = verify_disabled(&recovered);
+            assert_eq!(result.is_ok(), can_restart, "{claim}: {result:?}");
+        }
         Ok(())
     }
 

@@ -2846,17 +2846,18 @@ impl ApiState {
         // the dependents' references (also of ones created meanwhile).
         let finalizer = if policy == Some("Foreground") { Some("foregroundDeletion") } else if orphan { Some("orphan") } else { None };
         if let (Some(finalizer), false) = (finalizer, is_pods(rt)) {
-            let mut marked = old.clone();
-            if !meta(&marked).contains_key("deletionTimestamp") {
-                marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
-                marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+            if super::controllers::util::is_deleting(&old) {
+                return Ok(json_response(StatusCode::OK, &old));
             }
-            let fins = marked["metadata"].as_object_mut().unwrap().entry("finalizers").or_insert_with(|| json!([]));
-            if let Some(list) = fins.as_array_mut() {
-                if !list.iter().any(|f| f == finalizer) {
-                    list.push(json!(finalizer));
-                }
+            let mut marked = old;
+            self.adopt_storage_protection(&key, &mut marked);
+            marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+            marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+            let mut finalizers = meta(&marked).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default();
+            if !finalizers.iter().any(|f| f == finalizer) {
+                finalizers.push(json!(finalizer));
             }
+            marked["metadata"]["finalizers"] = json!(finalizers);
             let stored = self.store.update(key, marked, expected).map_err(|e| ApiError::from_store(e, rt, name))?;
             return Ok(json_response(StatusCode::OK, &stored));
         }
@@ -2927,20 +2928,9 @@ impl ApiState {
         if rt.group.is_empty() && rt.plural == "namespaces" {
             return self.delete_namespace(key, old, expected);
         }
-        if rt.group.is_empty() && rt.plural == "persistentvolumes"
-            && !meta(&old).contains_key("deletionTimestamp")
-        {
-            // Adopt a bundled PV from an older server even if DELETE wins
-            // the race with the controller's startup reconcile.
-            super::controllers::local_volume::default_finalizers(&mut old);
-        }
-        if rt.group.is_empty() && rt.plural == "persistentvolumeclaims"
-            && !meta(&old).contains_key("deletionTimestamp")
-        {
-            super::controllers::local_volume::default_claim_protection(self, &mut old);
-        }
+        self.adopt_storage_protection(key, &mut old);
         if has_finalizers(&old) {
-            if meta(&old).contains_key("deletionTimestamp") {
+            if super::controllers::util::is_deleting(&old) {
                 return Ok(old);
             }
             let mut marked = old.clone();
@@ -2951,6 +2941,19 @@ impl ApiState {
         let gone = self.store.delete(key, expected)?;
         self.after_delete(rt, &gone);
         Ok(gone)
+    }
+
+    fn adopt_storage_protection(&self, key: &ObjectKey, object: &mut Value) {
+        use super::controllers::{local_volume, util};
+        if key.group.is_empty() && !util::is_deleting(object) {
+            // Persist protection in the same write that first marks an
+            // older object deleting, even before the controller adopts it.
+            match key.resource.as_str() {
+                "persistentvolumes" => local_volume::default_finalizers(object),
+                "persistentvolumeclaims" => local_volume::default_claim_protection(self, object),
+                _ => {}
+            }
+        }
     }
 
     fn delete_namespace(&self, key: &ObjectKey, old: Value, expected: Option<u64>) -> Result<Value, StoreError> {
@@ -2970,11 +2973,23 @@ impl ApiState {
             // contents. New requests cannot create in the terminating namespace.
             marked = self.store.update(key.clone(), marked, Some(current))?;
         }
-        let children = self.store.objects_in_namespace(&key.name);
-        let protected = children.iter().any(|(key, object)| {
-            (self.integrations.enable_csi || local_volume::is_managed_claim(object))
-                && csi::protected_child(key, object)
-        });
+        let claims = self.builtin("", "persistentvolumeclaims");
+        let mut protected = false;
+        let mut children = Vec::new();
+        for (child, object) in self.store.objects_in_namespace(&key.name) {
+            if child.group.is_empty() && child.resource == "persistentvolumeclaims" {
+                // Mark the claim before deleting its consumers. Use the
+                // ordinary DELETE path to adopt legacy claims as well.
+                match self.delete_object(&claims, &child, object, None) {
+                    Ok(claim) => protected |= has_finalizers(&claim),
+                    Err(StoreError::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            } else {
+                protected |= csi::protected_child(&child, &object);
+                children.push((child, object));
+            }
+        }
         if protected {
             let finalizer = if self.integrations.enable_csi { csi::NAMESPACE_PROTECTION } else { local_volume::NAMESPACE_PROTECTION };
             let mut finalizers = meta(&marked).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default();

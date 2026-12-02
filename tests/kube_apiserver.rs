@@ -1289,6 +1289,59 @@ async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
 }
 
 #[tokio::test]
+async fn deleting_legacy_pv_and_pvc_adopts_protection_for_every_propagation_policy() -> Result<()> {
+    let addr = start().await?;
+    let claims = "/api/v1/namespaces/default/persistentvolumeclaims";
+    let volumes = "/api/v1/persistentvolumes";
+    for (name, policy, propagation_finalizer) in [
+        ("background", None, None),
+        ("foreground", Some("Foreground"), Some("foregroundDeletion")),
+        ("orphan", Some("Orphan"), Some("orphan")),
+    ] {
+        let (code, claim) = post(&addr, claims, json!({
+            "metadata": {"name": name},
+            "spec": {"volumeName": name, "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}},
+        })).await?;
+        assert_eq!(code, 201, "{claim}");
+        let (code, pv) = post(&addr, volumes, json!({
+            "metadata": {"name": name},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"], "capacity": {"storage": "1Gi"},
+                "claimRef": {"namespace": "default", "name": name, "uid": claim["metadata"]["uid"]},
+                "local": {"path": format!("/var/lib/litek8s/volumes/{name}")},
+                "persistentVolumeReclaimPolicy": "Delete",
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                    {"key": "kubernetes.io/hostname", "operator": "In", "values": ["worker"]}
+                ]}]}},
+            }
+        })).await?;
+        assert_eq!(code, 201, "{pv}");
+        let opts = policy.map(|policy| json!({"propagationPolicy": policy}).to_string()).unwrap_or_default();
+        for (path, protection) in [
+            (format!("{claims}/{name}"), &["kubernetes.io/pvc-protection"][..]),
+            (format!("{volumes}/{name}"), &["kubernetes.io/pv-protection", "storage.litek8s.dev/local-volume-reclaim"][..]),
+        ] {
+            let (code, legacy) = call(
+                &addr, "PATCH", &path, "application/merge-patch+json", r#"{"metadata":{"finalizers":null}}"#,
+            ).await?;
+            assert_eq!(code, 200, "{legacy}");
+            assert!(legacy["metadata"]["finalizers"].is_null(), "{legacy}");
+
+            let (code, marked) = call(&addr, "DELETE", &path, "application/json", &opts).await?;
+            assert_eq!(code, 200, "{path}: {marked}");
+            assert!(marked["metadata"]["deletionTimestamp"].is_string(), "{path}: {marked}");
+            let mut expected: Vec<_> = protection.iter().map(|&finalizer| json!(finalizer)).collect();
+            if let Some(finalizer) = propagation_finalizer {
+                expected.push(json!(finalizer));
+            }
+            assert_eq!(marked["metadata"]["finalizers"], json!(expected), "{path}");
+            assert_eq!(get(&addr, &path).await?.1, marked);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn pvc_volume_name_can_only_be_set_once() -> Result<()> {
     let addr = start().await?;
     let claims = "/api/v1/namespaces/default/persistentvolumeclaims";
