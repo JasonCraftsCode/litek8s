@@ -53,6 +53,20 @@ use_ns() {
     fi
 }
 
+use_case_peer_namespace() {
+    local peer=$1
+    if [[ -n "${COMPAT_NAMESPACE_LIST:-}" ]]; then
+        # Register before creating so cancellation during CREATE also cleans up.
+        printf '%s\n' "$peer" >>"$COMPAT_NAMESPACE_LIST"
+    else
+        # Capture the local name before this helper returns.
+        # shellcheck disable=SC2064
+        trap "kubectl delete namespace '$peer' --ignore-not-found --wait=false >/dev/null 2>&1" EXIT
+    fi
+    k create namespace "$peer" >/dev/null 2>&1 || k get namespace "$peer" >/dev/null
+    wait_for_default_sa "$peer"
+}
+
 wait_for_default_sa() {
     wait_for 30 k --request-timeout=5s -n "$1" get serviceaccount default
 }

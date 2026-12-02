@@ -94,10 +94,7 @@ case_def netpol_namespaces L3 300 "default deny, then namespaceSelector alone an
 t_netpol_namespaces() {
     use_ns workload
     local peer="$NS-peer"
-    k create namespace "$peer" >/dev/null 2>&1 || k get namespace "$peer" >/dev/null
-    # Expanded now: $peer is local and gone when the subshell exits.
-    trap "kubectl delete namespace '$peer' --wait=false >/dev/null 2>&1" EXIT
-    wait_for_default_sa "$peer"
+    use_case_peer_namespace "$peer"
     np_web "$NS"
     np_client "$NS" local role=client
     np_client "$peer" client role=client

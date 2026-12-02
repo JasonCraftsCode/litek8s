@@ -260,7 +260,7 @@ NS=compat-svc-endpoints web_endpoints_match
     def test_sigterm_stops_the_corpus_and_removes_its_snapshot(self):
         self.check_cancellation("case")
 
-    def test_sigterm_preserves_an_inflight_namespace_delete(self):
+    def test_sigterm_preserves_an_inflight_peer_namespace_delete(self):
         self.check_cancellation("deleting")
 
     def check_cancellation(self, phase):
@@ -275,6 +275,7 @@ NS=compat-svc-endpoints web_endpoints_match
             (root / "cases/L2-cancel.sh").write_text("""case_def cancel L2 60 cancel
 t_cancel() {
     kubectl create namespace compat-cancel
+    use_case_peer_namespace compat-cancel-peer
     if [[ "$CANCEL_DURING" == deleting ]]; then return 0; fi
     python3 "$COMPAT_DIR/case-child.py" &
     wait
@@ -312,14 +313,16 @@ while True:
     *"version -o json") echo '{json.dumps(versions)}' ;;
     *"get nodes -o json") echo '{json.dumps(nodes)}' ;;
     "create namespace compat-cancel") touch "$(dirname "$0")/active-namespace" ;;
-    *"delete namespace compat-cancel "*)
+    "create namespace compat-cancel-peer") touch "$(dirname "$0")/peer-namespace" ;;
+    *"delete namespace compat-cancel compat-cancel-peer "*)
         directory=$(dirname "$0")
+        test -f "$KUBECONFIG" && rm "$directory/active-namespace" || exit 1
         if [[ "$CANCEL_DURING" == deleting ]]; then
             printf '%s\n' "$KUBECONFIG" > "$directory/deleting.tmp"
             mv "$directory/deleting.tmp" "$directory/deleting"
             sleep 0.75
         fi
-        test -f "$KUBECONFIG" && rm "$directory/active-namespace" &&
+        test -f "$KUBECONFIG" && rm "$directory/peer-namespace" &&
             printf '%s\n' "$KUBECONFIG" > "$directory/deleted-with"
         ;;
     *) echo fixture ;;
@@ -357,6 +360,7 @@ esac'''),
                 _, stderr = process.communicate(timeout=6)
                 self.assertEqual(process.returncode, 143, stderr)
                 self.assertFalse((root / "active-namespace").exists())
+                self.assertFalse((root / "peer-namespace").exists())
                 self.assertEqual((root / "deleted-with").read_text().strip(), config)
                 self.assertFalse(Path(config).exists())
                 for child in children:

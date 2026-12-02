@@ -3,15 +3,18 @@
 import os
 import subprocess
 import sys
+import tempfile
 
 from process_group import run_group
 
 
-def remove_namespace(case):
-    namespace = f"compat-{case.replace('_', '-')}"
+def remove_namespaces(namespace, registry):
+    registry.seek(0)
+    peers = dict.fromkeys(name for name in registry.read().splitlines()
+                          if name.startswith(f"{namespace}-"))
     try:
         subprocess.run(
-            ["kubectl", "--request-timeout=5s", "delete", "namespace", namespace,
+            ["kubectl", "--request-timeout=5s", "delete", "namespace", namespace, *peers,
              "--wait=false", "--ignore-not-found"],
             timeout=6, start_new_session=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -22,13 +25,21 @@ def remove_namespace(case):
 
 def main():
     tiers, case, timeout, path, *flags = sys.argv[1:]
-    cleanup = (lambda: remove_namespace(case)) if flags == ["--cleanup"] else None
     script = 'source "$COMPAT_DIR/lib.sh"; load_cases "$1"; "t_$CASE_ID"'
-    with open(path, "w") as log:
+    with open(path, "w") as log, tempfile.NamedTemporaryFile(mode="r") as registry:
+        env = {**os.environ, "CASE_ID": case}
+        cleanup = None
+        if flags == ["--cleanup"]:
+            env["COMPAT_NAMESPACE_LIST"] = registry.name
+            namespace = f"compat-{case.replace('_', '-')}"
+
+            def cleanup():
+                remove_namespaces(namespace, registry)
+
         try:
             code = run_group(
                 ["bash", "-eo", "pipefail", "-c", script, "compat-case", tiers],
-                env={**os.environ, "CASE_ID": case}, stdout=log, stderr=subprocess.STDOUT,
+                env=env, stdout=log, stderr=subprocess.STDOUT,
                 timeout=int(timeout), on_exit=cleanup,
             )
             status = "pass" if code == 0 else "fail"

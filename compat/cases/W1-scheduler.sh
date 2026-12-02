@@ -148,15 +148,8 @@ t_workflow_affinity() (
         read -r decoy_node decoy_host
     } <<< "$nodes"
     use_ns workload
-    peer=$(k create -f - -o jsonpath='{.metadata.name}' <<EOF
-apiVersion: v1
-kind: Namespace
-metadata: {generateName: "$NS-peer-"}
-EOF
-)
-    trap 'k --request-timeout=5s delete namespace "$peer" --ignore-not-found --wait=false >/dev/null' EXIT
-    trap 'exit 143' TERM
-    wait_for_default_sa "$peer"
+    peer="$NS-peer-$RANDOM$RANDOM"
+    use_case_peer_namespace "$peer"
 
     # The same Pod label exists in both namespaces, on different hosts.
     w1_anchor_pod "$peer" "$anchor_node"
