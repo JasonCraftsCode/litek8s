@@ -2,6 +2,8 @@
 //! so cleanup can repeat idempotent operations after a restart.
 
 pub(super) mod server;
+#[cfg(target_os = "linux")]
+mod subpath;
 mod wire;
 
 use std::collections::{BTreeMap, HashSet};
@@ -348,6 +350,46 @@ impl NodeVolumes {
         self.unpublish(uid).await
     }
 
+    pub async fn prepare_subpath(
+        &self,
+        uid: &str,
+        published: &Path,
+        volume: &str,
+        container: &str,
+        index: usize,
+        relative: &Path,
+    ) -> Result<PathBuf> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (uid, published, volume, container, index, relative);
+            bail!("CSI subPath requires Linux");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            ensure!(
+                [uid, volume, container].into_iter().all(safe_component),
+                "invalid CSI subPath mount identity"
+            );
+            let _operation = self.operations.lock().await;
+            ensure!(
+                self.load()?.iter().any(|mount| {
+                    mount.pod == uid && Path::new(&mount.target) == published && !mount.unpublished
+                }),
+                "CSI subPath requires a published volume"
+            );
+            let parent = self.subpath_dir(uid).join(volume).join(container);
+            checked_dir(&self.kubelet, &parent)?;
+            let target = parent.join(index.to_string());
+            subpath::prepare(published, relative, &target)?;
+            Ok(target)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn subpath_dir(&self, uid: &str) -> PathBuf {
+        self.kubelet.join("pods").join(uid).join("volume-subpaths")
+    }
+
     async fn unpublish(&self, uid: &str) -> Result<()> {
         let mut journal = self.load()?;
         let targets: Vec<_> = journal
@@ -355,6 +397,13 @@ impl NodeVolumes {
             .filter(|m| m.pod == uid)
             .map(|m| m.target.clone())
             .collect();
+        ensure!(safe_component(uid), "invalid CSI pod UID in journal");
+        #[cfg(target_os = "linux")]
+        if !targets.is_empty() {
+            // The publish intent is durable before a subpath can be bound.
+            // Sweep the pod's bind targets even after an interrupted start.
+            subpath::cleanup(&self.subpath_dir(uid))?;
+        }
         for target in targets {
             let index = journal
                 .iter()
@@ -369,8 +418,7 @@ impl NodeVolumes {
                 .cloned()
                 .context("CSI driver is not registered for cleanup")?;
             ensure!(
-                safe_component(uid)
-                    && Path::new(&mount.target).starts_with(self.kubelet.join("pods").join(uid)),
+                Path::new(&mount.target).starts_with(self.kubelet.join("pods").join(uid)),
                 "unexpected CSI publish path in journal"
             );
             if !mount.unpublished {

@@ -115,7 +115,7 @@ mod linux {
         }
     }
 
-    fn bind(source: &Path, target: &Path) -> Result<()> {
+    pub(crate) fn bind(source: &Path, target: &Path) -> Result<()> {
         let (s, t) = (cstr(source)?, cstr(target)?);
         // SAFETY: valid strings.
         let rc = unsafe { libc::mount(s.as_ptr(), t.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };

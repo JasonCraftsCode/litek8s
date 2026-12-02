@@ -1,0 +1,61 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+spec:
+  storageClassName: {{ .Values.storageClass | quote }}
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 64Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: csi-subpath
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: csi-subpath
+  template:
+    metadata:
+      labels:
+        app: csi-subpath
+    spec:
+      terminationGracePeriodSeconds: 1
+      initContainers:
+      - name: seed
+        image: {{ .Values.image | quote }}
+        command:
+        - sh
+        - -ec
+        - |
+          mkdir -p /volume/hidden
+          printf 'csi-file\n' >/volume/sentinel.txt
+          if [ ! -L /volume/outside ]; then
+            ln -s /var/lib/litek8s-spec11-csi-data /volume/outside
+          fi
+        volumeMounts:
+        - {name: data, mountPath: /volume}
+      containers:
+      - name: app
+        image: {{ .Values.image | quote }}
+        command: [sh, -ec, 'while [ ! -e /restart ]; do sleep 1; done; exit 1']
+        env:
+        - name: POD_NAMESPACE
+          valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+        volumeMounts:
+        - name: data
+          mountPath: /literal
+          subPath: literal/data
+        - name: data
+          mountPath: /expression
+          subPathExpr: $(POD_NAMESPACE)/data
+        - name: data
+          mountPath: /sentinel.txt
+          subPath: sentinel.txt
+          readOnly: true
+      volumes:
+      - name: data
+        persistentVolumeClaim: {claimName: data}

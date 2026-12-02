@@ -4,13 +4,12 @@
 //! updates, container exits from the runtime's event stream, probe results)
 //! and to its own back-off timers; it never polls the runtime.
 
-use std::collections::HashMap;
-
-use anyhow::Context;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use base64::Engine;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -1411,26 +1410,42 @@ impl<R: PodRuntime> Worker<R> {
         };
         let mut mounts = Vec::new();
         let volumes = self.volumes.as_ref();
-        for m in spec.get("volumeMounts").and_then(Value::as_array).into_iter().flatten() {
+        for (index, m) in spec
+            .get("volumeMounts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
             let vname = s(m, "/name");
             let target = s(m, "/mountPath").to_string();
             let read_only = m.get("readOnly").and_then(Value::as_bool) == Some(true);
-            let from_expr = m.get("subPathExpr").and_then(Value::as_str).filter(|e| !e.is_empty());
-            let sub = match from_expr {
-                Some(expr) => {
-                    if expr.contains('`') {
-                        return Err(format!("failed to prepare subPath for volumeMount \"{vname}\" of container \"{}\": subpath may not contain backticks", c.name));
-                    }
-                    expand(expr, &env_pairs)
-                }
-                None => s(m, "/subPath").to_string(),
-            };
-            if from_expr.is_some() && (sub.starts_with('/') || sub.split('/').any(|p| p == "..")) {
-                return Err(format!("failed to prepare subPath for volumeMount \"{vname}\" of container \"{}\": subPath {sub:?} must be a relative path without \"..\"", c.name));
-            }
-            let sub = sub.trim_matches('/').to_string();
             let Some(prepared) = volumes.and_then(|v| v.get(vname)) else {
                 return Err(format!("volume \"{vname}\" not found"));
+            };
+            let subpath_error = |error: &dyn std::fmt::Display| {
+                format!(
+                    "failed to prepare subPath for volumeMount \"{vname}\" of container \"{}\": {error}",
+                    c.name
+                )
+            };
+            let from_expr = m.get("subPathExpr").and_then(Value::as_str).filter(|e| !e.is_empty());
+            let sub = if matches!(prepared, Prepared::Csi { .. }) {
+                csi_subpath(m, &env_pairs).map_err(|e| subpath_error(&e))?
+            } else {
+                let sub = match from_expr {
+                    Some(expr) => {
+                        if expr.contains('`') {
+                            return Err(subpath_error(&"subpath may not contain backticks"));
+                        }
+                        expand(expr, &env_pairs)
+                    }
+                    None => s(m, "/subPath").to_string(),
+                };
+                if from_expr.is_some() && (sub.starts_with('/') || sub.split('/').any(|p| p == "..")) {
+                    return Err(subpath_error(&format!("subPath {sub:?} must be a relative path without \"..\"")));
+                }
+                sub.trim_matches('/').to_string()
             };
             let source = match prepared {
                 Prepared::Dir(dir) => {
@@ -1454,9 +1469,17 @@ impl<R: PodRuntime> Worker<R> {
                     MountSource::Bind(p)
                 }
                 Prepared::Csi { path, .. } => {
-                    if !sub.is_empty() {
-                        return Err("CSI subPath mounts are unsupported".into());
-                    }
+                    let bound;
+                    let path = if sub.is_empty() {
+                        path
+                    } else {
+                        let csi = self.agent.csi.as_ref().ok_or("CSI is disabled on this node")?;
+                        bound = csi
+                            .prepare_subpath(&self.uid, path, vname, &c.name, index, Path::new(&sub))
+                            .await
+                            .map_err(|e| subpath_error(&e))?;
+                        &bound
+                    };
                     MountSource::Bind(path.to_string_lossy().into_owned())
                 }
             };
@@ -1945,8 +1968,51 @@ fn normalize_time(t: &str) -> String {
         .unwrap_or_else(|_| now_str())
 }
 
-/// Expand `$(VAR)` references; `$$` escapes a dollar sign.
 fn expand(input: &str, env: &[(String, String)]) -> String {
+    expand_with(input, |name| env_value(env, name))
+}
+
+fn env_value<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    env.iter()
+        .rev()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn csi_subpath(mount: &Value, env: &[(String, String)]) -> anyhow::Result<String> {
+    let literal = s(mount, "/subPath");
+    let expr = s(mount, "/subPathExpr");
+    anyhow::ensure!(
+        literal.is_empty() || expr.is_empty(),
+        "subPath and subPathExpr are mutually exclusive"
+    );
+    let path = if expr.is_empty() {
+        literal.to_string()
+    } else {
+        let mut missing = BTreeSet::new();
+        let expanded = expand_with(expr, |name| {
+            let value = env_value(env, name).filter(|value| !value.is_empty());
+            if value.is_none() {
+                missing.insert(name.to_owned());
+            }
+            value
+        });
+        anyhow::ensure!(
+            missing.is_empty(),
+            "missing value for {}",
+            missing.into_iter().collect::<Vec<_>>().join(", ")
+        );
+        expanded
+    };
+    anyhow::ensure!(
+        !path.starts_with('/') && !path.split('/').any(|part| part == "..") && !path.contains('\0'),
+        "subPath must be a relative path without '..' components or NUL bytes"
+    );
+    Ok(path)
+}
+
+/// Expand `$(VAR)` references; `$$` escapes a dollar sign.
+fn expand_with<'a>(input: &str, mut lookup: impl FnMut(&str) -> Option<&'a str>) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(pos) = rest.find('$') {
@@ -1959,8 +2025,8 @@ fn expand(input: &str, env: &[(String, String)]) -> String {
             match inner.find(')') {
                 Some(end) => {
                     let name = &inner[..end];
-                    match env.iter().rev().find(|(k, _)| k == name) {
-                        Some((_, v)) => out.push_str(v),
+                    match lookup(name) {
+                        Some(value) => out.push_str(value),
                         None => {
                             out.push_str("$(");
                             out.push_str(name);
@@ -2101,5 +2167,30 @@ mod tests {
         assert_eq!(expand("$(MISSING)", &env), "$(MISSING)");
         assert_eq!(expand("$$(A)", &env), "$(A)");
         assert_eq!(expand("cost $5", &env), "cost $5");
+    }
+
+    #[test]
+    fn csi_subpath_expands_resolved_values_and_rejects_unsafe_input() {
+        let env = [
+            ("POD".into(), "worker".into()),
+            ("UP".into(), "safe/../outside".into()),
+            ("ABS".into(), "/outside".into()),
+            ("EMPTY".into(), String::new()),
+        ];
+        assert_eq!(csi_subpath(&json!({}), &env).unwrap(), "");
+        assert_eq!(csi_subpath(&json!({"subPath": "$(POD)/file"}), &env).unwrap(), "$(POD)/file");
+        assert_eq!(csi_subpath(&json!({"subPathExpr": "$(POD)/$$(NAME)"}), &env).unwrap(), "worker/$(NAME)");
+        for mount in [
+            json!({"subPath": "/"}),
+            json!({"subPath": "nested/../path"}),
+            json!({"subPath": "nul\0byte"}),
+            json!({"subPathExpr": "$(ABS)"}),
+            json!({"subPathExpr": "$(UP)"}),
+            json!({"subPathExpr": "$(MISSING)"}),
+            json!({"subPathExpr": "nested/$(EMPTY)"}),
+            json!({"subPath": "one", "subPathExpr": "two"}),
+        ] {
+            assert!(csi_subpath(&mount, &env).is_err(), "{mount}");
+        }
     }
 }
