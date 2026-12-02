@@ -297,16 +297,27 @@ async fn watch_resumes_from_resource_version() -> Result<()> {
 async fn watch_from_an_expired_resource_version_ends_with_an_error_event() -> Result<()> {
     // A restarted server has no event history: older versions are expired.
     let dir = tempfile::tempdir()?;
-    let addr = {
+    let (addr, server, state_ref) = {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?.to_string();
         let state = Arc::new(ApiState::open(Some(dir.path()), addr.clone(), false)?);
-        tokio::spawn(serve_listener(state, listener));
-        addr
+        let state_ref = Arc::downgrade(&state);
+        let server = tokio::spawn(serve_listener(state, listener));
+        (addr, server, state_ref)
     };
     let base = "/api/v1/namespaces/default/configmaps";
     post(&addr, base, cm("a", json!({}))).await?;
     post(&addr, base, cm("b", json!({}))).await?;
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    // Connection tasks can outlive the listener. Wait for them to release the WAL.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state_ref.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("original API server did not release the WAL")?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let restarted = listener.local_addr()?.to_string();
     let state = Arc::new(ApiState::open(Some(dir.path()), restarted.clone(), false)?);
