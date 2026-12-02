@@ -407,7 +407,7 @@ impl<R: PodRuntime> Agent<R> {
         let agent = Arc::new(Self {
             rt: Arc::new(rt),
             csi: config.enable_csi.then(|| csi::NodeVolumes::new(&config.root_dir)),
-            proxy: Arc::new(proxy::Proxy::new(config.node_name.clone())),
+            proxy: Arc::new(proxy::Proxy::new(config.node_name.clone(), &config.node_ip)),
             config,
             link,
             api: Mutex::new(None),

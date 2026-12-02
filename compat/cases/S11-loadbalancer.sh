@@ -17,6 +17,12 @@ lb_http_is() {
     expect_eq "$(lb_http_code "$1" "$2" "$3")" "$4"
 }
 
+lb_host_http_is() {
+    local code
+    code=$(k -n "$NS" exec "$1" -- curl -s --max-time 3 -o /dev/null -w '%{http_code}' "http://$2:$3/" 2>/dev/null || true)
+    expect_eq "$code" "$4"
+}
+
 lb_port_closed() {
     # time_connect remains zero when the TCP handshake never completed.
     local elapsed
@@ -77,14 +83,14 @@ YAML
     k -n "$NS" run client --image=curlimages/curl:8.10.1 --restart=Never --command -- sleep 3600
     k -n "$NS" wait --for=condition=Ready pod/client pod/frontend --timeout=120s
 
-    local node ip peer health port output status
+    local node ip peer_node peer health port output status caller caller_node
     node=$(k -n "$NS" get pod frontend -o jsonpath='{.spec.nodeName}')
     ip=$(k get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
-    peer=$(k get nodes -o json | python3 -c '
+    read -r peer_node peer < <(k get nodes -o json | python3 -c '
 import json, sys
-print(next(a["address"] for n in json.load(sys.stdin)["items"]
-           if n["metadata"]["name"] != sys.argv[1] for a in n["status"]["addresses"]
-           if a["type"] == "InternalIP"))' "$node")
+print(*next((n["metadata"]["name"], a["address"]) for n in json.load(sys.stdin)["items"]
+            if n["metadata"]["name"] != sys.argv[1] for a in n["status"]["addresses"]
+            if a["type"] == "InternalIP"))' "$node")
     [[ -n "$ip" && -n "$peer" ]]
     health=$(lb_field external '{.spec.healthCheckNodePort}')
     [[ "$health" -ge 30000 && "$health" -le 32767 ]]
@@ -113,6 +119,17 @@ print(next(a["address"] for n in json.load(sys.stdin)["items"]
     k -n "$NS" patch svc external --type=merge -p '{"spec":{"allocateLoadBalancerNodePorts":false}}'
     expect_eq "$(lb_field external '{.spec.ports[0].nodePort}')" "$port"
     wait_for 20 lb_http_is "$ip" "$port" "" 200
+    for caller in peer-host endpoint-host; do
+        caller_node=$node
+        if [[ "$caller" == peer-host ]]; then caller_node=$peer_node; fi
+        k -n "$NS" run "$caller" --image=curlimages/curl:8.10.1 --restart=Never \
+            --overrides "{\"spec\":{\"nodeName\":\"$caller_node\",\"hostNetwork\":true}}" --command -- sleep 3600
+    done
+    k -n "$NS" wait --for=condition=Ready pod/peer-host pod/endpoint-host --timeout=120s
+    # Both requests target the node without a local endpoint. Only the
+    # request originating on that host can use the remote endpoint.
+    wait_for 20 lb_host_http_is peer-host "$peer" "$port" 200
+    lb_host_http_is endpoint-host "$peer" "$port" 000
     if [[ -n "${SPEC12_RESTART_HOOK:-}" ]]; then
         "$SPEC12_RESTART_HOOK" server
         wait_for 30 lb_http_is "$ip" "$port" "" 200

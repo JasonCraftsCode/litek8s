@@ -1575,8 +1575,9 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
         runtime: crate::kube::agent::RuntimeChoice::Crun,
         node_ip: None,
         node_external_ip: None,
-        // The dev sandbox publishes them on the host's loopback (broker).
-        loadbalancer_ports: false,
+        // The Mac relays to these listeners through vsock. The Linux sandbox
+        // publishes on the host directly through its socket broker.
+        loadbalancer_ports: guest,
         advertise_address: None,
         network: crate::kube::join::ClusterNetwork::default(),
         token: None,

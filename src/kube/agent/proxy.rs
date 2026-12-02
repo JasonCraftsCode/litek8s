@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,7 +31,7 @@ use tokio::task::JoinHandle;
 
 use super::runtime::{ExecSession, PodRuntime};
 use crate::integrations::LoadBalancerOwner;
-use crate::kube::service;
+use crate::kube::service::{self, PortKind, has_node_ports, port_number};
 
 /// Connect to `ip:port` from inside the network namespace of the pod with
 /// that address (set by the agent).
@@ -46,13 +47,6 @@ struct Services {
     stale: HashSet<(String, String)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum PortKind {
-    LoadBalancer,
-    HealthCheck,
-    NodePort,
-}
-
 type Listeners = Mutex<HashMap<u16, (PortKind, JoinHandle<()>)>>;
 
 #[derive(Default)]
@@ -60,6 +54,7 @@ pub(crate) struct Proxy {
     services: Mutex<Services>,
     changed: Notify,
     node: String,
+    node_ip: Option<IpAddr>,
     node_ports: Listeners,
     /// Listeners on the dev host's loopback, see [`crate::dev::broker`].
     host_ports: Listeners,
@@ -109,8 +104,8 @@ fn affinity_seconds(svc: &Value) -> Option<u64> {
 }
 
 impl Proxy {
-    pub(crate) fn new(node: String) -> Self {
-        Self { node, ..Self::default() }
+    pub(crate) fn new(node: String, node_ip: &str) -> Self {
+        Self { node, node_ip: node_ip.parse().ok(), ..Self::default() }
     }
 
     pub(crate) fn welcome(&self, owner: Option<LoadBalancerOwner>) {
@@ -229,7 +224,11 @@ impl Proxy {
 
     /// Resolve the current target at accept time so a listener can be reused
     /// when a different Service takes over the same port.
-    fn port_target(&self, listen_port: u16, kind: PortKind) -> (Vec<Backend>, Option<u64>) {
+    fn port_target(&self, listen_port: u16, kind: PortKind, source: IpAddr) -> (Vec<Backend>, Option<u64>) {
+        // Host-originated connections use cluster endpoints even for a
+        // Service whose external traffic is restricted to local endpoints.
+        let source = source.to_canonical();
+        let local_source = source.is_loopback() || self.node_ip == Some(source);
         let services = self.services.lock().unwrap();
         for (svc, eps) in services.entries.values() {
             let field = match kind {
@@ -240,7 +239,7 @@ impl Proxy {
             let port = svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten()
                 .find(|p| matches!(s(p, "/protocol"), "" | "TCP") && port_number(p, field) == Some(listen_port));
             if let Some(port) = port {
-                let local = service::external_traffic_local(svc).then_some(self.node.as_str());
+                let local = (service::external_traffic_local(svc) && !local_source).then_some(self.node.as_str());
                 return (backends(port, eps.as_ref(), local), affinity_seconds(svc));
             }
         }
@@ -263,40 +262,10 @@ impl Proxy {
         (count, serde_json::json!({"service": {"namespace": ns, "name": name}, "localEndpoints": count, "serviceProxyHealthy": true}))
     }
 
-    /// NodePorts and health checks take precedence over bundled Service ports.
     fn wanted_ports(&self, publish_lb: bool) -> BTreeMap<u16, PortKind> {
         let services = self.services.lock().unwrap();
-        let mut ports = BTreeMap::new();
-        for (svc, _) in services.entries.values() {
-            if !has_node_ports(svc) {
-                continue;
-            }
-            if service::needs_health_check(svc) && let Some(p) = port_number(svc, "/spec/healthCheckNodePort") {
-                ports.entry(p).and_modify(|kind| *kind = PortKind::HealthCheck.max(*kind)).or_insert(PortKind::HealthCheck);
-            }
-            let bundled = publish_lb && service::owned_load_balancer(svc, services.owner);
-            for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
-                if !matches!(s(port, "/protocol"), "" | "TCP") {
-                    continue;
-                }
-                if let Some(np) = port_number(port, "/nodePort") {
-                    ports.insert(np, PortKind::NodePort);
-                }
-                if bundled && let Some(p) = port_number(port, "/port") {
-                    ports.entry(p).or_insert(PortKind::LoadBalancer);
-                }
-            }
-        }
-        ports
+        service::listener_ports(services.entries.values().map(|(svc, _)| svc), services.owner, publish_lb)
     }
-}
-
-fn has_node_ports(svc: &Value) -> bool {
-    matches!(s(svc, "/spec/type"), "NodePort" | "LoadBalancer")
-}
-
-fn port_number(obj: &Value, field: &str) -> Option<u16> {
-    obj.pointer(field)?.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|&p| p != 0)
 }
 
 /// Keep the node's rules and listeners in line with the Services, forever.
@@ -411,7 +380,7 @@ async fn serve_port(proxy: Arc<Proxy>, listener: TcpListener, port: u16, host: b
             tokio::spawn(serve_health_check(proxy.clone(), client, port));
             continue;
         }
-        let (backends, affinity) = proxy.port_target(port, kind);
+        let (backends, affinity) = proxy.port_target(port, kind, peer.ip());
         if backends.is_empty() {
             continue;
         }
@@ -535,7 +504,7 @@ mod tests {
         assert!(rules.ends_with("COMMIT\n"));
         assert!(!rules.contains("REJECT"), "{rules}");
         assert_eq!(proxy.wanted_ports(true), BTreeMap::from([(30080, PortKind::NodePort)]));
-        assert_eq!(proxy.port_target(30080, PortKind::NodePort).0.len(), 2);
+        assert_eq!(proxy.port_target(30080, PortKind::NodePort, [192, 0, 2, 1].into()).0.len(), 2);
         proxy.update("ns".into(), "web".into(), None, None);
         assert!(!proxy.rules().contains("DNAT"));
     }
@@ -609,7 +578,7 @@ mod tests {
     async fn external_load_balancer_health_and_node_port_use_ready_local_endpoints() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let proxy = Arc::new(Proxy::new("local".into()));
+        let proxy = Arc::new(Proxy::new("local".into(), "192.168.77.81"));
         let svc = json!({"spec": {"type": "LoadBalancer", "loadBalancerClass": "example.net/front",
             "externalTrafficPolicy": "Local", "healthCheckNodePort": 32001, "ports": [{"port": 80, "nodePort": 32000}]}});
         let eps = json!({"subsets": [{
@@ -628,7 +597,14 @@ mod tests {
             response
         };
         proxy.update("ns".into(), "front".into(), Some(svc.clone()), Some(eps.clone()));
-        assert!(proxy.port_target(32000, PortKind::NodePort).0.is_empty());
+        let external = [192, 0, 2, 1].into();
+        assert!(proxy.port_target(32000, PortKind::NodePort, external).0.is_empty());
+        for local in [[127, 0, 0, 1], [192, 168, 77, 81]] {
+            assert_eq!(
+                proxy.port_target(32000, PortKind::NodePort, local.into()).0,
+                [Backend { ip: "10.42.0.2".into(), port: 8080 }]
+            );
+        }
         assert!(request().await.starts_with("HTTP/1.1 503"));
 
         let mut ready = eps;
@@ -636,7 +612,7 @@ mod tests {
         subset["addresses"].as_array_mut().unwrap().push(json!({"ip": "10.42.1.2", "nodeName": "local"}));
         subset.as_object_mut().unwrap().remove("notReadyAddresses");
         proxy.update("ns".into(), "front".into(), Some(svc), Some(ready));
-        assert_eq!(proxy.port_target(32000, PortKind::NodePort).0, [Backend { ip: "10.42.1.2".into(), port: 8080 }]);
+        assert_eq!(proxy.port_target(32000, PortKind::NodePort, external).0, [Backend { ip: "10.42.1.2".into(), port: 8080 }]);
         let response = request().await;
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("x-load-balancing-endpoint-weight: 1"), "{response}");
