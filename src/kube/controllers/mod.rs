@@ -123,30 +123,6 @@ impl BoundClaims {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pvc_volume_index_removes_only_the_departed_claim() {
-        let mut index = BoundClaims::default();
-        let a = WorkKey::new(Kind::LocalClaim, "a", "data");
-        let b = WorkKey::new(Kind::LocalClaim, "b", "data");
-        index.set(a.clone(), "disk");
-        index.set(b.clone(), "disk");
-        index.set(a.clone(), "disk");
-        assert_eq!(index.claims_by_volume["disk"], BTreeSet::from([a.clone(), b.clone()]));
-
-        index.set(a.clone(), "");
-        assert_eq!(index.claims_by_volume["disk"], BTreeSet::from([b.clone()]));
-        assert!(!index.volume_by_claim.contains_key(&a));
-
-        index.set(b.clone(), "new-disk");
-        assert!(!index.claims_by_volume.contains_key("disk"));
-        assert_eq!(index.claims_by_volume["new-disk"], BTreeSet::from([b]));
-    }
-}
-
 pub(crate) struct Manager {
     pub(crate) api: Arc<ApiState>,
     queue: BTreeSet<WorkKey>,
@@ -750,5 +726,29 @@ impl Manager {
                 Some(Duration::from_secs(5))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pvc_volume_index_removes_only_the_departed_claim() {
+        let mut index = BoundClaims::default();
+        let a = WorkKey::new(Kind::LocalClaim, "a", "data");
+        let b = WorkKey::new(Kind::LocalClaim, "b", "data");
+        index.set(a.clone(), "disk");
+        index.set(b.clone(), "disk");
+        index.set(a.clone(), "disk");
+        assert_eq!(index.claims_by_volume["disk"], BTreeSet::from([a.clone(), b.clone()]));
+
+        index.set(a.clone(), "");
+        assert_eq!(index.claims_by_volume["disk"], BTreeSet::from([b.clone()]));
+        assert!(!index.volume_by_claim.contains_key(&a));
+
+        index.set(b.clone(), "new-disk");
+        assert!(!index.claims_by_volume.contains_key("disk"));
+        assert_eq!(index.claims_by_volume["new-disk"], BTreeSet::from([b]));
     }
 }
