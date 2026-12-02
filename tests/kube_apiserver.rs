@@ -1303,7 +1303,8 @@ async fn apf_http_overload_reconfiguration_and_watch_initialization() -> Result<
     let watch_path = format!("{pods}?watch=1&resourceVersion=0&sendInitialEvents=true&resourceVersionMatch=NotOlderThan");
     let (code, priority) = call_as(&addr, "POST", &levels, &privileged, Some(json!({
         "metadata": {"name": "apf-test"},
-        "spec": {"type": "Limited", "limited": {"nominalConcurrencyShares": 1, "limitResponse": {"type": "Queue",
+        "spec": {"type": "Limited", "limited": {"nominalConcurrencyShares": 1, "borrowingLimitPercent": 0,
+            "limitResponse": {"type": "Queue",
             "queuing": {"queues": 1, "handSize": 1, "queueLengthLimit": 1}}}}
     }))).await?;
     assert_eq!(code, 201, "{priority}");

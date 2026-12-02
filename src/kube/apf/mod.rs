@@ -2,8 +2,8 @@
 //! initialization of one watch. Bundled controllers use the store directly.
 mod config;
 
-use std::collections::{BTreeMap, VecDeque};
-use std::ops::Bound::{Excluded, Unbounded};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::Duration;
 
@@ -44,16 +44,50 @@ struct State {
     generation: Option<u64>,
     flows: Vec<Flow>,
     levels: BTreeMap<Arc<str>, Level>,
+    seats: SeatPool,
     waiting: usize,
+    waiting_levels: BTreeSet<Arc<str>>,
+    last_dispatch_level: Option<Arc<str>>,
     next_id: u64,
     rejected: [u64; 5],
+}
+
+#[derive(Default)]
+struct SeatPool {
+    budget: usize,
+    // Sum of max(protected, executing) across levels. An idle protected seat
+    // costs as much as an occupied seat, so loans cannot consume it.
+    used: usize,
+    executing: usize,
+}
+
+impl SeatPool {
+    fn can_start(&self, level: &Level) -> bool {
+        level.executing < level.maximum
+            && self.executing < self.budget
+            && (level.executing < level.protected || self.used < self.budget)
+    }
+
+    fn acquire(&mut self, level: &mut Level) {
+        self.used += usize::from(level.executing >= level.protected);
+        self.executing += 1;
+        level.executing += 1;
+    }
+
+    fn release(&mut self, level: &mut Level) {
+        self.used -= usize::from(level.executing > level.protected);
+        self.executing -= 1;
+        level.executing -= 1;
+    }
 }
 
 struct Level {
     uid: String,
     mode: Mode,
     configured: bool,
-    limit: usize,
+    nominal: usize,
+    protected: usize,
+    maximum: usize,
     executing: usize,
     waiting: usize,
     queues: BTreeMap<usize, VecDeque<Entry>>,
@@ -124,10 +158,10 @@ pub(crate) struct Seat {
 }
 
 impl Seat {
-    fn new(state: &Arc<Mutex<State>>, level: &Arc<str>) -> Self {
+    fn new(state: &Arc<Mutex<State>>, level: Arc<str>) -> Self {
         Self {
             state: Some(state.clone()),
-            level: level.clone(),
+            level,
         }
     }
 }
@@ -138,12 +172,14 @@ impl Drop for Seat {
             return;
         };
         let mut state = shared.lock().unwrap();
-        let level = state.levels.get_mut(&self.level).unwrap();
-        level.executing -= 1;
+        let State { levels, seats, .. } = &mut *state;
+        let level = levels.get_mut(&self.level).unwrap();
+        seats.release(level);
         if !level.configured && level.executing == 0 {
-            state.levels.remove(&self.level);
-        } else {
-            state.dispatch(&shared, &self.level);
+            levels.remove(&self.level);
+        }
+        if state.waiting != 0 {
+            state.dispatch_one(&shared);
         }
     }
 }
@@ -172,7 +208,13 @@ impl Drop for Waiter {
             level.queues.remove(&self.queue);
         }
         level.waiting -= 1;
+        if level.waiting == 0 {
+            state.waiting_levels.remove(&self.level);
+        }
         state.waiting -= 1;
+        if state.waiting == 0 {
+            state.last_dispatch_level = None;
+        }
     }
 }
 
@@ -241,7 +283,7 @@ impl Apf {
             for (metric, value) in [
                 ("queued_requests", level.waiting),
                 ("executing_requests", level.executing),
-                ("nominal_seats", level.limit),
+                ("nominal_seats", level.nominal),
                 (
                     "queue_entry_bytes",
                     level
@@ -313,26 +355,50 @@ impl State {
             level.configured = priorities.contains_key(&**name);
             if !level.configured {
                 self.waiting -= level.clear_queues();
-                level.limit = 0;
+                level.nominal = 0;
+                level.protected = 0;
+                level.maximum = 0;
             }
             level.configured || level.executing > 0
         });
         let shares = priorities.values().map(|p| p.shares).sum::<u64>();
         for (_, priority) in priorities {
-            let name: Arc<str> = priority.name.into();
             let level = self
                 .levels
-                .entry(name.clone())
+                .entry(priority.name.into())
                 .or_insert_with(|| Level::new(priority.mode));
-            if level.mode != priority.mode {
+            if level.mode != priority.mode || level.uid != priority.uid {
                 self.waiting -= level.clear_queues();
             }
             level.uid = priority.uid;
             level.mode = priority.mode;
-            level.configured = true;
-            level.limit = (NOMINAL_SEATS * priority.shares).div_ceil(shares) as usize;
-            self.dispatch(shared, &name);
+            level.nominal = (NOMINAL_SEATS * priority.shares).div_ceil(shares) as usize;
+            level.protected =
+                level.nominal - rounded_percent(level.nominal, priority.lendable_percent);
+            level.maximum = priority
+                .borrowing_limit_percent
+                .map_or(usize::MAX, |percent| {
+                    level
+                        .nominal
+                        .saturating_add(rounded_percent(level.nominal, percent))
+                });
         }
+        // Per-level rounding defines the same total capacity as nominal-only APF.
+        self.seats.budget = self.levels.values().map(|level| level.nominal).sum();
+        // Deleted levels contribute their outstanding executions until they drain.
+        self.seats.used = self
+            .levels
+            .values()
+            .map(|level| level.protected.max(level.executing))
+            .sum();
+        self.waiting_levels.retain(|name| {
+            self.levels
+                .get(name)
+                .is_some_and(|level| level.waiting != 0)
+        });
+        // Dispatch against the complete new allocation. A policy change can
+        // create room for several requests even if the changed level is idle.
+        while self.dispatch_one(shared) {}
     }
 
     fn start(
@@ -347,7 +413,6 @@ impl State {
             .find(|f| f.matches(user, attrs))
             .unwrap_or_else(|| self.flows.iter().find(|f| f.name == "catch-all").unwrap());
         let (name, level) = self.levels.get_key_value(schema.level()).unwrap();
-        let name = name.clone();
         let classification = Classification {
             flow_uid: schema.uid.clone(),
             priority_uid: level.uid.clone(),
@@ -355,21 +420,12 @@ impl State {
         if level.mode == Mode::Exempt {
             return (classification, Admission::Execute(None));
         }
-        let distinguisher = schema.distinguisher(user, attrs);
-        let hash = match level.mode {
-            Mode::Queue(q)
-                if q.queues > 1 && (level.executing >= level.limit || level.waiting > 0) =>
-            {
-                flow_hash(&schema.name, distinguisher)
-            }
-            _ => 0,
-        };
-        let level = self.levels.get_mut(&name).unwrap();
-        if level.executing < level.limit && level.waiting == 0 {
-            level.executing += 1;
+        if level.waiting == 0 && self.seats.can_start(level) {
+            let name = name.clone();
+            self.seats.acquire(self.levels.get_mut(&name).unwrap());
             return (
                 classification,
-                Admission::Execute(Some(Seat::new(shared, &name))),
+                Admission::Execute(Some(Seat::new(shared, name))),
             );
         }
         let Mode::Queue(config) = level.mode else {
@@ -381,6 +437,13 @@ impl State {
         if self.waiting >= MAX_WAITING || level.waiting >= MAX_WAITING_PER_LEVEL {
             return (classification, Admission::Reject(Rejection::WaitingLimit));
         }
+        let hash = if config.queues > 1 {
+            flow_hash(&schema.name, schema.distinguisher(user, attrs))
+        } else {
+            0
+        };
+        let name = name.clone();
+        let level = self.levels.get_mut(&name).unwrap();
         let index = choose_queue(config, hash, &level.queues);
         let queue = level.queues.entry(index).or_default();
         if queue.len() >= config.queue_length_limit {
@@ -390,6 +453,9 @@ impl State {
         self.next_id += 1;
         let (send, receiver) = oneshot::channel();
         queue.push_back(Entry { id, send });
+        if level.waiting == 0 {
+            self.waiting_levels.insert(name.clone());
+        }
         level.waiting += 1;
         self.waiting += 1;
         (
@@ -406,20 +472,45 @@ impl State {
         )
     }
 
-    fn dispatch(&mut self, shared: &Arc<Mutex<Self>>, name: &Arc<str>) {
-        let level = self.levels.get_mut(name).unwrap();
-        if !level.configured || level.mode == Mode::Exempt {
-            return;
+    fn next_waiting_level(&self) -> Option<Arc<str>> {
+        let after = self.waiting_levels.range::<Arc<str>, _>((
+            self.last_dispatch_level
+                .as_ref()
+                .map_or(Unbounded, Excluded),
+            Unbounded,
+        ));
+        let before = self.last_dispatch_level.iter().flat_map(|last| {
+            self.waiting_levels
+                .range::<Arc<str>, _>((Unbounded, Included(last)))
+        });
+        let mut borrower = None;
+        for name in after.chain(before) {
+            let level = &self.levels[name];
+            if self.seats.can_start(level) {
+                if level.executing < level.nominal {
+                    return Some(name.clone());
+                }
+                borrower.get_or_insert(name);
+            }
         }
-        while level.executing < level.limit {
-            let Some((&index, _)) = level
+        borrower.cloned()
+    }
+
+    // A completion makes room for at most one new seat. Give levels below
+    // nominal first claim so a donor with demand can reclaim shared seats.
+    // Rotate among eligible levels and keep each level's queue rotation.
+    fn dispatch_one(&mut self, shared: &Arc<Mutex<Self>>) -> bool {
+        while self.waiting != 0 {
+            let Some(name) = self.next_waiting_level() else {
+                return false;
+            };
+            let level = self.levels.get_mut(&name).unwrap();
+            let (&index, _) = level
                 .queues
                 .range((Excluded(level.last_dispatch), Unbounded))
                 .next()
                 .or_else(|| level.queues.first_key_value())
-            else {
-                break;
-            };
+                .unwrap();
             level.last_dispatch = index;
             let queue = level.queues.get_mut(&index).unwrap();
             let entry = queue.pop_front().unwrap();
@@ -427,10 +518,17 @@ impl State {
                 level.queues.remove(&index);
             }
             level.waiting -= 1;
+            if level.waiting == 0 {
+                self.waiting_levels.remove(&name);
+            }
             self.waiting -= 1;
-            let seat = Seat::new(shared, name);
+            let seat = Seat::new(shared, name.clone());
             match entry.send.send(seat) {
-                Ok(()) => level.executing += 1,
+                Ok(()) => {
+                    self.seats.acquire(level);
+                    self.last_dispatch_level = (self.waiting != 0).then_some(name);
+                    return true;
+                }
                 Err(mut seat) => {
                     // Receiver canceled just before dispatch. Disarm before
                     // dropping the seat since this lock is already held.
@@ -438,6 +536,8 @@ impl State {
                 }
             }
         }
+        self.last_dispatch_level = None;
+        false
     }
 }
 
@@ -447,7 +547,9 @@ impl Level {
             uid: String::new(),
             mode,
             configured: true,
-            limit: 0,
+            nominal: 0,
+            protected: 0,
+            maximum: 0,
             executing: 0,
             waiting: 0,
             queues: BTreeMap::new(),
@@ -460,6 +562,10 @@ impl Level {
         self.last_dispatch = usize::MAX;
         std::mem::take(&mut self.waiting)
     }
+}
+
+fn rounded_percent(seats: usize, percent: u64) -> usize {
+    usize::try_from((seats as u64 * percent + 50) / 100).unwrap_or(usize::MAX)
 }
 
 fn flow_hash(schema: &str, distinguisher: &str) -> u64 {
@@ -614,7 +720,8 @@ mod tests {
         );
         let key = ObjectKey::new(GROUP, config::LEVELS, "", "test");
         store.create(key.clone(), json!({"metadata": {"name": "test", "uid": "test"},
-            "spec": {"type": "Limited", "limited": {"nominalConcurrencyShares": 1, "limitResponse": {"type": "Reject"}}}
+            "spec": {"type": "Limited", "limited": {"nominalConcurrencyShares": 1, "borrowingLimitPercent": 0,
+                "limitResponse": {"type": "Reject"}}}
         })).unwrap();
         let (classification, seat) = apf.admit(&store, None, &attrs).await;
         assert_eq!(classification.flow_uid, "a");
@@ -649,8 +756,170 @@ mod tests {
         assert!(!apf.state.lock().unwrap().levels.contains_key("test"));
     }
 
+    #[test]
+    fn apf_shares_idle_default_seats_and_prioritizes_donors_below_nominal() {
+        let (apf, store) = configured();
+        refresh(&apf, &store);
+        let shared = &apf.state;
+        // Six nominal seats and 36 lendable seats from the other levels.
+        let mut ordinary: Vec<_> = (0..42)
+            .map(|_| executing(take(shared, &ANONYMOUS)))
+            .collect();
+        let node = UserInfo {
+            username: "system:node:alpha".into(),
+            groups: vec!["system:nodes".into()],
+            ..Default::default()
+        }
+        .authenticated();
+        let attrs = rbac::attributes_of("GET", "/api/v1/nodes", &Default::default());
+        let node_request = || shared.lock().unwrap().start(shared, &node, &attrs).1;
+        // The donor can still use all eight of its non-lendable seats.
+        let _reserved: Vec<_> = (0..8).map(|_| executing(node_request())).collect();
+        let (_ordinary_wait, mut ordinary_receiver) = waiting(take(shared, &ANONYMOUS));
+        let (_node_wait, mut node_receiver) = waiting(node_request());
+
+        drop(ordinary.pop());
+        let node_seat = node_receiver.try_recv().unwrap();
+        assert!(matches!(
+            ordinary_receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(node_seat);
+        assert!(ordinary_receiver.try_recv().is_ok());
+    }
+
+    #[test]
+    fn apf_policy_changes_apply_rounded_caps_and_wake_other_levels() {
+        let (apf, store) = configured();
+        let shared = &apf.state;
+        let borrower = ObjectKey::new(GROUP, config::LEVELS, "", "global-default");
+        let donor = ObjectKey::new(GROUP, config::LEVELS, "", "workload-low");
+        for name in ["system", "node-high", "workload-high", "workload-low"] {
+            let key = ObjectKey::new(GROUP, config::LEVELS, "", name);
+            let mut policy = store.get(&key).unwrap();
+            policy["spec"]["limited"]["lendablePercent"] = json!(0);
+            store.update(key, policy, None).unwrap();
+        }
+        let mut policy = store.get(&borrower).unwrap();
+        policy["spec"]["limited"]["borrowingLimitPercent"] = json!(25);
+        store
+            .update(borrower.clone(), policy.clone(), None)
+            .unwrap();
+        refresh(&apf, &store);
+
+        let request = || take(shared, &ANONYMOUS);
+        let mut active: Vec<_> = (0..6).map(|_| executing(request())).collect();
+        let (_first, mut first) = waiting(request());
+        let (_second, mut second) = waiting(request());
+        let (_third, mut third) = waiting(request());
+
+        let mut donor_policy = store.get(&donor).unwrap();
+        donor_policy["spec"]["limited"]["lendablePercent"] = json!(50);
+        store.update(donor, donor_policy, None).unwrap();
+        refresh(&apf, &store);
+        assert_eq!(shared.lock().unwrap().levels["workload-low"].protected, 13);
+        // 25% of six rounds to two seats, even though the donor offers more.
+        active.push(first.try_recv().unwrap());
+        active.push(second.try_recv().unwrap());
+        assert!(matches!(
+            third.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        policy["spec"]["limited"]["borrowingLimitPercent"] = json!(0);
+        store.update(borrower, policy, None).unwrap();
+        refresh(&apf, &store);
+        for _ in 0..2 {
+            drop(active.pop());
+            assert!(matches!(
+                third.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        drop(active.pop());
+        assert!(third.try_recv().is_ok());
+    }
+
+    #[test]
+    fn apf_mode_changes_and_deletion_keep_started_seats_accounted_until_cleanup() {
+        let (apf, store) = configured();
+        let shared = &apf.state;
+        let key = ObjectKey::new(GROUP, config::LEVELS, "", "global-default");
+        refresh(&apf, &store);
+        let active: Vec<_> = (0..42)
+            .map(|_| executing(take(shared, &ANONYMOUS)))
+            .collect();
+        let (_wait, mut receiver) = waiting(take(shared, &ANONYMOUS));
+        let mut policy = store.get(&key).unwrap();
+        policy["spec"]["limited"]["limitResponse"] = json!({"type": "Reject"});
+        policy["spec"]["limited"]["borrowingLimitPercent"] = json!(0);
+        store.update(key.clone(), policy, None).unwrap();
+        refresh(&apf, &store);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            take(shared, &ANONYMOUS),
+            Admission::Reject(Rejection::ConcurrencyLimit)
+        ));
+
+        store.delete(&key, None).unwrap();
+        refresh(&apf, &store);
+        {
+            let state = shared.lock().unwrap();
+            assert!(!state.levels["global-default"].configured);
+            assert!(state.seats.used > state.seats.budget);
+            assert!(state.waiting_levels.is_empty());
+        }
+        let fallback = UserInfo::default();
+        let fallback_request = || take(shared, &fallback);
+        let reserved: Vec<_> = (0..2).map(|_| executing(fallback_request())).collect();
+        assert!(matches!(
+            fallback_request(),
+            Admission::Reject(Rejection::ConcurrencyLimit)
+        ));
+        drop(active);
+        drop(executing(fallback_request()));
+        drop(reserved);
+        let state = shared.lock().unwrap();
+        assert!(!state.levels.contains_key("global-default"));
+        assert_eq!(state.seats.executing, 0);
+        assert_eq!(
+            state.seats.used,
+            state
+                .levels
+                .values()
+                .map(|level| level.protected)
+                .sum::<usize>()
+        );
+    }
+
+    fn refresh(apf: &Apf, store: &Store) {
+        apf.state.lock().unwrap().refresh(store, &apf.state);
+    }
+
+    fn executing(admission: Admission) -> Seat {
+        let Admission::Execute(Some(seat)) = admission else {
+            panic!("expected dispatch")
+        };
+        seat
+    }
+
+    fn waiting(admission: Admission) -> (Waiter, oneshot::Receiver<Seat>) {
+        let Admission::Wait(waiter, receiver) = admission else {
+            panic!("expected queue")
+        };
+        (waiter, receiver)
+    }
+
     fn queue_fixture(queues: usize, length: usize) -> Arc<Mutex<State>> {
         let mut state = State::default();
+        state.seats = SeatPool {
+            budget: 1,
+            used: 1,
+            executing: 0,
+        };
         let flow = config::mandatory_flow("catch-all");
         let mode = Mode::Queue(Queuing {
             queues,
@@ -661,7 +930,9 @@ mod tests {
         state.levels.insert(
             "catch-all".into(),
             Level {
-                limit: 1,
+                nominal: 1,
+                protected: 1,
+                maximum: 1,
                 ..Level::new(mode)
             },
         );
@@ -701,6 +972,7 @@ mod tests {
         let state = shared.lock().unwrap();
         assert_eq!(state.levels["catch-all"].executing, 0);
         assert!(state.levels["catch-all"].queues.is_empty());
+        assert!(state.waiting_levels.is_empty());
     }
 
     #[test]
@@ -772,6 +1044,8 @@ mod tests {
             Admission::Reject(Rejection::WaitingLimit)
         ));
         drop(waiting);
-        assert!(shared.lock().unwrap().levels["catch-all"].queues.is_empty());
+        let state = shared.lock().unwrap();
+        assert!(state.levels["catch-all"].queues.is_empty());
+        assert!(state.waiting_levels.is_empty());
     }
 }

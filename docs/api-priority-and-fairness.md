@@ -19,29 +19,42 @@ kubectl get --raw /metrics | grep '^litek8s_apf_'
 Use `kubectl apply` to manage custom policy. Changes take effect independently
 on each server as it applies the configuration from its local, Raft or etcd
 store. A new request sees the policy already present in that server's store.
-Changing shares updates the limit while preserving pending requests.
-Changing queue settings or deleting a priority level rejects its pending
-requests and lets started requests finish. A stored FlowSchema change affects
-new admissions. The built-in `exempt` and `catch-all` policies also have
-in-memory defaults if their objects are missing. Their fixed specifications
-protect recovery access and a fallback policy.
+Changes to shares, `lendablePercent` or `borrowingLimitPercent` update seat
+limits and preserve pending requests. Changing the limit response or queue
+settings, replacing the policy object, or deleting a priority level rejects
+its pending requests. Started requests keep their seats until they finish.
+A stored FlowSchema change affects new admissions. The built-in `exempt` and
+`catch-all` policies also have in-memory defaults if their objects are
+missing. Their fixed specifications protect recovery access and a fallback
+policy.
 
 ## Seats and overload
 
-Each server apportions 64 nominal seats using the configured shares, rounded
-up per level. A limited request occupies one seat from dispatch through
+Each server uses 64 seats to compute each level's nominal share, rounding up
+per level. The sum of those nominal shares is the effective seat budget.
+A limited request occupies one seat from dispatch through
 handler execution. A native watch occupies a seat while building and
 enqueueing its initial snapshot or replay. It releases the seat once the
 live stream begins. Exec, attach, port-forward, pod logs and proxy streams
 bypass admission. The default `exempt` policy covers `system:masters` and
 probe requests.
 
-The default node, leader-election and controller policies have seats
-independent of ordinary lists and watches. The bundled controllers and
-agent heartbeats write to the store directly. Agent join and connect use
-their existing authentication and bypass APF. Partitioning the seats leaves
-these paths free of tenant admission waits. They still share the API
-runtime, CPU and storage with admitted requests.
+Each level reserves its nominal seats less the number it can lend.
+`lendablePercent` specifies the lendable fraction, rounded to the nearest
+seat with halves rounded up. A limited level can use idle shared seats
+above its nominal share, up to the additional seats calculated by rounding
+`nominal seats × borrowingLimitPercent / 100` the same way. An explicit zero
+caps the level at nominal. An omitted borrowing limit allows it to use any
+available shared seats. When seats free up, eligible waiting levels below
+nominal dispatch before levels already at or above nominal. Requests keep
+their seats across a reduction in capacity and new dispatch respects the
+updated limits as those seats return.
+
+The protected seats in the default node, leader-election and controller
+policies stay available when ordinary lists and watches borrow. The bundled
+controllers and agent heartbeats write to the store directly. Agent join and
+connect use their existing authentication and bypass APF. These paths share
+the API runtime, CPU and storage with admitted requests.
 
 A `Reject` priority level returns HTTP 429 when its seats are occupied.
 A `Queue` level uses the FlowSchema name and the `ByUser` or `ByNamespace`
@@ -63,10 +76,12 @@ available. Use a non-privileged identity to measure a limited workload.
 
 ## Differences from upstream v1.33.13
 
-- litek8s uses static nominal shares and one seat per executing request.
-  Kubernetes accounts for estimated list work and write fan-out to active
-  watches, and adjusts available seats through lending and borrowing.
-  litek8s accepts the lending and borrowing fields for manifest compatibility.
+- litek8s uses one seat per executing limited request and redistributes
+  idle lendable seats as requests finish or configuration changes. Kubernetes
+  accounts for estimated list work and write fan-out to active watches and
+  periodically adjusts per-level limits using sampled and smoothed demand.
+  Exempt requests in litek8s run unmetered. Any configured exempt nominal
+  reservation contributes only its lendable share to the shared pool.
 - Queue selection uses Kubernetes shuffle sharding. Dispatch uses round
   robin at one seat per request. Kubernetes uses virtual service time and
   request work estimates. litek8s uses a fixed queue deadline and retry
@@ -83,6 +98,8 @@ available. Use a non-privileged identity to measure a limited workload.
 - Seat limits apply to watch initialization. Open watch connections and
   response buffers retain their usual resource costs.
 
+[Kubernetes flowcontrol v1 types](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/api/flowcontrol/v1/types.go) ·
+[Kubernetes APF controller](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/apiserver/pkg/util/flowcontrol/apf_controller.go) ·
 [Kubernetes request filter](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/apiserver/pkg/server/filters/priority-and-fairness.go) ·
 [Kubernetes matching rules](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/apiserver/pkg/util/flowcontrol/rule.go) ·
 [Kubernetes default policies](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/apiserver/pkg/apis/flowcontrol/bootstrap/default.go)

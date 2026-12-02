@@ -28,6 +28,8 @@ pub(super) struct Priority {
     pub name: String,
     pub uid: String,
     pub shares: u64,
+    pub lendable_percent: u64,
+    pub borrowing_limit_percent: Option<u64>,
     pub mode: Mode,
 }
 
@@ -86,13 +88,17 @@ impl Priority {
             if mode == Mode::Exempt { 0 } else { 30 },
             i32::MAX as u64,
         )?;
-        let lendable = integer("lendablePercent", 0, 100)?;
-        integer("borrowingLimitPercent", 0, i32::MAX as u64)?;
+        let lendable_percent = integer("lendablePercent", 0, 100)?;
+        let borrowing_limit_percent = if policy["borrowingLimitPercent"].is_null() {
+            None
+        } else {
+            Some(integer("borrowingLimitPercent", 0, i32::MAX as u64)?)
+        };
         if name == "catch-all"
             && (mode != Mode::Reject
                 || shares != 5
-                || lendable != 0
-                || !policy["borrowingLimitPercent"].is_null())
+                || lendable_percent != 0
+                || borrowing_limit_percent.is_some())
         {
             return Err("spec: catch-all must use its fixed specification".into());
         }
@@ -100,6 +106,8 @@ impl Priority {
             name: name.to_string(),
             uid: uid(obj),
             shares,
+            lendable_percent,
+            borrowing_limit_percent,
             mode,
         })
     }
