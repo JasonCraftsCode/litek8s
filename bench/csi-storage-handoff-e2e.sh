@@ -108,6 +108,7 @@ k create namespace "$NS"
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+ns wait serviceaccount/default --for=create --timeout=30s
 
 claim() {
     local class_field=

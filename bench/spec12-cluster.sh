@@ -54,7 +54,7 @@ start_node() {
     if [[ "$i" == 1 ]]; then
         args="apiserver --listen=0.0.0.0:6443 --cluster-dns=$ip:53 --data-dir=$guest/api --kubeconfig=$kubeconfig ${SPEC12_BUNDLED_OPTIONS:-}"
     else
-        args="agent --join=https://$server_ip:6443"
+        args="agent --join=https://$server_ip:6443 ${SPEC12_BUNDLED_AGENT_OPTIONS:-}"
     fi
     args+=" --runtime=crun --node-name=$name --node-ip=$ip --node-dir=$guest/node"
 
