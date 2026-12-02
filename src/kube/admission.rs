@@ -646,30 +646,62 @@ pub(crate) async fn pod_stream(api: &ApiState, node: &str, pod_uid: &str, port: 
 
 /// A TLS connection to `backend` that verifies `server_name` against the
 /// CA bundle (the system roots without one), or nothing when `insecure`.
-pub(crate) async fn tls_dial(api: &ApiState, backend: &Backend, server_name: &str, ca: Option<Vec<u8>>, insecure: bool) -> Result<Box<dyn Io>> {
+pub(crate) async fn tls_dial(
+    api: &ApiState,
+    backend: &Backend,
+    server_name: &str,
+    ca: Option<Vec<u8>>,
+    insecure: bool,
+) -> Result<Box<dyn Io>> {
+    tls_dial_with_identity(api, backend, server_name, ca, insecure, None).await
+}
+
+pub(crate) async fn tls_dial_with_identity(
+    api: &ApiState,
+    backend: &Backend,
+    server_name: &str,
+    ca: Option<Vec<u8>>,
+    insecure: bool,
+    identity: Option<(
+        CertificateDer<'static>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    )>,
+) -> Result<Box<dyn Io>> {
     let tcp = dial(api, backend).await?;
     if insecure {
-        return Ok(Box::new(super::agent::probe::tls_connect_any(tcp, server_name).await?));
+        anyhow::ensure!(identity.is_none(), "client identity requires verified TLS");
+        return Ok(Box::new(
+            super::agent::probe::tls_connect_any(tcp, server_name).await?,
+        ));
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?;
-    let config = match ca.filter(|c| !c.is_empty()) {
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?;
+    let roots = match ca.filter(|c| !c.is_empty()) {
         Some(pem) => {
             let mut roots = rustls::RootCertStore::empty();
             for cert in CertificateDer::pem_slice_iter(&pem) {
                 let _ = roots.add(cert?);
             }
-            builder.with_root_certificates(roots).with_no_client_auth()
+            roots
         }
         // Without a CA bundle the system roots apply, as in Kubernetes: an
         // in-cluster webhook's own certificate then fails verification.
-        None => {
-            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-            builder.with_root_certificates(roots).with_no_client_auth()
-        }
+        None => rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        },
+    };
+    let builder = builder.with_root_certificates(roots);
+    let config = match identity {
+        Some((cert, key)) => builder.with_client_auth_cert(vec![cert], key)?,
+        None => builder.with_no_client_auth(),
     };
     let name = ServerName::try_from(server_name.to_string())?;
-    Ok(Box::new(tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp).await?))
+    Ok(Box::new(
+        tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await?,
+    ))
 }
 
 /// `https://host[:port]/path` as (dial address, TLS server name, path).

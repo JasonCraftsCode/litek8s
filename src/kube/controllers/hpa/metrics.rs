@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use serde_json::{Value, json};
 
 use crate::kube::{aggregator, cel, quantity, rbac, server::ApiState};
 use crate::obs::{resource_metrics, tsdb};
 
-use super::super::util;
+use super::{adapter, api as hpa_api, util};
 
 const ACCOUNT: &str = "horizontal-pod-autoscaler";
 const ACCOUNT_NS: &str = "kube-system";
@@ -74,7 +77,7 @@ pub(super) fn selected_api_service(api: &ApiState) -> Option<Value> {
     aggregator::service_for(api, resource_metrics::GROUP, resource_metrics::VERSION)
 }
 
-fn bootstrap_identity(api: &ApiState) -> anyhow::Result<()> {
+fn bootstrap_identity(api: &ApiState, role: &str, rules: Value) -> anyhow::Result<()> {
     use rbac::GROUP as RBAC;
     for (group, plural, namespace, object) in [
         (
@@ -88,8 +91,8 @@ fn bootstrap_identity(api: &ApiState) -> anyhow::Result<()> {
             "clusterroles",
             None,
             json!({
-                "metadata": {"name": ROLE},
-                "rules": [{"apiGroups": [resource_metrics::GROUP], "resources": ["pods"], "verbs": ["list"]}],
+                "metadata": {"name": role},
+                "rules": rules,
             }),
         ),
         (
@@ -97,8 +100,8 @@ fn bootstrap_identity(api: &ApiState) -> anyhow::Result<()> {
             "clusterrolebindings",
             None,
             json!({
-                "metadata": {"name": ROLE},
-                "roleRef": {"apiGroup": RBAC, "kind": "ClusterRole", "name": ROLE},
+                "metadata": {"name": role},
+                "roleRef": {"apiGroup": RBAC, "kind": "ClusterRole", "name": role},
                 "subjects": [{"kind": "ServiceAccount", "name": ACCOUNT, "namespace": ACCOUNT_NS}],
             }),
         ),
@@ -116,9 +119,8 @@ fn bootstrap_identity(api: &ApiState) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn credential(api: &Arc<ApiState>, namespace: &str) -> anyhow::Result<String> {
-    bootstrap_identity(api)?;
-    let user = rbac::UserInfo {
+fn user() -> rbac::UserInfo {
+    rbac::UserInfo {
         username: format!("system:serviceaccount:{ACCOUNT_NS}:{ACCOUNT}"),
         groups: vec![
             "system:serviceaccounts".into(),
@@ -126,7 +128,31 @@ pub(super) fn credential(api: &Arc<ApiState>, namespace: &str) -> anyhow::Result
         ],
         ..Default::default()
     }
-    .authenticated();
+    .authenticated()
+}
+
+pub(super) fn adapter_user(api: &ApiState) -> anyhow::Result<rbac::UserInfo> {
+    bootstrap_identity(
+        api,
+        "system:litek8s:hpa-adapter-metrics",
+        json!([{
+            "apiGroups": [aggregator::CUSTOM_METRICS, aggregator::EXTERNAL_METRICS],
+            "resources": ["*"],
+            "verbs": ["get", "list"]
+        }]),
+    )?;
+    Ok(user())
+}
+
+pub(super) fn credential(api: &Arc<ApiState>, namespace: &str) -> anyhow::Result<String> {
+    bootstrap_identity(
+        api,
+        ROLE,
+        json!([{
+            "apiGroups": [resource_metrics::GROUP], "resources": ["pods"], "verbs": ["list"]
+        }]),
+    )?;
+    let user = user();
     if api.authz.mode == rbac::Mode::Rbac {
         let attributes =
             rbac::Attributes::resource("list", resource_metrics::GROUP, "pods", namespace, "");
@@ -175,6 +201,148 @@ pub(super) async fn aggregate(
             Some((name, containers))
         })
         .collect())
+}
+
+/// A pending request remains valid while its endpoint and query are the same.
+pub(super) fn endpoint(mut service: Value) -> Value {
+    json!({
+        "metadata": {"uid": service["metadata"]["uid"].take()},
+        "spec": service["spec"].take()
+    })
+}
+
+type AdapterQueries = Vec<(usize, Result<adapter::Query, String>)>;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Plan {
+    uses_resource: bool,
+    resource: Option<Value>,
+    adapter: AdapterQueries,
+}
+
+pub(super) struct Samples {
+    pub(super) resource: anyhow::Result<PodSamples>,
+    pub(super) adapter: HashMap<usize, anyhow::Result<Vec<Value>>>,
+    pub(super) resource_max_age: i64,
+}
+
+impl Plan {
+    pub(super) fn new(api: &ApiState, namespace: &str, hpa: &Value, selector: &str) -> Self {
+        let mut uses_resource = false;
+        let mut adapter = Vec::new();
+        for (index, metric) in hpa["spec"]["metrics"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            match hpa_api::metric_key(metric) {
+                Some("resource" | "containerResource") => uses_resource = true,
+                _ => {
+                    adapter.push((
+                        index,
+                        adapter::Query::new(api, namespace, metric, selector)
+                            .map_err(|error| error.to_string()),
+                    ));
+                }
+            }
+        }
+        let resource = uses_resource
+            .then(|| selected_api_service(api))
+            .flatten()
+            .map(endpoint);
+        Self {
+            uses_resource,
+            resource,
+            adapter,
+        }
+    }
+
+    pub(super) fn uses_network(&self) -> bool {
+        self.resource.is_some() || self.adapter.iter().any(|(_, query)| query.is_ok())
+    }
+
+    pub(super) fn local(&self, api: &ApiState, namespace: &str) -> Samples {
+        let (resource, resource_max_age) = if self.resource.is_some() {
+            (
+                Err(anyhow::anyhow!(
+                    "the resource metrics request ended without a result"
+                )),
+                60_000,
+            )
+        } else {
+            self.local_resource(api, namespace)
+        };
+        Samples {
+            resource,
+            resource_max_age,
+            adapter: self
+                .adapter
+                .iter()
+                .map(|(index, query)| {
+                    let error = query
+                        .as_ref()
+                        .err()
+                        .map(String::as_str)
+                        .unwrap_or("the metric adapter request ended without a result");
+                    (*index, Err(anyhow::anyhow!("{error}")))
+                })
+                .collect(),
+        }
+    }
+
+    fn local_resource(&self, api: &ApiState, namespace: &str) -> (anyhow::Result<PodSamples>, i64) {
+        let age = api.obs.get().map_or(30_000, |obs| {
+            (obs.config.interval.as_millis() as i64 * 3).max(30_000)
+        });
+        let pods = if self.uses_resource {
+            builtin(api, namespace)
+        } else {
+            Ok(PodSamples::new())
+        };
+        (pods, age)
+    }
+
+    pub(super) async fn collect(&self, api: Arc<ApiState>, namespace: String) -> Samples {
+        let user = self
+            .adapter
+            .iter()
+            .any(|(_, query)| query.is_ok())
+            .then(|| adapter_user(&api));
+        let resource_token = self.resource.as_ref().map(|_| credential(&api, &namespace));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let resource = async {
+            match (self.resource.as_ref(), resource_token) {
+                (Some(service), Some(Ok(token))) => (
+                    aggregate(api.clone(), service.clone(), namespace.clone(), token).await,
+                    60_000,
+                ),
+                (_, Some(Err(error))) => (Err(error), 60_000),
+                _ => self.local_resource(&api, &namespace),
+            }
+        };
+        let adapter = async {
+            let mut values = HashMap::new();
+            for (index, query) in &self.adapter {
+                let result = match (query, &user) {
+                    (Ok(query), Some(Ok(user))) if Instant::now() < deadline => {
+                        query.fetch(&api, user, deadline).await
+                    }
+                    (Err(error), _) => Err(anyhow::anyhow!("{error}")),
+                    (_, Some(Err(error))) => Err(anyhow::anyhow!("{error:#}")),
+                    _ => Err(anyhow::anyhow!("the metric adapter request budget expired")),
+                };
+                values.insert(*index, result);
+            }
+            values
+        };
+        let ((resource, resource_max_age), adapter) = tokio::join!(resource, adapter);
+        Samples {
+            resource,
+            adapter,
+            resource_max_age,
+        }
+    }
 }
 
 #[cfg(test)]

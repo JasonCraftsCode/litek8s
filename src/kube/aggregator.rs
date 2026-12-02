@@ -5,11 +5,8 @@
 //! in discovery; requests under `/apis/<group>/<version>/` are proxied to the
 //! Service over TLS.
 //!
-//! The request is authorized here first, as any other. It reaches the
-//! extension server without user identity (no front-proxy client
-//! certificate), so the extension server sees it as anonymous: under RBAC
-//! its delegated SubjectAccessReviews for `system:anonymous` are denied
-//! unless a binding allows that user.
+//! Verified custom and external metrics backends receive the authenticated
+//! user through the API server's metrics front-proxy certificate.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -26,9 +23,13 @@ use serde_json::{Value, json};
 
 use super::admission;
 use super::controllers::util;
+use super::rbac::UserInfo;
 use super::registry::ResourceType;
 use super::server::{ApiError, ApiState, Body, Req};
 use crate::obs::resource_metrics;
+
+pub(crate) const CUSTOM_METRICS: &str = "custom.metrics.k8s.io";
+pub(crate) const EXTERNAL_METRICS: &str = "external.metrics.k8s.io";
 
 const GROUP: &str = "apiregistration.k8s.io";
 const PLURAL: &str = "apiservices";
@@ -45,51 +46,120 @@ pub(crate) fn service_for(state: &ApiState, group: &str, version: &str) -> Optio
 }
 
 /// Send one request to the extension server behind `api`.
-async fn send(state: &ApiState, api: &Value, request: Request<Full<Bytes>>) -> Result<Response<Incoming>> {
+async fn send(
+    state: &ApiState,
+    api: &Value,
+    request: Request<Full<Bytes>>,
+    user: Option<&UserInfo>,
+) -> Result<Response<Incoming>> {
     let ns = util::s(api, "/spec/service/namespace");
     let name = util::s(api, "/spec/service/name");
-    let port = api.pointer("/spec/service/port").and_then(Value::as_i64).unwrap_or(443);
+    let port = api
+        .pointer("/spec/service/port")
+        .and_then(Value::as_i64)
+        .unwrap_or(443);
     let backend = admission::resolve_service(state, ns, name, port)?;
     let ca = api
         .pointer("/spec/caBundle")
         .and_then(Value::as_str)
         .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok());
-    let insecure = api.pointer("/spec/insecureSkipTLSVerify").and_then(Value::as_bool) == Some(true);
+    let insecure = api
+        .pointer("/spec/insecureSkipTLSVerify")
+        .and_then(Value::as_bool)
+        == Some(true);
     let server_name = format!("{name}.{ns}.svc");
-    let io = admission::tls_dial(state, &backend, &server_name, ca, insecure).await?;
+    let identity = user
+        .map(|_| {
+            state
+                .tls()
+                .context("metrics front-proxy identity is unavailable")
+        })
+        .transpose()?
+        .map(|tls| tls.metrics_proxy_identity());
+    let io =
+        admission::tls_dial_with_identity(state, &backend, &server_name, ca, insecure, identity)
+            .await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
     let mut request = request;
-    request.headers_mut().insert(HOST, server_name.parse()?);
+    let headers = request.headers_mut();
+    headers.insert(HOST, server_name.parse()?);
+    if let Some(user) = user {
+        headers.insert("x-remote-user", user.username.parse()?);
+        for group in &user.groups {
+            headers.append("x-remote-group", group.parse()?);
+        }
+        for (key, values) in &user.extra {
+            let key =
+                percent_encoding::utf8_percent_encode(key, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string();
+            let header =
+                hyper::header::HeaderName::from_bytes(format!("x-remote-extra-{key}").as_bytes())?;
+            for value in values {
+                headers.append(header.clone(), value.parse()?);
+            }
+        }
+    }
     Ok(sender.send_request(request).await?)
 }
 
 /// Proxy a request for an aggregated group version. The response streams,
 /// so watches work.
-pub(crate) async fn proxy(state: &Arc<ApiState>, api: &Value, path: &str, req: &Req) -> Result<Response<Body>, ApiError> {
+pub(crate) async fn proxy(
+    state: &Arc<ApiState>,
+    api: &Value,
+    path: &str,
+    req: &Req,
+) -> Result<Response<Body>, ApiError> {
     let unavailable = |e: anyhow::Error| {
-        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", format!("the server is currently unable to handle the request: {e:#}"))
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+            format!("the server is currently unable to handle the request: {e:#}"),
+        )
     };
     // Like the aggregator: nothing reaches the extension server before the
     // availability check passed (which also put it in discovery).
-    let available = util::conditions_of(api).iter().any(|c| util::s(c, "/type") == "Available" && util::s(c, "/status") == "True");
+    let available = util::conditions_of(api)
+        .iter()
+        .any(|c| util::s(c, "/type") == "Available" && util::s(c, "/status") == "True");
     if !available {
         return Err(unavailable(anyhow::anyhow!("service unavailable")));
     }
-    let uri = if req.raw_query().is_empty() { path.to_string() } else { format!("{path}?{}", req.raw_query()) };
+    let uri = if req.raw_query().is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", req.raw_query())
+    };
     let mut builder = Request::builder().method(req.method().clone()).uri(uri);
     for (k, v) in req.headers() {
-        if k == HOST || k == CONNECTION || k == UPGRADE || k == TRANSFER_ENCODING || k.as_str() == "authorization" {
+        if k == HOST
+            || k == CONNECTION
+            || k == UPGRADE
+            || k == TRANSFER_ENCODING
+            || k.as_str() == "authorization"
+            || k.as_str().starts_with("x-remote-")
+            || k.as_str().starts_with("impersonate-")
+            || k.as_str() == super::authn::FORWARDED_AUTH_HEADER
+            || k.as_str() == super::authn::FORWARDED_USER_HEADER
+        {
             continue;
         }
         builder = builder.header(k, v);
     }
-    let request = builder.body(Full::new(req.body().clone())).map_err(|e| unavailable(e.into()))?;
-    let response = tokio::time::timeout(Duration::from_secs(30), send(state, api, request))
+    let request = builder
+        .body(Full::new(req.body().clone()))
+        .map_err(|e| unavailable(e.into()))?;
+    let user = metrics_proxy_user(state, api, req.user.as_ref());
+    let response = tokio::time::timeout(Duration::from_secs(30), send(state, api, request, user))
         .await
-        .map_err(|_| unavailable(anyhow::anyhow!("timed out reaching the extension API server")))?
+        .map_err(|_| {
+            unavailable(anyhow::anyhow!(
+                "timed out reaching the extension API server"
+            ))
+        })?
         .map_err(unavailable)?;
     let (parts, body) = response.into_parts();
     let mut resp = Response::new(body.map_err(std::io::Error::other).boxed_unsync());
@@ -103,45 +173,130 @@ pub(crate) async fn proxy(state: &Arc<ApiState>, api: &Value, path: &str, req: &
     Ok(resp)
 }
 
+fn metrics_proxy_user<'a>(
+    state: &ApiState,
+    api: &Value,
+    user: Option<&'a UserInfo>,
+) -> Option<&'a UserInfo> {
+    let group = util::s(api, "/spec/group");
+    if matches!(group, CUSTOM_METRICS | EXTERNAL_METRICS)
+        && api["spec"]["insecureSkipTLSVerify"] != true
+        && state.tls().is_some()
+    {
+        user
+    } else {
+        None
+    }
+}
+
+pub(crate) async fn adapter_metrics(
+    state: &ApiState,
+    api: &Value,
+    path: &str,
+    user: &UserInfo,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<Value>> {
+    let user = metrics_proxy_user(state, api, Some(user))
+        .context("the metric adapter requires verified TLS for autoscaler authentication")?;
+    let request = Request::get(path)
+        .header(hyper::header::ACCEPT, "application/json")
+        .header(CONNECTION, "close")
+        .body(Full::new(Bytes::new()))?;
+    tokio::time::timeout_at(deadline, async {
+        let kind = if api["spec"]["group"] == EXTERNAL_METRICS {
+            "ExternalMetricValueList"
+        } else {
+            "MetricValueList"
+        };
+        let mut list = metric_response(send(state, api, request, Some(user)).await?).await?;
+        if list["kind"] != kind {
+            bail!("expected {kind} from the metric adapter");
+        }
+        let Value::Array(items) = list["items"].take() else {
+            bail!("missing metric items")
+        };
+        Ok(items)
+    })
+    .await
+    .context("the metric adapter timed out")?
+}
+
+async fn metric_response(response: Response<Incoming>) -> Result<Value> {
+    let status = response.status();
+    if !status.is_success() {
+        bail!("the metrics APIService returned {status}");
+    }
+    let bytes = Limited::new(response.into_body(), 8 * 1024 * 1024)
+        .collect()
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))
+        .context("reading metrics")?
+        .to_bytes();
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 /// The autoscaler's request uses delegated bearer authentication. Only
 /// forward its token to a verified extension server.
-pub(crate) async fn pod_metrics(state: &ApiState, api: &Value, namespace: &str, token: &str) -> Result<Vec<Value>> {
-    if api.pointer("/spec/insecureSkipTLSVerify").and_then(Value::as_bool) == Some(true) {
-        bail!("the resource metrics APIService requires verified TLS for autoscaler authentication");
+pub(crate) async fn pod_metrics(
+    state: &ApiState,
+    api: &Value,
+    namespace: &str,
+    token: &str,
+) -> Result<Vec<Value>> {
+    if api
+        .pointer("/spec/insecureSkipTLSVerify")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        bail!(
+            "the resource metrics APIService requires verified TLS for autoscaler authentication"
+        );
     }
     // The known PodMetrics endpoint uses our bearer identity. Its health
     // can differ from the general aggregator's anonymous discovery probe.
-    let request = Request::get(format!("/apis/{}/{}/namespaces/{namespace}/pods", resource_metrics::GROUP, resource_metrics::VERSION))
-        .header(hyper::header::ACCEPT, "application/json")
-        .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(CONNECTION, "close")
-        .body(Full::new(Bytes::new()))?;
+    let request = Request::get(format!(
+        "/apis/{}/{}/namespaces/{namespace}/pods",
+        resource_metrics::GROUP,
+        resource_metrics::VERSION
+    ))
+    .header(hyper::header::ACCEPT, "application/json")
+    .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
+    .header(CONNECTION, "close")
+    .body(Full::new(Bytes::new()))?;
     tokio::time::timeout(Duration::from_secs(5), async {
-        let response = send(state, api, request).await?;
-        let status = response.status();
-        if !status.is_success() {
-            bail!("the resource metrics APIService returned {status}");
-        }
-        let bytes = Limited::new(response.into_body(), 8 * 1024 * 1024).collect().await
-            .map_err(|err| anyhow::anyhow!("{err}")).context("reading resource metrics")?.to_bytes();
-        let mut list: Value = serde_json::from_slice(&bytes)?;
+        let mut list = metric_response(send(state, api, request, None).await?).await?;
         if list["kind"] != "PodMetricsList" {
             bail!("expected a PodMetricsList from the resource metrics APIService");
         }
-        let Value::Array(items) = list["items"].take() else { bail!("PodMetricsList did not contain an items array") };
+        let Value::Array(items) = list["items"].take() else {
+            bail!("PodMetricsList did not contain an items array")
+        };
         Ok(items)
-    }).await.context("the resource metrics APIService timed out")?
+    })
+    .await
+    .context("the resource metrics APIService timed out")?
 }
 
 /// The resources an extension server lists for its group version.
-async fn discover(state: &ApiState, api: &Value, group: &str, version: &str) -> Result<Vec<ResourceType>> {
+async fn discover(
+    state: &ApiState,
+    api: &Value,
+    group: &str,
+    version: &str,
+) -> Result<Vec<ResourceType>> {
     let request = Request::get(format!("/apis/{group}/{version}"))
         .header(hyper::header::ACCEPT, "application/json")
         .body(Full::new(Bytes::new()))?;
     // One deadline for the whole exchange, body included: a backend that
     // sends headers and then stalls must not hold the availability loop.
+    let user = UserInfo {
+        username: "system:kube-aggregator".into(),
+        ..Default::default()
+    }
+    .authenticated();
+    let user = metrics_proxy_user(state, api, Some(&user));
     let (status, bytes) = tokio::time::timeout(Duration::from_secs(5), async {
-        let response = send(state, api, request).await?;
+        let response = send(state, api, request, user).await?;
         let status = response.status();
         let bytes = response.into_body().collect().await?.to_bytes();
         anyhow::Ok((status, bytes))
@@ -149,7 +304,10 @@ async fn discover(state: &ApiState, api: &Value, group: &str, version: &str) -> 
     .await
     .context("timed out")??;
     if !status.is_success() {
-        bail!("failing or missing response from https://{}/apis/{group}/{version}: bad status from {status}", util::s(api, "/spec/service/name"));
+        bail!(
+            "failing or missing response from https://{}/apis/{group}/{version}: bad status from {status}",
+            util::s(api, "/spec/service/name")
+        );
     }
     Ok(types_of(&serde_json::from_slice(&bytes)?, group, version))
 }
@@ -162,7 +320,9 @@ fn types_of(list: &Value, group: &str, version: &str) -> Vec<ResourceType> {
         r.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
     };
     all.iter()
-        .filter(|r| !util::s(r, "/name").contains('/'))
+        // Custom metrics advertises resource/metric pairs without a
+        // parent resource. Keeping them also keeps the group discoverable.
+        .filter(|r| group == CUSTOM_METRICS || !util::s(r, "/name").contains('/'))
         .map(|r| {
             let plural = util::s(r, "/name").to_string();
             let kind = util::s(r, "/kind").to_string();
@@ -290,6 +450,145 @@ pub async fn run(state: Arc<ApiState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_metrics_discovery_keeps_resource_metric_pairs() {
+        let list = json!({"resources": [
+            {"name":"pods/queue_depth","kind":"MetricValueList","namespaced":true,"verbs":["get"]},
+            {"name":"services/queue_depth","kind":"MetricValueList","namespaced":true,"verbs":["get"]},
+        ]});
+        let state = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let types = types_of(&list, CUSTOM_METRICS, "v1beta2");
+        assert_eq!(types.len(), 2);
+        state
+            .registry
+            .set_aggregated(CUSTOM_METRICS, "v1beta2", types);
+        let group = super::super::discovery::group(&state.registry, CUSTOM_METRICS).unwrap();
+        assert_eq!(group["preferredVersion"]["version"], "v1beta2");
+    }
+
+    #[tokio::test]
+    async fn metric_proxy_uses_separate_client_ca_and_forwards_authenticated_identity() -> Result<()>
+    {
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+        };
+
+        let api_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let api_addr = api_listener.local_addr()?;
+        let mut state = ApiState::open(None, api_addr.to_string(), false)?;
+        state.set_authorization_mode(super::super::rbac::Mode::Rbac);
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
+        let cert = rcgen::generate_simple_self_signed(vec!["adapter.default.svc".into()])?;
+        let mut roots = rustls::RootCertStore::empty();
+        let tls = state.tls().unwrap();
+        roots.add(CertificateDer::from_pem_slice(
+            tls.metrics_proxy_ca().as_bytes(),
+        )?)?;
+        assert_ne!(tls.metrics_proxy_ca(), tls.client_ca().cert_pem());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()?;
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+            )?;
+
+        let path = "/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/pods/*/queue_depth";
+        state.create_object(
+            "",
+            "services",
+            Some("default"),
+            json!({
+                "metadata": {"name": "adapter"}, "spec": {"ports": [{"port": 443}]}
+            }),
+        )?;
+        state.create_object("", "endpoints", Some("default"), json!({
+            "metadata": {"name": "adapter"},
+            "subsets": [{"addresses": [{"ip": "127.0.0.1"}], "ports": [{"port": backend.local_addr()?.port()}]}]
+        }))?;
+        let mut api = state.create_object(
+            GROUP,
+            PLURAL,
+            None,
+            json!({
+                "metadata": {"name": "v1beta2.custom.metrics.k8s.io"},
+                "spec": {"group": CUSTOM_METRICS, "version": "v1beta2",
+                    "groupPriorityMinimum": 100, "versionPriority": 100,
+                    "service": {"name": "adapter", "namespace": "default", "port": 443},
+                    "caBundle": base64::engine::general_purpose::STANDARD.encode(cert.cert.pem())}
+            }),
+        )?;
+        api["status"]["conditions"] = json!([{"type": "Available", "status": "True"}]);
+        state.update_status(GROUP, PLURAL, api)?;
+        state.create_object("rbac.authorization.k8s.io", "roles", Some("default"), json!({
+            "metadata": {"name":"metrics-reader"},
+            "rules":[{"apiGroups":[CUSTOM_METRICS], "resources":["pods/queue_depth"], "verbs":["get"]}]
+        }))?;
+        state.create_object("rbac.authorization.k8s.io", "rolebindings", Some("default"), json!({
+            "metadata": {"name":"metrics-reader"},
+            "roleRef":{"apiGroup":"rbac.authorization.k8s.io", "kind":"Role", "name":"metrics-reader"},
+            "subjects":[{"kind":"ServiceAccount","name":"default","namespace":"default"}]
+        }))?;
+        let (token, _) = state.mint_token("default", "default", Vec::new(), 600, None)?;
+
+        let extension = tokio::spawn(async move {
+            let io = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+                .accept(backend.accept().await?.0)
+                .await?;
+            let service = service_fn(move |request: Request<Incoming>| async move {
+                assert_eq!(request.uri().path(), path);
+                let headers = request.headers();
+                assert_eq!(
+                    headers["x-remote-user"],
+                    "system:serviceaccount:default:default"
+                );
+                assert!(
+                    headers
+                        .get_all("x-remote-group")
+                        .iter()
+                        .any(|group| group == "system:serviceaccounts:default")
+                );
+                assert!(!headers.contains_key("authorization"));
+                assert!(!headers.contains_key("x-remote-extra-spoofed"));
+                Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(
+                    b"{}",
+                ))))
+            });
+            http1::Builder::new()
+                .serve_connection(TokioIo::new(io), service)
+                .await?;
+            anyhow::Ok(())
+        });
+        let api = tokio::spawn(super::super::server::serve_listener(
+            Arc::new(state),
+            api_listener,
+        ));
+        let mut connection = TcpStream::connect(api_addr).await?;
+        connection.write_all(format!(
+            "GET {path} HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer {token}\r\nX-Remote-User: system:admin\r\nX-Remote-Extra-Spoofed: value\r\nConnection: close\r\n\r\n"
+        ).as_bytes()).await?;
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            connection.read_to_string(&mut response),
+        )
+        .await??;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        extension.await??;
+        api.abort();
+        Ok(())
+    }
 
     #[test]
     fn resource_list_to_types() {

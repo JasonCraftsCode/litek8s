@@ -1,5 +1,6 @@
-//! Optional horizontal autoscaling from CPU and memory resource metrics.
+//! Optional horizontal autoscaling from resource, custom and external metrics.
 
+mod adapter;
 pub(crate) mod api;
 mod metrics;
 mod replicas;
@@ -19,8 +20,8 @@ use crate::kube::{
     server::{ApiError, ApiState},
 };
 use crate::obs::tsdb;
-use metrics::PodSamples;
-use replicas::History;
+use metrics::{Plan, Samples};
+use replicas::{History, ReplicaCounts};
 
 pub(crate) const GROUP: &str = "autoscaling";
 pub(crate) const PLURAL: &str = "horizontalpodautoscalers";
@@ -30,9 +31,9 @@ const AGGREGATE_POLL: Duration = Duration::from_millis(250);
 const MAX_AGGREGATE_REQUESTS: usize = 4;
 
 struct Request {
-    version: Value,
+    plan: Arc<Plan>,
     task: JoinHandle<()>,
-    received: oneshot::Receiver<anyhow::Result<PodSamples>>,
+    received: oneshot::Receiver<Samples>,
 }
 
 impl Drop for Request {
@@ -68,46 +69,48 @@ impl Controller {
         api: &Arc<ApiState>,
         namespace: &str,
         name: &str,
-    ) -> Option<anyhow::Result<PodSamples>> {
+        hpa: &Value,
+        selector: &str,
+    ) -> Option<Samples> {
         let key = (namespace.into(), name.into());
-        let Some(service) = metrics::selected_api_service(api) else {
+        let plan = Plan::new(api, namespace, hpa, selector);
+        if !plan.uses_network() {
             self.requests.remove(&key);
-            return Some(metrics::builtin(api, namespace));
-        };
-        let version = service["metadata"]["resourceVersion"].clone();
+            return Some(plan.local(api, namespace));
+        }
         if self
             .requests
             .get(&key)
-            .is_some_and(|request| request.version != version)
+            .is_some_and(|request| *request.plan != plan)
         {
             self.requests.remove(&key);
         }
         if let Some(request) = self.requests.get_mut(&key) {
-            let result = match request.received.try_recv() {
-                Ok(result) => result,
+            match request.received.try_recv() {
+                Ok(result) => {
+                    self.requests.remove(&key);
+                    return Some(result);
+                }
                 Err(oneshot::error::TryRecvError::Empty) => return None,
-                Err(oneshot::error::TryRecvError::Closed) => Err(anyhow::anyhow!(
-                    "resource metrics request ended before returning a sample"
-                )),
-            };
-            self.requests.remove(&key);
-            return Some(result);
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.requests.remove(&key);
+                    return Some(plan.local(api, namespace));
+                }
+            }
         }
         if self.requests.len() < MAX_AGGREGATE_REQUESTS {
-            let token = match metrics::credential(api, namespace) {
-                Ok(token) => token,
-                Err(error) => return Some(Err(error)),
-            };
             let (send, received) = oneshot::channel();
             let state = api.clone();
             let namespace = namespace.to_owned();
+            let plan = Arc::new(plan);
+            let task_plan = plan.clone();
             let task = tokio::spawn(async move {
-                let _ = send.send(metrics::aggregate(state, service, namespace, token).await);
+                let _ = send.send(task_plan.collect(state, namespace).await);
             });
             self.requests.insert(
                 key,
                 Request {
-                    version,
+                    plan,
                     task,
                     received,
                 },
@@ -268,7 +271,8 @@ impl Controller {
                 },
             )
         } else {
-            let Some(selector) = LabelSelector::parse(util::s(scale, "/status/selector"))
+            let raw_selector = util::s(scale, "/status/selector");
+            let Some(selector) = LabelSelector::parse(raw_selector)
                 .ok()
                 .filter(|selector| !selector.is_empty())
             else {
@@ -294,25 +298,22 @@ impl Controller {
                     return Ok(Some(remaining));
                 }
             }
-            let Some(samples) = self.samples(api, namespace, name) else {
+            let Some(samples) = self.samples(api, namespace, name, &hpa, raw_selector) else {
                 return Ok(Some(AGGREGATE_POLL));
             };
             let entry = self.history.get_mut(&key).unwrap();
             entry.sampled_at = Some(Instant::now());
-            let desired = match samples {
-                Ok(samples) => status.metrics(api, namespace, &hpa, &selector, &samples, now),
-                Err(error) => Err(format!("{error:#}")),
-            };
+            let desired = status.metrics(
+                api,
+                &hpa,
+                &selector,
+                samples,
+                util::i(scale, "/status/replicas").unwrap_or(0),
+            );
             let desired = match desired {
                 Ok(desired) => desired,
-                Err(message) => {
-                    status.warning(
-                        api,
-                        &hpa,
-                        "ScalingActive",
-                        "FailedGetResourceMetric",
-                        &message,
-                    );
+                Err((reason, message)) => {
+                    status.warning(api, &hpa, "ScalingActive", reason, &message);
                     status.condition(
                         "ScalingLimited",
                         "False",
@@ -326,7 +327,7 @@ impl Controller {
                 "ScalingActive",
                 "True",
                 "ValidMetricFound",
-                "a valid resource metric was calculated",
+                "a valid metric was calculated",
             );
             entry.history.normalize(&hpa, current, desired, now)
         };
@@ -457,52 +458,80 @@ impl Status {
     fn metrics(
         &mut self,
         api: &ApiState,
-        namespace: &str,
         hpa: &Value,
         selector: &LabelSelector,
-        samples: &PodSamples,
-        now: i64,
-    ) -> Result<i64, String> {
+        mut samples: Samples,
+        observed: i64,
+    ) -> Result<i64, (&'static str, String)> {
+        let namespace = util::s(hpa, "/metadata/namespace");
         let (mut pods, _) = api.store().list("", "pods", Some(namespace));
         pods.retain(|p| selector.matches(p));
-        let builtin_age = api
-            .obs
-            .get()
-            .map_or(0, |obs| obs.config.interval.as_millis() as i64 * 3);
-        let max_age = if metrics::selected_api_service(api).is_some() {
-            60_000
-        } else {
-            builtin_age.max(30_000)
-        };
+        let now = tsdb::now_ms();
         let mut goal = None::<i64>;
         let mut failed = None;
-        for metric in hpa["spec"]["metrics"].as_array().into_iter().flatten() {
-            match replicas::recommendation(hpa, metric, &pods, samples, self.current, now, max_age)
-            {
+        for (index, metric) in hpa["spec"]["metrics"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let reason = match metric["type"].as_str() {
+                Some("Pods") => "FailedGetPodsMetric",
+                Some("Object") => "FailedGetObjectMetric",
+                Some("External") => "FailedGetExternalMetric",
+                _ => "FailedGetResourceMetric",
+            };
+            let result = if let Some(values) = samples.adapter.remove(&index) {
+                values
+                    .and_then(|values| {
+                        replicas::adapter_recommendation(
+                            hpa,
+                            metric,
+                            &pods,
+                            &values,
+                            ReplicaCounts {
+                                desired: self.current,
+                                observed,
+                            },
+                            now,
+                        )
+                    })
+                    .map_err(|error| format!("{error:#}"))
+            } else {
+                samples
+                    .resource
+                    .as_ref()
+                    .map_err(|error| format!("{error:#}"))
+                    .and_then(|pods_samples| {
+                        replicas::recommendation(
+                            hpa,
+                            metric,
+                            &pods,
+                            pods_samples,
+                            self.current,
+                            now,
+                            samples.resource_max_age,
+                        )
+                    })
+            };
+            match result {
                 Ok(result) => {
                     self.metrics.push(result.metric);
                     goal = Some(goal.map_or(result.replicas, |r| r.max(result.replicas)));
                 }
                 Err(error) => {
-                    failed.get_or_insert(error);
+                    failed.get_or_insert((reason, error));
                 }
             }
         }
         match (goal, failed) {
             (Some(goal), None) => Ok(goal),
-            (Some(goal), Some(failed)) if goal >= self.current => {
-                util::record_event_counted(
-                    api,
-                    hpa,
-                    "Warning",
-                    "FailedGetResourceMetric",
-                    &failed,
-                    COMPONENT,
-                );
+            (Some(goal), Some((reason, message))) if goal >= self.current => {
+                util::record_event_counted(api, hpa, "Warning", reason, &message, COMPONENT);
                 Ok(goal)
             }
             (_, Some(failed)) => Err(failed),
-            (None, None) => Err("no configured resource metrics".into()),
+            (None, None) => Err(("InvalidMetricSourceType", "no configured metrics".into())),
         }
     }
 
@@ -558,6 +587,44 @@ mod tests {
                 expected
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_adapter_metric_blocks_mixed_downscale_and_allows_scale_up() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let selector = LabelSelector::parse("app=worker")?;
+        let hpa = json!({"metadata": {"namespace":"default","name":"worker"}, "spec":{"metrics": [
+            {"type":"Object", "object":{"metric":{"name":"queue"}}},
+            {"type":"External", "external":{"metric":{"name":"depth"},
+                "target":{"type":"AverageValue","averageValue":"10"}}}
+        ]}});
+        let evaluate = |value, status: &mut Status| {
+            let sample = json!({
+                "metricName": "depth", "value": value, "timestamp": util::rfc3339(util::now()),
+            });
+            status.metrics(
+                &api,
+                &hpa,
+                &selector,
+                Samples {
+                    adapter: HashMap::from([
+                        (0, Err(anyhow::anyhow!("adapter unreachable"))),
+                        (1, Ok(vec![sample])),
+                    ]),
+                    resource: Ok(Default::default()),
+                    resource_max_age: 30_000,
+                },
+                2,
+            )
+        };
+        let mut status = Status::new(&hpa);
+        status.current = 2;
+        assert_eq!(
+            evaluate("1", &mut status).unwrap_err().0,
+            "FailedGetObjectMetric"
+        );
+        assert_eq!(evaluate("30", &mut status).unwrap(), 3);
         Ok(())
     }
 

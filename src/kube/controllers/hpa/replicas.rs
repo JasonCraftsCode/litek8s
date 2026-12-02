@@ -1,10 +1,11 @@
 //! Resource metrics and scaling behavior for autoscaling/v2.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use serde_json::{Value, json};
 
 use super::super::util;
+use super::adapter;
 use super::metrics::{PodSamples, Sample};
 use crate::kube::quantity;
 
@@ -106,6 +107,182 @@ fn tolerance(object: &Value, direction: &str) -> f64 {
 
 fn within_tolerance(hpa: &Value, ratio: f64) -> bool {
     (1.0 - tolerance(hpa, "scaleDown")..=1.0 + tolerance(hpa, "scaleUp")).contains(&ratio)
+}
+
+pub(super) struct ReplicaCounts {
+    pub(super) desired: i64,
+    pub(super) observed: i64,
+}
+
+pub(super) fn adapter_recommendation(
+    hpa: &Value,
+    metric: &Value,
+    pods: &[Value],
+    items: &[Value],
+    scale: ReplicaCounts,
+    now: i64,
+) -> anyhow::Result<Recommendation> {
+    use anyhow::{Context, bail, ensure};
+
+    let key = super::api::metric_key(metric).context("unsupported metric type")?;
+    let source = &metric[key];
+    let name = util::s(source, "/metric/name");
+    let namespace = util::s(hpa, "/metadata/namespace");
+    let average = source["target"]["type"] == "AverageValue";
+    let field = if average { "averageValue" } else { "value" };
+    let target = quantity::nonnegative_milli_value(&source["target"][field])
+        .filter(|n| *n > 0)
+        .context("invalid adapter metric target")?;
+    let current = scale.desired;
+
+    ensure!(!items.is_empty(), "no series returned for metric {name}");
+    let (replicas, measured) = match key {
+        "pods" => pod_metric_replicas(hpa, pods, items, name, target, current, now)?,
+        "object" | "external" => {
+            if key == "object" {
+                let object = &source["describedObject"];
+                let is_namespace =
+                    object["kind"] == "Namespace" && !util::s(object, "/apiVersion").contains('/');
+                let [item] = items else {
+                    bail!("expected exactly one object metric")
+                };
+                let reference = &item["describedObject"];
+                ensure!(
+                    reference["kind"] == object["kind"],
+                    "unexpected described object kind"
+                );
+                if is_namespace {
+                    ensure!(
+                        reference["name"] == namespace,
+                        "unexpected described namespace"
+                    );
+                } else {
+                    ensure!(
+                        reference["name"] == object["name"] && reference["namespace"] == namespace,
+                        "unexpected described object"
+                    );
+                }
+            }
+            let mut total = 0i64;
+            for item in items {
+                total = total
+                    .checked_add(adapter::value(item, name, now)?.1)
+                    .context("adapter metric sum overflows")?;
+            }
+            if average {
+                // The observed Scale replica count is the divisor for the
+                // tolerance check and reported average. Demand is a total.
+                let observed = scale.observed;
+                let ratio = total as f64 / target as f64;
+                let replicas = if observed > 0 && within_tolerance(hpa, ratio / observed as f64) {
+                    observed
+                } else {
+                    ratio.ceil() as i64
+                };
+                let count = observed.max(1);
+                let measured = total / count + i64::from(total % count != 0);
+                (replicas, measured)
+            } else {
+                let ratio = total as f64 / target as f64;
+                let replicas = if within_tolerance(hpa, ratio) {
+                    current
+                } else {
+                    ensure!(!pods.is_empty(), "no Pods match the scale selector");
+                    let ready = pods
+                        .iter()
+                        .filter(|pod| {
+                            util::is_active(pod)
+                                && util::phase(pod) == "Running"
+                                && util::condition(pod, "Ready")
+                                    .is_some_and(|c| c["status"] == "True")
+                        })
+                        .count();
+                    (ratio * ready as f64).ceil() as i64
+                };
+                (replicas, total)
+            }
+        }
+        _ => bail!("unsupported adapter metric type"),
+    };
+    let mut status = json!({"type": metric["type"], key: {
+        "metric": source["metric"],
+        "current": {field: format!("{measured}m")},
+    }});
+    if key == "object" {
+        status[key]["describedObject"] = source["describedObject"].clone();
+    }
+    Ok(Recommendation {
+        replicas,
+        metric: status,
+    })
+}
+
+fn pod_metric_replicas(
+    hpa: &Value,
+    pods: &[Value],
+    items: &[Value],
+    metric_name: &str,
+    target: i64,
+    current: i64,
+    now: i64,
+) -> anyhow::Result<(i64, i64)> {
+    use anyhow::{Context, ensure};
+    let namespace = util::s(hpa, "/metadata/namespace");
+    let mut by_name = HashMap::new();
+    for item in items {
+        let reference = &item["describedObject"];
+        let name = util::s(reference, "/name");
+        if reference["kind"] == "Pod" && reference["namespace"] == namespace && !name.is_empty() {
+            let sample = adapter::value(item, metric_name, now).ok();
+            ensure!(
+                by_name.insert(name, sample).is_none(),
+                "the adapter returned duplicate Pod metrics"
+            );
+        }
+    }
+    let (mut measured, mut missing, mut pending) = (0, 0, 0);
+    let mut total = 0i128;
+    for pod in pods.iter().filter(|p| util::is_active(p)) {
+        if util::phase(pod) == "Pending" {
+            pending += 1;
+        } else if let Some((_, value)) = by_name
+            .get(util::s(pod, "/metadata/name"))
+            .copied()
+            .flatten()
+            .filter(|(timestamp, _)| {
+                let created = util::parse_time(util::s(pod, "/metadata/creationTimestamp"));
+                created.is_none_or(|created| *timestamp >= created.timestamp_millis())
+            })
+        {
+            measured += 1;
+            total += i128::from(value);
+        } else {
+            missing += 1;
+        }
+    }
+    ensure!(measured > 0, "no recent metrics for eligible Pods");
+    let usage =
+        i64::try_from(total / i128::from(measured)).context("Pod metric average overflow")?;
+    let ratio = usage as f64 / target as f64;
+    if within_tolerance(hpa, ratio) || (ratio < 1.0 && measured + missing + pending < current) {
+        return Ok((current, usage));
+    }
+    let mut counted = measured + missing;
+    if ratio < 1.0 {
+        total += i128::from(missing) * i128::from(target);
+    } else {
+        counted += pending;
+    }
+    let adjusted = (total / i128::from(counted)) as f64 / target as f64;
+    let proposed = (adjusted * counted as f64).ceil() as i64;
+    if within_tolerance(hpa, adjusted)
+        || (ratio < 1.0 && (adjusted >= 1.0 || proposed > current))
+        || (ratio > 1.0 && (adjusted <= 1.0 || proposed < current))
+    {
+        Ok((current, usage))
+    } else {
+        Ok((proposed, usage))
+    }
 }
 
 pub(super) fn recommendation(
@@ -487,6 +664,111 @@ mod tests {
                 memory: Some(usage * 1024.0 * 1024.0 * 1000.0),
             },
         )])
+    }
+
+    #[test]
+    fn custom_pod_metrics_treat_missing_and_pre_replacement_samples_conservatively()
+    -> anyhow::Result<()> {
+        let hpa = json!({"metadata": {"namespace": "default"}});
+        let metric = json!({"type":"Pods", "pods":{
+            "metric":{"name":"backlog"}, "target":{"type":"AverageValue","averageValue":"10"}
+        }});
+        let pods = ["a", "b"].map(|name| {
+            json!({
+                "metadata":{"name":name,"creationTimestamp":"1970-01-01T00:01:35Z"},
+                "status":{"phase":"Running"}
+            })
+        });
+        let item = |pod, value, ts| {
+            json!({
+                "describedObject":{"kind":"Pod","namespace":"default","name":pod},
+                "metric":{"name":"backlog"},"value":value,"timestamp":ts
+            })
+        };
+        let now = 100_000;
+        let old = "1970-01-01T00:01:34Z";
+        let fresh = "1970-01-01T00:01:40Z";
+        let evaluate = |items: &[Value]| {
+            adapter_recommendation(
+                &hpa,
+                &metric,
+                &pods,
+                items,
+                ReplicaCounts {
+                    desired: 2,
+                    observed: 2,
+                },
+                now,
+            )
+        };
+        assert_eq!(
+            evaluate(&[item("a", "1", fresh), item("b", "100", old)])?.replicas,
+            2
+        );
+        assert_eq!(
+            evaluate(&[item("a", "1", fresh), item("b", "0", fresh)])?.replicas,
+            1
+        );
+        assert_eq!(evaluate(&[item("a", "30", fresh)])?.replicas, 3);
+        assert!(evaluate(&[item("a", "1", old)]).is_err());
+        assert!(evaluate(&[item("a", "1", fresh), item("a", "1", fresh)]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn object_and_external_targets_use_total_or_observed_average() -> anyhow::Result<()> {
+        let hpa = json!({"metadata": {"namespace": "default"}});
+        let pods =
+            [json!({"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}})];
+        let now = 100_000;
+        let sample = |value| {
+            json!({
+                "metricName":"backlog","value":value,"timestamp":"1970-01-01T00:01:40Z"
+            })
+        };
+        let external = |kind: &str, field: &str| {
+            json!({"type":"External", "external":{
+                "metric":{"name":"backlog"},"target":{"type":kind,(field):"10"}
+            }})
+        };
+        let evaluate = |metric: &Value, items: &[Value]| {
+            adapter_recommendation(
+                &hpa,
+                metric,
+                &pods,
+                items,
+                ReplicaCounts {
+                    desired: 3,
+                    observed: 2,
+                },
+                now,
+            )
+        };
+        let items = [sample("12"), sample("13.001")];
+        let result = evaluate(&external("AverageValue", "averageValue"), &items)?;
+        assert_eq!(result.replicas, 3);
+        assert_eq!(
+            result.metric["external"]["current"]["averageValue"],
+            "12501m"
+        );
+        let result = evaluate(&external("Value", "value"), &[sample("12")])?;
+        assert_eq!(result.replicas, 2);
+        assert_eq!(result.metric["external"]["current"]["value"], "12000m");
+        assert!(evaluate(&external("AverageValue", "averageValue"), &[]).is_err());
+        assert!(evaluate(&external("AverageValue", "averageValue"), &[sample("NaN")]).is_err());
+
+        let object = json!({"type":"Object","object":{
+            "metric":{"name":"backlog"},"target":{"type":"AverageValue","averageValue":"10"},
+            "describedObject":{"kind":"Service","apiVersion":"v1","name":"queue"}
+        }});
+        let mut item = sample("20.5");
+        item["describedObject"] = json!({"kind":"Service","namespace":"default","name":"queue"});
+        let result = evaluate(&object, &[item.clone()])?;
+        assert_eq!(result.replicas, 2); // Tolerance uses observed replicas.
+        assert_eq!(result.metric["object"]["current"]["averageValue"], "10250m");
+        item["describedObject"]["namespace"] = json!("peer");
+        assert!(evaluate(&object, &[item]).is_err());
+        Ok(())
     }
 
     #[test]

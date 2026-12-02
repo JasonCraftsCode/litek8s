@@ -190,8 +190,12 @@ When the API server runs with `--kubernetes-authentication`, the delegated
 TokenReview must request the `https://metrics.k8s.io` audience.
 When HPA owns the replica count, omit that field from periodic Git
 reconciliation.
-External and object metrics are follow-up work. Scaling to zero also
-needs a metric that remains measurable at zero Pods.
+The built-in controller also supports custom Pod and Object metrics and
+External metrics from a verified APIService. The selected adapter keeps
+its role as the HPA's source during an outage, and failed metrics block
+scale-in. To run a stock HPA controller, set `--hpa-controller=disabled`
+before starting it. See [HPA metric adapters](specs/12-hpa-adapters.md) for
+the delegated authentication setup and the queue workload fixture.
 
 Use [RolloutPolicy](rollout-policy.md) to opt a Deployment into
 observation or automatic Pod-template recovery. Observe mode lets

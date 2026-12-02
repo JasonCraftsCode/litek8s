@@ -50,6 +50,7 @@ hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 openraft = { version = "=0.9.21", features = ["serde", "storage-v2"] }
+percent-encoding = "2.3"
 prost = "0.14"
 prost-reflect = "0.16.5"
 regex = "1"
