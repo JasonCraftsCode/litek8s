@@ -35,12 +35,38 @@ use super::runtime::{ExecSession, PodRuntime};
 pub(crate) type InPodDial = Arc<dyn Fn(String, u16) -> futures_util::future::BoxFuture<'static, Option<ExecSession>> + Send + Sync>;
 
 pub(crate) const CHAIN: &str = "LITEK8S-SERVICES";
+pub(super) const HAIRPIN_CHAIN: &str = "LITEK8S-SERVICE-SNAT";
+
+/// Old bundled rules survive a process restart. Require a clean host before
+/// selecting an external owner, without modifying other networking rules.
+pub(super) async fn check_external_host() -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    for table in ["nat", "filter"] {
+        let out = tokio::process::Command::new("iptables")
+            .args(["-w", "5", "-t", table, "-S"])
+            .output()
+            .await
+            .context("inspect host iptables before starting external Service forwarding")?;
+        anyhow::ensure!(out.status.success(), "cannot inspect host iptables {table}: {}", String::from_utf8_lossy(&out.stderr).trim());
+        for chain in [CHAIN, HAIRPIN_CHAIN] {
+            anyhow::ensure!(!String::from_utf8_lossy(&out.stdout).lines().any(|line| line.strip_prefix("-N ") == Some(chain)),
+                "bundled Service chain {chain} remains in iptables {table}; stop bundled forwarding and clean its rules before switching owners");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct ServiceCache {
+    /// (namespace, name) → (Service, Endpoints)
+    entries: Mutex<BTreeMap<(String, String), (Value, Option<Value>)>>,
+}
 
 #[derive(Default)]
 pub(crate) struct Proxy {
-    /// (namespace, name) → (Service, Endpoints)
-    services: Mutex<BTreeMap<(String, String), (Value, Option<Value>)>>,
-    changed: Notify,
+    pub(super) services: Arc<ServiceCache>,
+    pub(super) changed: Notify,
     node_ports: Mutex<HashMap<u16, JoinHandle<()>>>,
     /// Listeners on the host's loopback when the node runs in the dev
     /// sandbox (host port → task), see [`crate::dev::broker`].
@@ -93,9 +119,9 @@ fn affinity_seconds(svc: &Value) -> Option<u64> {
         .then(|| svc.pointer("/spec/sessionAffinityConfig/clientIP/timeoutSeconds").and_then(Value::as_u64).unwrap_or(10800))
 }
 
-impl Proxy {
+impl ServiceCache {
     pub(crate) fn update(&self, namespace: String, name: String, service: Option<Value>, endpoints: Option<Value>) {
-        let mut services = self.services.lock().unwrap();
+        let mut services = self.entries.lock().unwrap();
         match service {
             Some(svc) => {
                 services.insert((namespace, name), (svc, endpoints));
@@ -104,13 +130,15 @@ impl Proxy {
                 services.remove(&(namespace, name));
             }
         }
-        drop(services);
-        self.changed.notify_one();
+    }
+
+    pub(super) fn clear(&self) {
+        self.entries.lock().unwrap().clear();
     }
 
     /// The Services of a namespace, for pods' service environment variables.
     pub(crate) fn namespace_services(&self, namespace: &str) -> Vec<Value> {
-        self.services
+        self.entries
             .lock()
             .unwrap()
             .iter()
@@ -118,7 +146,9 @@ impl Proxy {
             .map(|(_, (svc, _))| svc.clone())
             .collect()
     }
+}
 
+impl Proxy {
     /// The NAT table for the current Services, and the filter table that
     /// rejects connections to a ClusterIP port without ready endpoints (as
     /// kube-proxy does): without it the SYN goes nowhere and the client
@@ -127,7 +157,7 @@ impl Proxy {
     fn rules(&self) -> String {
         let mut out = format!("*nat\n:{CHAIN} - [0:0]\n");
         let mut reject = String::new();
-        for ((ns, name), (svc, eps)) in self.services.lock().unwrap().iter() {
+        for ((ns, name), (svc, eps)) in self.services.entries.lock().unwrap().iter() {
             // Pods reach the API server at its own address (what
             // kubernetes.default.svc resolves to) on the Service's port
             // (443, in clients that hardcode https://kubernetes.default.svc).
@@ -200,7 +230,7 @@ impl Proxy {
 
     /// NodePort → (backends, ClientIP affinity timeout).
     fn node_port_target(&self, node_port: u16) -> (Vec<Backend>, Option<u64>) {
-        for (svc, eps) in self.services.lock().unwrap().values() {
+        for (svc, eps) in self.services.entries.lock().unwrap().values() {
             for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
                 if port.get("nodePort").and_then(Value::as_u64) == Some(node_port as u64) {
                     return (backends(port, eps.as_ref()), affinity_seconds(svc));
@@ -212,7 +242,7 @@ impl Proxy {
 
     fn wanted_node_ports(&self) -> Vec<u16> {
         let mut ports = Vec::new();
-        for (svc, _) in self.services.lock().unwrap().values() {
+        for (svc, _) in self.services.entries.lock().unwrap().values() {
             if !matches!(s(svc, "/spec/type"), "NodePort" | "LoadBalancer") {
                 continue;
             }
@@ -230,7 +260,7 @@ impl Proxy {
     /// port is not its NodePort, for the node's listeners.
     fn wanted_lb_ports(&self) -> Vec<(u16, u16)> {
         let mut ports = Vec::new();
-        for (svc, _) in self.services.lock().unwrap().values() {
+        for (svc, _) in self.services.entries.lock().unwrap().values() {
             if s(svc, "/spec/type") != "LoadBalancer" {
                 continue;
             }
@@ -256,7 +286,7 @@ impl Proxy {
     /// Docker Desktop's Kubernetes does on localhost).
     fn wanted_host_ports(&self) -> Vec<(u16, u16)> {
         let mut ports = Vec::new();
-        for (svc, _) in self.services.lock().unwrap().values() {
+        for (svc, _) in self.services.entries.lock().unwrap().values() {
             let kind = s(svc, "/spec/type");
             if !matches!(kind, "NodePort" | "LoadBalancer") {
                 continue;
@@ -495,17 +525,17 @@ mod tests {
         let proxy = Proxy::default();
         let svc = json!({"spec": {"clusterIP": "10.43.0.1", "ports": [{"name": "https", "port": 443, "protocol": "TCP"}]}});
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.1"}], "ports": [{"name": "https", "port": 6443}]}]});
-        proxy.update("default".into(), "kubernetes".into(), Some(svc.clone()), Some(eps));
+        proxy.services.update("default".into(), "kubernetes".into(), Some(svc.clone()), Some(eps));
         let rules = proxy.rules();
         assert!(rules.contains("-A LITEK8S-SERVICES -d 10.42.0.1/32 -p tcp -m tcp --dport 443 -j DNAT --to-destination 10.42.0.1:6443\n"), "{rules}");
         assert!(rules.contains("-d 10.43.0.1/32 -p tcp -m tcp --dport 443 -j DNAT --to-destination 10.42.0.1:6443"));
         // Listening on 443 itself: nothing to redirect.
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.1"}], "ports": [{"name": "https", "port": 443}]}]});
-        proxy.update("default".into(), "kubernetes".into(), Some(svc.clone()), Some(eps.clone()));
+        proxy.services.update("default".into(), "kubernetes".into(), Some(svc.clone()), Some(eps.clone()));
         assert!(!proxy.rules().contains("-d 10.42.0.1/32"));
         // Only the API server's Service gets this.
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.9"}], "ports": [{"name": "https", "port": 6443}]}]});
-        proxy.update("ns".into(), "kubernetes".into(), Some(svc), Some(eps));
+        proxy.services.update("ns".into(), "kubernetes".into(), Some(svc), Some(eps));
         assert!(!proxy.rules().contains("-d 10.42.0.9/32"));
     }
 
@@ -514,7 +544,7 @@ mod tests {
         let proxy = Proxy::default();
         let svc = json!({"spec": {"clusterIP": "10.43.0.20", "type": "NodePort", "ports": [{"name": "http", "port": 80, "protocol": "TCP", "nodePort": 30080}]}});
         let eps = json!({"subsets": [{"addresses": [{"ip": "192.168.1.2"}, {"ip": "192.168.1.3"}], "ports": [{"name": "http", "port": 8080}]}]});
-        proxy.update("ns".into(), "web".into(), Some(svc), Some(eps));
+        proxy.services.update("ns".into(), "web".into(), Some(svc), Some(eps));
         let rules = proxy.rules();
         assert!(rules.contains("-d 10.43.0.20/32 -p tcp -m tcp --dport 80 -m statistic --mode random --probability 0.50000 -j DNAT --to-destination 192.168.1.2:8080"));
         assert!(rules.contains("-j DNAT --to-destination 192.168.1.3:8080\n"));
@@ -523,7 +553,7 @@ mod tests {
         assert_eq!(proxy.wanted_node_ports(), vec![30080]);
         assert!(proxy.wanted_lb_ports().is_empty(), "a NodePort Service has no LoadBalancer port");
         assert_eq!(proxy.node_port_backends(30080).len(), 2);
-        proxy.update("ns".into(), "web".into(), None, None);
+        proxy.services.update("ns".into(), "web".into(), None, None);
         assert!(!proxy.rules().contains("DNAT"));
     }
 
@@ -531,14 +561,14 @@ mod tests {
     fn rejects_cluster_ip_ports_without_ready_endpoints() {
         let proxy = Proxy::default();
         let svc = json!({"spec": {"clusterIP": "10.43.0.11", "ports": [{"port": 5432, "protocol": "TCP"}, {"name": "dns", "port": 53, "protocol": "UDP"}]}});
-        proxy.update("ns".into(), "db".into(), Some(svc.clone()), None);
+        proxy.services.update("ns".into(), "db".into(), Some(svc.clone()), None);
         let rules = proxy.rules();
         assert!(rules.contains("*filter\n:LITEK8S-SERVICES - [0:0]\n-A LITEK8S-SERVICES -d 10.43.0.11/32 -p tcp -m tcp --dport 5432 -j REJECT\n"), "{rules}");
         assert!(rules.contains("-A LITEK8S-SERVICES -d 10.43.0.11/32 -p udp -m udp --dport 53 -j REJECT\n"), "{rules}");
         assert!(!rules.contains("DNAT"));
         // Ready: routed, no longer rejected.
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.7"}], "ports": [{"port": 5432}, {"name": "dns", "port": 53, "protocol": "UDP"}]}]});
-        proxy.update("ns".into(), "db".into(), Some(svc), Some(eps));
+        proxy.services.update("ns".into(), "db".into(), Some(svc), Some(eps));
         let rules = proxy.rules();
         assert!(rules.contains("--dport 5432 -j DNAT --to-destination 10.42.0.7:5432"), "{rules}");
         assert!(!rules.contains("REJECT"), "{rules}");
@@ -549,13 +579,13 @@ mod tests {
     fn lists_load_balancer_ports_once_tcp_only() {
         let proxy = Proxy::default();
         let lb = |ports: serde_json::Value| json!({"spec": {"clusterIP": "10.43.0.30", "type": "LoadBalancer", "ports": ports}});
-        proxy.update("traefik".into(), "traefik".into(), Some(lb(json!([
+        proxy.services.update("traefik".into(), "traefik".into(), Some(lb(json!([
             {"name": "web", "port": 80, "protocol": "TCP", "nodePort": 31080},
             {"name": "websecure", "port": 443, "protocol": "TCP", "nodePort": 31443},
             {"name": "dns", "port": 53, "protocol": "UDP", "nodePort": 31053}
         ]))), None);
         // Two on port 80: other/web comes first by namespace and name.
-        proxy.update("other".into(), "web".into(), Some(lb(json!([{"port": 80, "nodePort": 32080}]))), None);
+        proxy.services.update("other".into(), "web".into(), Some(lb(json!([{"port": 80, "nodePort": 32080}]))), None);
         assert_eq!(proxy.wanted_lb_ports(), vec![(80, 32080), (443, 31443)]);
         assert_eq!(proxy.wanted_node_ports().len(), 3, "the NodePorts stay (TCP only)");
     }

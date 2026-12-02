@@ -58,7 +58,7 @@ const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const CONTINUE_TTL_SECS: i64 = 300;
 const DEFAULT_WATCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const SERVICE_CIDR_PREFIX: &str = "10.43";
-const KUBERNETES_SERVICE_IP: &str = "10.43.0.1";
+pub(crate) const KUBERNETES_SERVICE_IP: &str = "10.43.0.1";
 /// 30000-32767.
 const NODE_PORTS: i64 = 2768;
 
@@ -1766,6 +1766,7 @@ async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<
             "podNetwork": state.node_integrations.pod_network,
             "policyProvider": state.node_integrations.policy_provider,
             "networkProfile": state.node_integrations.network_profile(),
+            "serviceDataplane": state.node_integrations.service_dataplane,
             "localProvisioner": state.integrations.local_provisioner,
             "enableCsi": state.integrations.enable_csi,
             "hpaController": state.integrations.hpa_controller,

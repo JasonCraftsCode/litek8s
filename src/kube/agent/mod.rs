@@ -69,6 +69,7 @@ pub const SERVER_SILENCE: Duration = Duration::from_secs(35);
 /// (e.g. a laptop that sleeps), used when longer than the cluster's.
 pub const ANNOTATION_GRACE_PERIOD: &str = "litek8s.dev/node-monitor-grace-period";
 pub(crate) const ANNOTATION_NETWORK_PROFILE: &str = "litek8s.dev/pod-network-profile";
+pub(crate) const ANNOTATION_SERVICE_DATAPLANE: &str = "litek8s.dev/service-dataplane";
 pub(crate) const DEFAULT_NETWORK_PROFILE: &str = "builtin/builtin";
 
 /// `litek8s crun-shim ...`: the per-container shim of the crun runtime.
@@ -125,6 +126,27 @@ pub enum PolicyProvider {
     None,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceDataplane {
+    #[default]
+    Builtin,
+    External,
+}
+
+impl ServiceDataplane {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::External => "external",
+        }
+    }
+
+    pub(crate) fn is_builtin(&self) -> bool {
+        *self == Self::Builtin
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, clap::Args, serde::Deserialize, serde::Serialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeIntegrationOptions {
@@ -140,6 +162,9 @@ pub struct NodeIntegrationOptions {
     /// NetworkPolicy enforcement provider.
     #[arg(long, value_enum, default_value = "builtin")]
     pub policy_provider: PolicyProvider,
+    /// Owner of Service forwarding on each node (ClusterIP and NodePort).
+    #[arg(long, value_enum, default_value = "builtin")]
+    pub service_dataplane: ServiceDataplane,
     /// Administrator-owned CNI network configuration list for crun.
     #[arg(long)]
     pub cni_config: Option<PathBuf>,
@@ -193,6 +218,9 @@ impl NodeIntegrationOptions {
         if self.enable_csi {
             anyhow::ensure!(runtime != RuntimeChoice::Docker, "CSI requires the crun or CRI runtime");
         }
+        if !self.service_dataplane.is_builtin() {
+            anyhow::ensure!(cfg!(target_os = "linux") && runtime != RuntimeChoice::Docker, "external Service forwarding requires Linux with crun or CRI");
+        }
         Ok(())
     }
 
@@ -222,6 +250,9 @@ impl NodeIntegrationOptions {
         if self.policy_provider == PolicyProvider::External {
             anyhow::ensure!(std::fs::read_to_string("/proc/sys/net/bridge/bridge-nf-call-iptables").is_ok_and(|v| v.trim() == "1"), "kube-router requires br_netfilter and net.bridge.bridge-nf-call-iptables=1");
         }
+        if !self.service_dataplane.is_builtin() {
+            anyhow::ensure!(cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0, "external Service forwarding requires privileged Linux");
+        }
         Ok(())
     }
 }
@@ -243,6 +274,7 @@ pub struct AgentConfig {
     /// CDI devices (GPUs...) pods can ask for as extended resources.
     pub devices: Arc<cdi::Devices>,
     pub enable_csi: bool,
+    pub service_dataplane: ServiceDataplane,
 }
 
 /// Where pods reach the API server, as announced by the server.
@@ -319,7 +351,8 @@ pub struct Agent<R: PodRuntime> {
     images: Mutex<HashMap<(String, ImagePullPolicy), ImageState>>,
     /// The address `host-gateway` stands for in pods (found once).
     gateway_ip: tokio::sync::OnceCell<Option<String>>,
-    proxy: Arc<proxy::Proxy>,
+    services: Arc<proxy::ServiceCache>,
+    proxy: Option<Arc<proxy::Proxy>>,
     /// NetworkPolicy enforcement, when the runtime can.
     netpol: Option<Arc<netpol::NetPol>>,
     /// A selected external provider must complete its first policy sync.
@@ -373,6 +406,7 @@ async fn image_requests_share_only_matching_in_flight_pulls() {
             node_ip: "10.0.0.1".into(),
             devices: Default::default(),
             enable_csi: false,
+            service_dataplane: ServiceDataplane::Builtin,
         },
     );
     let (wake, _messages) = mpsc::unbounded_channel();
@@ -398,12 +432,19 @@ impl<R: PodRuntime> Agent<R> {
         Self::with_overlay(rt, config, None)
     }
 
-    pub fn with_overlay(rt: R, config: AgentConfig, overlay: Option<overlay::Overlay>) -> Arc<Self> {
+    pub fn with_overlay(rt: R, mut config: AgentConfig, overlay: Option<overlay::Overlay>) -> Arc<Self> {
         let (link, _) = watch::channel(None);
         let profile = config.node.pointer("/metadata/annotations").and_then(|v| v.get(ANNOTATION_NETWORK_PROFILE)).and_then(Value::as_str);
         let builtin_policy = profile.is_none_or(|profile| profile == DEFAULT_NETWORK_PROFILE);
         let external_policy_ready = (profile == Some(kube_router::PROFILE)).then(std::sync::atomic::AtomicBool::default);
         let netpol = builtin_policy.then(|| rt.network_policy(&config.node_name)).flatten().map(|t| Arc::new(netpol::NetPol::new(t)));
+        let proxy = if config.service_dataplane.is_builtin() {
+            Some(Arc::new(proxy::Proxy::default()))
+        } else {
+            config.node["metadata"]["annotations"][ANNOTATION_SERVICE_DATAPLANE] = json!(config.service_dataplane.name());
+            None
+        };
+        let services = proxy.as_ref().map(|p| p.services.clone()).unwrap_or_default();
         let agent = Arc::new(Self {
             rt: Arc::new(rt),
             csi: config.enable_csi.then(|| csi::NodeVolumes::new(&config.root_dir)),
@@ -416,7 +457,8 @@ impl<R: PodRuntime> Agent<R> {
             streams: Mutex::new(HashMap::new()),
             images: Mutex::new(HashMap::new()),
             gateway_ip: tokio::sync::OnceCell::new(),
-            proxy: Arc::new(proxy::Proxy::default()),
+            services,
+            proxy,
             netpol,
             external_policy_ready,
             overlay: overlay.map(Arc::new),
@@ -425,27 +467,29 @@ impl<R: PodRuntime> Agent<R> {
             claims: Mutex::default(),
             obs: Mutex::default(),
         });
-        let weak = Arc::downgrade(&agent);
-        let in_pod: proxy::InPodDial = Arc::new(move |ip: String, port: u16| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let agent = weak.upgrade()?;
-                if agent.rt.reaches_pods_directly() {
-                    return None;
-                }
-                let sandbox = agent.views.lock().unwrap().values().find(|v| v.ip.as_deref() == Some(ip.as_str()))?.sandbox.clone()?;
-                agent.rt.exec(&sandbox, vec!["nc".into(), ip, port.to_string()], false, true).await.ok()
-            })
-        });
-        let _ = agent.proxy.in_pod.set(in_pod);
-        agent.proxy.direct.store(agent.rt.reaches_pods_directly(), Ordering::Relaxed);
+        if let Some(proxy) = &agent.proxy {
+            let weak = Arc::downgrade(&agent);
+            let in_pod: proxy::InPodDial = Arc::new(move |ip: String, port: u16| {
+                let weak = weak.clone();
+                Box::pin(async move {
+                    let agent = weak.upgrade()?;
+                    if agent.rt.reaches_pods_directly() {
+                        return None;
+                    }
+                    let sandbox = agent.views.lock().unwrap().values().find(|v| v.ip.as_deref() == Some(ip.as_str()))?.sandbox.clone()?;
+                    agent.rt.exec(&sandbox, vec!["nc".into(), ip, port.to_string()], false, true).await.ok()
+                })
+            });
+            let _ = proxy.in_pod.set(in_pod);
+            proxy.direct.store(agent.rt.reaches_pods_directly(), Ordering::Relaxed);
+            tokio::spawn(proxy::run(proxy.clone(), agent.rt.clone()));
+        }
         if agent.overlay.is_some() {
             tokio::spawn(overlay_loop(agent.clone()));
         }
         if agent.csi.is_some() {
             tokio::spawn(csi::run(agent.clone()));
         }
-        tokio::spawn(proxy::run(agent.proxy.clone(), agent.rt.clone()));
         if let Some(np) = agent.netpol.clone() {
             tokio::spawn(np.run());
         }
@@ -521,8 +565,8 @@ impl<R: PodRuntime> Agent<R> {
         self.external_policy_ready.as_ref().is_none_or(|ready| ready.load(Ordering::Acquire))
     }
 
-    pub(crate) fn service_proxy(&self) -> &proxy::Proxy {
-        &self.proxy
+    pub(crate) fn namespace_services(&self, namespace: &str) -> Vec<Value> {
+        self.services.namespace_services(namespace)
     }
 
     pub(crate) fn runtime(&self) -> &Arc<R> {
@@ -798,6 +842,9 @@ impl<R: PodRuntime> Agent<R> {
                 let Some(frame) = frame else { break };
                 match frame {
                     Frame::Control(msg) => {
+                        if let Message::Welcome { service_dataplane, .. } = &msg {
+                            anyhow::ensure!(*service_dataplane == self.config.service_dataplane, "server Service dataplane does not match the agent's {}", self.config.service_dataplane.name());
+                        }
                         if matches!(msg, Message::SyncDone) {
                             synced.store(true, Ordering::Release);
                         }
@@ -832,6 +879,9 @@ impl<R: PodRuntime> Agent<R> {
     async fn handle(self: &Arc<Self>, link: &Arc<Link>, msg: Message) {
         match msg {
             Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, network_policy, pod_events, csi_enabled, .. } => {
+                if self.proxy.is_none() {
+                    self.services.clear();
+                }
                 let dns_host = cluster_dns.then(|| cluster_dns_ip.map(|ip| ip.to_string()).unwrap_or_else(|| api_host.clone()));
                 if let Some(np) = self.netpol.clone() {
                     if !network_policy {
@@ -890,7 +940,10 @@ impl<R: PodRuntime> Agent<R> {
                 });
             }
             Message::ServiceUpdate { namespace, name, service, endpoints } => {
-                self.proxy.update(namespace, name, service, endpoints);
+                self.services.update(namespace, name, service, endpoints);
+                if let Some(proxy) = &self.proxy {
+                    proxy.changed.notify_one();
+                }
             }
             Message::ObjectChanged { resource, namespace, name } => {
                 for tx in self.workers.lock().unwrap().values() {
@@ -979,6 +1032,34 @@ impl<R: PodRuntime> Agent<R> {
         });
         streams.insert(stream, (tx, task));
     }
+}
+
+#[tokio::test]
+async fn external_service_dataplane_keeps_service_links_without_a_proxy() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = Agent::new(
+        podcert_e2e::FakeRuntime::default(),
+        AgentConfig {
+            node_name: "test".into(),
+            root_dir: root.path().to_owned(),
+            node: json!({"metadata": {"name": "test"}}),
+            node_ip: "10.0.0.1".into(),
+            devices: Default::default(),
+            enable_csi: false,
+            service_dataplane: ServiceDataplane::External,
+        },
+    );
+    let (tx, _) = mpsc::channel(1);
+    let link = Arc::new(Link { tx, pending: Mutex::default(), next_id: AtomicU64::new(1) });
+    let service = json!({"metadata": {"name": "web"}, "spec": {"clusterIP": "10.43.0.2"}});
+    agent.handle(&link, Message::ServiceUpdate {
+        namespace: "test".into(),
+        name: "web".into(),
+        service: Some(service.clone()),
+        endpoints: None,
+    }).await;
+    assert!(agent.proxy.is_none());
+    assert_eq!(agent.namespace_services("test"), vec![service]);
 }
 
 async fn finish(link: &Link, stream: u32, exit_code: Option<i64>, error: Option<String>) {
@@ -1377,6 +1458,10 @@ pub async fn node_agent_with_integrations(
         RuntimeChoice::Auto => crun::available().is_ok(),
     };
     anyhow::ensure!(!options.enable_csi || use_crun || choice == RuntimeChoice::Cri, "CSI requires the crun or CRI runtime");
+    if !options.service_dataplane.is_builtin() {
+        anyhow::ensure!(use_crun || choice == RuntimeChoice::Cri, "external Service forwarding requires the crun or CRI runtime");
+        proxy::check_external_host().await?;
+    }
     if !options.enable_csi && root_dir.join("csi-mounts.json").exists() {
         csi::NodeVolumes::verify_disabled(&root_dir)?;
     }
@@ -1466,14 +1551,17 @@ pub async fn node_agent_with_integrations(
         service_cidr: crate::kube::join::SERVICE_CIDR.into(),
         servers: Vec::new(),
         network_profile: (profile != DEFAULT_NETWORK_PROFILE).then_some(profile),
+        service_dataplane: options.service_dataplane,
     };
     let _ = std::fs::write(root_dir.join("join.json"), serde_json::to_vec(&saved)?);
     if !profile_path.exists() {
         std::fs::write(profile_path, runtime_profile).context("save node runtime and network profile")?;
     }
     eprintln!("node-agent: running pods with {}", node.pointer("/status/nodeInfo/containerRuntimeVersion").and_then(Value::as_str).unwrap_or("?"));
-    let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices: Arc::new(devices), enable_csi: options.enable_csi }, overlay);
-    agent.proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);
+    let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices: Arc::new(devices), enable_csi: options.enable_csi, service_dataplane: options.service_dataplane }, overlay);
+    if let Some(proxy) = &agent.proxy {
+        proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);
+    }
     tokio::spawn(kubelet::serve(agent.clone(), kubelet::PORT));
     Ok(agent)
 }

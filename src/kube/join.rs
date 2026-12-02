@@ -344,6 +344,8 @@ pub struct JoinResponse {
     /// Omitted by agents and servers using the original built-in profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "super::agent::ServiceDataplane::is_builtin")]
+    pub service_dataplane: super::agent::ServiceDataplane,
 }
 
 /// Header of the agent connection's answer listing the API servers.
@@ -362,6 +364,8 @@ struct JoinRequest {
     pod_cidr: Option<String>,
     #[serde(default)]
     network_profile: Option<String>,
+    #[serde(default)]
+    service_dataplane: super::agent::ServiceDataplane,
 }
 
 /// `POST /apis/agent.litek8s.dev/v1/join`.
@@ -373,6 +377,10 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     if desired != network_profile {
         return Err(ApiError::bad_request(format!("agent Pod network profile {desired} does not match cluster profile {network_profile}")));
     }
+    let service_dataplane = api.node_integrations.service_dataplane;
+    if request.service_dataplane != service_dataplane {
+        return Err(ApiError::bad_request(format!("agent Service dataplane {} does not match cluster dataplane {}", request.service_dataplane.name(), service_dataplane.name())));
+    }
     let pod_cidr = allocate_pod_cidr(api, &request.node, request.pod_cidr.as_deref())?;
     eprintln!("apiserver: node {} joined (pod CIDR {pod_cidr})", request.node);
     let response = JoinResponse {
@@ -381,6 +389,7 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
         service_cidr: SERVICE_CIDR.into(),
         servers: server_list(api),
         network_profile: (network_profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(network_profile),
+        service_dataplane,
     };
     Ok(serde_json::to_value(response).unwrap_or_default())
 }
@@ -678,7 +687,8 @@ impl Client {
             self.ensure_tls().await?;
             let io = self.dial(self.tls.as_ref()).await?;
             let body = json!({"node": self.node, "podCIDR": saved.as_ref().map(|s| s.pod_cidr.clone()),
-                "networkProfile": (profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(profile.as_str())});
+                "networkProfile": (profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(profile.as_str()),
+                "serviceDataplane": options.service_dataplane});
             let headers = self.credentials();
             let (status, body) = request(io, &self.authority, "POST", "/apis/agent.litek8s.dev/v1/join", &headers, serde_json::to_vec(&body)?).await?;
             if status != 200 {
@@ -692,13 +702,18 @@ impl Client {
                 if response.network_profile.as_deref().unwrap_or(super::agent::DEFAULT_NETWORK_PROFILE) != profile {
                     bail!("join refused (network profile): server does not support the selected Pod network profile");
                 }
+                if response.service_dataplane != options.service_dataplane {
+                    bail!("join refused (Service dataplane): server does not support the selected Service dataplane");
+                }
                 std::fs::write(&saved_path, serde_json::to_vec(&response)?)?;
                 self.set_servers(&response.servers);
                 Ok(response)
             }
             Err(e) => match saved {
                 // A refusal is final; an unreachable server is not.
-                Some(saved) if !format!("{e:#}").contains("refused (") && saved.network_profile.as_deref().unwrap_or(super::agent::DEFAULT_NETWORK_PROFILE) == profile => {
+                Some(saved) if !format!("{e:#}").contains("refused (")
+                    && saved.network_profile.as_deref().unwrap_or(super::agent::DEFAULT_NETWORK_PROFILE) == profile
+                    && saved.service_dataplane == options.service_dataplane => {
                     eprintln!("node-agent: join failed ({e:#}); using the pod CIDR from the last join");
                     Ok(saved)
                 }
@@ -876,6 +891,26 @@ mod tests {
         assert!(node_password_matches(&api, "n1", "0123456789abcdef0123"));
         assert!(!node_password_matches(&api, "n1", "another-password-0000"));
         assert!(!node_password_matches(&api, "n2", "0123456789abcdef0123"));
+    }
+
+    #[test]
+    fn join_requires_the_selected_service_dataplane() {
+        use super::super::agent::ServiceDataplane;
+
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let auth = format!("Bearer {}", api.agent_token());
+        let password = "0123456789abcdef0123";
+        let legacy = br#"{"node":"legacy"}"#;
+        let external = br#"{"node":"worker","serviceDataplane":"external"}"#;
+        assert!(handle_join(&api, &auth, password, external).is_err());
+        assert!(handle_join(&api, &auth, password, legacy).unwrap().get("serviceDataplane").is_none());
+
+        api.node_integrations.service_dataplane = ServiceDataplane::External;
+        let error = handle_join(&api, &auth, password, legacy).unwrap_err();
+        assert_eq!(error.code, hyper::StatusCode::BAD_REQUEST);
+        let joined = handle_join(&api, &auth, password, external).unwrap();
+        assert_eq!(joined["serviceDataplane"], "external");
+        assert!(joined.get("networkProfile").is_none());
     }
 
     #[test]

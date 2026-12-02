@@ -103,6 +103,8 @@ pub enum Message {
         node: String,
         api_host: String,
         api_port: u16,
+        #[serde(default, skip_serializing_if = "super::ServiceDataplane::is_builtin")]
+        service_dataplane: super::ServiceDataplane,
         /// Cluster DNS answers on port 53.
         #[serde(default)]
         cluster_dns: bool,
@@ -157,8 +159,8 @@ pub enum Message {
     /// A ConfigMap or Secret in a namespace with pods on this node changed:
     /// volumes that project it are refreshed.
     ObjectChanged { resource: String, namespace: String, name: String },
-    /// A Service (with its Endpoints) changed; `service: None` is a delete.
-    /// Sent for every Service: each node proxies all of them.
+    /// A Service changed; `service: None` is a delete. Bundled forwarding
+    /// also needs Endpoints. Both modes use Services for Pod environment variables.
     ServiceUpdate {
         namespace: String,
         name: String,

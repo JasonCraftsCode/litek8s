@@ -770,11 +770,12 @@ impl<R: PodRuntime> Worker<R> {
         let mut labels = self.labels();
         labels.insert(LABEL_ROLE.into(), "sandbox".into());
         let endpoint = self.agent.api_endpoint();
-        let api_host = endpoint.as_ref().map(|e| e.host.clone()).unwrap_or_else(|| "host-gateway".into());
-        let mut extra_hosts: Vec<String> = ["kubernetes.default.svc", "kubernetes.default", "kubernetes", "kubernetes.default.svc.cluster.local"]
-            .iter()
-            .map(|h| format!("{h}:{api_host}"))
-            .collect();
+        let mut extra_hosts = Vec::new();
+        if self.agent.config().service_dataplane.is_builtin() {
+            let api_host = endpoint.as_ref().map(|e| e.host.as_str()).unwrap_or("host-gateway");
+            extra_hosts.extend(["kubernetes.default.svc", "kubernetes.default", "kubernetes", "kubernetes.default.svc.cluster.local"]
+                .into_iter().map(|h| format!("{h}:{api_host}")));
+        }
         for alias in self.pod.pointer("/spec/hostAliases").and_then(Value::as_array).into_iter().flatten() {
             let ip = s(alias, "/ip");
             let hosts: Vec<&str> = alias.get("hostnames").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
@@ -1281,8 +1282,12 @@ impl<R: PodRuntime> Worker<R> {
             }
         };
         if let Some(api) = self.agent.api_endpoint() {
-            let host = "kubernetes.default.svc";
-            let port = api.port.to_string();
+            let (host, port) = if self.agent.config().service_dataplane.is_builtin() {
+                ("kubernetes.default.svc", api.port)
+            } else {
+                (crate::kube::server::KUBERNETES_SERVICE_IP, 443)
+            };
+            let port = port.to_string();
             for (k, v) in [
                 ("KUBERNETES_SERVICE_HOST", host.to_string()),
                 ("KUBERNETES_SERVICE_PORT", port.clone()),
@@ -1298,10 +1303,9 @@ impl<R: PodRuntime> Worker<R> {
         }
         // Docker-link style variables for the namespace's Services.
         if self.pod.pointer("/spec/enableServiceLinks").and_then(Value::as_bool) != Some(false) {
-            for svc in self.agent.service_proxy().namespace_services(&self.ns) {
+            for svc in self.agent.namespace_services(&self.ns) {
                 let ip = s(&svc, "/spec/clusterIP");
-                // The API server's own variables (set above) name a host pods
-                // always reach, not its ClusterIP.
+                // The API server's variables were set above.
                 if ip.is_empty() || ip == "None" || (self.ns == "default" && s(&svc, "/metadata/name") == "kubernetes") {
                     continue;
                 }

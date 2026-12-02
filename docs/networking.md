@@ -181,6 +181,10 @@ packets. Open UDP 51820 (`--wireguard-port`) in the VM's security group.
 
 ## LoadBalancer Services on servers and nodes
 
+These listeners are part of the bundled Service dataplane. See
+[external Service forwarding](kubernetes-integrations.md#external-service-forwarding)
+for the kube-proxy profile.
+
 A LoadBalancer Service's status points at a node's `InternalIP`, and every
 server and node listens on the Service's own ports (TCP), not only on its
 NodePorts, like k3s's servicelb: an ingress controller's Service on 80 and

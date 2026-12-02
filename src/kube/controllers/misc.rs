@@ -52,7 +52,7 @@ pub(crate) fn reconcile_service(api: &ApiState, ns: &str, name: &str) -> Result<
         // EndpointSlices first: recreating them would block it forever.
         return Ok(None);
     }
-    if s(&svc, "/spec/type") == "LoadBalancer" {
+    if api.node_integrations.service_dataplane.is_builtin() && s(&svc, "/spec/type") == "LoadBalancer" {
         if let Some(ip) = node_address(api) {
             let want = json!({"loadBalancer": {"ingress": [{"ip": ip, "ipMode": "VIP"}]}});
             let mut status = svc.get("status").cloned().unwrap_or_else(|| json!({}));
@@ -764,6 +764,21 @@ mod tests {
         let rv = s(&lb, "/metadata/resourceVersion").to_string();
         reconcile_service(&api, "default", "lb").unwrap();
         assert_eq!(s(&api.get_object("", "services", "default", "lb").unwrap(), "/metadata/resourceVersion"), rv);
+    }
+
+    #[test]
+    fn external_service_dataplane_leaves_load_balancer_status_to_its_owner() {
+        let mut api = api();
+        api.node_integrations.service_dataplane = crate::kube::agent::ServiceDataplane::External;
+        ready_node(&api, "a", "192.168.1.10", true);
+        service(&api, "lb", json!({"type": "LoadBalancer", "selector": {"app": "web"}, "ports": [{"port": 80}]}));
+        reconcile_service(&api, "default", "lb").unwrap();
+        let lb = api.get_object("", "services", "default", "lb").unwrap();
+        assert!(lb.pointer("/status/loadBalancer/ingress").is_none());
+        let status = json!({"loadBalancer": {"ingress": [{"ip": "192.0.2.10"}]}});
+        util::write_status(&api, "", "services", &lb, status.clone()).unwrap();
+        reconcile_service(&api, "default", "lb").unwrap();
+        assert_eq!(api.get_object("", "services", "default", "lb").unwrap()["status"], status);
     }
 
     #[test]

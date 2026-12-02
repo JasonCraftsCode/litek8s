@@ -202,6 +202,11 @@ impl AgentHub {
         if network_profile != expected {
             bail!("agent Pod network profile {network_profile} does not match cluster profile {expected}");
         }
+        let service_dataplane = api.node_integrations.service_dataplane;
+        let announced = node.pointer("/metadata/annotations").and_then(|a| a.get(super::ANNOTATION_SERVICE_DATAPLANE)).and_then(Value::as_str).unwrap_or("builtin");
+        if announced != service_dataplane.name() {
+            bail!("agent Service dataplane {announced} does not match cluster dataplane {}", service_dataplane.name());
+        }
         if api.integrations().enable_csi && !features.iter().any(|feature| feature == super::csi::FEATURE)
             && api.get_object(crate::kube::controllers::csi::GROUP, "csinodes", "", &node_name).is_some()
         {
@@ -243,6 +248,7 @@ impl AgentHub {
                 node: node_name.clone(),
                 api_host,
                 api_port,
+                service_dataplane,
                 cluster_dns: dns_ip.is_some(),
                 cluster_dns_ip: dns_ip.filter(|ip| !ip.is_unspecified() && !ip.is_loopback()),
                 obs: api.obs.get().filter(|_| features.iter().any(|f| f == "metrics")).map(|o| o.settings()),
@@ -345,6 +351,11 @@ fn register_node(api: &ApiState, node: &Value) -> Result<()> {
                         updated["metadata"][field][k] = v.clone();
                     }
                 }
+            }
+            if api.node_integrations.service_dataplane.is_builtin()
+                && let Some(annotations) = updated.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut)
+            {
+                annotations.remove(super::ANNOTATION_SERVICE_DATAPLANE);
             }
             // A node's pod CIDR is the one it joined with.
             if util::s(&updated, "/spec/podCIDR").is_empty() {
@@ -653,6 +664,7 @@ impl PolicyFeed {
 async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, policies: Option<bool>) {
     let mut sent: HashMap<String, Value> = HashMap::new();
     let track_services = api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
+    let bundled_services = api.node_integrations.service_dataplane.is_builtin();
     let mut service_names = HashSet::new();
     loop {
         let Ok(sub) = api.store().subscribe(None) else { return };
@@ -667,6 +679,26 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
         let mut policy = policies.map(|guards| PolicyFeed { guards, ..Default::default() });
         if let Some(msg) = policy.as_mut().and_then(|p| p.recompute(&api, &node, true)) {
             if tx.send(Frame::Control(msg)).await.is_err() {
+                return;
+            }
+        }
+        // Seed Service links before workers start their containers.
+        let (services, _) = api.store().list("", "services", None);
+        let mut previous_services = std::mem::take(&mut service_names);
+        for svc in &services {
+            let (ns, name) = util::ns_name(svc);
+            let update = service_update(&api, &ns, &name, bundled_services);
+            if track_services {
+                let key = (ns, name);
+                previous_services.remove(&key);
+                service_names.insert(key);
+            }
+            if tx.send(Frame::Control(update)).await.is_err() {
+                return;
+            }
+        }
+        for (namespace, name) in previous_services {
+            if tx.send(Frame::Control(Message::ServiceUpdate { namespace, name, service: None, endpoints: None })).await.is_err() {
                 return;
             }
         }
@@ -688,25 +720,6 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
         }
         if tx.send(Frame::Control(Message::SyncDone)).await.is_err() {
             return;
-        }
-        let (services, _) = api.store().list("", "services", None);
-        let mut previous_services = std::mem::take(&mut service_names);
-        for svc in &services {
-            let (ns, name) = util::ns_name(svc);
-            let update = service_update(&api, &ns, &name);
-            if track_services {
-                let key = (ns, name);
-                previous_services.remove(&key);
-                service_names.insert(key);
-            }
-            if tx.send(Frame::Control(update)).await.is_err() {
-                return;
-            }
-        }
-        for (namespace, name) in previous_services {
-            if tx.send(Frame::Control(Message::ServiceUpdate { namespace, name, service: None, endpoints: None })).await.is_err() {
-                return;
-            }
         }
         loop {
             let due = policy.as_ref().and_then(|p| p.due);
@@ -773,7 +786,7 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                         Message::PodUpsert { pod: event.object.clone() }
                     }
                 }
-                ("", "services" | "endpoints") => {
+                ("", resource @ ("services" | "endpoints")) if resource == "services" || bundled_services => {
                     if track_services && event.key.resource == "services" {
                         let key = (event.key.namespace.clone(), event.key.name.clone());
                         if event.event == EventType::Deleted {
@@ -782,7 +795,7 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                             service_names.insert(key);
                         }
                     }
-                    service_update(&api, &event.key.namespace, &event.key.name)
+                    service_update(&api, &event.key.namespace, &event.key.name, bundled_services)
                 }
                 ("", "nodes") => {
                     let now = overlay_peers(&api, &node);
@@ -864,12 +877,12 @@ fn host_port_conflict(api: &ApiState, node: &str, pod: &Value) -> bool {
         })
 }
 
-fn service_update(api: &ApiState, ns: &str, name: &str) -> Message {
+fn service_update(api: &ApiState, ns: &str, name: &str, bundled: bool) -> Message {
     Message::ServiceUpdate {
         namespace: ns.to_string(),
         name: name.to_string(),
         service: api.get_object("", "services", ns, name),
-        endpoints: api.get_object("", "endpoints", ns, name),
+        endpoints: if bundled { api.get_object("", "endpoints", ns, name) } else { None },
     }
 }
 
@@ -1212,6 +1225,42 @@ mod tests {
         let created = api.create_object("", "pods", Some("shop"), p.clone()).unwrap();
         util::write_status(api, "", "pods", &created, p["status"].clone()).unwrap();
         api.get_object("", "pods", "shop", &util::name(&p)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn external_service_dataplane_rejects_legacy_agents_and_sends_only_service_metadata() {
+        use crate::kube::agent::ServiceDataplane;
+
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.node_integrations.service_dataplane = ServiceDataplane::External;
+        api.create_object("", "endpoints", Some("default"), json!({"metadata": {"name": "kubernetes"}})).unwrap();
+        let api = Arc::new(api);
+        let mut node = json!({"metadata": {"name": "n1"}, "status": {}});
+        let (mut agent_end, server_end) = tokio::io::duplex(8192);
+        let server = tokio::spawn(AgentHub::serve_agent(api.clone(), server_end, "10.0.0.1".into(), 6443, None));
+        write_frame(&mut agent_end, &Frame::Control(Message::Hello { node: node.clone(), features: vec![] })).await.unwrap();
+        assert!(server.await.unwrap().unwrap_err().to_string().contains("agent Service dataplane builtin"));
+        assert!(api.get_object("", "nodes", "", "n1").is_none());
+
+        node["metadata"]["annotations"][crate::kube::agent::ANNOTATION_SERVICE_DATAPLANE] = json!("external");
+        let (mut agent_end, server_end) = tokio::io::duplex(8192);
+        let server = tokio::spawn(AgentHub::serve_agent(api, server_end, "10.0.0.1".into(), 6443, None));
+        write_frame(&mut agent_end, &Frame::Control(Message::Hello { node, features: vec![netpol::FEATURE.into()] })).await.unwrap();
+        let Frame::Control(welcome) = read_frame(&mut agent_end).await.unwrap().unwrap() else { panic!("missing Welcome") };
+        assert!(matches!(welcome, Message::Welcome { service_dataplane: ServiceDataplane::External, network_policy: true, .. }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match read_frame(&mut agent_end).await.unwrap().unwrap() {
+                    Frame::Control(Message::ServiceUpdate { name, service: Some(_), endpoints, .. }) if name == "kubernetes" => {
+                        assert!(endpoints.is_none());
+                        break;
+                    }
+                    Frame::Control(Message::SyncDone) => panic!("Service metadata arrived after Pod sync"),
+                    _ => {}
+                }
+            }
+        }).await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
