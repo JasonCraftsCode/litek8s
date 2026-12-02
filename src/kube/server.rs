@@ -5308,7 +5308,8 @@ mod tests {
         }))?;
         let key = ObjectKey::new("", "pods", "default", "example");
         let expected = resource_version(&pod);
-        let marked = api.delete_object_grace(&api.builtin("", "pods"), &key, pod, expected, Some(-1))?;
+        let marked = api.delete_object_grace(&api.builtin("", "pods"), &key, pod, expected, Some(-1))
+            .expect("delete with normalized grace");
         assert_eq!(marked["metadata"]["deletionGracePeriodSeconds"], 1);
         assert!(api.store().get(&key).is_some());
         Ok(())
