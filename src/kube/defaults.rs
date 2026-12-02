@@ -24,6 +24,48 @@ fn set_default(map: &mut Map<String, Value>, key: &str, value: Value) {
     }
 }
 
+/// Snapshot the Pod's labels in affinity selectors at creation, as in v1.33.
+pub(super) fn pod_affinity_selectors(pod: &mut Value) {
+    let Some(affinity) = pod.pointer("/spec/affinity") else { return };
+    if affinity.get("podAffinity").is_none() && affinity.get("podAntiAffinity").is_none() {
+        return;
+    }
+    let Some(labels) = pod.pointer("/metadata/labels").and_then(Value::as_object).cloned() else { return };
+    let affinity = &mut pod["spec"]["affinity"];
+    for field in ["podAffinity", "podAntiAffinity"] {
+        let Some(rules) = affinity.get_mut(field) else { continue };
+        for (field, weighted) in [
+            ("requiredDuringSchedulingIgnoredDuringExecution", false),
+            ("preferredDuringSchedulingIgnoredDuringExecution", true),
+        ] {
+            for rule in rules.get_mut(field).and_then(Value::as_array_mut).into_iter().flatten() {
+                let Some(term) = (if weighted { rule.get_mut("podAffinityTerm") } else { Some(rule) }) else { continue };
+                if !term.get("labelSelector").is_some_and(Value::is_object) {
+                    continue;
+                }
+                let mut expressions = Vec::new();
+                for (field, operator) in [("matchLabelKeys", "In"), ("mismatchLabelKeys", "NotIn")] {
+                    for key in term.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        if let Some(label) = labels.get(key).and_then(Value::as_str) {
+                            expressions.push(json!({"key": key, "operator": operator, "values": [label]}));
+                        }
+                    }
+                }
+                if !expressions.is_empty() {
+                    let selector = term["labelSelector"].as_object_mut().unwrap();
+                    let matches = selector.entry("matchExpressions").or_insert_with(|| json!([]));
+                    if matches.is_null() {
+                        *matches = json!([]);
+                    }
+                    if let Some(matches) = matches.as_array_mut() {
+                        matches.extend(expressions);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `serviceAccount` is the pod's ServiceAccount object, if it exists (for
 /// `automountServiceAccountToken: false`). `suffix` names the token volume.
 /// `toleration_seconds` are the default not-ready and unreachable

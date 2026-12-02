@@ -2581,6 +2581,7 @@ impl ApiState {
         let mut obj = admission::admit(self, &attrs, obj).await?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         if is_pods(rt) {
+            defaults::pod_affinity_selectors(&mut obj);
             // Mutating webhooks may add containers: default them too.
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
@@ -2715,6 +2716,9 @@ impl ApiState {
                     };
                     let mut obj = admission::admit(self, &attrs, obj).await?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
+                    if is_pods(rt) {
+                        defaults::pod_affinity_selectors(&mut obj);
+                    }
                     set_managed_fields(&mut obj, entries);
                     if req.dry_run() {
                         return Ok(json_response(StatusCode::CREATED, &obj));
@@ -4962,6 +4966,7 @@ impl ApiState {
         let name = name_of(&obj);
         let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
         if is_pods(&rt) {
+            defaults::pod_affinity_selectors(&mut obj);
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
                     defaults::containers(list);

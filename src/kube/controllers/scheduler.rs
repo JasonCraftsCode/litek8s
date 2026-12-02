@@ -2,11 +2,12 @@
 //!
 //! Filters: node Ready and schedulable, taints tolerated, `nodeSelector` and
 //! required node affinity, cpu/memory/pod-count requests fitting allocatable,
-//! local volume placement, and hard pod topology spread. Among the nodes left,
-//! prefer the best explicit soft spread score, then the fewest pods of the same
-//! owner, the least loaded by requested cpu, and the fewest pods. Claims still unbound
-//! (WaitForFirstConsumer) are provisioned on the chosen node.
+//! bound volume placement, required inter-pod affinity and anti-affinity, and
+//! hard topology spread. Rank candidates by their combined preference score,
+//! then by owner replica count, requested CPU load, and total Pod count.
+//! WaitForFirstConsumer claims are provisioned on the selected node.
 
+mod affinity;
 mod topology;
 
 use std::cmp::Ordering;
@@ -21,7 +22,7 @@ use crate::kube::server::{ApiError, ApiState};
 pub(crate) enum Outcome {
     Done,
     Unschedulable,
-    TopologyBlocked,
+    PlacementBlocked { topology: bool, affinity: bool },
 }
 
 type PodsByNode<'a> = HashMap<&'a str, Vec<&'a Value>>;
@@ -355,6 +356,10 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let soft_spread = spread.as_ref().filter(|spread| spread.has_soft());
     let mut topology_blocked = false;
     let mut candidates = Vec::new();
+    let mut affinity = affinity::Cycle::new(api, &pod, &nodes, &assigned);
+    let mut affinity_blocked = false;
+    let has_affinity_scores = affinity.has_scores();
+    let score_preferences = soft_spread.is_some() || has_affinity_scores;
     let (want_cpu, want_mem) = pod_requests(&spec);
     let want_ext = extended_requests(&spec);
     let mut reasons: Vec<String> = Vec::new();
@@ -388,11 +393,17 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             reasons.push(reason);
             continue;
         }
-        if let Some(spread) = hard_spread
-            && let Err(reason) = spread.filter(node, &[])
-        {
+        let spread_result = hard_spread.map_or(Ok(()), |spread| spread.filter(node, &[]));
+        let affinity_result = affinity.filter(node);
+        if let Err(reason) = spread_result {
             reasons.push(reason.into());
             topology_blocked |= reason == topology::SKEW;
+        }
+        if let Err(reason) = affinity_result {
+            reasons.push(reason.into());
+            affinity_blocked = true;
+        }
+        if spread_result.is_err() || affinity_result.is_err() {
             continue;
         }
         let alloc = |res: &str| node.pointer("/status/allocatable").and_then(|m| m.get(res)).and_then(quantity::milli_of);
@@ -431,33 +442,50 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         let load = cpu_cap.map(|cap| (used_cpu + want_cpu) as f64 / cap.max(1) as f64).unwrap_or(0.0);
         let siblings = owner.as_ref().map_or(0, |o| on_node.iter().filter(|p| controller_uid(p).as_ref() == Some(o)).count());
         let score = (siblings, load, on_node.len());
-        if soft_spread.is_some() {
+        if score_preferences {
             candidates.push((score, node));
         } else if best.as_ref().is_none_or(|(b, _)| score < *b) {
             best = Some((score, node));
         }
     }
-    if let Some(spread) = soft_spread {
-        if candidates.len() > 1 {
-            let scores = spread.scores(&nodes, candidates.iter().map(|(_, node)| *node));
-            best = candidates
-                .into_iter()
-                .zip(scores)
-                .min_by(|((a, _), score_a), ((b, _), score_b)| {
-                    score_b.cmp(score_a).then_with(|| a.partial_cmp(b).unwrap_or(Ordering::Equal))
-                })
-                .map(|(candidate, _)| candidate);
+    if candidates.len() > 1 {
+        let candidate_nodes = || candidates.iter().map(|(_, node)| *node);
+        let spread_scores = soft_spread
+            .map(|spread| spread.scores(&nodes, candidate_nodes()))
+            .unwrap_or_default();
+        let affinity_scores = if has_affinity_scores {
+            affinity.scores(candidate_nodes())
         } else {
-            best = candidates.pop();
-        }
+            Vec::new()
+        };
+        // The affinity scores are already weighted. Kubernetes gives both
+        // plugins a default weight of two.
+        const SPREAD_WEIGHT: i64 = 2;
+        let preference = |index| {
+            SPREAD_WEIGHT * spread_scores.get(index).copied().unwrap_or(0)
+                + affinity_scores.get(index).copied().unwrap_or(0)
+        };
+        best = candidates.into_iter().enumerate()
+            .min_by(|(i, (a, _)), (j, (b, _))| {
+                preference(*j).cmp(&preference(*i))
+                    .then_with(|| a.partial_cmp(b).unwrap_or(Ordering::Equal))
+            })
+            .map(|(_, candidate)| candidate);
+    } else if score_preferences {
+        best = candidates.pop();
     }
     let Some((_, node)) = best else {
         reasons.sort();
         reasons.dedup();
         let message = format!("0/{} nodes are available: {}.", nodes.len(), reasons.join(", "));
-        preempt(api, &pod, &nodes, &assigned, |node| volume_constraints(node).is_ok(), hard_spread)?;
+        preempt(api, &pod, &nodes, &assigned, |node| volume_constraints(node).is_ok(),
+                &mut affinity, hard_spread)?;
         let outcome = unschedulable(api, &pod, &message)?;
-        return Ok(if topology_blocked { Outcome::TopologyBlocked } else { outcome });
+        return Ok(if topology_blocked || affinity_blocked {
+            Outcome::PlacementBlocked { topology: topology_blocked, affinity: affinity_blocked }
+        } else {
+            outcome
+        });
     };
     let node = s(node, "/metadata/name");
 
@@ -508,20 +536,23 @@ fn priority(pod: &Value) -> i64 {
 
 /// Preemption: on a node where evicting lower-priority pods makes room,
 /// evict the fewest (lowest priority first) and nominate the node.
-fn preempt(
+fn preempt<'a>(
     api: &ApiState,
     pod: &Value,
-    nodes: &[Value],
-    assigned: &PodsByNode<'_>,
+    nodes: &'a [Value],
+    assigned: &PodsByNode<'a>,
     volume_fits: impl Fn(&Value) -> bool,
-    spread: Option<&topology::Spread<'_>>,
+    affinity: &mut affinity::Cycle<'a>,
+    spread: Option<&topology::Spread<'a>>,
 ) -> Result<(), ApiError> {
     if s(pod, "/spec/preemptionPolicy") == "Never" || !s(pod, "/status/nominatedNodeName").is_empty() {
         return Ok(());
     }
     let spec = pod.get("spec").cloned().unwrap_or_else(|| json!({}));
     let (want_cpu, want_mem) = pod_requests(&spec);
+    let want_ext = extended_requests(&spec);
     let mine = priority(pod);
+    let check_affinity = affinity.has_hard_rules();
     let mut best: Option<(String, Vec<&Value>)> = None;
     for node in nodes {
         let node_name = util::name(node);
@@ -530,45 +561,77 @@ fn preempt(
         {
             continue;
         }
+        if affinity.filter(node) == Err(affinity::REQUIRED) {
+            continue;
+        }
         let alloc = |res: &str| node.pointer("/status/allocatable").and_then(|m| m.get(res)).and_then(quantity::milli_of);
         let mut on_node: Vec<&Value> = assigned.get(node_name.as_str()).into_iter().flatten().copied()
-            .filter(|p| util::is_active(p))
+            .filter(|p| check_affinity || util::is_active(p))
             .collect();
-        let want_ext = extended_requests(&spec);
         let fits = |on: &[&Value], victims: &[&Value]| {
-            let (cpu, mem) = on.iter().map(|p| pod_requests(p.get("spec").unwrap_or(&Value::Null))).fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
-            alloc("pods").is_none_or(|m| (on.len() as i128 + 1) * 1000 <= m)
+            let active = || on.iter().filter(|p| util::is_active(p));
+            let (cpu, mem, count) = active().map(|p| pod_requests(p.get("spec").unwrap_or(&Value::Null)))
+                .fold((0, 0, 0), |(a, b, n), (c, d)| (a + c, b + d, n + 1));
+            alloc("pods").is_none_or(|m| (count + 1) * 1000 <= m)
                 && alloc("cpu").is_none_or(|c| cpu + want_cpu <= c)
                 && alloc("memory").is_none_or(|m| (mem + want_mem) * 1000 <= m)
                 && want_ext.iter().all(|(res, want)| {
-                    let used: i128 = on.iter().flat_map(|p| extended_requests(p.get("spec").unwrap_or(&Value::Null))).filter(|(n, _)| n == res).map(|(_, q)| q).sum();
+                    let used: i128 = active().flat_map(|p| extended_requests(p.get("spec").unwrap_or(&Value::Null))).filter(|(n, _)| n == res).map(|(_, q)| q).sum();
                     used + want <= alloc(res).unwrap_or(0)
                 })
                 && spread.is_none_or(|spread| spread.filter(node, victims).is_ok())
         };
         on_node.sort_by_key(|p| priority(p));
         let mut victims = Vec::new();
-        let mut kept = on_node.clone();
-        while !fits(&kept, &victims) {
-            let Some(pos) = kept.iter().position(|p| priority(p) < mine) else { break };
-            victims.push(kept.remove(pos));
-        }
-        if victims.is_empty() || !fits(&kept, &victims) {
-            continue;
-        }
-        if spread.is_some() {
-            // A low-priority nonmatching Pod may have been removed on the
-            // way to a matching victim. Keep any Pod whose removal can be undone.
-            for i in (0..victims.len()).rev() {
-                let victim = victims.remove(i);
-                kept.push(victim);
-                if !fits(&kept, &victims) {
-                    kept.pop();
-                    victims.insert(i, victim);
+        if check_affinity {
+            let mut kept = on_node.split_off(on_node.partition_point(|p| priority(p) < mine));
+            victims = on_node;
+            // Simulate the same lower-priority removals for both hard filters.
+            for peer in &victims {
+                affinity.adjust(node, peer, -1);
+            }
+            if fits(&kept, &victims) && affinity.filter(node).is_ok() {
+                for index in (0..victims.len()).rev() {
+                    let peer = victims.remove(index);
+                    affinity.adjust(node, peer, 1);
+                    kept.push(peer);
+                    if !fits(&kept, &victims) || affinity.filter(node).is_err() {
+                        kept.pop();
+                        affinity.adjust(node, peer, -1);
+                        victims.insert(index, peer);
+                    }
+                }
+                for peer in &victims {
+                    affinity.adjust(node, peer, 1);
+                }
+            } else {
+                for peer in &victims {
+                    affinity.adjust(node, peer, 1);
+                }
+                continue;
+            }
+        } else {
+            let mut kept = on_node;
+            while !fits(&kept, &victims) {
+                let Some(pos) = kept.iter().position(|p| priority(p) < mine) else { break };
+                victims.push(kept.remove(pos));
+            }
+            if !fits(&kept, &victims) {
+                continue;
+            }
+            if spread.is_some() {
+                // Keep any Pod whose removal can be undone without violating skew.
+                for index in (0..victims.len()).rev() {
+                    let peer = victims.remove(index);
+                    kept.push(peer);
+                    if !fits(&kept, &victims) {
+                        kept.pop();
+                        victims.insert(index, peer);
+                    }
                 }
             }
         }
-        if best.as_ref().is_none_or(|(_, v)| victims.len() < v.len()) {
+        if !victims.is_empty() && best.as_ref().is_none_or(|(_, v)| victims.len() < v.len()) {
             best = Some((node_name, victims));
         }
     }
@@ -1310,6 +1373,129 @@ mod tests {
         assert!(!evicted(&api, "low"));
         assert_eq!(s(&get_pod(&api, "huge").unwrap(), "/status/nominatedNodeName"), "");
         assert!(events(&api, "Preempted").is_empty());
+    }
+
+    #[test]
+    fn preemption_can_remove_a_local_anti_affinity_blocker_and_reprieve_other_pods() {
+        for reverse in [false, true] {
+            let api = new_api();
+            let mut n = node("a");
+            n["metadata"]["labels"] = json!({"kubernetes.io/hostname": "a"});
+            add_node(&api, n);
+            let anti = json!({"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+                "topologyKey": "kubernetes.io/hostname", "labelSelector": {"matchLabels": {"matches": "yes"}}
+            }]}});
+            let (labeled, constrained) = if reverse { ("high", "blocker") } else { ("blocker", "high") };
+            add_pod(&api, "free-to-stay", json!({"nodeName": "a", "priority": 0, "containers": [container("100m", "1Mi")]}));
+            add_pod(&api, "blocker", json!({"nodeName": "a", "priority": 1, "containers": [container("100m", "1Mi")]}));
+            add_pod(&api, "high", json!({"priority": 10, "containers": [container("100m", "1Mi")]}));
+            let mut peer = get_pod(&api, labeled).unwrap();
+            peer["metadata"]["labels"] = json!({"matches": "yes"});
+            api.update_object("", "pods", peer).unwrap();
+            let mut peer = get_pod(&api, constrained).unwrap();
+            peer["spec"]["affinity"] = anti;
+            api.update_object("", "pods", peer).unwrap();
+
+            assert!(matches!(schedule(&api, "default", "high").unwrap(), Outcome::PlacementBlocked { affinity: true, .. }));
+            assert!(evicted(&api, "blocker"));
+            assert!(!evicted(&api, "free-to-stay"));
+            assert_eq!(s(&get_pod(&api, "high").unwrap(), "/status/nominatedNodeName"), "a");
+        }
+    }
+
+    #[test]
+    fn preemption_preserves_required_affinity_and_cannot_evict_remote_blockers() {
+        for remote_blocker in [false, true] {
+            let api = new_api();
+            for name in ["a", "b"] {
+                let mut n = node(name);
+                n["metadata"]["labels"] = json!({"zone": "east", "kubernetes.io/hostname": name});
+                n["status"]["allocatable"]["cpu"] = json!("1");
+                add_node(&api, n);
+            }
+            let peer_node = if remote_blocker { "b" } else { "a" };
+            api.create_object("", "pods", Some("default"), json!({"metadata": {"name": "peer", "labels": {"app": "peer"}},
+                "spec": {"nodeName": peer_node, "priority": 1, "containers": [container("100m", "1Mi")]}})).unwrap();
+            add_pod(&api, "loader", json!({"nodeName": "a", "priority": 0, "containers": [container("900m", "1Mi")]}));
+            let rule = if remote_blocker { "podAntiAffinity" } else { "podAffinity" };
+            add_pod(&api, "high", json!({"priority": 10, "nodeSelector": {"kubernetes.io/hostname": "a"},
+                "containers": [container("500m", "1Mi")],
+                "affinity": {rule: {"requiredDuringSchedulingIgnoredDuringExecution": [{
+                    "topologyKey": "zone", "labelSelector": {"matchLabels": {"app": "peer"}}
+                }]}}
+            }));
+            schedule(&api, "default", "high").unwrap();
+            assert_eq!(node_of(&api, "high"), "");
+            assert!(!evicted(&api, "peer") && !evicted(&api, "loader"));
+            assert!(events(&api, "Preempted").is_empty());
+        }
+    }
+
+    #[test]
+    fn combined_affinity_and_spread_preferences_use_both_scores() {
+        let api = new_api();
+        for name in ["a", "b", "c"] {
+            let mut candidate = node(name);
+            candidate["metadata"]["labels"] = json!({"zone": name});
+            add_node(&api, candidate);
+        }
+        for (value, nodes) in [
+            ("anchor", &["a", "a", "a", "a", "b"][..]),
+            ("spread", &["a", "a"][..]),
+        ] {
+            for (index, node) in nodes.iter().enumerate() {
+                api.create_object("", "pods", Some("default"), json!({
+                    "metadata": {"name": format!("{value}-{index}"), "labels": {"app": value}},
+                    "spec": {"nodeName": node, "containers": [container("100m", "1Mi")]}
+                })).unwrap();
+            }
+        }
+        add_pod(&api, "combined", json!({
+            "containers": [container("100m", "1Mi")],
+            "affinity": {"podAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{
+                "weight": 100,
+                "podAffinityTerm": {"topologyKey": "zone", "labelSelector": {"matchLabels": {"app": "anchor"}}}
+            }]}},
+            "topologySpreadConstraints": [{
+                "maxSkew": 1, "topologyKey": "zone", "whenUnsatisfiable": "ScheduleAnyway",
+                "labelSelector": {"matchLabels": {"app": "spread"}}
+            }]
+        }));
+        schedule(&api, "default", "combined").unwrap();
+        // Affinity alone prefers a. Spread alone ties b and c and picks c by load.
+        assert_eq!(node_of(&api, "combined"), "b");
+    }
+
+    #[test]
+    fn preemption_applies_both_hard_filters_to_the_same_victims() {
+        let api = new_api();
+        let mut candidate = node("a");
+        candidate["metadata"]["labels"] = json!({"zone": "a"});
+        add_node(&api, candidate);
+        for (name, label) in [("anti-blocker", "avoid"), ("spread-blocker", "spread"), ("reprieved", "other")] {
+            api.create_object("", "pods", Some("default"), json!({
+                "metadata": {"name": name, "labels": {"app": label}},
+                "spec": {"nodeName": "a", "priority": 1, "containers": [container("100m", "1Mi")]}
+            })).unwrap();
+        }
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "high", "labels": {"app": "spread"}},
+            "spec": {
+                "priority": 10, "containers": [container("100m", "1Mi")],
+                "affinity": {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+                    "topologyKey": "zone", "labelSelector": {"matchLabels": {"app": "avoid"}}
+                }]}},
+                "topologySpreadConstraints": [{
+                    "maxSkew": 1, "minDomains": 2, "topologyKey": "zone",
+                    "whenUnsatisfiable": "DoNotSchedule", "labelSelector": {"matchLabels": {"app": "spread"}}
+                }]
+            }
+        })).unwrap();
+        assert!(matches!(schedule(&api, "default", "high").unwrap(),
+                         Outcome::PlacementBlocked { topology: true, affinity: true }));
+        assert!(evicted(&api, "anti-blocker") && evicted(&api, "spread-blocker"));
+        assert!(!evicted(&api, "reprieved"));
+        assert_eq!(s(&get_pod(&api, "high").unwrap(), "/status/nominatedNodeName"), "a");
     }
 
     fn taint_node(api: &ApiState, taints: Value) {

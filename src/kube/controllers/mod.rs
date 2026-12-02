@@ -106,6 +106,9 @@ pub(crate) struct Manager {
     /// Hard spread can become feasible when an assigned peer in the same
     /// namespace changes its labels or gains a deletion timestamp.
     topology_blocked: BTreeSet<(String, String)>,
+    /// Pods blocked by pod affinity or anti-affinity need additional retries
+    /// when an assigned peer or its namespace changes labels.
+    affinity_blocked: BTreeSet<(String, String)>,
     /// When each node's Lease was last seen changing.
     health: HashMap<String, node_lifecycle::Health>,
     /// The pending timer of each key: one at a time, the earliest (the
@@ -131,6 +134,7 @@ pub async fn run(api: Arc<ApiState>) {
         deleted: BTreeMap::new(),
         unschedulable: BTreeSet::new(),
         topology_blocked: BTreeSet::new(),
+        affinity_blocked: BTreeSet::new(),
         health: HashMap::new(),
         pending: HashMap::new(),
         gc_scan: None,
@@ -252,6 +256,8 @@ impl Manager {
     /// Queue every object a controller owns, and garbage-collect anything
     /// whose owners vanished while we were not looking.
     fn resync(&mut self) {
+        self.unschedulable.clear();
+        self.affinity_blocked.clear();
         let api = self.api.clone();
         let store = api.store();
         for (group, plural, kind) in [
@@ -428,17 +434,30 @@ impl Manager {
                 }
                 if event.event != EventType::Deleted && util::needs_scheduling(obj) {
                     self.enqueue(Kind::Schedule, ns, name);
+                } else if !self.affinity_blocked.is_empty() || !self.topology_blocked.is_empty() {
+                    let key = (ns.to_string(), name.to_string());
+                    self.affinity_blocked.remove(&key);
+                    self.topology_blocked.remove(&key);
                 }
                 // A pod going away or finishing frees room on its node.
                 let freed = event.event == EventType::Deleted || util::is_terminal(obj);
-                if freed && (!self.unschedulable.is_empty() || !self.topology_blocked.is_empty()) {
+                if freed {
                     self.retry_unschedulable();
-                } else if !node.is_empty() && !self.topology_blocked.is_empty() {
-                    for (namespace, name) in self.topology_blocked.range((ns.to_string(), String::new())..) {
-                        if namespace != ns {
-                            break;
+                } else if !node.is_empty() {
+                    if !self.topology_blocked.is_empty()
+                        && self.changed(event, &["/spec/nodeName", "/metadata/labels", "/metadata/deletionTimestamp"])
+                    {
+                        for (namespace, name) in self.topology_blocked.range((ns.to_string(), String::new())..) {
+                            if namespace != ns {
+                                break;
+                            }
+                            self.queue.insert(WorkKey::new(Kind::Schedule, namespace, name));
                         }
-                        self.queue.insert(WorkKey::new(Kind::Schedule, namespace, name));
+                    }
+                    if !self.affinity_blocked.is_empty()
+                        && self.changed(event, &["/spec/nodeName", "/metadata/labels", "/spec/affinity"])
+                    {
+                        self.retry_affinity_blocked();
                     }
                 }
                 self.enqueue_services_for(ns);
@@ -472,7 +491,14 @@ impl Manager {
                     self.enqueue(Kind::Service, ns, &svc);
                 }
             }
-            ("", "namespaces") if event.event != EventType::Deleted => self.enqueue(Kind::Namespace, "", name),
+            ("", "namespaces") => {
+                if event.event != EventType::Deleted {
+                    self.enqueue(Kind::Namespace, "", name);
+                }
+                if !self.affinity_blocked.is_empty() && self.changed(event, &["/metadata/labels"]) {
+                    self.retry_affinity_blocked();
+                }
+            }
             // Deleted or edited: put the CA bundle back.
             ("", "configmaps") if name == super::defaults::ROOT_CA_CONFIGMAP => self.enqueue(Kind::Namespace, "", ns),
             ("", "persistentvolumeclaims") => {
@@ -559,6 +585,20 @@ impl Manager {
         for (ns, name) in pending.into_iter().chain(topology_blocked) {
             self.enqueue(Kind::Schedule, &ns, &name);
         }
+        self.retry_affinity_blocked();
+    }
+
+    fn retry_affinity_blocked(&mut self) {
+        for (ns, name) in std::mem::take(&mut self.affinity_blocked) {
+            self.enqueue(Kind::Schedule, &ns, &name);
+        }
+    }
+
+    /// Skip status-only updates. The prior version may have aged out of
+    /// history or predate a resync, in which case retry conservatively.
+    fn changed(&self, event: &WatchEvent, fields: &[&str]) -> bool {
+        self.api.store().previous_object(event)
+            .is_none_or(|old| fields.iter().any(|field| old.pointer(field) != event.object.pointer(field)))
     }
 
     fn enqueue_csi_claim(&mut self, ns: &str, name: &str) {
@@ -619,18 +659,30 @@ impl Manager {
                 Ok(scheduler::Outcome::Unschedulable) => {
                     let key = (ns.to_string(), name.to_string());
                     self.topology_blocked.remove(&key);
+                    self.affinity_blocked.remove(&key);
                     self.unschedulable.insert(key);
                     Ok(None)
                 }
-                Ok(scheduler::Outcome::TopologyBlocked) => {
+                Ok(scheduler::Outcome::PlacementBlocked { topology, affinity }) => {
                     let key = (ns.to_string(), name.to_string());
                     self.unschedulable.remove(&key);
-                    self.topology_blocked.insert(key);
+                    if topology {
+                        self.topology_blocked.insert(key.clone());
+                    } else {
+                        self.topology_blocked.remove(&key);
+                    }
+                    if affinity {
+                        self.affinity_blocked.insert(key);
+                    } else {
+                        self.affinity_blocked.remove(&key);
+                    }
                     Ok(None)
                 }
                 Ok(scheduler::Outcome::Done) => {
-                    if !self.topology_blocked.is_empty() {
-                        self.topology_blocked.remove(&(ns.to_string(), name.to_string()));
+                    if !self.topology_blocked.is_empty() || !self.affinity_blocked.is_empty() {
+                        let key = (ns.to_string(), name.to_string());
+                        self.topology_blocked.remove(&key);
+                        self.affinity_blocked.remove(&key);
                     }
                     Ok(None)
                 }
