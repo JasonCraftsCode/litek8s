@@ -92,6 +92,8 @@ pub enum StoreError {
     Conflict,
     /// A watch asked to resume from a resourceVersion older than the history.
     Gone,
+    /// A requested NodePort or health check port belongs to another Service.
+    ServicePortInUse(i64, Option<usize>),
     /// A replicated store could not commit the change (no leader, no
     /// quorum, timed out); it may or may not have been applied.
     Unavailable(String),
@@ -565,6 +567,7 @@ impl Store {
                 if inner.objects.contains_key(&key) {
                     return Err(StoreError::AlreadyExists);
                 }
+                check_service_ports(&inner, &key, object.as_ref())?;
                 self.commit(&mut inner, key, Some(object.unwrap_or(Value::Null)), EventType::Added)
             }
             MutationKind::Update | MutationKind::Delete => {
@@ -575,6 +578,7 @@ impl Store {
                     return Err(StoreError::Conflict);
                 }
                 if kind == MutationKind::Update {
+                    check_service_ports(&inner, &key, object.as_ref())?;
                     self.commit(&mut inner, key, Some(object.unwrap_or(Value::Null)), EventType::Modified)
                 } else {
                     self.commit(&mut inner, key, None, EventType::Deleted)
@@ -584,6 +588,13 @@ impl Store {
         drop(inner);
         self.committed.notify_waiters();
         Ok(result)
+    }
+
+    pub(crate) fn check_service_ports(&self, key: &ObjectKey, object: &Value) -> Result<(), StoreError> {
+        if key.group.is_empty() && key.resource == "services" {
+            check_service_ports(&self.inner.lock().unwrap(), key, Some(object))?;
+        }
+        Ok(())
     }
 
     /// Wait until the store has reached resourceVersion `rv` (a replica
@@ -774,6 +785,33 @@ impl Store {
         let _ = inner.events.send(event);
         stored
     }
+}
+
+fn check_service_ports(inner: &Inner, key: &ObjectKey, object: Option<&Value>) -> Result<(), StoreError> {
+    use super::service::allocated_ports;
+
+    if !key.group.is_empty() || key.resource != "services" {
+        return Ok(());
+    }
+    let mut ports: Vec<_> = object.into_iter().flat_map(allocated_ports).collect();
+    if ports.is_empty() {
+        return Ok(());
+    }
+    if let Some(old) = inner.objects.get(key).and_then(|s| serde_json::from_slice::<Value>(&s.json).ok()) {
+        ports.retain(|(port, _)| !allocated_ports(&old).any(|(old, _)| port == &old));
+    }
+    if ports.is_empty() {
+        return Ok(());
+    }
+    for (_, stored) in inner.objects.range(range_start("", "services", None)..)
+        .take_while(|(k, _)| k.group.is_empty() && k.resource == "services").filter(|(k, _)| *k != key)
+    {
+        let service: Value = serde_json::from_slice(&stored.json).unwrap_or(Value::Null);
+        if let Some(&(port, index)) = ports.iter().find(|(port, _)| allocated_ports(&service).any(|(other, _)| *port == other)) {
+            return Err(StoreError::ServicePortInUse(port, index));
+        }
+    }
+    Ok(())
 }
 
 fn range_start(group: &str, resource: &str, namespace: Option<&str>) -> ObjectKey {

@@ -182,6 +182,9 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
         if configs.is_empty() {
             continue;
         }
+        let ownership = |obj: &Value| (super::service::is_load_balancer(obj), super::service::load_balancer_class(obj).cloned());
+        let original_ownership = (mutating && a.rt.group.is_empty() && a.rt.kind == "Service" && matches!(a.operation, "CREATE" | "UPDATE"))
+            .then(|| ownership(&obj));
         configs.sort_by_key(util::name);
         for config in &configs {
             for hook in config.get("webhooks").and_then(Value::as_array).into_iter().flatten() {
@@ -238,6 +241,17 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
                             format!("Internal error occurred: failed calling webhook \"{hook_name}\": {e:#}"),
                         ));
                     }
+                }
+            }
+        }
+        if original_ownership.is_some_and(|original| original != ownership(&obj)) {
+            if a.sub == Some("status") && let Some(old) = a.old {
+                obj["spec"] = old["spec"].clone();
+            } else {
+                let mut errs = Vec::new();
+                super::validation::service_class(&obj, a.old, &mut errs);
+                if !errs.is_empty() {
+                    return Err(ApiError::invalid_fields(a.rt, a.name, &errs));
                 }
             }
         }

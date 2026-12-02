@@ -15,6 +15,7 @@ Each option below selects a specific external dependency or controller.
 | `--enable-csi` | apiserver and each participating agent | off |
 | `--local-provisioner=enabled\|disabled` | apiserver | enabled |
 | `--hpa-controller=disabled\|builtin` | apiserver | disabled |
+| `--loadbalancer-owner=bundled\|external` | apiserver | bundled |
 | `--enable-rollout-policy` | apiserver | off |
 
 Use the service flags with `litek8s install server|agent`. In cluster
@@ -33,6 +34,7 @@ integrations:
   hpaController: builtin
   enableRolloutPolicy: true
   localProvisioner: enabled
+  loadbalancerOwner: bundled
 ```
 
 Use privileged Linux hosts or isolated Linux guests for the external node
@@ -40,6 +42,9 @@ profiles. Keep the node runtime and networking mode through restarts.
 To change them, drain the node, finish Pod and network teardown, then
 replace its node data directory and rejoin. The API server and all
 joining nodes must agree on the Pod-network and policy profile.
+
+See [LoadBalancer Services](networking.md#loadbalancer-services-on-servers-and-nodes)
+for mixed ownership and changing the owner of classless Services.
 
 ## External etcd
 

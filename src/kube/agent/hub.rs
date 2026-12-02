@@ -250,6 +250,7 @@ impl AgentHub {
                 network_policy: features.iter().any(|f| f == netpol::FEATURE),
                 pod_events: features.iter().any(|f| f == super::protocol::POD_EVENTS_FEATURE),
                 csi_enabled: api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE),
+                loadbalancer_owner: Some(api.integrations().loadbalancer_owner),
             }))
             .await;
         let policies = features.iter().any(|f| f == netpol::FEATURE);
@@ -652,7 +653,6 @@ impl PolicyFeed {
 /// the guards of untrusted pods when `Some(true)`).
 async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, policies: Option<bool>) {
     let mut sent: HashMap<String, Value> = HashMap::new();
-    let track_services = api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
     let mut service_names = HashSet::new();
     loop {
         let Ok(sub) = api.store().subscribe(None) else { return };
@@ -686,19 +686,14 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                 return;
             }
         }
-        if tx.send(Frame::Control(Message::SyncDone)).await.is_err() {
-            return;
-        }
         let (services, _) = api.store().list("", "services", None);
         let mut previous_services = std::mem::take(&mut service_names);
         for svc in &services {
             let (ns, name) = util::ns_name(svc);
             let update = service_update(&api, &ns, &name);
-            if track_services {
-                let key = (ns, name);
-                previous_services.remove(&key);
-                service_names.insert(key);
-            }
+            let key = (ns, name);
+            previous_services.remove(&key);
+            service_names.insert(key);
             if tx.send(Frame::Control(update)).await.is_err() {
                 return;
             }
@@ -707,6 +702,9 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
             if tx.send(Frame::Control(Message::ServiceUpdate { namespace, name, service: None, endpoints: None })).await.is_err() {
                 return;
             }
+        }
+        if tx.send(Frame::Control(Message::SyncDone)).await.is_err() {
+            return;
         }
         loop {
             let due = policy.as_ref().and_then(|p| p.due);
@@ -774,7 +772,7 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                     }
                 }
                 ("", "services" | "endpoints") => {
-                    if track_services && event.key.resource == "services" {
+                    if event.key.resource == "services" {
                         let key = (event.key.namespace.clone(), event.key.name.clone());
                         if event.event == EventType::Deleted {
                             service_names.remove(&key);

@@ -52,7 +52,7 @@ pub(crate) fn reconcile_service(api: &ApiState, ns: &str, name: &str) -> Result<
         // EndpointSlices first: recreating them would block it forever.
         return Ok(None);
     }
-    if s(&svc, "/spec/type") == "LoadBalancer" {
+    if crate::kube::service::owned_load_balancer(&svc, api.integrations().loadbalancer_owner) {
         if let Some(ip) = node_address(api) {
             let want = json!({"loadBalancer": {"ingress": [{"ip": ip, "ipMode": "VIP"}]}});
             let mut status = svc.get("status").cloned().unwrap_or_else(|| json!({}));
@@ -764,6 +764,30 @@ mod tests {
         let rv = s(&lb, "/metadata/resourceVersion").to_string();
         reconcile_service(&api, "default", "lb").unwrap();
         assert_eq!(s(&api.get_object("", "services", "default", "lb").unwrap(), "/metadata/resourceVersion"), rv);
+    }
+
+    #[test]
+    fn named_load_balancers_keep_external_status_and_get_endpoints() {
+        let api = api();
+        ready_node(&api, "node", "192.168.1.10", true);
+        web_pod(&api, "web", "10.42.0.1", true);
+        let external = service(&api, "external", json!({"type": "LoadBalancer", "loadBalancerClass": "example.net/frontend",
+            "selector": {"app": "web"}, "ports": [{"port": 80}]}));
+        let bundled = service(&api, "bundled", json!({"type": "LoadBalancer", "ports": [{"port": 81}]}));
+        reconcile_service(&api, "default", "external").unwrap();
+        reconcile_service(&api, "default", "bundled").unwrap();
+        assert!(api.get_object("", "services", "default", "external").unwrap().pointer("/status/loadBalancer/ingress").is_none());
+        assert_ne!(api.get_object("", "services", "default", "bundled").unwrap()["status"], bundled["status"]);
+
+        let status = json!({"loadBalancer": {"ingress": [{"hostname": "frontend.example.net"}, {"ip": "192.0.2.42", "ipMode": "Proxy"}]}});
+        util::write_status(&api, "", "services", &external, status.clone()).unwrap();
+        let current = api.get_object("", "services", "default", "external").unwrap();
+        for _ in 0..2 {
+            reconcile_service(&api, "default", "external").unwrap();
+        }
+        assert_eq!(api.get_object("", "services", "default", "external"), Some(current));
+        assert_eq!(ips(&endpoints(&api, "external").unwrap()["subsets"][0]["addresses"]), ["10.42.0.1"]);
+        assert_eq!(slice_ips(&slices(&api, "external")[0]), ["10.42.0.1"]);
     }
 
     #[test]

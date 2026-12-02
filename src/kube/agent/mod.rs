@@ -407,6 +407,7 @@ impl<R: PodRuntime> Agent<R> {
         let agent = Arc::new(Self {
             rt: Arc::new(rt),
             csi: config.enable_csi.then(|| csi::NodeVolumes::new(&config.root_dir)),
+            proxy: Arc::new(proxy::Proxy::new(config.node_name.clone())),
             config,
             link,
             api: Mutex::new(None),
@@ -416,7 +417,6 @@ impl<R: PodRuntime> Agent<R> {
             streams: Mutex::new(HashMap::new()),
             images: Mutex::new(HashMap::new()),
             gateway_ip: tokio::sync::OnceCell::new(),
-            proxy: Arc::new(proxy::Proxy::default()),
             netpol,
             external_policy_ready,
             overlay: overlay.map(Arc::new),
@@ -831,7 +831,8 @@ impl<R: PodRuntime> Agent<R> {
 
     async fn handle(self: &Arc<Self>, link: &Arc<Link>, msg: Message) {
         match msg {
-            Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, network_policy, pod_events, csi_enabled, .. } => {
+            Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, network_policy, pod_events, csi_enabled, loadbalancer_owner, .. } => {
+                self.proxy.welcome(loadbalancer_owner);
                 let dns_host = cluster_dns.then(|| cluster_dns_ip.map(|ip| ip.to_string()).unwrap_or_else(|| api_host.clone()));
                 if let Some(np) = self.netpol.clone() {
                     if !network_policy {
@@ -874,6 +875,7 @@ impl<R: PodRuntime> Agent<R> {
             Message::PodUpsert { pod } => self.upsert(pod),
             Message::PodDelete { uid } => self.tell(&uid, pod::PodMsg::Delete),
             Message::SyncDone => {
+                self.proxy.sync_done();
                 let agent = self.clone();
                 tokio::spawn(async move { agent.cleanup_orphans().await });
             }

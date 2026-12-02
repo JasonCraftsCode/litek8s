@@ -28,7 +28,7 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         ("", "PodTemplate") => pod_template(obj.get("template"), "template", &mut errs),
         ("", "ReplicationController") => pod_template(obj.pointer("/spec/template"), "spec.template", &mut errs),
         ("", "Pod") => pod_spec(obj.get("spec"), "spec", &mut errs),
-        ("", "Service") => service(obj, &mut errs),
+        ("", "Service") => service(obj, old, &mut errs),
         ("autoscaling", "HorizontalPodAutoscaler") => errs.extend(super::controllers::hpa::api::validate(obj)),
         _ => {}
     }
@@ -386,7 +386,7 @@ fn container_ports(ports: Option<&Value>, path: &str, errs: &mut Vec<String>) {
 }
 
 /// `ValidateService`'s type and ports.
-fn service(obj: &Value, errs: &mut Vec<String>) {
+fn service(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
     let spec = obj.get("spec");
     let svc_type = spec.and_then(|s| s.get("type")).and_then(Value::as_str).unwrap_or("ClusterIP");
     let ports = spec.and_then(|s| s.get("ports")).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
@@ -429,6 +429,60 @@ fn service(obj: &Value, errs: &mut Vec<String>) {
             "spec.type: Unsupported value: {}: supported values: \"ClusterIP\", \"ExternalName\", \"LoadBalancer\", \"NodePort\"",
             quote(svc_type)
         ));
+    }
+    service_class(obj, old, errs);
+    if let Some(allocate) = obj.pointer("/spec/allocateLoadBalancerNodePorts").filter(|v| !v.is_null()) {
+        if svc_type != "LoadBalancer" {
+            errs.push("spec.allocateLoadBalancerNodePorts: Forbidden: may only be used when `type` is 'LoadBalancer'".into());
+        } else if !allocate.is_boolean() {
+            errs.push("spec.allocateLoadBalancerNodePorts: Invalid value: must be a boolean".into());
+        }
+    }
+    if matches!(svc_type, "NodePort" | "LoadBalancer")
+        && obj.pointer("/spec/externalTrafficPolicy").is_some_and(|policy| !matches!(policy.as_str(), Some("Cluster" | "Local")))
+    {
+        errs.push("spec.externalTrafficPolicy: Unsupported value: supported values: \"Cluster\", \"Local\"".into());
+    }
+    let health = |svc: &Value| svc.pointer("/spec/healthCheckNodePort").and_then(Value::as_i64).unwrap_or_default();
+    if obj.pointer("/spec/healthCheckNodePort").is_some_and(|v| !v.is_null() && !v.is_i64()) {
+        errs.push("spec.healthCheckNodePort: Invalid value: must be an integer".into());
+    } else if super::service::needs_health_check(obj) {
+        if old.filter(|o| super::service::needs_health_check(o)).is_some_and(|o| health(o) != 0 && health(o) != health(obj)) {
+            errs.push("spec.healthCheckNodePort: Forbidden: field is immutable".into());
+        }
+        if health(obj) == 0 {
+            errs.push("spec.healthCheckNodePort: Required value".into());
+        }
+    } else if health(obj) != 0 {
+        errs.push("spec.healthCheckNodePort: Invalid value: requires type LoadBalancer and externalTrafficPolicy Local".into());
+    }
+    for (port, index) in super::service::allocated_ports(obj) {
+        if !(30000..=32767).contains(&port) {
+            errs.push(format!("{}: Invalid value: {port}: must be between 30000 and 32767", super::service::port_field(index)));
+        }
+    }
+    if health(obj) != 0 && ports.iter().any(|p| p.get("nodePort").and_then(Value::as_i64) == Some(health(obj))) {
+        errs.push("spec.healthCheckNodePort: Invalid value: already used as a Service NodePort".into());
+    }
+}
+
+pub(super) fn service_class(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
+    use super::service::{is_load_balancer, load_balancer_class};
+
+    let class = load_balancer_class(obj);
+    let load_balancer = is_load_balancer(obj);
+    if load_balancer && old.filter(|old| is_load_balancer(old)).is_some_and(|old| load_balancer_class(old) != class) {
+        errs.push("spec.loadBalancerClass: Invalid value: may not change once set".into());
+    }
+    match class {
+        Some(_) if !load_balancer => errs.push("spec.loadBalancerClass: Forbidden: may only be used when `type` is 'LoadBalancer'".into()),
+        Some(Value::String(name)) => {
+            for msg in is_qualified_name(name) {
+                errs.push(format!("spec.loadBalancerClass: Invalid value: {}: {msg}", quote(name)));
+            }
+        }
+        Some(_) => errs.push("spec.loadBalancerClass: Invalid value: must be a string".into()),
+        None => {}
     }
 }
 

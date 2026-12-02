@@ -579,6 +579,9 @@ impl Backend {
                 }
             }
         };
+        if mutation.kind != MutationKind::Delete {
+            store.check_service_ports(&mutation.key, &object)?;
+        }
         let nonce = uuid().into_bytes();
         let mut ops = vec![op];
         // A delete-only transaction can free space during a NOSPACE alarm.

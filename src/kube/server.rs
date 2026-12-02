@@ -1239,7 +1239,7 @@ impl ApiError {
 
     /// 422 Invalid with one cause per field error (`path: Reason: detail`),
     /// which kubectl prints.
-    fn invalid_fields(rt: &ResourceType, name: &str, errs: &[String]) -> Self {
+    pub(super) fn invalid_fields(rt: &ResourceType, name: &str, errs: &[String]) -> Self {
         let mut e = Self::invalid(rt, name, super::validation::join(errs));
         let causes: Vec<Value> = errs
             .iter()
@@ -1287,6 +1287,9 @@ impl ApiError {
                 ),
             ),
             StoreError::Gone => Self::new(StatusCode::GONE, "Expired", "too old resource version"),
+            StoreError::ServicePortInUse(port, index) => {
+                return Self::invalid_fields(rt, name, &[format!("{}: Invalid value: {port}: provided port is already allocated", super::service::port_field(index))]);
+            }
             StoreError::Unavailable(message) => Self::new(
                 StatusCode::GATEWAY_TIMEOUT,
                 "Timeout",
@@ -1769,6 +1772,7 @@ async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<
             "localProvisioner": state.integrations.local_provisioner,
             "enableCsi": state.integrations.enable_csi,
             "hpaController": state.integrations.hpa_controller,
+            "loadBalancerOwner": state.integrations.loadbalancer_owner,
             "enableRolloutPolicy": state.integrations.enable_rollout_policy,
         }))),
         ["version"] if get => Ok(json_response(StatusCode::OK, &discovery::version())),
@@ -4036,7 +4040,7 @@ impl ApiState {
                     obj["type"] = json!("Opaque");
                 }
             }
-            ("", "Service") => self.default_service(obj, old),
+            ("", "Service") => self.default_service(rt, obj, old)?,
             ("autoscaling", "HorizontalPodAutoscaler") => super::controllers::hpa::api::defaults(obj),
             (super::certificates::GROUP, "PodCertificateRequest") if old.is_none() => super::certificates::default_pcr(obj),
             ("", "Node") => {
@@ -4240,12 +4244,18 @@ impl ApiState {
         Ok(())
     }
 
-    fn default_service(&self, obj: &mut Value, old: Option<&Value>) {
+    fn default_service(&self, rt: &ResourceType, obj: &mut Value, old: Option<&Value>) -> Result<(), ApiError> {
+        use super::service;
+
+        let name = name_of(obj);
         let spec = obj.as_object_mut().unwrap().entry("spec").or_insert_with(|| json!({}));
         if spec.get("type").and_then(Value::as_str).unwrap_or_default().is_empty() {
             spec["type"] = json!("ClusterIP");
         }
         let svc_type = spec["type"].as_str().unwrap_or("ClusterIP").to_string();
+        let load_balancer = svc_type == "LoadBalancer";
+        let node_ports = load_balancer || svc_type == "NodePort";
+        let needs_health = load_balancer && spec["externalTrafficPolicy"] == "Local";
         if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
             for port in ports {
                 if port.get("protocol").is_none() {
@@ -4257,8 +4267,35 @@ impl ApiState {
                 }
             }
         }
-        // Fields the new type does not use go (dropTypeDependentFields).
-        if svc_type != "NodePort" && svc_type != "LoadBalancer" {
+        // Drop inherited fields when switching away from the feature that used them.
+        let old_lb = old.is_some_and(service::is_load_balancer);
+        let old_local_lb = old.is_some_and(service::needs_health_check);
+        let spec_fields = spec.as_object_mut().unwrap();
+        for (field, old_used, new_uses) in [
+            ("loadBalancerClass", old_lb, load_balancer),
+            ("allocateLoadBalancerNodePorts", old_lb, load_balancer),
+            ("healthCheckNodePort", old_local_lb, needs_health),
+        ] {
+            if spec_fields.get(field).is_some_and(Value::is_null)
+                || (old_used && !new_uses && spec_fields.get(field) == old.and_then(|o| o["spec"].get(field)))
+            {
+                spec_fields.remove(field);
+            }
+        }
+        if load_balancer {
+            spec_fields.entry("allocateLoadBalancerNodePorts").or_insert(json!(true));
+        }
+        if !node_ports
+            && old.is_some_and(|o| matches!(o.pointer("/spec/type").and_then(Value::as_str), Some("NodePort" | "LoadBalancer")))
+            && spec_fields.get("externalIPs").and_then(Value::as_array).is_none_or(Vec::is_empty)
+            && spec_fields.get("externalTrafficPolicy") == old.and_then(|o| o.pointer("/spec/externalTrafficPolicy"))
+        {
+            spec_fields.remove("externalTrafficPolicy");
+        }
+        if node_ports && spec_fields.get("externalTrafficPolicy").is_none_or(|p| p.is_null() || p.as_str() == Some("")) {
+            spec_fields.insert("externalTrafficPolicy".into(), json!("Cluster"));
+        }
+        if !node_ports {
             if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
                 for port in ports {
                     if let Some(m) = port.as_object_mut() {
@@ -4266,17 +4303,20 @@ impl ApiState {
                     }
                 }
             }
-            if let Some(m) = spec.as_object_mut() {
-                m.remove("healthCheckNodePort");
-            }
         }
+        if old.is_none() {
+            obj["status"] = json!({"loadBalancer": {}});
+        } else if !load_balancer && let Some(status) = obj.get_mut("status").and_then(Value::as_object_mut) {
+            status.insert("loadBalancer".into(), json!({}));
+        }
+        let spec = &mut obj["spec"];
         if svc_type == "ExternalName" {
             if let Some(m) = spec.as_object_mut() {
                 for f in ["clusterIP", "clusterIPs", "ipFamilies", "ipFamilyPolicy"] {
                     m.remove(f);
                 }
             }
-            return;
+            return Ok(());
         }
         // Keep the allocated ClusterIP across updates that omit it.
         let old_ip = old.and_then(|o| o.pointer("/spec/clusterIP")).cloned();
@@ -4297,39 +4337,47 @@ impl ApiState {
         if spec.get("sessionAffinity").is_none() {
             spec["sessionAffinity"] = json!("None");
         }
-        if svc_type == "NodePort" || svc_type == "LoadBalancer" {
-            let old_ports: Vec<Value> = old
-                .and_then(|o| o.pointer("/spec/ports"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+        if node_ports {
+            let auto = !load_balancer || spec.get("allocateLoadBalancerNodePorts").and_then(Value::as_bool) != Some(false);
+            let old_ports = old.and_then(|o| o.pointer("/spec/ports")).and_then(Value::as_array);
             let mut allocated = self.recent_allocations();
             let mut used = self.used_node_ports();
+            let mut requested = Vec::new();
+            for (port, index) in service::allocated_ports(obj) {
+                if used.contains(&port) && !old.is_some_and(|o| service::allocated_ports(o).any(|(p, _)| p == port)) {
+                    return Err(ApiError::from_store(StoreError::ServicePortInUse(port, index), rt, &name));
+                }
+                requested.push(port);
+            }
+            used.extend(requested);
             used.extend(allocated.iter().filter_map(|(a, _)| a.strip_prefix("port:")?.parse::<i64>().ok()));
-            if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
+            let mut allocate = || {
+                let start = i64::from(self.node_port_offset) % NODE_PORTS;
+                let np = (0..NODE_PORTS).map(|i| 30000 + (start + i) % NODE_PORTS).find(|p| !used.contains(p))
+                    .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "no Service NodePorts available"))?;
+                used.push(np);
+                allocated.push((format!("port:{np}"), std::time::Instant::now()));
+                Ok::<_, ApiError>(np)
+            };
+            let spec = &mut obj["spec"];
+            if auto && let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
                 for port in ports {
                     if port.get("nodePort").and_then(Value::as_i64).unwrap_or(0) != 0 {
                         continue;
                     }
-                    let reuse = old_ports
-                        .iter()
-                        .find(|p| p.get("port") == port.get("port"))
+                    let reuse = old_ports.into_iter().flatten()
+                        .find(|p| p.get("port") == port.get("port") && p.get("protocol") == port.get("protocol"))
                         .and_then(|p| p.get("nodePort"))
-                        .and_then(Value::as_i64);
-                    let np = reuse.unwrap_or_else(|| {
-                        let start = self.node_port_offset as i64 % NODE_PORTS;
-                        let np = (0..NODE_PORTS).map(|i| 30000 + (start + i) % NODE_PORTS).find(|p| !used.contains(p)).unwrap_or(30000);
-                        used.push(np);
-                        allocated.push((format!("port:{np}"), std::time::Instant::now()));
-                        np
-                    });
-                    port["nodePort"] = json!(np);
+                        .and_then(Value::as_i64).filter(|&p| p != 0);
+                    port["nodePort"] = json!(match reuse { Some(np) => np, None => allocate()? });
                 }
             }
+            let old_health = old.filter(|o| service::needs_health_check(o)).and_then(|o| o.pointer("/spec/healthCheckNodePort")).and_then(Value::as_i64).unwrap_or_default();
+            if needs_health && old_health == 0 && spec.get("healthCheckNodePort").is_none_or(|v| v.as_i64() == Some(0)) {
+                spec["healthCheckNodePort"] = json!(allocate()?);
+            }
         }
-        if old.is_none() {
-            obj["status"] = json!({"loadBalancer": {}});
-        }
+        Ok(())
     }
 
     /// The recent allocations, locked: allocate while holding it. Entries
@@ -4362,13 +4410,7 @@ impl ApiState {
         let (services, _) = self.store.list("", "services", None);
         services
             .iter()
-            .flat_map(|s| {
-                s.pointer("/spec/ports")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .filter_map(|p| p.get("nodePort").and_then(Value::as_i64))
+            .flat_map(|s| super::service::allocated_ports(s).map(|(port, _)| port))
             .collect()
     }
 

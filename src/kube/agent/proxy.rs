@@ -18,7 +18,7 @@
 //!   When the node cannot reach the endpoint's address (Docker in a VM, see
 //!   `probe.rs`), the relay goes through the pod's sandbox instead.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +29,8 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::runtime::{ExecSession, PodRuntime};
+use crate::integrations::LoadBalancerOwner;
+use crate::kube::service;
 
 /// Connect to `ip:port` from inside the network namespace of the pod with
 /// that address (set by the agent).
@@ -37,18 +39,31 @@ pub(crate) type InPodDial = Arc<dyn Fn(String, u16) -> futures_util::future::Box
 pub(crate) const CHAIN: &str = "LITEK8S-SERVICES";
 
 #[derive(Default)]
+struct Services {
+    entries: BTreeMap<(String, String), (Value, Option<Value>)>,
+    owner: LoadBalancerOwner,
+    /// Keys to remove if the initial sync on a new connection never mentions them.
+    stale: HashSet<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PortKind {
+    LoadBalancer,
+    HealthCheck,
+    NodePort,
+}
+
+type Listeners = Mutex<HashMap<u16, (PortKind, JoinHandle<()>)>>;
+
+#[derive(Default)]
 pub(crate) struct Proxy {
-    /// (namespace, name) → (Service, Endpoints)
-    services: Mutex<BTreeMap<(String, String), (Value, Option<Value>)>>,
+    services: Mutex<Services>,
     changed: Notify,
-    node_ports: Mutex<HashMap<u16, JoinHandle<()>>>,
-    /// Listeners on the host's loopback when the node runs in the dev
-    /// sandbox (host port → task), see [`crate::dev::broker`].
-    host_ports: Mutex<HashMap<u16, JoinHandle<()>>>,
-    /// LoadBalancer ports listened on the node's addresses (port → task).
-    lb_ports: Mutex<HashMap<u16, JoinHandle<()>>>,
-    /// Listen on LoadBalancer Services' own ports (servers and nodes; off
-    /// with --disable-loadbalancer-ports).
+    node: String,
+    node_ports: Listeners,
+    /// Listeners on the dev host's loopback, see [`crate::dev::broker`].
+    host_ports: Listeners,
+    /// Publish bundled Service ports on the node's addresses.
     pub(crate) publish_lb: std::sync::atomic::AtomicBool,
     pub(crate) in_pod: std::sync::OnceLock<InPodDial>,
     /// The node routes to every pod address (crun, also across nodes over
@@ -67,7 +82,7 @@ fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
 }
 
 /// Ready backends for one Service port, by its name or number.
-fn backends(svc_port: &Value, endpoints: Option<&Value>) -> Vec<Backend> {
+fn backends(svc_port: &Value, endpoints: Option<&Value>, node: Option<&str>) -> Vec<Backend> {
     let name = s(svc_port, "/name");
     let mut out = Vec::new();
     for subset in endpoints.and_then(|e| e.get("subsets")).and_then(Value::as_array).into_iter().flatten() {
@@ -79,7 +94,7 @@ fn backends(svc_port: &Value, endpoints: Option<&Value>) -> Vec<Backend> {
             .and_then(|p| p.get("port").and_then(Value::as_u64));
         let Some(port) = port else { continue };
         for addr in subset.get("addresses").and_then(Value::as_array).into_iter().flatten() {
-            if let Some(ip) = addr.get("ip").and_then(Value::as_str) {
+            if let Some(ip) = addr.get("ip").and_then(Value::as_str).filter(|_| node.is_none_or(|node| s(addr, "/nodeName") == node)) {
                 out.push(Backend { ip: ip.to_string(), port: port as u16 });
             }
         }
@@ -94,16 +109,35 @@ fn affinity_seconds(svc: &Value) -> Option<u64> {
 }
 
 impl Proxy {
+    pub(crate) fn new(node: String) -> Self {
+        Self { node, ..Self::default() }
+    }
+
+    pub(crate) fn welcome(&self, owner: Option<LoadBalancerOwner>) {
+        let mut services = self.services.lock().unwrap();
+        // Older servers send SyncDone before the Service snapshot.
+        services.stale = if owner.is_some() { services.entries.keys().cloned().collect() } else { HashSet::new() };
+        services.owner = owner.unwrap_or_default();
+        self.changed.notify_one();
+    }
+
+    pub(crate) fn sync_done(&self) {
+        let mut services = self.services.lock().unwrap();
+        let stale = std::mem::take(&mut services.stale);
+        if !stale.is_empty() {
+            services.entries.retain(|key, _| !stale.contains(key));
+            self.changed.notify_one();
+        }
+    }
+
     pub(crate) fn update(&self, namespace: String, name: String, service: Option<Value>, endpoints: Option<Value>) {
         let mut services = self.services.lock().unwrap();
+        let key = (namespace, name);
+        services.stale.remove(&key);
         match service {
-            Some(svc) => {
-                services.insert((namespace, name), (svc, endpoints));
-            }
-            None => {
-                services.remove(&(namespace, name));
-            }
-        }
+            Some(svc) => services.entries.insert(key, (svc, endpoints)),
+            None => services.entries.remove(&key),
+        };
         drop(services);
         self.changed.notify_one();
     }
@@ -113,6 +147,7 @@ impl Proxy {
         self.services
             .lock()
             .unwrap()
+            .entries
             .iter()
             .filter(|((ns, _), _)| ns == namespace)
             .map(|(_, (svc, _))| svc.clone())
@@ -127,7 +162,7 @@ impl Proxy {
     fn rules(&self) -> String {
         let mut out = format!("*nat\n:{CHAIN} - [0:0]\n");
         let mut reject = String::new();
-        for ((ns, name), (svc, eps)) in self.services.lock().unwrap().iter() {
+        for ((ns, name), (svc, eps)) in self.services.lock().unwrap().entries.iter() {
             // Pods reach the API server at its own address (what
             // kubernetes.default.svc resolves to) on the Service's port
             // (443, in clients that hardcode https://kubernetes.default.svc).
@@ -136,7 +171,7 @@ impl Proxy {
             if ns == "default" && name == "kubernetes" {
                 for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
                     let Some(svc_port) = port.get("port").and_then(Value::as_u64) else { continue };
-                    for b in backends(port, eps.as_ref()).into_iter().filter(|b| u64::from(b.port) != svc_port) {
+                    for b in backends(port, eps.as_ref(), None).into_iter().filter(|b| u64::from(b.port) != svc_port) {
                         let _ = writeln!(out, "-A {CHAIN} -d {}/32 -p tcp -m tcp --dport {svc_port} -j DNAT --to-destination {}:{}", b.ip, b.ip, b.port);
                     }
                 }
@@ -152,7 +187,7 @@ impl Proxy {
                     continue;
                 }
                 let Some(svc_port) = port.get("port").and_then(Value::as_u64) else { continue };
-                let backends = backends(port, eps.as_ref());
+                let backends = backends(port, eps.as_ref(), None);
                 let n = backends.len();
                 if n == 0 {
                     let _ = writeln!(reject, "-A {CHAIN} -d {ip}/32 -p {protocol} -m {protocol} --dport {svc_port} -j REJECT");
@@ -192,92 +227,76 @@ impl Proxy {
         out
     }
 
-    /// NodePort → backends, for the userspace listeners.
-    #[cfg(test)]
-    fn node_port_backends(&self, node_port: u16) -> Vec<Backend> {
-        self.node_port_target(node_port).0
-    }
-
-    /// NodePort → (backends, ClientIP affinity timeout).
-    fn node_port_target(&self, node_port: u16) -> (Vec<Backend>, Option<u64>) {
-        for (svc, eps) in self.services.lock().unwrap().values() {
-            for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
-                if port.get("nodePort").and_then(Value::as_u64) == Some(node_port as u64) {
-                    return (backends(port, eps.as_ref()), affinity_seconds(svc));
-                }
+    /// Resolve the current target at accept time so a listener can be reused
+    /// when a different Service takes over the same port.
+    fn port_target(&self, listen_port: u16, kind: PortKind) -> (Vec<Backend>, Option<u64>) {
+        let services = self.services.lock().unwrap();
+        for (svc, eps) in services.entries.values() {
+            let field = match kind {
+                PortKind::NodePort if has_node_ports(svc) => "/nodePort",
+                PortKind::LoadBalancer if service::owned_load_balancer(svc, services.owner) => "/port",
+                _ => continue,
+            };
+            let port = svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten()
+                .find(|p| matches!(s(p, "/protocol"), "" | "TCP") && port_number(p, field) == Some(listen_port));
+            if let Some(port) = port {
+                let local = service::external_traffic_local(svc).then_some(self.node.as_str());
+                return (backends(port, eps.as_ref(), local), affinity_seconds(svc));
             }
         }
         (Vec::new(), None)
     }
 
-    fn wanted_node_ports(&self) -> Vec<u16> {
-        let mut ports = Vec::new();
-        for (svc, _) in self.services.lock().unwrap().values() {
-            if !matches!(s(svc, "/spec/type"), "NodePort" | "LoadBalancer") {
-                continue;
-            }
-            for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
-                let tcp = matches!(s(port, "/protocol"), "" | "TCP");
-                if let (true, Some(np)) = (tcp, port.get("nodePort").and_then(Value::as_u64)) {
-                    ports.push(np as u16);
-                }
-            }
-        }
-        ports
+    fn health_check(&self, listen_port: u16) -> (usize, serde_json::Value) {
+        let services = self.services.lock().unwrap();
+        let svc = services.entries.iter().find(|(_, (svc, _))| {
+            service::needs_health_check(svc) && port_number(svc, "/spec/healthCheckNodePort") == Some(listen_port)
+        });
+        let Some(((ns, name), (_, eps))) = svc else {
+            return (0, serde_json::json!({"localEndpoints": 0, "serviceProxyHealthy": true}));
+        };
+        let count = eps.as_ref().and_then(|e| e.pointer("/subsets")).and_then(Value::as_array).into_iter().flatten()
+            .flat_map(|subset| subset.get("addresses").and_then(Value::as_array).into_iter().flatten())
+            .filter(|addr| s(addr, "/nodeName") == self.node)
+            .filter_map(|addr| addr.get("ip").and_then(Value::as_str))
+            .collect::<HashSet<_>>().len();
+        (count, serde_json::json!({"service": {"namespace": ns, "name": name}, "localEndpoints": count, "serviceProxyHealthy": true}))
     }
 
-    /// (port, NodePort) of every LoadBalancer Service's TCP port whose own
-    /// port is not its NodePort, for the node's listeners.
-    fn wanted_lb_ports(&self) -> Vec<(u16, u16)> {
-        let mut ports = Vec::new();
-        for (svc, _) in self.services.lock().unwrap().values() {
-            if s(svc, "/spec/type") != "LoadBalancer" {
+    /// NodePorts and health checks take precedence over bundled Service ports.
+    fn wanted_ports(&self, publish_lb: bool) -> BTreeMap<u16, PortKind> {
+        let services = self.services.lock().unwrap();
+        let mut ports = BTreeMap::new();
+        for (svc, _) in services.entries.values() {
+            if !has_node_ports(svc) {
                 continue;
             }
+            if service::needs_health_check(svc) && let Some(p) = port_number(svc, "/spec/healthCheckNodePort") {
+                ports.entry(p).and_modify(|kind| *kind = PortKind::HealthCheck.max(*kind)).or_insert(PortKind::HealthCheck);
+            }
+            let bundled = publish_lb && service::owned_load_balancer(svc, services.owner);
             for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
                 if !matches!(s(port, "/protocol"), "" | "TCP") {
                     continue;
                 }
-                let (Some(p), Some(np)) = (port.get("port").and_then(Value::as_u64), port.get("nodePort").and_then(Value::as_u64)) else { continue };
-                if p != np {
-                    ports.push((p as u16, np as u16));
+                if let Some(np) = port_number(port, "/nodePort") {
+                    ports.insert(np, PortKind::NodePort);
+                }
+                if bundled && let Some(p) = port_number(port, "/port") {
+                    ports.entry(p).or_insert(PortKind::LoadBalancer);
                 }
             }
         }
-        // Two Services on one port: the first by namespace and name keeps it
-        // (a second bind would fail anyway). A stable sort keeps that order.
-        ports.sort_by_key(|(p, _)| *p);
-        ports.dedup_by_key(|(p, _)| *p);
         ports
     }
+}
 
-    /// (host port, NodePort) pairs to expose on the host's loopback in the
-    /// dev sandbox: every NodePort, and a LoadBalancer's own ports (as
-    /// Docker Desktop's Kubernetes does on localhost).
-    fn wanted_host_ports(&self) -> Vec<(u16, u16)> {
-        let mut ports = Vec::new();
-        for (svc, _) in self.services.lock().unwrap().values() {
-            let kind = s(svc, "/spec/type");
-            if !matches!(kind, "NodePort" | "LoadBalancer") {
-                continue;
-            }
-            for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
-                if !matches!(s(port, "/protocol"), "" | "TCP") {
-                    continue;
-                }
-                let Some(np) = port.get("nodePort").and_then(Value::as_u64) else { continue };
-                ports.push((np as u16, np as u16));
-                if kind == "LoadBalancer" {
-                    if let Some(p) = port.get("port").and_then(Value::as_u64).filter(|p| *p != np) {
-                        ports.push((p as u16, np as u16));
-                    }
-                }
-            }
-        }
-        ports.sort();
-        ports.dedup_by_key(|(host, _)| *host);
-        ports
-    }
+fn has_node_ports(svc: &Value) -> bool {
+    matches!(s(svc, "/spec/type"), "NodePort" | "LoadBalancer")
+}
+
+fn port_number(obj: &Value, field: &str) -> Option<u16> {
+    obj.pointer(field)?.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|&p| p != 0)
 }
 
 /// Keep the node's rules and listeners in line with the Services, forever.
@@ -308,96 +327,91 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
 }
 
 fn sync_node_ports(proxy: &Arc<Proxy>) {
-    let wanted = proxy.wanted_node_ports();
-    let mut listeners = proxy.node_ports.lock().unwrap();
-    listeners.retain(|port, task| {
-        let keep = wanted.contains(port);
-        if !keep {
-            task.abort();
-        }
-        keep
-    });
-    for port in wanted {
-        if listeners.contains_key(&port) {
-            continue;
-        }
-        let proxy = proxy.clone();
-        listeners.insert(port, tokio::spawn(async move { serve_node_port(proxy, port).await }));
-    }
-    drop(listeners);
     let dev = crate::dev::broker::installed();
-    if !dev && proxy.publish_lb.load(std::sync::atomic::Ordering::Relaxed) {
-        let wanted = proxy.wanted_lb_ports();
-        let mut lb = proxy.lb_ports.lock().unwrap();
-        // A port that failed to bind (its task ended) is tried again at the
-        // next change: whatever held it may have let it go.
-        lb.retain(|port, task| {
-            let keep = wanted.iter().any(|(p, _)| p == port) && !task.is_finished();
-            if !keep {
-                task.abort();
-            }
-            keep
-        });
-        for (port, node_port) in wanted {
-            if lb.contains_key(&port) {
-                continue;
-            }
-            let proxy = proxy.clone();
-            lb.insert(
-                port,
-                tokio::spawn(async move {
-                    match TcpListener::bind(("0.0.0.0", port)).await {
-                        Ok(listener) => relay_node_port(proxy, listener, node_port).await,
-                        Err(e) => eprintln!("node-agent: LoadBalancer port {port} unavailable on this node ({e}); its NodePort {node_port} still answers"),
-                    }
-                }),
-            );
-        }
-    }
+    let publish_lb = proxy.publish_lb.load(std::sync::atomic::Ordering::Relaxed);
+    sync_ports(proxy, false, !dev && publish_lb);
     if dev {
-        let wanted = proxy.wanted_host_ports();
-        let mut host = proxy.host_ports.lock().unwrap();
-        host.retain(|port, task| {
-            let keep = wanted.iter().any(|(h, _)| h == port);
-            if !keep {
-                task.abort();
-            }
-            keep
-        });
-        for (host_port, node_port) in wanted {
-            if host.contains_key(&host_port) {
-                continue;
-            }
-            let proxy = proxy.clone();
-            host.insert(
-                host_port,
-                tokio::spawn(async move {
-                    let bound = tokio::task::spawn_blocking(move || crate::dev::broker::bind_host_port(host_port)).await;
-                    if let Some(listener) = bound.ok().flatten().and_then(|l| TcpListener::from_std(l).ok()) {
-                        relay_node_port(proxy, listener, node_port).await;
-                    }
-                }),
-            );
-        }
+        sync_ports(proxy, true, true);
     }
 }
 
-async fn serve_node_port(proxy: Arc<Proxy>, port: u16) {
-    let listener = match TcpListener::bind(("0.0.0.0", port)).await {
-        Ok(l) => l,
-        Err(e) => return eprintln!("node-agent: NodePort {port} unavailable: {e}"),
-    };
-    relay_node_port(proxy, listener, port).await
+fn sync_ports(proxy: &Arc<Proxy>, host: bool, publish_lb: bool) {
+    let wanted = proxy.wanted_ports(publish_lb);
+    let mut listeners = proxy.listeners(host).lock().unwrap();
+    listeners.retain(|port, (kind, task)| {
+        if let Some(want) = wanted.get(port).filter(|_| !task.is_finished()) {
+            *kind = *want;
+            true
+        } else {
+            task.abort();
+            false
+        }
+    });
+    for (port, kind) in wanted {
+        listeners.entry(port).or_insert_with(|| {
+            let proxy = proxy.clone();
+            (kind, tokio::spawn(async move {
+                let listener = if host {
+                    let bound = tokio::task::spawn_blocking(move || crate::dev::broker::bind_host_port(port)).await;
+                    bound.ok().flatten().and_then(|l| TcpListener::from_std(l).ok())
+                } else {
+                    match TcpListener::bind(("0.0.0.0", port)).await {
+                        Ok(listener) => Some(listener),
+                        Err(e) => {
+                            eprintln!("node-agent: {kind:?} port {port} unavailable: {e}");
+                            None
+                        }
+                    }
+                };
+                if let Some(listener) = listener {
+                    serve_port(proxy, listener, port, host).await;
+                }
+            }))
+        });
+    }
 }
 
-/// Accept on `listener` and relay each connection to a backend of
-/// `port`'s Service.
-async fn relay_node_port(proxy: Arc<Proxy>, listener: TcpListener, port: u16) {
+impl Proxy {
+    fn listeners(&self, host: bool) -> &Listeners {
+        if host { &self.host_ports } else { &self.node_ports }
+    }
+}
+
+async fn serve_health_check(proxy: Arc<Proxy>, stream: TcpStream, port: u16) {
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Response, StatusCode, header};
+    use hyper_util::rt::TokioIo;
+
+    let responder = service_fn(move |_| {
+        let (count, body) = proxy.health_check(port);
+        let status = if count > 0 { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+        let response = Response::builder().status(status)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header("X-Load-Balancing-Endpoint-Weight", count.to_string())
+            .body(Full::new(Bytes::from(body.to_string()))).unwrap();
+        std::future::ready(Ok::<_, std::convert::Infallible>(response))
+    });
+    let mut http = http1::Builder::new();
+    http.keep_alive(false);
+    let _ = tokio::time::timeout(Duration::from_secs(5), http.serve_connection(TokioIo::new(stream), responder)).await;
+}
+
+async fn serve_port(proxy: Arc<Proxy>, listener: TcpListener, port: u16, host: bool) {
     let mut next = 0usize;
     let mut sticky: HashMap<std::net::IpAddr, (Backend, std::time::Instant)> = HashMap::new();
     loop {
         let Ok((mut client, peer)) = listener.accept().await else { continue };
-        let (backends, affinity) = proxy.node_port_target(port);
+        let kind = proxy.listeners(host).lock().unwrap().get(&port).map(|(kind, _)| *kind);
+        let Some(kind) = kind else { continue };
+        if kind == PortKind::HealthCheck {
+            tokio::spawn(serve_health_check(proxy.clone(), client, port));
+            continue;
+        }
+        let (backends, affinity) = proxy.port_target(port, kind);
         if backends.is_empty() {
             continue;
         }
@@ -520,9 +534,8 @@ mod tests {
         assert!(rules.contains("-j DNAT --to-destination 192.168.1.3:8080\n"));
         assert!(rules.ends_with("COMMIT\n"));
         assert!(!rules.contains("REJECT"), "{rules}");
-        assert_eq!(proxy.wanted_node_ports(), vec![30080]);
-        assert!(proxy.wanted_lb_ports().is_empty(), "a NodePort Service has no LoadBalancer port");
-        assert_eq!(proxy.node_port_backends(30080).len(), 2);
+        assert_eq!(proxy.wanted_ports(true), BTreeMap::from([(30080, PortKind::NodePort)]));
+        assert_eq!(proxy.port_target(30080, PortKind::NodePort).0.len(), 2);
         proxy.update("ns".into(), "web".into(), None, None);
         assert!(!proxy.rules().contains("DNAT"));
     }
@@ -556,7 +569,77 @@ mod tests {
         ]))), None);
         // Two on port 80: other/web comes first by namespace and name.
         proxy.update("other".into(), "web".into(), Some(lb(json!([{"port": 80, "nodePort": 32080}]))), None);
-        assert_eq!(proxy.wanted_lb_ports(), vec![(80, 32080), (443, 31443)]);
-        assert_eq!(proxy.wanted_node_ports().len(), 3, "the NodePorts stay (TCP only)");
+        use PortKind::{LoadBalancer, NodePort};
+        assert_eq!(proxy.wanted_ports(true), BTreeMap::from([(80, LoadBalancer), (443, LoadBalancer), (31080, NodePort), (31443, NodePort), (32080, NodePort)]));
+    }
+
+    #[test]
+    fn load_balancer_ownership_applies_to_node_and_host_publication() {
+        use PortKind::{HealthCheck, LoadBalancer, NodePort};
+        let proxy = Proxy::default();
+        let bundled = json!({"spec": {"type": "LoadBalancer", "ports": [{"port": 443}]}});
+        let external = json!({"spec": {"type": "LoadBalancer", "loadBalancerClass": "example.net/front",
+            "externalTrafficPolicy": "Local", "healthCheckNodePort": 32001, "ports": [{"port": 80, "nodePort": 32000}]}});
+        proxy.update("ns".into(), "a".into(), Some(bundled.clone()), None);
+        proxy.update("ns".into(), "b".into(), Some(external.clone()), None);
+        let node_ports = BTreeMap::from([(32000, NodePort), (32001, HealthCheck)]);
+        assert_eq!(proxy.wanted_ports(false), node_ports);
+        let mut all_ports = node_ports.clone();
+        all_ports.insert(443, LoadBalancer);
+        assert_eq!(proxy.wanted_ports(true), all_ports);
+
+        proxy.welcome(Some(LoadBalancerOwner::External));
+        assert_eq!(proxy.wanted_ports(true), node_ports);
+        proxy.update("ns".into(), "b".into(), Some(external.clone()), None);
+        proxy.sync_done();
+        assert_eq!(proxy.namespace_services("ns"), [external]);
+        assert_eq!(proxy.wanted_ports(true), node_ports);
+
+        proxy.welcome(Some(LoadBalancerOwner::Bundled));
+        proxy.update("ns".into(), "a".into(), Some(bundled.clone()), None);
+        proxy.sync_done();
+        assert_eq!(proxy.wanted_ports(true), BTreeMap::from([(443, LoadBalancer)]));
+        let mut terminating = bundled;
+        terminating["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        proxy.update("ns".into(), "a".into(), Some(terminating), None);
+        assert!(proxy.wanted_ports(true).is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_load_balancer_health_and_node_port_use_ready_local_endpoints() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let proxy = Arc::new(Proxy::new("local".into()));
+        let svc = json!({"spec": {"type": "LoadBalancer", "loadBalancerClass": "example.net/front",
+            "externalTrafficPolicy": "Local", "healthCheckNodePort": 32001, "ports": [{"port": 80, "nodePort": 32000}]}});
+        let eps = json!({"subsets": [{
+            "addresses": [{"ip": "10.42.0.2", "nodeName": "remote"}],
+            "notReadyAddresses": [{"ip": "10.42.1.2", "nodeName": "local"}],
+            "ports": [{"port": 8080}]
+        }]});
+        let request = || async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(serve_health_check(proxy.clone(), stream, 32001));
+            client.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        proxy.update("ns".into(), "front".into(), Some(svc.clone()), Some(eps.clone()));
+        assert!(proxy.port_target(32000, PortKind::NodePort).0.is_empty());
+        assert!(request().await.starts_with("HTTP/1.1 503"));
+
+        let mut ready = eps;
+        let subset = &mut ready["subsets"][0];
+        subset["addresses"].as_array_mut().unwrap().push(json!({"ip": "10.42.1.2", "nodeName": "local"}));
+        subset.as_object_mut().unwrap().remove("notReadyAddresses");
+        proxy.update("ns".into(), "front".into(), Some(svc), Some(ready));
+        assert_eq!(proxy.port_target(32000, PortKind::NodePort).0, [Backend { ip: "10.42.1.2".into(), port: 8080 }]);
+        let response = request().await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("x-load-balancing-endpoint-weight: 1"), "{response}");
+        assert!(response.contains("\"localEndpoints\":1"), "{response}");
     }
 }

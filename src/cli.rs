@@ -473,7 +473,7 @@ enum Command {
         no_wireguard: bool,
         #[arg(long, help = "Public address of this server's node when its own is private (a cloud VM): the overlay endpoint other nodes use")]
         node_external_ip: Option<std::net::IpAddr>,
-        #[arg(long, help = "Do not listen on LoadBalancer Services' own ports on this node, only on their NodePorts (k3s's --disable=servicelb)")]
+        #[arg(long, help = "Disable node listeners on bundled LoadBalancer Service ports (NodePorts and health checks still listen)")]
         disable_loadbalancer_ports: bool,
         #[arg(long, help = "Also serve the Docker Engine API on this Unix socket (crun runtime; published ports bind on 127.0.0.1)")]
         docker_socket: Option<PathBuf>,
@@ -592,7 +592,7 @@ enum Command {
         no_wireguard: bool,
         #[arg(long, help = "Public address of this node when its own is private (a cloud VM with a public IP): the overlay endpoint other nodes use")]
         node_external_ip: Option<std::net::IpAddr>,
-        #[arg(long, help = "Do not listen on LoadBalancer Services' own ports on this node, only on their NodePorts (k3s's --disable=servicelb)")]
+        #[arg(long, help = "Disable node listeners on bundled LoadBalancer Service ports (NodePorts and health checks still listen)")]
         disable_loadbalancer_ports: bool,
         #[arg(long, value_parser = parse_duration, help = "Heartbeat grace for this node when longer than the cluster's (e.g. 15m for a laptop that sleeps)")]
         node_grace_period: Option<Duration>,

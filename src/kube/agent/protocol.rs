@@ -124,6 +124,9 @@ pub enum Message {
         pod_events: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         csi_enabled: bool,
+        /// Cluster-wide owner of classless LoadBalancers. Absent on older servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loadbalancer_owner: Option<crate::integrations::LoadBalancerOwner>,
     },
     HeartbeatAck,
     /// The other nodes of the pod overlay (all of them, each time), with
