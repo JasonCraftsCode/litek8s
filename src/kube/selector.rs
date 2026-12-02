@@ -1,8 +1,12 @@
 //! Label and field selectors, as accepted by `?labelSelector=` and
 //! `?fieldSelector=` on list and watch requests.
 
-use anyhow::{Result, bail};
+use std::fmt;
+
+use anyhow::{Result, bail, ensure};
 use serde_json::Value;
+
+use super::cel::lib::{is_label_value, is_qualified_name};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LabelRequirement {
@@ -12,6 +16,8 @@ enum LabelRequirement {
     NotIn(String, Vec<String>),
     Exists(String),
     DoesNotExist(String),
+    GreaterThan(String, i64),
+    LessThan(String, i64),
 }
 
 /// A parsed label selector. The empty selector matches everything.
@@ -20,15 +26,11 @@ pub struct LabelSelector(Vec<LabelRequirement>);
 
 impl LabelSelector {
     pub fn parse(raw: &str) -> Result<Self> {
-        let mut requirements = Vec::new();
-        for term in split_top_level(raw) {
-            let term = term.trim();
-            if term.is_empty() {
-                continue;
-            }
-            requirements.push(parse_label_term(term)?);
+        if raw.trim().is_empty() {
+            return Ok(Self::default());
         }
-        Ok(Self(requirements))
+        split_top_level(raw).into_iter().map(|term| parse_label_term(term.trim()))
+            .collect::<Result<Vec<_>>>().map(Self)
     }
 
     /// A structured `metav1.LabelSelector` (`matchLabels` plus
@@ -78,7 +80,30 @@ impl LabelSelector {
             LabelRequirement::NotIn(k, vs) => !get(k).is_some_and(|got| vs.iter().any(|v| v == got)),
             LabelRequirement::Exists(k) => get(k).is_some(),
             LabelRequirement::DoesNotExist(k) => get(k).is_none(),
+            LabelRequirement::GreaterThan(k, v) => get(k).and_then(|s| s.parse::<i64>().ok()).is_some_and(|n| n > *v),
+            LabelRequirement::LessThan(k, v) => get(k).and_then(|s| s.parse::<i64>().ok()).is_some_and(|n| n < *v),
         })
+    }
+}
+
+impl fmt::Display for LabelSelector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, requirement) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            match requirement {
+                LabelRequirement::Equals(k, v) => write!(f, "{k}={v}"),
+                LabelRequirement::NotEquals(k, v) => write!(f, "{k}!={v}"),
+                LabelRequirement::In(k, values) => write!(f, "{k} in ({})", values.join(",")),
+                LabelRequirement::NotIn(k, values) => write!(f, "{k} notin ({})", values.join(",")),
+                LabelRequirement::Exists(k) => f.write_str(k),
+                LabelRequirement::DoesNotExist(k) => write!(f, "!{k}"),
+                LabelRequirement::GreaterThan(k, v) => write!(f, "{k}>{v}"),
+                LabelRequirement::LessThan(k, v) => write!(f, "{k}<{v}"),
+            }?;
+        }
+        Ok(())
     }
 }
 
@@ -103,38 +128,45 @@ fn split_top_level(raw: &str) -> Vec<&str> {
 }
 
 fn parse_label_term(term: &str) -> Result<LabelRequirement> {
-    if let Some(key) = term.strip_prefix('!') {
-        return Ok(LabelRequirement::DoesNotExist(key.trim().to_string()));
+    let key = |key: &str| -> Result<String> {
+        let key = key.trim();
+        ensure!(is_qualified_name(key).is_empty(), "invalid label selector key in `{term}`");
+        Ok(key.to_owned())
+    };
+    let value = |value: &str| -> Result<String> {
+        let value = value.trim();
+        ensure!(is_label_value(value).is_empty(), "invalid label selector value in `{term}`");
+        Ok(value.to_owned())
+    };
+    if let Some(label) = term.strip_prefix('!') {
+        return Ok(LabelRequirement::DoesNotExist(key(label)?));
     }
-    for (op, notin) in [(" notin ", true), (" in ", false)] {
-        if let Some(idx) = term.find(op) {
-            let key = term[..idx].trim().to_string();
-            let set = term[idx + op.len()..].trim();
-            let Some(inner) = set.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
-                bail!("invalid label selector term `{term}`: expected a (value, ...) set");
-            };
-            let values = inner
-                .split(',')
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .collect();
-            return Ok(if notin {
-                LabelRequirement::NotIn(key, values)
-            } else {
-                LabelRequirement::In(key, values)
-            });
-        }
+    if let Some((head, set)) = term.split_once('(') {
+        let mut head = head.split_whitespace();
+        let (Some(label), Some(op), None, Some(values)) = (head.next(), head.next(), head.next(), set.strip_suffix(')')) else {
+            bail!("invalid label selector term `{term}`: expected a (value, ...) set");
+        };
+        let label = key(label)?;
+        let values = values.split(',').map(value).collect::<Result<_>>()?;
+        return match op {
+            "in" => Ok(LabelRequirement::In(label, values)),
+            "notin" => Ok(LabelRequirement::NotIn(label, values)),
+            _ => bail!("invalid label selector operator in `{term}`"),
+        };
     }
     if let Some((k, v)) = term.split_once("!=") {
-        return Ok(LabelRequirement::NotEquals(k.trim().into(), v.trim().into()));
+        return Ok(LabelRequirement::NotEquals(key(k)?, value(v)?));
     }
-    if let Some((k, v)) = term.split_once("==") {
-        return Ok(LabelRequirement::Equals(k.trim().into(), v.trim().into()));
+    if let Some((k, v)) = term.split_once("==").or_else(|| term.split_once('=')) {
+        return Ok(LabelRequirement::Equals(key(k)?, value(v)?));
     }
-    if let Some((k, v)) = term.split_once('=') {
-        return Ok(LabelRequirement::Equals(k.trim().into(), v.trim().into()));
+    if let Some((k, v)) = term.split_once('>') {
+        return Ok(LabelRequirement::GreaterThan(key(k)?, value(v)?.parse()?));
     }
-    Ok(LabelRequirement::Exists(term.to_string()))
+    if let Some((k, v)) = term.split_once('<') {
+        return Ok(LabelRequirement::LessThan(key(k)?, value(v)?.parse()?));
+    }
+    Ok(LabelRequirement::Exists(key(term)?))
 }
 
 /// A parsed field selector: `path=value` / `path==value` / `path!=value` terms

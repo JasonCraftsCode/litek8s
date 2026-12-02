@@ -49,6 +49,16 @@ pub(crate) struct Attributes<'a> {
     pub user: Option<&'a super::rbac::UserInfo>,
 }
 
+impl Attributes<'_> {
+    fn request_kind(&self) -> Value {
+        if self.sub == Some("scale") {
+            json!({"group": "autoscaling", "version": "v1", "kind": "Scale"})
+        } else {
+            json!({"group": self.rt.group, "version": self.rt.version, "kind": self.rt.kind})
+        }
+    }
+}
+
 /// Whether any mutating or validating webhook is registered.
 pub(crate) fn webhooks_configured(api: &ApiState) -> bool {
     ["mutatingwebhookconfigurations", "validatingwebhookconfigurations"]
@@ -111,7 +121,7 @@ fn cel_env(a: &Attributes<'_>, obj: &Value) -> cel::Env {
             "operation": a.operation,
             "namespace": a.namespace,
             "name": a.name,
-            "kind": {"group": a.rt.group, "version": a.rt.version, "kind": a.rt.kind},
+            "kind": a.request_kind(),
             "resource": {"group": a.rt.group, "version": a.rt.version, "resource": a.rt.plural},
             "subResource": a.sub.unwrap_or_default(),
             "userInfo": user_info(a),
@@ -301,7 +311,7 @@ pub(crate) fn validating_policies(api: &ApiState, a: &Attributes<'_>, obj: &Valu
                 "operation": a.operation,
                 "namespace": a.namespace,
                 "name": a.name,
-                "kind": {"group": a.rt.group, "version": a.rt.version, "kind": a.rt.kind},
+                "kind": a.request_kind(),
                 "resource": {"group": a.rt.group, "version": a.rt.version, "resource": a.rt.plural},
                 "subResource": a.sub.unwrap_or_default(),
                 "userInfo": user_info(a),
@@ -399,7 +409,7 @@ pub(crate) fn validating_policies(api: &ApiState, a: &Attributes<'_>, obj: &Valu
 
 async fn call(api: &ApiState, hook: &Value, a: &Attributes<'_>, obj: &Value) -> Result<Value> {
     let uid = format!("{:032x}", rand_u128());
-    let gvk = json!({"group": a.rt.group, "version": a.rt.version, "kind": a.rt.kind});
+    let gvk = a.request_kind();
     let gvr = json!({"group": a.rt.group, "version": a.rt.version, "resource": a.rt.plural});
     let mut request = json!({
         "uid": uid,
