@@ -3441,6 +3441,11 @@ impl ApiState {
             new["metadata"]["generation"] = json!(bumped);
         }
         self.default_by_kind(rt, &mut new, Some(old))?;
+        if self.integrations().enable_csi && rt.group.is_empty() && rt.plural == "persistentvolumeclaims" {
+            super::controllers::csi::validate_resize(self, old, &new).map_err(|message| {
+                ApiError::new(StatusCode::FORBIDDEN, "Forbidden", format!("persistentvolumeclaims {url_name:?} is forbidden: {message}"))
+            })?;
+        }
         self.enforce_crd_schema(rt, &mut new, Some(old))?;
         let mut errs = super::validation::validate(&rt.group, &rt.kind, &new, Some(old));
         if !errs.is_empty() {

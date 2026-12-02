@@ -154,8 +154,7 @@ pub enum Message {
     SyncDone,
     /// A PersistentVolume on this node was deleted: free its storage.
     VolumeDelete { name: String },
-    /// A ConfigMap or Secret in a namespace with pods on this node changed:
-    /// volumes that project it are refreshed.
+    /// A projected object changed or a claim became ready for CSI node expansion.
     ObjectChanged { resource: String, namespace: String, name: String },
     /// A Service (with its Endpoints) changed; `service: None` is a delete.
     /// Sent for every Service: each node proxies all of them.

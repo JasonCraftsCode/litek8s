@@ -1,6 +1,7 @@
 //! Register CSI drivers and journal filesystem mounts before driver calls,
 //! so cleanup can repeat idempotent operations after a restart.
 
+pub(super) mod expansion;
 pub(super) mod server;
 mod wire;
 
@@ -37,6 +38,7 @@ struct Driver {
     client: GrpcClient,
     report: DriverReport,
     stage: bool,
+    expand: bool,
     single_node_modes: bool,
 }
 
@@ -166,18 +168,16 @@ impl NodeVolumes {
         );
         let caps: wire::Capabilities =
             rpc(&client, "/csi.v1.Node/NodeGetCapabilities", wire::Empty {}).await?;
-        let stage = caps
-            .capabilities
-            .iter()
-            .any(|c| c.rpc.as_ref().is_some_and(|rpc| rpc.kind == 1));
-        let single_node_modes = caps
-            .capabilities
-            .iter()
-            .any(|c| c.rpc.as_ref().is_some_and(|rpc| rpc.kind == 5));
+        let supports = |kind| {
+            caps.capabilities
+                .iter()
+                .any(|c| c.rpc.as_ref().is_some_and(|rpc| rpc.kind == kind))
+        };
         Ok(Driver {
             client,
-            stage,
-            single_node_modes,
+            stage: supports(1),
+            expand: supports(3),
+            single_node_modes: supports(5),
             report: DriverReport {
                 name: info.name.clone(),
                 node_id: node.id,
@@ -264,23 +264,7 @@ impl NodeVolumes {
         }
         self.save(&journal)?;
 
-        let modes = pv.pointer("/spec/accessModes").and_then(Value::as_array);
-        let mode = if inputs["readWriteOncePod"] == true {
-            if driver.single_node_modes { 6 } else { 1 }
-        } else if modes.is_some_and(|m| m.iter().any(|v| v == "ReadWriteMany")) {
-            5
-        } else if modes.is_some_and(|m| m.iter().any(|v| v == "ReadOnlyMany")) {
-            3
-        } else {
-            1
-        };
-        let capability = wire::VolumeCapability {
-            mount: Some(wire::Mount {
-                fs_type: s(pv, "/spec/csi/fsType").into(),
-                flags: strings(pv.pointer("/spec/mountOptions")),
-            }),
-            access: Some(wire::Capability { kind: mode }),
-        };
+        let capability = driver.volume_capability(pv, inputs["readWriteOncePod"] == true);
         let mut context = string_map(pv.pointer("/spec/csi/volumeAttributes"));
         let publish_context = string_map(inputs.pointer("/publishContext"));
         if driver.stage {
@@ -330,16 +314,10 @@ impl NodeVolumes {
             },
         )
         .await?;
-        if cfg!(target_os = "linux") {
-            let target = path_str(&target)?;
-            let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
-            ensure!(
-                mounts
-                    .lines()
-                    .any(|line| line.split_ascii_whitespace().nth(4) == Some(target)),
-                "CSI NodePublishVolume completed but its mount is not visible on the node"
-            );
-        }
+        ensure!(
+            mounted(&target)?,
+            "CSI NodePublishVolume completed but its mount is not visible on the node"
+        );
         Ok(target)
     }
 
@@ -470,6 +448,38 @@ impl NodeVolumes {
         .sync_all()?;
         Ok(())
     }
+}
+
+impl Driver {
+    fn volume_capability(&self, pv: &Value, exclusive: bool) -> wire::VolumeCapability {
+        let modes = pv.pointer("/spec/accessModes").and_then(Value::as_array);
+        let mode = if exclusive {
+            if self.single_node_modes { 6 } else { 1 }
+        } else if modes.is_some_and(|m| m.iter().any(|v| v == "ReadWriteMany")) {
+            5
+        } else if modes.is_some_and(|m| m.iter().any(|v| v == "ReadOnlyMany")) {
+            3
+        } else {
+            1
+        };
+        wire::VolumeCapability {
+            mount: Some(wire::Mount {
+                fs_type: s(pv, "/spec/csi/fsType").into(),
+                flags: strings(pv.pointer("/spec/mountOptions")),
+            }),
+            access: Some(wire::Capability { kind: mode }),
+        }
+    }
+}
+
+fn mounted(target: &Path) -> Result<bool> {
+    if !cfg!(target_os = "linux") {
+        return Ok(true);
+    }
+    let target = path_str(target)?;
+    Ok(std::fs::read_to_string("/proc/self/mountinfo")?
+        .lines()
+        .any(|line| line.split_ascii_whitespace().nth(4) == Some(target)))
 }
 
 pub(super) async fn run<R: PodRuntime>(agent: Arc<Agent<R>>) {

@@ -200,8 +200,8 @@ its backup through validation. To roll back the default, promote
 `--local-provisioner=enabled` to resume local provisioning. Keep the
 CSI driver and sidecars running for claims already on CSI.
 
-CSI filesystem PVs are the initial profile. Raw block, expansion,
-snapshots, ephemeral CSI and CSI `subPath` mounts are follow-up work.
+CSI filesystem PVs are the initial profile. Raw block, snapshots,
+ephemeral CSI and CSI `subPath` mounts are follow-up work.
 
 ### CSI ownership and restart gate
 
@@ -262,6 +262,64 @@ detach calls in both profiles.
 · [Kubernetes attach/detach reconciler v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/controller/volume/attachdetach/reconciler/reconciler.go)
 · [CSI external-attacher v4.8.0](https://github.com/kubernetes-csi/external-attacher/blob/v4.8.0/pkg/controller/csi_handler.go)
 · [Hostpath CSI controller v1.15.0](https://github.com/kubernetes-csi/csi-driver-host-path/blob/v1.15.0/pkg/hostpath/controllerserver.go)
+
+### CSI filesystem expansion
+
+Set `allowVolumeExpansion: true` on the CSI StorageClass and run the
+driver's standard `external-resizer` with permission to patch PVs and PVC
+status. Increase `spec.resources.requests.storage` on the bound PVC.
+The resizer owns `ControllerExpandVolume`, PV capacity and the handoff
+to node expansion. The agent calls `NodeExpandVolume` for a published,
+writable `ReadWriteOnce` or `ReadWriteOncePod` filesystem when the driver
+advertises it. The request includes the published path, the staging path
+when present, the PV capacity in bytes and the `nodeExpandSecretRef`
+credentials when configured. Controller-only drivers can complete the
+resize directly through the resizer.
+
+PVC status keeps the previous capacity until the node RPC succeeds. The
+agent then publishes the PV capacity on the claim and clears the storage
+resize state. It accepts the `NodeResizePending` and `NodeResizeInProgress`
+states and the legacy `FileSystemResizePending` condition. A transient
+RPC or status-write failure retries with bounded backoff. After a worker
+restart, the agent checks the pending state when it recovers the mount.
+Node resize with multi-node writers requires per-node completion tracking
+and is outside this profile.
+
+The handoff follows Kubernetes v1.33.13. Kubernetes tracks errors for
+in-use expansion per mounted volume and supports expansion across multiple
+nodes. The litek8s profile keeps transient errors eligible for retry and
+reconciles expansion after publish, including when it recovers an already
+running Pod. [Kubernetes CSI expander](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/volume/csi/expander.go) · [Kubernetes node-expansion state machine](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/volume/util/operationexecutor/node_expander.go) · [External resizer v1.13.2](https://github.com/kubernetes-csi/external-resizer/tree/v1.13.2)
+
+#### Mounted expansion and restart gate
+
+Use a fresh disposable Spec 12 cluster with CSI enabled on the bundled
+server and worker. The VM hook requires `BENCH_WORK` for the running
+cluster. The selected worker needs loop devices, `losetup`, `mkfs.ext4`
+and `resize2fs`. Build the fixture proxy with Go 1.23 or newer for the
+worker architecture, for example `arm64`.
+
+```sh
+proxy="$(mktemp -d)/csi-expansion-proxy"
+(cd bench/csi-expansion-proxy && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -o "$proxy" .)
+CSI_DRIVER_NODE=lk2 bench/csi-expansion-e2e.sh "$KUBECONFIG" bench/spec12-csi-hook.sh "$proxy"
+```
+
+Run the same command with `--reference` appended on a separate stock
+Kubernetes v1.33.13 Spec 12 cluster; it validates the server version and
+restarts that worker's kubelet. The gate uses the pinned hostpath driver
+v1.15.0, the existing provisioner and attacher, and the standard resizer
+v1.13.2. Hostpath's test implementation validates the node expansion
+request but keeps its volumes as directories. The fixture proxy forwards
+the CSI calls and grows the loop-backed ext4 filesystem under the driver
+data directory after hostpath accepts `NodeExpandVolume`. [Hostpath node implementation](https://github.com/kubernetes-csi/csi-driver-host-path/blob/v1.15.0/pkg/hostpath/nodeserver.go)
+
+The test writes continuously through the original mounted Pod. It verifies
+the StorageClass opt-in, the PV growing before PVC status advances, a
+transient node failure, and an interrupted retry while stopping the
+worker agent. It checks that a retry after restart grows the filesystem,
+updates PVC capacity to `128Mi`, clears the pending status and preserves
+the writer's container identity and data checksum.
 
 ## Workload controllers
 

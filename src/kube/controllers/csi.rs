@@ -310,15 +310,61 @@ pub(crate) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
     set_annotation(&mut bound, "pv.kubernetes.io/bound-by-controller", "yes");
     bound = update_if_changed(api, "persistentvolumeclaims", claim, bound)?;
     bound = protect(api, "persistentvolumeclaims", bound, CLAIM_PROTECTION, true)?;
-    util::write_status(
-        api,
-        "",
-        "persistentvolumeclaims",
-        &bound,
-        json!({
-            "phase": "Bound", "accessModes": pv["spec"]["accessModes"], "capacity": pv["spec"]["capacity"],
-        }),
-    )
+    let mut status = bound.get("status").cloned().unwrap_or_else(|| json!({}));
+    if status["phase"] != "Bound" {
+        status["capacity"] = pv["spec"]["capacity"].clone();
+    }
+    status["phase"] = json!("Bound");
+    status["accessModes"] = pv["spec"]["accessModes"].clone();
+    util::write_status(api, "", "persistentvolumeclaims", &bound, status)
+}
+
+/// Enforce the StorageClass opt-in before the external resizer sees a larger
+/// CSI claim request. A failed request can be reduced above the live size.
+pub(crate) fn validate_resize(
+    api: &ApiState,
+    old: &Value,
+    new: &Value,
+) -> Result<(), &'static str> {
+    let request = |claim: &Value| {
+        claim
+            .pointer("/spec/resources/requests/storage")
+            .and_then(quantity::milli_of)
+    };
+    let old_size = request(old);
+    let new_size = request(new);
+    if old_size == new_size {
+        return Ok(());
+    }
+    let old_class = class(api, old);
+    let volume = api.get_object("", "persistentvolumes", "", s(old, "/spec/volumeName"));
+    let is_csi = volume.as_ref().map_or_else(
+        || old_class.as_ref().is_some_and(external_class),
+        |pv| !driver(pv).is_empty(),
+    );
+    if !is_csi {
+        return Ok(());
+    }
+    let Some(new_size) = new_size.filter(|size| *size > 0) else {
+        return Err("CSI claims require a positive storage request");
+    };
+    if Some(new_size) > old_size {
+        if s(old, "/status/phase") != "Bound" {
+            return Err("only bound CSI claims can be expanded");
+        }
+        if s(old, "/spec/storageClassName") != s(new, "/spec/storageClassName")
+            || !old_class.is_some_and(|class| class["allowVolumeExpansion"] == true)
+        {
+            return Err("the StorageClass must allow volume expansion");
+        }
+    } else if old
+        .pointer("/status/capacity/storage")
+        .and_then(quantity::milli_of)
+        .is_some_and(|size| new_size <= size)
+    {
+        return Err("the storage request must be greater than the current capacity");
+    }
+    Ok(())
 }
 
 fn update_if_changed(
@@ -661,6 +707,34 @@ mod tests {
             }),
         )?;
         Ok((claim, pv))
+    }
+
+    #[test]
+    fn csi_expand_requires_bound_claim_and_storage_class_opt_in() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let mut class = api.create_object(
+            GROUP,
+            "storageclasses",
+            None,
+            json!({
+                "metadata": {"name": "external"}, "provisioner": "test.csi",
+            }),
+        )?;
+        let (mut claim, _) = claim_and_volume(&api, "ReadWriteOnce")?;
+        claim["spec"]["storageClassName"] = json!("external");
+        let mut new = claim.clone();
+        new["spec"]["resources"]["requests"]["storage"] = json!("2Gi");
+        assert!(validate_resize(&api, &claim, &new).is_err());
+        claim["status"] = json!({"phase": "Bound", "capacity": {"storage": "1Gi"}});
+        assert!(validate_resize(&api, &claim, &new).is_err());
+        class["allowVolumeExpansion"] = json!(true);
+        api.update_object(GROUP, "storageclasses", class)?;
+        assert!(validate_resize(&api, &claim, &new).is_ok());
+        new["status"] = claim["status"].clone();
+        assert!(validate_resize(&api, &new, &claim).is_err());
+        claim["spec"]["resources"]["requests"]["storage"] = json!("1536Mi");
+        assert!(validate_resize(&api, &new, &claim).is_ok());
+        Ok(())
     }
 
     #[test]

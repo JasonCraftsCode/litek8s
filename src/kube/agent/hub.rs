@@ -254,7 +254,8 @@ impl AgentHub {
             .await;
         let policies = features.iter().any(|f| f == netpol::FEATURE);
         let guards = features.iter().any(|f| f == netpol::GUARD_FEATURE);
-        let feed_task = tokio::spawn(feed_pods(api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards)));
+        let csi = api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE);
+        let feed_task = tokio::spawn(feed_pods(api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), csi));
 
         let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
         // This connection's metric series ids → the store's.
@@ -650,7 +651,7 @@ impl PolicyFeed {
 /// Push the node's pods: a full sync, then every relevant change.
 /// `policies`: the agent enforces NetworkPolicies, send their rules (with
 /// the guards of untrusted pods when `Some(true)`).
-async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, policies: Option<bool>) {
+async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, policies: Option<bool>, csi: bool) {
     let mut sent: HashMap<String, Value> = HashMap::new();
     let track_services = api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
     let mut service_names = HashSet::new();
@@ -792,7 +793,11 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                     peers = now;
                     Message::Peers { peers: peers.0.clone(), relay: peers.1 }
                 }
-                ("", resource @ ("configmaps" | "secrets")) if event.event != EventType::Deleted => {
+                ("", resource @ ("configmaps" | "secrets" | "persistentvolumeclaims"))
+                    if event.event != EventType::Deleted
+                        && (resource != "persistentvolumeclaims"
+                            || (csi && super::csi::expansion::node_pending(&event.object))) =>
+                {
                     let ns = &event.key.namespace;
                     if !namespaces.get(ns).is_some_and(|n| *n > 0) {
                         continue;
@@ -911,6 +916,7 @@ async fn handle_message(
 fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &str) -> Option<Value> {
     match resource {
         "csi-volume-context" if api.integrations().enable_csi => super::csi::server::volume_context(api, node, namespace, name),
+        super::csi::expansion::RESOURCE if api.integrations().enable_csi => super::csi::expansion::handle(api, node, namespace, name),
         // `name`: a `clusterTrustBundle` projection (JSON).
         "clustertrustbundles" => Some(trust_bundles(api, &serde_json::from_str(name).ok()?)),
         "podcertificaterequests" => {
@@ -1222,7 +1228,7 @@ mod tests {
         let old_pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
         let uid = util::uid(&old_pod);
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(frame) = rx.recv().await {
                 if matches!(frame, Frame::Control(Message::SyncDone)) {

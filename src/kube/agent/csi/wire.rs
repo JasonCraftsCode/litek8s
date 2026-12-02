@@ -117,6 +117,34 @@ pub(super) struct Publish {
     pub context: Strings,
 }
 
+#[derive(Clone, prost::Message)]
+pub(super) struct Expand {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub path: String,
+    #[prost(message, optional, tag = "3")]
+    pub capacity: Option<CapacityRange>,
+    #[prost(string, tag = "4")]
+    pub staging: String,
+    #[prost(message, optional, tag = "5")]
+    pub capability: Option<VolumeCapability>,
+    #[prost(btree_map = "string, string", tag = "6")]
+    pub secrets: Strings,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct CapacityRange {
+    #[prost(int64, tag = "1")]
+    pub required_bytes: i64,
+}
+
+#[derive(Clone, prost::Message)]
+pub(super) struct Expanded {
+    #[prost(int64, tag = "1")]
+    pub capacity_bytes: i64,
+}
+
 // NodeUnpublishVolume and NodeUnstageVolume have the same wire fields.
 #[derive(Clone, prost::Message)]
 pub(super) struct Unmount {

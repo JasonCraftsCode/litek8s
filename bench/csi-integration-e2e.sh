@@ -23,11 +23,27 @@ if [[ -n ${CSI_DRIVER_NODE:-} ]]; then
 fi
 lifecycle_arg=
 if [[ -n "$mode" ]]; then lifecycle_arg=', "--check-volume-lifecycle=true"'; fi
+driver_endpoint=/csi/csi.sock
+driver_data=/var/lib/litek8s-spec11-csi-data
+resizer=
+sidecars=(external-provisioner:v5.2.0 external-attacher:v4.8.0)
+if [[ ${CSI_EXPANSION_FIXTURE:-0} == 1 ]]; then
+    [[ -n "$mode" && -n ${CSI_DRIVER_NODE:-} ]]
+    driver_endpoint=/csi/hostpath.sock
+    driver_data=/var/lib/litek8s-spec12-csi-expansion/data
+    sidecars+=(external-resizer:v1.13.2)
+    resizer='  - name: resizer
+    image: registry.k8s.io/sig-storage/csi-resizer:v1.13.2
+    args: ["--csi-address=/csi/csi.sock"]
+    securityContext: {privileged: true}
+    volumeMounts:
+    - {name: socket, mountPath: /csi}'
+fi
 k create namespace "$NS" --dry-run=client -o yaml | k apply -f -
 
 # Use the controller sidecars' published permissions and bind both roles
 # to the fixture's single ServiceAccount.
-for repo in external-provisioner:v5.2.0 external-attacher:v4.8.0; do
+for repo in "${sidecars[@]}"; do
     curl -fsSL "https://raw.githubusercontent.com/kubernetes-csi/${repo%:*}/${repo#*:}/deploy/kubernetes/rbac.yaml" \
         | k create --dry-run=client -f - -o json \
         | jq -s '{apiVersion: "v1", kind: "List", items: map(select(.kind == "ClusterRole"))}' \
@@ -36,6 +52,9 @@ done
 ns create serviceaccount csi --dry-run=client -o yaml | k apply -f -
 k create clusterrolebinding spec11-csi-provisioner --clusterrole=external-provisioner-runner --serviceaccount="$NS:csi" --dry-run=client -o yaml | k apply -f -
 k create clusterrolebinding spec11-csi-attacher --clusterrole=external-attacher-runner --serviceaccount="$NS:csi" --dry-run=client -o yaml | k apply -f -
+if [[ -n "$resizer" ]]; then
+    k create clusterrolebinding spec12-csi-resizer --clusterrole=external-resizer-runner --serviceaccount="$NS:csi" --dry-run=client -o yaml | k apply -f -
+fi
 
 ns apply -f - <<YAML
 apiVersion: storage.k8s.io/v1
@@ -55,7 +74,7 @@ spec:
   containers:
   - name: hostpath
     image: registry.k8s.io/sig-storage/hostpathplugin:v1.15.0
-    args: ["--drivername=$DRIVER", "--endpoint=unix:///csi/csi.sock", "--nodeid=\$(NODE_NAME)", "--enable-attach=true"$lifecycle_arg]
+    args: ["--drivername=$DRIVER", "--endpoint=unix://$driver_endpoint", "--nodeid=\$(NODE_NAME)", "--enable-attach=true"$lifecycle_arg]
     env:
     - name: NODE_NAME
       valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
@@ -85,6 +104,7 @@ spec:
     securityContext: {privileged: true}
     volumeMounts:
     - {name: socket, mountPath: /csi}
+$resizer
   volumes:
   - name: socket
     hostPath: {path: /var/lib/kubelet/plugins/$DRIVER, type: DirectoryOrCreate}
@@ -95,7 +115,7 @@ spec:
   - name: registration
     hostPath: {path: /var/lib/kubelet/plugins_registry, type: DirectoryOrCreate}
   - name: data
-    hostPath: {path: /var/lib/litek8s-spec11-csi-data, type: DirectoryOrCreate}
+    hostPath: {path: $driver_data, type: DirectoryOrCreate}
   - name: dev
     hostPath: {path: /dev, type: Directory}
 YAML
