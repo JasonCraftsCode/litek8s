@@ -15,12 +15,14 @@ use crate::integrations::Scheduler;
 use crate::kube::{defaults::DEFAULT_SCHEDULER, quantity};
 use crate::kube::server::{ApiError, ApiState};
 
+pub(super) const UNSCHEDULABLE_TAINT: &str = "node.kubernetes.io/unschedulable";
+
 pub(crate) enum Outcome {
     Done,
     Unschedulable,
 }
 
-pub(super) fn owns(api: &ApiState, pod_spec: &Value) -> bool {
+fn owns(api: &ApiState, pod_spec: &Value) -> bool {
     api.integrations().scheduler == Scheduler::Builtin
         && matches!(s(pod_spec, "/schedulerName"), "" | DEFAULT_SCHEDULER)
 }
@@ -217,7 +219,10 @@ fn fits(spec: &Value, node: &Value, daemon: bool, effects: &[&str]) -> Result<()
         if !util::condition_true(node, "Ready") {
             return Err("node is not ready".into());
         }
-        if node.pointer("/spec/unschedulable").and_then(Value::as_bool) == Some(true) {
+        // A cordon has the effect of this taint even if it is absent from the Node.
+        if node.pointer("/spec/unschedulable").and_then(Value::as_bool) == Some(true)
+            && !tolerates(spec, &json!({"key": UNSCHEDULABLE_TAINT, "effect": "NoSchedule"}))
+        {
             return Err("node is unschedulable".into());
         }
     }
@@ -804,6 +809,10 @@ mod tests {
         assert_eq!(node_fits_constraints(&json!({"nodeSelector": {"disk": "hdd"}}), &n, false).unwrap_err(), "node didn't match Pod's node affinity/selector");
         n["spec"] = json!({"unschedulable": true});
         assert_eq!(node_fits_constraints(&json!({}), &n, false).unwrap_err(), "node is unschedulable");
+        let tolerates_cordon = json!({"tolerations": [{"key": UNSCHEDULABLE_TAINT, "operator": "Exists", "effect": "NoSchedule"}]});
+        assert!(node_fits_constraints(&tolerates_cordon, &n, false).is_ok());
+        let wrong_effect = json!({"tolerations": [{"key": UNSCHEDULABLE_TAINT, "operator": "Exists", "effect": "NoExecute"}]});
+        assert_eq!(node_fits_constraints(&wrong_effect, &n, false).unwrap_err(), "node is unschedulable");
         assert!(node_fits_constraints(&json!({}), &n, true).is_ok());
         n["status"]["conditions"] = json!([{"type": "Ready", "status": "False"}]);
         assert_eq!(node_fits_constraints(&json!({}), &n, false).unwrap_err(), "node is not ready");
