@@ -19,6 +19,7 @@ CPU_TICKS = os.sysconf("SC_CLK_TCK")
 ZONE = "topology.kubernetes.io/zone"
 PODS = "/api/v1/namespaces/default/pods"
 PROBES = PODS + "?labelSelector=bench%3Dprobe"
+WATCH_TIMEOUT = 240
 CONTAINER = {"name": "pause", "image": "registry.k8s.io/pause:3.10",
              "resources": {"requests": {"cpu": "10m", "memory": "8Mi"}}}
 
@@ -110,9 +111,9 @@ def measure(client, port, pid, workload, probes, parallelism):
             peak[0] = max(peak[0], pss_kib(proc))
 
     def watch():
-        watcher = HTTPConnection("127.0.0.1", port, timeout=100)
+        watcher = HTTPConnection("127.0.0.1", port, timeout=WATCH_TIMEOUT + 10)
         try:
-            watcher.request("GET", f"{PROBES}&watch=true&resourceVersion={rv}&timeoutSeconds=90")
+            watcher.request("GET", f"{PROBES}&watch=true&resourceVersion={rv}&timeoutSeconds={WATCH_TIMEOUT}")
             response = watcher.getresponse()
             if response.status != 200:
                 raise RuntimeError(f"watch failed with HTTP {response.status}: {response.read()!r}")
