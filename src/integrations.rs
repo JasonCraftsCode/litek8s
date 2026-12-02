@@ -38,6 +38,28 @@ pub enum LoadBalancerOwner {
     External,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum CloudProvider {
+    #[default]
+    None,
+    External,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum PodRoutesOwner {
+    #[default]
+    Bundled,
+    External,
+}
+
+impl PodRoutesOwner {
+    pub(crate) fn is_bundled(&self) -> bool {
+        *self == Self::Bundled
+    }
+}
+
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServerIntegrations {
@@ -68,6 +90,12 @@ pub struct ServerIntegrations {
     /// Controller for LoadBalancer Services without a loadBalancerClass.
     #[arg(long, value_enum, default_value = "bundled")]
     pub loadbalancer_owner: LoadBalancerOwner,
+    /// Node initialization and metadata from an external cloud controller manager.
+    #[arg(long, value_enum, default_value = "none")]
+    pub cloud_provider: CloudProvider,
+    /// Owner of cross-node Pod routes. External disables the WireGuard overlay.
+    #[arg(long, value_enum, default_value = "bundled")]
+    pub pod_routes_owner: PodRoutesOwner,
     /// Allow Deployments to opt into rollout policies.
     #[arg(long)]
     pub enable_rollout_policy: bool,

@@ -781,7 +781,7 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
                 node_ip,
                 advertise_address,
                 crun: crun(runtime),
-                wireguard: !no_wireguard && node_integrations.pod_network == PodNetworkMode::Builtin,
+                wireguard: !no_wireguard && integrations.pod_routes_owner.is_bundled() && node_integrations.pod_network == PodNetworkMode::Builtin,
                 node_runtime: (!no_node).then_some((runtime, node_integrations)),
                 join: None,
             }
@@ -1062,6 +1062,7 @@ pub async fn run() -> Result<()> {
             let network = crate::kube::agent::NodeNetwork {
                 pod_cidr: joined.pod_cidr,
                 cluster_cidr: joined.cluster_cidr,
+                pod_routes_owner: joined.pod_routes_owner,
                 node_ip: node_ip.map(|ip| ip.to_string()).unwrap_or_else(crate::kube::agent::local_ip),
                 wireguard_port: (!no_wireguard && node_integrations.pod_network == crate::kube::agent::PodNetworkMode::Builtin).then_some(wireguard_port),
                 external_ip: node_external_ip.map(|ip| ip.to_string()),

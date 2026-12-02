@@ -505,6 +505,45 @@ async fn patch_service(addr: &str, name: &str, subresource: &str, patch: Value) 
 }
 
 #[tokio::test]
+async fn ccm_finalizes_a_load_balancer_through_service_status() -> Result<()> {
+    const SERVICES: &str = "/api/v1/namespaces/default/services";
+    const FINALIZER: &str = "service.kubernetes.io/load-balancer-cleanup";
+    let addr = start().await?;
+    let (code, service) = post(&addr, SERVICES, json!({
+        "metadata": {"name": "front"},
+        "spec": {"type": "LoadBalancer", "ports": [{"port": 80}]},
+    })).await?;
+    assert_eq!(code, 201, "{service}");
+    let patch = |body: Value| {
+        let addr = &addr;
+        async move {
+            call(addr, "PATCH", "/api/v1/namespaces/default/services/front/status",
+                "application/strategic-merge-patch+json", &body.to_string()).await
+        }
+    };
+    let (code, protected) = patch(json!({
+        "metadata": {"finalizers": [FINALIZER]}, "spec": {"type": "ClusterIP"},
+    })).await?;
+    assert_eq!(code, 200, "{protected}");
+    assert_eq!(protected["spec"], service["spec"]);
+    assert_eq!(protected["metadata"]["finalizers"], json!([FINALIZER]));
+
+    let path = format!("{SERVICES}/front");
+    let (code, marked) = call(&addr, "DELETE", &path, "application/json", "").await?;
+    assert_eq!(code, 200, "{marked}");
+    let (code, held) = get(&addr, &path).await?;
+    assert_eq!(code, 200, "{held}");
+    assert!(held["metadata"]["deletionTimestamp"].is_string());
+    let (code, denied) = patch(json!({"metadata": {"finalizers": ["example.net/too-late"]}})).await?;
+    assert_eq!(code, 422, "{denied}");
+    let (code, finalized) = patch(json!({"metadata": {"$deleteFromPrimitiveList/finalizers": [FINALIZER]}})).await?;
+    assert_eq!(code, 200, "{finalized}");
+    assert_eq!(finalized["metadata"]["finalizers"], json!([]));
+    assert_eq!(get(&addr, &path).await?.0, 404);
+    Ok(())
+}
+
+#[tokio::test]
 async fn load_balancer_class_follows_service_type_transitions() -> Result<()> {
     let addr = start().await?;
     let base = "/api/v1/namespaces/default/services";

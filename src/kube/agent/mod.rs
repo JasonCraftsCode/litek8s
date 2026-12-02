@@ -1321,6 +1321,7 @@ pub struct NodeNetwork {
     /// This node's block of the cluster CIDR (from joining).
     pub pod_cidr: String,
     pub cluster_cidr: String,
+    pub pod_routes_owner: crate::integrations::PodRoutesOwner,
     /// The node's address (`InternalIP`, the WireGuard endpoint).
     pub node_ip: String,
     /// UDP port of the WireGuard overlay; `None` runs without one.
@@ -1400,7 +1401,17 @@ pub async fn node_agent_with_integrations(
     }
     // Only crun puts pods on a routed bridge the overlay can carry; Docker
     // pods stay on the node (single-node development, macOS).
-    let wireguard = network.wireguard_port.filter(|_| use_crun && options.pod_network == PodNetworkMode::Builtin);
+    let wireguard = network.wireguard_port.filter(|_| {
+        network.pod_routes_owner.is_bundled() && use_crun && options.pod_network == PodNetworkMode::Builtin
+    });
+    #[cfg(target_os = "linux")]
+    if !network.pod_routes_owner.is_bundled() {
+        anyhow::ensure!(
+            !std::path::Path::new("/sys/class/net").join(overlay::IFACE).exists(),
+            "external Pod routes require removing the existing {} interface before starting the agent",
+            overlay::IFACE
+        );
+    }
     let rt = if choice == RuntimeChoice::Cri {
         let endpoint = cri_socket_path(options.cri_endpoint.as_deref().context("CRI endpoint is required")?)?;
         let streaming = options.cri_stream_address.unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 10010)));
@@ -1469,6 +1480,7 @@ pub async fn node_agent_with_integrations(
         service_cidr: crate::kube::join::SERVICE_CIDR.into(),
         servers: Vec::new(),
         network_profile: (profile != DEFAULT_NETWORK_PROFILE).then_some(profile),
+        pod_routes_owner: network.pod_routes_owner,
     };
     let _ = std::fs::write(root_dir.join("join.json"), serde_json::to_vec(&saved)?);
     if !profile_path.exists() {

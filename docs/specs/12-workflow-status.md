@@ -36,7 +36,7 @@ Pieces 2–7 use separate worktrees and share the existing Cargo target. The com
 | 9 | CSI subPath | Queued | 6 |
 | 10 | CSI expansion | Queued | 6 |
 | 11 | Service LoadBalancer ownership | Queued | |
-| 12 | External cloud controller manager and one provider profile | Queued | 11, and 8 if required by the provider |
+| 12 | External cloud controller manager and one provider profile | Candidate based on `c7b7fcb5398daf674e86fad18e55f5d0802703eb`. Native mock node lifecycle and both v1.33.13 API comparisons pass. The fixed baseline and the dependency-only control reproduce both API gaps. Hetzner Cloud CCM v1.37.0 is pinned. Live provider verification and paired performance measurements remain. [Operator guide](../cloud-controller-manager.md) | 11 |
 | 13 | API audit logging | Queued | |
 | 14a | API object encryption for WAL | Queued | |
 | 14b | API object encryption for Raft | Queued | 14a |

@@ -24,11 +24,12 @@ use tokio::sync::mpsc;
 
 use super::netpol::{self, PodRules};
 use super::overlay::{ANNOTATION_ENDPOINT, ANNOTATION_PUBLIC_KEY, NodePeer};
-use super::relay::{self, MeshNode, Route};
 use super::protocol::{Frame, Message, read_frame, write_frame};
+use super::relay::{self, MeshNode, Route};
+use crate::integrations::CloudProvider;
 use crate::kube::certificates;
 use crate::kube::controllers::util;
-use crate::kube::server::ApiState;
+use crate::kube::server::{ApiError, ApiState};
 use crate::kube::store::EventType;
 
 /// What a relayed stream delivers to the API handler.
@@ -202,6 +203,11 @@ impl AgentHub {
         if network_profile != expected {
             bail!("agent Pod network profile {network_profile} does not match cluster profile {expected}");
         }
+        let bundled_routes = api.integrations().pod_routes_owner.is_bundled();
+        let overlay_feature = features.iter().any(|f| f == super::OVERLAY_STATUS_FEATURE);
+        if !bundled_routes && (overlay_feature || node["metadata"]["annotations"].get(ANNOTATION_PUBLIC_KEY).is_some()) {
+            bail!("node {node_name} has WireGuard enabled but the cluster uses external Pod routes; rejoin without WireGuard");
+        }
         if api.integrations().loadbalancer_owner == crate::integrations::LoadBalancerOwner::External
             && !features.iter().any(|f| f == super::protocol::LOAD_BALANCER_OWNER_FEATURE)
         {
@@ -251,7 +257,7 @@ impl AgentHub {
                 cluster_dns: dns_ip.is_some(),
                 cluster_dns_ip: dns_ip.filter(|ip| !ip.is_unspecified() && !ip.is_loopback()),
                 obs: api.obs.get().filter(|_| features.iter().any(|f| f == "metrics")).map(|o| o.settings()),
-                overlay_status: features.iter().any(|f| f == super::OVERLAY_STATUS_FEATURE),
+                overlay_status: bundled_routes && overlay_feature,
                 network_policy: features.iter().any(|f| f == netpol::FEATURE),
                 pod_events: features.iter().any(|f| f == super::protocol::POD_EVENTS_FEATURE),
                 csi_enabled: api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE),
@@ -294,7 +300,11 @@ impl AgentHub {
                             obs.ingest_node(&node_name, ts, series, values, &mut metric_ids);
                         }
                     }
-                    Frame::Control(Message::OverlayStatus { peers }) => overlay_report(&api, &node_name, &peers),
+                    Frame::Control(Message::OverlayStatus { peers }) => {
+                        if bundled_routes {
+                            overlay_report(&api, &node_name, &peers);
+                        }
+                    }
                     Frame::Control(Message::PodEvent { namespace, name, uid, event_type, reason, message }) => {
                         // Only for a pod this node runs, and the same instance.
                         if let Some(pod) = api.get_object("", "pods", &namespace, &name).filter(|p| util::uid(p) == uid && util::s(p, "/spec/nodeName") == node_name) {
@@ -334,12 +344,30 @@ impl AgentHub {
     }
 }
 
-/// Create or refresh the Node object an agent describes, keeping labels,
-/// taints and other fields users set on it.
-fn register_node(api: &ApiState, node: &Value) -> Result<()> {
+/// Create or refresh the Node an agent describes. Retry against the latest
+/// object if a controller writes between the read and either update.
+fn register_node(api: &ApiState, node: &Value) -> Result<(), ApiError> {
     let name = util::name(node);
-    let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
-    let current = match api.get_object("", "nodes", "", &name) {
+    let external_cloud = api.integrations().cloud_provider == CloudProvider::External;
+    let mut node = node.clone();
+    if external_cloud && let Some(labels) = node.pointer_mut("/metadata/labels").and_then(Value::as_object_mut) {
+        labels.retain(|key, _| {
+            !matches!(key.as_str(), "node.kubernetes.io/instance-type" | "beta.kubernetes.io/instance-type")
+                && !key.starts_with("topology.kubernetes.io/")
+                && !key.starts_with("failure-domain.beta.kubernetes.io/")
+        });
+    }
+    let mut retries = 7;
+    loop {
+        match refresh_node(api, &name, &node, external_cloud) {
+            Err(e) if retries > 0 && (e.is_conflict() || e.is_already_exists() || e.is_not_found()) => retries -= 1,
+            result => return result,
+        }
+    }
+}
+
+fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool) -> Result<(), ApiError> {
+    let current = match api.get_object("", "nodes", "", name) {
         Some(existing) => {
             let mut updated = existing.clone();
             for field in ["labels", "annotations"] {
@@ -348,28 +376,59 @@ fn register_node(api: &ApiState, node: &Value) -> Result<()> {
                         updated["metadata"][field] = json!({});
                     }
                     for (k, v) in values {
-                        updated["metadata"][field][k] = v.clone();
+                        let agent_annotation = field == "annotations" && k.starts_with("litek8s.dev/");
+                        if !external_cloud || agent_annotation || updated["metadata"][field].get(k).is_none() {
+                            updated["metadata"][field][k] = v.clone();
+                        }
                     }
                 }
             }
-            // A node's pod CIDR is the one it joined with.
-            if util::s(&updated, "/spec/podCIDR").is_empty() {
-                if let Some(cidr) = node.pointer("/spec/podCIDR") {
-                    updated["spec"]["podCIDR"] = cidr.clone();
-                    updated["spec"]["podCIDRs"] = json!([cidr]);
+            if !api.integrations().pod_routes_owner.is_bundled()
+                && let Some(annotations) = updated.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut)
+            {
+                for key in [ANNOTATION_PUBLIC_KEY, ANNOTATION_ENDPOINT, relay::ANNOTATION_PEERS, relay::ANNOTATION_ROUTES] {
+                    annotations.remove(key);
                 }
             }
+            // A node's pod CIDR is the one it joined with.
+            if util::s(&updated, "/spec/podCIDR").is_empty() && let Some(cidr) = node.pointer("/spec/podCIDR") {
+                updated["spec"]["podCIDR"] = cidr.clone();
+                updated["spec"]["podCIDRs"] = json!([cidr]);
+            }
             if updated != existing {
-                api.update_object("", "nodes", updated).map_err(|e| anyhow::anyhow!("{e}"))?
+                api.update_object("", "nodes", updated)?
             } else {
                 existing
             }
         }
-        None => api
-            .create_object("", "nodes", None, node.clone())
-            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        None => crate::kube::join::create_agent_node(api, node.clone())?,
     };
-    util::write_status(api, "", "nodes", &current, status).map_err(|e| anyhow::anyhow!("{e}"))
+    let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
+    util::write_status(api, "", "nodes", &current, node_status(api, &current, status))
+}
+
+fn node_status(api: &ApiState, current: &Value, mut announced: Value) -> Value {
+    let external_cloud = api.integrations().cloud_provider == CloudProvider::External;
+    if !external_cloud && api.integrations().pod_routes_owner.is_bundled() {
+        return announced;
+    }
+    let Some(fields) = announced.as_object_mut() else { return current["status"].clone() };
+    if external_cloud && current["status"]["addresses"].as_array().is_some_and(|addresses| !addresses.is_empty()) {
+        fields.insert("addresses".into(), current["status"]["addresses"].clone());
+    }
+    if let Some(previous) = current["status"].as_object() {
+        for (field, value) in previous {
+            fields.entry(field).or_insert_with(|| value.clone());
+        }
+    }
+    if let (Some(conditions), Some(previous)) = (fields.get_mut("conditions").and_then(Value::as_array_mut), current["status"]["conditions"].as_array()) {
+        for condition in previous {
+            if !conditions.iter().any(|new| new["type"] == condition["type"]) {
+                conditions.push(condition.clone());
+            }
+        }
+    }
+    announced
 }
 
 fn micro_time() -> String {
@@ -432,7 +491,7 @@ fn ensure_ready(api: &ApiState, node: &str, announced: &Value) -> bool {
         c["lastHeartbeatTime"] = json!(now);
         c["lastTransitionTime"] = json!(now);
     }
-    util::write_status(api, "", "nodes", &current, status).is_ok()
+    util::write_status(api, "", "nodes", &current, node_status(api, &current, status)).is_ok()
 }
 
 fn mark_runtime_unready(api: &ApiState, node: &str) {
@@ -461,6 +520,9 @@ fn set_runtime_unready(status: &mut Value) -> bool {
 /// endpoints, CIDR, and the relay to go through when there is no direct
 /// path), and whether `node` relays for others.
 fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
+    if !api.integrations().pod_routes_owner.is_bundled() {
+        return (Vec::new(), false);
+    }
     let (nodes, _) = api.store().list("", "nodes", None);
     let members: Vec<&Value> = nodes.iter().filter(|n| !util::s(n, "/spec/podCIDR").is_empty()).collect();
     let mesh: Vec<MeshNode> = members.iter().filter_map(|n| MeshNode::from_node(n)).collect();

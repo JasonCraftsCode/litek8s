@@ -301,10 +301,25 @@ pub(crate) fn allocate_pod_cidr(api: &ApiState, node: &str, requested: Option<&s
                 "metadata": {"name": node, "labels": {"kubernetes.io/hostname": node}},
                 "spec": {"podCIDR": cidr, "podCIDRs": [cidr]},
             });
-            api.create_object("", "nodes", None, obj)?;
+            create_agent_node(api, obj)?;
         }
     }
     Ok(cidr)
+}
+
+/// Apply the external cloud bootstrap taint only on the first registration.
+pub(crate) fn create_agent_node(api: &ApiState, mut node: Value) -> Result<Value, ApiError> {
+    if api.integrations().cloud_provider == crate::integrations::CloudProvider::External {
+        const KEY: &str = "node.cloudprovider.kubernetes.io/uninitialized";
+        if !node["spec"]["taints"].is_array() {
+            node["spec"]["taints"] = json!([]);
+        }
+        let taints = node["spec"]["taints"].as_array_mut().unwrap();
+        if !taints.iter().any(|taint| taint["key"] == KEY && taint["effect"] == "NoSchedule") {
+            taints.push(json!({"key": KEY, "value": "true", "effect": "NoSchedule"}));
+        }
+    }
+    api.create_object("", "nodes", None, node)
 }
 
 /// Label the API server's own node as the control plane (as k3s does), so
@@ -344,6 +359,8 @@ pub struct JoinResponse {
     /// Omitted by agents and servers using the original built-in profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::integrations::PodRoutesOwner::is_bundled")]
+    pub pod_routes_owner: crate::integrations::PodRoutesOwner,
 }
 
 /// Header of the agent connection's answer listing the API servers.
@@ -381,6 +398,7 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
         service_cidr: SERVICE_CIDR.into(),
         servers: server_list(api),
         network_profile: (network_profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(network_profile),
+        pod_routes_owner: api.integrations().pod_routes_owner,
     };
     Ok(serde_json::to_value(response).unwrap_or_default())
 }

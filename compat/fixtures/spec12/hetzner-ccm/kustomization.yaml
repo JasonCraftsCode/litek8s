@@ -1,0 +1,17 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ccm.yaml
+images:
+- name: docker.io/hetznercloud/hcloud-cloud-controller-manager
+  newTag: v1.37.0
+  digest: sha256:c139e7220dbcda3f451ce16c27da7747914eddc257568963528b2aeb1e1d478e
+patches:
+- target:
+    kind: Deployment
+    name: hcloud-cloud-controller-manager
+    namespace: kube-system
+  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --configure-cloud-routes=false

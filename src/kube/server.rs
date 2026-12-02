@@ -728,6 +728,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         let network = super::agent::NodeNetwork {
             pod_cidr,
             cluster_cidr: state.network.cluster_cidr.clone(),
+            pod_routes_owner: state.integrations.pod_routes_owner,
             node_ip: node_ip.clone(),
             wireguard_port: config.wireguard_port.filter(|_| config.node_integrations.pod_network == super::agent::PodNetworkMode::Builtin),
             external_ip: config.node_external_ip.map(|ip| ip.to_string()),
@@ -1795,6 +1796,8 @@ async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<
             "enableCsi": state.integrations.enable_csi,
             "hpaController": state.integrations.hpa_controller,
             "loadBalancerOwner": state.integrations.loadbalancer_owner,
+            "cloudProvider": state.integrations.cloud_provider,
+            "podRoutesOwner": state.integrations.pod_routes_owner,
             "enableRolloutPolicy": state.integrations.enable_rollout_policy,
         }))),
         ["version"] if get => Ok(json_response(StatusCode::OK, &discovery::version())),
@@ -2675,6 +2678,9 @@ impl ApiState {
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
         let incoming = obj.pointer("/metadata/managedFields").cloned();
+        // Service finalization must use the object version that passed the
+        // deletion and finalizer checks, even for an unconditional PUT.
+        let expected = if is_service(rt) { expected.or_else(|| resource_version(&old)) } else { expected };
         let new = self.prepare_update(rt, &old, obj, sub, name)?;
         let attrs = admission::Attributes {
             rt,
@@ -3122,7 +3128,7 @@ impl ApiState {
             UpdateAction::Delete => {
                 let gone = self.store.delete(&key, expected)?;
                 self.after_delete(rt, &gone);
-                Ok(gone)
+                Ok(if is_service(rt) { new } else { gone })
             }
             UpdateAction::Write => {
                 let stored = self.store.update(key, new, expected)?;
@@ -3137,18 +3143,19 @@ impl ApiState {
     /// controller API uses the same mutation and watches its commit too.
     async fn commit_http_update(&self, rt: &ResourceType, key: ObjectKey, new: Value, expected: Option<u64>) -> Result<Value, StoreError> {
         let Some(backend) = &self.etcd else { return self.commit_update(rt, key, new, expected) };
-        let (kind, object) = match self.update_action(&key, &new, expected) {
-            UpdateAction::Delete => (MutationKind::Delete, None),
-            UpdateAction::Write => (MutationKind::Update, Some(new)),
-            UpdateAction::Unchanged(current) => return Ok(current),
-        };
-        let stored = backend.write(Mutation::new(kind, key, object, expected)?).await?;
-        if kind == MutationKind::Delete {
-            self.after_delete(rt, &stored);
-        } else {
-            self.after_write(rt, &stored);
+        match self.update_action(&key, &new, expected) {
+            UpdateAction::Delete => {
+                let gone = backend.write(Mutation::new(MutationKind::Delete, key, None, expected)?).await?;
+                self.after_delete(rt, &gone);
+                Ok(if is_service(rt) { new } else { gone })
+            }
+            UpdateAction::Write => {
+                let stored = backend.write(Mutation::new(MutationKind::Update, key, Some(new), expected)?).await?;
+                self.after_write(rt, &stored);
+                Ok(stored)
+            }
+            UpdateAction::Unchanged(current) => Ok(current),
         }
-        Ok(stored)
     }
 
     fn update_action(&self, key: &ObjectKey, new: &Value, expected: Option<u64>) -> UpdateAction {
@@ -3409,8 +3416,11 @@ impl ApiState {
         if sub == Some("status") {
             let mut result = old.clone();
             // Status writes may change labels and annotations too.
-            for field in ["labels", "annotations"] {
-                match new.pointer(&format!("/metadata/{field}")) {
+            // The stock cloud Service controller uses /status for its
+            // LoadBalancer cleanup finalizer as well as ingress status.
+            let fields: &[&str] = if is_service(rt) { &["labels", "annotations", "finalizers"] } else { &["labels", "annotations"] };
+            for &field in fields {
+                match new.get("metadata").and_then(|metadata| metadata.get(field)) {
                     Some(v) if !v.is_null() => result["metadata"][field] = v.clone(),
                     _ => {
                         if let Some(m) = result.get_mut("metadata").and_then(Value::as_object_mut) {
@@ -4324,6 +4334,18 @@ impl ApiState {
     pub(super) fn finish_service_write(&self, rt: &ResourceType, old: Option<&Value>, ns: Option<&str>, sub: Option<&str>, obj: &mut Value, allocation: &mut ServiceAllocation<'_>) -> Result<(), ApiError> {
         if !is_service(rt) {
             return Ok(());
+        }
+        let finalizers = meta(obj).get("finalizers").filter(|value| !value.is_null());
+        if finalizers.is_some_and(|value| !value.as_array().is_some_and(|list| list.iter().all(Value::is_string))) {
+            return Err(ApiError::bad_request("metadata.finalizers must be an array of strings"));
+        }
+        if let Some(old) = old.filter(|old| meta(old).contains_key("deletionTimestamp")) {
+            let existing = meta(old).get("finalizers").and_then(Value::as_array);
+            let added = finalizers.and_then(Value::as_array).into_iter().flatten()
+                .any(|finalizer| !existing.is_some_and(|existing| existing.contains(finalizer)));
+            if added {
+                return Err(ApiError::invalid_fields(rt, &name_of(obj), &["metadata.finalizers: Forbidden: no new finalizers can be added if the object is being deleted".into()]));
+            }
         }
         if sub == Some("status") {
             if let Some(old) = old {
@@ -5434,6 +5456,132 @@ fn scale_of(obj: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kube::agent::protocol::{Frame, Message, read_frame, write_frame};
+
+    async fn mock_agent(api: Arc<ApiState>, node: Value) -> anyhow::Result<(tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>)> {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let connection = tokio::spawn(AgentHub::serve_agent(api, server, "127.0.0.1".into(), 6443, None));
+        write_frame(&mut client, &Frame::Control(Message::Hello { node, features: vec![] })).await?;
+        Ok((client, connection))
+    }
+
+    async fn mock_agent_until(client: &mut tokio::io::DuplexStream, done: impl Fn(Message) -> bool) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = read_frame(client).await? {
+                if let Frame::Control(message) = frame && done(message) {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("mock agent disconnected")
+        }).await?
+    }
+
+    #[tokio::test]
+    async fn external_cloud_node_bootstraps_and_keeps_ccm_state_on_reconnect() -> anyhow::Result<()> {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.integrations.cloud_provider = crate::integrations::CloudProvider::External;
+        let api = Arc::new(api);
+        let auth = format!("Bearer {}", api.join_secret());
+        let password = "0123456789abcdef0123";
+        let join = || join::handle_join(&api, &auth, password, br#"{"node":"worker"}"#);
+        let joined = join()?;
+        let get = || api.get_object("", "nodes", "", "worker").unwrap();
+        let uninitialized = json!({"key": "node.cloudprovider.kubernetes.io/uninitialized", "value": "true", "effect": "NoSchedule"});
+        assert_eq!(get()["spec"]["taints"], json!([uninitialized]));
+        let announced = json!({
+            "metadata": {
+                "name": "worker",
+                "labels": {"node.kubernetes.io/instance-type": "litek8s"},
+                "annotations": {"provider.example/instance": "stale"},
+            },
+            "spec": {"podCIDR": joined["podCidr"]},
+            "status": {
+                "capacity": {"cpu": "2", "memory": "2Gi", "pods": "110"},
+                "allocatable": {"cpu": "2", "memory": "2Gi", "pods": "110"},
+                "addresses": [{"type": "InternalIP", "address": "192.0.2.1"}],
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        });
+        let (mut client, connection) = mock_agent(api.clone(), announced.clone()).await?;
+        mock_agent_until(&mut client, |m| matches!(m, Message::SyncDone)).await?;
+        let mut cloud = get();
+        assert_eq!(cloud["spec"]["taints"], json!([uninitialized]));
+        assert!(cloud["metadata"]["labels"].get("node.kubernetes.io/instance-type").is_none());
+        assert_eq!(cloud["status"]["conditions"][0]["status"], "True");
+
+        cloud["spec"]["providerID"] = json!("mock://42");
+        cloud["spec"]["taints"] = json!([{"key": "operator.example/keep", "effect": "PreferNoSchedule"}]);
+        cloud["metadata"]["labels"]["node.kubernetes.io/instance-type"] = json!("mock-standard");
+        cloud["metadata"]["labels"]["topology.kubernetes.io/zone"] = json!("mock-zone");
+        cloud["metadata"]["annotations"]["provider.example/instance"] = json!("42");
+        let mut cloud = api.update_object("", "nodes", cloud)?;
+        let addresses = json!([
+            {"type": "InternalIP", "address": "192.0.2.2"},
+            {"type": "InternalIP", "address": "2001:db8::2"},
+            {"type": "ExternalIP", "address": "198.51.100.2"},
+        ]);
+        let network = json!({"type": "NetworkUnavailable", "status": "False", "reason": "RouteCreated"});
+        cloud["status"]["addresses"] = addresses.clone();
+        cloud["status"]["conditions"].as_array_mut().unwrap().push(network.clone());
+        let initialized = api.update_status("", "nodes", cloud)?;
+        drop(client);
+        connection.await??;
+
+        // Reconnect while the mock controller is down.
+        assert_eq!(join()?["podCidr"], joined["podCidr"]);
+        let (mut client, connection) = mock_agent(api.clone(), announced).await?;
+        mock_agent_until(&mut client, |m| matches!(m, Message::SyncDone)).await?;
+        let check_provider = |node: &Value| {
+            assert_eq!(node["metadata"]["uid"], initialized["metadata"]["uid"]);
+            assert_eq!(node["metadata"]["labels"], initialized["metadata"]["labels"]);
+            assert_eq!(node["metadata"]["annotations"], initialized["metadata"]["annotations"]);
+            assert_eq!(node["spec"], initialized["spec"]);
+            assert_eq!(node["status"]["addresses"], addresses);
+            assert!(node["status"]["conditions"].as_array().unwrap().contains(&network));
+        };
+        let mut stale = get();
+        check_provider(&stale);
+        stale["status"]["conditions"][0]["status"] = json!("Unknown");
+        api.update_status("", "nodes", stale)?;
+        write_frame(&mut client, &Frame::Control(Message::Heartbeat)).await?;
+        mock_agent_until(&mut client, |m| matches!(m, Message::HeartbeatAck)).await?;
+        let ready = get();
+        assert_eq!(ready["status"]["conditions"][0]["status"], "True");
+        check_provider(&ready);
+        drop(client);
+        connection.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_pod_routes_are_advertised_and_reject_wireguard_agents() -> anyhow::Result<()> {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.integrations.pod_routes_owner = crate::integrations::PodRoutesOwner::External;
+        let api = Arc::new(api);
+        let auth = format!("Bearer {}", api.join_secret());
+        let answer = join::handle_join(&api, &auth, "0123456789abcdef0123", br#"{"node":"worker"}"#)?;
+        assert_eq!(answer["podRoutesOwner"], "external");
+        let joined: join::JoinResponse = serde_json::from_value(answer)?;
+        assert!(!joined.pod_routes_owner.is_bundled());
+        let worker = api.get_object("", "nodes", "", "worker").unwrap();
+        assert!(worker.pointer("/spec/taints").is_none());
+        let mut stale = worker.clone();
+        stale["metadata"]["annotations"][super::super::agent::overlay::ANNOTATION_PUBLIC_KEY] = json!("stale");
+        api.update_object("", "nodes", stale)?;
+
+        let mut old_agent = worker.clone();
+        old_agent["metadata"]["annotations"][super::super::agent::overlay::ANNOTATION_PUBLIC_KEY] = json!("old");
+        let (_client, connection) = mock_agent(api.clone(), old_agent).await?;
+        assert!(connection.await?.unwrap_err().to_string().contains("external Pod routes"));
+
+        let (mut client, connection) = mock_agent(api.clone(), worker).await?;
+        mock_agent_until(&mut client, |m| matches!(m, Message::Peers { peers, relay: false } if peers.is_empty())).await?;
+        let current = api.get_object("", "nodes", "", "worker").unwrap();
+        assert!(current["metadata"]["annotations"].get(super::super::agent::overlay::ANNOTATION_PUBLIC_KEY).is_none());
+        drop(client);
+        connection.await??;
+        Ok(())
+    }
 
     #[test]
     fn stale_namespace_delete_leaves_its_contents_intact() -> anyhow::Result<()> {
