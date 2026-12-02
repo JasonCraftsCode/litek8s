@@ -12,8 +12,11 @@ use anyhow::{Context, Result, ensure};
 
 use super::super::crun::sys::bind;
 
+// Mount namespaces can differ between threads in the same process.
+const MOUNTINFO: &str = "/proc/thread-self/mountinfo";
+
 pub(super) fn prepare(published: &Path, relative: &Path, target: &Path) -> Result<()> {
-    let mounts = fs::read("/proc/self/mountinfo")?;
+    let mounts = fs::read(MOUNTINFO)?;
     ensure!(
         is_mounted(&mounts, published),
         "CSI publish mount is missing"
@@ -148,7 +151,7 @@ pub(super) fn cleanup(root: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     };
-    let mounts = fs::read("/proc/self/mountinfo")?;
+    let mounts = fs::read(MOUNTINFO)?;
     cleanup_dir(root, &mounts, 3)
 }
 
@@ -244,11 +247,12 @@ mod tests {
         fs::write(published.join("file"), "volume data").unwrap();
         fs::write(&outside, "outside data").unwrap();
         bind(&published, &published).unwrap();
+        assert!(is_mounted(&fs::read(MOUNTINFO).unwrap(), &published));
         let source = open_subpath(&File::open(&published).unwrap(), Path::new("file")).unwrap();
         fs::rename(published.join("file"), published.join("original")).unwrap();
         symlink(&outside, published.join("file")).unwrap();
 
-        bind_subpath(&source, &slot, &fs::read("/proc/self/mountinfo").unwrap()).unwrap();
+        bind_subpath(&source, &slot, &fs::read(MOUNTINFO).unwrap()).unwrap();
         drop(source);
         assert_eq!(fs::read_to_string(&slot).unwrap(), "volume data");
         assert!(prepare(&published, Path::new("file"), &slot).is_err());
@@ -263,10 +267,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&slot).unwrap(), "new volume data");
         drop(busy);
         cleanup(&root).unwrap();
-        assert!(!is_mounted(
-            &fs::read("/proc/self/mountinfo").unwrap(),
-            &slot
-        ));
+        assert!(!is_mounted(&fs::read(MOUNTINFO).unwrap(), &slot));
         assert!(!root.exists());
         assert_eq!(
             fs::read_to_string(published.join("original")).unwrap(),
