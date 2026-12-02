@@ -76,6 +76,8 @@ state=$(mktemp -d "$work/spec12-static-upgrade.XXXXXX")
 ns=static-upgrade-$(basename "$state" | cut -d. -f2 | tr '[:upper:]' '[:lower:]')
 pv=$ns
 fresh=$ns-fresh
+external=$ns-hostpath
+volumes=("$pv" "$fresh")
 label=storage.litek8s.dev/$ns
 declared=/srv/$ns
 runtime=$guest/node/crun/volumes/litek8s-pv-$pv
@@ -92,10 +94,10 @@ cleanup() {
     if ((owns_resources || owns_dirs || upgrade_started || labels_set)); then
         if owned_cluster; then
             if ((owns_resources)); then
-                k -n "$ns" delete pod writer reader wrong right --ignore-not-found --timeout=45s || failed=1
+                k -n "$ns" delete pod writer reader wrong right legacy-hostpath --ignore-not-found --timeout=45s || failed=1
                 if ((!failed)); then
-                    k -n "$ns" delete pvc "$pv" "$fresh" --ignore-not-found --timeout=45s || failed=1
-                    k delete pv "$pv" "$fresh" --ignore-not-found --timeout=45s || failed=1
+                    k -n "$ns" delete pvc "${volumes[@]}" --ignore-not-found --timeout=45s || failed=1
+                    k delete pv "${volumes[@]}" --ignore-not-found --timeout=45s || failed=1
                     k delete ns "$ns" --ignore-not-found --timeout=45s || failed=1
                 fi
             fi
@@ -148,7 +150,7 @@ EOF
 }
 
 volume() {
-    local name=$1 selector=$2
+    local name=$1 selector=$2 source=${3:-"local: {path: $declared}"}
     k -n "$ns" create -f - <<EOF
 apiVersion: v1
 kind: PersistentVolume
@@ -157,7 +159,7 @@ spec:
   accessModes: [ReadWriteOnce]
   capacity: {storage: 16Mi}
   claimRef: {namespace: $ns, name: $name}
-  local: {path: $declared}
+  $source
   nodeAffinity: {required: {nodeSelectorTerms: [$selector]}}
   persistentVolumeReclaimPolicy: Retain
   storageClassName: ''
@@ -228,6 +230,25 @@ r "$worker" "printf '%s\n' static-upgrade-controlx | sudo -n tee '$control/senti
 control_hash=$(host_digest "$control")
 [[ "$control_hash" =~ ^[a-f0-9]{64}$ && "$control_hash" != "$expected" ]] || fail "invalid control checksum"
 
+# The historical API can mount the declared hostPath of a volume bound by
+# an external provisioner. Keep both binding identities through the upgrade.
+if [[ "$choice" == legacy-runtime ]]; then
+    volumes+=("$external")
+    volume "$external" "{matchExpressions: [{key: kubernetes.io/hostname, operator: In, values: [$worker]}]}" \
+        "hostPath: {path: $declared, type: Directory}"
+    external_claim_uid=$(object_uid "pvc/$external")
+    external_pv_uid=$(object_uid "pv/$external")
+    [[ -n "$external_claim_uid" && -n "$external_pv_uid" ]] || fail "missing external volume or claim UID"
+    k patch "pv/$external" --type=merge -p \
+        "{\"metadata\":{\"annotations\":{\"pv.kubernetes.io/provisioned-by\":\"rancher.io/local-path\"}},\"spec\":{\"claimRef\":{\"uid\":\"$external_claim_uid\"}}}"
+    k patch "pv/$external" --subresource=status --type=merge -p '{"status":{"phase":"Bound"}}'
+    k -n "$ns" patch "pvc/$external" --subresource=status --type=merge -p '{"status":{"phase":"Bound"}}'
+    pod legacy-hostpath "$external" "$worker" true
+    ready legacy-hostpath
+    expect "$(pod_digest legacy-hostpath)" "$control_hash" "original external hostPath checksum"
+    k -n "$ns" delete pod legacy-hostpath --timeout=45s
+fi
+
 owned_cluster || fail "cluster identity changed before upgrade"
 for node in "${nodes[@]}"; do
     r "$node" "test ! -e '$stage' && test ! -L '$stage'"
@@ -250,6 +271,22 @@ done
 owned_cluster || fail "cluster identity changed during upgrade"
 expect "$(object_uid "pv/$pv")" "$pv_uid" "upgraded PV UID"
 expect "$(object_uid "pvc/$pv")" "$pvc_uid" "upgraded claim UID"
+if [[ "$choice" == legacy-runtime ]]; then
+    expect "$(object_uid "pv/$external")" "$external_pv_uid" "upgraded external volume UID"
+    expect "$(object_uid "pvc/$external")" "$external_claim_uid" "upgraded external claim UID"
+    pod legacy-hostpath "$external" "$worker" true
+    ready legacy-hostpath
+    expect "$(pod_digest legacy-hostpath)" "$control_hash" "mounted external hostPath checksum after upgrade"
+    k delete "pv/$external" --wait=false
+    k get "pv/$external" -o json | jq -e '
+        .metadata.deletionTimestamp and
+        .metadata.annotations["pv.kubernetes.io/provisioned-by"] == "rancher.io/local-path" and
+        .metadata.finalizers == ["kubernetes.io/pv-protection"]
+    ' >/dev/null || fail "external hostPath volume did not retain binding protection"
+    expect "$(pod_digest legacy-hostpath)" "$control_hash" "external hostPath checksum during PV deletion"
+    k -n "$ns" delete pod legacy-hostpath --timeout=45s
+    echo "PASS existing external hostPath mount preserved $control_hash and held the bound PV during deletion"
+fi
 pod reader "$pv" "$worker" true
 blocked reader "needs an explicit $annotation"
 k annotate "pv/$pv" "$annotation=$choice"
