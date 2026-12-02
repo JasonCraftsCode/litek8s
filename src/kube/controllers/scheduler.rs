@@ -536,12 +536,9 @@ fn preempt(api: &ApiState, pod: &Value, nodes: &[Value], pods: &[Value], volume_
         util::set_condition(&mut conditions, "DisruptionTarget", "True", "PreemptionByScheduler",
             "default-scheduler: preempting to accommodate a higher priority pod");
         status["conditions"] = json!(conditions);
-        if let Err(err) = util::write_status(api, "", "pods", victim, status) {
-            if err.is_not_found() {
-                continue;
-            }
-            return Err(err);
-        }
+        // A 404 here could also be an admission denial. Retry from current
+        // scheduling state before deleting a victim or nominating this node.
+        util::write_status(api, "", "pods", victim, status)?;
         let (vns, vname) = util::ns_name(victim);
         match api.delete_named_with_uid("", "pods", &vns, &vname, Some(s(victim, "/metadata/uid"))) {
             Ok(_) => util::record_event(api, victim, "Normal", "Preempted", &format!("Preempted by pod {}", util::uid(pod)), "default-scheduler"),
@@ -1206,6 +1203,25 @@ mod tests {
             assert_eq!(get_pod(&api, "victim").unwrap(), replacement);
             assert!(events(&api, "Preempted").is_empty());
         }
+    }
+
+    #[test]
+    fn missing_preemption_victim_does_not_leave_a_nomination() {
+        let api = new_api();
+        add_node(&api, node("a"));
+        add_pod(&api, "high", json!({"priority": 10, "containers": [container("1", "1Mi")]}));
+        add_pod(&api, "victim", json!({"nodeName": "a", "priority": 0, "terminationGracePeriodSeconds": 0,
+            "containers": [container("2", "1Mi")]}));
+        let high = get_pod(&api, "high").unwrap();
+        let victim = get_pod(&api, "victim").unwrap();
+        api.delete_named("", "pods", "default", "victim").unwrap();
+
+        let error = preempt(&api, &high, &[node("a")], &[victim], |_| true).unwrap_err();
+        assert!(error.is_not_found());
+        assert!(events(&api, "Preempted").is_empty());
+        assert_eq!(s(&get_pod(&api, "high").unwrap(), "/status/nominatedNodeName"), "");
+        assert!(matches!(schedule(&api, "default", "high").unwrap(), Outcome::Done));
+        assert_eq!(node_of(&api, "high"), "a");
     }
 
     #[test]

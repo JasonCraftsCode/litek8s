@@ -2569,7 +2569,34 @@ impl ApiState {
             rt: &binding_type, operation: "CREATE", namespace: ns, name, sub: Some("binding"),
             old: None, dry_run: req.dry_run(), user: req.user.as_ref(),
         };
-        let binding = admission::admit(self, &attrs, parse_body(req)?).await?;
+        let check_types = |binding: &Value| -> Result<(), ApiError> {
+            if !binding.is_object() {
+                return Err(ApiError::bad_request("binding must be an object"));
+            }
+            for (part, fields) in [
+                ("metadata", ["name", "namespace", "uid", "resourceVersion"].as_slice()),
+                ("target", ["name", "namespace", "uid", "resourceVersion", "apiVersion", "kind", "fieldPath"].as_slice()),
+            ] {
+                let data = &binding[part];
+                if !data.is_null() && !data.is_object() {
+                    return Err(ApiError::bad_request(format!("binding {part} must be an object")));
+                }
+                for &field in fields {
+                    if data.get(field).is_some_and(|value| !value.is_null() && !value.is_string()) {
+                        return Err(ApiError::bad_request(format!("binding {part}.{field} must be a string")));
+                    }
+                }
+            }
+            match binding.pointer("/metadata/annotations") {
+                None | Some(Value::Null) => Ok(()),
+                Some(Value::Object(map)) if map.values().all(Value::is_string) => Ok(()),
+                _ => Err(ApiError::bad_request("binding annotations must be a map of strings")),
+            }
+        };
+        let binding = parse_body(req)?;
+        check_types(&binding)?;
+        let binding = admission::admit(self, &attrs, binding).await?;
+        check_types(&binding)?;
         let binding_name = s(&binding, "/metadata/name");
         let binding_namespace = s(&binding, "/metadata/namespace");
         if binding_name != name {
@@ -2585,16 +2612,7 @@ impl ApiState {
         if !binding["target"].get("kind").is_none_or(|kind| kind.is_null() || kind == "" || kind == "Node") {
             return Err(ApiError::bad_request("binding target kind must be Node"));
         }
-        let annotations = match binding.pointer("/metadata/annotations") {
-            None | Some(Value::Null) => None,
-            Some(Value::Object(map)) if map.values().all(Value::is_string) => Some(map),
-            _ => return Err(ApiError::bad_request("binding annotations must be a map of strings")),
-        };
-        for field in ["namespace", "uid", "resourceVersion"] {
-            if binding["metadata"].get(field).is_some_and(|value| !value.is_null() && !value.is_string()) {
-                return Err(ApiError::bad_request(format!("binding metadata.{field} must be a string")));
-            }
-        }
+        let annotations = binding.pointer("/metadata/annotations").and_then(Value::as_object);
         let uid = s(&binding, "/metadata/uid");
         let requested_rv = s(&binding, "/metadata/resourceVersion");
         let key = key_for(rt, Some(ns), name);
