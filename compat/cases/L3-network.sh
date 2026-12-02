@@ -55,7 +55,7 @@ ready = [
     address
     for item in slices
     for endpoint in item.get("endpoints", [])
-    if endpoint.get("conditions", {}).get("ready") is True
+    if endpoint.get("conditions", {}).get("ready") is not False
     for address in endpoint.get("addresses", [])
 ]
 sys.exit(not (len(expected) == len(set(expected)) == 2 and sorted(ready) == sorted(expected)))

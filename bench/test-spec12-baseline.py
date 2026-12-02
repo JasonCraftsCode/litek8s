@@ -6,20 +6,24 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 BENCH = Path(__file__).resolve().parent
+COMPAT = BENCH.parent / "compat"
+sys.path.insert(0, str(COMPAT))
 HARNESSES = {"bundled": "spec12-cluster.sh", "reference": "spec12-upstream.sh"}
 
 
 def load_runner():
-    path = BENCH.parent / "compat/workflow-coverage.py"
+    path = COMPAT / "workflow-coverage.py"
     spec = importlib.util.spec_from_file_location("workflow_coverage", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -225,14 +229,17 @@ class RunValidation(unittest.TestCase):
             {"metadata": {}, "status": {"podIP": ip, "conditions": [{"type": "Ready", "status": "True"}]}}
             for ip in addresses
         ]}
-        for second, ready, expected in (
-            (addresses[1], True, 0), (addresses[0], True, 1),
-            ("10.0.0.3", True, 1), (addresses[1], False, 1),
+        for records, expected in (
+            ([(addresses[0], {"ready": True}), (addresses[1], {"ready": True})], 0),
+            ([(addresses[0], {}), (addresses[1], {"ready": None})], 0),
+            ([(addresses[0], {}), (addresses[0], {})], 1),
+            ([(addresses[0], {}), (addresses[1], {}), ("10.0.0.3", {})], 1),
+            ([(addresses[0], {}), (addresses[1], {"ready": False})], 1),
         ):
-            with self.subTest(second=second, ready=ready):
+            with self.subTest(records=records):
                 slices = {"items": [{"endpoints": [
-                    {"addresses": [addresses[0]], "conditions": {"ready": True}},
-                    {"addresses": [second], "conditions": {"ready": ready}},
+                    {"addresses": [address], "conditions": conditions}
+                    for address, conditions in records
                 ]}]}
                 process = subprocess.run(
                     ["bash", "-ec", """
@@ -246,6 +253,109 @@ NS=compat-svc-endpoints web_endpoints_match
                     env={**os.environ, "PODS": json.dumps(pods), "SLICES": json.dumps(slices)},
                 )
                 self.assertEqual(process.returncode, expected, process.stderr)
+
+    def test_sigterm_stops_the_corpus_and_removes_its_snapshot(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for name in ("workflow-coverage.py", "process_group.py", "run.sh", "run-case.py", "lib.sh"):
+                shutil.copy2(COMPAT / name, root / name)
+            (root / "workflows.json").write_text(json.dumps([
+                {"id": "cancel", "name": "cancel", "cases": ["cancel"], "weight": 100, "required": True}
+            ]))
+            (root / "cases").mkdir()
+            (root / "cases/L2-cancel.sh").write_text("""case_def cancel L2 60 cancel
+t_cancel() {
+    python3 "$COMPAT_DIR/case-child.py" &
+    wait
+}
+""")
+            (root / "case-child.py").write_text("""import json
+import os
+from pathlib import Path
+import signal
+import time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+root = Path(__file__).parent
+started = root / "started"
+pending = started.with_suffix(".tmp")
+pending.write_text(json.dumps([os.getpid(), os.getpgid(0), os.environ["KUBECONFIG"]]))
+pending.replace(started)
+while True:
+    time.sleep(1)
+""")
+            module = load_runner()
+            versions = {
+                kind: {"gitVersion": module.KUBERNETES, "gitCommit": module.KUBERNETES_COMMIT}
+                for kind in ("clientVersion", "serverVersion")
+            }
+            nodes = {"items": [
+                {"metadata": {"name": f"lk{i}"}, "spec": {},
+                 "status": {"nodeInfo": {"containerRuntimeVersion": "containerd://2.2.1",
+                                         "kubeletVersion": module.KUBERNETES, "operatingSystem": "linux"},
+                            "conditions": [{"type": "Ready", "status": "True"}]}}
+                for i in range(1, 4)
+            ]}
+            for name, script in (
+                ("kubectl", f'''case "$*" in
+    *"version -o json") echo '{json.dumps(versions)}' ;;
+    *"get nodes -o json") echo '{json.dumps(nodes)}' ;;
+    *) echo fixture ;;
+esac'''),
+                ("helm", f"echo {module.HELM}"),
+                ("git", "echo test-commit"),
+            ):
+                helper = root / name
+                helper.write_text(f"#!/usr/bin/env bash\n{script}\n")
+                helper.chmod(0o755)
+            source = root / "source"
+            source.write_text("fixture")
+            process = subprocess.Popen(
+                [sys.executable, str(root / "workflow-coverage.py"), "run",
+                 "--profile", "reference", "--kubeconfig", str(source),
+                 "--restart-hook", str(root / "git"), "--output", str(root / "result")],
+                env={**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(root)},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            started = root / "started"
+            try:
+                deadline = time.monotonic() + 5
+                while not started.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(started.exists(), "the scorer did not start its case")
+                pid, pgid, config = json.loads(started.read_text())
+                self.assertTrue(Path(config).is_file())
+                process.terminate()
+                _, stderr = process.communicate(timeout=6)
+                self.assertEqual(process.returncode, 143, stderr)
+                self.assertFalse(Path(config).exists())
+                for child in (pid, pgid):
+                    state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)],
+                                           capture_output=True, text=True, timeout=2).stdout.strip()
+                    self.assertTrue(not state or state.startswith("Z"), f"{child} still active: {state}")
+                self.assertFalse((root / "result/coverage.md").exists())
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.communicate(timeout=6)
+
+    def test_case_reports_pass_failure_and_timeout(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            shutil.copy2(COMPAT / "lib.sh", root / "lib.sh")
+            (root / "cases").mkdir()
+            (root / "cases/L2-fixture.sh").write_text("""t_pass() { true; }
+t_fail() { false; }
+t_timeout() { sleep 10; }
+""")
+            for status in ("pass", "fail", "timeout"):
+                with self.subTest(status=status):
+                    result = subprocess.check_output(
+                        [sys.executable, str(COMPAT / "run-case.py"), "L2", status, "1",
+                         str(root / f"{status}.log")],
+                        env={**os.environ, "COMPAT_DIR": str(root)}, timeout=5, text=True,
+                    )
+                    self.assertEqual(result.strip(), status)
 
     def test_api_comparison_rejects_empty_or_invalid_samples(self):
         scenarios = ("create", "get", "list_all", "list_selector", "list_table",
