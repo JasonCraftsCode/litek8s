@@ -56,7 +56,7 @@ fn take_annotation(obj: &mut Value, key: &str) -> Value {
         .and_then(|v| {
             let text = v.as_str()?;
             if key == METRICS {
-                let bytes = quantity_json::HPA_V1_METRICS.preserve(text.as_bytes());
+                let bytes = quantity_json::HPA_V1_METRICS.preserve(text.as_bytes()).ok()?;
                 serde_json::from_slice(&bytes).ok()
             } else {
                 serde_json::from_str(text).ok()

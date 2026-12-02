@@ -1889,7 +1889,8 @@ fn parse_resource_body(req: &Req, rt: &ResourceType, sub: Option<&str>) -> Resul
         quantity_json::normalize_resource(rt, sub, &mut object);
         return Ok(object);
     }
-    let body = quantity_json::resource_body(&req.body, rt, sub);
+    let body = quantity_json::resource_body(&req.body, rt, sub)
+        .map_err(|error| ApiError::bad_request(format!("invalid JSON body: {error}")))?;
     parse_body_bytes(req, &body)
 }
 
@@ -2704,7 +2705,7 @@ impl ApiState {
             (None, quantity_json::strategic_body(&req.body, rt, sub).map_err(invalid_patch)?)
         } else {
             let bytes = if ct == "application/merge-patch+json" {
-                quantity_json::resource_body(&req.body, rt, sub)
+                quantity_json::resource_body(&req.body, rt, sub).map_err(invalid_patch)?
             } else {
                 std::borrow::Cow::Borrowed(req.body.as_ref())
             };

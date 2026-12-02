@@ -8,7 +8,7 @@ use std::{
 
 use serde_json::{Number, Value, value::RawValue};
 
-use super::{patch, quantity::json_number_wire, registry::ResourceType};
+use super::{patch, quantity::{QuantityParts, json_number_wire}, registry::ResourceType};
 
 #[derive(Clone, Copy)]
 pub(super) enum Fields {
@@ -96,8 +96,8 @@ pub(super) fn resource_body<'a>(
     bytes: &'a [u8],
     rt: &ResourceType,
     sub: Option<&str>,
-) -> Cow<'a, [u8]> {
-    resource_fields(rt, sub).map_or(Cow::Borrowed(bytes), |fields| fields.preserve(bytes))
+) -> serde_json::Result<Cow<'a, [u8]>> {
+    resource_fields(rt, sub).map_or(Ok(Cow::Borrowed(bytes)), |fields| fields.preserve(bytes))
 }
 
 pub(super) fn strategic_body(
@@ -110,9 +110,11 @@ pub(super) fn strategic_body(
     };
     let mut tokens = Vec::new();
     let encoded = fields.rewrite_numbers(bytes, |token, _, output| {
+        QuantityParts::parse(token).ok_or_else(invalid_quantity_number)?;
         output.extend_from_slice(tokens.len().to_string().as_bytes());
         tokens.push(token);
-    });
+        Ok(())
+    })?;
     let mut body = serde_json::from_slice(&encoded)?;
     // Kubernetes' unstructured JSON decoder keeps i64 integers and otherwise
     // rounds once to f64. serde_json's default parser can round differently.
@@ -146,7 +148,13 @@ pub(super) fn normalize_resource(rt: &ResourceType, sub: Option<&str>, obj: &mut
 }
 
 fn normalized_number(number: &Number, milli_scale: bool) -> String {
-    json_number_wire(&number.to_string(), milli_scale).into_owned()
+    json_number_wire(&number.to_string(), milli_scale)
+        .expect("a decoded finite JSON number has a valid quantity exponent")
+        .into_owned()
+}
+
+fn invalid_quantity_number() -> serde_json::Error {
+    <serde_json::Error as serde::de::Error>::custom("numeric quantity exponent is out of range")
 }
 
 fn resource_fields(rt: &ResourceType, sub: Option<&str>) -> Option<Fields> {
@@ -214,9 +222,11 @@ impl<'a> JsonPatch<'a> {
         fields.normalize(&mut patched, &normalized_number);
         tokens.encode_document(&mut patched);
         patch::json_patch(&mut patched, &self.ops)?;
-        fields.normalize(&mut patched, &|number, milli_scale| {
-            json_number_wire(&tokens.token(number).spelling, milli_scale).into_owned()
-        });
+        fields.transform_numbers(&mut patched, &mut |number, milli_scale| {
+            let text = json_number_wire(&tokens.token(number).spelling, milli_scale)
+                .ok_or_else(invalid_quantity_number)?;
+            Ok::<_, serde_json::Error>(Value::String(text.into_owned()))
+        })?;
         tokens.restore_document(&mut patched)?;
         *target = patched;
         Ok(())
@@ -336,26 +346,28 @@ type RawObject<'a> = BTreeMap<String, &'a RawValue>;
 impl Fields {
     /// Encode numeric tokens before the regular JSON decoder loses precision.
     /// Syntax errors and all other fields go through the original decoder.
-    pub(super) fn preserve(self, bytes: &[u8]) -> Cow<'_, [u8]> {
+    pub(super) fn preserve(self, bytes: &[u8]) -> serde_json::Result<Cow<'_, [u8]>> {
         self.rewrite_numbers(bytes, |token, milli_scale, output| {
+            let text = json_number_wire(token, milli_scale).ok_or_else(invalid_quantity_number)?;
             output.push(b'"');
-            output.extend_from_slice(json_number_wire(token, milli_scale).as_bytes());
+            output.extend_from_slice(text.as_bytes());
             output.push(b'"');
+            Ok(())
         })
     }
 
     fn rewrite_numbers<'a>(
         self,
         bytes: &'a [u8],
-        mut write: impl FnMut(&'a str, bool, &mut Vec<u8>),
-    ) -> Cow<'a, [u8]> {
+        mut write: impl FnMut(&'a str, bool, &mut Vec<u8>) -> serde_json::Result<()>,
+    ) -> serde_json::Result<Cow<'a, [u8]>> {
         let Ok(root) = serde_json::from_slice::<&RawValue>(bytes) else {
-            return Cow::Borrowed(bytes);
+            return Ok(Cow::Borrowed(bytes));
         };
         let mut numbers = Vec::new();
         self.numbers(root, &mut numbers);
         if numbers.is_empty() {
-            return Cow::Borrowed(bytes);
+            return Ok(Cow::Borrowed(bytes));
         }
         // Borrowed RawValues point into the original input. A map lookup orders
         // its keys independently of their position in that input.
@@ -366,11 +378,11 @@ impl Fields {
             let start = token.as_ptr() as usize - bytes.as_ptr() as usize;
             let end = start + token.len();
             output.extend_from_slice(&bytes[cursor..start]);
-            write(token, milli_scale, &mut output);
+            write(token, milli_scale, &mut output)?;
             cursor = end;
         }
         output.extend_from_slice(&bytes[cursor..]);
-        Cow::Owned(output)
+        Ok(Cow::Owned(output))
     }
 
     fn numbers<'a>(self, raw: &'a RawValue, numbers: &mut Vec<(&'a str, bool)>) {
@@ -486,7 +498,7 @@ mod tests {
                 for spelling in [token.to_owned(), format!(r#""{token}""#)] {
                     let body = body.replace("TOKEN", &spelling);
                     let object: Value =
-                        serde_json::from_slice(&fields.preserve(body.as_bytes())).unwrap();
+                        serde_json::from_slice(&fields.preserve(body.as_bytes()).unwrap()).unwrap();
                     assert_eq!(
                         nonnegative_milli_value(object.pointer(pointer).unwrap()),
                         Some(milli),
@@ -569,7 +581,7 @@ mod tests {
         let body = br#"{"metadata":{"cpu":1.23},"spec":{"metrics":[{"resource":{"target":{
             "averageValue":0.00100000000000000001,"averageUtilization":80,"other":0.00100000000000000001
         }}}]}}"#;
-        let rewritten = String::from_utf8(HPA.preserve(body).into_owned()).unwrap();
+        let rewritten = String::from_utf8(HPA.preserve(body).unwrap().into_owned()).unwrap();
         assert_eq!(
             rewritten,
             std::str::from_utf8(body).unwrap().replace(
@@ -578,6 +590,6 @@ mod tests {
             ),
         );
         let yaml = b"spec:\n  metrics: []\n";
-        assert!(matches!(HPA.preserve(yaml), Cow::Borrowed(_)));
+        assert!(matches!(HPA.preserve(yaml), Ok(Cow::Borrowed(_))));
     }
 }

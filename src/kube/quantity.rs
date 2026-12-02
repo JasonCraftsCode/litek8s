@@ -127,14 +127,12 @@ fn quantity_text(value: &Value) -> Option<Cow<'_, str>> {
 /// Encode a numeric JSON token as a Kubernetes quantity string. A typed
 /// ResourceList is rounded to milli precision just as core API defaulting does.
 /// Other quantities retain nanounit precision, including HPA targets.
-pub(super) fn json_number_wire(text: &str, milli_scale: bool) -> Cow<'_, str> {
-    let Some(parts) = QuantityParts::parse(text) else {
-        return Cow::Borrowed(text);
-    };
+pub(super) fn json_number_wire(text: &str, milli_scale: bool) -> Option<Cow<'_, str>> {
+    let parts = QuantityParts::parse(text)?;
     let mut scale = i64::from(parts.exponent) - parts.fraction.len() as i64;
     let minimum = if milli_scale { -3 } else { -9 };
     if parts.digits().all(|digit| digit == 0) {
-        return Cow::Borrowed("0");
+        return Some(Cow::Borrowed("0"));
     }
     // Kubernetes reuses the original spelling on its small-integer path.
     if scale >= minimum
@@ -143,7 +141,7 @@ pub(super) fn json_number_wire(text: &str, milli_scale: bool) -> Cow<'_, str> {
         && !parts.integer.starts_with('0')
         && parts.digits().rev().take(3).any(|digit| digit != 0)
     {
-        return Cow::Borrowed(text);
+        return Some(Cow::Borrowed(text));
     }
     let mut digits = [parts.integer, parts.fraction].concat().into_bytes();
     if scale < minimum {
@@ -173,15 +171,19 @@ pub(super) fn json_number_wire(text: &str, milli_scale: bool) -> Cow<'_, str> {
         .rposition(|digit| *digit != b'0')
         .map_or(first, |index| index + 1);
     if first == last {
-        return Cow::Borrowed("0");
+        return Some(Cow::Borrowed("0"));
     }
     scale += (digits.len() - last) as i64;
     let exponent = scale.div_euclid(3) * 3;
+    if i32::try_from(exponent).is_err() {
+        // Removing trailing zeros must not make the wire exponent invalid.
+        return Some(Cow::Borrowed(text));
+    }
     let sign = if parts.negative { "-" } else { "" };
     let mantissa = std::str::from_utf8(&digits[first..last]).expect("quantity digits are ASCII");
     let padding = &"00"[..(scale - exponent) as usize];
     if text.contains(['e', 'E']) && exponent != 0 {
-        return Cow::Owned(format!("{sign}{mantissa}{padding}e{exponent}"));
+        return Some(Cow::Owned(format!("{sign}{mantissa}{padding}e{exponent}")));
     }
     let suffix = match exponent {
         -9 => "n",
@@ -195,9 +197,9 @@ pub(super) fn json_number_wire(text: &str, milli_scale: bool) -> Cow<'_, str> {
         15 => "P",
         18 => "E",
         // Keep the value if it is larger than the largest DecimalSI unit.
-        _ => return Cow::Owned(format!("{sign}{mantissa}{padding}e{exponent}")),
+        _ => return Some(Cow::Owned(format!("{sign}{mantissa}{padding}e{exponent}"))),
     };
-    Cow::Owned(format!("{sign}{mantissa}{padding}{suffix}"))
+    Some(Cow::Owned(format!("{sign}{mantissa}{padding}{suffix}")))
 }
 
 pub(super) fn is_positive_quantity(value: &Value) -> bool {
@@ -276,8 +278,8 @@ mod tests {
             ("-1.00000001", "-1000000010n", "-1001m"),
             ("999.99999999999", "1k", "1k"),
         ] {
-            assert_eq!(json_number_wire(token, false), quantity, "{token}");
-            assert_eq!(json_number_wire(token, true), resource_list, "{token}");
+            assert_eq!(json_number_wire(token, false).as_deref(), Some(quantity), "{token}");
+            assert_eq!(json_number_wire(token, true).as_deref(), Some(resource_list), "{token}");
         }
     }
 

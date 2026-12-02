@@ -1207,6 +1207,14 @@ async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
     ] {
         let path = format!("{collection}/precise");
         let apply_path = format!("{path}?fieldManager=precise&force=true");
+        // Raw quantity decoding must reject unsupported exponents before
+        // wrapping the token in a string or lossily rounding it to zero.
+        for invalid in ["1e10000000000", "1e-10000000000"] {
+            let invalid = body.replace("QUANTITY", invalid);
+            let (code, error) = call(&addr, "POST", collection, "application/json", &invalid).await?;
+            assert_eq!(code, 400, "{error}");
+            assert!(error["message"].as_str().unwrap().contains("quantity exponent"), "{error}");
+        }
         // v1.33.13's unstructured conversion rounds this down to 0.001.
         let token = "0.0010000000000000001025";
         for (method, url, content_type, expected, code) in [
@@ -1267,6 +1275,17 @@ async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
         let patch = format!(r#"[{{"op":"test","path":"{quantity_path}","value":"1.5"}}]"#);
         let (code, object) = call(&addr, "PATCH", &path, "application/json-patch+json", &patch).await?;
         assert_eq!(code, 422, "{object}");
+        let invalid = "1e-10000000000";
+        for content_type in ["application/merge-patch+json", "application/strategic-merge-patch+json"] {
+            let (code, error) = call(&addr, "PATCH", &path, content_type, &body.replace("QUANTITY", invalid)).await?;
+            assert_eq!(code, 400, "{error}");
+            assert!(error["message"].as_str().unwrap().contains("quantity exponent"), "{error}");
+        }
+        let patch = format!(r#"[{{"op":"replace","path":"{quantity_path}","value":{invalid}}}]"#);
+        let (code, error) = call(&addr, "PATCH", &path, "application/json-patch+json", &patch).await?;
+        assert_eq!(code, 422, "{error}");
+        assert!(error["message"].as_str().unwrap().contains("quantity exponent"), "{error}");
+        assert_eq!(get(&addr, &path).await?.1.pointer(quantity_path).and_then(Value::as_str), Some("1500m"));
     }
     Ok(())
 }
