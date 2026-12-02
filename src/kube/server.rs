@@ -2545,6 +2545,7 @@ impl ApiState {
     /// Custom resources are stored in their CRD's storage version.
     async fn to_storage(&self, rt: &ResourceType, obj: Value) -> Result<Value, ApiError> {
         if super::controllers::hpa::api::versioned(rt) {
+            super::controllers::hpa::api::validate_metric_annotation(&obj).map_err(ApiError::bad_request)?;
             return Ok(super::controllers::hpa::api::canonical(obj));
         }
         if !rt.custom {
@@ -2712,7 +2713,7 @@ impl ApiState {
             (None, serde_json::from_slice(&bytes).map_err(invalid_patch)?)
         };
         if is_apply {
-            quantity_json::normalize_resource(rt, sub, &mut body);
+            quantity_json::apply_resource_numbers(rt, sub, &mut body);
             self.strict_fields(rt, req, &body, true)?;
         }
         let key = key_for(rt, ns, name);
@@ -2726,6 +2727,7 @@ impl ApiState {
                 if is_apply && sub.is_none() {
                     // Server-side apply creates missing objects.
                     let (mut obj, entries) = self.apply_config(rt, None, &body, req, sub)?;
+                    quantity_json::normalize_resource(rt, sub, &mut obj);
                     if name_of(&obj).is_empty() {
                         obj["metadata"]["name"] = json!(name);
                     }
@@ -2791,7 +2793,7 @@ impl ApiState {
                     ));
                 }
             }
-            if !is_apply && json_patch.is_none() {
+            if json_patch.is_none() {
                 quantity_json::normalize_resource(rt, sub, &mut target);
             }
             let incoming = target.pointer("/metadata/managedFields").cloned().filter(|m| Some(m) != old.pointer("/metadata/managedFields"));

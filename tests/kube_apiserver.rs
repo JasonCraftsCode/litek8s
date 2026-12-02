@@ -1231,12 +1231,20 @@ async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
 
         let (_, earlier) = get(&addr, &path).await?;
         let other_manager = format!("{path}?fieldManager=second");
-        let (code, unchanged) = call(
+        let (code, conflict) = call(
             &addr, "PATCH", &other_manager, "application/apply-patch+yaml", &body.replace("QUANTITY", token),
         ).await?;
-        assert_eq!(code, 200, "{unchanged}");
+        assert_eq!(code, 409, "{conflict}");
+        let (_, unchanged) = get(&addr, &path).await?;
         assert_eq!(unchanged.pointer(quantity_path).and_then(Value::as_str), Some("1m"), "{unchanged}");
         assert_eq!(unchanged["metadata"]["generation"], earlier["metadata"]["generation"]);
+
+        let (code, scaled) = call(&addr, "PATCH", &path, "application/strategic-merge-patch+json", &body.replace("QUANTITY", "0.000001")).await?;
+        assert_eq!(code, 200, "{scaled}");
+        let canonical = if quantity_path.starts_with("/spec/metrics/") { "1u" } else { "1m" };
+        let test = format!(r#"[{{"op":"test","path":"{quantity_path}","value":"{canonical}"}}]"#);
+        let (code, object) = call(&addr, "PATCH", &path, "application/json-patch+json", &test).await?;
+        assert_eq!(code, 200, "{object}");
 
         for (index, marker) in ["", "---\n"].into_iter().enumerate() {
             let name = format!("yaml-precision-{index}");
@@ -1250,6 +1258,12 @@ async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
             let (code, replaced) = call(&addr, "PUT", &yaml_path, "application/yaml", &payload).await?;
             assert_eq!(code, 200, "{replaced}");
             assert_eq!(replaced.pointer(quantity_path).and_then(Value::as_str), Some("1m"), "{replaced}");
+
+            let unsigned = "10000000000000000001";
+            let payload = payload.replace(token, unsigned);
+            let (code, replaced) = call(&addr, "PUT", &yaml_path, "application/yaml", &payload).await?;
+            assert_eq!(code, 200, "{replaced}");
+            assert_eq!(replaced.pointer(quantity_path).and_then(Value::as_str), Some(unsigned), "{replaced}");
         }
 
         let token = "100.000000000000000001E-5";
@@ -1287,6 +1301,34 @@ async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
         assert!(error["message"].as_str().unwrap().contains("quantity exponent"), "{error}");
         assert_eq!(get(&addr, &path).await?.1.pointer(quantity_path).and_then(Value::as_str), Some("1500m"));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn hpa_v1_rejects_numeric_exponent_overflow_in_metric_annotations() -> Result<()> {
+    let addr = start().await?;
+    let collection = "/apis/autoscaling/v1/namespaces/default/horizontalpodautoscalers";
+    let annotation = "autoscaling.alpha.kubernetes.io/metrics";
+    let mut payload = json!({
+        "apiVersion": "autoscaling/v1", "kind": "HorizontalPodAutoscaler",
+        "metadata": {"name": "annotated"},
+        "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}, "maxReplicas": 4},
+    });
+    let metrics = r#"[{"type":"Resource","resource":{"name":"memory","targetAverageValue":QUANTITY}}]"#;
+    payload["metadata"]["annotations"][annotation] = json!(metrics.replace("QUANTITY", "1e4294967296"));
+    let (code, error) = post(&addr, collection, payload.clone()).await?;
+    assert_eq!(code, 422, "{error}");
+    assert!(error["message"].as_str().unwrap().contains("quantity exponent"), "{error}");
+    payload["metadata"]["annotations"][annotation] = json!(metrics.replace("QUANTITY", "1048576"));
+    let (code, created) = post(&addr, collection, payload.clone()).await?;
+    assert_eq!(code, 201, "{created}");
+    payload["metadata"]["annotations"][annotation] = json!(metrics.replace("QUANTITY", "1e-4294967296"));
+    let path = format!("{collection}/annotated");
+    let (code, error) = call(&addr, "PUT", &path, "application/json", &payload.to_string()).await?;
+    assert_eq!(code, 422, "{error}");
+    let (_, stored) = get(&addr, &path).await?;
+    assert_eq!(stored["metadata"]["annotations"][annotation], created["metadata"]["annotations"][annotation]);
+    assert!(stored["spec"]["targetCPUUtilizationPercentage"].is_null());
     Ok(())
 }
 

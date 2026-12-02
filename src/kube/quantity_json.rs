@@ -135,20 +135,39 @@ pub(super) fn strategic_body(
 
 pub(super) fn normalize_resource(rt: &ResourceType, sub: Option<&str>, obj: &mut Value) {
     if let Some(fields) = resource_fields(rt, sub) {
-        fields.normalize(obj, &|number, milli_scale| {
-            // The apply YAML decoder can retain unsigned integers that the
-            // upstream unstructured representation passes through f64.
-            if number.is_u64() && !number.is_i64() {
-                let number = Number::from_f64(number.as_f64().unwrap()).unwrap();
-                return normalized_number(&number, milli_scale);
-            }
-            normalized_number(number, milli_scale)
-        });
+        fields.normalize(obj, &normalized_number);
+    }
+}
+
+pub(super) fn apply_resource_numbers(rt: &ResourceType, sub: Option<&str>, obj: &mut Value) {
+    if let Some(fields) = resource_fields(rt, sub) {
+        // Versioned YAML writes retain unsigned integers. Apply decodes into
+        // an unstructured object whose numeric types are i64 and f64.
+        fields.transform_numbers(obj, &mut |number, _| {
+            let number = if number.is_u64() && !number.is_i64() {
+                Number::from_f64(number.as_f64().unwrap()).unwrap()
+            } else {
+                number.clone()
+            };
+            Ok::<_, std::convert::Infallible>(Value::Number(number))
+        }).unwrap();
     }
 }
 
 fn normalized_number(number: &Number, milli_scale: bool) -> String {
-    json_number_wire(&number.to_string(), milli_scale)
+    // Go's JSON encoder chooses fixed notation at these magnitudes. The
+    // notation determines whether Quantity retains a DecimalExponent format.
+    let spelling = if number.is_f64() {
+        let float = number.as_f64().unwrap();
+        if float == 0.0 || (1e-6..1e21).contains(&float.abs()) {
+            float.to_string()
+        } else {
+            format!("{float:e}")
+        }
+    } else {
+        number.to_string()
+    };
+    json_number_wire(&spelling, milli_scale)
         .expect("a decoded finite JSON number has a valid quantity exponent")
         .into_owned()
 }

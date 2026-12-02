@@ -65,6 +65,16 @@ fn take_annotation(obj: &mut Value, key: &str) -> Value {
         .unwrap_or_default()
 }
 
+pub(crate) fn validate_metric_annotation(obj: &Value) -> Result<(), String> {
+    if obj["apiVersion"] == "autoscaling/v1"
+        && let Some(text) = obj["metadata"]["annotations"][METRICS].as_str()
+    {
+        quantity_json::HPA_V1_METRICS.preserve(text.as_bytes())
+            .map_err(|error| format!("metadata.annotations[{METRICS}]: {error}"))?;
+    }
+    Ok(())
+}
+
 fn field(obj: &mut Value, key: &str, value: Value) {
     if !value.is_null() {
         obj[key] = value;
@@ -378,6 +388,9 @@ pub(crate) fn preserve_subresource_annotations(old: &Value, new: &mut Value, sta
 
 pub(crate) fn validate(obj: &Value) -> Vec<String> {
     let mut errors = Vec::new();
+    if let Err(error) = validate_metric_annotation(obj) {
+        errors.push(error);
+    }
     if let Some(cpu) = obj.pointer("/spec/targetCPUUtilizationPercentage")
         && !integer_in(cpu, 1, i32::MAX.into())
     {
