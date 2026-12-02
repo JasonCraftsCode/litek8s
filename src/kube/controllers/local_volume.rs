@@ -71,28 +71,36 @@ pub(crate) enum Backing<'a> {
     },
 }
 
+/// PersistentVolumeSpec inlines each backing source with the mutable fields.
+pub(crate) fn source_fields(pv: &Value) -> impl Iterator<Item = (&String, &Value)> {
+    pv.get("spec")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| {
+            !value.is_null()
+                && !matches!(
+                    key.as_str(),
+                    "capacity"
+                        | "accessModes"
+                        | "claimRef"
+                        | "persistentVolumeReclaimPolicy"
+                        | "storageClassName"
+                        | "mountOptions"
+                        | "volumeMode"
+                        | "nodeAffinity"
+                        | "volumeAttributesClassName"
+                )
+        })
+}
+
 /// The binder and agent use the same supported PV sources.
 pub(crate) fn backing(pv: &Value) -> Option<Backing<'_>> {
     if !is_local(pv) || !filesystem(pv) {
         return None;
     }
     let spec = pv.get("spec")?.as_object()?;
-    // PersistentVolumeSpec inlines its source. A PV must describe one source.
-    let mut sources = spec.iter().filter(|(key, value)| {
-        !value.is_null()
-            && !matches!(
-                key.as_str(),
-                "capacity"
-                    | "accessModes"
-                    | "claimRef"
-                    | "persistentVolumeReclaimPolicy"
-                    | "storageClassName"
-                    | "mountOptions"
-                    | "volumeMode"
-                    | "nodeAffinity"
-                    | "volumeAttributesClassName"
-            )
-    });
+    let mut sources = source_fields(pv);
     let (kind, source) = sources.next()?;
     if sources.next().is_some() {
         return None;

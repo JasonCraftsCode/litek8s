@@ -1351,9 +1351,55 @@ async fn deleting_local_pv_can_switch_to_retain_only_while_protected() -> Result
             let remove_protection = r#"{"metadata":{"finalizers":["storage.litek8s.dev/local-volume-reclaim"]}}"#;
             let (code, reclaiming) = call(&addr, "PATCH", &path, merge, remove_protection).await?;
             assert_eq!(code, 200, "{reclaiming}");
+            let restore_protection = r#"{"metadata":{"finalizers":["storage.litek8s.dev/local-volume-reclaim","kubernetes.io/pv-protection"]}}"#;
+            let (code, status) = call(&addr, "PATCH", &path, merge, restore_protection).await?;
+            assert_eq!(code, 422, "{status}");
+            assert_eq!(status["details"]["causes"][0]["field"], "metadata.finalizers");
             let (code, status) = call(&addr, "PATCH", &path, merge, retain).await?;
             assert_eq!(code, 400, "{status}");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_pv_source_and_existing_affinity_cannot_change() -> Result<()> {
+    let addr = start().await?;
+    let volumes = "/api/v1/persistentvolumes";
+    let path = format!("{volumes}/disk");
+    let (code, volume) = post(&addr, volumes, json!({
+        "metadata": {"name": "disk"},
+        "spec": {
+            "capacity": {"storage": "1Gi"},
+            "accessModes": ["ReadWriteOnce"],
+            "local": {"path": "/srv/original"},
+            "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "kubernetes.io/hostname", "operator": "In", "values": ["worker"]}
+            ]}]}}
+        }
+    })).await?;
+    assert_eq!(code, 201, "{volume}");
+
+    let merge = "application/merge-patch+json";
+    let (code, status) = call(
+        &addr, "PATCH", &path, merge, r#"{"spec":{"local":{"path":"/srv/other"}}}"#,
+    ).await?;
+    assert_eq!(code, 422, "{status}");
+    assert_eq!(status["details"]["causes"][0]["field"], "spec.persistentvolumesource");
+
+    let mut relocated = volume.clone();
+    relocated["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"][0]["matchExpressions"][0]["values"] =
+        json!(["other-worker"]);
+    let (code, status) = call(&addr, "PUT", &path, "application/json", &relocated.to_string()).await?;
+    assert_eq!(code, 422, "{status}");
+    assert_eq!(status["details"]["causes"][0]["field"], "spec.nodeAffinity");
+
+    let retain_and_reserve = r#"{"spec":{"persistentVolumeReclaimPolicy":"Retain","claimRef":{"namespace":"default","name":"fixed"}}}"#;
+    let (code, retained) = call(&addr, "PATCH", &path, merge, retain_and_reserve).await?;
+    assert_eq!(code, 200, "{retained}");
+    assert_eq!(retained["spec"]["local"], volume["spec"]["local"]);
+    assert_eq!(retained["spec"]["nodeAffinity"], volume["spec"]["nodeAffinity"]);
+    assert_eq!(retained["spec"]["claimRef"]["name"], "fixed");
+    assert_eq!(retained["spec"]["persistentVolumeReclaimPolicy"], "Retain");
     Ok(())
 }

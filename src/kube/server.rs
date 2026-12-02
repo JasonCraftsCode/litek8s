@@ -5289,11 +5289,25 @@ fn validate_volume_update(
     expected: Option<u64>,
 ) -> Result<Option<u64>, ApiError> {
     use super::controllers::csi::VOLUME_PROTECTION;
-    use super::controllers::local_volume::{RECLAIM_FINALIZER, has_finalizer};
+    use super::controllers::local_volume::{RECLAIM_FINALIZER, has_finalizer, is_local, source_fields};
     use super::controllers::util::{is_deleting, s};
 
-    if !rt.group.is_empty() {
+    if !rt.group.is_empty()
+        || !matches!(rt.plural.as_str(), "persistentvolumeclaims" | "persistentvolumes")
+    {
         return Ok(expected);
+    }
+    if is_deleting(old)
+        && let Some(finalizers) = meta(new).get("finalizers").and_then(Value::as_array)
+    {
+        let existing = meta(old).get("finalizers").and_then(Value::as_array);
+        if finalizers.iter().any(|item| !existing.is_some_and(|old| old.contains(item))) {
+            return Err(ApiError::invalid_fields(
+                rt,
+                name,
+                &["metadata.finalizers: Forbidden: cannot add a finalizer after deletion starts".into()],
+            ));
+        }
     }
     match rt.plural.as_str() {
         "persistentvolumeclaims" => {
@@ -5307,6 +5321,23 @@ fn validate_volume_update(
             }
         }
         "persistentvolumes" => {
+            if is_local(old) || is_local(new) {
+                if !source_fields(old).eq(source_fields(new)) {
+                    return Err(ApiError::invalid_fields(
+                        rt,
+                        name,
+                        &["spec.persistentvolumesource: Forbidden: field is immutable".into()],
+                    ));
+                }
+                let old_affinity = old.pointer("/spec/nodeAffinity").filter(|value| !value.is_null());
+                if old_affinity.is_some_and(|affinity| Some(affinity) != new.pointer("/spec/nodeAffinity")) {
+                    return Err(ApiError::invalid_fields(
+                        rt,
+                        name,
+                        &["spec.nodeAffinity: Forbidden: field is immutable".into()],
+                    ));
+                }
+            }
             if is_deleting(old) && has_finalizer(old, RECLAIM_FINALIZER)
                 && old.get("spec") != new.get("spec")
             {
