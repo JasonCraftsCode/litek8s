@@ -1518,15 +1518,10 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
     let apf = if super::authn::is_agent_rpc(&parts.method, &path) || path == "/cacerts" || (streaming && !watching) {
         None
     } else {
-        let admission = state.apf.admit(&state.store, user.as_ref(), &attrs);
-        if let Some(deadline) = deadline {
-            match tokio::time::timeout_at(deadline, admission).await {
-                Ok(result) => Some(result),
-                Err(_) => return ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "request deadline expired during admission").into_response(),
-            }
-        } else {
-            Some(admission.await)
-        }
+        let received = tokio::time::Instant::from_std(started);
+        let wait_until = deadline.map(|deadline| received + (deadline - received) / 4);
+        let admission = state.apf.admit(&state.store, user.as_ref(), &attrs, wait_until);
+        Some(admission.await)
     };
     let (classification, seat) = match apf {
         Some((classification, Ok(seat))) => (Some(classification), seat),
@@ -1613,6 +1608,9 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
 
 async fn before_deadline<T>(deadline: Option<tokio::time::Instant>, task: impl std::future::Future<Output = Result<T, ApiError>>) -> Result<T, ApiError> {
     if let Some(deadline) = deadline {
+        if deadline <= tokio::time::Instant::now() {
+            return Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "request deadline expired"));
+        }
         tokio::time::timeout_at(deadline, task).await.map_err(|_| {
             ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "request deadline expired")
         })?

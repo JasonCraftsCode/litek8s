@@ -349,7 +349,7 @@ mod tests {
         };
         let attrs = crate::kube::rbac::Attributes::non_resource("get", "/test");
         for finish in ["eof", "error", "drop", "timeout"] {
-            let seat = apf.admit(state.store(), None, &attrs).await.1.unwrap().unwrap();
+            let seat = apf.admit(state.store(), None, &attrs, None).await.1.unwrap().unwrap();
             let (upstream, mut receive) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(1);
             let body = StreamBody::new(futures_util::stream::poll_fn(move |cx| receive.poll_recv(cx))).boxed_unsync();
             let deadline = Instant::now() + if finish == "timeout" { Duration::from_millis(30) } else { Duration::from_secs(5) };

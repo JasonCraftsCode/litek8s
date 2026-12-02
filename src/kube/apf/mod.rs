@@ -250,6 +250,7 @@ impl Apf {
         store: &Store,
         user: Option<&UserInfo>,
         attrs: &Attributes,
+        wait_until: Option<tokio::time::Instant>,
     ) -> (Classification, Result<Option<Seat>, Rejection>) {
         let (classification, admission) = {
             let mut state = self.state.lock().unwrap();
@@ -260,7 +261,8 @@ impl Apf {
             Admission::Execute(seat) => Ok(seat),
             Admission::Reject(reason) => Err(reason),
             Admission::Wait(_waiter, receiver) => {
-                match tokio::time::timeout(WAIT_LIMIT, receiver).await {
+                let wait_until = wait_until.unwrap_or_else(|| tokio::time::Instant::now() + WAIT_LIMIT);
+                match tokio::time::timeout_at(wait_until, receiver).await {
                     Ok(Ok(seat)) => Ok(Some(seat)),
                     Ok(Err(_)) => Err(Rejection::Reconfigured),
                     Err(_) => Err(Rejection::Timeout),
@@ -698,7 +700,7 @@ mod tests {
             (Some(&admin), "GET", "/api/v1/pods", "exempt", "exempt"),
         ] {
             let attrs = rbac::attributes_of(method, path, &Default::default());
-            let (classification, seat) = apf.admit(&store, user, &attrs).await;
+            let (classification, seat) = apf.admit(&store, user, &attrs, None).await;
             assert_eq!(classification.flow_uid, flow, "{method} {path}");
             assert_eq!(classification.priority_uid, level);
             assert_eq!(seat.unwrap().is_none(), level == "exempt");
@@ -723,7 +725,7 @@ mod tests {
             &[("watch".into(), "true".into())].into(),
         );
         assert_eq!(
-            apf.admit(&store, None, &attrs).await.0.flow_uid,
+            apf.admit(&store, None, &attrs, None).await.0.flow_uid,
             "global-default"
         );
         let key = ObjectKey::new(GROUP, config::LEVELS, "", "test");
@@ -731,7 +733,7 @@ mod tests {
             "spec": {"type": "Limited", "limited": {"nominalConcurrencyShares": 1, "borrowingLimitPercent": 0,
                 "limitResponse": {"type": "Reject"}}}
         })).unwrap();
-        let (classification, seat) = apf.admit(&store, None, &attrs).await;
+        let (classification, seat) = apf.admit(&store, None, &attrs, None).await;
         assert_eq!(classification.flow_uid, "a");
         assert_eq!(
             apf.state
@@ -744,7 +746,7 @@ mod tests {
                 .distinguisher(&ANONYMOUS, &attrs),
             "default"
         );
-        let (_, rejected) = apf.admit(&store, None, &attrs).await;
+        let (_, rejected) = apf.admit(&store, None, &attrs, None).await;
         assert!(matches!(rejected, Err(Rejection::ConcurrencyLimit)));
         let cluster = rbac::attributes_of(
             "GET",
@@ -752,12 +754,12 @@ mod tests {
             &[("watch".into(), "true".into())].into(),
         );
         assert_eq!(
-            apf.admit(&store, None, &cluster).await.0.flow_uid,
+            apf.admit(&store, None, &cluster, None).await.0.flow_uid,
             "global-default"
         );
         store.delete(&key, None).unwrap();
         assert_eq!(
-            apf.admit(&store, None, &attrs).await.0.flow_uid,
+            apf.admit(&store, None, &attrs, None).await.0.flow_uid,
             "global-default"
         );
         drop(seat);

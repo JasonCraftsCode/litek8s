@@ -84,8 +84,9 @@ available. Use a non-privileged identity to measure a limited workload.
   reservation contributes only its lendable share to the shared pool.
 - Queue selection uses Kubernetes shuffle sharding. Dispatch uses round
   robin at one seat per request. Kubernetes uses virtual service time and
-  request work estimates. litek8s uses a fixed queue deadline and retry
-  interval.
+  request work estimates. An ordinary request can wait in the queue for
+  one quarter of its deadline, measured from receipt. Watches have a
+  ten-second queue limit. Queue rejection returns a fixed retry interval.
 - Bootstrap stores the default objects at startup and during HA leader
   bootstrap. Continuous reconciliation of bootstrap objects, automatic
   `Dangling` status conditions, upstream APF debug endpoints and full

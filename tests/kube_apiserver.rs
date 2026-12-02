@@ -1367,6 +1367,14 @@ async fn apf_http_overload_reconfiguration_and_watch_initialization() -> Result<
     // rejection and cancellation can be tested without CPU timing races.
     let active = open("POST", configmaps, 200).await?;
     wait_for("executing_requests", 1).await?;
+    let request = format!("{pods}?timeout=2s");
+    let mut timed = BufReader::new(open("GET", &request, 0).await?);
+    wait_for("queued_requests", 1).await?;
+    let mut status = String::new();
+    tokio::time::timeout(Duration::from_millis(1200), timed.read_line(&mut status)).await??;
+    assert!(status.starts_with("HTTP/1.1 429"), "{status}");
+    drop(timed);
+    wait_for("queued_requests", 0).await?;
     let queued = open("GET", &watch_path, 0).await?;
     wait_for("queued_requests", 1).await?;
     let rejected = open("GET", pods, 0).await?;
