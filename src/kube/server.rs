@@ -2914,13 +2914,26 @@ impl ApiState {
         &self,
         rt: &ResourceType,
         key: &ObjectKey,
-        old: Value,
-        expected: Option<u64>,
+        mut old: Value,
+        mut expected: Option<u64>,
         grace: Option<i64>,
     ) -> Result<Value, StoreError> {
+        let mut marked_force = false;
         if is_pods(rt) {
             if let Some(marked) = self.graceful_pod_delete(key, &old, expected, grace)? {
                 return Ok(marked);
+            }
+            if grace.is_some_and(|seconds| seconds <= 0)
+                && old.pointer("/spec/nodeName").and_then(Value::as_str).is_some_and(|node| !node.is_empty())
+                && meta(&old).get("deletionGracePeriodSeconds").and_then(Value::as_i64) != Some(0)
+            {
+                // Persist explicit zero grace before removing the Pod. Agents
+                // see the same intent whether they process the update or the deletion.
+                old["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                old["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+                old = self.store.update(key.clone(), old, expected)?;
+                expected = resource_version(&old);
+                marked_force = true;
             }
         }
         if rt.group.is_empty() && rt.plural == "namespaces" {
@@ -2935,7 +2948,10 @@ impl ApiState {
             marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
             return self.store.update(key.clone(), marked, expected);
         }
-        let gone = self.store.delete(key, expected)?;
+        let gone = match self.store.delete(key, expected) {
+            Err(StoreError::NotFound) if marked_force => return Ok(old),
+            result => result?,
+        };
         self.after_delete(rt, &gone);
         Ok(gone)
     }

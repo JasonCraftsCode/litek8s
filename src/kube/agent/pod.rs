@@ -32,7 +32,7 @@ use crate::kube::quantity;
 
 pub(crate) enum PodMsg {
     Update(Value),
-    Delete,
+    Delete { force: bool },
     Died(String),
     Probe(ProbeResult),
     /// Something the worker waits for happened (an image pull finished).
@@ -230,7 +230,7 @@ pub(crate) async fn run<R: PodRuntime>(
     let mut adopted = false;
     let mut link = agent.subscribe_link();
     let deleting = |pod: &Value| pod.pointer("/metadata/deletionTimestamp").is_some_and(|v| !v.is_null());
-    let removed = loop {
+    let (removed, force) = loop {
         if !adopted {
             match w.adopt().await {
                 Ok(()) => adopted = true,
@@ -241,7 +241,7 @@ pub(crate) async fn run<R: PodRuntime>(
             }
         }
         if adopted && deleting(&w.pod) {
-            break false;
+            break (false, false);
         }
         if adopted && finished && w.sandbox.is_none() {
             // The phase survived an agent restart. Finish CSI cleanup
@@ -259,8 +259,8 @@ pub(crate) async fn run<R: PodRuntime>(
         let wake = w.wake_at.take();
         tokio::select! {
             msg = rx.recv() => match msg {
-                None => break false,
-                Some(PodMsg::Delete) => break true,
+                None => break (false, false),
+                Some(PodMsg::Delete { force }) => break (true, force),
                 Some(PodMsg::Update(pod)) => w.update(pod).await,
                 Some(PodMsg::Died(id)) => w.on_exit(&id).await,
                 Some(PodMsg::Probe(result)) => w.on_probe(result).await,
@@ -288,15 +288,15 @@ pub(crate) async fn run<R: PodRuntime>(
             _ = sleep_until(wake) => {}
             changed = link.changed() => {
                 if changed.is_err() {
-                    break false;
+                    break (false, false);
                 }
                 // Reconnected: send the full status again.
                 w.last_sent = None;
             }
         }
     };
-    w.teardown(removed).await;
-    if deleting(&w.pod) {
+    w.teardown(force).await;
+    if !removed && deleting(&w.pod) {
         w.notify_stopped().await;
         let period = Duration::from_secs(5);
         let mut retry = tokio::time::interval_at(Instant::now() + period, period);
@@ -304,7 +304,7 @@ pub(crate) async fn run<R: PodRuntime>(
             tokio::select! {
                 message = rx.recv() => match message {
                     Some(PodMsg::Update(pod)) => w.pod = pod,
-                    None | Some(PodMsg::Delete) => break,
+                    None | Some(PodMsg::Delete { .. }) => break,
                     _ => {}
                 },
                 _ = retry.tick() => w.notify_stopped().await,
@@ -1854,9 +1854,8 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
-    async fn teardown(&mut self, removed: bool) {
-        // A PodDelete can arrive without a preceding PodUpsert on a forced delete.
-        let grace = if removed {
+    async fn teardown(&mut self, force: bool) {
+        let grace = if force {
             0
         } else {
             self.pod
@@ -1867,36 +1866,65 @@ impl<R: PodRuntime> Worker<R> {
                 .min(30)
         };
         let rt = self.agent.runtime().clone();
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(grace);
+        let (main_stops, main_stopped) = watch::channel(());
+        let mut previous_sidecar = None;
         let mut ids = Vec::new();
         let mut stops = Vec::new();
-        let containers = std::mem::take(&mut self.main).into_iter().chain(std::mem::take(&mut self.init));
+        let containers = std::mem::take(&mut self.main)
+            .into_iter()
+            .chain(std::mem::take(&mut self.init).into_iter().rev());
         for mut c in containers {
             c.stop_probes();
             let pre_stop = c.id.as_deref().filter(|_| grace > 0 && c.running()).and_then(|id| {
                 let hook = c.spec.pointer("/lifecycle/preStop").filter(|h| h.is_object())?.clone();
                 Some((hook, self.hook_target(&c, id)))
             });
-            for (id, hook) in [(c.id, pre_stop), (c.previous_id, None)] {
+            for (id, hook, current) in [(c.id, pre_stop, true), (c.previous_id, None, false)] {
                 let Some(id) = id else { continue };
+                let mut prerequisites = [None, None];
+                let stopped = if current && c.sidecar {
+                    // A sidecar waits for the app containers and the next
+                    // declared sidecar, up to the Pod's remaining grace.
+                    prerequisites = [Some(main_stopped.clone()), previous_sidecar.take()];
+                    let (stopped, signal) = watch::channel(());
+                    previous_sidecar = Some(signal);
+                    Some(stopped)
+                } else if current && !c.init && !c.ephemeral {
+                    Some(main_stops.clone())
+                } else {
+                    None
+                };
                 ids.push(id.clone());
                 let rt = rt.clone();
                 stops.push(tokio::spawn(async move {
-                    let mut remaining = grace;
                     if let Some((hook, target)) = hook {
-                        let started = Instant::now();
-                        let budget = Duration::from_secs(grace);
-                        let _ = tokio::time::timeout(budget, probe::run_handler(&*rt, &hook, &target, budget)).await;
-                        remaining = remaining.saturating_sub(started.elapsed().as_secs());
+                        let budget = deadline.saturating_duration_since(Instant::now());
+                        if !budget.is_zero() {
+                            let _ = tokio::time::timeout_at(deadline, probe::run_handler(&*rt, &hook, &target, budget)).await;
+                        }
                     }
-                    // Kubelet gives each container a final shutdown window after its own hook.
-                    if grace > 0 {
-                        remaining = remaining.max(MIN_STOP_GRACE_SECONDS);
+                    if prerequisites.iter().any(Option::is_some) {
+                        let _ = tokio::time::timeout_at(deadline, async {
+                            for mut prerequisite in prerequisites.into_iter().flatten() {
+                                // A completed stop drops its sender.
+                                let _ = prerequisite.changed().await;
+                            }
+                        }).await;
                     }
-                    let _ = rt.stop(&id, Duration::from_secs(remaining)).await;
-                    let _ = rt.remove(&id).await;
+                    let remaining = grace.saturating_sub(started.elapsed().as_secs()).max(MIN_STOP_GRACE_SECONDS);
+                    // Even zero-grace deletion gives the process its stop signal.
+                    if rt.stop(&id, Duration::from_secs(remaining)).await.is_ok() {
+                        drop(stopped);
+                        let _ = rt.remove(&id).await;
+                    } else if rt.remove(&id).await.is_err() && stopped.is_some() {
+                        tokio::time::sleep_until(deadline).await;
+                    }
                 }));
             }
         }
+        drop(main_stops);
         for s in stops {
             let _ = s.await;
         }
@@ -2073,25 +2101,29 @@ mod tests {
             pending: Default::default(),
             next_id: Default::default(),
         })));
-        for (force, expected) in [
-            (false, [("sibling", 4), ("short", 3), ("long", 2)]),
-            (true, [("long", 0), ("short", 0), ("sibling", 0)]),
-        ] {
+        for (force, sidecars) in [(false, false), (true, false), (false, true)] {
             let mut pod = json!({
                 "metadata": {"name": "test", "namespace": "default", "uid": "test"},
                 "spec": {
-                    "terminationGracePeriodSeconds": 30,
+                    "terminationGracePeriodSeconds": 4,
                     "containers": [
-                        {"name": "long", "image": "cached:test", "lifecycle": {"preStop": {"sleep": {"seconds": 30}}}},
+                        {"name": "long", "image": "cached:test", "lifecycle": {"preStop": {"sleep": {"seconds": if sidecars { 2 } else { 30 }}}}},
                         {"name": "short", "image": "cached:test", "lifecycle": {"preStop": {"sleep": {"seconds": 1}}}},
                         {"name": "sibling", "image": "cached:test"},
                     ],
                 },
             });
-            agent.upsert(pod.clone());
+            if sidecars {
+                pod["spec"]["initContainers"] = json!([
+                    {"name": "first-sidecar", "image": "cached:test", "restartPolicy": "Always"},
+                    {"name": "last-sidecar", "image": "cached:test", "restartPolicy": "Always"},
+                ]);
+            }
+            agent.upsert(pod);
             let running_ids = || {
                 let views = agent.views.lock().unwrap();
-                let view = views.get("test").filter(|view| view.containers.len() == 3)?;
+                let count = if sidecars { 5 } else { 3 };
+                let view = views.get("test").filter(|view| view.containers.len() == count)?;
                 view.containers
                     .iter()
                     .map(|(name, (id, _))| Some((id.clone()?, name.clone())))
@@ -2108,13 +2140,7 @@ mod tests {
             .await
             .expect("pod containers did not start");
 
-            if force {
-                agent.tell("test", PodMsg::Delete);
-            } else {
-                pod["metadata"]["deletionTimestamp"] = json!(now_str());
-                pod["metadata"]["deletionGracePeriodSeconds"] = json!(4);
-                agent.upsert(pod);
-            }
+            agent.tell("test", PodMsg::Delete { force });
             tokio::time::timeout(Duration::from_secs(8), async {
                 while agent.has_worker("test") {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2130,8 +2156,15 @@ mod tests {
                 .collect();
             if force {
                 stops.sort_unstable();
+                assert_eq!(stops, [("long", 2), ("short", 2), ("sibling", 2)]);
+            } else {
+                assert_eq!(stops[..3], [("sibling", 4), ("short", 3), ("long", 2)]);
+                if sidecars {
+                    assert_eq!(stops[3..], [("last-sidecar", 2), ("first-sidecar", 2)]);
+                } else {
+                    assert_eq!(stops.len(), 3);
+                }
             }
-            assert_eq!(stops, expected);
         }
     }
 

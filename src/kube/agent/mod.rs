@@ -872,7 +872,7 @@ impl<R: PodRuntime> Agent<R> {
                 }
             }
             Message::PodUpsert { pod } => self.upsert(pod),
-            Message::PodDelete { uid } => self.tell(&uid, pod::PodMsg::Delete),
+            Message::PodDelete { uid, force } => self.tell(&uid, pod::PodMsg::Delete { force }),
             Message::SyncDone => {
                 let agent = self.clone();
                 tokio::spawn(async move { agent.cleanup_orphans().await });
