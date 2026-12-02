@@ -185,7 +185,7 @@ pub fn request_info(method: &Method, path: &str, query: &HashMap<String, String>
     let resource = rest.first().copied().unwrap_or_default();
     let name = rest.get(1).copied();
     let subresource = rest.get(2).copied().unwrap_or_default();
-    let watch = *method == Method::GET && (legacy_watch || (name.is_none() && super::rbac::watch_query_enabled(query)));
+    let watch = legacy_watch || (matches!(*method, Method::GET | Method::HEAD) && name.is_none() && super::rbac::watch_query_enabled(query));
     let verb = match *method {
         _ if upgrade => "CONNECT",
         Method::GET | Method::HEAD if watch => "WATCH",

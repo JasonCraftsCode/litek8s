@@ -178,9 +178,7 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
     let mut a = Attributes { resource_request: true, api_group: group.into(), api_version: version.into(), ..Default::default() };
     let mut verb = verb_of_method.to_string();
     if rest[0] == "watch" {
-        if method == "GET" {
-            verb = "watch".into();
-        }
+        verb = "watch".into();
         rest = &rest[1..];
     }
     if rest.first() == Some(&"namespaces") && rest.len() > 1 {
@@ -205,7 +203,7 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
             _ => {}
         }
     }
-    if method == "GET" && verb == "list" && watch_query_enabled(query) {
+    if matches!(method, "GET" | "HEAD") && verb == "list" && watch_query_enabled(query) {
         verb = "watch".into();
     }
     if matches!(verb.as_str(), "list" | "watch") && a.name.is_empty() {
@@ -890,11 +888,13 @@ mod tests {
         assert_eq!(a.verb, "watch");
         for (method, path, value, expected) in [
             ("GET", "/apis/metrics.k8s.io/v1beta1/pods", "True", "watch"),
+            ("HEAD", "/apis/metrics.k8s.io/v1beta1/pods", "True", "watch"),
             ("GET", "/apis/metrics.k8s.io/v1beta1/pods", "", "watch"),
             ("GET", "/apis/metrics.k8s.io/v1beta1/pods", "FALSE", "list"),
             ("GET", "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods/example", "true", "get"),
             ("POST", "/apis/metrics.k8s.io/v1beta1/pods", "true", "create"),
             ("GET", "/apis/metrics.k8s.io/v1beta1/watch/pods", "0", "watch"),
+            ("DELETE", "/api/v1/watch/pods", "0", "watch"),
         ] {
             assert_eq!(attributes_of(method, path, &q(&[("watch", value)])).verb, expected);
         }

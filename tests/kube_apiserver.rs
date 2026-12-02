@@ -156,6 +156,20 @@ async fn crud_patch_and_conflicts() -> Result<()> {
 }
 
 #[tokio::test]
+async fn legacy_watch_routes_reject_mutations() -> Result<()> {
+    let addr = start().await?;
+    let collection = "/api/v1/namespaces/default/configmaps";
+    assert_eq!(post(&addr, collection, cm("keep", json!({}))).await?.0, 201);
+    let legacy = "/api/v1/watch/namespaces/default/configmaps";
+    let created = cm("unexpected", json!({})).to_string();
+    assert_eq!(call(&addr, "POST", legacy, "application/json", &created).await?.0, 405);
+    assert_eq!(call(&addr, "DELETE", &format!("{legacy}/keep"), "application/json", "").await?.0, 405);
+    assert_eq!(get(&addr, &format!("{collection}/unexpected")).await?.0, 404);
+    assert_eq!(get(&addr, &format!("{collection}/keep")).await?.0, 200);
+    Ok(())
+}
+
+#[tokio::test]
 async fn watch_resumes_from_resource_version() -> Result<()> {
     let addr = start().await?;
     let base = "/api/v1/namespaces/default/configmaps";

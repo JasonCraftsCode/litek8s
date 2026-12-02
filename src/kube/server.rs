@@ -1127,9 +1127,8 @@ impl Req {
     pub(crate) fn query_all(&self, key: &str) -> Vec<String> {
         self.raw_query
             .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .filter(|(k, _)| percent_decode(k) == key)
-            .map(|(_, v)| percent_decode(v))
+            .filter_map(decode_query_pair)
+            .filter_map(|(k, v)| (k == key).then_some(v))
             .collect()
     }
 
@@ -1404,14 +1403,23 @@ fn text_response(body: &'static str) -> Response<Body> {
 
 fn parse_query(raw: Option<&str>) -> HashMap<String, String> {
     let mut query = HashMap::new();
-    for pair in raw.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        query.entry(percent_decode(k)).or_insert_with(|| percent_decode(v));
+    for (k, v) in raw.unwrap_or_default().split('&').filter_map(decode_query_pair) {
+        query.entry(k).or_insert(v);
     }
     query
 }
 
-fn percent_decode(s: &str) -> String {
+fn decode_query_pair(pair: &str) -> Option<(String, String)> {
+    // Go's URL.Query discards malformed pairs independently, including
+    // unescaped semicolons. The proxy forwards this same query verbatim.
+    if pair.is_empty() || pair.contains(';') {
+        return None;
+    }
+    let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+    Some((percent_decode(key)?, percent_decode(value)?))
+}
+
+fn percent_decode(s: &str) -> Option<String> {
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1419,18 +1427,17 @@ fn percent_decode(s: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < bytes.len() => match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                (Some(hi), Some(lo)) => {
-                    out.push(hi << 4 | lo);
-                    i += 2;
-                }
-                _ => out.push(b'%'),
-            },
+            b'%' => {
+                let hi = hex(*bytes.get(i + 1)?)?;
+                let lo = hex(*bytes.get(i + 2)?)?;
+                out.push(hi << 4 | lo);
+                i += 2;
+            }
             b => out.push(b),
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::authn::Conn) -> Response<Body> {
@@ -1439,18 +1446,31 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         return super::ha::serve(&state, req).await;
     }
     let query = parse_query(req.uri().query());
-    if let Some(backend) = &state.etcd {
-        let path = req.uri().path();
+    let (method, path, headers) = (req.method(), req.uri().path(), req.headers());
+    let attrs = super::rbac::attributes_of(method.as_str(), path, &query);
+    let watching = attrs.verb == "watch";
+    let streaming = matches!(attrs.subresource.as_str(), "log" | "exec" | "attach" | "portforward" | "proxy");
+    let deadline = if watching || streaming {
+        None
+    } else {
+        match ordinary_request_deadline(started, query.get("timeout").map(String::as_str)) {
+            Ok(deadline) => Some(deadline),
+            Err(error) => return error.into_response(),
+        }
+    };
+    let access = async {
         // Authentication and authorization look up persisted RBAC objects,
         // so they need the same current view as the ensuing handler.
-        if !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations") {
+        if let Some(backend) = &state.etcd
+            && !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations")
+        {
             let minimum = query.get("resourceVersion").and_then(|rv| rv.parse().ok());
-            if let Err(error) = backend.barrier(minimum).await {
-                return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", error.to_string()).into_response();
-            }
+            backend.barrier(minimum).await.map_err(|error|
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", error.to_string()))?;
         }
-    }
-    let user = match super::authn::check(&state, req.method(), req.uri().path(), &query, req.headers(), conn).await {
+        super::authn::check(&state, method, path, &query, headers, conn).await
+    };
+    let user = match before_deadline(deadline, access).await {
         Ok(user) => user,
         Err(e) => {
             if state.log_requests {
@@ -1495,17 +1515,6 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
     };
     // Queue before collecting the body. A queued write retains its request
     // head, not up to MAX_BODY_BYTES of decoded application data.
-    let attrs = super::rbac::attributes_of(parts.method.as_str(), &path, &query);
-    let watching = attrs.verb == "watch";
-    let streaming = matches!(attrs.subresource.as_str(), "log" | "exec" | "attach" | "portforward" | "proxy");
-    let deadline = if watching || streaming {
-        None
-    } else {
-        match ordinary_request_deadline(started, query.get("timeout").map(String::as_str)) {
-            Ok(deadline) => Some(deadline),
-            Err(error) => return error.into_response(),
-        }
-    };
     let apf = if super::authn::is_agent_rpc(&parts.method, &path) || path == "/cacerts" || (streaming && !watching) {
         None
     } else {
@@ -1556,23 +1565,13 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         upgrade: std::sync::Mutex::new(upgrade),
         user,
     };
-    if let Some(resp) = crate::obs::api::route(&state, &req.method, &path, &req.raw_query, &req.body, &req.content_type).await {
-        let mut resp = resp;
-        if let Some(classification) = classification {
-            classification.set_headers(resp.headers_mut());
+    let routed = async {
+        if let Some(resp) = crate::obs::api::route(&state, &req.method, &path, &req.raw_query, &req.body, &req.content_type).await {
+            return Ok(resp);
         }
-        return resp;
-    }
-    let routed = route(&state, &path, &req, seat);
-    let result = if let Some(deadline) = deadline {
-        match tokio::time::timeout_at(deadline, routed).await {
-            Ok(result) => result,
-            Err(_) => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "request deadline expired")),
-        }
-    } else {
-        routed.await
+        route(&state, &path, &req, seat).await
     };
-    let mut resp = match result {
+    let mut resp = match before_deadline(deadline, routed).await {
         Ok(resp) => resp,
         Err(error) => error.into_response(),
     };
@@ -1610,6 +1609,16 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
     let info = super::metrics::request_info(&req.method, &path, &req.query, &req.content_type, parts.headers.contains_key(hyper::header::UPGRADE));
     let (resp_parts, body) = resp.into_parts();
     Response::from_parts(resp_parts, state.request_metrics.observe(info, code, body))
+}
+
+async fn before_deadline<T>(deadline: Option<tokio::time::Instant>, task: impl std::future::Future<Output = Result<T, ApiError>>) -> Result<T, ApiError> {
+    if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, task).await.map_err(|_| {
+            ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "request deadline expired")
+        })?
+    } else {
+        task.await
+    }
 }
 
 fn ordinary_request_deadline(started: Instant, timeout: Option<&str>) -> Result<tokio::time::Instant, ApiError> {
@@ -2048,7 +2057,8 @@ async fn resource_request(
     }
     // Legacy `/api/v1/watch/...` form.
     let (legacy_watch, rest) = match rest {
-        ["watch", tail @ ..] => (true, tail),
+        ["watch", tail @ ..] if req.method == Method::GET => (true, tail),
+        ["watch", ..] => return Err(ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "legacy watch URLs require GET")),
         other => (false, other),
     };
     if group.is_empty() {
@@ -5445,6 +5455,8 @@ mod tests {
         let received = Instant::now() - Duration::from_secs(5);
         let deadline = ordinary_request_deadline(received, Some("3s")).unwrap();
         assert_eq!(deadline.into_std(), received + Duration::from_secs(3));
+        let access = std::future::pending::<Result<(), ApiError>>();
+        assert_eq!(before_deadline(Some(deadline), access).await.unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
         let result = read_request_body(stalled, deadline).await;
         assert_eq!(result.unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
         let regular = Full::new(Bytes::from_static(b"{}"));
@@ -5486,6 +5498,10 @@ mod tests {
         assert_eq!(q["watch"], "true");
         assert_eq!(q["x"], "");
         assert_eq!(parse_query(Some("watch=True&watch=false"))["watch"], "True");
+        let q = parse_query(Some("watch=%xy&watch=false&timeout=5ms;bad&ok=%3B&err=%"));
+        assert_eq!(q["watch"], "false");
+        assert_eq!(q["ok"], ";");
+        assert!(!q.contains_key("timeout") && !q.contains_key("err"));
     }
 
     #[tokio::test]
