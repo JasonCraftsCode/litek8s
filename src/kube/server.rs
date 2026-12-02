@@ -5017,14 +5017,21 @@ impl ApiState {
     /// Delete an object (background propagation: the garbage collector
     /// removes dependents).
     pub(crate) fn delete_named(&self, group: &str, plural: &str, ns: &str, name: &str) -> Result<Value, ApiError> {
+        self.delete_named_at_version(group, plural, ns, name, None)
+    }
+
+    pub(crate) fn delete_named_at_version(&self, group: &str, plural: &str, ns: &str, name: &str, expected: Option<u64>) -> Result<Value, ApiError> {
         let rt = self.internal_rt(group, plural)?;
         let key = key_for(&rt, Some(ns), name);
         let old = self
             .store
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, name))?;
+        if expected.is_some() && expected != resource_version(&old) {
+            return Err(ApiError::from_store(StoreError::Conflict, &rt, name));
+        }
         self.admit_internal(&rt, "DELETE", ns, name, None, Some(&old), old.clone())?;
-        self.delete_object(&rt, &key, old, None)
+        self.delete_object(&rt, &key, old, expected)
             .map_err(|e| ApiError::from_store(e, &rt, name))
     }
 

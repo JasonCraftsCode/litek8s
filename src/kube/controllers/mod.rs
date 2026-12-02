@@ -56,7 +56,7 @@ pub(crate) enum Kind {
     Service,
     /// Per-namespace bootstrap objects (`kube-root-ca.crt`).
     Namespace,
-    /// Reclaim the volume of a deleted claim.
+    /// Reclaim the volume of a deleted claim (`claim|uid`).
     VolumeClaim,
     BindClaim,
     CsiVolume,
@@ -466,7 +466,8 @@ impl Manager {
             ("", "configmaps") if name == super::defaults::ROOT_CA_CONFIGMAP => self.enqueue(Kind::Namespace, "", ns),
             ("", "persistentvolumeclaims") => {
                 if event.event == EventType::Deleted {
-                    self.enqueue(Kind::VolumeClaim, ns, name);
+                    let deleted_claim = format!("{name}|{}", util::uid(obj));
+                    self.enqueue(Kind::VolumeClaim, ns, &deleted_claim);
                 }
                 if event.event != EventType::Deleted
                     && (self.api.integrations().enable_csi || csi::claim_protected(obj)
@@ -635,7 +636,10 @@ impl Manager {
                     })
                 }) => csi::reconcile_namespace(&api, name),
             Kind::Namespace => misc::reconcile_namespace(&api, name),
-            Kind::VolumeClaim => misc::reclaim_volumes(&api, ns, name),
+            Kind::VolumeClaim => match name.split_once('|') {
+                Some((claim, uid)) => misc::reclaim_volumes(&api, ns, claim, uid),
+                None => Ok(None),
+            },
             Kind::BindClaim => csi::reconcile_claim(&api, ns, name, api.integrations().enable_csi),
             Kind::CsiVolume => csi::reconcile_volume(&api, name),
             Kind::Node => node_lifecycle::reconcile(&api, name, self.health.get(name)),

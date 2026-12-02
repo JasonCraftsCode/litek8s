@@ -229,6 +229,13 @@ pub(crate) fn claim_protected(claim: &Value) -> bool {
         .is_some_and(|finalizers| finalizers.iter().any(|f| f == CLAIM_PROTECTION))
 }
 
+fn binding_completed(claim: &Value) -> bool {
+    claim
+        .pointer("/metadata/annotations/pv.kubernetes.io~1bind-completed")
+        .and_then(Value::as_str)
+        .is_some()
+}
+
 /// Return a matching named PV or an available CSI PV. A named local or
 /// hostPath PV can finish binding without a CSI class or driver.
 pub(crate) fn matching_volume(
@@ -257,10 +264,7 @@ pub(crate) fn matching_volume(
             .into_iter()
             .collect()
     };
-    let binding_started = s(claim, "/status/phase") == "Bound"
-        || claim
-            .pointer("/metadata/annotations/pv.kubernetes.io~1bind-completed")
-            .is_some();
+    let completed = binding_completed(claim);
     candidates
         .into_iter()
         .filter_map(|pv| {
@@ -284,7 +288,7 @@ pub(crate) fn matching_volume(
             }
             // A retry can complete the status write for the existing
             // reservation. Never adopt a replacement by name alone.
-            if binding_started && (!prebound || s(&pv, "/spec/claimRef/uid") != uid) {
+            if completed && (!prebound || s(&pv, "/spec/claimRef/uid") != uid) {
                 return None;
             }
             let capacity = pv
@@ -443,6 +447,34 @@ pub(crate) fn reconcile_claim(
         return Ok(None);
     }
     let volume = api.get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName"));
+    if let Some(pv) = &volume
+        && (has_local_source(pv) || (enable_csi && has_csi_source(pv)))
+        && binding_completed(&claim)
+        && (s(pv, "/spec/claimRef/uid") != s(&claim, "/metadata/uid")
+            || s(pv, "/spec/claimRef/name") != name
+            || s(pv, "/spec/claimRef/namespace") != ns)
+    {
+        if s(&claim, "/status/phase") != "Lost" {
+            // The current PV may be a same-name replacement. Keep the
+            // binding name for diagnosis and require the original identity.
+            util::write_status(
+                api,
+                "",
+                "persistentvolumeclaims",
+                &claim,
+                json!({"phase": "Lost"}),
+            )?;
+            util::record_event(
+                api,
+                &claim,
+                "Warning",
+                "ClaimMisbound",
+                "The named volume no longer has this claim's reservation",
+                "persistentvolume-controller",
+            );
+        }
+        return Ok(None);
+    }
     if let Some(pv) = volume.as_ref().filter(|pv| !has_csi_source(pv)) {
         if util::claim_bound_to_volume(&claim, pv) && s(pv, "/status/phase") == "Bound" {
             protect_claim(api, &claim)?;
@@ -722,6 +754,7 @@ mod tests {
             "metadata": {"name": "disk"},
             "spec": {
                 "hostPath": {"path": "/volume"}, "claimRef": {"name": "data", "namespace": "default"},
+                "persistentVolumeReclaimPolicy": "Delete",
                 "accessModes": ["ReadWriteOnce"], "capacity": {"storage": "1Gi"}
             }
         }))?;
@@ -732,6 +765,15 @@ mod tests {
         let volume = || api.get_object("", "persistentvolumes", "", "disk").unwrap();
         reconcile_claim(&api, "default", "other", false)?;
         assert!(!util::claim_bound_to_volume(&claim("other"), &volume()));
+        // A status imported without a completion marker cannot prevent the
+        // controller from finishing an explicit, matching prebinding.
+        util::write_status(
+            &api,
+            "",
+            "persistentvolumeclaims",
+            &claim("data"),
+            json!({"phase": "Bound"}),
+        )?;
         reconcile_claim(&api, "default", "data", false)?;
         assert!(util::claim_bound_to_volume(&claim("data"), &volume()));
 
@@ -740,6 +782,16 @@ mod tests {
         replacement["spec"]["claimRef"]["uid"] = json!("different-claim");
         api.update_object("", "persistentvolumes", replacement)?;
         reconcile_claim(&api, "default", "data", false)?;
+        assert_eq!(s(&volume(), "/spec/claimRef/uid"), "different-claim");
+        assert_eq!(s(&claim("data"), "/status/phase"), "Lost");
+        let uid = util::uid(&claim("data"));
+        api.delete_named("", "persistentvolumeclaims", "default", "data")?;
+        reconcile_claim(&api, "default", "data", false)?;
+        assert!(
+            api.get_object("", "persistentvolumeclaims", "default", "data")
+                .is_none()
+        );
+        super::super::misc::reclaim_volumes(&api, "default", "data", &uid)?;
         assert_eq!(s(&volume(), "/spec/claimRef/uid"), "different-claim");
         Ok(())
     }

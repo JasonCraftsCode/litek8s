@@ -311,13 +311,15 @@ pub(crate) fn reconcile_namespace(api: &ApiState, ns: &str) -> Result<Requeue, A
 pub(crate) const LOCAL_PROVISIONER: &str = "litek8s.dev/local-path";
 
 /// A claim was deleted: delete (or release) the volume that was bound to it.
-pub(crate) fn reclaim_volumes(api: &ApiState, ns: &str, claim: &str) -> Result<Requeue, ApiError> {
-    if api.get_object("", "persistentvolumeclaims", ns, claim).is_some() {
+pub(crate) fn reclaim_volumes(api: &ApiState, ns: &str, claim: &str, uid: &str) -> Result<Requeue, ApiError> {
+    if uid.is_empty() || api.get_object("", "persistentvolumeclaims", ns, claim).is_some() {
         return Ok(None);
     }
     let (pvs, _) = api.store().list("", "persistentvolumes", None);
     for pv in pvs {
-        if s(&pv, "/spec/claimRef/namespace") != ns || s(&pv, "/spec/claimRef/name") != claim {
+        if s(&pv, "/spec/claimRef/namespace") != ns || s(&pv, "/spec/claimRef/name") != claim
+            || s(&pv, "/spec/claimRef/uid") != uid
+        {
             continue;
         }
         // The CSI volume controller coordinates detach and reclaim with
@@ -333,7 +335,11 @@ pub(crate) fn reclaim_volumes(api: &ApiState, ns: &str, claim: &str) -> Result<R
             continue;
         }
         if s(&pv, "/spec/persistentVolumeReclaimPolicy") == "Delete" {
-            let _ = api.delete_named("", "persistentvolumes", "", &util::name(&pv));
+            if let Err(error) = api.delete_named_at_version("", "persistentvolumes", "", &util::name(&pv), crate::kube::store::resource_version(&pv))
+                && !error.is_not_found()
+            {
+                return Err(error);
+            }
         } else if s(&pv, "/status/phase") != "Released" {
             util::write_status(api, "", "persistentvolumes", &pv, json!({"phase": "Released"}))?;
         }
@@ -898,10 +904,10 @@ mod tests {
         assert!(api.get_object("", "configmaps", "gone", ROOT_CA_CONFIGMAP).is_none());
     }
 
-    fn pv(api: &ApiState, name: &str, claim: &str, policy: &str) {
+    fn pv(api: &ApiState, name: &str, claim: &str, uid: &str, policy: &str) {
         let pv = json!({"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": name},
             "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"], "hostPath": {"path": "/tmp/x"},
-                "persistentVolumeReclaimPolicy": policy, "claimRef": {"namespace": "default", "name": claim}}});
+                "persistentVolumeReclaimPolicy": policy, "claimRef": {"namespace": "default", "name": claim, "uid": uid}}});
         let created = api.create_object("", "persistentvolumes", None, pv).unwrap();
         util::write_status(api, "", "persistentvolumes", &created, json!({"phase": "Bound"})).unwrap();
     }
@@ -909,30 +915,33 @@ mod tests {
     #[test]
     fn volumes_of_deleted_claims_are_deleted_or_released() {
         let api = api();
-        pv(&api, "pv-delete", "data", "Delete");
-        pv(&api, "pv-retain", "data", "Retain");
-        pv(&api, "pv-other", "logs", "Delete");
-        reclaim_volumes(&api, "default", "data").unwrap();
+        pv(&api, "pv-delete", "data", "uid-data", "Delete");
+        pv(&api, "pv-retain", "data", "uid-data", "Retain");
+        pv(&api, "pv-other", "logs", "uid-logs", "Delete");
+        pv(&api, "pv-wrong-claim", "data", "uid-different", "Delete");
+        reclaim_volumes(&api, "default", "data", "uid-data").unwrap();
 
         assert!(api.get_object("", "persistentvolumes", "", "pv-delete").is_none());
         let retained = api.get_object("", "persistentvolumes", "", "pv-retain").unwrap();
         assert_eq!(retained.pointer("/status/phase"), Some(&json!("Released")));
         let other = api.get_object("", "persistentvolumes", "", "pv-other").unwrap();
         assert_eq!(other.pointer("/status/phase"), Some(&json!("Bound")));
+        assert!(api.get_object("", "persistentvolumes", "", "pv-wrong-claim").is_some());
 
         let rv = s(&retained, "/metadata/resourceVersion").to_string();
-        reclaim_volumes(&api, "default", "data").unwrap();
+        reclaim_volumes(&api, "default", "data", "uid-data").unwrap();
         assert_eq!(s(&api.get_object("", "persistentvolumes", "", "pv-retain").unwrap(), "/metadata/resourceVersion"), rv);
     }
 
     #[test]
     fn volumes_of_existing_claims_are_kept() {
         let api = api();
-        pv(&api, "pv", "data", "Delete");
         let pvc = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "data"},
             "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}});
-        api.create_object("", "persistentvolumeclaims", Some("default"), pvc).unwrap();
-        reclaim_volumes(&api, "default", "data").unwrap();
+        let pvc = api.create_object("", "persistentvolumeclaims", Some("default"), pvc).unwrap();
+        let uid = util::uid(&pvc);
+        pv(&api, "pv", "data", &uid, "Delete");
+        reclaim_volumes(&api, "default", "data", &uid).unwrap();
         assert!(api.get_object("", "persistentvolumes", "", "pv").is_some());
     }
 
