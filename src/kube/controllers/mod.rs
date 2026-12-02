@@ -304,11 +304,13 @@ impl Manager {
             }
             self.enqueue(Kind::Node, "", &key.name);
         }
-        let (pods, _) = store.list("", "pods", None);
-        for pod in &pods {
-            if util::needs_scheduling(pod) {
-                let (ns, name) = util::ns_name(pod);
-                self.enqueue(Kind::Schedule, &ns, &name);
+        if api.integrations().scheduler == crate::integrations::Scheduler::Builtin {
+            let (pods, _) = store.list("", "pods", None);
+            for pod in &pods {
+                if scheduler::needs_scheduling(&api, pod) {
+                    let (ns, name) = util::ns_name(pod);
+                    self.enqueue(Kind::Schedule, &ns, &name);
+                }
             }
         }
         self.start_gc_scan();
@@ -426,7 +428,7 @@ impl Manager {
                 if util::controller_of(obj).is_none() {
                     self.enqueue_adopters(ns);
                 }
-                if event.event != EventType::Deleted && util::needs_scheduling(obj) {
+                if event.event != EventType::Deleted && scheduler::needs_scheduling(&self.api, obj) {
                     self.enqueue(Kind::Schedule, ns, name);
                 }
                 // A pod going away or finishing frees room on its node.
@@ -658,7 +660,13 @@ impl Manager {
             Ok(requeue) => requeue,
             // Lost a race with another writer: try again with fresh state.
             Err(e) if e.is_conflict() || e.is_already_exists() => Some(Duration::from_millis(50)),
-            Err(e) if e.is_not_found() => None,
+            Err(e) if e.is_not_found() => {
+                // A failed victim status update can return 404 while the
+                // Pod being scheduled still needs a new placement attempt.
+                let pending = key.kind == Kind::Schedule
+                    && api.get_object("", "pods", ns, name).is_some_and(|pod| scheduler::needs_scheduling(&api, &pod));
+                pending.then_some(Duration::from_millis(50))
+            }
             Err(e) => {
                 eprintln!("controllers: {:?} {ns}/{name}: {e}", key.kind);
                 Some(Duration::from_secs(5))

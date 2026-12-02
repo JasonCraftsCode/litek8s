@@ -146,6 +146,8 @@ fn parse_label_term(term: &str) -> Result<LabelRequirement> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FieldSelector(Vec<(Vec<String>, String, bool)>);
 
+const POD_SCHEDULER_PATH: [&str; 2] = ["spec", "schedulerName"];
+
 impl FieldSelector {
     pub fn parse(raw: &str) -> Result<Self> {
         let mut terms = Vec::new();
@@ -179,10 +181,17 @@ impl FieldSelector {
     }
 
     pub fn matches(&self, object: &Value) -> bool {
+        self.matches_with_pod_defaults(object, false)
+    }
+
+    pub(crate) fn matches_with_pod_defaults(&self, object: &Value, pod: bool) -> bool {
         self.0.iter().all(|(path, want, negate)| {
             let mut cur = Some(object);
             for seg in path {
                 cur = cur.and_then(|v| v.get(seg));
+            }
+            if pod && path == &POD_SCHEDULER_PATH && super::defaults::scheduler_name_is_unset(cur) {
+                return (want == super::defaults::DEFAULT_SCHEDULER) != *negate;
             }
             // core/v1 Events select on `source` as the source component.
             if let Some(Value::Object(m)) = cur {

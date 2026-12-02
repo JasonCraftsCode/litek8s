@@ -98,10 +98,6 @@ pub(crate) fn is_active(pod: &Value) -> bool {
     !is_terminal(pod) && !is_deleting(pod)
 }
 
-pub(crate) fn needs_scheduling(pod: &Value) -> bool {
-    s(pod, "/spec/nodeName").is_empty() && is_active(pod)
-}
-
 pub(crate) fn condition<'a>(obj: &'a Value, type_: &str) -> Option<&'a Value> {
     obj.pointer("/status/conditions")?
         .as_array()?

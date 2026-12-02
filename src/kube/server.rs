@@ -1885,6 +1885,7 @@ async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Option<apf::S
             "localProvisioner": state.integrations.local_provisioner,
             "enableCsi": state.integrations.enable_csi,
             "hpaController": state.integrations.hpa_controller,
+            "scheduler": state.integrations.scheduler,
             "enableRolloutPolicy": state.integrations.enable_rollout_policy,
         }))),
         ["version"] if get => Ok(json_response(StatusCode::OK, &discovery::version())),
@@ -2165,7 +2166,7 @@ async fn resource_request(
         (&Method::GET | &Method::POST, Some(name), Some("portforward")) if is_pods(rt) => {
             super::pod_streams::port_forward(state, ns.unwrap_or_default(), name, req).await
         }
-        (&Method::POST, Some(name), Some("binding")) if is_pods(rt) => state.bind(ns.unwrap_or_default(), name, req),
+        (&Method::POST, Some(name), Some("binding")) if is_pods(rt) => state.bind(rt, ns.unwrap_or_default(), name, req).await,
         (&Method::POST, Some(name), Some("token")) if rt.group.is_empty() && rt.plural == "serviceaccounts" => {
             state.token_request(ns.unwrap_or_default(), name, req)
         }
@@ -2220,6 +2221,41 @@ async fn resource_request(
     }
 }
 
+pub(crate) fn normalize_binding(binding: &mut Value) -> Result<(), ApiError> {
+    if !binding.is_object() {
+        return Err(ApiError::bad_request("binding must be an object"));
+    }
+    for (part, fields) in [
+        ("metadata", ["name", "namespace", "uid", "resourceVersion"].as_slice()),
+        ("target", ["name", "namespace", "uid", "resourceVersion", "apiVersion", "kind", "fieldPath"].as_slice()),
+    ] {
+        let data = &binding[part];
+        if !data.is_null() && !data.is_object() {
+            return Err(ApiError::bad_request(format!("binding {part} must be an object")));
+        }
+        for &field in fields {
+            if data.get(field).is_some_and(|value| !value.is_null() && !value.is_string()) {
+                return Err(ApiError::bad_request(format!("binding {part}.{field} must be a string")));
+            }
+        }
+    }
+    for field in ["labels", "annotations"] {
+        let Some(value) = binding.get_mut("metadata").and_then(|metadata| metadata.get_mut(field))
+            .filter(|value| !value.is_null()) else { continue };
+        let invalid = || ApiError::bad_request(format!("binding {field} must be a map of strings"));
+        let map = value.as_object_mut().ok_or_else(invalid)?;
+        for entry in map.values_mut() {
+            // Decoding a null map entry into a Kubernetes string leaves its zero value.
+            if entry.is_null() {
+                *entry = Value::String(String::new());
+            } else if !entry.is_string() {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn is_pods(rt: &ResourceType) -> bool {
     rt.group.is_empty() && rt.plural == "pods"
 }
@@ -2228,11 +2264,20 @@ fn versioned_builtin(rt: &ResourceType) -> bool {
     super::certificates::versioned(rt) || super::controllers::hpa::api::versioned(rt)
 }
 
-fn serve_builtin(rt: &ResourceType, object: Value) -> Value {
-    if super::controllers::hpa::api::versioned(rt) {
+fn serve_builtin(rt: &ResourceType, mut object: Value) -> Value {
+    if is_pods(rt) {
+        default_pod_scheduler(&mut object);
+        object
+    } else if super::controllers::hpa::api::versioned(rt) {
         super::controllers::hpa::api::serve_as(rt, object)
     } else {
         super::certificates::serve_as(rt, object)
+    }
+}
+
+fn default_pod_scheduler(pod: &mut Value) {
+    if let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) {
+        defaults::default_scheduler(spec);
     }
 }
 
@@ -2366,6 +2411,83 @@ fn spec_part(obj: &Value) -> Value {
     v
 }
 
+fn finish_pod_create(rt: &ResourceType, name: &str, pod: &mut Value) -> Result<(), ApiError> {
+    if !is_pods(rt) {
+        return Ok(());
+    }
+    default_pod_scheduler(pod);
+    if pod_node_assignment(pod).is_some() && !pod_scheduling_gates(pod).is_empty() {
+        return Err(ApiError::invalid_fields(rt, name, &[
+            "spec.nodeName: Forbidden: cannot be set until all schedulingGates have been cleared".into(),
+        ]));
+    }
+    // Mutating webhooks may add containers: default them too.
+    if let Some(spec) = pod.get_mut("spec") {
+        for field in ["initContainers", "containers"] {
+            if let Some(list) = spec.get_mut(field) {
+                defaults::containers(list);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pod_node_assignment(pod: &Value) -> Option<&Value> {
+    pod.pointer("/spec/nodeName").filter(|value| !value.is_null() && *value != "")
+}
+
+fn pod_scheduling_gates(pod: &Value) -> &[Value] {
+    pod.pointer("/spec/schedulingGates").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+}
+
+fn mark_pod_scheduled(pod: &mut Value) {
+    let mut conditions = super::controllers::util::conditions_of(pod);
+    let existing = conditions.iter_mut().find(|c| c["type"] == "PodScheduled");
+    let transition = existing
+        .as_deref()
+        .filter(|c| c["status"] == "True")
+        .map(|c| c["lastTransitionTime"].clone())
+        .unwrap_or_else(|| json!(now_rfc3339()));
+    let condition = json!({"type": "PodScheduled", "status": "True", "lastProbeTime": null, "lastTransitionTime": transition});
+    match existing {
+        Some(existing) => *existing = condition,
+        None => conditions.push(condition),
+    }
+    patch::merge_patch(pod, &json!({"status": {"conditions": conditions}}));
+}
+
+fn finish_pod_update(rt: &ResourceType, name: &str, old: &Value, new: &mut Value, scheduled_node: Option<&str>) -> Result<(), ApiError> {
+    if !is_pods(rt) {
+        return Ok(());
+    }
+    // Compare the admitted object with the version used to prepare the write.
+    // Only the bundled scheduler may supply its selected node here. The
+    // Binding endpoint checks its own preconditions and commits separately.
+    default_pod_scheduler(new);
+    let mut errs = Vec::new();
+    let node_matches = match scheduled_node {
+        Some(node) => pod_node_assignment(new).and_then(Value::as_str) == Some(node),
+        None => pod_node_assignment(new) == pod_node_assignment(old),
+    };
+    if !node_matches {
+        errs.push("spec.nodeName: Forbidden: field is immutable".into());
+    }
+    if new.pointer("/spec/schedulerName") != old.pointer("/spec/schedulerName") {
+        errs.push("spec.schedulerName: Forbidden: field is immutable".into());
+    }
+    let old_gates = pod_scheduling_gates(old);
+    for (i, gate) in pod_scheduling_gates(new).iter().enumerate() {
+        if !old_gates.iter().any(|old_gate| old_gate.get("name") == gate.get("name")) {
+            errs.push(format!("spec.schedulingGates[{i}].name: Forbidden: only deletion is allowed"));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::invalid_fields(rt, name, &errs))
+    }
+}
+
 impl ApiState {
     async fn list(&self, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
         let labels = LabelSelector::parse(req.q("labelSelector").unwrap_or_default())
@@ -2401,7 +2523,7 @@ impl ApiState {
         };
         // Custom resources are selected as the requested version.
         let mut items = if rt.custom { self.served_as(rt, items).await? } else { items };
-        items.retain(|o| labels.matches(o) && fields.matches(o));
+        items.retain(|o| labels.matches(o) && fields.matches_with_pod_defaults(o, is_pods(rt)));
         let mut list_rv = rv;
         let (cont, remaining) = paginate(&mut items, item_order, req, continuation, &mut list_rv);
         let items = if rt.custom { items } else { self.served_as(rt, items).await? };
@@ -2437,10 +2559,10 @@ impl ApiState {
         let (mut items, rv) = match fields.exact_name() {
             Some(name) if ns.is_some() || !rt.namespaced => {
                 let key = key_for(rt, ns, name);
-                let found = self.store.get_raw(&key).map(|j| (key, j));
+                let found = self.store.get_raw_for_api(&key).map(|j| (key, j));
                 (found.into_iter().collect(), self.store.current_rv())
             }
-            _ => self.store.list_raw(&rt.group, &rt.plural, if rt.namespaced { ns } else { None }),
+            _ => self.store.list_raw_for_api(&rt.group, &rt.plural, if rt.namespaced { ns } else { None }),
         };
         if !labels.is_empty() || !fields.is_empty() {
             let mut selected = Vec::new();
@@ -2637,23 +2759,70 @@ impl ApiState {
     }
 
     /// `pods/binding`: what an external scheduler posts.
-    fn bind(&self, ns: &str, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
-        let binding = parse_body(req)?;
-        let node = binding.pointer("/target/name").and_then(Value::as_str).unwrap_or_default();
+    async fn bind(self: &Arc<Self>, rt: &ResourceType, ns: &str, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
+        use super::controllers::util::{is_deleting, s};
+
+        let binding_type = ResourceType { kind: "Binding".into(), ..rt.clone() };
+        let attrs = admission::Attributes {
+            rt: &binding_type, operation: "CREATE", namespace: ns, name, sub: Some("binding"),
+            old: None, dry_run: req.dry_run(), user: req.user.as_ref(),
+        };
+        let mut binding = parse_body(req)?;
+        normalize_binding(&mut binding)?;
+        let binding = admission::admit(self, &attrs, binding).await?;
+        let binding_name = s(&binding, "/metadata/name");
+        let binding_namespace = s(&binding, "/metadata/namespace");
+        if binding_name != name {
+            return Err(ApiError::bad_request("name in URL does not match name in Binding object"));
+        }
+        if !binding_namespace.is_empty() && binding_namespace != ns {
+            return Err(ApiError::bad_request("binding namespace does not match the requested pod"));
+        }
+        let node = s(&binding, "/target/name");
         if node.is_empty() {
             return Err(ApiError::bad_request("binding target name is required"));
         }
-        let rt = self.builtin("", "pods");
-        let mut pod = self
-            .store
-            .get(&key_for(&rt, Some(ns), name))
-            .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, name))?;
-        if pod.pointer("/spec/nodeName").and_then(Value::as_str).is_some_and(|n| !n.is_empty()) {
-            return Err(ApiError::new(StatusCode::CONFLICT, "Conflict", format!("pod {name} is already assigned to a node")));
+        if !binding["target"].get("kind").is_none_or(|kind| kind.is_null() || kind == "" || kind == "Node") {
+            return Err(ApiError::bad_request("binding target kind must be Node"));
         }
-        pod["spec"]["nodeName"] = json!(node);
-        self.update_object("", "pods", pod)?;
-        Ok(json_response(StatusCode::CREATED, &json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success", "code": 201})))
+        let annotations = binding.pointer("/metadata/annotations").and_then(Value::as_object);
+        let uid = s(&binding, "/metadata/uid");
+        let requested_rv = s(&binding, "/metadata/resourceVersion");
+        let key = key_for(rt, Some(ns), name);
+        let conflict = |message: &str| ApiError::new(StatusCode::CONFLICT, "Conflict", format!("pod {name}: {message}"));
+        for _ in 0..8 {
+            let mut pod = self_get(self, &key, rt, name)?;
+            if (!uid.is_empty() && uid != s(&pod, "/metadata/uid"))
+                || (!requested_rv.is_empty() && requested_rv != s(&pod, "/metadata/resourceVersion"))
+            {
+                return Err(conflict("binding precondition failed"));
+            }
+            if is_deleting(&pod) {
+                return Err(conflict("pod is being deleted"));
+            }
+            if !s(&pod, "/spec/nodeName").is_empty() {
+                return Err(conflict("pod is already assigned to a node"));
+            }
+            if !pod_scheduling_gates(&pod).is_empty() {
+                return Err(conflict("pod has scheduling gates"));
+            }
+            let expected = resource_version(&pod);
+            pod["spec"]["nodeName"] = json!(node);
+            if let Some(annotations) = annotations.filter(|map| !map.is_empty()) {
+                patch::merge_patch(&mut pod["metadata"]["annotations"], &Value::Object(annotations.clone()));
+            }
+            mark_pod_scheduled(&mut pod);
+            if !req.dry_run() {
+                match self.commit_http_update(rt, key.clone(), pod, expected).await {
+                    Ok(_) => {}
+                    // Recheck the pod and its UID if another writer changed it.
+                    Err(StoreError::Conflict) if requested_rv.is_empty() => continue,
+                    Err(e) => return Err(ApiError::from_store(e, rt, name)),
+                }
+            }
+            return Ok(json_response(StatusCode::CREATED, &json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success", "code": 201})));
+        }
+        Err(ApiError::from_store(StoreError::Conflict, rt, name))
     }
 
     /// Custom resources as the requested version (CRD conversion).
@@ -2743,14 +2912,7 @@ impl ApiState {
         };
         let mut obj = admission::admit(self, &attrs, obj).await?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
-        if is_pods(rt) {
-            // Mutating webhooks may add containers: default them too.
-            for field in ["initContainers", "containers"] {
-                if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
-                    defaults::containers(list);
-                }
-            }
-        }
+        finish_pod_create(rt, &name, &mut obj)?;
         self.track_fields(rt, None, &mut obj, incoming, req, None);
         if req.dry_run() {
             return Ok(json_response(StatusCode::CREATED, &obj));
@@ -2795,42 +2957,56 @@ impl ApiState {
         let obj = parse_resource_body(req, rt, sub)?;
         self.strict_fields(rt, req, &obj, false)?;
         let key = key_for(rt, ns, name);
-        let old = self
-            .store
-            .get(&key)
-            .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
-        let old = self.served_as(rt, vec![old]).await?.remove(0);
-        let expected = meta(&obj)
+        let requested = meta(&obj)
             .get("resourceVersion")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
         let incoming = obj.pointer("/metadata/managedFields").cloned();
-        let new = self.prepare_update(rt, &old, obj, sub, name)?;
-        let attrs = admission::Attributes {
-            rt,
-            operation: "UPDATE",
-            namespace: ns.unwrap_or_default(),
-            name,
-            sub,
-            old: Some(&old),
-            dry_run: req.dry_run(),
-            user: req.user.as_ref(),
-        };
-        let mut new = admission::admit(self, &attrs, new).await?;
-        self.check_rbac_escalation(rt, ns, &new, req)?;
-        self.track_fields(rt, Some(&old), &mut new, incoming, req, sub);
-        if req.dry_run() {
-            return Ok(json_response(StatusCode::OK, &new));
+        for _ in 0..8 {
+            let old = self_get(self, &key, rt, name)?;
+            let expected = if is_pods(rt) {
+                // Even an unconditional PUT must preserve a binding made
+                // while this request was preparing or in admission.
+                let observed = resource_version(&old);
+                if requested.is_some() && requested != observed {
+                    return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+                }
+                observed
+            } else {
+                requested
+            };
+            let old = self.served_as(rt, vec![old]).await?.remove(0);
+            let new = self.prepare_update(rt, &old, obj.clone(), sub, name)?;
+            let attrs = admission::Attributes {
+                rt,
+                operation: "UPDATE",
+                namespace: ns.unwrap_or_default(),
+                name,
+                sub,
+                old: Some(&old),
+                dry_run: req.dry_run(),
+                user: req.user.as_ref(),
+            };
+            let mut new = admission::admit(self, &attrs, new).await?;
+            self.check_rbac_escalation(rt, ns, &new, req)?;
+            finish_pod_update(rt, name, &old, &mut new, None)?;
+            self.track_fields(rt, Some(&old), &mut new, incoming.clone(), req, sub);
+            if req.dry_run() {
+                return Ok(json_response(StatusCode::OK, &new));
+            }
+            let new = self.to_storage(rt, new).await?;
+            match self.commit_http_update(rt, key.clone(), new, expected).await {
+                Ok(stored) => {
+                    let stored = self.served_as(rt, vec![stored]).await?.remove(0);
+                    return Ok(json_response(StatusCode::OK, &stored));
+                }
+                Err(StoreError::Conflict) if is_pods(rt) && requested.is_none() => continue,
+                Err(e) => return Err(ApiError::from_store(e, rt, name)),
+            }
         }
-        let new = self.to_storage(rt, new).await?;
-        let stored = self
-            .commit_http_update(rt, key, new, expected)
-            .await
-            .map_err(|e| ApiError::from_store(e, rt, name))?;
-        let stored = self.served_as(rt, vec![stored]).await?.remove(0);
-        Ok(json_response(StatusCode::OK, &stored))
+        Err(ApiError::from_store(StoreError::Conflict, rt, name))
     }
 
     async fn patch(
@@ -2890,6 +3066,7 @@ impl ApiState {
                     };
                     let mut obj = admission::admit(self, &attrs, obj).await?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
+                    finish_pod_create(rt, name, &mut obj)?;
                     set_managed_fields(&mut obj, entries);
                     if req.dry_run() {
                         return Ok(json_response(StatusCode::CREATED, &obj));
@@ -2906,6 +3083,9 @@ impl ApiState {
                 return Err(ApiError::from_store(StoreError::NotFound, rt, name));
             };
             let stored_rv = resource_version(&old);
+            if is_pods(rt) && explicit_rv.is_some() && explicit_rv != stored_rv {
+                return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+            }
             let mut old = self.served_as(rt, vec![old]).await?.remove(0);
             if is_apply {
                 quantity_json::normalize_resource(rt, sub, &mut old);
@@ -2956,6 +3136,7 @@ impl ApiState {
             };
             let mut new = admission::admit(self, &attrs, new).await?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
+            finish_pod_update(rt, name, &old, &mut new, None)?;
             match applied {
                 Some(entries) => set_managed_fields(&mut new, entries),
                 None => self.track_fields(rt, Some(&old), &mut new, incoming, req, sub),
@@ -3580,6 +3761,9 @@ impl ApiState {
         }
         new["kind"] = json!(rt.kind);
         new["apiVersion"] = json!(rt.api_version());
+        if is_pods(rt) {
+            default_pod_scheduler(&mut new);
+        }
         if !new.get("metadata").is_some_and(Value::is_object) {
             new["metadata"] = json!({});
         }
@@ -4642,6 +4826,7 @@ impl ApiState {
         };
         let filter_ns = if rt.namespaced { ns.map(str::to_string) } else { None };
         let selective = !labels.is_empty() || req.q("fieldSelector").is_some();
+        let pod_defaults = is_pods(rt);
         // With a selector, an object that stops matching is DELETED for the
         // watcher and one that starts matching is ADDED: track which match.
         let resumed = since.is_some();
@@ -4652,7 +4837,7 @@ impl ApiState {
                 if e.key.group != group || e.key.resource != plural || filter_ns.as_ref().is_some_and(|ns| &e.key.namespace != ns) {
                     return None;
                 }
-                let now = labels.matches(&e.object) && fields.matches(&e.object);
+                let now = labels.matches(&e.object) && fields.matches_with_pod_defaults(&e.object, pod_defaults);
                 if !selective {
                     return now.then(|| e.event.as_str());
                 }
@@ -4724,7 +4909,7 @@ impl ApiState {
                         }
                     }
                     let Ok(obj) = serde_json::from_slice(&raw) else { continue };
-                    if rt.custom || (labels.matches(&obj) && fields.matches(&obj)) {
+                    if rt.custom || (labels.matches(&obj) && fields.matches_with_pod_defaults(&obj, pod_defaults)) {
                         if selective && !rt.custom {
                             seen.insert(item_cursor(&obj), true);
                         }
@@ -4747,6 +4932,7 @@ impl ApiState {
         let bookmarks = req.q("allowWatchBookmarks") == Some("true");
         let as_table = req.wants_table();
         let as_partial = req.wants_partial();
+        let convert_builtin = versioned_builtin(rt) || is_pods(rt);
         let rt = rt.clone();
         let (tx, rx) = mpsc::channel::<Bytes>(64);
         let open_watch = self.metrics.watch_started();
@@ -4771,7 +4957,7 @@ impl ApiState {
                 }
             };
             let encode = |mut event: Value| -> Bytes {
-                if versioned_builtin(&rt) && event["type"] != "ERROR" && event["type"] != "BOOKMARK" {
+                if convert_builtin && event["type"] != "ERROR" && event["type"] != "BOOKMARK" {
                     event["object"] = serve_builtin(&rt, event["object"].take());
                 }
                 if event["type"] == "ERROR" {
@@ -5172,13 +5358,7 @@ impl ApiState {
         self.prepare_create(&rt, ns, &mut obj, true)?;
         let name = name_of(&obj);
         let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
-        if is_pods(&rt) {
-            for field in ["initContainers", "containers"] {
-                if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
-                    defaults::containers(list);
-                }
-            }
-        }
+        finish_pod_create(&rt, &name, &mut obj)?;
         self.track_fields_as(&rt, None, &mut obj, None, CONTROLLER_MANAGER, None);
         for _ in 0..5 {
             let name = name_of(&obj);
@@ -5200,15 +5380,21 @@ impl ApiState {
     /// Replace an object's spec and metadata (status is kept), guarded by
     /// the resourceVersion `obj` carries.
     pub(crate) fn update_object(&self, group: &str, plural: &str, obj: Value) -> Result<Value, ApiError> {
-        self.internal_update(group, plural, obj, None)
+        self.internal_update(group, plural, obj, None, None)
+    }
+
+    /// Commit the bundled scheduler's assignment through Pod admission.
+    pub(crate) fn bind_scheduled_pod(&self, mut pod: Value, node: &str) -> Result<Value, ApiError> {
+        pod["spec"]["nodeName"] = json!(node);
+        self.internal_update("", "pods", pod, None, Some(node))
     }
 
     /// Replace an object's status, guarded by the resourceVersion `obj` carries.
     pub(crate) fn update_status(&self, group: &str, plural: &str, obj: Value) -> Result<Value, ApiError> {
-        self.internal_update(group, plural, obj, Some("status"))
+        self.internal_update(group, plural, obj, Some("status"), None)
     }
 
-    fn internal_update(&self, group: &str, plural: &str, obj: Value, sub: Option<&str>) -> Result<Value, ApiError> {
+    fn internal_update(&self, group: &str, plural: &str, obj: Value, sub: Option<&str>, scheduled_node: Option<&str>) -> Result<Value, ApiError> {
         let rt = self.internal_rt(group, plural)?;
         let name = name_of(&obj);
         let ns = meta(&obj).get("namespace").and_then(Value::as_str).map(str::to_string);
@@ -5217,10 +5403,14 @@ impl ApiState {
             .store
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, &name))?;
-        let old = if super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
+        let old = if is_pods(&rt) || super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
         let expected = resource_version(&obj);
+        if scheduled_node.is_some() && (expected.is_none() || expected != resource_version(&old)) {
+            return Err(ApiError::from_store(StoreError::Conflict, &rt, &name));
+        }
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
         let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;
+        finish_pod_update(&rt, &name, &old, &mut new, scheduled_node)?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
         self.commit_update(&rt, key, new, expected)
             .map_err(|e| ApiError::from_store(e, &rt, &name))
@@ -5543,6 +5733,51 @@ mod tests {
         let deadline = ordinary_request_deadline(Instant::now(), Some("1s")).unwrap();
         assert_eq!(read_request_body(regular, deadline).await.unwrap(), "{}");
         assert!(ordinary_request_deadline(received, Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn internal_pod_writes_enforce_the_scheduler_selected_node_and_owner() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "assign"},
+            "spec": {"containers": [{"name": "app", "image": "busybox"}]}
+        }))?;
+        let rt = api.builtin("", "pods");
+        let mut admitted = pod.clone();
+        admitted["spec"]["nodeName"] = json!("other");
+        assert_eq!(api.update_object("", "pods", admitted.clone()).unwrap_err().code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(finish_pod_update(&rt, "assign", &pod, &mut admitted, Some("chosen")).is_err());
+        admitted["spec"]["nodeName"] = json!("chosen");
+        admitted["spec"]["schedulerName"] = json!("alternate");
+        assert!(finish_pod_update(&rt, "assign", &pod, &mut admitted, Some("chosen")).is_err());
+        assert_eq!(api.get_object("", "pods", "default", "assign"), Some(pod.clone()));
+        let bound = api.bind_scheduled_pod(pod, "chosen")?;
+        assert_eq!(bound["spec"]["nodeName"], "chosen");
+        assert_eq!(bound["spec"]["schedulerName"], defaults::DEFAULT_SCHEDULER);
+        Ok(())
+    }
+
+    #[test]
+    fn scheduler_profiles_serve_the_same_default_name_on_legacy_pods() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let rt = api.builtin("", "pods");
+        for name in [Value::Null, json!(""), json!("alternate")] {
+            let key = ObjectKey::new("", "pods", "default", "legacy");
+            let raw_pod = json!({"metadata": {"name": "legacy"}, "spec": {"schedulerName": name}});
+            let stored = api.store.create(key.clone(), raw_pod).unwrap();
+            let pod = serve_builtin(&rt, stored.clone());
+            let expected = if name == "alternate" { "alternate" } else { defaults::DEFAULT_SCHEDULER };
+            assert_eq!(pod["spec"]["schedulerName"], expected);
+            let raw = api.store.get_raw_for_api(&key).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&raw)?, pod);
+            let (listed, _) = api.store.list_raw_for_api("", "pods", Some("default"));
+            assert!(Arc::ptr_eq(&raw, &listed.iter().find(|(item, _)| item == &key).unwrap().1));
+            let original = api.store.get_raw(&key).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&original)?, stored);
+            assert_eq!(Arc::ptr_eq(&raw, &original), name == "alternate");
+            api.store.delete(&key, None).unwrap();
+        }
+        Ok(())
     }
 
     #[test]

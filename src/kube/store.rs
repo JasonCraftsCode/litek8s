@@ -206,11 +206,31 @@ pub struct StoreStats {
 struct Stored {
     rv: u64,
     json: Arc<[u8]>,
+    // Only legacy core Pods need a different wire view. Ordinary lists can
+    // reuse the compact bytes for every already-defaulted object.
+    api_json: Option<Arc<[u8]>>,
 }
 
 impl Stored {
-    fn new(obj: &Value) -> Self {
-        Self { rv: resource_version(obj).unwrap_or(0), json: serde_json::to_vec(obj).unwrap_or_default().into() }
+    fn new(key: &ObjectKey, obj: &Value) -> Self {
+        Self::with_json(key, obj, resource_version(obj).unwrap_or(0), serde_json::to_vec(obj).unwrap_or_default().into())
+    }
+
+    fn with_json(key: &ObjectKey, obj: &Value, rv: u64, json: Arc<[u8]>) -> Self {
+        let api_json = if key.group.is_empty() && key.resource == "pods" && obj["spec"].is_object()
+            && super::defaults::scheduler_name_is_unset(obj.pointer("/spec/schedulerName"))
+        {
+            let mut defaulted = obj.clone();
+            super::defaults::default_scheduler(defaulted["spec"].as_object_mut().unwrap());
+            serde_json::to_vec(&defaulted).ok().map(Arc::from)
+        } else {
+            None
+        };
+        Self { rv, json, api_json }
+    }
+
+    fn api_json(&self) -> &Arc<[u8]> {
+        self.api_json.as_ref().unwrap_or(&self.json)
     }
 
     fn value(&self) -> Value {
@@ -338,7 +358,10 @@ impl Store {
                         };
                         rv = rv.max(record.rv);
                         match record.obj {
-                            Some(obj) => objects.insert(record.key, Stored::new(&obj)),
+                            Some(obj) => {
+                                let stored = Stored::new(&record.key, &obj);
+                                objects.insert(record.key, stored)
+                            }
                             None => objects.remove(&record.key),
                         };
                     }
@@ -498,12 +521,20 @@ impl Store {
     /// Like [`Store::list`], without parsing: each object's key and its
     /// stored compact JSON, for callers that send the bytes on as they are.
     pub fn list_raw(&self, group: &str, resource: &str, namespace: Option<&str>) -> (Vec<(ObjectKey, Arc<[u8]>)>, u64) {
+        self.list_serialized(group, resource, namespace, |stored| &stored.json)
+    }
+
+    pub(super) fn list_raw_for_api(&self, group: &str, resource: &str, namespace: Option<&str>) -> (Vec<(ObjectKey, Arc<[u8]>)>, u64) {
+        self.list_serialized(group, resource, namespace, Stored::api_json)
+    }
+
+    fn list_serialized(&self, group: &str, resource: &str, namespace: Option<&str>, json: impl Fn(&Stored) -> &Arc<[u8]>) -> (Vec<(ObjectKey, Arc<[u8]>)>, u64) {
         let inner = self.inner.lock().unwrap();
         let items = inner
             .objects
             .range(range_start(group, resource, namespace)..)
             .take_while(|(k, _)| k.group == group && k.resource == resource && namespace.is_none_or(|ns| k.namespace == ns))
-            .map(|(k, v)| (k.clone(), v.json.clone()))
+            .map(|(k, v)| (k.clone(), json(v).clone()))
             .collect();
         (items, inner.rv)
     }
@@ -511,6 +542,10 @@ impl Store {
     /// Like [`Store::get`], without parsing.
     pub fn get_raw(&self, key: &ObjectKey) -> Option<Arc<[u8]>> {
         self.inner.lock().unwrap().objects.get(key).map(|s| s.json.clone())
+    }
+
+    pub(super) fn get_raw_for_api(&self, key: &ObjectKey) -> Option<Arc<[u8]>> {
+        self.inner.lock().unwrap().objects.get(key).map(|stored| stored.api_json().clone())
     }
 
     /// Every key in a namespace, across all resources (namespace deletion).
@@ -647,7 +682,10 @@ impl Store {
     /// resourceVersion the history no longer has, get `410 Gone` and re-list.
     pub fn restore(&self, objects: Vec<(ObjectKey, Value)>, rv: u64) {
         let mut inner = self.inner.lock().unwrap();
-        inner.objects = objects.into_iter().map(|(k, v)| (k, Stored::new(&v))).collect();
+        inner.objects = objects.into_iter().map(|(k, v)| {
+            let stored = Stored::new(&k, &v);
+            (k, stored)
+        }).collect();
         inner.rv = rv;
         inner.history.clear();
         inner.history_floor = rv;
@@ -746,7 +784,7 @@ impl Store {
         // Serialized once: the object map, the history and the WAL share it.
         let json: Arc<[u8]> = serde_json::to_vec(&stored).unwrap_or_default().into();
         if event != EventType::Deleted {
-            inner.objects.insert(key.clone(), Stored { rv, json: json.clone() });
+            inner.objects.insert(key.clone(), Stored::with_json(&key, &stored, rv, json.clone()));
         }
 
         if key.group == super::apf::GROUP {

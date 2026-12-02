@@ -224,6 +224,15 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
                                         format!("admission webhook \"{hook_name}\" returned an invalid patch: {e}"),
                                     )
                                 })?;
+                                if a.rt.group.is_empty() && a.rt.plural == "pods" && a.sub == Some("binding") {
+                                    super::server::normalize_binding(&mut obj).map_err(|error| {
+                                        ApiError::new(
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            "InternalError",
+                                            format!("admission webhook \"{hook_name}\" returned an invalid patch: {error}"),
+                                        )
+                                    })?;
+                                }
                             }
                         }
                     }
@@ -971,6 +980,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_binding_patch_stops_before_the_next_webhook() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|path, request| {
+            let value = if path.starts_with("/invalid") { json!(7) } else { json!("node-a") };
+            let patch = b64_patch(json!([{"op": "replace", "path": "/target/name", "value": value}]));
+            review(request, json!({"allowed": true, "patchType": "JSONPatch", "patch": patch}))
+        })).await;
+        let rules = json!({"rules": [{"operations": ["CREATE"], "apiGroups": [""],
+            "apiVersions": ["v1"], "resources": ["pods/binding"]}]});
+        webhook_config(&api, true, "binding", json!([
+            url_hook("invalid.example.com", &s, "/invalid", rules.clone()),
+            url_hook("restore.example.com", &s, "/restore", rules),
+        ]));
+        let pods = api.resource("", "pods").unwrap();
+        let binding = ResourceType { kind: "Binding".into(), ..pods };
+        let request = Attributes { sub: Some("binding"), ..attrs(&binding, "CREATE") };
+        let object = json!({"apiVersion": "v1", "kind": "Binding", "metadata": {"name": "p"},
+            "target": {"kind": "Node", "name": "node-a"}});
+        let error = admit(&api, &request, object).await.unwrap_err();
+        assert!(error.to_string().contains("binding target.name must be a string"), "{error}");
+        let seen = s.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("/invalid"));
+    }
+
+    #[tokio::test]
+    async fn binding_normalizes_null_map_entries_between_webhooks() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|path, request| {
+            let response = if path.starts_with("/first") {
+                let ops = json!([
+                    {"op":"add", "path":"/metadata/labels", "value":{"zone":null}},
+                    {"op":"add", "path":"/metadata/annotations", "value":{"note":null}}
+                ]);
+                json!({"allowed":true, "patchType":"JSONPatch", "patch":b64_patch(ops)})
+            } else {
+                let metadata = &request["request"]["object"]["metadata"];
+                json!({"allowed":metadata["labels"]["zone"] == "" && metadata["annotations"]["note"] == ""})
+            };
+            review(request, response)
+        })).await;
+        let rules = json!({"rules":[{"operations":["CREATE"],"apiGroups":[""],"apiVersions":["v1"],"resources":["pods/binding"]}]});
+        webhook_config(&api, true, "binding-maps", json!([
+            url_hook("first.example.com", &s, "/first", rules.clone()),
+            url_hook("second.example.com", &s, "/second", rules),
+        ]));
+        let pods = api.resource("", "pods").unwrap();
+        let binding = ResourceType { kind: "Binding".into(), ..pods };
+        let request = Attributes { sub: Some("binding"), ..attrs(&binding, "CREATE") };
+        let object = json!({"apiVersion":"v1", "kind":"Binding", "metadata":{"name":"p"},
+            "target":{"kind":"Node", "name":"node-a"}});
+        admit(&api, &request, object).await.unwrap();
+        assert_eq!(s.seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn controller_retries_when_a_victim_status_webhook_returns_404() {
+        controller_retries_after_victim_denial("UPDATE", "pods/status").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn controller_retries_when_a_victim_delete_webhook_returns_404() {
+        controller_retries_after_victim_denial("DELETE", "pods").await;
+    }
+
+    async fn controller_retries_after_victim_denial(operation: &'static str, resource: &str) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let api = api();
+        put(&api, "", "nodes", "", json!({"apiVersion":"v1", "kind":"Node",
+            "metadata":{"name":"node-a"}, "status":{"allocatable":{"cpu":"1","memory":"1Gi","pods":"10"},
+            "conditions":[{"type":"Ready","status":"True"}]}}));
+        let container = json!({"name":"work","image":"nginx","resources":{"requests":{"cpu":"1"}}});
+        put(&api, "", "pods", "default", json!({"apiVersion":"v1", "kind":"Pod",
+            "metadata":{"name":"victim","namespace":"default","uid":"victim-uid"},
+            "spec":{"priority":1,"nodeName":"node-a","containers":[container.clone()]}}));
+        put(&api, "", "pods", "default", json!({"apiVersion":"v1", "kind":"Pod",
+            "metadata":{"name":"pending","namespace":"default","uid":"pending-uid"},
+            "spec":{"priority":10,"containers":[container]}}));
+        let rejected = AtomicBool::new(false);
+        let s = server(Duration::ZERO, Box::new(move |_, request| {
+            let preempting = operation == "DELETE"
+                || request["request"]["object"]["status"]["conditions"].as_array().is_some_and(|conditions| {
+                    conditions.iter().any(|condition| condition["type"] == "DisruptionTarget")
+                });
+            let first_attempt = request["request"]["name"] == "victim"
+                && preempting && !rejected.swap(true, Ordering::SeqCst);
+            let response = if first_attempt {
+                json!({"allowed":false,"status":{"code":404,"message":"retry after temporary denial"}})
+            } else {
+                json!({"allowed":true})
+            };
+            review(request, response)
+        })).await;
+        webhook_config(&api, false, "victim", json!([url_hook("victim.example.com", &s, "/", json!({
+            "rules":[{"operations":[operation],"apiGroups":[""],"apiVersions":["v1"],"resources":[resource]}]
+        }))]));
+        let worker = tokio::spawn(super::super::controllers::run(api.clone()));
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let pending = api.get_object("", "pods", "default", "pending").unwrap();
+                if pending["status"]["nominatedNodeName"] == "node-a" || pending["spec"]["nodeName"] == "node-a" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await;
+        worker.abort();
+        result.expect("controller never retried the pending Pod after the victim admission denial");
+        let victim = api.get_object("", "pods", "default", "victim");
+        assert!(victim.is_none_or(|pod| pod["metadata"]["deletionTimestamp"].is_string()));
+        assert!(s.seen.lock().unwrap().iter().filter(|(_, request)| request["request"]["name"] == "victim").count() >= 2);
+    }
+
+    #[tokio::test]
     async fn mutating_webhooks_patch_in_name_order_and_get_an_admission_review() {
         let api = api();
         let s = server(
@@ -1656,6 +1780,69 @@ mod tests {
         let pods = api.resource("", "pods").unwrap();
         let err = admit(&api, &attrs(&pods, "CREATE"), pod()).await.unwrap_err();
         assert_eq!(err.message, "ValidatingAdmissionPolicy 'p' with binding 'b' denied request: team x is full");
+    }
+
+    #[tokio::test]
+    async fn pod_scheduling_writes_use_the_admitted_object() -> Result<()> {
+        use crate::ui::client::Endpoint;
+        use hyper::Method;
+
+        let api = api();
+        api.create_object("", "pods", Some("default"), deployment_pod("web"))?;
+        let mut racing = api.create_object("", "pods", Some("default"), deployment_pod("racing"))?;
+        let hook_api = api.clone();
+        let hook = server(Duration::ZERO, Box::new(move |_, body| {
+            let request = &body["request"];
+            let ops = if request["subResource"] == "binding" {
+                assert_eq!(request["kind"]["kind"], "Binding");
+                json!([{"op": "add", "path": "/metadata/annotations/example.com~1admitted", "value": "yes"}])
+            } else if request["name"] == "racing" {
+                // An assignment can commit after the API has read the old Pod.
+                if request["oldObject"]["spec"]["nodeName"].is_null() {
+                    let key = ObjectKey::new("", "pods", "default", "racing");
+                    let mut pod = hook_api.store().get(&key).unwrap();
+                    let rv = super::super::store::resource_version(&pod);
+                    pod["spec"]["nodeName"] = json!("selected");
+                    hook_api.store().update(key, pod, rv).unwrap();
+                }
+                json!([])
+            } else if request["operation"] == "UPDATE" {
+                json!([{"op": "add", "path": "/spec/schedulerName", "value": "other"}])
+            } else {
+                json!([{"op": "add", "path": "/spec/nodeName", "value": "n"}])
+            };
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(ops)}))
+        })).await;
+        let fields = json!({"rules": [{"operations": ["CREATE", "UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods", "pods/binding"]}]});
+        webhook_config(&api, true, "scheduling", json!([url_hook("scheduling.example.com", &hook, "/", fields)]));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = Endpoint::parse_http(&format!("http://{}", listener.local_addr()?), None)?;
+        tokio::spawn(super::super::serve_listener(api.clone(), listener));
+        let pods = "/api/v1/namespaces/default/pods";
+        let mut gated = deployment_pod("gated");
+        gated["spec"]["schedulingGates"] = json!([{"name": "example.com/ready"}]);
+        let error = client.json(Method::POST, pods, Some(&gated)).await.unwrap_err();
+        assert!(error.to_string().contains("spec.nodeName"), "{error:#}");
+        assert!(api.get_object("", "pods", "default", "gated").is_none());
+
+        let binding = json!({"apiVersion": "v1", "kind": "Binding", "metadata": {"name": "web", "annotations": {"example.com/submitted": "yes"}},
+            "target": {"kind": "Node", "name": "n"}});
+        client.json(Method::POST, &format!("{pods}/web/binding"), Some(&binding)).await?;
+        let stored = api.get_object("", "pods", "default", "web").unwrap();
+        assert_eq!(stored["spec"]["nodeName"], "n");
+        assert_eq!(stored["metadata"]["annotations"], json!({"example.com/submitted": "yes", "example.com/admitted": "yes"}));
+
+        let patch = json!({"metadata": {"labels": {"changed": "yes"}}});
+        let error = client.json_typed(Method::PATCH, &format!("{pods}/web"), "application/merge-patch+json", Some(&patch)).await.unwrap_err();
+        assert!(error.to_string().contains("spec.schedulerName"), "{error:#}");
+        assert_eq!(api.get_object("", "pods", "default", "web").unwrap(), stored);
+
+        racing["metadata"].as_object_mut().unwrap().remove("resourceVersion");
+        let error = client.json(Method::PUT, &format!("{pods}/racing"), Some(&racing)).await.unwrap_err();
+        assert!(error.to_string().contains("spec.nodeName"), "{error:#}");
+        assert_eq!(api.get_object("", "pods", "default", "racing").unwrap()["spec"]["nodeName"], "selected");
+        Ok(())
     }
 
     fn deployment_pod(name: &str) -> Value {

@@ -15,8 +15,11 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::util::{self, s};
-use crate::kube::quantity;
+use crate::integrations::Scheduler;
+use crate::kube::{defaults::DEFAULT_SCHEDULER, quantity};
 use crate::kube::server::{ApiError, ApiState};
+
+pub(super) const UNSCHEDULABLE_TAINT: &str = "node.kubernetes.io/unschedulable";
 
 pub(crate) enum Outcome {
     Done,
@@ -25,6 +28,26 @@ pub(crate) enum Outcome {
 }
 
 type PodsByNode<'a> = HashMap<&'a str, Vec<&'a Value>>;
+
+fn owns(api: &ApiState, pod_spec: &Value) -> bool {
+    api.integrations().scheduler == Scheduler::Builtin
+        && matches!(s(pod_spec, "/schedulerName"), "" | DEFAULT_SCHEDULER)
+}
+
+pub(super) fn needs_scheduling(api: &ApiState, pod: &Value) -> bool {
+    owns(api, &pod["spec"])
+        && s(pod, "/spec/nodeName").is_empty()
+        && util::is_active(pod)
+        && pod["spec"]["schedulingGates"].as_array().is_none_or(Vec::is_empty)
+}
+
+fn is_daemon_pod(pod: &Value) -> bool {
+    pod.pointer("/metadata/ownerReferences")
+        .and_then(Value::as_array)
+        .and_then(|refs| refs.iter().find(|owner| owner["controller"] == true))
+        .is_some_and(|owner| owner["kind"] == "DaemonSet"
+            && s(owner, "/apiVersion").split_once('/').is_some_and(|(group, _)| group == "apps"))
+}
 
 /// Requests of extended resources (anything but cpu, memory, storage and
 /// hugepages), in milli-units: (name, amount).
@@ -210,7 +233,7 @@ fn untolerated_taint<'a>(spec: &Value, node: &'a Value, effects: &[&str]) -> Opt
 }
 
 /// Whether a pod spec may run on `node`, ignoring resources. With
-/// `daemon`, readiness and cordoning do not matter (DaemonSet semantics).
+/// `daemon`, readiness is expressed through taints (DaemonSet semantics).
 pub(crate) fn node_fits_constraints(spec: &Value, node: &Value, daemon: bool) -> Result<(), String> {
     fits(spec, node, daemon, SCHEDULING_TAINTS)
 }
@@ -223,13 +246,16 @@ pub(crate) fn node_keeps_daemon_pod(spec: &Value, node: &Value) -> bool {
 }
 
 fn fits(spec: &Value, node: &Value, daemon: bool, effects: &[&str]) -> Result<(), String> {
-    if !daemon {
-        if !util::condition_true(node, "Ready") {
-            return Err("node is not ready".into());
-        }
-        if node.pointer("/spec/unschedulable").and_then(Value::as_bool) == Some(true) {
-            return Err("node is unschedulable".into());
-        }
+    if !daemon && !util::condition_true(node, "Ready") {
+        return Err("node is not ready".into());
+    }
+    // A cordon has the effect of a NoSchedule taint, including for daemon
+    // placement. Retention only considers NoExecute.
+    if effects.contains(&"NoSchedule")
+        && node.pointer("/spec/unschedulable").and_then(Value::as_bool) == Some(true)
+        && !tolerates(spec, &json!({"key": UNSCHEDULABLE_TAINT, "effect": "NoSchedule"}))
+    {
+        return Err("node is unschedulable".into());
     }
     if let Some(taint) = untolerated_taint(spec, node, effects) {
         return Err(format!("node had untolerated taint {{{}: {}}}", s(taint, "/key"), s(taint, "/value")));
@@ -277,10 +303,11 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let Some(pod) = api.get_object("", "pods", ns, name) else {
         return Ok(Outcome::Done);
     };
-    if !util::needs_scheduling(&pod) {
+    if !needs_scheduling(api, &pod) {
         return Ok(Outcome::Done);
     }
     let spec = pod.get("spec").cloned().unwrap_or_else(|| json!({}));
+    let daemon = is_daemon_pod(&pod);
 
     // Claims: all must exist; bound ones pin the node.
     let mut pinned: Option<String> = None;
@@ -384,7 +411,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             reasons.push(reason.into());
             continue;
         }
-        if let Err(reason) = node_fits_constraints(&spec, node, false) {
+        if let Err(reason) = node_fits_constraints(&spec, node, daemon) {
             reasons.push(reason);
             continue;
         }
@@ -475,9 +502,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     for pvc in unbound {
         provision(api, &pvc, node)?;
     }
-    let mut bound = pod.clone();
-    bound["spec"]["nodeName"] = json!(node);
-    let bound = api.update_object("", "pods", bound)?;
+    let bound = api.bind_scheduled_pod(pod, node)?;
     util::record_event(api, &bound, "Normal", "Scheduled", &format!("Successfully assigned {ns}/{name} to {node}"), "default-scheduler");
     set_scheduled(api, bound, "True", "", "")?;
     Ok(Outcome::Done)
@@ -521,10 +546,11 @@ fn preempt(
         return Ok(None);
     }
     let spec = pod.get("spec").cloned().unwrap_or_else(|| json!({}));
+    let daemon = is_daemon_pod(pod);
     let mine = priority(pod);
     let eligible_node = |node: &Value| {
         volume_fits(node)
-            && node_fits_constraints(&spec, node, false).is_ok()
+            && node_fits_constraints(&spec, node, daemon).is_ok()
             && spread.is_none_or(|spread| spread.has_hard_labels(node))
     };
     let nominated = s(pod, "/status/nominatedNodeName");
@@ -593,25 +619,27 @@ fn preempt(
     }
     // A completed search with no candidate clears any existing nomination.
     let (node, victims) = best.unwrap_or_default();
+    let (ns, name) = util::ns_name(pod);
+    let still_pending = || api.get_object("", "pods", &ns, &name).is_some_and(|current| {
+        s(&current, "/metadata/uid") == s(pod, "/metadata/uid")
+            && s(&current, "/metadata/resourceVersion") == s(pod, "/metadata/resourceVersion")
+            && needs_scheduling(api, &current)
+    });
     for victim in victims {
+        if !still_pending() {
+            return Ok(None);
+        }
         let mut status = victim.get("status").cloned().unwrap_or_else(|| json!({}));
         let mut conditions = util::conditions_of(victim);
         util::set_condition(&mut conditions, "DisruptionTarget", "True", "PreemptionByScheduler",
             "default-scheduler: preempting to accommodate a higher priority pod");
         status["conditions"] = json!(conditions);
-        if let Err(err) = util::write_status(api, "", "pods", victim, status) {
-            if err.is_not_found() {
-                continue;
-            }
-            // The controller retries a conflict with a new scheduling snapshot.
-            return Err(err);
-        }
+        // A 404 from either write can be an admission denial. Retry against
+        // fresh scheduling state before nominating this node.
+        util::write_status(api, "", "pods", victim, status)?;
         let (vns, vname) = util::ns_name(victim);
-        match api.delete_named_with_uid("", "pods", &vns, &vname, Some(&util::uid(victim))) {
-            Ok(_) => util::record_event(api, victim, "Normal", "Preempted", &format!("Preempted by pod {}", util::uid(pod)), "default-scheduler"),
-            Err(err) if err.is_not_found() => continue,
-            Err(err) => return Err(err),
-        }
+        api.delete_named_with_uid("", "pods", &vns, &vname, Some(s(victim, "/metadata/uid")))?;
+        util::record_event(api, victim, "Normal", "Preempted", &format!("Preempted by pod {}", util::uid(pod)), "default-scheduler");
     }
     if node == nominated {
         return Ok(None);
@@ -645,7 +673,9 @@ fn set_scheduled(api: &ApiState, mut pod: Value, status: &str, reason: &str, mes
             Err(e) if e.is_conflict() => {
                 let (ns, name) = util::ns_name(&pod);
                 match api.get_object("", "pods", &ns, &name) {
-                    Some(fresh) if util::uid(&fresh) == util::uid(&pod) => pod = fresh,
+                    Some(fresh) if util::uid(&fresh) == util::uid(&pod)
+                        && owns(api, &fresh["spec"]) && util::is_active(&fresh)
+                        && s(&fresh, "/spec/nodeName") == s(&pod, "/spec/nodeName") => pod = fresh,
                     _ => return Ok(()),
                 }
             }
@@ -1072,10 +1102,14 @@ mod tests {
         assert_eq!(node_fits_constraints(&json!({"nodeSelector": {"disk": "hdd"}}), &n, false).unwrap_err(), "node didn't match Pod's node affinity/selector");
         n["spec"] = json!({"unschedulable": true});
         assert_eq!(node_fits_constraints(&json!({}), &n, false).unwrap_err(), "node is unschedulable");
-        assert!(node_fits_constraints(&json!({}), &n, true).is_ok());
+        let tolerates_cordon = json!({"tolerations": [{"key": UNSCHEDULABLE_TAINT, "operator": "Exists", "effect": "NoSchedule"}]});
+        assert!(node_fits_constraints(&tolerates_cordon, &n, false).is_ok());
+        let wrong_effect = json!({"tolerations": [{"key": UNSCHEDULABLE_TAINT, "operator": "Exists", "effect": "NoExecute"}]});
+        assert_eq!(node_fits_constraints(&wrong_effect, &n, false).unwrap_err(), "node is unschedulable");
+        assert!(node_fits_constraints(&tolerates_cordon, &n, true).is_ok());
         n["status"]["conditions"] = json!([{"type": "Ready", "status": "False"}]);
         assert_eq!(node_fits_constraints(&json!({}), &n, false).unwrap_err(), "node is not ready");
-        assert!(node_fits_constraints(&json!({}), &n, true).is_ok());
+        assert!(node_fits_constraints(&tolerates_cordon, &n, true).is_ok());
         n["spec"] = json!({"taints": [{"key": "dedicated", "value": "db", "effect": "NoSchedule"}, {"key": "soft", "effect": "PreferNoSchedule"}]});
         assert_eq!(node_fits_constraints(&json!({}), &n, true).unwrap_err(), "node had untolerated taint {dedicated: db}");
         let tolerating = json!({"tolerations": [{"key": "dedicated", "operator": "Equal", "value": "db", "effect": "NoSchedule"}]});
@@ -1103,6 +1137,35 @@ mod tests {
         assert!(matches!(schedule(&api, "default", "bound").unwrap(), Outcome::Done));
         assert_eq!(node_of(&api, "bound"), "elsewhere");
         assert!(events(&api, "Scheduled").is_empty());
+    }
+
+    #[test]
+    fn stale_scheduling_status_cannot_touch_a_replacement_pod() {
+        let api = new_api();
+        let spec = json!({"containers": [{"name": "c", "image": "x"}]});
+        add_pod(&api, "reused", spec.clone());
+        let stale = get_pod(&api, "reused").unwrap();
+        api.delete_named("", "pods", "default", "reused").unwrap();
+        let mut alternate = spec;
+        alternate["schedulerName"] = json!("alternate");
+        add_pod(&api, "reused", alternate);
+        let replacement = get_pod(&api, "reused").unwrap();
+        assert_ne!(util::uid(&stale), util::uid(&replacement));
+        set_scheduled(&api, stale, "False", "Unschedulable", "old attempt").unwrap();
+        assert_eq!(get_pod(&api, "reused"), Some(replacement));
+    }
+
+    #[test]
+    fn external_scheduler_pods_are_skipped_before_any_scheduling_side_effect() {
+        let api = new_api();
+        add_node(&api, node("a"));
+        add_pod(&api, "alternate", json!({"schedulerName": "alternate", "containers": [{"name": "c", "image": "x"}],
+            "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "missing"}}]}));
+        let before = get_pod(&api, "alternate").unwrap();
+        assert!(matches!(schedule(&api, "default", "alternate").unwrap(), Outcome::Done));
+        assert_eq!(get_pod(&api, "alternate").unwrap(), before);
+        assert!(events(&api, "Scheduled").is_empty());
+        assert!(events(&api, "FailedScheduling").is_empty());
     }
 
     #[test]
@@ -1419,8 +1482,9 @@ mod tests {
         let spec = json!({"nodeName": "a", "priority": 0, "terminationGracePeriodSeconds": 0,
             "containers": [container("2", "1Mi")]});
         add_pod(&api, "victim", spec.clone());
-        let mut marked = get_pod(&api, "victim").unwrap();
-        let mut conditions = util::conditions_of(&marked);
+        let victim = get_pod(&api, "victim").unwrap();
+        let mut marked = victim.clone();
+        let mut conditions = util::conditions_of(&victim);
         util::set_condition(&mut conditions, "DisruptionTarget", "True", "PreemptionByScheduler",
             "default-scheduler: preempting to accommodate a higher priority pod");
         marked["status"]["conditions"] = json!(conditions);
@@ -1428,15 +1492,53 @@ mod tests {
         api.delete_named("", "pods", "default", "victim").unwrap();
         add_pod(&api, "victim", spec);
         let replacement = get_pod(&api, "victim").unwrap();
-
-        // The old snapshot already has the condition, so deletion is the
-        // first attempt to write the victim.
-        let assigned = PodsByNode::from([("a", vec![&marked])]);
         let high = get_pod(&api, "high").unwrap();
-        let err = preempt(&api, &high, &[node("a")], &assigned, |_| true, None).unwrap_err();
-        assert!(err.is_conflict());
-        assert_eq!(get_pod(&api, "victim").unwrap(), replacement);
+
+        // With the original snapshot the status write conflicts. With the
+        // marked snapshot it is a no-op and the deletion must check the UID.
+        for stale in [victim, marked] {
+            let assigned = PodsByNode::from([("a", vec![&stale])]);
+            let err = preempt(&api, &high, &[node("a")], &assigned, |_| true, None).unwrap_err();
+            assert!(err.is_conflict());
+            assert_eq!(get_pod(&api, "victim").unwrap(), replacement);
+            assert!(events(&api, "Preempted").is_empty());
+        }
+    }
+
+    #[test]
+    fn missing_preemption_victim_does_not_leave_a_nomination() {
+        let api = new_api();
+        add_node(&api, node("a"));
+        add_pod(&api, "high", json!({"priority": 10, "containers": [container("1", "1Mi")]}));
+        add_pod(&api, "victim", json!({"nodeName": "a", "priority": 0, "terminationGracePeriodSeconds": 0,
+            "containers": [container("2", "1Mi")]}));
+        let high = get_pod(&api, "high").unwrap();
+        let victim = get_pod(&api, "victim").unwrap();
+        api.delete_named("", "pods", "default", "victim").unwrap();
+
+        let assigned = PodsByNode::from([("a", vec![&victim])]);
+        let error = preempt(&api, &high, &[node("a")], &assigned, |_| true, None).unwrap_err();
+        assert!(error.is_not_found());
         assert!(events(&api, "Preempted").is_empty());
+        assert_eq!(s(&get_pod(&api, "high").unwrap(), "/status/nominatedNodeName"), "");
+        assert!(matches!(schedule(&api, "default", "high").unwrap(), Outcome::Done));
+        assert_eq!(node_of(&api, "high"), "a");
+    }
+
+    #[test]
+    fn a_custom_daemonset_owner_does_not_bypass_node_readiness() {
+        let api = new_api();
+        let mut n = node("a");
+        n["status"]["conditions"] = json!([{"type": "Ready", "status": "False"}]);
+        add_node(&api, n);
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "custom-agent", "ownerReferences": [{
+                "apiVersion": "example.com/v1", "kind": "DaemonSet", "name": "custom", "uid": "custom-owner", "controller": true
+            }]},
+            "spec": {"containers": [container("1", "1Mi")]},
+        })).unwrap();
+        assert!(matches!(schedule(&api, "default", "custom-agent").unwrap(), Outcome::Unschedulable));
+        assert_eq!(node_of(&api, "custom-agent"), "");
     }
 
     #[test]

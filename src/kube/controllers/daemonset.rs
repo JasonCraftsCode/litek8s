@@ -1,4 +1,4 @@
-//! DaemonSet: one pod on every eligible node, bound directly to it.
+//! DaemonSet: one pod targeted at every eligible node.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -11,6 +11,27 @@ use super::util::{self, i, s};
 use crate::kube::server::{ApiError, ApiState};
 
 const REVISION_LABEL: &str = "controller-revision-hash";
+const TARGET_AFFINITY: &str = "requiredDuringSchedulingIgnoredDuringExecution";
+const NODE_NAME_FIELD: &str = "metadata.name";
+
+fn target_node(pod: &Value) -> &str {
+    let node = s(pod, "/spec/nodeName");
+    if !node.is_empty() {
+        return node;
+    }
+    let terms = &pod["spec"]["affinity"]["nodeAffinity"][TARGET_AFFINITY]["nodeSelectorTerms"];
+    terms
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|term| term["matchFields"].as_array().into_iter().flatten())
+        .find(|field| field["key"] == NODE_NAME_FIELD && field["operator"] == "In")
+        .and_then(|field| match field["values"].as_array()?.as_slice() {
+            [name] => name.as_str(),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
 
 /// Tolerations every daemon pod gets, so node conditions do not evict it.
 fn daemon_tolerations(spec: &mut Value) {
@@ -24,9 +45,12 @@ fn daemon_tolerations(spec: &mut Value) {
         ("node.kubernetes.io/disk-pressure", "NoSchedule"),
         ("node.kubernetes.io/memory-pressure", "NoSchedule"),
         ("node.kubernetes.io/pid-pressure", "NoSchedule"),
-        ("node.kubernetes.io/unschedulable", "NoSchedule"),
+        (scheduler::UNSCHEDULABLE_TAINT, "NoSchedule"),
     ] {
-        if !list.iter().any(|t| t.get("key").and_then(Value::as_str) == Some(key)) {
+        if !list.iter().any(|t| {
+            s(t, "/key") == key && s(t, "/operator") == "Exists"
+                && s(t, "/effect") == effect && s(t, "/value").is_empty()
+        }) {
             list.push(json!({"key": key, "operator": "Exists", "effect": effect}));
         }
     }
@@ -49,17 +73,18 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     let min_ready = i(&ds, "/spec/minReadySeconds").unwrap_or(0);
     let mut probe_spec = template.get("spec").cloned().unwrap_or_else(|| json!({}));
     daemon_tolerations(&mut probe_spec);
+    let explicit_node = s(&probe_spec, "/nodeName");
 
     let (nodes, _) = api.store().list("", "nodes", None);
+    let nodes = nodes.iter().filter(|node| !util::is_deleting(node) && (explicit_node.is_empty() || util::name(node) == explicit_node));
     let eligible: Vec<String> = nodes
-        .iter()
-        .filter(|n| !util::is_deleting(n) && scheduler::node_fits_constraints(&probe_spec, n, true).is_ok())
+        .clone()
+        .filter(|n| scheduler::node_fits_constraints(&probe_spec, n, true).is_ok())
         .map(util::name)
         .collect();
     // Nodes a running daemon pod may stay on (NoSchedule taints aside).
     let keeps: Vec<String> = nodes
-        .iter()
-        .filter(|n| !util::is_deleting(n) && scheduler::node_keeps_daemon_pod(&probe_spec, n))
+        .filter(|n| scheduler::node_keeps_daemon_pod(&probe_spec, n))
         .map(util::name)
         .collect();
 
@@ -71,7 +96,7 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
             continue;
         }
         if util::is_active(&pod) {
-            by_node.entry(s(&pod, "/spec/nodeName").to_string()).or_default().push(pod);
+            by_node.entry(target_node(&pod).to_string()).or_default().push(pod);
         }
     }
 
@@ -93,7 +118,15 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
             );
             pod["metadata"]["generateName"] = json!(format!("{name}-"));
             daemon_tolerations(&mut pod["spec"]);
-            pod["spec"]["nodeName"] = json!(node);
+            // Eligibility already accounts for the template's required node
+            // affinity. Target the node here so the admitted scheduler profile
+            // can honor scheduling gates and bind the Pod.
+            crate::kube::patch::merge_patch(
+                &mut pod["spec"],
+                &json!({"affinity": {"nodeAffinity": {TARGET_AFFINITY: {
+                    "nodeSelectorTerms": [{"matchFields": [{"key": NODE_NAME_FIELD, "operator": "In", "values": [node]}]}]
+                }}}}),
+            );
             api.create_object("", "pods", Some(ns), pod)?;
         }
     }
@@ -193,7 +226,15 @@ mod tests {
         nodes
     }
 
+    fn schedule_pods(api: &ApiState) {
+        for pod in live_pods(api) {
+            let outcome = scheduler::schedule(api, "default", &util::name(&pod)).unwrap();
+            assert!(matches!(outcome, scheduler::Outcome::Done));
+        }
+    }
+
     fn mark_all_ready(api: &ApiState) {
+        schedule_pods(api);
         for p in live_pods(api) {
             util::write_status(api, "", "pods", &p, json!({"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]})).unwrap();
         }
@@ -218,32 +259,65 @@ mod tests {
         assert_eq!(list.len(), 6);
         // The pod's own toleration is kept as it was.
         assert_eq!(list[0]["tolerationSeconds"], 5);
-        assert!(list.iter().any(|t| t["key"] == "node.kubernetes.io/unschedulable" && t["effect"] == "NoSchedule"));
+        assert!(list.iter().any(|t| t["key"] == scheduler::UNSCHEDULABLE_TAINT && t["effect"] == "NoSchedule"));
     }
 
     #[test]
-    fn one_pod_bound_to_every_eligible_node() {
+    fn one_pod_targeted_then_bound_to_every_eligible_node() {
         let api = api();
-        add_node(&api, "a", json!({"role": "edge"}), json!([]));
-        add_node(&api, "b", json!({"role": "edge"}), json!([]));
-        add_node(&api, "c", json!({"role": "core"}), json!([]));
+        for n in ["a", "b", "e"] {
+            add_node(&api, n, json!({"role": "edge", "zone": "a"}), json!([]));
+        }
+        add_node(&api, "c", json!({"role": "core", "zone": "a"}), json!([]));
         // Untolerated NoSchedule taint: no daemon pod either.
-        add_node(&api, "d", json!({"role": "edge"}), json!([{"key": "dedicated", "value": "db", "effect": "NoSchedule"}]));
-        // Unschedulable nodes still get one (the daemon tolerations).
-        add_node(&api, "e", json!({"role": "edge"}), json!([{"key": "node.kubernetes.io/unschedulable", "effect": "NoSchedule"}]));
-        create_ds(&api, json!({"template": {"metadata": {"labels": {"app": "agent"}},
-            "spec": {"nodeSelector": {"role": "edge"}, "containers": [{"name": "c", "image": "agent:1"}]}}}));
-        reconcile(&api, "default", "agent").unwrap();
-        assert_eq!(placement(&api), ["a", "b", "e"]);
-        let pod = &live_pods(&api)[0];
-        assert!(util::name(pod).starts_with("agent-"));
-        assert_eq!(s(pod, "/metadata/labels/pod-template-generation"), "1");
-        assert!(pod["spec"]["tolerations"].as_array().unwrap().len() >= 6);
+        add_node(
+            &api,
+            "d",
+            json!({"role": "edge", "zone": "a"}),
+            json!([{"key": "dedicated", "value": "db", "effect": "NoSchedule"}]),
+        );
+        add_node(&api, "f", json!({"role": "edge", "zone": "b"}), json!([]));
+        let mut cordoned = api.get_object("", "nodes", "", "e").unwrap();
+        cordoned["spec"]["unschedulable"] = json!(true);
+        cordoned["spec"]["taints"] = json!([{"key": scheduler::UNSCHEDULABLE_TAINT, "effect": "NoSchedule"}]);
+        api.update_object("", "nodes", cordoned).unwrap();
 
-        // Idempotent: a second pass creates nothing.
+        let zone_a = json!({"matchExpressions": [{"key": "zone", "operator": "In", "values": ["a"]}]});
+        let preferred = json!([{"weight": 1, "preference": zone_a}]);
+        create_ds(
+            &api,
+            json!({"template": {"metadata": {"labels": {"app": "agent"}}, "spec": {
+                "nodeSelector": {"role": "edge"},
+                "affinity": {"nodeAffinity": {
+                    TARGET_AFFINITY: {"nodeSelectorTerms": [zone_a]},
+                    "preferredDuringSchedulingIgnoredDuringExecution": preferred,
+                }},
+                "containers": [{"name": "c", "image": "agent:1"}]
+            }}}),
+        );
         reconcile(&api, "default", "agent").unwrap();
-        assert_eq!(placement(&api), ["a", "b", "e"]);
+        let before = live_pods(&api);
+        let mut targets: Vec<_> = before.iter().map(target_node).collect();
+        targets.sort_unstable();
+        assert_eq!(targets, ["a", "b", "e"]);
+        for pod in &before {
+            assert!(s(pod, "/spec/nodeName").is_empty());
+            assert_eq!(pod["spec"]["nodeSelector"], json!({"role": "edge"}));
+            assert_eq!(
+                pod["spec"]["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"],
+                preferred
+            );
+            assert!(util::name(pod).starts_with("agent-"));
+            assert_eq!(s(pod, "/metadata/labels/pod-template-generation"), "1");
+            assert!(pod["spec"]["tolerations"].as_array().unwrap().len() >= 6);
+        }
+
+        // Pending pods count toward their targets during reconciliation.
+        reconcile(&api, "default", "agent").unwrap();
+        assert_eq!(live_pods(&api), before);
+        assert_eq!(status(&api)["currentNumberScheduled"], 3);
         mark_all_ready(&api);
+        assert_eq!(placement(&api), ["a", "b", "e"]);
         reconcile(&api, "default", "agent").unwrap();
         let st = status(&api);
         assert_eq!(st["desiredNumberScheduled"], 3);
@@ -256,14 +330,192 @@ mod tests {
     }
 
     #[test]
+    fn builtin_scheduler_places_daemon_pod_on_a_tolerated_unready_cordoned_node() {
+        let api = api();
+        add_node(&api, "a", json!({}), json!([{
+            "key": "node.kubernetes.io/not-ready", "effect": "NoSchedule"
+        }]));
+        let mut node = api.get_object("", "nodes", "", "a").unwrap();
+        node["spec"]["unschedulable"] = json!(true);
+        let node = api.update_object("", "nodes", node).unwrap();
+        util::write_status(&api, "", "nodes", &node, json!({"conditions": [{"type": "Ready", "status": "False"}]})).unwrap();
+        let existing = json!({"key": scheduler::UNSCHEDULABLE_TAINT, "operator": "Exists", "effect": "NoExecute"});
+        create_ds(&api, json!({"template": {"metadata": {"labels": {"app": "agent"}}, "spec": {
+            "containers": [{"name": "c", "image": "agent:1"}],
+            "tolerations": [existing.clone(), {"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoSchedule"}]
+        }}}));
+        reconcile(&api, "default", "agent").unwrap();
+        let pending = live_pods(&api);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0]["spec"]["tolerations"].as_array().unwrap().contains(&existing));
+        schedule_pods(&api);
+        assert_eq!(placement(&api), ["a"]);
+    }
+
+    #[test]
+    fn daemon_pod_waits_for_its_scheduling_gate_to_be_removed() {
+        let api = api();
+        add_node(&api, "a", json!({}), json!([]));
+        create_ds(
+            &api,
+            json!({"template": {"metadata": {"labels": {"app": "agent"}}, "spec": {
+                "schedulingGates": [{"name": "example.com/hold"}], "containers": [{"name": "c", "image": "agent:1"}]
+            }}}),
+        );
+        reconcile(&api, "default", "agent").unwrap();
+        let before = live_pods(&api);
+        assert_eq!(before.len(), 1);
+        assert_eq!(target_node(&before[0]), "a");
+        assert_eq!(placement(&api), [""]);
+        reconcile(&api, "default", "agent").unwrap();
+        schedule_pods(&api);
+        assert_eq!(live_pods(&api), before);
+
+        let mut pod = before[0].clone();
+        pod["spec"]["schedulingGates"] = json!([]);
+        api.update_object("", "pods", pod).unwrap();
+        schedule_pods(&api);
+        assert_eq!(placement(&api), ["a"]);
+        assert_eq!(util::uid(&live_pods(&api)[0]), util::uid(&before[0]));
+    }
+
+    #[test]
+    fn explicit_node_name_is_preserved() {
+        let api = api();
+        for n in ["a", "b"] {
+            add_node(&api, n, json!({}), json!([]));
+        }
+        create_ds(
+            &api,
+            json!({"template": {"metadata": {"labels": {"app": "agent"}}, "spec": {
+                "nodeName": "b", "schedulerName": "alternate", "containers": [{"name": "c", "image": "agent:1"}]
+            }}}),
+        );
+        reconcile(&api, "default", "agent").unwrap();
+        assert_eq!(placement(&api), ["b"]);
+    }
+
+    #[test]
+    fn target_node_checks_all_terms_and_requires_a_single_node_name() {
+        let mut pod = json!({"spec": {"affinity": {"nodeAffinity": {TARGET_AFFINITY: {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "role", "operator": "In", "values": ["edge"]}]},
+            {"matchFields": [{"key": NODE_NAME_FIELD, "operator": "In", "values": ["a"]}]},
+        ]}}}}});
+        assert_eq!(target_node(&pod), "a");
+        pod["spec"]["nodeName"] = json!("assigned");
+        assert_eq!(target_node(&pod), "assigned");
+        pod["spec"]["nodeName"] = Value::Null;
+        pod["spec"]["affinity"]["nodeAffinity"][TARGET_AFFINITY]["nodeSelectorTerms"][1]["matchFields"][0]["values"] = json!(["a", "b"]);
+        assert_eq!(target_node(&pod), "");
+    }
+
+    #[test]
+    fn external_daemon_pods_wait_once_per_eligible_node() {
+        let api = api();
+        add_node(&api, "a", json!({"role": "edge"}), json!([]));
+        add_node(&api, "b", json!({"role": "edge"}), json!([]));
+        add_node(&api, "c", json!({"role": "core"}), json!([]));
+        create_ds(&api, json!({"template": {"metadata": {"labels": {"app": "agent"}}, "spec": {
+            "schedulerName": "alternate", "nodeSelector": {"role": "edge"}, "containers": [{"name": "c", "image": "agent:1"}]
+        }}}));
+        reconcile(&api, "default", "agent").unwrap();
+        let before = live_pods(&api);
+        reconcile(&api, "default", "agent").unwrap();
+        assert_eq!(live_pods(&api), before);
+        let mut targets: Vec<_> = before.iter().map(target_node).collect();
+        targets.sort_unstable();
+        assert_eq!(targets, ["a", "b"]);
+        for pod in &before {
+            assert_eq!(s(pod, "/spec/schedulerName"), "alternate");
+            assert!(s(pod, "/spec/nodeName").is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pod_create_webhook_can_redirect_a_daemon_pod_and_prepend_a_match_field() {
+        use std::sync::Arc;
+
+        use base64::Engine;
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::{Bytes, Incoming};
+        use hyper::{Request, Response};
+        use hyper_util::rt::TokioIo;
+
+        let api = Arc::new(api());
+        api.adopt();
+        add_node(&api, "a", json!({}), json!([]));
+        create_ds(&api, json!({}));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let ca = b64.encode(api.tls().unwrap().ca_pem());
+        let patch = json!([
+            {"op": "add", "path": "/spec/schedulerName", "value": "alternate"},
+            {"op": "add", "path": format!("/spec/affinity/nodeAffinity/{TARGET_AFFINITY}/nodeSelectorTerms/0/matchFields/0"),
+                "value": {"key": NODE_NAME_FIELD, "operator": "NotIn", "values": ["other"]}}
+        ]);
+        let patch = b64.encode(patch.to_string());
+        let hook_api = api.clone();
+        let webhook = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = hook_api.tls().unwrap().accept(tcp).await.unwrap();
+            let serve = hyper::service::service_fn(|request: Request<Incoming>| {
+                let patch = patch.clone();
+                async move {
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    let review: Value = serde_json::from_slice(&body).unwrap();
+                    let reply = json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": {
+                        "uid": review["request"]["uid"], "allowed": true, "patchType": "JSONPatch", "patch": patch,
+                    }});
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(reply.to_string()))))
+                }
+            });
+            hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(tls), serve)
+                .await
+                .unwrap();
+        });
+        api.create_object(
+            "admissionregistration.k8s.io",
+            "mutatingwebhookconfigurations",
+            None,
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration", "metadata": {"name": "daemon-pods"},
+                "webhooks": [{
+                    "name": "daemon-pods.example.com", "sideEffects": "None", "admissionReviewVersions": ["v1"],
+                    "clientConfig": {"url": format!("https://{addr}"), "caBundle": ca},
+                    "rules": [{"operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"]}],
+                }],
+            }),
+        )
+        .unwrap();
+
+        reconcile(&api, "default", "agent").unwrap();
+        webhook.await.unwrap();
+        let before = live_pods(&api);
+        assert_eq!(before.len(), 1);
+        assert_eq!(s(&before[0], "/spec/schedulerName"), "alternate");
+        assert_eq!(placement(&api), [""]);
+        let fields = &before[0]["spec"]["affinity"]["nodeAffinity"][TARGET_AFFINITY]["nodeSelectorTerms"][0]["matchFields"];
+        assert_eq!(fields[0]["operator"], "NotIn");
+        assert_eq!(target_node(&before[0]), "a");
+        schedule_pods(&api);
+        reconcile(&api, "default", "agent").unwrap();
+        assert_eq!(live_pods(&api), before);
+    }
+
+    #[test]
     fn follows_nodes_coming_and_going() {
         let api = api();
         add_node(&api, "a", json!({}), json!([]));
         create_ds(&api, json!({}));
         reconcile(&api, "default", "agent").unwrap();
+        schedule_pods(&api);
         assert_eq!(placement(&api), ["a"]);
         add_node(&api, "b", json!({}), json!([]));
         reconcile(&api, "default", "agent").unwrap();
+        schedule_pods(&api);
         assert_eq!(placement(&api), ["a", "b"]);
 
         // A NoExecute taint the pod does not tolerate removes it.
@@ -305,6 +557,7 @@ mod tests {
         twin["metadata"] = json!({"name": "agent-twin", "labels": first["metadata"]["labels"], "ownerReferences": first["metadata"]["ownerReferences"]});
         api.create_object("", "pods", Some("default"), twin).unwrap();
         reconcile(&api, "default", "agent").unwrap();
+        schedule_pods(&api);
         assert_eq!(placement(&api), ["a"]);
 
         let pod = live_pods(&api)[0].clone();
