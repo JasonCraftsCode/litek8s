@@ -109,12 +109,23 @@ pub(crate) async fn log(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req) 
         let on_upgrade = req.take_upgrade().ok_or_else(|| ApiError::bad_request("connection cannot be upgraded"))?;
         tokio::spawn(async move {
             let Ok((upgraded, _audit)) = on_upgrade.wait().await else { return };
-            let (_reader, mut writer) = ws::split(TokioIo::new(upgraded));
+            let (mut reader, mut writer) = ws::split(TokioIo::new(upgraded));
+            let mut client_closed = tokio::spawn(async move {
+                loop {
+                    match reader.next().await {
+                        Ok(ws::Incoming::Close) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            });
             let mut pending = first;
             loop {
                 let event = match pending.take() {
                     Some(e) => Some(e),
-                    None => handle.events.recv().await,
+                    None => tokio::select! {
+                        event = handle.events.recv() => event,
+                        _ = &mut client_closed => break,
+                    },
                 };
                 let Some(StreamEvent::Data { bytes, .. }) = event else { break };
                 let sent = if base64 {
@@ -127,6 +138,7 @@ pub(crate) async fn log(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req) 
                     break;
                 }
             }
+            client_closed.abort();
             let _ = writer.close().await;
         });
         let mut resp = Response::new(super::server::full(Bytes::new()));

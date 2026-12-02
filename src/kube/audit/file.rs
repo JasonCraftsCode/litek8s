@@ -27,7 +27,7 @@ impl LogFile {
         max_bytes: u64,
         max_backups: usize,
         max_age: Option<Duration>,
-    ) -> io::Result<Self> {
+    ) -> io::Result<(Self, Option<io::Error>)> {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -41,11 +41,19 @@ impl LogFile {
             max_backups,
             max_age,
         };
-        log.prune()?;
-        Ok(log)
+        let prune_error = log.prune().err();
+        Ok((log, prune_error))
     }
 
-    pub fn write(&mut self, line: &[u8]) -> io::Result<()> {
+    pub fn write(&mut self, line: &[u8]) -> io::Result<Option<io::Error>> {
+        self.write_with_prune(line, Self::prune)
+    }
+
+    fn write_with_prune(
+        &mut self,
+        line: &[u8],
+        prune: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<Option<io::Error>> {
         let len = line.len() as u64;
         if len > self.max_bytes {
             return Err(io::Error::other("audit event exceeds the log size limit"));
@@ -55,8 +63,10 @@ impl LogFile {
             self.file = Some(file);
             self.bytes = bytes;
         }
+        let mut rotated = false;
         if self.bytes > self.max_bytes - len {
             self.rotate()?;
+            rotated = true;
         }
         let file = self.file.as_mut().expect("audit log is open");
         if let Err(error) = file.write_all(line) {
@@ -68,7 +78,8 @@ impl LogFile {
             return Err(error);
         }
         self.bytes += len;
-        Ok(())
+        let prune_error = if rotated { prune(self).err() } else { None };
+        Ok(prune_error)
     }
 
     fn rotate(&mut self) -> io::Result<()> {
@@ -89,7 +100,7 @@ impl LogFile {
         let (file, bytes) = open_append(&self.path)?;
         self.file = Some(file);
         self.bytes = bytes;
-        self.prune()
+        Ok(())
     }
 
     fn prune(&self) -> io::Result<()> {
@@ -108,14 +119,22 @@ impl LogFile {
         }
         backups.sort_unstable_by_key(|(stamp, _)| Reverse(*stamp));
         let now = Utc::now();
+        let mut first_error = None;
         for (index, (stamp, path)) in backups.into_iter().enumerate() {
             let exceeds_count = self.max_backups != 0 && index >= self.max_backups;
             let too_old = self
                 .max_age
                 .is_some_and(|age| now.signed_duration_since(stamp) > age);
-            if exceeds_count || too_old {
-                fs::remove_file(path)?;
+            if (exceeds_count || too_old)
+                && let Err(error) = fs::remove_file(path)
+                && error.kind() != io::ErrorKind::NotFound
+                && first_error.is_none()
+            {
+                first_error = Some(error);
             }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(())
     }
@@ -175,22 +194,40 @@ mod tests {
         let unrelated = dir.path().join("audit-something.jsonl");
         fs::write(&unrelated, "unrelated\n")?;
         let open = || LogFile::open(&path, 6, 1, Duration::try_days(1));
-        let mut log = open()?;
+        let (mut log, prune_error) = open()?;
+        assert!(prune_error.is_none());
         assert!(!old.exists());
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
-        log.write(b"one\n")?;
-        log.write(b"two\n")?;
-        log.write(b"three\n")?;
+        assert!(log.write(b"one\n")?.is_none());
+        assert!(log.write(b"two\n")?.is_none());
+        assert!(log.write(b"three\n")?.is_none());
         assert!(log.write(b"oversize\n").is_err());
         drop(log);
         assert_eq!(fs::read_to_string(&path)?, "three\n");
-        open()?.write(b"four\n")?;
+        let (mut log, prune_error) = open()?;
+        assert!(prune_error.is_none());
+        assert!(log.write(b"four\n")?.is_none());
         assert_eq!(fs::read_to_string(&path)?, "four\n");
         let mut contents = fs::read_dir(dir.path())?
             .map(|entry| fs::read_to_string(entry?.path()))
             .collect::<io::Result<Vec<_>>>()?;
         contents.sort();
         assert_eq!(contents, ["four\n", "three\n", "unrelated\n"]);
+        Ok(())
+    }
+
+    #[test]
+    fn retention_housekeeping_error_does_not_drop_appended_event() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("audit.jsonl");
+        let (mut log, prune_error) = LogFile::open(&path, 6, 1, None)?;
+        assert!(prune_error.is_none());
+        assert!(log.write(b"one\n")?.is_none());
+        let prune_error = log.write_with_prune(b"two\n", |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "prune failed"))
+        })?;
+        assert!(prune_error.is_some());
+        assert_eq!(fs::read_to_string(&path)?, "two\n");
         Ok(())
     }
 

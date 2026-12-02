@@ -154,29 +154,36 @@ impl Audit {
                     .context("audit log age is too large")?,
             )
         };
-        let mut log = LogFile::open(path, max_record_bytes, options.audit_log_maxbackup, max_age)
-            .with_context(|| format!("open audit log {}", path.display()))?;
-        let (writer, mut pending) = mpsc::channel::<WriteEvent>(BUFFER);
         let stats = Arc::new(Stats::default());
+        let (mut log, prune_error) =
+            LogFile::open(path, max_record_bytes, options.audit_log_maxbackup, max_age)
+                .with_context(|| format!("open audit log {}", path.display()))?;
+        if let Some(error) = prune_error {
+            stats.error(format!("retention: {error}"));
+        }
+        let (writer, mut pending) = mpsc::channel::<WriteEvent>(BUFFER);
         let writer_stats = stats.clone();
         std::thread::Builder::new()
             .name("litek8s-audit".into())
             .spawn(move || {
                 let mut line = Vec::new();
-                while let Some(WriteEvent { event, written }) = pending.blocking_recv() {
-                    line.clear();
-                    let result = serde_json::to_writer(&mut line, &event)
-                        .map_err(io::Error::other)
-                        .and_then(|()| {
-                            line.push(b'\n');
-                            log.write(&line)
-                        });
+                while let Some(WriteEvent { mut event, written }) = pending.blocking_recv() {
+                    let result = encode_event(&mut event, &mut line, max_record_bytes)
+                        .and_then(|()| log.write(&line));
                     // Drop the event's allocation before notifying its caller.
                     drop(event);
-                    let success = result.is_ok();
-                    if let Err(error) = result {
-                        writer_stats.error(error);
-                    }
+                    let success = match result {
+                        Ok(prune_error) => {
+                            if let Some(error) = prune_error {
+                                writer_stats.error(format!("retention: {error}"));
+                            }
+                            true
+                        }
+                        Err(error) => {
+                            writer_stats.error(error);
+                            false
+                        }
+                    };
                     if let Some(written) = written {
                         let _ = written.send(success);
                     }
@@ -641,7 +648,10 @@ impl RequestAudit {
                 record.finish_on_drop(Stage::ResponseComplete);
             }
             body
-        } else if record.long_running && body.size_hint().exact().is_none() {
+        } else if (!local_response
+            || (record.long_running && !code.is_client_error() && !code.is_server_error()))
+            && !body.is_end_stream()
+        {
             StreamBody {
                 inner: body,
                 record: Some(record),
@@ -798,6 +808,31 @@ impl HttpBody for StreamError {
     }
 }
 
+fn encode_event(event: &mut Event, line: &mut Vec<u8>, max_bytes: u64) -> io::Result<()> {
+    let serialize = |event: &Event, line: &mut Vec<u8>| -> io::Result<()> {
+        line.clear();
+        serde_json::to_writer(&mut *line, event).map_err(io::Error::other)?;
+        line.push(b'\n');
+        Ok(())
+    };
+    serialize(event, line)?;
+    if line.len() as u64 > max_bytes && event.response_object.take().is_some() {
+        event.annotations.insert(
+            "audit.litek8s.dev/response-object",
+            "omitted: size limit".into(),
+        );
+        serialize(event, line)?;
+    }
+    if line.len() as u64 > max_bytes && event.request_object.take().is_some() {
+        event.annotations.insert(
+            "audit.litek8s.dev/request-object",
+            "omitted: size limit".into(),
+        );
+        serialize(event, line)?;
+    }
+    Ok(())
+}
+
 fn timestamp(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
@@ -810,15 +845,25 @@ fn audit_attributes(method: &str, path: &str, query: &HashMap<String, String>) -
     let mut attrs = attributes_of(method, path, query);
     if !attrs.resource_request {
         attrs.verb = method.to_ascii_lowercase();
-    } else if method == "GET"
-        && attrs.resource == "pods"
-        && matches!(
-            attrs.subresource.as_str(),
-            "exec" | "attach" | "portforward"
-        )
-    {
-        // RBAC additionally checks create permission on WebSocket upgrades.
-        attrs.verb = "get".into();
+    } else {
+        if matches!(attrs.verb.as_str(), "list" | "watch")
+            && attrs.name.is_empty()
+            && let Some(selector) = query.get("fieldSelector")
+            && let Ok(parsed) = super::selector::FieldSelector::parse(selector)
+            && let Some(name) = parsed.exact_name()
+        {
+            attrs.name = name.to_owned();
+        }
+        if method == "GET"
+            && attrs.resource == "pods"
+            && matches!(
+                attrs.subresource.as_str(),
+                "exec" | "attach" | "portforward"
+            )
+        {
+            // RBAC additionally checks create permission on WebSocket upgrades.
+            attrs.verb = "get".into();
+        }
     }
     attrs
 }
@@ -840,5 +885,226 @@ fn omit_managed_fields(value: &mut Value) {
                 omit_managed_fields(object);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn sample_event(request_object: Option<Value>, response_object: Option<Value>) -> Event {
+        Event {
+            kind: "Event",
+            api_version: "audit.k8s.io/v1",
+            id: "test-id".into(),
+            level: Level::RequestResponse,
+            stage: Stage::ResponseComplete,
+            request_uri: "/api/v1/namespaces/default/configmaps".into(),
+            verb: "create".into(),
+            user: UserInfo {
+                username: "alice".into(),
+                ..Default::default()
+            },
+            impersonated_user: None,
+            source_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            user_agent: "unit-test".into(),
+            object_ref: Some(ObjectRef {
+                resource: "configmaps".into(),
+                namespace: "default".into(),
+                name: "big".into(),
+                api_version: "v1".into(),
+                ..Default::default()
+            }),
+            response_status: Some(json!({"code": 201})),
+            request_object,
+            response_object,
+            request_received_timestamp: "2026-12-02T00:00:00.000000Z".into(),
+            stage_timestamp: "2026-12-02T00:00:00.000001Z".into(),
+            annotations: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn audit_attributes_extracts_exact_name_from_valid_multi_term_selector() {
+        let query = |selector: &str| HashMap::from([("fieldSelector".into(), selector.into())]);
+        let path = "/api/v1/namespaces/default/pods";
+
+        let multi = audit_attributes("GET", path, &query("metadata.name=target,status.phase=Running"));
+        assert_eq!(multi.name, "target");
+        // Unrelated RBAC attribute extraction stays unchanged.
+        assert_eq!(attributes_of("GET", path, &query("metadata.name=target,status.phase=Running")).name, "");
+
+        let reordered = audit_attributes("GET", path, &query("status.phase=Running,metadata.name==target"));
+        assert_eq!(reordered.name, "target");
+
+        let invalid = audit_attributes("GET", path, &query("metadata.name=target,not-a-selector"));
+        assert_eq!(invalid.name, "");
+
+        let negated = audit_attributes("GET", path, &query("metadata.name!=target,status.phase=Running"));
+        assert_eq!(negated.name, "");
+    }
+
+    #[test]
+    fn encode_event_omits_oversized_objects_and_retains_outcome() {
+        let big = json!({"data": {"payload": "x".repeat(600)}});
+        let mut event = sample_event(Some(big.clone()), Some(big.clone()));
+        let mut line = Vec::new();
+
+        // Fits requestObject once responseObject is omitted.
+        encode_event(&mut event, &mut line, 1400).unwrap();
+        let parsed: Value = serde_json::from_slice(&line).unwrap();
+        assert!(line.len() <= 1400);
+        assert!(parsed.get("requestObject").is_some());
+        assert!(parsed.get("responseObject").is_none());
+        assert_eq!(
+            parsed["annotations"]["audit.litek8s.dev/response-object"],
+            "omitted: size limit"
+        );
+        assert_eq!(parsed["responseStatus"]["code"], 201);
+
+        // Neither object fits; both are omitted while the audit outcome is retained.
+        let mut event = sample_event(Some(big.clone()), Some(big));
+        encode_event(&mut event, &mut line, 900).unwrap();
+        let parsed: Value = serde_json::from_slice(&line).unwrap();
+        assert!(line.len() <= 900);
+        assert!(parsed.get("requestObject").is_none());
+        assert!(parsed.get("responseObject").is_none());
+        assert_eq!(
+            parsed["annotations"]["audit.litek8s.dev/response-object"],
+            "omitted: size limit"
+        );
+        assert_eq!(
+            parsed["annotations"]["audit.litek8s.dev/request-object"],
+            "omitted: size limit"
+        );
+        assert_eq!(parsed["auditID"], "test-id");
+        assert_eq!(parsed["objectRef"]["name"], "big");
+        assert_eq!(parsed["responseStatus"]["code"], 201);
+    }
+
+    struct FiniteStream {
+        chunks: Vec<Bytes>,
+        remaining: u64,
+    }
+
+    impl HttpBody for FiniteStream {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+            if self.chunks.is_empty() {
+                Poll::Ready(None)
+            } else {
+                let chunk = self.chunks.remove(0);
+                self.remaining -= chunk.len() as u64;
+                Poll::Ready(Some(Ok(Frame::data(chunk))))
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.chunks.is_empty()
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            SizeHint::with_exact(self.remaining)
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_completion_waits_for_finite_advertised_body() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let policy_path = dir.path().join("policy.yaml");
+        let log_path = dir.path().join("audit.jsonl");
+        std::fs::write(
+            &policy_path,
+            "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n- level: Metadata\n",
+        )?;
+        let audit = Audit::open(&Options {
+            audit_policy_file: Some(policy_path),
+            audit_log_path: Some(log_path.clone()),
+            ..Default::default()
+        })?
+        .unwrap();
+
+        let make_audit = |id: &str, uri: &str| RequestAudit {
+            audit: audit.clone(),
+            id: HeaderValue::from_str(id).unwrap(),
+            received: Utc::now(),
+            uri: uri.into(),
+            source_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            user_agent: "unit-test".into(),
+            record: None,
+        };
+        let stages = |id: &str| -> Vec<String> {
+            std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|e| e["auditID"] == id)
+                .map(|e| e["stage"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        // Long-running request with a finite advertised body length.
+        let mut req_audit = make_audit("finite-long", "/api/v1/namespaces/default/pods/web/log");
+        assert!(
+            req_audit
+                .begin("GET", "/api/v1/namespaces/default/pods/web/log", &HashMap::new(), None, None)
+                .await
+        );
+        let stream = FiniteStream {
+            chunks: vec![Bytes::from_static(b"hello"), Bytes::from_static(b"world")],
+            remaining: 10,
+        };
+        assert_eq!(stream.size_hint().exact(), Some(10));
+        let response = req_audit
+            .finish(Response::new(stream.boxed_unsync()))
+            .await;
+        assert_eq!(stages("finite-long"), ["RequestReceived", "ResponseStarted"]);
+        let collected = response.into_body().collect().await?.to_bytes();
+        assert_eq!(collected.as_ref(), b"helloworld");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stages("finite-long").len() != 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            stages("finite-long"),
+            ["RequestReceived", "ResponseStarted", "ResponseComplete"]
+        );
+
+        // Non-long-running proxied response with a finite advertised body length.
+        let mut req_audit = make_audit("finite-proxied", "/apis/custom.example.com/v1/items");
+        assert!(
+            req_audit
+                .begin("GET", "/apis/custom.example.com/v1/items", &HashMap::new(), None, None)
+                .await
+        );
+        req_audit.capture().unwrap().skip_response();
+        let stream = FiniteStream {
+            chunks: vec![Bytes::from_static(b"{\"items\":[]}")],
+            remaining: 12,
+        };
+        let response = req_audit
+            .finish(Response::new(stream.boxed_unsync()))
+            .await;
+        assert_eq!(stages("finite-proxied"), ["RequestReceived"]);
+        let _ = response.into_body().collect().await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stages("finite-proxied").len() != 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            stages("finite-proxied"),
+            ["RequestReceived", "ResponseComplete"]
+        );
+        Ok(())
     }
 }

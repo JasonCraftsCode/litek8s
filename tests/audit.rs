@@ -423,3 +423,318 @@ async fn audit_sink_rotation_failure_modes_and_recovery() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn audit_field_selector_name_extraction_and_oversized_object_retention() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let policy_path = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        r#"
+apiVersion: audit.k8s.io/v1
+kind: Policy
+rules:
+- level: RequestResponse
+  resources: [{group: "", resources: [configmaps], resourceNames: [named-cm]}]
+- level: RequestResponse
+  verbs: [create]
+  resources: [{group: "", resources: [configmaps]}]
+"#,
+    )?;
+    let log = dir.path().join("events/audit.jsonl");
+    let options = Options {
+        audit_policy_file: Some(policy_path),
+        audit_log_path: Some(log.clone()),
+        audit_log_maxsize: 1,
+        ..Default::default()
+    };
+    let addr = start(dir.path(), &options).await?;
+
+    // Combined requestObject + responseObject exceeds 1 MiB, so responseObject is
+    // omitted while requestObject and the audit outcome are retained.
+    let medium = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "named-cm"},
+        "data": {"blob": "a".repeat(600 * 1024)}
+    })
+    .to_string();
+    let (status, response) = call(&addr, "POST", CONFIGMAPS, ADMIN, "oversized-pair", &medium).await?;
+    assert_eq!(status, 201, "{response}");
+    let pair = events(&log, "oversized-pair")?.pop().unwrap();
+    assert_eq!(pair["stage"], "ResponseComplete");
+    assert_eq!(pair["responseStatus"]["code"], 201);
+    assert_eq!(pair["objectRef"]["name"], "named-cm");
+    assert!(pair.get("requestObject").is_some());
+    assert!(pair.get("responseObject").is_none());
+    assert_eq!(
+        pair["annotations"]["audit.litek8s.dev/response-object"],
+        "omitted: size limit"
+    );
+
+    // Request object alone exceeds 1 MiB, so both objects are omitted while the
+    // audit outcome is still retained.
+    let huge = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "named-cm"},
+        "data": {"blob": "b".repeat(1100 * 1024)}
+    })
+    .to_string();
+    let (status, response) = call(
+        &addr,
+        "PUT",
+        &format!("{CONFIGMAPS}/named-cm"),
+        ADMIN,
+        "oversized-both",
+        &huge,
+    )
+    .await?;
+    assert_eq!(status, 200, "{response}");
+    let both = events(&log, "oversized-both")?.pop().unwrap();
+    assert_eq!(both["stage"], "ResponseComplete");
+    assert_eq!(both["responseStatus"]["code"], 200);
+    assert_eq!(both["objectRef"]["name"], "named-cm");
+    assert!(both.get("requestObject").is_none());
+    assert!(both.get("responseObject").is_none());
+    assert_eq!(
+        both["annotations"]["audit.litek8s.dev/request-object"],
+        "omitted: size limit"
+    );
+    assert_eq!(
+        both["annotations"]["audit.litek8s.dev/response-object"],
+        "omitted: size limit"
+    );
+
+    // Valid multi-term fieldSelector extracts metadata.name for audit rule matching.
+    let (status, response) = call(
+        &addr,
+        "GET",
+        &format!("{CONFIGMAPS}?fieldSelector=metadata.name%3Dnamed-cm%2Cmetadata.namespace%3Ddefault"),
+        ADMIN,
+        "selector-valid",
+        "",
+    )
+    .await?;
+    assert_eq!(status, 200, "{response}");
+    let matched = events(&log, "selector-valid")?;
+    assert_eq!(matched.len(), 2);
+    assert_eq!(matched[1]["objectRef"]["name"], "named-cm");
+
+    // Invalid fieldSelector must not match the resourceNames rule.
+    let (status, _) = call(
+        &addr,
+        "GET",
+        &format!("{CONFIGMAPS}?fieldSelector=metadata.name%3Dnamed-cm%2Cinvalid"),
+        ADMIN,
+        "selector-invalid",
+        "",
+    )
+    .await?;
+    assert_eq!(status, 400);
+    assert!(events(&log, "selector-invalid")?.is_empty());
+
+    let (_, metrics) = call(&addr, "GET", "/metrics", ADMIN, "metrics", "").await?;
+    assert!(metrics.contains("apiserver_audit_error_total{plugin=\"log\"} 0"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_idle_websocket_log_client_close_emits_response_complete() -> Result<()> {
+    use litek8s::kube::agent::hub::AgentHub;
+    use litek8s::kube::agent::protocol::{Frame, Message, read_frame, write_frame};
+
+    let dir = tempfile::tempdir()?;
+    let policy_path = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        r#"
+apiVersion: audit.k8s.io/v1
+kind: Policy
+rules:
+- level: Metadata
+  resources: [{group: "", resources: ["pods/log"]}]
+"#,
+    )?;
+    let log = dir.path().join("events/audit.jsonl");
+    let options = Options {
+        audit_policy_file: Some(policy_path),
+        audit_log_path: Some(log.clone()),
+        ..Default::default()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let tokens = dir.path().join("tokens.csv");
+    std::fs::write(&tokens, "fixture-admin-token,fixture-admin,admin-uid,system:masters\n")?;
+    let mut state = ApiState::open(None, addr.clone(), false)?;
+    state.set_authorization_mode(rbac::Mode::Rbac);
+    state.configure_token_auth(&TokenAuthConfig {
+        token_file: Some(tokens),
+        ..Default::default()
+    })?;
+    state.configure_audit(&options)?;
+    let state = Arc::new(state);
+    tokio::spawn(serve_listener(state.clone(), listener));
+
+    // Attach a mock node agent that opens a log stream and stays idle.
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let hub_state = state.clone();
+    tokio::spawn(async move {
+        let _ = AgentHub::serve_agent(hub_state, server_io, "127.0.0.1".into(), 6443, None).await;
+    });
+    let (agent_read, mut agent_write) = tokio::io::split(client_io);
+    let mut agent_reader = BufReader::new(agent_read);
+    let node = json!({
+        "apiVersion": "v1",
+        "kind": "Node",
+        "metadata": {"name": "idle-node"},
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+    });
+    write_frame(
+        &mut agent_write,
+        &Frame::Control(Message::Hello {
+            node,
+            features: vec![],
+        }),
+    )
+    .await?;
+    let welcome = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut agent_reader)).await??;
+    assert!(matches!(welcome, Some(Frame::Control(Message::Welcome { .. }))));
+    tokio::spawn(async move {
+        while let Ok(Some(frame)) = read_frame(&mut agent_reader).await {
+            if let Frame::Control(Message::Logs { stream, .. }) = frame {
+                let _ = write_frame(
+                    &mut agent_write,
+                    &Frame::Data {
+                        stream,
+                        channel: 1,
+                        bytes: hyper::body::Bytes::from_static(b"initial-log\n"),
+                    },
+                )
+                .await;
+            }
+        }
+    });
+
+    let pod = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "idle-pod"},
+        "spec": {
+            "nodeName": "idle-node",
+            "containers": [{"name": "app", "image": "busybox"}]
+        }
+    })
+    .to_string();
+    let (status, response) = call(
+        &addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        ADMIN,
+        "create-idle-pod",
+        &pod,
+    )
+    .await?;
+    assert_eq!(status, 201, "{response}");
+
+    let mut ws = TcpStream::connect(&addr).await?;
+    let req = format!(
+        "GET /api/v1/namespaces/default/pods/idle-pod/log?follow=true HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Authorization: {ADMIN}\r\n\
+         Audit-ID: ws-log-idle\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: binary.k8s.io\r\n\r\n"
+    );
+    ws.write_all(req.as_bytes()).await?;
+    let mut ws_reader = BufReader::new(ws);
+    let mut status_line = String::new();
+    ws_reader.read_line(&mut status_line).await?;
+    assert!(status_line.starts_with("HTTP/1.1 101"), "{status_line}");
+    loop {
+        let mut header = String::new();
+        ws_reader.read_line(&mut header).await?;
+        if header == "\r\n" || header.is_empty() {
+            break;
+        }
+    }
+
+    let stages = || -> Result<Vec<String>> {
+        Ok(events(&log, "ws-log-idle")?
+            .into_iter()
+            .map(|e| e["stage"].as_str().unwrap().to_owned())
+            .collect())
+    };
+    assert_eq!(stages()?, ["RequestReceived", "ResponseStarted"]);
+
+    // Close the idle WebSocket client without any further log output from the node.
+    drop(ws_reader);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while stages()?.len() != 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(
+        stages()?,
+        ["RequestReceived", "ResponseStarted", "ResponseComplete"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_failed_auth_respects_omit_stages_and_retains_redaction() -> Result<()> {
+    for (omit_response_started, expected_count) in [(true, 0), (false, 1)] {
+        let dir = tempfile::tempdir()?;
+        let policy_path = dir.path().join("policy.yaml");
+        let omit = if omit_response_started {
+            "omitStages: [ResponseStarted]\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            &policy_path,
+            format!(
+                "apiVersion: audit.k8s.io/v1\nkind: Policy\n{omit}rules:\n- level: RequestResponse\n  resources: [{{group: \"\", resources: [secrets]}}]\n"
+            ),
+        )?;
+        let log = dir.path().join("events/audit.jsonl");
+        let options = Options {
+            audit_policy_file: Some(policy_path),
+            audit_log_path: Some(log.clone()),
+            ..Default::default()
+        };
+        let addr = start(dir.path(), &options).await?;
+        let (status, _) = call(
+            &addr,
+            "POST",
+            SECRETS,
+            "Bearer bad-secret-token-value",
+            "auth-fail",
+            &secret("never-logged"),
+        )
+        .await?;
+        assert_eq!(status, 401);
+        let logged = events(&log, "auth-fail")?;
+        assert_eq!(logged.len(), expected_count, "{logged:?}");
+        if let Some(event) = logged.first() {
+            assert_eq!(event["stage"], "ResponseStarted");
+            assert_eq!(event["responseStatus"]["code"], 401);
+            assert_eq!(
+                event["responseStatus"]["message"],
+                "Authentication failed, attempted: bearer"
+            );
+            assert!(event.get("requestObject").is_none());
+            assert!(event.get("responseObject").is_none());
+        }
+        let raw = std::fs::read_to_string(&log)?;
+        assert!(!raw.contains("bad-secret-token-value"));
+        assert!(!raw.contains(SECRET));
+    }
+    Ok(())
+}

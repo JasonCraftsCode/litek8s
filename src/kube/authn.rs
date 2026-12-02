@@ -21,12 +21,13 @@
 //! Then `Impersonate-*` headers, checked with the `impersonate` verb, and
 //! RBAC (`rbac`) per `--authorization-mode`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use hyper::{HeaderMap, Method, StatusCode};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use super::join::{self, TokenKind};
 use super::rbac::{self, Attributes, Mode, UserInfo};
@@ -46,15 +47,26 @@ pub const NODES: &str = "system:nodes";
 #[derive(Debug, Clone, Default)]
 pub struct Conn {
     pub cert_user: Option<UserInfo>,
+    pub has_client_cert: bool,
 }
 
 impl Conn {
     /// From the verified certificate chain of a TLS connection.
     pub fn from_certificates(certs: Option<&[rustls::pki_types::CertificateDer<'_>]>) -> Self {
-        let cert_user = certs.and_then(|c| c.first()).and_then(|c| super::tls::certificate_subject(c)).map(|(user, groups)| {
-            UserInfo { username: user, groups, ..Default::default() }.authenticated()
+        let leaf = certs.and_then(|c| c.first());
+        let cert_user = leaf.and_then(|c| {
+            let (user, groups) = super::tls::certificate_subject(c)?;
+            if user.is_empty() {
+                return None;
+            }
+            let mut extra = BTreeMap::new();
+            extra.insert(
+                "authentication.kubernetes.io/credential-id".into(),
+                vec![format!("X509SHA256={}", hex::encode(Sha256::digest(c.as_ref())))],
+            );
+            Some(UserInfo { username: user, groups, extra, ..Default::default() }.authenticated())
         });
-        Self { cert_user }
+        Self { cert_user, has_client_cert: leaf.is_some() }
     }
 }
 
@@ -357,7 +369,7 @@ fn authentication_attempt(headers: &HeaderMap, query: &HashMap<String, String>, 
     if query.get("access_token").is_some_and(|token| !token.trim().is_empty()) {
         methods.push("access_token");
     }
-    if conn.cert_user.is_some() {
+    if conn.has_client_cert || conn.cert_user.is_some() {
         methods.push("x509");
     }
     if methods.is_empty() {
@@ -500,5 +512,29 @@ mod tests {
     fn decodes_extra_keys() {
         assert_eq!(percent_decode("example.com%2fscope"), "example.com/scope");
         assert_eq!(percent_decode("plain"), "plain");
+    }
+
+    #[test]
+    fn client_certificate_sets_credential_id_and_tracks_presentation() {
+        let ca = super::super::tls::ClientCa::derive([7u8; 32]).unwrap();
+        let (cert_pem, _) = ca.issue("jane", Some("devs")).unwrap();
+        let b64: String = cert_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let expected_id = format!("X509SHA256={}", hex::encode(Sha256::digest(&der)));
+        let certs = [rustls::pki_types::CertificateDer::from(der)];
+        let conn = Conn::from_certificates(Some(&certs));
+        assert!(conn.has_client_cert);
+        let user = conn.cert_user.as_ref().unwrap();
+        assert_eq!(user.username, "jane");
+        assert!(user.groups.contains(&"devs".to_string()));
+        assert!(user.groups.contains(&rbac::AUTHENTICATED.to_string()));
+        assert_eq!(
+            user.extra.get("authentication.kubernetes.io/credential-id"),
+            Some(&vec![expected_id])
+        );
+        assert_eq!(
+            authentication_attempt(&HeaderMap::new(), &HashMap::new(), &Conn { cert_user: None, has_client_cert: true }),
+            "Authentication failed, attempted: x509"
+        );
     }
 }
