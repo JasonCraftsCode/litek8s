@@ -629,8 +629,7 @@ impl Manager {
                 Err(e) => Err(e),
             },
             Kind::Service => misc::reconcile_service(&api, ns, name),
-            Kind::Namespace if api.integrations().enable_csi
-                && api.get_object("", "namespaces", "", name).is_some_and(|ns| {
+            Kind::Namespace if api.get_object("", "namespaces", "", name).is_some_and(|ns| {
                     util::is_deleting(&ns) && ns.pointer("/metadata/finalizers").and_then(Value::as_array).is_some_and(|finalizers| {
                         finalizers.iter().any(|entry| entry == csi::NAMESPACE_PROTECTION)
                     })

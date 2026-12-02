@@ -45,11 +45,7 @@ pub(crate) fn verify_disabled(store: &crate::kube::store::Store) -> anyhow::Resu
                         "" | super::misc::LOCAL_PROVISIONER
                     )
             })
-        || store
-            .list("", "namespaces", None)
-            .0
-            .iter()
-            .any(|namespace| protected(namespace, NAMESPACE_PROTECTION));
+        || store.list("", "pods", None).0.iter().any(pod_protected);
     anyhow::ensure!(
         !live,
         "the cluster still has CSI claims or finalizers; finish CSI cleanup before disabling it"
@@ -315,13 +311,37 @@ fn has_local_source(pv: &Value) -> bool {
         .any(|source| pv.pointer(source).is_some_and(Value::is_object))
 }
 
+/// Recover a provisioner-created reservation committed before the PVC update.
+pub(crate) fn reserved_bundled_volume(api: &ApiState, claim: &Value) -> Option<Value> {
+    let uid = s(claim, "/metadata/uid");
+    if uid.is_empty() || !s(claim, "/spec/volumeName").is_empty() {
+        return None;
+    }
+    let mut named_claim = claim.clone();
+    named_claim["spec"]["volumeName"] = json!(format!("pvc-{uid}"));
+    matching_volume(api, &named_claim, None).filter(|pv| {
+        super::scheduler::bundled_volume_node(pv).is_some() && s(pv, "/spec/claimRef/uid") == uid
+    })
+}
+
+pub(crate) fn protect_claim(api: &ApiState, claim: &Value) -> Result<Value, ApiError> {
+    protect(
+        api,
+        "persistentvolumeclaims",
+        claim.clone(),
+        CLAIM_PROTECTION,
+        true,
+    )
+}
+
 pub(crate) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), ApiError> {
     if s(claim, "/spec/volumeMode") == "Block" || s(&pv, "/spec/volumeMode") == "Block" {
         return Err(ApiError::bad_request("raw block volumes are unsupported"));
     }
-    let (ns, name) = util::ns_name(claim);
+    let claim = protect_claim(api, claim)?;
+    let (ns, name) = util::ns_name(&claim);
     let pv_name = util::name(&pv);
-    let reference = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "namespace": ns, "name": name, "uid": util::uid(claim)});
+    let reference = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "namespace": ns, "name": name, "uid": util::uid(&claim)});
     if pv.pointer("/spec/claimRef") != Some(&reference) {
         pv["spec"]["claimRef"] = reference;
         pv = api.update_object("", "persistentvolumes", pv)?;
@@ -336,10 +356,7 @@ pub(crate) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
     bound["spec"]["volumeName"] = json!(pv_name);
     set_annotation(&mut bound, "pv.kubernetes.io/bind-completed", "yes");
     set_annotation(&mut bound, "pv.kubernetes.io/bound-by-controller", "yes");
-    bound = update_if_changed(api, "persistentvolumeclaims", claim, bound)?;
-    if csi {
-        bound = protect(api, "persistentvolumeclaims", bound, CLAIM_PROTECTION, true)?;
-    }
+    bound = update_if_changed(api, "persistentvolumeclaims", &claim, bound)?;
     util::write_status(
         api,
         "",
@@ -421,11 +438,15 @@ pub(crate) fn reconcile_claim(
         return Ok(None);
     }
 
+    if let Some(pv) = reserved_bundled_volume(api, &claim) {
+        bind(api, &claim, pv)?;
+        return Ok(None);
+    }
     let volume = api.get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName"));
     if let Some(pv) = volume.as_ref().filter(|pv| !has_csi_source(pv)) {
-        if (!util::claim_bound_to_volume(&claim, pv) || s(pv, "/status/phase") != "Bound")
-            && let Some(candidate) = matching_volume(api, &claim, None)
-        {
+        if util::claim_bound_to_volume(&claim, pv) && s(pv, "/status/phase") == "Bound" {
+            protect_claim(api, &claim)?;
+        } else if let Some(candidate) = matching_volume(api, &claim, None) {
             bind(api, &claim, candidate)?;
         }
         return Ok(None);
@@ -490,49 +511,7 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         && claim
             .as_ref()
             .is_some_and(|claim| !util::is_deleting(claim));
-    let pods = api.store().list("", "pods", Some(&ns)).0;
-    let mut consumers: Vec<_> = pods
-        .iter()
-        .filter(|pod| uses_volume(pod, &claim_name))
-        .filter(|pod| {
-            pod_protected(pod)
-                || (accepting_consumers
-                    && (super::scheduler::volume_node_selector(&pv).is_none()
-                        || api
-                            .get_object("", "nodes", "", s(pod, "/spec/nodeName"))
-                            .is_some_and(|node| super::scheduler::volume_fits_node(&pv, &node))))
-        })
-        .collect();
-    if read_write_once_pod(&pv) || claim.as_ref().is_some_and(read_write_once_pod) {
-        let saved = exclusive_consumer(&pv);
-        let consumer = consumers
-            .iter()
-            .copied()
-            .find(|pod| util::uid(pod) == saved)
-            .or_else(|| {
-                consumers.iter().copied().min_by_key(|pod| {
-                    (
-                        s(pod, "/metadata/creationTimestamp"),
-                        s(pod, "/metadata/uid"),
-                    )
-                })
-            });
-        let owner = consumer.map(util::uid).unwrap_or_default();
-        if saved != owner {
-            // Publish checks this persisted reservation, including for Pods
-            // whose nodeName was assigned outside the scheduler.
-            set_annotation(&mut pv, EXCLUSIVE_CONSUMER, &owner);
-            pv = api.update_object("", "persistentvolumes", pv)?;
-        }
-        consumers.retain(|pod| util::uid(pod) == owner);
-    }
-    let mut desired = BTreeSet::new();
-    for pod in consumers {
-        if accepting_consumers && util::is_active(pod) {
-            protect(api, "pods", pod.clone(), POD_PROTECTION, true)?;
-        }
-        desired.insert(s(pod, "/spec/nodeName"));
-    }
+    let recovering_consumers = bound && claim.as_ref().is_some_and(claim_protected);
     let mut current: BTreeMap<String, Value> = api
         .store()
         .list(GROUP, "volumeattachments", None)
@@ -543,6 +522,58 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         })
         .map(|a| (s(&a, "/spec/nodeName").to_owned(), a))
         .collect();
+    let pods = api.store().list("", "pods", Some(&ns)).0;
+    let saved_consumer = exclusive_consumer(&pv).to_string();
+    let mut consumers: Vec<_> = pods
+        .iter()
+        .filter(|pod| uses_volume(pod, &claim_name))
+        .filter_map(|pod| {
+            let node = s(pod, "/spec/nodeName");
+            let protected = pod_protected(pod);
+            let eligible = util::is_active(pod)
+                && (accepting_consumers || (recovering_consumers && protected))
+                && (super::scheduler::volume_node_selector(&pv).is_none()
+                    || api
+                        .get_object("", "nodes", "", node)
+                        .is_some_and(|node| super::scheduler::volume_fits_node(&pv, &node)));
+            let retain = protected
+                && (current.contains_key(node)
+                    || (!saved_consumer.is_empty() && util::uid(pod) == saved_consumer));
+            (eligible || retain).then_some((pod, eligible))
+        })
+        .collect();
+    if read_write_once_pod(&pv) || claim.as_ref().is_some_and(read_write_once_pod) {
+        let consumer = consumers
+            .iter()
+            .map(|(pod, _)| *pod)
+            .find(|pod| util::uid(pod) == saved_consumer)
+            .or_else(|| {
+                consumers.iter().map(|(pod, _)| *pod).min_by_key(|pod| {
+                    (
+                        s(pod, "/metadata/creationTimestamp"),
+                        s(pod, "/metadata/uid"),
+                    )
+                })
+            });
+        let owner = consumer.map(util::uid).unwrap_or_default();
+        if saved_consumer != owner {
+            // Publish checks this persisted reservation, including for Pods
+            // whose nodeName was assigned outside the scheduler.
+            set_annotation(&mut pv, EXCLUSIVE_CONSUMER, &owner);
+            pv = api.update_object("", "persistentvolumes", pv)?;
+        }
+        consumers.retain(|(pod, _)| util::uid(pod) == owner);
+    }
+    let mut desired = BTreeSet::new();
+    let mut new_attachments = BTreeSet::new();
+    for (pod, eligible) in consumers {
+        let node = s(pod, "/spec/nodeName");
+        if eligible {
+            protect(api, "pods", pod.clone(), POD_PROTECTION, true)?;
+            new_attachments.insert(node);
+        }
+        desired.insert(node);
+    }
 
     for (node, attachment) in &current {
         // A terminal or deleting Pod holds the attachment until its
@@ -552,7 +583,7 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         }
     }
 
-    if accepting_consumers && attach_required(api, &driver) {
+    if !new_attachments.is_empty() && attach_required(api, &driver) {
         let multi_node = pv
             .pointer("/spec/accessModes")
             .and_then(Value::as_array)
@@ -560,7 +591,7 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
                 m.iter()
                     .any(|v| v == "ReadWriteMany" || v == "ReadOnlyMany")
             });
-        for node in &desired {
+        for node in &new_attachments {
             if !driver_on_node(api, node, &driver)
                 || current.contains_key(*node)
                 || (!multi_node && !current.is_empty())
@@ -631,7 +662,7 @@ mod tests {
             Some("default"),
             json!({
                 "metadata": {
-                    "name": "local-data", "finalizers": [CLAIM_PROTECTION],
+                    "name": "local-data",
                     "annotations": {"pv.kubernetes.io/bind-completed": "yes"}
                 },
                 "spec": {
@@ -655,6 +686,7 @@ mod tests {
             .get_object("", "persistentvolumes", "", "local-disk")
             .unwrap();
         assert!(util::claim_bound_to_volume(&bound, &pv));
+        assert!(claim_protected(&bound));
         assert_eq!(
             s(
                 &bound,
@@ -747,11 +779,36 @@ mod tests {
         let interrupted = claim(&before, "interrupted", true)?;
         volume(&before, "interrupted", Some(&interrupted))?;
         claim(&before, "late", false)?;
+        let before_claim_update = before.create_object(
+            "",
+            "persistentvolumeclaims",
+            Some("default"),
+            json!({
+                "metadata": {"name": "provisioned"},
+                "spec": {"storageClassName": "local-path", "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}}}
+            }),
+        )?;
+        let claim_uid = util::uid(&before_claim_update);
+        let provisioned = format!("pvc-{claim_uid}");
+        before.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name": provisioned, "annotations": {"pv.kubernetes.io/provisioned-by": super::super::misc::LOCAL_PROVISIONER}},
+            "spec": {"storageClassName": "local-path", "accessModes": ["ReadWriteOnce"], "capacity": {"storage": "1Gi"},
+                "local": {"path": format!("/var/lib/litek8s/volumes/{provisioned}")},
+                "claimRef": {"name": "provisioned", "namespace": "default", "uid": claim_uid},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                    {"key": "kubernetes.io/hostname", "operator": "In", "values": ["worker"]}
+                ]}]}}}
+        }))?;
         drop(before);
 
         let api = std::sync::Arc::new(open()?);
         let manager = tokio::spawn(super::super::run(api.clone()));
-        for name in ["interrupted", "late"] {
+        for (name, volume_name) in [
+            ("interrupted", "interrupted"),
+            ("late", "late"),
+            ("provisioned", &provisioned),
+        ] {
             if name == "late" {
                 volume(&api, name, None)?;
             }
@@ -760,7 +817,9 @@ mod tests {
                     let claim = api
                         .get_object("", "persistentvolumeclaims", "default", name)
                         .unwrap();
-                    let pv = api.get_object("", "persistentvolumes", "", name).unwrap();
+                    let pv = api
+                        .get_object("", "persistentvolumes", "", volume_name)
+                        .unwrap();
                     if util::claim_bound_to_volume(&claim, &pv)
                         && s(&pv, "/status/phase") == "Bound"
                     {
@@ -858,6 +917,48 @@ mod tests {
         );
         let pod = api.get_object("", "pods", "default", "consumer").unwrap();
         assert!(!pod_protected(&pod));
+        Ok(())
+    }
+
+    #[test]
+    fn protected_pod_attachment_recovery_still_requires_this_volumes_affinity() -> anyhow::Result<()>
+    {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let (claim, mut pv) = claim_and_volume(&api, "ReadWriteOnce")?;
+        pv["spec"]["nodeAffinity"] = json!({"required": {"nodeSelectorTerms": [{
+            "matchExpressions": [{"key": "disk", "operator": "In", "values": ["fast"]}]
+        }]}});
+        let pv = api.update_object("", "persistentvolumes", pv)?;
+        bind(&api, &claim, pv)?;
+        let node = api.create_object("", "nodes", None, json!({"metadata": {"name": "work"}}))?;
+        api.create_object(GROUP, "csinodes", None, json!({
+            "metadata": {"name": "work"}, "spec": {"drivers": [{"name": "test.csi", "nodeID": "work"}]}
+        }))?;
+        api.create_object(
+            "",
+            "pods",
+            Some("default"),
+            json!({
+                "metadata": {"name": "consumer", "finalizers": [POD_PROTECTION]},
+                "spec": {"nodeName": "work", "containers": [{"name": "app", "image": "busybox"}],
+                    "volumes": [{"name": "disk", "persistentVolumeClaim": {"claimName": "data"}}]}
+            }),
+        )?;
+        let attachments = || api.store().list(GROUP, "volumeattachments", None).0;
+        reconcile_volume(&api, "disk")?;
+        assert!(attachments().is_empty());
+
+        api.delete_named("", "persistentvolumeclaims", "default", "data")?;
+        let claim = api
+            .get_object("", "persistentvolumeclaims", "default", "data")
+            .unwrap();
+        assert!(claim_protected(&claim) && util::is_deleting(&claim));
+        let mut node = node;
+        node["metadata"]["labels"]["disk"] = json!("fast");
+        api.update_object("", "nodes", node)?;
+        reconcile_volume(&api, "disk")?;
+        assert_eq!(attachments().len(), 1);
+        assert_eq!(s(&attachments()[0], "/spec/nodeName"), "work");
         Ok(())
     }
 

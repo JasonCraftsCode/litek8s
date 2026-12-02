@@ -2958,8 +2958,7 @@ impl ApiState {
             marked = self.store.update(key.clone(), marked, Some(current))?;
         }
         let children = self.store.objects_in_namespace(&key.name);
-        let protected = self.integrations.enable_csi
-            && children.iter().any(|(key, object)| csi::protected_child(key, object));
+        let protected = children.iter().any(|(key, object)| csi::protected_child(key, object));
         if protected {
             let mut finalizers = meta(&marked).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default();
             if !finalizers.iter().any(|entry| entry == csi::NAMESPACE_PROTECTION) {

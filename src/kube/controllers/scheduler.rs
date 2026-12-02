@@ -225,7 +225,31 @@ pub(crate) fn volume_node_selector(pv: &Value) -> Option<&Value> {
 }
 
 pub(crate) fn volume_fits_node(pv: &Value, node: &Value) -> bool {
+    if let Some(owner) = bundled_volume_node(pv) {
+        return s(node, "/metadata/name") == owner;
+    }
     volume_node_selector(pv).is_none_or(|required| node_selector_matches(required, node))
+}
+
+/// Bundled PVs encode the physical data owner as a hostname expression.
+/// Older schedulers read its value as a Node name during a rolling upgrade.
+pub(crate) fn bundled_volume_node(pv: &Value) -> Option<&str> {
+    let name = pv.pointer("/metadata/name")?.as_str()?;
+    let path = pv.pointer("/spec/local/path")?.as_str()?;
+    if s(pv, "/metadata/annotations/pv.kubernetes.io~1provisioned-by") != super::misc::LOCAL_PROVISIONER
+        || path.strip_prefix("/var/lib/litek8s/volumes/") != Some(name)
+    {
+        return None;
+    }
+    let [term] = volume_node_selector(pv)?.get("nodeSelectorTerms")?.as_array()?.as_slice() else { return None };
+    let [expression] = term.get("matchExpressions")?.as_array()?.as_slice() else { return None };
+    if term.get("matchFields").is_some() || s(expression, "/key") != "kubernetes.io/hostname"
+        || s(expression, "/operator") != "In"
+    {
+        return None;
+    }
+    let [owner] = expression.get("values")?.as_array()?.as_slice() else { return None };
+    owner.as_str()
 }
 
 fn storage_topology_fits(class: &Value, node: &Value) -> bool {
@@ -268,7 +292,12 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         }
         let pv_name = s(&pvc, "/spec/volumeName");
         let pv = if pv_name.is_empty() {
-            None
+            if let Some(reserved) = super::csi::reserved_bundled_volume(api, &pvc) {
+                super::csi::bind(api, &pvc, reserved.clone())?;
+                Some(reserved)
+            } else {
+                None
+            }
         } else {
             let Some(pv) = api.get_object("", "persistentvolumes", "", pv_name) else {
                 return unschedulable(api, &pod, &format!("persistentvolume {pv_name:?} not found"));
@@ -544,7 +573,8 @@ pub(crate) fn provision(api: &ApiState, pvc: &Value, node: &str) -> Result<(), A
     {
         return Ok(());
     }
-    let pv_name = format!("pvc-{}", util::uid(pvc));
+    let pvc = super::csi::protect_claim(api, pvc)?;
+    let pv_name = format!("pvc-{}", util::uid(&pvc));
     let storage = pvc.pointer("/spec/resources/requests/storage").cloned().unwrap_or_else(|| json!("1Gi"));
     let access_modes = pvc.pointer("/spec/accessModes").cloned().unwrap_or_else(|| json!(["ReadWriteOnce"]));
     let reclaim = storage_class.get("reclaimPolicy").and_then(Value::as_str).unwrap_or("Delete");
@@ -567,18 +597,22 @@ pub(crate) fn provision(api: &ApiState, pvc: &Value, node: &str) -> Result<(), A
                     "kind": "PersistentVolumeClaim",
                     "namespace": ns,
                     "name": claim,
-                    "uid": util::uid(pvc),
+                    "uid": util::uid(&pvc),
                 },
                 "local": {"path": format!("/var/lib/litek8s/volumes/{pv_name}")},
-                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchFields": [
-                    {"key": "metadata.name", "operator": "In", "values": [node]},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                    {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]},
                 ]}]}},
             },
         });
         let created = api.create_object("", "persistentvolumes", None, pv)?;
         util::write_status(api, "", "persistentvolumes", &created, json!({"phase": "Bound"}))?;
+    } else if !super::csi::reserved_bundled_volume(api, &pvc)
+        .is_some_and(|pv| bundled_volume_node(&pv) == Some(node))
+    {
+        return Err(ApiError::bad_request("the local PV reservation does not match this claim and node"));
     }
-    let mut bound = pvc.clone();
+    let mut bound = pvc;
     bound["spec"]["volumeName"] = json!(pv_name);
     let annotations = bound["metadata"].as_object_mut().unwrap().entry("annotations").or_insert_with(|| json!({}));
     annotations["pv.kubernetes.io/bind-completed"] = json!("yes");

@@ -86,7 +86,7 @@ pub fn parse_claim<'a>(claim: &'a str, namespace: &'a str) -> Result<(&'a str, &
     Ok((ns, name))
 }
 
-/// The node a local volume lives on, including older hostname-based pins.
+/// The node a local volume lives on (its node affinity's single hostname).
 pub fn pv_node(pv: &Value) -> Option<String> {
     let terms = pv
         .pointer("/spec/nodeAffinity/required/nodeSelectorTerms")?
@@ -94,18 +94,8 @@ pub fn pv_node(pv: &Value) -> Option<String> {
     let [term] = terms.as_slice() else {
         return None;
     };
-    let e = if let Some(fields) = term["matchFields"].as_array() {
-        let [field] = fields.as_slice() else {
-            return None;
-        };
-        (field["key"] == "metadata.name").then_some(field)?
-    } else {
-        let exprs = term["matchExpressions"].as_array()?;
-        let [expression] = exprs.as_slice() else {
-            return None;
-        };
-        expression
-    };
+    let exprs = term["matchExpressions"].as_array()?;
+    let [e] = exprs.as_slice() else { return None };
     let values = e["values"].as_array()?;
     match (e["operator"].as_str(), values.as_slice()) {
         (Some("In"), [v]) => v.as_str().map(str::to_string),
@@ -137,19 +127,13 @@ fn fresh_metadata(meta: &Value, drop_annotations: &[&str]) -> Value {
 /// The PV again, on `node`, bound in advance to its claim.
 pub fn moved_pv(pv: &Value, node: &str) -> Value {
     let mut spec = pv["spec"].clone();
-    let term = if pv
-        .pointer("/spec/nodeAffinity/required/nodeSelectorTerms/0/matchFields")
-        .is_some()
-    {
-        json!({"matchFields": [{"key": "metadata.name", "operator": "In", "values": [node]}]})
-    } else {
-        let key = pv
-            .pointer("/spec/nodeAffinity/required/nodeSelectorTerms/0/matchExpressions/0/key")
-            .and_then(Value::as_str)
-            .unwrap_or("kubernetes.io/hostname");
-        json!({"matchExpressions": [{"key": key, "operator": "In", "values": [node]}]})
-    };
-    spec["nodeAffinity"] = json!({"required": {"nodeSelectorTerms": [term]}});
+    let key = pv
+        .pointer("/spec/nodeAffinity/required/nodeSelectorTerms/0/matchExpressions/0/key")
+        .and_then(Value::as_str)
+        .unwrap_or("kubernetes.io/hostname");
+    spec["nodeAffinity"] = json!({"required": {"nodeSelectorTerms": [
+        {"matchExpressions": [{"key": key, "operator": "In", "values": [node]}]}
+    ]}});
     spec["claimRef"] = json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
