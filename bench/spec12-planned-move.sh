@@ -9,7 +9,7 @@ cli=${2:?Host litek8s built from the candidate}
 out=${3:?Artifact directory}
 scenario=${4:-success}
 case "$scenario" in
-    success|unsupported-source|unsupported-target|finished-holder|late-source-write|changed-destination) ;;
+    success|unsupported-source|unsupported-target|wrong-target-hostname|finished-holder|late-source-write|changed-destination|dropped-copy-acl|changed-destination-xattr) ;;
     *) echo "unknown move scenario: $scenario" >&2; exit 2 ;;
 esac
 [[ "$out" == /* && -x "$cli" ]]
@@ -35,6 +35,7 @@ namespace_created=
 cordoned=
 runtime_node=
 saved_runtime=
+hostname_changed=
 writer=
 hold_finalizer=spec12.litek8s.dev/move-fixture
 
@@ -45,6 +46,7 @@ cleanup() {
     fi
     spec12_check_uid "$BENCH_WORK" "$KUBECONFIG" || return
     if [[ -n "$runtime_node" ]]; then patch_runtime "$runtime_node" "$saved_runtime" || true; fi
+    if [[ -n "$hostname_changed" ]]; then k label node lk3 kubernetes.io/hostname=lk3 --overwrite || true; fi
     if [[ -n "$cordoned" ]]; then k uncordon lk1 lk3 || true; fi
     if [[ "$scenario" == late-source-write && -n "$namespace_created" ]]; then
         release_claim >/dev/null 2>&1 || true
@@ -158,14 +160,62 @@ host_checksum() {
     printf '%s\n' "${result%% *}"
 }
 
+volume_metadata() {
+    "$vm" ssh "$1" "sudo python3 - '$dir' '$2' '${3:-}'" <<'PY'
+import errno
+import os
+from pathlib import Path
+import struct
+import sys
+
+root, mode, container = sys.argv[1:]
+root = Path(root)
+if container:
+    pid = (root.parent.parent / "containers" / container / "init.pid").read_text().strip()
+    assert pid.isdecimal() and int(pid) > 0
+    mount = Path(f"/proc/{pid}/root/data")
+    assert os.path.samefile(root, mount)
+    root = mount
+
+def acl_entries(owner, named_user, group, other):
+    # Linux POSIX ACL xattr version 2. An access ACL on sentinel leaves its mode
+    # at 0644. A default ACL on the directory only affects inherited ACLs.
+    entries = [(1, owner, -1), (2, named_user, 12345), (4, group, -1),
+               (16, group, -1), (32, other, -1)]
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHi", *e) for e in entries)
+
+for path, name, value in (
+    (root / "sentinel", "user.litek8s-move", b"metadata\x00value\n"),
+    (root / "sentinel", "system.posix_acl_access", acl_entries(6, 4, 4, 4)),
+    (root, "system.posix_acl_default", acl_entries(7, 5, 5, 5)),
+):
+    if mode == "seed":
+        os.setxattr(path, name, value)
+    if (mode, name) in {("missing-default", "system.posix_acl_default"),
+                        ("missing-xattr", "user.litek8s-move")}:
+        try:
+            os.getxattr(path, name)
+        except OSError as error:
+            assert error.errno == errno.ENODATA
+        else:
+            raise AssertionError(f"{name} is still present")
+        print(name, "absent")
+    else:
+        actual = os.getxattr(path, name)
+        assert actual == value, (name, actual.hex(), value.hex())
+        print(name, actual.hex())
+PY
+}
+
 pod=$(ready_pod)
 [[ "$(k -n "$ns" get pod "$pod" -o jsonpath='{.spec.nodeName}')" == lk2 ]]
-k -n "$ns" exec "$pod" -- sh -ec 'dd if=/dev/urandom of=/data/sentinel bs=1024 count=32; printf baseline | dd of=/data/sentinel bs=1 conv=notrunc; sync'
+k -n "$ns" exec "$pod" -- sh -ec 'umask 022; dd if=/dev/urandom of=/data/sentinel bs=1024 count=32; printf baseline | dd of=/data/sentinel bs=1 conv=notrunc; sync'
 before=$(k -n "$ns" exec "$pod" -- sha256sum /data/sentinel)
 [[ "$before" =~ ^[0-9a-f]{64}[[:space:]] ]]
 pv=$(k -n "$ns" get pvc data -o jsonpath='{.spec.volumeName}')
 [[ "$pv" =~ ^pvc-[a-z0-9-]+$ ]]
 dir="/var/lib/spec12/node/crun/volumes/litek8s-pv-$pv"
+volume_metadata lk2 seed > "$out/before-metadata"
 record_binding before
 k uncordon lk1 lk3
 cordoned=
@@ -175,18 +225,31 @@ cat > "$out/ssh/ssh" <<'WRAPPER'
 #!/usr/bin/env bash
 set -euo pipefail
 case "$MOVE_SCENARIO" in
-    unsupported-*) echo 'move unexpectedly attempted SSH' >&2; exit 1 ;;
-    changed-destination)
+    unsupported-*|wrong-target-hostname) echo 'move unexpectedly attempted SSH' >&2; exit 1 ;;
+    changed-destination|dropped-copy-acl|changed-destination-xattr)
         port=
         args=("$@")
         for ((i = 0; i < ${#args[@]}; i++)); do
             if [[ "${args[i]}" == -p ]]; then port=${args[i+1]}; break; fi
         done
         last=${!#}
-        if [[ "$port" == "$MOVE_TARGET_PORT" && "$last" == *'/init.pid'* ]]; then
+        mutation=
+        if [[ "$port" == "$MOVE_TARGET_PORT" ]]; then
+            case "$MOVE_SCENARIO:$last" in
+                changed-destination:*'/init.pid'*)
+                    mutation="printf tampered | dd of='$MOVE_VOLUME_DIR/sentinel' bs=1 conv=notrunc status=none"
+                    ;;
+                dropped-copy-acl:*sha256sum*)
+                    mutation="python3 -c 'import os, sys; os.removexattr(*sys.argv[1:])' '$MOVE_VOLUME_DIR' system.posix_acl_default"
+                    ;;
+                changed-destination-xattr:*'/init.pid'*)
+                    mutation="python3 -c 'import os, sys; os.removexattr(*sys.argv[1:])' '$MOVE_VOLUME_DIR/sentinel' user.litek8s-move"
+                    ;;
+            esac
+        fi
+        if [[ -n "$mutation" ]]; then
             unset 'args[${#args[@]}-1]'
-            /usr/bin/ssh -F /dev/null "${args[@]}" \
-                "printf tampered | dd of='$MOVE_VOLUME_DIR/sentinel' bs=1 conv=notrunc status=none"
+            /usr/bin/ssh -F /dev/null "${args[@]}" "$mutation"
         fi
         ;;
 esac
@@ -200,6 +263,11 @@ case "$scenario" in
         [[ "$saved_runtime" == crun://* ]]
         runtime_node=$node
         patch_runtime "$node" 'containerd://fixture'
+        ;;
+    wrong-target-hostname)
+        [[ "$(k get node lk3 -o jsonpath='{.metadata.labels.kubernetes\.io/hostname}')" == lk3 ]]
+        hostname_changed=1
+        k label node lk3 kubernetes.io/hostname=wrong-hostname --overwrite
         ;;
     finished-holder)
         k -n "$ns" create -f - <<'YAML'
@@ -235,21 +303,33 @@ move() {
 if [[ "$scenario" != success ]]; then
     if move; then echo "move unexpectedly succeeded ($scenario)" >&2; exit 1; fi
     case "$scenario" in
-        unsupported-*|finished-holder)
-            if [[ "$scenario" == finished-holder ]]; then
-                grep -F "finished Pods still hold $ns/data: finished-holder" "$out/move.log"
-                [[ "$(k -n "$ns" get pod finished-holder -o jsonpath='{.status.phase}')" == Succeeded ]]
-            else
-                grep -F "node $runtime_node reports runtime \"containerd://fixture\"" "$out/move.log"
-            fi
+        unsupported-*|wrong-target-hostname|finished-holder|dropped-copy-acl)
+            case "$scenario" in
+                finished-holder)
+                    grep -F "finished Pods still hold $ns/data: finished-holder" "$out/move.log"
+                    [[ "$(k -n "$ns" get pod finished-holder -o jsonpath='{.status.phase}')" == Succeeded ]]
+                    ;;
+                unsupported-*) grep -F "node $runtime_node reports runtime \"containerd://fixture\"" "$out/move.log" ;;
+                wrong-target-hostname) grep -F 'node lk3 has kubernetes.io/hostname "wrong-hostname"' "$out/move.log" ;;
+                dropped-copy-acl) grep -F 'destination copy checksum mismatch' "$out/move.log" ;;
+            esac
             record_binding after
             for kind in pv pvc; do
                 python3 -c 'import json,sys; assert len({json.load(open(p))["metadata"]["uid"] for p in sys.argv[1:]}) == 1' \
                     "$out/before-$kind.json" "$out/after-$kind.json"
             done
-            [[ "$(ready_pod)" == "$pod" ]]
             [[ "$(host_checksum lk2)" == "${before%% *}" ]]
-            "$checkout/bench/spec12-volume-hook.sh" absent lk3 "$pv"
+            volume_metadata lk2 verify > "$out/source-metadata"
+            cmp "$out/before-metadata" "$out/source-metadata"
+            if [[ "$scenario" == dropped-copy-acl ]]; then
+                resumed=$(ready_pod)
+                [[ "$(k -n "$ns" get pod "$resumed" -o jsonpath='{.spec.nodeName}')" == lk2 ]]
+                [[ "$(host_checksum lk3)" == "${before%% *}" ]]
+                volume_metadata lk3 missing-default > "$out/target-metadata"
+            else
+                [[ "$(ready_pod)" == "$pod" ]]
+                "$checkout/bench/spec12-volume-hook.sh" absent lk3 "$pv"
+            fi
             ;;
         late-source-write)
             wait "$writer"
@@ -260,15 +340,22 @@ if [[ "$scenario" != success ]]; then
             [[ "$(host_checksum lk2)" != "${before%% *}" ]]
             [[ "$(host_checksum lk3)" == "${before%% *}" ]]
             ;;
-        changed-destination)
+        changed-destination|changed-destination-xattr)
             grep -F 'replacement mount checksum mismatch' "$out/move.log"
             record_binding after
             [[ "$(k -n "$ns" get pvc data -o jsonpath='{.status.phase}')" == Bound ]]
             [[ "$(host_checksum lk2)" == "${before%% *}" ]]
-            [[ "$(host_checksum lk3)" != "${before%% *}" ]]
+            if [[ "$scenario" == changed-destination-xattr ]]; then
+                [[ "$(host_checksum lk3)" == "${before%% *}" ]]
+                volume_metadata lk2 verify > "$out/source-metadata"
+                cmp "$out/before-metadata" "$out/source-metadata"
+                volume_metadata lk3 missing-xattr > "$out/target-metadata"
+            else
+                [[ "$(host_checksum lk3)" != "${before%% *}" ]]
+            fi
             ;;
     esac
-    if [[ "$scenario" == late-source-write || "$scenario" == changed-destination ]]; then
+    if [[ "$scenario" == late-source-write || "$scenario" == changed-destination* ]]; then
         [[ "$(k -n "$ns" get deployment holder -o jsonpath='{.spec.replicas}')" == 0 ]]
         [[ -z "$(k -n "$ns" get pods -o name)" ]]
         compgen -G "$out/tmp/litek8s-volume-move-*.json"
@@ -284,6 +371,10 @@ pod=$(ready_pod)
 [[ "$(k -n "$ns" get pod "$pod" -o jsonpath='{.spec.nodeName}')" == lk3 ]]
 after=$(k -n "$ns" exec "$pod" -- sha256sum /data/sentinel)
 [[ "$before" == "$after" ]]
+container=$(k -n "$ns" get pod "$pod" -o jsonpath='{.status.containerStatuses[0].containerID}')
+[[ "$container" =~ ^crun://[0-9a-f]{32}$ ]]
+volume_metadata lk3 verify "${container#crun://}" > "$out/target-metadata"
+cmp "$out/before-metadata" "$out/target-metadata"
 "$checkout/bench/spec12-volume-hook.sh" absent lk2 "$pv"
 record_binding after
 python3 - "$out" <<'PY'

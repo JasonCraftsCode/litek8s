@@ -158,8 +158,10 @@ litek8s volume move db/data-postgres-0 --to node-2 --scale
 ```
 
 - Upgrade the API server and both agents before moving a volume. Both nodes
-  must use the bundled crun runtime. The API server must finish reconciling
-  the claim and record its bound PV UID.
+  must use the bundled crun runtime and have a `kubernetes.io/hostname` label
+  equal to their Node name. litek8s checks the destination again before deleting
+  the original claim. The API server must finish reconciling the claim and
+  record its bound PV UID.
 - `--scale` pauses StatefulSets and Deployments using the claim and restores
   their replica counts after verification. Stop other consumers yourself.
   Delete any scheduled finished Pods that still reference the claim. Pause
@@ -169,16 +171,21 @@ litek8s volume move db/data-postgres-0 --to node-2 --scale
   `cluster.litek8s.dev/ssh` annotations set by `cluster apply`. Use the actual
   agent data directory on both nodes with `--node-dir`. The destination volume
   directory must be absent. The SSH user needs access to the volume
-  directories and the verifier's mount under `/proc/<pid>/root` on both nodes.
-  Both nodes need Bash, GNU tar and `sha256sum`. The command needs permission
-  to create and delete temporary Pods in the claim's namespace. Both nodes
-  need the `busybox:1.36.1` image available locally or from a registry.
+  directories and the verifier's mount under `/proc/<pid>/root` on both nodes,
+  and needs permission to read and restore file ownership, POSIX ACLs and
+  extended attributes. Both nodes need Bash, GNU tar with ACL and xattr
+  support, and `sha256sum`. The command needs permission to create and delete
+  temporary Pods in the claim's namespace. Both nodes need the
+  `busybox:1.36.1` image available locally or from a registry.
 - litek8s hashes the source claim through a read-only Pod mount and verifies
-  the copy. It sets the original PV to `Retain` and checks the source again
-  after the old claim drains. It then recreates the PV and PVC with the same
-  names and hashes the new claim through a read-only mount on the destination.
-  Only after verification does it resume workloads. `--delete-source` also
-  rechecks the retained data before removing it.
+  the copy. The archive hashes cover file contents, POSIX ACLs and readable
+  xattrs. A tar diagnostic or a checksum mismatch during copy verification
+  stops the move before deletion of the original claim. litek8s sets
+  the original PV to `Retain` and checks the source again after the old claim
+  drains. It then recreates the PV and PVC with the same names and hashes the
+  new claim through a read-only mount on the destination. Only after
+  verification does it resume workloads. `--delete-source` also rechecks the
+  retained data and metadata before removing the source.
 - If copying fails, litek8s resumes scaled workloads after confirming the
   original binding. If cutover or mount verification fails, it leaves them
   paused and reports where it saved the original manifests. Use those

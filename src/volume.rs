@@ -183,13 +183,13 @@ pub fn measure_script(dir: &str) -> String {
 }
 
 fn checksum_script(dir: &str) -> String {
-    bash_script(&archive_checksum(dir))
+    tar_script(&archive_checksum(dir))
 }
 
 fn delete_verified_source_script(dir: &str, expected: &str) -> String {
     let path = sh_quote(dir);
     let expected = sh_quote(expected);
-    bash_script(&format!(
+    tar_script(&format!(
         r#"test ! -L {path}
 sum=$({})
 test "${{sum%% *}}" = {expected} || {{ echo 'retained source checksum mismatch' >&2; exit 1; }}
@@ -198,15 +198,45 @@ rm -rf -- {path} {path}.labels"#,
     ))
 }
 
-fn bash_script(commands: &str) -> String {
-    format!("LC_ALL=C bash -e -o pipefail -c {}", sh_quote(commands))
+// GNU tar can warn about unreadable or unsupported metadata without failing.
+// Keep the archive on stdout and fail on any diagnostic as well as on errors.
+fn tar_script(commands: &str) -> String {
+    let script = format!(
+        r#"checked_tar() {{
+    local diagnostics status=0
+    diagnostics=$(TAR_OPTIONS= tar --warning=all "$@" 2>&1 >&3) || status=$?
+    if [[ -n $diagnostics ]]; then
+        printf '%s\n' "$diagnostics" >&2
+        return 1
+    fi
+    return "$status"
+}} 3>&1
+{commands}"#
+    );
+    format!("LC_ALL=C bash -e -o pipefail -c {}", sh_quote(&script))
+}
+
+const TAR_METADATA: &str = "--numeric-owner --acls --xattrs --xattrs-include='*'";
+
+fn archive_create(dir: &str) -> String {
+    // PAX stores the ACLs, xattrs and subsecond mtimes. Omit timestamps that
+    // change on reads or extraction and give extended headers stable names.
+    format!(
+        "checked_tar {TAR_METADATA} --sort=name --format=pax \
+         --pax-option='exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime' -C {} -cf - .",
+        sh_quote(dir)
+    )
 }
 
 fn archive_checksum(dir: &str) -> String {
-    format!(
-        "tar --sort=name --format=gnu --numeric-owner -C {} -cf - . | sha256sum",
-        sh_quote(dir)
-    )
+    format!("{} | sha256sum", archive_create(dir))
+}
+
+fn archive_extract(dir: &str) -> String {
+    let path = sh_quote(dir);
+    tar_script(&format!(
+        "mkdir -- {path}\nchecked_tar {TAR_METADATA} --same-owner -C {path} -xpf -"
+    ))
 }
 
 fn check_checksum(expected: &str, actual: &str, what: &str) -> Result<()> {
@@ -251,6 +281,18 @@ fn require_crun(node: &Value) -> Result<()> {
     Ok(())
 }
 
+fn require_managed_hostname(node: &Value, owner: &str) -> Result<()> {
+    let name = s(node, "/metadata/name");
+    let hostname = s(node, "/metadata/labels/kubernetes.io~1hostname");
+    // Match the managed-volume affinity enforced by the scheduler and agent.
+    if name != owner || hostname != owner {
+        bail!(
+            "node {name} has kubernetes.io/hostname {hostname:?}; the bundled volume requires node name and hostname {owner:?}"
+        );
+    }
+    Ok(())
+}
+
 async fn verify_node(ep: &Endpoint, original: &Value) -> Result<()> {
     let name = s(original, "/metadata/name");
     let current = ep
@@ -265,7 +307,8 @@ async fn verify_node(ep: &Endpoint, original: &Value) -> Result<()> {
     {
         bail!("node {name} changed during the move");
     }
-    require_crun(&current)
+    require_crun(&current)?;
+    require_managed_hostname(&current, name)
 }
 
 async fn ssh_output(ssh: &Ssh, script: &str) -> Result<String> {
@@ -288,10 +331,9 @@ async fn ssh_output(ssh: &Ssh, script: &str) -> Result<String> {
 
 /// tar on the old node, through this machine, into the new one.
 async fn copy(from: &Ssh, to: &Ssh, dir: &str) -> Result<()> {
-    let d = sh_quote(dir);
     let mut src = tokio::process::Command::new("ssh")
         .args(from.args(true))
-        .arg(format!("tar -C {d} --format=gnu --numeric-owner -cf - ."))
+        .arg(tar_script(&archive_create(dir)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
@@ -299,7 +341,7 @@ async fn copy(from: &Ssh, to: &Ssh, dir: &str) -> Result<()> {
     let out: Stdio = src.stdout.take().context("no tar output")?.try_into()?;
     let dst = tokio::process::Command::new("ssh")
         .args(to.args(true))
-        .arg(format!("mkdir -- {d} && tar -C {d} --numeric-owner -xpf -"))
+        .arg(archive_extract(dir))
         .stdin(out)
         .status();
     let (a, b) = tokio::join!(src.wait(), dst);
@@ -375,7 +417,7 @@ fn mounted_checksum_script(node_dir: &std::path::Path, id: &str, dir: &str) -> S
         node_dir.display()
     ));
     let dir = sh_quote(dir);
-    bash_script(&format!(
+    tar_script(&format!(
         r#"pid=$(cat -- {init_pid}) || {{ echo 'cannot find verifier in --node-dir' >&2; exit 1; }}
 [[ $pid =~ ^[1-9][0-9]*$ ]]
 cd "/proc/$pid/root{VERIFY_MOUNT}"
@@ -724,6 +766,8 @@ pub async fn run(args: MoveArgs) -> Result<()> {
         .with_context(|| format!("node {}", args.to))?;
     require_crun(&from_node)?;
     require_crun(&to_node)?;
+    require_managed_hostname(&from_node, &from)?;
+    require_managed_hostname(&to_node, &args.to)?;
     let (from_ssh, to_ssh) = (node_ssh(&from_node)?, node_ssh(&to_node)?);
     let dir = volume_dir(&args.node_dir, &pv_name);
 
@@ -786,6 +830,7 @@ pub async fn run(args: MoveArgs) -> Result<()> {
     if !args.yes && !confirm("Move it?")? {
         bail!("nothing moved");
     }
+    verify_node(&ep, &to_node).await?;
 
     let saved = std::env::temp_dir().join(format!(
         "litek8s-volume-move-{pv_name}-{}.json",
@@ -869,6 +914,7 @@ pub async fn run(args: MoveArgs) -> Result<()> {
         {
             bail!("could not confirm Retain on the source volume");
         }
+        verify_node(&ep, &to_node).await?;
         ep.json(
             Method::DELETE,
             &pvc_path,
@@ -1180,6 +1226,92 @@ mod tests {
         }
         node["status"]["nodeInfo"]["containerRuntimeVersion"] = json!("crun://1.21");
         assert!(require_crun(&node).is_ok());
+    }
+
+    #[test]
+    fn move_requires_the_managed_hostname_to_match_the_node_name() {
+        let mut node = json!({"metadata": {"name": "n2"}});
+        assert!(require_managed_hostname(&node, "n2").is_err());
+        node["metadata"]["labels"]["kubernetes.io/hostname"] = json!("alias");
+        assert!(
+            require_managed_hostname(&node, "n2")
+                .unwrap_err()
+                .to_string()
+                .contains("node n2 has kubernetes.io/hostname \"alias\"")
+        );
+        assert!(require_managed_hostname(&node, "alias").is_err());
+        node["metadata"]["labels"]["kubernetes.io/hostname"] = json!("n2");
+        assert!(require_managed_hostname(&node, "n2").is_ok());
+    }
+
+    #[test]
+    fn tar_metadata_diagnostics_fail_the_copy_and_disarm_source_deletion() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("old volume");
+        let target = tmp.path().join("new volume");
+        std::fs::create_dir(&source).unwrap();
+        let source_sentinel = source.join("sentinel");
+        std::fs::write(&source_sentinel, "original").unwrap();
+        let source = source.to_str().unwrap();
+        let target = target.to_str().unwrap();
+        let digest = "0123456789abcdef".repeat(4);
+        for (tool, script) in [
+            (
+                "tar",
+                r#"#!/bin/sh
+test -z "$TAR_OPTIONS" || exit 2
+if [ "$TAR_TEST_WARNING" = yes ]; then
+    echo 'tar: cannot preserve extended attributes' >&2
+fi
+printf archive
+"#
+                .to_string(),
+            ),
+            (
+                "sha256sum",
+                format!("#!/bin/sh\ncat >/dev/null\nprintf '%s  -\\n' {digest}\n"),
+            ),
+        ] {
+            let path = tmp.path().join(tool);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = std::env::join_paths(
+            std::iter::once(tmp.path().to_owned())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let run = |script: &str, warning: &str| {
+            Command::new("bash")
+                .args(["-c", script])
+                .env("PATH", &path)
+                .env("TAR_OPTIONS", "--no-xattrs --no-acls")
+                .env("TAR_TEST_WARNING", warning)
+                .output()
+                .unwrap()
+        };
+        let archive = tar_script(&archive_create(source));
+        let success = run(&archive, "no");
+        assert!(success.status.success());
+        assert_eq!(success.stdout, b"archive");
+        assert!(run(&checksum_script(source), "no").status.success());
+        for script in [
+            archive,
+            archive_extract(target),
+            checksum_script(source),
+            delete_verified_source_script(source, &digest),
+        ] {
+            let failure = run(&script, "yes");
+            assert!(!failure.status.success(), "{script}");
+            assert_eq!(
+                failure.stderr,
+                b"tar: cannot preserve extended attributes\n"
+            );
+        }
+        assert_eq!(std::fs::read(source_sentinel).unwrap(), b"original");
     }
 
     #[test]

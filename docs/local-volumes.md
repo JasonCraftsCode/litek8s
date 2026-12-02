@@ -195,14 +195,17 @@ disposable bundled Spec 12 cluster whose nodes run the candidate build. Set
 `BENCH_WORK` and `KUBECONFIG` to that cluster and pass the candidate's host CLI.
 
 ```sh
-for scenario in unsupported-source unsupported-target finished-holder late-source-write changed-destination success; do
+for scenario in unsupported-source unsupported-target wrong-target-hostname finished-holder \
+    dropped-copy-acl late-source-write changed-destination changed-destination-xattr success; do
   bench/spec12-planned-move.sh "$PWD" "$host_bin" "$BENCH_WORK/move-$scenario" "$scenario" || exit
 done
 ```
 
-The negative cases check runtime preflight on either endpoint, a finished
-Pod holding the old claim, a source write during the old claim's drain,
-and destination corruption after the copy but before mount verification.
-The success case checks both replacement UIDs, destination affinity, the
-checksum from the resumed workload and removal of the source. Failure
-cases check the retained copies before deleting their namespace.
+The negative cases check runtime preflight on either endpoint, destination
+hostname affinity before writers stop, a finished Pod holding the old claim,
+a missing default ACL before cutover, a write during the old claim's drain,
+and data or xattr corruption before mount verification. The success case
+checks both replacement UIDs, destination affinity, file contents, POSIX
+access and default ACLs, and a binary xattr through the resumed workload's
+mount. It also verifies removal of the source. Failure cases check the
+retained copies before deleting their namespace.
