@@ -13,7 +13,8 @@ def remove_namespace(case):
         subprocess.run(
             ["kubectl", "--request-timeout=5s", "delete", "namespace", namespace,
              "--wait=false", "--ignore-not-found"],
-            timeout=6, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=6, start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired):
         pass

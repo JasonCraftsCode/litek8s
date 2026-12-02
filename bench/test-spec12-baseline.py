@@ -229,19 +229,21 @@ class RunValidation(unittest.TestCase):
             {"metadata": {}, "status": {"podIP": ip, "conditions": [{"type": "Ready", "status": "True"}]}}
             for ip in addresses
         ]}
-        for records, expected in (
-            ([([addresses[0]], {"ready": True}), ([addresses[1]], {"ready": True})], 0),
-            ([([addresses[0]], {}), ([addresses[1]], {"ready": None})], 0),
-            ([(addresses, {"ready": True})], 1),
-            ([([addresses[0]], {}), ([addresses[0]], {})], 1),
-            ([([addresses[0]], {}), ([addresses[1]], {}), (["10.0.0.3"], {})], 1),
-            ([([addresses[0]], {}), ([addresses[1]], {"ready": False})], 1),
+        first, second = [([address], {"ready": True}) for address in addresses]
+        for groups, expected in (
+            ([[first, second]], 0),
+            ([[first, second], [first]], 0),
+            ([[([addresses[0]], {}), ([addresses[1]], {"ready": None})]], 0),
+            ([[(addresses, {"ready": True})]], 1),
+            ([[first], [first]], 1),
+            ([[first, second], [(["10.0.0.3"], {})]], 1),
+            ([[first, ([addresses[1]], {"ready": False})]], 1),
         ):
-            with self.subTest(records=records):
+            with self.subTest(groups=groups):
                 slices = {"items": [{"endpoints": [
                     {"addresses": endpoint_addresses, "conditions": conditions}
                     for endpoint_addresses, conditions in records
-                ]}]}
+                ]} for records in groups]}
                 process = subprocess.run(
                     ["bash", "-ec", """
 case_def() { :; }
@@ -256,6 +258,12 @@ NS=compat-svc-endpoints web_endpoints_match
                 self.assertEqual(process.returncode, expected, process.stderr)
 
     def test_sigterm_stops_the_corpus_and_removes_its_snapshot(self):
+        self.check_cancellation("case")
+
+    def test_sigterm_preserves_an_inflight_namespace_delete(self):
+        self.check_cancellation("deleting")
+
+    def check_cancellation(self, phase):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             for name in ("workflow-coverage.py", "process_group.py", "run.sh", "run-case.py", "lib.sh"):
@@ -267,6 +275,7 @@ NS=compat-svc-endpoints web_endpoints_match
             (root / "cases/L2-cancel.sh").write_text("""case_def cancel L2 60 cancel
 t_cancel() {
     kubectl create namespace compat-cancel
+    if [[ "$CANCEL_DURING" == deleting ]]; then return 0; fi
     python3 "$COMPAT_DIR/case-child.py" &
     wait
 }
@@ -305,6 +314,11 @@ while True:
     "create namespace compat-cancel") touch "$(dirname "$0")/active-namespace" ;;
     *"delete namespace compat-cancel "*)
         directory=$(dirname "$0")
+        if [[ "$CANCEL_DURING" == deleting ]]; then
+            printf '%s\n' "$KUBECONFIG" > "$directory/deleting.tmp"
+            mv "$directory/deleting.tmp" "$directory/deleting"
+            sleep 0.75
+        fi
         test -f "$KUBECONFIG" && rm "$directory/active-namespace" &&
             printf '%s\n' "$KUBECONFIG" > "$directory/deleted-with"
         ;;
@@ -322,16 +336,22 @@ esac'''),
                 [sys.executable, str(root / "workflow-coverage.py"), "run",
                  "--profile", "reference", "--kubeconfig", str(source),
                  "--restart-hook", str(root / "git"), "--output", str(root / "result")],
-                env={**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(root)},
+                env={**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                     "TMPDIR": str(root), "CANCEL_DURING": phase},
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
-            started = root / "started"
+            started = root / ("started" if phase == "case" else "deleting")
             try:
                 deadline = time.monotonic() + 5
                 while not started.exists() and process.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.05)
-                self.assertTrue(started.exists(), "the scorer did not start its case")
-                pid, pgid, config = json.loads(started.read_text())
+                self.assertTrue(started.exists(), f"the scorer did not reach {phase}")
+                children = ()
+                if phase == "case":
+                    pid, pgid, config = json.loads(started.read_text())
+                    children = (pid, pgid)
+                else:
+                    config = started.read_text().strip()
                 self.assertTrue(Path(config).is_file())
                 process.terminate()
                 _, stderr = process.communicate(timeout=6)
@@ -339,7 +359,7 @@ esac'''),
                 self.assertFalse((root / "active-namespace").exists())
                 self.assertEqual((root / "deleted-with").read_text().strip(), config)
                 self.assertFalse(Path(config).exists())
-                for child in (pid, pgid):
+                for child in children:
                     state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)],
                                            capture_output=True, text=True, timeout=2).stdout.strip()
                     self.assertTrue(not state or state.startswith("Z"), f"{child} still active: {state}")

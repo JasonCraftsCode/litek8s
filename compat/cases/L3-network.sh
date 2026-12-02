@@ -51,14 +51,13 @@ expected = [
     and any(c["type"] == "Ready" and c["status"] == "True"
             for c in pod["status"].get("conditions", []))
 ]
-ready = [
+ready = {
     (endpoint.get("addresses") or [None])[0]
     for item in slices
     for endpoint in item.get("endpoints", [])
     if endpoint.get("conditions", {}).get("ready") is not False
-]
-sys.exit(not (len(ready) == len(expected) == 2 and len(set(expected)) == 2
-              and set(ready) == set(expected)))
+}
+sys.exit(not (len(expected) == len(ready) == 2 and ready == set(expected)))
 PY
 }
 
