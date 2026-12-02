@@ -367,6 +367,20 @@ fn same_volume(pv: &Value, claim: &Value) -> bool {
     uid.is_empty() || uid == s(pv, "/metadata/uid")
 }
 
+fn has_reverse_binding(api: &ApiState, pv: &Value) -> bool {
+    let name = s(pv, "/metadata/name");
+    let uid = s(pv, "/metadata/uid");
+    // A claim can be Lost after its PV's reservation changes and still
+    // identify the original volume. Read current claims before reclaim.
+    !uid.is_empty()
+        && api
+            .store()
+            .list("", "persistentvolumeclaims", None)
+            .0
+            .iter()
+            .any(|claim| s(claim, "/spec/volumeName") == name && recorded_volume_uid(claim) == uid)
+}
+
 pub(crate) fn bound_to(pv: &Value, claim: &Value) -> bool {
     s(claim, "/status/phase") == "Bound"
         && s(pv, "/status/phase") == "Bound"
@@ -692,11 +706,13 @@ pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
     let current_claim = api.get_object("", "persistentvolumeclaims", &ns, &claim_name);
     let claim = current_claim
         .as_ref()
-        .filter(|claim| reserved_for(&pv, claim));
+        .filter(|claim| reserved_for(&pv, claim) && same_volume(&pv, claim));
+    let managed = managed_node(&pv).is_some();
+    let managed_delete = managed && reclaim_policy(&pv) == "Delete";
     if !util::is_deleting(&pv) {
         // Adopt already-bound volumes and persist the deletion intent before
         // removing their API object. Do not change their name or affinity.
-        if managed_node(&pv).is_some() {
+        if managed {
             pv = protect(api, "persistentvolumes", pv, RECLAIM_FINALIZER, true)?;
         }
         if backing(&pv).is_some() {
@@ -715,19 +731,19 @@ pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
                 return Ok(None);
             }
         }
-        if claim.is_some() && (managed_node(&pv).is_none() || reclaim_policy(&pv) != "Delete") {
+        if claim.is_some() && !managed_delete {
             return Ok(None);
         }
-        if managed_node(&pv).is_some()
-            && current_claim.is_none()
-            && claim_in_use(api, &ns, &claim_name)
-        {
+        if managed_delete && has_reverse_binding(api, &pv) {
+            return Ok(None);
+        }
+        if managed && current_claim.is_none() && claim_in_use(api, &ns, &claim_name) {
             return Ok(Some(Duration::from_secs(5)));
         }
         if s(&pv, "/status/phase") != "Failed" {
             pv = volume_phase(api, pv, "Released")?;
         }
-        if managed_node(&pv).is_some() && reclaim_policy(&pv) == "Delete" {
+        if managed_delete {
             api.delete_current("", "persistentvolumes", &pv)?;
         }
         return Ok(None);
@@ -744,7 +760,10 @@ pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         protect(api, "persistentvolumes", pv, VOLUME_PROTECTION, false)?;
         return Ok(None);
     }
-    if managed_node(&pv).is_none() || reclaim_policy(&pv) != "Delete" {
+    if has_reverse_binding(api, &pv) {
+        return Ok(None);
+    }
+    if !managed_delete {
         pv = protect(api, "persistentvolumes", pv, RECLAIM_FINALIZER, false)?;
         protect(api, "persistentvolumes", pv, VOLUME_PROTECTION, false)?;
         return Ok(None);
@@ -1133,6 +1152,85 @@ mod tests {
         assert!(has_finalizer(&deleting, RECLAIM_FINALIZER));
         reconcile_volume(&api, "original").unwrap();
         assert!(reclaim_requested(&get_pv(&api, "original"), "worker"));
+    }
+
+    #[test]
+    fn a_tracked_claim_protects_a_deleting_pv_with_a_cleared_or_conflicting_reservation() {
+        for reservation in [
+            Value::Null,
+            json!({"namespace": "default", "name": "data", "uid": "foreign"}),
+        ] {
+            let api = open(None);
+            volume(&api, "original", "Delete");
+            claim(&api, "original", "1Gi");
+            reconcile_claim(&api, "default", "data").unwrap();
+            let mut pv = get_pv(&api, "original");
+            let uid = util::uid(&pv);
+            assert!(bound_to(&pv, &get_claim(&api)));
+            assert_eq!(recorded_volume_uid(&get_claim(&api)), uid);
+
+            pv["spec"]["claimRef"] = reservation.clone();
+            api.update_object("", "persistentvolumes", pv).unwrap();
+            if !reservation.is_null() {
+                // A conflicting reservation cannot trigger automatic reclaim either.
+                reconcile_volume(&api, "original").unwrap();
+                assert!(!util::is_deleting(&get_pv(&api, "original")));
+            }
+            // Delete before claim reconciliation can repair the reservation.
+            api.delete_named("", "persistentvolumes", "", "original")
+                .unwrap();
+
+            for phase in ["Bound", "Lost"] {
+                assert_eq!(s(&get_claim(&api), "/status/phase"), phase);
+                reconcile_volume(&api, "original").unwrap();
+                let deleting = get_pv(&api, "original");
+                assert!(util::is_deleting(&deleting));
+                assert_eq!(deleting["spec"]["claimRef"], reservation);
+                assert!(has_finalizer(&deleting, VOLUME_PROTECTION));
+                assert!(!reclaim_requested(&deleting, "worker"));
+                complete_reclaim(&api, "worker", "original", &uid).unwrap();
+                assert_eq!(get_pv(&api, "original"), deleting);
+                reconcile_claim(&api, "default", "data").unwrap();
+            }
+
+            api.delete_named("", "persistentvolumeclaims", "default", "data")
+                .unwrap();
+            reconcile_claim(&api, "default", "data").unwrap();
+            reconcile_volume(&api, "original").unwrap();
+            assert!(reclaim_requested(&get_pv(&api, "original"), "worker"));
+            complete_reclaim(&api, "worker", "original", &uid).unwrap();
+            assert!(api.get_object("", "persistentvolumes", "", "original").is_none());
+        }
+    }
+
+    #[test]
+    fn a_lost_claim_for_another_pv_uid_does_not_protect_a_replacement() {
+        let api = open(None);
+        let original = volume(&api, "original", "Delete");
+        let claim = claim(&api, "original", "1Gi");
+        reconcile_claim(&api, "default", "data").unwrap();
+        let reference = get_pv(&api, "original")["spec"]["claimRef"].clone();
+        api.store()
+            .delete(
+                &crate::kube::store::ObjectKey::new("", "persistentvolumes", "", "original"),
+                None,
+            )
+            .unwrap();
+        let mut replacement = volume(&api, "original", "Delete");
+        assert_ne!(util::uid(&replacement), util::uid(&original));
+        replacement["spec"]["claimRef"] = reference;
+        api.update_object("", "persistentvolumes", replacement).unwrap();
+        reconcile_claim(&api, "default", "data").unwrap();
+        let lost = get_claim(&api);
+        assert_eq!(s(&lost, "/status/phase"), "Lost");
+        assert_eq!(recorded_volume_uid(&lost), util::uid(&original));
+        assert!(reserved_uid_matches(&get_pv(&api, "original"), &claim));
+
+        api.delete_named("", "persistentvolumes", "", "original")
+            .unwrap();
+        reconcile_volume(&api, "original").unwrap();
+        assert!(reclaim_requested(&get_pv(&api, "original"), "worker"));
+        assert_eq!(get_claim(&api), lost);
     }
 
     #[test]

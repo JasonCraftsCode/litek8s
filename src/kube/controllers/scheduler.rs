@@ -337,8 +337,12 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             }
         }
         if let Some(pv) = pv {
-            if local_volume::backing(&pv).is_none() {
-                return unschedulable(api, &pod, "persistentvolume has unsupported backing");
+            match local_volume::backing(&pv) {
+                None => return unschedulable(api, &pod, "persistentvolume has unsupported backing"),
+                Some(local_volume::Backing::UnselectedLocal) => {
+                    return unschedulable(api, &pod, "persistentvolume is waiting for local backing selection");
+                }
+                Some(_) => {}
             }
             if !local_volume::bound_to(&pv, &pvc) {
                 return unschedulable(api, &pod, "pod has an unbound local persistentvolumeclaim");
@@ -1168,6 +1172,76 @@ mod tests {
             assert_eq!(s(&api.get_object("", "persistentvolumeclaims", "default", c).unwrap(), "/spec/volumeName"), "");
         }
         assert!(api.store().list("", "persistentvolumes", None).0.is_empty());
+    }
+
+    #[test]
+    fn unselected_static_backing_blocks_scheduling_and_preemption_until_pv_update() {
+        use crate::kube::store::ObjectKey;
+
+        for cpu_full in [true, false] {
+            let api = Arc::new(new_api());
+            let mut manager = Manager::new(api.clone());
+            let mut n = node("a");
+            n["status"]["allocatable"]["cpu"] = json!("1");
+            add_node(&api, n);
+            if cpu_full {
+                add_pod(&api, "low", json!({"nodeName": "a", "priority": 0, "containers": [container("1", "1Mi")]}));
+            }
+            // Simulate an upgraded PV that predates the backing annotation.
+            api.store().create(ObjectKey::new("", "persistentvolumes", "", "disk"), json!({
+                "apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": "disk", "uid": "legacy-pv"},
+                "spec": {
+                    "local": {"path": "/srv/disk"}, "storageClassName": "local-path",
+                    "capacity": {"storage": "2Gi"}, "accessModes": ["ReadWriteOnce"],
+                    "persistentVolumeReclaimPolicy": "Retain",
+                    "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                        {"key": "kubernetes.io/hostname", "operator": "In", "values": ["a"]},
+                    ]}]}},
+                },
+            })).unwrap();
+            api.create_object("", "persistentvolumeclaims", Some("default"), pvc("data", "local-path", "disk")).unwrap();
+            local_volume::reconcile_claim(&api, "default", "data").unwrap();
+            let mut pv = api.get_object("", "persistentvolumes", "", "disk").unwrap();
+            let claim = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+            assert!(local_volume::bound_to(&pv, &claim));
+            assert_eq!(local_volume::backing(&pv), Some(local_volume::Backing::UnselectedLocal));
+
+            let mut high = claim_pod("data");
+            high["priority"] = json!(10);
+            high["containers"] = json!([container("500m", "1Mi")]);
+            add_pod(&api, "high", high);
+            let key = WorkKey::new(Kind::Schedule, "default", "high");
+            manager.reconcile(&key);
+            assert_eq!(node_of(&api, "high"), "");
+            assert!(events(&api, "Preempted").is_empty());
+            assert_eq!(s(&get_pod(&api, "high").unwrap(), "/status/nominatedNodeName"), "");
+            assert!(manager.unschedulable.contains(&("default".to_owned(), "high".to_owned())));
+            assert_eq!(scheduled_message(&api, "high"), "persistentvolume is waiting for local backing selection");
+            if cpu_full {
+                assert!(!evicted(&api, "low"));
+            }
+
+            let rv = api.store().current_rv();
+            pv["metadata"]["annotations"][local_volume::LOCAL_BACKING] = json!("declared-path");
+            api.update_object("", "persistentvolumes", pv).unwrap();
+            let subscription = api.store().subscribe(Some(rv)).unwrap();
+            let [event] = subscription.backlog.as_slice() else { panic!("expected one PV update") };
+            assert_eq!(event.key.resource, "persistentvolumes");
+            manager.observe(event);
+            assert!(manager.queue.contains(&key));
+
+            let rv = api.store().current_rv();
+            manager.process();
+            if cpu_full {
+                assert!(evicted(&api, "low"));
+                assert_eq!(events(&api, "Preempted").len(), 1);
+                for event in api.store().subscribe(Some(rv)).unwrap().backlog {
+                    manager.observe(&event);
+                }
+                manager.process();
+            }
+            assert_eq!(node_of(&api, "high"), "a");
+        }
     }
 
     #[test]
