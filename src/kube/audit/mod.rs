@@ -464,8 +464,11 @@ impl RequestAudit {
             return true;
         };
         let failed_authentication = auth_failure.is_some();
+        let builtin_log_follow = path.trim_end_matches('/') == "/litek8s/v1/logs"
+            && matches!(query.get("follow").map(String::as_str), Some("true" | "1"));
         let long_running = !failed_authentication
-            && (matches!(attrs.verb.as_str(), "watch" | "proxy")
+            && (builtin_log_follow
+                || matches!(attrs.verb.as_str(), "watch" | "proxy")
                 || matches!(
                     attrs.subresource.as_str(),
                     "attach" | "exec" | "log" | "portforward" | "proxy"
@@ -849,10 +852,9 @@ fn audit_attributes(method: &str, path: &str, query: &HashMap<String, String>) -
         if matches!(attrs.verb.as_str(), "list" | "watch")
             && attrs.name.is_empty()
             && let Some(selector) = query.get("fieldSelector")
-            && let Ok(parsed) = super::selector::FieldSelector::parse(selector)
-            && let Some(name) = parsed.exact_name()
+            && let Some(name) = super::selector::FieldSelector::stock_exact_name(selector)
         {
-            attrs.name = name.to_owned();
+            attrs.name = name;
         }
         if method == "GET"
             && attrs.resource == "pods"
@@ -943,6 +945,13 @@ mod tests {
 
         let negated = audit_attributes("GET", path, &query("metadata.name!=target,status.phase=Running"));
         assert_eq!(negated.name, "");
+
+        let escaped = audit_attributes("GET", path, &query(r"metadata.name=target,status.phase=a\,b"));
+        assert_eq!(escaped.name, "target");
+        let escaped_name = audit_attributes("GET", path, &query(r"status.phase=Running,metadata.name=a\,b"));
+        assert_eq!(escaped_name.name, "a,b");
+        let bad_escape = audit_attributes("GET", path, &query(r"metadata.name=target,status.phase=a\x"));
+        assert_eq!(bad_escape.name, "");
     }
 
     #[test]
@@ -1105,6 +1114,98 @@ mod tests {
             stages("finite-proxied"),
             ["RequestReceived", "ResponseComplete"]
         );
+        Ok(())
+    }
+
+    struct OpenFollow {
+        chunk: Option<Bytes>,
+    }
+
+    impl HttpBody for OpenFollow {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+            match self.chunk.take() {
+                Some(chunk) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+                None => Poll::Pending,
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_log_follow_completion_waits_for_the_body() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let policy_path = dir.path().join("policy.yaml");
+        let log_path = dir.path().join("audit.jsonl");
+        std::fs::write(
+            &policy_path,
+            "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n- level: Metadata\n  nonResourceURLs: [\"/litek8s/v1/logs*\"]\n",
+        )?;
+        let audit = Audit::open(&Options {
+            audit_policy_file: Some(policy_path),
+            audit_log_path: Some(log_path.clone()),
+            ..Default::default()
+        })?
+        .unwrap();
+        let stages = |id: &str| -> Vec<String> {
+            std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|e| e["auditID"] == id)
+                .map(|e| e["stage"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let path = "/litek8s/v1/logs";
+        let follow = HashMap::from([("follow".into(), "true".into())]);
+        let mut req_audit = RequestAudit {
+            audit: audit.clone(),
+            id: HeaderValue::from_str("logs-follow").unwrap(),
+            received: Utc::now(),
+            uri: format!("{path}?follow=true"),
+            source_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            user_agent: "unit-test".into(),
+            record: None,
+        };
+        assert!(req_audit.begin("GET", path, &follow, None, None).await);
+        let response = req_audit
+            .finish(Response::new(
+                OpenFollow { chunk: Some(Bytes::from_static(b"{}\n")) }.boxed_unsync(),
+            ))
+            .await;
+        assert_eq!(stages("logs-follow"), ["RequestReceived", "ResponseStarted"]);
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stages("logs-follow").len() != 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            stages("logs-follow"),
+            ["RequestReceived", "ResponseStarted", "ResponseComplete"]
+        );
+
+        let mut once = RequestAudit {
+            audit,
+            id: HeaderValue::from_str("logs-once").unwrap(),
+            received: Utc::now(),
+            uri: path.into(),
+            source_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            user_agent: "unit-test".into(),
+            record: None,
+        };
+        assert!(once.begin("GET", path, &HashMap::new(), None, None).await);
+        let _response = once.finish(Response::new(super::full(Bytes::from_static(b"{}\n")))).await;
+        assert_eq!(stages("logs-once"), ["RequestReceived", "ResponseComplete"]);
         Ok(())
     }
 }

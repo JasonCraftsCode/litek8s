@@ -725,6 +725,9 @@ async fn audit_failed_auth_respects_omit_stages_and_retains_redaction() -> Resul
         if let Some(event) = logged.first() {
             assert_eq!(event["stage"], "ResponseStarted");
             assert_eq!(event["responseStatus"]["code"], 401);
+            // Stock Metadata records Failure/Unauthorized/401 and, at
+            // RequestResponse, the 401 Status object. This payload is the
+            // local attempt summary; the credential value stays out of the log.
             assert_eq!(
                 event["responseStatus"]["message"],
                 "Authentication failed, attempted: bearer"

@@ -12,7 +12,9 @@
 //!   a joined node's name and password (`system:node:<name>` in
 //!   `system:nodes`); what none of them knows goes to the token webhook
 //!   when one is configured (`token_auth`);
-//! - a TLS client certificate signed by the client CA (CN user, O groups);
+//! - a TLS client certificate signed by the client CA (CN user, O groups,
+//!   and `user.uid` from OID `1.3.6.1.4.1.57683.2` when that attribute is
+//!   one non-empty string);
 //! - else anonymous, which only reaches the public paths ([`is_public`]).
 //!
 //! Kubernetes authentication gives client certificates precedence and
@@ -48,25 +50,33 @@ pub const NODES: &str = "system:nodes";
 pub struct Conn {
     pub cert_user: Option<UserInfo>,
     pub has_client_cert: bool,
+    /// A presented certificate whose UID attribute is not a single non-empty string.
+    pub cert_error: Option<String>,
 }
 
 impl Conn {
     /// From the verified certificate chain of a TLS connection.
     pub fn from_certificates(certs: Option<&[rustls::pki_types::CertificateDer<'_>]>) -> Self {
         let leaf = certs.and_then(|c| c.first());
-        let cert_user = leaf.and_then(|c| {
-            let (user, groups) = super::tls::certificate_subject(c)?;
-            if user.is_empty() {
-                return None;
-            }
-            let mut extra = BTreeMap::new();
-            extra.insert(
-                "authentication.kubernetes.io/credential-id".into(),
-                vec![format!("X509SHA256={}", hex::encode(Sha256::digest(c.as_ref())))],
-            );
-            Some(UserInfo { username: user, groups, extra, ..Default::default() }.authenticated())
-        });
-        Self { cert_user, has_client_cert: leaf.is_some() }
+        let (cert_user, cert_error) = match leaf {
+            Some(c) => match super::tls::certificate_identity(c.as_ref()) {
+                Ok(Some((user, groups, uid))) => {
+                    let mut extra = BTreeMap::new();
+                    extra.insert(
+                        "authentication.kubernetes.io/credential-id".into(),
+                        vec![format!("X509SHA256={}", hex::encode(Sha256::digest(c.as_ref())))],
+                    );
+                    (
+                        Some(UserInfo { username: user, uid, groups, extra, ..Default::default() }.authenticated()),
+                        None,
+                    )
+                }
+                Ok(None) => (None, None),
+                Err(error) => (None, Some(error.to_string())),
+            },
+            None => (None, None),
+        };
+        Self { cert_user, has_client_cert: leaf.is_some(), cert_error }
     }
 }
 
@@ -132,6 +142,9 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
                 return Ok(Some(user));
             }
         }
+    }
+    if let Some(error) = &conn.cert_error {
+        return Err(error.clone());
     }
     let authorization = header("authorization");
     let node_credentials = Some((header(join::NODE_HEADER), header(join::PASSWORD_HEADER)));
@@ -533,8 +546,42 @@ mod tests {
             Some(&vec![expected_id])
         );
         assert_eq!(
-            authentication_attempt(&HeaderMap::new(), &HashMap::new(), &Conn { cert_user: None, has_client_cert: true }),
+            authentication_attempt(
+                &HeaderMap::new(),
+                &HashMap::new(),
+                &Conn { cert_user: None, has_client_cert: true, cert_error: None },
+            ),
             "Authentication failed, attempted: x509"
         );
+        assert!(user.uid.is_empty());
+
+        let (uid_pem, _) = ca.issue_with_uid("jane", Some("devs"), Some("uid-1")).unwrap();
+        let b64: String = uid_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let uid_conn = Conn::from_certificates(Some(&[rustls::pki_types::CertificateDer::from(der)]));
+        let uid_user = uid_conn.cert_user.as_ref().unwrap();
+        assert_eq!(uid_user.uid, "uid-1");
+        assert!(uid_conn.cert_error.is_none());
+
+        let (empty_pem, _) = ca.issue_with_uid("jane", None, Some("")).unwrap();
+        let b64: String = empty_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let rejected = Conn::from_certificates(Some(&[rustls::pki_types::CertificateDer::from(der)]));
+        assert!(rejected.cert_user.is_none());
+        assert!(rejected.has_client_cert);
+        assert_eq!(rejected.cert_error.as_deref(), Some("UID cannot be an empty string"));
+    }
+
+    #[test]
+    fn authentication_attempt_records_categories_without_secret_values() {
+        let mut headers = HeaderMap::new();
+        let basic = base64::engine::general_purpose::STANDARD.encode("user:synthetic-password");
+        headers.insert(hyper::header::AUTHORIZATION, format!("Basic {basic}").parse().unwrap());
+        let query = HashMap::from([("access_token".into(), "synthetic-access-token".into())]);
+        let message = authentication_attempt(&headers, &query, &Conn::default());
+        assert_eq!(message, "Authentication failed, attempted: basic, access_token");
+        assert!(!message.contains("synthetic-password"));
+        assert!(!message.contains("synthetic-access-token"));
+        assert!(!message.contains(&basic));
     }
 }

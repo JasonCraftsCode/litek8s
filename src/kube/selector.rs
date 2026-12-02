@@ -165,6 +165,30 @@ impl FieldSelector {
         self.0.is_empty()
     }
 
+    /// `metadata.name` from a Kubernetes v1.33.13 field selector.
+    ///
+    /// Commas, equals signs, and backslashes in a value are escaped with
+    /// `\`. An invalid escape or term yields `None`, so a `resourceNames`
+    /// audit rule is not selected from a selector stock would reject.
+    /// Terms are ordered as stock orders them before the first equality
+    /// match is chosen.
+    pub fn stock_exact_name(raw: &str) -> Option<String> {
+        let mut parts = split_selector_terms(raw);
+        parts.sort_unstable();
+        let mut name = None;
+        for part in parts {
+            if part.is_empty() {
+                continue;
+            }
+            let (lhs, op, rhs) = split_selector_term(part)?;
+            let value = unescape_selector_value(rhs).ok()?;
+            if name.is_none() && lhs == "metadata.name" && (op == "=" || op == "==") {
+                name = Some(value);
+            }
+        }
+        name
+    }
+
     /// The `metadata.name=` value, if the selector pins one; lets callers
     /// turn a list into a single lookup.
     pub fn exact_name(&self) -> Option<&str> {
@@ -206,6 +230,70 @@ fn path_str(path: &[String]) -> String {
     path.join(".")
 }
 
+/// Comma-separated terms. A backslash escapes the following byte, so `\,`
+/// stays inside the term with the backslash still present.
+fn split_selector_terms(selector: &str) -> Vec<&str> {
+    if selector.is_empty() {
+        return Vec::new();
+    }
+    let mut terms = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, byte) in selector.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if byte == b'\\' {
+            escaped = true;
+        } else if byte == b',' {
+            terms.push(&selector[start..i]);
+            start = i + 1;
+        }
+    }
+    terms.push(&selector[start..]);
+    terms
+}
+
+fn split_selector_term(term: &str) -> Option<(&str, &str, &str)> {
+    for i in 0..term.len() {
+        let remaining = &term[i..];
+        for op in ["!=", "==", "="] {
+            if remaining.starts_with(op) {
+                return Some((&term[..i], op, &term[i + op.len()..]));
+            }
+        }
+    }
+    None
+}
+
+fn unescape_selector_value(value: &str) -> Result<String, ()> {
+    if !value.contains(['\\', ',', '=']) {
+        return Ok(value.to_string());
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut escaped = false;
+    for ch in value.chars() {
+        if escaped {
+            match ch {
+                '\\' | ',' | '=' => out.push(ch),
+                _ => return Err(()),
+            }
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            ',' | '=' => return Err(()),
+            _ => out.push(ch),
+        }
+    }
+    if escaped {
+        return Err(());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +331,24 @@ mod tests {
             FieldSelector::parse("metadata.name=x").unwrap().exact_name(),
             Some("x")
         );
+    }
+
+    #[test]
+    fn stock_exact_name_keeps_escaped_commas_in_other_terms() {
+        assert_eq!(
+            FieldSelector::stock_exact_name(r"metadata.name=target,status.phase=a\,b").as_deref(),
+            Some("target")
+        );
+        assert_eq!(
+            FieldSelector::stock_exact_name(r"status.phase=Running,metadata.name=a\,b").as_deref(),
+            Some("a,b")
+        );
+        assert_eq!(
+            FieldSelector::stock_exact_name(r"metadata.name=a\=b,status.phase=Running").as_deref(),
+            Some("a=b")
+        );
+        assert_eq!(FieldSelector::stock_exact_name(r"metadata.name=target,status.phase=a\x"), None);
+        assert_eq!(FieldSelector::stock_exact_name("metadata.name!=target,status.phase=Running"), None);
+        assert_eq!(FieldSelector::stock_exact_name("metadata.name=b,metadata.name=a").as_deref(), Some("a"));
     }
 }

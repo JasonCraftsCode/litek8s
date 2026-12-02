@@ -7,8 +7,9 @@
 //! on the same port as plain HTTP, telling them apart by the first byte.
 //! Clients may present a certificate signed by the cluster's client CA
 //! ([`ClientCa`], derived from the service account key so that every HA
-//! server has the same one); its CN is the user and its O entries the
-//! groups. Presenting none is fine at the TLS level (bearer tokens,
+//! server has the same one); its CN is the user, its O entries the
+//! groups, and a single subject UID `1.3.6.1.4.1.57683.2` is `user.uid`.
+//! Presenting none is fine at the TLS level (bearer tokens,
 //! anonymous requests); `authn` decides what the request may do.
 //!
 //! rustls sends its whole first flight (ServerHello, Certificate,
@@ -226,11 +227,19 @@ impl ClientCa {
     /// for ten years. (rcgen writes one entry per attribute type, so one
     /// group; certificates made elsewhere may name several.)
     pub fn issue(&self, user: &str, group: Option<&str>) -> Result<(String, String)> {
+        self.issue_with_uid(user, group, None)
+    }
+
+    /// [`issue`] plus the Kubernetes v1.33.13 certificate UID attribute.
+    pub fn issue_with_uid(&self, user: &str, group: Option<&str>, uid: Option<&str>) -> Result<(String, String)> {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.distinguished_name.push(DnType::CommonName, user);
         if let Some(g) = group {
             params.distinguished_name.push(DnType::OrganizationName, g);
+        }
+        if let Some(uid) = uid {
+            params.distinguished_name.push(DnType::from_oid(&[1, 3, 6, 1, 4, 1, 57683, 2]), uid);
         }
         params.use_authority_key_identifier_extension = true;
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
@@ -269,9 +278,49 @@ fn hex_bytes(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or_default()).collect()
 }
 
-/// The user (CN) and groups (O) a client certificate names: DER walked by
-/// hand (TBSCertificate → subject Name), the chain was verified by rustls.
+/// Subject UID OID read by Kubernetes v1.33.13 (`AllowParsingUserUIDFromCertAuth` defaults on).
+const KUBE_UID_OID: &str = "1.3.6.1.4.1.57683.2";
+
+/// The user (CN), groups (O), and certificate UID a client certificate names.
+///
+/// `Ok(None)` when the certificate has no common name: stock
+/// `CommonNameUserConversion` returns before it looks at the UID. `Err` when
+/// a common name is present and the UID attribute is empty, not a string, or
+/// repeated. DER is walked by hand (TBSCertificate → subject Name); rustls
+/// already verified the chain.
+pub fn certificate_identity(der: &[u8]) -> Result<Option<(String, Vec<String>, String)>, &'static str> {
+    let Some(subject) = read_subject(der) else {
+        return Ok(None);
+    };
+    let Some(user) = subject.user.filter(|user| !user.is_empty()) else {
+        return Ok(None);
+    };
+    let uid = match subject.uids.as_slice() {
+        [] => String::new(),
+        [Ok(uid)] if !uid.is_empty() => uid.clone(),
+        [Ok(_)] => return Err("UID cannot be an empty string"),
+        [Err(())] => return Err("unable to parse UID into a string"),
+        _ => return Err("expected 1 UID, but found multiple"),
+    };
+    Ok(Some((user, subject.groups, uid)))
+}
+
+/// The user (CN) and groups (O) a client certificate names.
 pub fn certificate_subject(der: &[u8]) -> Option<(String, Vec<String>)> {
+    match certificate_identity(der) {
+        Ok(Some((user, groups, _uid))) => Some((user, groups)),
+        _ => None,
+    }
+}
+
+struct SubjectAttributes {
+    user: Option<String>,
+    groups: Vec<String>,
+    /// `Ok` is a directory string. `Err` is a UID value that is not one.
+    uids: Vec<Result<String, ()>>,
+}
+
+fn read_subject(der: &[u8]) -> Option<SubjectAttributes> {
     // (tag, content, rest)
     fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
         let tag = *b.first()?;
@@ -304,7 +353,7 @@ pub fn certificate_subject(der: &[u8]) -> Option<(String, Vec<String>)> {
     let (_, mut name, _) = tlv(tbs)?;
     const CN: &[u8] = &[0x55, 0x04, 0x03];
     const O: &[u8] = &[0x55, 0x04, 0x0a];
-    let (mut user, mut groups) = (None, Vec::new());
+    let mut subject = SubjectAttributes { user: None, groups: Vec::new(), uids: Vec::new() };
     while !name.is_empty() {
         let (_, mut rdn, rest) = tlv(name)?;
         name = rest;
@@ -312,16 +361,48 @@ pub fn certificate_subject(der: &[u8]) -> Option<(String, Vec<String>)> {
             let (_, attr, rest) = tlv(rdn)?;
             rdn = rest;
             let (_, oid, value) = tlv(attr)?;
-            let (_, value, _) = tlv(value)?;
-            let value = String::from_utf8_lossy(value).to_string();
+            let (tag, value, _) = tlv(value)?;
+            let text = String::from_utf8_lossy(value).to_string();
             if oid == CN {
-                user = Some(value);
+                subject.user = Some(text);
             } else if oid == O {
-                groups.push(value);
+                subject.groups.push(text);
+            } else if oid_text(oid) == KUBE_UID_OID {
+                subject.uids.push(directory_string(tag, value).ok_or(()));
             }
         }
     }
-    Some((user?, groups))
+    Some(subject)
+}
+
+fn directory_string(tag: u8, value: &[u8]) -> Option<String> {
+    match tag {
+        0x0c | 0x12 | 0x13 | 0x14 | 0x16 => String::from_utf8(value.to_vec()).ok(),
+        0x1e if value.len() % 2 == 0 => {
+            let units: Vec<u16> = value.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            String::from_utf16(&units).ok()
+        }
+        _ => None,
+    }
+}
+
+fn oid_text(bytes: &[u8]) -> String {
+    let mut parts = Vec::new();
+    let mut acc: u64 = 0;
+    for &b in bytes {
+        acc = (acc << 7) | (b & 0x7f) as u64;
+        if b & 0x80 == 0 {
+            if parts.is_empty() {
+                let (a, b) = if acc < 40 { (0, acc) } else if acc < 80 { (1, acc - 40) } else { (2, acc - 80) };
+                parts.push(a);
+                parts.push(b);
+            } else {
+                parts.push(acc);
+            }
+            acc = 0;
+        }
+    }
+    parts.iter().map(u64::to_string).collect::<Vec<_>>().join(".")
 }
 
 fn generate() -> Result<Stored> {
@@ -553,6 +634,63 @@ mod tests {
         let cert = tlv(0x30, &[&tbs, &empty, &tlv(0x03, &[&[0]])]);
         assert_eq!(certificate_subject(&cert), Some(("jane".into(), vec!["devs".into(), "ops".into()])));
         assert_eq!(certificate_subject(&cert[..cert.len() - 4]), None);
+    }
+
+    #[test]
+    fn certificate_uid_follows_the_v133_oid() {
+        let ca = ClientCa::derive([7u8; 32]).unwrap();
+        let (cert_pem, _) = ca.issue_with_uid("jane", Some("devs"), Some("uid-1")).unwrap();
+        let b64: String = cert_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        assert_eq!(
+            certificate_identity(&der).unwrap(),
+            Some(("jane".into(), vec!["devs".into()], "uid-1".into()))
+        );
+        let (plain, _) = ca.issue("jane", Some("devs")).unwrap();
+        let b64: String = plain.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        assert_eq!(
+            certificate_identity(&der).unwrap(),
+            Some(("jane".into(), vec!["devs".into()], String::new()))
+        );
+
+        fn tlv(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+            let body = parts.concat();
+            let mut out = vec![tag];
+            if body.len() < 128 {
+                out.push(body.len() as u8);
+            } else {
+                out.extend([0x81, body.len() as u8]);
+            }
+            out.extend(body);
+            out
+        }
+        let uid_oid: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xc2, 0x53, 0x02];
+        let attr = |oid: &[u8], value: &[u8]| tlv(0x31, &[&tlv(0x30, &[&tlv(0x06, &[oid]), value])]);
+        let utf8 = |v: &str| tlv(0x0c, &[v.as_bytes()]);
+        let cn = attr(&[0x55, 0x04, 0x03], &utf8("jane"));
+        let wrap = |subject: &[u8]| {
+            let empty = tlv(0x30, &[]);
+            let tbs = tlv(0x30, &[&tlv(0xa0, &[&tlv(0x02, &[&[2]])]), &tlv(0x02, &[&[1]]), &empty, &empty, &empty, subject]);
+            tlv(0x30, &[&tbs, &empty, &tlv(0x03, &[&[0]])])
+        };
+        let subject = |parts: &[&[u8]]| tlv(0x30, parts);
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &utf8(""))]))),
+            Err("UID cannot be an empty string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x04, &[b"x"]))]))),
+            Err("unable to parse UID into a string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &utf8("one")), &attr(uid_oid, &utf8("two"))]))),
+            Err("expected 1 UID, but found multiple")
+        );
+        let (empty_pem, _) = ca.issue_with_uid("jane", None, Some("")).unwrap();
+        let b64: String = empty_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        assert_eq!(certificate_identity(&der), Err("UID cannot be an empty string"));
     }
 
     #[test]

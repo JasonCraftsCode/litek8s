@@ -111,12 +111,7 @@ pub(crate) async fn log(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req) 
             let Ok((upgraded, _audit)) = on_upgrade.wait().await else { return };
             let (mut reader, mut writer) = ws::split(TokioIo::new(upgraded));
             let mut client_closed = tokio::spawn(async move {
-                loop {
-                    match reader.next().await {
-                        Ok(ws::Incoming::Close) | Err(_) => break,
-                        Ok(_) => {}
-                    }
-                }
+                let _ = reader.read_until_close().await;
             });
             let mut pending = first;
             loop {

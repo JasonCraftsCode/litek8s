@@ -57,9 +57,15 @@ the writer omits `responseObject` and then `requestObject` (recording
 so the audit outcome is still retained. Set `omitManagedFields:
 true` at policy or rule level to remove managed fields from API objects in
 request and response events. The policy matches the authenticated user before
-impersonation. Client certificate identities record `CN`, `O` groups, and
-`user.extra["authentication.kubernetes.io/credential-id"]` (`X509SHA256=<sha256>`),
-while X.509 subject `UID` (OID `0.9.2342.19200300.100.1.1`) is not parsed.
+impersonation. Client certificate identities record `CN`, `O` groups,
+`user.uid` from one subject attribute `1.3.6.1.4.1.57683.2` (the UID
+Kubernetes v1.33.13 reads by default), and
+`user.extra["authentication.kubernetes.io/credential-id"]` (`X509SHA256=<sha256>`).
+An empty, non-string, or repeated value of that attribute fails
+authentication. The legacy userid OID `0.9.2342.19200300.100.1.1` is not
+the attribute Kubernetes reads. A `resourceNames` rule sees `metadata.name`
+from a field selector using stock escapes (`\,`, `\=`, `\\`), so an escaped
+comma in another term does not drop the name.
 
 The request URI includes its query string and object names. Avoid putting
 credentials in URLs or names. Body logging can expose Secrets, token payloads,
@@ -73,13 +79,21 @@ the forwarded addresses only when a trusted proxy manages those headers.
 
 - `RequestReceived` is recorded before authorization and routing.
 - `ResponseStarted` records the HTTP outcome at the start of a long-lived
-  response such as watch, exec, log, or port-forward. Following upstream
-  v1.33.13 `WithFailedAuthenticationAudit`, failed authentication produces
-  only this stage (subject to `omitStages`), records the attempted credential
-  types without credential values or request/response bodies, and omits
-  `RequestReceived` and `ResponseComplete`.
-- `ResponseComplete` records the final HTTP outcome. For streams and
-  upgrades it is recorded on completion or disconnect.
+  response such as watch, exec, log, port-forward, or
+  `GET /litek8s/v1/logs` with `follow=true`. Following upstream v1.33.13
+  `WithFailedAuthenticationAudit`, failed authentication produces only this
+  stage (subject to `omitStages`) and omits `RequestReceived` and
+  `ResponseComplete`. Stock's Metadata event records `responseStatus`
+  `status=Failure`, `reason=Unauthorized`, `message=Unauthorized`, and
+  `code=401`. At `RequestResponse`, stock also stores the generated 401
+  Status as `responseObject`. litek8s keeps that stage sequence, records
+  the attempted credential categories (`basic`, `bearer`, `access_token`,
+  `x509`) with credential values omitted, and does not store request or
+  response bodies.
+- `ResponseComplete` records the final HTTP outcome. For watch, exec, log,
+  port-forward, upgrades, and `GET /litek8s/v1/logs?follow=true`, it is
+  recorded when the stream ends or the client disconnects. A log follow
+  that is still open has not completed.
 - `Panic` records an internal panic after audit processing has started.
 - Global and rule `omitStages` are combined. An enabled frontend echoes the
   supplied `Audit-ID` header or generates one for correlation. Internal
@@ -91,9 +105,11 @@ New files are created with mode `0600` and missing directories with mode
 and names backups using a UTC timestamp, such as
 `audit-2026-12-01T17-00-00.000.jsonl`. `--audit-log-maxbackup` limits the
 number of backups and `--audit-log-maxage` limits their age in days. Zero
-means unlimited. Retention is applied at startup and after appending to a rotated file;
-retention housekeeping errors are logged and counted in
-`apiserver_audit_error_total` without dropping the appended event or rejecting
+means unlimited. Retention is applied at startup and after rotation. If the
+append to the new file fails, eligible backups are still removed, and a
+cleanup that cannot finish stays pending until a later write. Retention
+housekeeping errors are logged and counted in
+`apiserver_audit_error_total` without dropping an appended event or rejecting
 requests. Use a separate path per server and let litek8s rotate the active file. Writes
 complete when accepted by the operating system. The sink does not fsync
 each event.
