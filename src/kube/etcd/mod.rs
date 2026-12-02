@@ -702,7 +702,7 @@ impl Backend {
                 .kubernetes_rv(self.revision(result.header).map_err(unavailable)?)
                 .map_err(unavailable)?;
             self.wait_view(rv, None).await.map_err(unavailable)?;
-            check_allocations(&store, &mutation.key, &claims)?;
+            check_allocations(&store, &mutation.key, &object, &claims)?;
             compare.push(modification(
                 &self.keys.allocations,
                 result.kvs.first().map_or(0, |kv| kv.mod_revision),
@@ -1083,48 +1083,65 @@ fn current_allocations(object: &Value, key: &ObjectKey) -> Vec<String> {
         .and_then(Value::as_str)
         .filter(|ip| !ip.is_empty() && *ip != "None")
         .map(str::to_owned);
-    let ports = object
-        .pointer("/spec/ports")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|port| port.get("nodePort").and_then(Value::as_u64))
-        .chain(
-            object
-                .pointer("/spec/healthCheckNodePort")
-                .and_then(Value::as_u64),
-        )
-        .filter(|port| *port != 0)
-        .map(|port| port.to_string());
+    let ports = super::server::service_allocated_ports(object).into_iter().map(|(port, _)| port.to_string());
     ips.into_iter().chain(ports).collect()
 }
 
-fn check_allocations(
-    store: &Store,
-    key: &ObjectKey,
-    requested: &[String],
-) -> Result<(), StoreError> {
-    for object in store.list("", &key.resource, None).0 {
-        let name = object.pointer("/metadata/name").and_then(Value::as_str);
-        let ns = object
-            .pointer("/metadata/namespace")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+fn check_allocations(store: &Store, key: &ObjectKey, object: &Value, requested: &[String]) -> Result<(), StoreError> {
+    for existing in store.list("", &key.resource, None).0 {
+        let name = existing.pointer("/metadata/name").and_then(Value::as_str);
+        let ns = existing.pointer("/metadata/namespace").and_then(Value::as_str).unwrap_or_default();
         if name == Some(&key.name) && ns == key.namespace {
             continue;
         }
-        if current_allocations(&object, key)
-            .iter()
-            .any(|claim| requested.contains(claim))
-        {
+        let held = current_allocations(&existing, key);
+        if let Some(claim) = requested.iter().find(|claim| held.iter().any(|have| have == *claim)) {
+            if key.group.is_empty() && key.resource == "services" {
+                if let Some(error) = service_port_conflict(object, claim) {
+                    return Err(error);
+                }
+            }
             return Err(StoreError::Conflict);
         }
     }
     Ok(())
 }
 
+fn service_port_conflict(object: &Value, claim: &str) -> Option<StoreError> {
+    let port = claim.parse::<i64>().ok()?;
+    let (_, index) = super::server::service_allocated_ports(object).into_iter().find(|(number, _)| *number == port)?;
+    Some(StoreError::ServicePortInUse(port, index))
+}
+
 fn indeterminate() -> StoreError {
     StoreError::Unavailable(
         "etcd mutation outcome is indeterminate; read the object before retrying".into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn service_port_conflicts_name_the_requested_field() {
+        let store = Store::open(None).unwrap();
+        store
+            .create(ObjectKey::new("", "services", "default", "taken"), json!({
+                "metadata": {"name": "taken", "namespace": "default"},
+                "spec": {"clusterIP": "10.43.0.2", "healthCheckNodePort": 30050, "ports": [{"port": 80, "nodePort": 30080}]}
+            }))
+            .unwrap();
+        let key = ObjectKey::new("", "services", "default", "other");
+        let incoming = json!({"spec": {"clusterIP": "10.43.0.9", "ports": [{"port": 80, "nodePort": 30050}], "healthCheckNodePort": 30081}});
+        let error = check_allocations(&store, &key, &incoming, &current_allocations(&incoming, &key)).unwrap_err();
+        assert_eq!(error, StoreError::ServicePortInUse(30050, Some(0)));
+        let health = json!({"spec": {"clusterIP": "10.43.0.10", "ports": [{"port": 81, "nodePort": 30082}], "healthCheckNodePort": 30080}});
+        let error = check_allocations(&store, &key, &health, &current_allocations(&health, &key)).unwrap_err();
+        assert_eq!(error, StoreError::ServicePortInUse(30080, None));
+        let address = json!({"spec": {"clusterIP": "10.43.0.2", "ports": [{"port": 82, "nodePort": 30083}]}});
+        let error = check_allocations(&store, &key, &address, &current_allocations(&address, &key)).unwrap_err();
+        assert_eq!(error, StoreError::Conflict);
+    }
 }

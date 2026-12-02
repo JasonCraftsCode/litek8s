@@ -1391,6 +1391,9 @@ impl ApiError {
             ),
             StoreError::Gone => Self::new(StatusCode::GONE, "Expired", "too old resource version"),
             StoreError::Fenced => etcd_unavailable("this API server no longer owns that etcd writer term"),
+            StoreError::ServicePortInUse(port, index) => {
+                return Self::invalid_fields(rt, name, &[format!("{}: Invalid value: {port}: provided port is already allocated", service_port_field(index))]);
+            }
             StoreError::Unavailable(message) => Self::new(
                 StatusCode::GATEWAY_TIMEOUT,
                 "Timeout",
@@ -1553,11 +1556,12 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
                 Ok(writer) => etcd_writer = writer,
                 Err(error) => return etcd_unavailable(error.to_string()).into_response(),
             }
-            if let Some(multi) = backend.multi()
-                && (path == "/readyz" || path.starts_with("/readyz/"))
-                && !etcd_writer.as_ref().is_some_and(|writer| writer.address != multi.address || multi.serves_term(writer.term))
-            {
-                return etcd_unavailable("there is no ready etcd writer").into_response();
+            if let Some(multi) = backend.multi() && (path == "/readyz" || path.starts_with("/readyz/")) {
+                let presented = req.headers().get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or_default();
+                let peer_probe = req.headers().get(super::etcd::multi::WRITER_PROBE).is_some() && state.trusts_etcd_peer(presented, conn);
+                if !etcd_frontend_ready(multi, etcd_writer.as_ref(), peer_probe).await {
+                    return etcd_unavailable("there is no ready etcd writer").into_response();
+                }
             }
             if backend.multi().is_some() {
                 state.sync_external_crds();
@@ -1642,6 +1646,13 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         upgrade: std::sync::Mutex::new(upgrade),
         user,
     };
+    if let Some(multi) = state.etcd_multi() && req.path == "/litek8s/v1/logs" && matches!(req.method, Method::GET | Method::HEAD) {
+        match forward_live_logs(&state, multi, etcd_writer.as_ref(), forwarded_term, &req).await {
+            Ok(None) => {}
+            Ok(Some(resp)) => return resp,
+            Err(error) => return error.into_response(),
+        }
+    }
     if let Some(resp) = crate::obs::api::route(&state, &req.method, &path, &req.raw_query, &req.body, &req.content_type).await {
         return resp;
     }
@@ -1879,11 +1890,112 @@ fn uses_etcd_writer(req: &Req) -> bool {
     if matches!(req.method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
         return true;
     }
+    // Built-in resource metrics come from the agents connected to the writer.
+    // Ordinary object reads stay here; their view follows the etcd watch.
+    if matches!(segs.as_slice(), ["apis", "metrics.k8s.io", _, ..]) {
+        return matches!(req.method, Method::GET | Method::HEAD);
+    }
     // The writer owns agent sessions and the pod streams that use them.
     matches!(segs.as_slice(),
         ["apis", "agent.litek8s.dev", _, "connect"]
         | ["api", _, "namespaces", _, "pods", _, "log" | "exec" | "attach" | "portforward" | "proxy", ..]
         | ["api", _, "namespaces", _, "services", _, "proxy", ..])
+}
+
+/// Whether `/readyz` may advertise this frontend.
+/// A standby probes the writer observed on this request and does not treat a
+/// recorded address as ready. A peer probe answers from this process only.
+fn observe_writer(our_address: &str, writer_address: Option<&str>, serves_term: bool, peer_probe: bool) -> ObservedWriter {
+    let Some(writer_address) = writer_address else {
+        return ObservedWriter::NotReady;
+    };
+    if writer_address == our_address {
+        return if serves_term { ObservedWriter::Ready } else { ObservedWriter::NotReady };
+    }
+    if peer_probe { ObservedWriter::NotReady } else { ObservedWriter::Probe }
+}
+
+enum ObservedWriter {
+    Ready,
+    NotReady,
+    Probe,
+}
+
+async fn etcd_frontend_ready(multi: &super::etcd::multi::Multi, writer: Option<&super::etcd::multi::Writer>, peer_probe: bool) -> bool {
+    let serves = writer.is_some_and(|writer| multi.serves_term(writer.term));
+    match observe_writer(&multi.address, writer.map(|writer| writer.address.as_str()), serves, peer_probe) {
+        ObservedWriter::Ready => true,
+        ObservedWriter::NotReady => false,
+        ObservedWriter::Probe => match writer {
+            Some(writer) => remote_writer_ready(&multi.peers, &writer.address).await,
+            None => false,
+        },
+    }
+}
+
+async fn remote_writer_ready(peers: &super::ha::net::Peers, address: &str) -> bool {
+    let secret = peers.secret().to_string();
+    let host = address.to_string();
+    let dial = host.clone();
+    let probed = tokio::time::timeout(Duration::from_secs(2), peers.send(&dial, Duration::from_secs(2), move || {
+        Ok(Request::builder()
+            .method(Method::GET)
+            .uri("/readyz")
+            .header(hyper::header::HOST, host.clone())
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {}", secret.clone()))
+            .header(super::etcd::multi::WRITER_PROBE, "1")
+            .body(super::ha::net::body(Bytes::new()))?)
+    }))
+    .await;
+    matches!(probed, Ok(Ok((parts, _))) if parts.status == StatusCode::OK)
+}
+
+/// Live log search reads the agent sessions owned by the writer. `Ok(None)`
+/// means this frontend holds those sessions and should answer locally.
+async fn forward_live_logs(
+    state: &Arc<ApiState>,
+    multi: &super::etcd::multi::Multi,
+    writer: Option<&super::etcd::multi::Writer>,
+    forwarded_term: Option<i64>,
+    req: &Req,
+) -> Result<Option<Response<Body>>, ApiError> {
+    let writer = writer.ok_or_else(|| etcd_unavailable("there is no active etcd writer"))?;
+    if forwarded_term.is_some_and(|term| term != writer.term) {
+        return Err(etcd_unavailable("the etcd writer changed before serving the request"));
+    }
+    if writer.address == multi.address {
+        if !multi.serves_term(writer.term) {
+            return Err(etcd_unavailable("the etcd writer is catching up or stepping down"));
+        }
+        return Ok(None);
+    }
+    if forwarded_term.is_some() {
+        return Err(etcd_unavailable("this frontend no longer owns the etcd writer lease"));
+    }
+    state.forward_etcd(&multi.peers, writer, req).await.map(Some)
+}
+
+/// NodePorts and health-check ports reserved by one Service.
+/// The index matches Piece 11 `service::allocated_ports` and `service::port_field`.
+/// Health-check policy and LoadBalancer admission stay in that piece.
+pub(crate) fn service_allocated_ports(service: &Value) -> Vec<(i64, Option<usize>)> {
+    let node_ports = service.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten().enumerate().filter_map(|(index, port)| {
+        let number = port.get("nodePort").and_then(Value::as_i64)?;
+        (number != 0).then_some((number, Some(index)))
+    });
+    let health = service.pointer("/spec/healthCheckNodePort").and_then(Value::as_i64).filter(|port| *port != 0).map(|port| (port, None));
+    node_ports.chain(health).collect()
+}
+
+pub(crate) fn service_port_field(index: Option<usize>) -> String {
+    match index {
+        Some(index) => format!("spec.ports[{index}].nodePort"),
+        None => "spec.healthCheckNodePort".into(),
+    }
+}
+
+fn occupied_service_port(rt: &ResourceType, name: &str, index: Option<usize>, port: i64) -> ApiError {
+    ApiError::invalid_fields(rt, name, &[format!("{}: Invalid value: {port}: provided port is already allocated", service_port_field(index))])
 }
 
 async fn route_to_etcd_writer(
@@ -4291,7 +4403,7 @@ impl ApiState {
                     obj["type"] = json!("Opaque");
                 }
             }
-            ("", "Service") => self.default_service(obj, old),
+            ("", "Service") => self.default_service(rt, obj, old)?,
             ("autoscaling", "HorizontalPodAutoscaler") => super::controllers::hpa::api::defaults(obj),
             (super::certificates::GROUP, "PodCertificateRequest") if old.is_none() => super::certificates::default_pcr(obj),
             ("", "Node") => {
@@ -4495,7 +4607,8 @@ impl ApiState {
         Ok(())
     }
 
-    fn default_service(&self, obj: &mut Value, old: Option<&Value>) {
+    fn default_service(&self, rt: &ResourceType, obj: &mut Value, old: Option<&Value>) -> Result<(), ApiError> {
+        let name = name_of(obj);
         let spec = obj.as_object_mut().unwrap().entry("spec").or_insert_with(|| json!({}));
         if spec.get("type").and_then(Value::as_str).unwrap_or_default().is_empty() {
             spec["type"] = json!("ClusterIP");
@@ -4531,7 +4644,7 @@ impl ApiState {
                     m.remove(f);
                 }
             }
-            return;
+            return Ok(());
         }
         // Keep the allocated ClusterIP across updates that omit it.
         let old_ip = old.and_then(|o| o.pointer("/spec/clusterIP")).cloned();
@@ -4553,31 +4666,62 @@ impl ApiState {
             spec["sessionAffinity"] = json!("None");
         }
         if svc_type == "NodePort" || svc_type == "LoadBalancer" {
-            let old_ports: Vec<Value> = old
-                .and_then(|o| o.pointer("/spec/ports"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let old_ports: Vec<Value> = old.and_then(|o| o.pointer("/spec/ports")).and_then(Value::as_array).cloned().unwrap_or_default();
             let mut allocated = self.recent_allocations();
             let mut used = self.used_node_ports();
-            used.extend(allocated.iter().filter_map(|(a, _)| a.strip_prefix("port:")?.parse::<i64>().ok()));
+            if let Some(old) = old {
+                for (port, _) in service_allocated_ports(old) {
+                    used.retain(|candidate| *candidate != port);
+                }
+            }
+            used.extend(allocated.iter().filter_map(|(claim, _)| claim.strip_prefix("port:")?.parse::<i64>().ok()));
+            let explicit: Vec<(usize, i64)> = spec
+                .get("ports")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(index, port)| Some((index, port.get("nodePort").and_then(Value::as_i64).filter(|port| *port != 0)?)))
+                .collect();
+            for (index, port) in explicit {
+                let kept = old.is_some_and(|old| service_allocated_ports(old).iter().any(|(old_port, _)| *old_port == port));
+                if !kept && used.contains(&port) {
+                    return Err(occupied_service_port(rt, &name, Some(index), port));
+                }
+                if !used.contains(&port) {
+                    used.push(port);
+                }
+            }
+            if let Some(port) = spec.get("healthCheckNodePort").and_then(Value::as_i64).filter(|port| *port != 0) {
+                let kept = old.and_then(|old| old.pointer("/spec/healthCheckNodePort")).and_then(Value::as_i64) == Some(port);
+                if !kept && used.contains(&port) {
+                    return Err(occupied_service_port(rt, &name, None, port));
+                }
+                if !used.contains(&port) {
+                    used.push(port);
+                }
+            }
             if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
                 for port in ports {
                     if port.get("nodePort").and_then(Value::as_i64).unwrap_or(0) != 0 {
                         continue;
                     }
-                    let reuse = old_ports
-                        .iter()
-                        .find(|p| p.get("port") == port.get("port"))
-                        .and_then(|p| p.get("nodePort"))
-                        .and_then(Value::as_i64);
-                    let np = reuse.unwrap_or_else(|| {
-                        let start = self.node_port_offset as i64 % NODE_PORTS;
-                        let np = (0..NODE_PORTS).map(|i| 30000 + (start + i) % NODE_PORTS).find(|p| !used.contains(p)).unwrap_or(30000);
-                        used.push(np);
-                        allocated.push((format!("port:{np}"), std::time::Instant::now()));
-                        np
-                    });
+                    let reuse = old_ports.iter().find(|p| p.get("port") == port.get("port")).and_then(|p| p.get("nodePort")).and_then(Value::as_i64).filter(|port| *port != 0);
+                    let np = match reuse {
+                        Some(np) => {
+                            if !used.contains(&np) {
+                                used.push(np);
+                            }
+                            np
+                        }
+                        None => {
+                            let start = self.node_port_offset as i64 % NODE_PORTS;
+                            let np = (0..NODE_PORTS).map(|i| 30000 + (start + i) % NODE_PORTS).find(|p| !used.contains(p)).unwrap_or(30000);
+                            used.push(np);
+                            allocated.push((format!("port:{np}"), std::time::Instant::now()));
+                            np
+                        }
+                    };
                     port["nodePort"] = json!(np);
                 }
             }
@@ -4585,6 +4729,7 @@ impl ApiState {
         if old.is_none() {
             obj["status"] = json!({"loadBalancer": {}});
         }
+        Ok(())
     }
 
     /// The recent allocations, locked: allocate while holding it. Entries
@@ -4615,16 +4760,7 @@ impl ApiState {
 
     fn used_node_ports(&self) -> Vec<i64> {
         let (services, _) = self.store.list("", "services", None);
-        services
-            .iter()
-            .flat_map(|s| {
-                s.pointer("/spec/ports")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .filter_map(|p| p.get("nodePort").and_then(Value::as_i64))
-            .collect()
+        services.iter().flat_map(|service| service_allocated_ports(service).into_iter().map(|(port, _)| port)).collect()
     }
 
     fn after_write(&self, rt: &ResourceType, stored: &Value) {
@@ -5540,6 +5676,79 @@ fn scale_of(obj: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(method: Method, path: &str) -> Req {
+        Req {
+            method,
+            path: path.into(),
+            query: HashMap::new(),
+            raw_query: String::new(),
+            accept: String::new(),
+            content_type: String::new(),
+            body: Bytes::new(),
+            headers: hyper::HeaderMap::new(),
+            upgrade: std::sync::Mutex::new(None),
+            user: None,
+        }
+    }
+
+    #[test]
+    fn standby_readiness_follows_the_observed_writer() {
+        assert!(matches!(observe_writer("a:6443", None, true, false), ObservedWriter::NotReady));
+        assert!(matches!(observe_writer("a:6443", Some("a:6443"), true, false), ObservedWriter::Ready));
+        assert!(matches!(observe_writer("a:6443", Some("a:6443"), false, false), ObservedWriter::NotReady));
+        assert!(matches!(observe_writer("a:6443", Some("b:6443"), true, false), ObservedWriter::Probe));
+        assert!(matches!(observe_writer("a:6443", Some("b:6443"), false, true), ObservedWriter::NotReady));
+    }
+
+    #[test]
+    fn ordinary_live_agent_reads_target_the_writer() {
+        let metrics = request(Method::GET, "/apis/metrics.k8s.io/v1beta1/nodes");
+        let logs = request(Method::GET, "/litek8s/v1/logs");
+        let pod = request(Method::GET, "/api/v1/namespaces/default/pods/web");
+        let pod_log = request(Method::GET, "/api/v1/namespaces/default/pods/web/log");
+        let write = request(Method::POST, "/api/v1/namespaces/default/configmaps");
+        assert!(uses_etcd_writer(&metrics));
+        assert!(!uses_etcd_writer(&logs), "log search is forwarded before the local observability route");
+        assert!(!uses_etcd_writer(&pod));
+        assert!(uses_etcd_writer(&pod_log));
+        assert!(uses_etcd_writer(&write));
+    }
+
+    #[test]
+    fn service_ports_keep_health_checks_reserved() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "held"},
+            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30050, "ports": [{"port": 80, "nodePort": 30080}]}
+        }))
+        .unwrap();
+        let auto = api
+            .create_object("", "services", Some("default"), json!({
+                "metadata": {"name": "auto"},
+                "spec": {"type": "NodePort", "ports": [{"port": 81}]}
+            }))
+            .unwrap();
+        let assigned = auto["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+        assert_ne!(assigned, 30050);
+        assert_ne!(assigned, 30080);
+        let explicit = api
+            .create_object("", "services", Some("default"), json!({
+                "metadata": {"name": "explicit"},
+                "spec": {"type": "NodePort", "ports": [{"port": 82, "nodePort": 30050}]}
+            }))
+            .unwrap_err();
+        assert_eq!(explicit.code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(explicit.reason, "Invalid");
+        assert!(explicit.message.contains("spec.ports[0].nodePort: Invalid value: 30050: provided port is already allocated"), "{}", explicit.message);
+        let health = api
+            .create_object("", "services", Some("default"), json!({
+                "metadata": {"name": "health"},
+                "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30080, "ports": [{"port": 83, "nodePort": 30081}]}
+            }))
+            .unwrap_err();
+        assert!(health.message.contains("spec.healthCheckNodePort: Invalid value: 30080: provided port is already allocated"), "{}", health.message);
+    }
 
     #[test]
     fn stale_namespace_delete_leaves_its_contents_intact() -> anyhow::Result<()> {

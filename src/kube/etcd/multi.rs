@@ -19,6 +19,9 @@ use super::super::{controllers::csi, ha::net::Peers, join, sa_token::TokenSigner
 use super::{Backend, modification, point, put, uuid, version, wire};
 
 pub(crate) const TERM_HEADER: &str = "x-litek8s-etcd-writer";
+/// A peer asking whether this frontend itself serves the observed writer term.
+/// The answer stays local so two frontends cannot probe each other.
+pub(crate) const WRITER_PROBE: &str = "x-litek8s-writer-probe";
 const POLL: Duration = Duration::from_secs(2);
 const KEEPALIVE: Duration = Duration::from_secs(3);
 

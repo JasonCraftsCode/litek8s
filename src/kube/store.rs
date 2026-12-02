@@ -94,6 +94,10 @@ pub enum StoreError {
     Gone,
     /// The etcd writer term changed before this mutation could commit.
     Fenced,
+    /// A Service NodePort or healthCheckNodePort is already reserved.
+    /// `None` selects `spec.healthCheckNodePort`. The same tuple is Piece 11's
+    /// `StoreError::ServicePortInUse` (`spec12/11-loadbalancer-review-fixes`).
+    ServicePortInUse(i64, Option<usize>),
     /// A replicated store could not commit the change (no leader, no
     /// quorum, timed out); it may or may not have been applied.
     Unavailable(String),
