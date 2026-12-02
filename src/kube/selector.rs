@@ -180,10 +180,6 @@ impl FieldSelector {
         self.matches_with_pod_defaults(object, false)
     }
 
-    pub(crate) fn selects_pod_scheduler(&self) -> bool {
-        self.0.iter().any(|(path, _, _)| path == &POD_SCHEDULER_PATH)
-    }
-
     pub(crate) fn matches_with_pod_defaults(&self, object: &Value, pod: bool) -> bool {
         self.0.iter().all(|(path, want, negate)| {
             let mut cur = Some(object);

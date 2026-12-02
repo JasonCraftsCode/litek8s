@@ -47,8 +47,14 @@ fn daemon_tolerations(spec: &mut Value) {
         ("node.kubernetes.io/pid-pressure", "NoSchedule"),
         (scheduler::UNSCHEDULABLE_TAINT, "NoSchedule"),
     ] {
-        if !list.iter().any(|t| t.get("key").and_then(Value::as_str) == Some(key)) {
-            list.push(json!({"key": key, "operator": "Exists", "effect": effect}));
+        let required = json!({"key": key, "operator": "Exists", "effect": effect});
+        if let Some(prior) = list.iter_mut().find(|t| {
+            s(t, "/key") == key && s(t, "/operator") == "Exists"
+                && s(t, "/effect") == effect && s(t, "/value").is_empty()
+        }) {
+            *prior = required;
+        } else {
+            list.push(required);
         }
     }
 }
@@ -324,6 +330,29 @@ mod tests {
         assert_eq!(st["numberUnavailable"], 0);
         assert_eq!(st["updatedNumberScheduled"], 3);
         assert_eq!(st["numberMisscheduled"], 0);
+    }
+
+    #[test]
+    fn builtin_scheduler_places_daemon_pod_on_a_tolerated_unready_cordoned_node() {
+        let api = api();
+        add_node(&api, "a", json!({}), json!([{
+            "key": "node.kubernetes.io/not-ready", "effect": "NoSchedule"
+        }]));
+        let mut node = api.get_object("", "nodes", "", "a").unwrap();
+        node["spec"]["unschedulable"] = json!(true);
+        let node = api.update_object("", "nodes", node).unwrap();
+        util::write_status(&api, "", "nodes", &node, json!({"conditions": [{"type": "Ready", "status": "False"}]})).unwrap();
+        let existing = json!({"key": scheduler::UNSCHEDULABLE_TAINT, "operator": "Exists", "effect": "NoExecute"});
+        create_ds(&api, json!({"template": {"metadata": {"labels": {"app": "agent"}}, "spec": {
+            "containers": [{"name": "c", "image": "agent:1"}],
+            "tolerations": [existing.clone(), {"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoSchedule"}]
+        }}}));
+        reconcile(&api, "default", "agent").unwrap();
+        let pending = live_pods(&api);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0]["spec"]["tolerations"].as_array().unwrap().contains(&existing));
+        schedule_pods(&api);
+        assert_eq!(placement(&api), ["a"]);
     }
 
     #[test]

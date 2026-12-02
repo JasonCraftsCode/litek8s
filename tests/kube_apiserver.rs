@@ -351,6 +351,8 @@ async fn pod_binding_validates_the_body_identity_and_node_target() -> Result<()>
     for (field, value) in [
         ("/metadata/name", json!("")),
         ("/metadata/name", json!("other")),
+        ("/metadata/uid", json!(100)),
+        ("/metadata/resourceVersion", json!(2)),
         ("/target/name", json!("")),
         ("/target/kind", json!("Minion")),
         ("/metadata/annotations", json!({"example.com/invalid": 1})),
