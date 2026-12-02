@@ -29,6 +29,7 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         ("", "ReplicationController") => pod_template(obj.pointer("/spec/template"), "spec.template", &mut errs),
         ("", "Pod") => pod_spec(obj.get("spec"), "spec", &mut errs),
         ("", "Service") => service(obj, &mut errs),
+        ("", "PersistentVolumeClaim") => pvc_snapshot_source(obj, old, &mut errs),
         ("autoscaling", "HorizontalPodAutoscaler") => errs.extend(super::controllers::hpa::api::validate(obj)),
         _ => {}
     }
@@ -130,6 +131,27 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         _ => {}
     }
     errs
+}
+
+fn pvc_snapshot_source(claim: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
+    let snapshot = super::defaults::snapshot_source(claim);
+    if let Some(snapshot) = snapshot {
+        let source = &claim["spec"]["dataSource"];
+        let reference = &claim["spec"]["dataSourceRef"];
+        if reference.get("namespace").is_some_and(|ns| !ns.is_null() && ns.as_str() != Some("")) {
+            errs.push("spec.dataSourceRef.namespace: Forbidden: cross-namespace snapshot restore is unsupported".into());
+        } else if ["apiGroup", "kind", "name"].iter().any(|key| source.get(key) != reference.get(key)) {
+            errs.push("spec.dataSource: Invalid value: must match dataSourceRef".into());
+        }
+        if snapshot["name"].as_str().is_none_or(|name| !is_dns1123_subdomain(name).is_empty()) {
+            errs.push("spec.dataSource: Invalid value: a VolumeSnapshot name must be a DNS subdomain".into());
+        }
+    }
+    if let Some(old) = old
+        && super::defaults::snapshot_source(old).map(|source| &source["name"]) != snapshot.map(|source| &source["name"])
+    {
+        errs.push("spec.dataSource: Forbidden: snapshot source is immutable after creation".into());
+    }
 }
 
 /// A value as Go's `%q` prints it in a field error.

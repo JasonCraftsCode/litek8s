@@ -5406,6 +5406,54 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_restore_claim_sources_follow_pvc_writes() {
+        const CLAIMS: &str = "persistentvolumeclaims";
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let snapshot = json!({"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "backup"});
+        let claim = |name: &str, spec: Value| json!({"metadata": {"name": name}, "spec": spec});
+        for (name, spec) in [
+            ("ref-only", json!({"dataSourceRef": snapshot})),
+            ("source-only", json!({"dataSource": snapshot})),
+        ] {
+            let stored = api.create_object("", CLAIMS, Some("default"), claim(name, spec)).unwrap();
+            assert_eq!(stored["spec"]["dataSource"], snapshot);
+            assert_eq!(stored["spec"]["dataSourceRef"], snapshot);
+        }
+        let mut old = api.get_object("", CLAIMS, "default", "ref-only").unwrap();
+        old["spec"].as_object_mut().unwrap().remove("dataSourceRef");
+        old["metadata"]["finalizers"] = json!(["test.example/keep"]);
+        let stored = api.update_object("", CLAIMS, old).unwrap();
+        assert_eq!(stored["spec"]["dataSourceRef"], snapshot);
+        assert_eq!(stored["metadata"]["finalizers"], json!(["test.example/keep"]));
+
+        let mut legacy = stored.clone();
+        legacy["metadata"]["name"] = json!("legacy");
+        legacy["spec"].as_object_mut().unwrap().remove("dataSource");
+        let mut legacy = api.store().create(ObjectKey::new("", CLAIMS, "default", "legacy"), legacy).unwrap();
+        legacy["metadata"]["labels"] = json!({"updated": "yes"});
+        let legacy = api.update_object("", CLAIMS, legacy).unwrap();
+        assert_eq!(legacy["spec"]["dataSource"], snapshot);
+
+        let mut other = snapshot.clone();
+        other["name"] = json!("other");
+        let mut updated = stored;
+        updated["spec"]["dataSource"] = other.clone();
+        updated["spec"]["dataSourceRef"] = other.clone();
+        let error = api.update_object("", CLAIMS, updated).unwrap_err();
+        assert!(error.message.contains("snapshot source is immutable"), "{}", error.message);
+
+        let error = api.create_object("", CLAIMS, Some("default"), claim("conflicting",
+            json!({"dataSource": snapshot, "dataSourceRef": other}))).unwrap_err();
+        assert!(error.message.contains("must match dataSourceRef"), "{}", error.message);
+
+        let mut remote = snapshot;
+        remote["namespace"] = json!("other");
+        let error = api.create_object("", CLAIMS, Some("default"), claim("remote",
+            json!({"dataSourceRef": remote}))).unwrap_err();
+        assert!(error.message.contains("cross-namespace snapshot restore is unsupported"), "{}", error.message);
+    }
+
+    #[test]
     fn objects_stored_before_a_check_existed_can_still_be_updated() {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
         // A Job with restartPolicy Always, as one stored before Jobs were checked.

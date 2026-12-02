@@ -344,8 +344,30 @@ pub fn daemonset(obj: &mut Value) {
     set_default(spec, "revisionHistoryLimit", json!(10));
 }
 
+pub(crate) fn snapshot_source(claim: &Value) -> Option<&Value> {
+    ["/spec/dataSource", "/spec/dataSourceRef"]
+        .into_iter()
+        .filter_map(|path| claim.pointer(path))
+        .find(|source| source["apiGroup"] == "snapshot.storage.k8s.io" && source["kind"] == "VolumeSnapshot")
+}
+
 pub fn pvc(obj: &mut Value, old: Option<&Value>) {
+    // The snapshot controller checks dataSource for in-flight restores,
+    // including claims submitted by clients that only send dataSourceRef.
+    let snapshot = snapshot_source(obj)
+        .filter(|source| source["namespace"].is_null() || source["namespace"] == "")
+        .filter(|_| obj["spec"]["dataSource"].is_null() || obj["spec"]["dataSourceRef"].is_null())
+        .cloned();
     let spec = obj_entry(obj, "spec");
+    if let Some(snapshot) = snapshot {
+        let local = json!({
+            "apiGroup": snapshot["apiGroup"],
+            "kind": snapshot["kind"],
+            "name": snapshot["name"],
+        });
+        set_default(spec, "dataSource", local.clone());
+        set_default(spec, "dataSourceRef", local);
+    }
     set_default(spec, "volumeMode", json!("Filesystem"));
     if old.is_none() {
         obj["status"] = json!({"phase": "Pending"});

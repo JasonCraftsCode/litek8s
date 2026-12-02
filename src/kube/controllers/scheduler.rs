@@ -319,6 +319,9 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             }
         }
         if pv_name.is_empty() {
+            if crate::kube::defaults::snapshot_source(&pvc).is_some() {
+                return unschedulable(api, &pod, "snapshot restore requires a CSI provisioner");
+            }
             if api.integrations().local_provisioner == crate::integrations::LocalProvisioner::Disabled {
                 return unschedulable(api, &pod, "pod has an unbound persistentvolumeclaim and local provisioning is disabled");
             }
@@ -1061,6 +1064,25 @@ mod tests {
         provision(&api, &claim, "a").unwrap();
         assert_eq!(api.store().list("", "persistentvolumes", None).0.len(), 1);
         assert_eq!(volume_node(&api.get_object("", "persistentvolumes", "", &pv_name).unwrap()).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn snapshot_restore_never_falls_back_to_an_empty_bundled_volume() {
+        let api = new_api();
+        add_node(&api, node("a"));
+        let class = json!({"metadata": {"name": "local"},
+            "provisioner": "litek8s.dev/local-path", "volumeBindingMode": "WaitForFirstConsumer"});
+        api.create_object("storage.k8s.io", "storageclasses", None, class).unwrap();
+        let mut claim = pvc("restore", "local", "");
+        claim["spec"]["dataSourceRef"] = json!({
+            "apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "backup",
+        });
+        api.create_object("", "persistentvolumeclaims", Some("default"), claim).unwrap();
+        add_pod(&api, "restore", claim_pod("restore"));
+        assert!(matches!(schedule(&api, "default", "restore").unwrap(), Outcome::Unschedulable));
+        assert_eq!(scheduled_message(&api, "restore"), "snapshot restore requires a CSI provisioner");
+        assert_eq!(node_of(&api, "restore"), "");
+        assert!(api.store().list("", "persistentvolumes", None).0.is_empty());
     }
 
     #[test]
