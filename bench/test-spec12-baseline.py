@@ -6,13 +6,24 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 BENCH = Path(__file__).resolve().parent
 HARNESSES = {"bundled": "spec12-cluster.sh", "reference": "spec12-upstream.sh"}
+
+
+def load_runner():
+    path = BENCH.parent / "compat/workflow-coverage.py"
+    spec = importlib.util.spec_from_file_location("workflow_coverage", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class FixtureOwnership(unittest.TestCase):
@@ -69,19 +80,55 @@ class FixtureOwnership(unittest.TestCase):
                 self.assertEqual(marker.read_text(), other)
                 self.assertFalse(self.trace.exists())
 
-    def test_restart_checks_api_identity_even_with_the_original_file(self):
+    def test_restart_checks_api_identity_in_the_selected_config(self):
         (self.work / "spec12-cluster.uid").write_text("provisioned")
         (self.work / "spec12-upstream").mkdir()
+        self.kubeconfig.write_text("unselected")
+        snapshot = self.root / "pinned-config"
+        self.env["KUBECONFIG"] = str(snapshot)
         for profile in HARNESSES:
             (self.work / "spec12-profile").write_text(profile)
             for action in (("agent", "lk2"), ("server",)):
                 with self.subTest(profile=profile, action=action):
-                    self.kubeconfig.write_text("different")
+                    snapshot.write_text("different")
                     self.assertNotEqual(self.call(profile, *action).returncode, 0)
                     self.assertFalse(self.trace.exists())
-                    self.kubeconfig.write_text("provisioned")
+                    snapshot.write_text("provisioned")
                     self.assertEqual(self.call(profile, *action).returncode, 91)
                     self.trace.unlink()
+
+    def test_down_recovers_from_stale_or_missing_tunnel(self):
+        (self.root / "vm.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+        ssh = self.root / "ssh"
+        ssh.write_text("#!/usr/bin/env bash\nexit 255\n")
+        ssh.chmod(0o755)
+        for profile in HARNESSES:
+            work_state = self.work
+            if profile == "reference":
+                work_state = self.work / "spec12-upstream"
+            for socket_state in ("missing", "stale", "listening"):
+                with self.subTest(profile=profile, socket_state=socket_state):
+                    directory = Path(subprocess.check_output(
+                        ["mktemp", "-d", "/tmp/spec12-ssh.XXXXXX"], text=True).strip())
+                    self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+                    marker = self.work / "spec12-profile"
+                    marker.write_text(profile)
+                    work_state.mkdir(exist_ok=True)
+                    state_name = "spec12-tunnel-dir" if profile == "bundled" else "tunnel-dir"
+                    (work_state / state_name).write_text(str(directory))
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                        if socket_state == "missing":
+                            directory.rmdir()
+                        else:
+                            listener.bind(str(directory / "tunnel.sock"))
+                        if socket_state == "listening":
+                            listener.listen()
+                            self.assertNotEqual(self.call(profile, "down").returncode, 0)
+                            self.assertTrue(marker.is_file())
+                            self.assertTrue((directory / "tunnel.sock").is_socket())
+                    self.assertEqual(self.call(profile, "down").returncode, 0)
+                    self.assertFalse(marker.exists())
+                    self.assertFalse(directory.exists())
 
     def test_bundled_startup_rolls_back_partial_boot(self):
         vm = self.root / "vm.sh"
@@ -109,10 +156,7 @@ esac
 
 class RunValidation(unittest.TestCase):
     def test_default_profile_rejects_opt_in_autoscaling(self):
-        path = BENCH.parent / "compat/workflow-coverage.py"
-        spec = importlib.util.spec_from_file_location("workflow_coverage", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        module = load_runner()
         metadata = {
             "profile": "bundled",
             "versions": {"clientVersion": {"gitVersion": module.KUBERNETES},
@@ -127,6 +171,81 @@ class RunValidation(unittest.TestCase):
         metadata["integrations"]["hpaController"] = "builtin"
         with self.assertRaisesRegex(ValueError, "bundled hpaController must be disabled"):
             module.validate_profile(metadata)
+
+    def test_reference_rejects_identical_but_unpinned_commits(self):
+        module = load_runner()
+        metadata = {
+            "profile": "reference", "helm": module.HELM,
+            "versions": {kind: {"gitVersion": module.KUBERNETES, "gitCommit": module.KUBERNETES_COMMIT}
+                         for kind in ("clientVersion", "serverVersion")},
+            "nodes": [{"name": name, "kubelet": module.KUBERNETES} for name in ("lk1", "lk2", "lk3")],
+        }
+        module.validate_profile(metadata)
+        for version in metadata["versions"].values():
+            version["gitCommit"] = "a" * 40
+        with self.assertRaisesRegex(ValueError, "must use Kubernetes commit"):
+            module.validate_profile(metadata)
+
+    def test_workflow_execution_uses_private_snapshot_after_original_changes(self):
+        module = load_runner()
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            args = module.argparse.Namespace(
+                kubeconfig=directory / "source", restart_hook=BENCH / HARNESSES["bundled"],
+                output=directory / "results",
+            )
+            args.kubeconfig.write_text("qualified")
+            snapshots = []
+
+            def run_snapshot(*passed):
+                env = passed[-1]
+                pinned = Path(env["KUBECONFIG"])
+                snapshots.append(pinned)
+                self.assertNotEqual(pinned, args.kubeconfig)
+                self.assertEqual(stat.S_IMODE(pinned.stat().st_mode), 0o600)
+                args.kubeconfig.write_text("changed")
+                self.assertEqual(pinned.read_text(), "qualified")
+                self.assertNotIn("HELM_KUBECONTEXT", env)
+                return True
+
+            with patch.dict(os.environ, {"HELM_KUBECONTEXT": "different"}), \
+                    patch.object(module, "command", return_value="qualified") as view, \
+                    patch.object(module, "run_pinned", side_effect=run_snapshot):
+                self.assertTrue(module.run(args, []))
+                self.assertEqual(view.call_args.args[0], [
+                    "kubectl", "--kubeconfig", str(args.kubeconfig.resolve()),
+                    "config", "view", "--minify", "--raw", "--flatten", "-o", "json",
+                ])
+            self.assertFalse(snapshots[0].exists())
+
+    def test_web_endpoints_require_ready_matched_addresses(self):
+        script = BENCH.parent / "compat/cases/L3-network.sh"
+        addresses = ["10.0.0.1", "10.0.0.2"]
+        pods = {"items": [
+            {"metadata": {}, "status": {"podIP": ip, "conditions": [{"type": "Ready", "status": "True"}]}}
+            for ip in addresses
+        ]}
+        for second, ready, expected in (
+            (addresses[1], True, 0), (addresses[0], True, 1),
+            ("10.0.0.3", True, 1), (addresses[1], False, 1),
+        ):
+            with self.subTest(second=second, ready=ready):
+                slices = {"items": [{"endpoints": [
+                    {"addresses": [addresses[0]], "conditions": {"ready": True}},
+                    {"addresses": [second], "conditions": {"ready": ready}},
+                ]}]}
+                process = subprocess.run(
+                    ["bash", "-ec", """
+case_def() { :; }
+k() {
+    if [[ "$5" == pods ]]; then echo "$PODS"; else echo "$SLICES"; fi
+}
+source "$1"
+NS=compat-svc-endpoints web_endpoints_match
+""", "test", str(script)], timeout=10, capture_output=True, text=True,
+                    env={**os.environ, "PODS": json.dumps(pods), "SLICES": json.dumps(slices)},
+                )
+                self.assertEqual(process.returncode, expected, process.stderr)
 
     def test_api_comparison_rejects_empty_or_invalid_samples(self):
         scenarios = ("create", "get", "list_all", "list_selector", "list_table",

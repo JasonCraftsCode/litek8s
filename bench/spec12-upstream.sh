@@ -245,17 +245,8 @@ smoke_test() {
 cmd_down() {
   # An unowned BENCH_WORK may belong to another VM harness invocation.
   spec12_owns "$BENCH_WORK" reference || return 0
-  local tunnel_dir node failed=0
-  if [[ -f "$STATE/tunnel-dir" ]]; then
-    tunnel_dir="$(cat "$STATE/tunnel-dir")"
-    if [[ "$tunnel_dir" == /tmp/spec12-ssh.?????? ]]; then
-      if [[ -S "$tunnel_dir/tunnel.sock" ]] &&
-        ! ssh -F /dev/null -S "$tunnel_dir/tunnel.sock" -O exit bench@127.0.0.1 >/dev/null 2>&1; then
-        log 'Could not stop the SSH tunnel through its control socket'
-      fi
-      rm -rf "$tunnel_dir" || failed=1
-    fi
-  fi
+  local node failed=0
+  spec12_stop_tunnel "$STATE/tunnel-dir" || failed=1
   for node in "${NODES[@]}"; do "$VM" down "$node" || failed=1; done
   "$VM" lanhub-stop || true
   if ((failed == 0)); then
@@ -383,10 +374,11 @@ cmd_server() {
 require_active_cluster() {
   spec12_owns "$BENCH_WORK" reference && [[ -d "$STATE" && -f "$KUBECONFIG_OUT" ]] ||
     die 'Run up first'
-  [[ -z "${KUBECONFIG:-}" || "$KUBECONFIG" -ef "$KUBECONFIG_OUT" ]] ||
-    die "Restart requires this reference cluster's kubeconfig and BENCH_WORK"
-  spec12_check_uid "$BENCH_WORK" "$KUBECONFIG_OUT" ||
+  local active_config="${KUBECONFIG:-$KUBECONFIG_OUT}"
+  if [[ ! -f "$active_config" ]] || ! spec12_check_uid "$BENCH_WORK" "$active_config"; then
     die 'The active Kubernetes API does not match the provisioned reference cluster'
+  fi
+  KUBECONFIG_OUT="$active_config"
 }
 
 for node in "${NODES[@]}"; do

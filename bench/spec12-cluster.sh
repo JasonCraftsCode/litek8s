@@ -30,18 +30,6 @@ for name in lk1 lk2 lk3; do
     fi
 done
 
-stop_tunnel() {
-    [[ -f "$tunnel_state" ]] || return 0
-    local dir
-    dir=$(cat "$tunnel_state") || return
-    [[ "$dir" == /tmp/spec12-ssh.?????? ]] || return 1
-    if [[ -S "$dir/tunnel.sock" ]]; then
-        ssh -F /dev/null -S "$dir/tunnel.sock" -O exit bench@127.0.0.1 >/dev/null 2>&1 || return
-        rm -f "$dir/tunnel.sock" || return
-    fi
-    rmdir "$dir" && rm -f "$tunnel_state"
-}
-
 boot() {
     "$vm" up "lk$1" "$((ssh_base + $1))" "${SPEC12_VM_MEM:-3072}" "${SPEC12_VM_CPUS:-2}" "$(node_ip "$1")"
     r "lk$1" "bash -s -- '$(node_ip "$1")'" <<'SH'
@@ -141,8 +129,8 @@ up() {
 }
 
 restart() {
-    if ! spec12_owns "$work" bundled || [[ ! "${KUBECONFIG:-}" -ef "$config" ]] ||
-        ! spec12_check_uid "$work" "$config"; then
+    if ! spec12_owns "$work" bundled || [[ ! -f "${KUBECONFIG:-}" ]] ||
+        ! spec12_check_uid "$work" "$KUBECONFIG"; then
         echo "restart requires this cluster's kubeconfig and BENCH_WORK" >&2; return 2;
     fi
     local node
@@ -164,7 +152,7 @@ restart() {
 down() {
     spec12_owns "$work" bundled || return 0
     local i failed=0
-    stop_tunnel || failed=1
+    spec12_stop_tunnel "$tunnel_state" || failed=1
     for i in 1 2 3; do "$vm" down "lk$i" || failed=1; done
     "$vm" lanhub-stop || failed=1
     ((failed == 0)) || return "$failed"

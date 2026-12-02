@@ -38,3 +38,34 @@ spec12_check_uid() {
     actual=$(spec12_cluster_uid "$2") || return
     [[ -n "$expected" && "$actual" == "$expected" ]]
 }
+
+spec12_stop_tunnel() {
+    local state=$1 dir socket
+    [[ -f "$state" ]] || return 0
+    dir=$(cat "$state") || return
+    [[ "$dir" =~ ^/tmp/spec12-ssh\.[A-Za-z0-9]{6}$ && ! -L "$dir" ]] || return 1
+    socket="$dir/tunnel.sock"
+    if [[ -S "$socket" ]]; then
+        if ! ssh -F /dev/null -S "$socket" -O exit bench@127.0.0.1 >/dev/null 2>&1; then
+            # Only discard a socket that has no listening master.
+            python3 - "$socket" <<'PY' || return
+import errno
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(1)
+    try:
+        client.connect(sys.argv[1])
+    except OSError as error:
+        sys.exit(error.errno not in (errno.ENOENT, errno.ECONNREFUSED))
+sys.exit(1)
+PY
+        fi
+        rm -f "$socket" || return
+    fi
+    if [[ -e "$dir" ]]; then
+        rmdir "$dir" || return
+    fi
+    rm -f "$state"
+}

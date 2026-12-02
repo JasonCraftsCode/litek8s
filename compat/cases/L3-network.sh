@@ -26,11 +26,40 @@ t_svc_dns() {
     wait_for 30 kubectl -n "$NS" exec client -- wget -qO- -T 3 "http://web.$NS.svc.cluster.local/"
 }
 
-case_def svc_endpoints L3 240 "Endpoints/EndpointSlices list the ready pod IPs"
+case_def svc_endpoints L3 240 "EndpointSlices list exactly the two ready pod IPs"
 t_svc_endpoints() {
     use_ns workload
     web_service
-    wait_for 30 bash -c "[[ \$(kubectl -n $NS get endpointslices -l kubernetes.io/service-name=web -o jsonpath='{.items[*].endpoints[*].addresses[*]}' | wc -w | tr -d ' ') == 2 ]]"
+    wait_for 30 web_endpoints_match
+}
+
+web_endpoints_match() {
+    local pods slices
+    pods=$(k --request-timeout=5s -n "$NS" get pods -l app=web -o json) || return 1
+    slices=$(k --request-timeout=5s -n "$NS" get endpointslices -l kubernetes.io/service-name=web -o json) || return 1
+    python3 - "$pods" "$slices" <<'PY'
+import json
+import sys
+
+pods = json.loads(sys.argv[1])["items"]
+slices = json.loads(sys.argv[2])["items"]
+expected = [
+    pod["status"]["podIP"]
+    for pod in pods
+    if not pod["metadata"].get("deletionTimestamp")
+    and pod.get("status", {}).get("podIP")
+    and any(c["type"] == "Ready" and c["status"] == "True"
+            for c in pod["status"].get("conditions", []))
+]
+ready = [
+    address
+    for item in slices
+    for endpoint in item.get("endpoints", [])
+    if endpoint.get("conditions", {}).get("ready") is True
+    for address in endpoint.get("addresses", [])
+]
+sys.exit(not (len(expected) == len(set(expected)) == 2 and sorted(ready) == sorted(expected)))
+PY
 }
 
 case_def svc_headless L3 240 "a headless Service resolves to the pod IPs"

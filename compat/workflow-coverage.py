@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 CATALOG = HERE / "workflows.json"
 KUBERNETES = "v1.33.13"
+KUBERNETES_COMMIT = "c029d48d28322ad0369aabdcf8b656fd3195cd30"
 HELM = "v3.18.6"
 THRESHOLD = 80
 BUNDLED_COMPONENTS = {
@@ -49,8 +51,9 @@ def validate_profile(metadata):
     if profile == "reference":
         if server != KUBERNETES:
             raise ValueError(f"expected upstream Kubernetes {KUBERNETES}, got {server}")
-        if versions["serverVersion"]["gitCommit"] != versions["clientVersion"]["gitCommit"]:
-            raise ValueError("reference kube-apiserver and kubectl must use the same Kubernetes release commit")
+        for component in ("clientVersion", "serverVersion"):
+            if versions[component].get("gitCommit") != KUBERNETES_COMMIT:
+                raise ValueError(f"reference {component} must use Kubernetes commit {KUBERNETES_COMMIT}")
         for node in metadata["nodes"]:
             if node["kubelet"] != KUBERNETES:
                 raise ValueError(f"expected kubelet {KUBERNETES} on reference Node {node['name']}")
@@ -78,7 +81,19 @@ def run(args, workflows):
     # Helm accepts its own server and context overrides on top of KUBECONFIG.
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("HELM_KUBE") and key != "HELM_DRIVER"}
-    env.update(KUBECONFIG=str(kubeconfig), SPEC12_RESTART_HOOK=str(hook))
+    # Snapshot the context and inline its certificate files before qualifying
+    # the cluster. Every subprocess, including namespace cleanup, uses this copy.
+    with tempfile.NamedTemporaryFile(prefix="spec12-kubeconfig-", mode="w") as pinned:
+        pinned.write(command([
+            "kubectl", "--kubeconfig", str(kubeconfig),
+            "config", "view", "--minify", "--raw", "--flatten", "-o", "json",
+        ], env))
+        pinned.flush()
+        env.update(KUBECONFIG=pinned.name, SPEC12_RESTART_HOOK=str(hook))
+        return run_pinned(args, workflows, output, hook, env)
+
+
+def run_pinned(args, workflows, output, hook, env):
     kubectl = ["kubectl", "--request-timeout=10s"]
     versions = json.loads(command([*kubectl, "version", "-o", "json"], env))
     helm = command(["helm", "version", "--template", "{{.Version}}"], env)

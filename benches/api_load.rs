@@ -337,7 +337,13 @@ async fn rollout_under_load(addr: &str, conc: usize, secs: f64, run: usize) -> R
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     };
-    load.await??;
+    let writes = load.await??;
+    anyhow::ensure!(
+        writes.count > 0 && writes.errors == 0,
+        "rollout {name} load produced {} successful writes and {} request errors",
+        writes.count,
+        writes.errors,
+    );
     Ok(waited)
 }
 
