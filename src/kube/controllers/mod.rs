@@ -105,6 +105,8 @@ pub(crate) struct Manager {
     unschedulable: BTreeSet<(String, String)>,
     /// When each node's Lease was last seen changing.
     health: HashMap<String, node_lifecycle::Health>,
+    /// Last observed Node labels for CSI attachment topology checks.
+    csi_node_labels: HashMap<String, Value>,
     /// The pending timer of each key: one at a time, the earliest (the
     /// reconcile it runs asks for the next), so periodic reconciles started
     /// by many events do not multiply.
@@ -128,6 +130,7 @@ pub async fn run(api: Arc<ApiState>) {
         deleted: BTreeMap::new(),
         unschedulable: BTreeSet::new(),
         health: HashMap::new(),
+        csi_node_labels: HashMap::new(),
         pending: HashMap::new(),
         gc_scan: None,
         gc_rescan: false,
@@ -286,6 +289,9 @@ impl Manager {
             self.enqueue(Kind::BindClaim, &key.namespace, &key.name);
         }
         if api.integrations().enable_csi {
+            self.csi_node_labels = store.list("", "nodes", None).0.iter().map(|node| {
+                (util::name(node), node["metadata"]["labels"].clone())
+            }).collect();
             self.enqueue_csi_volumes();
         }
         self.enqueue(Kind::EventTtl, "", "");
@@ -450,6 +456,9 @@ impl Manager {
                 for svc in self.api.store().keys_of_resource("", "services") {
                     self.enqueue(Kind::Service, &svc.namespace, &svc.name);
                 }
+                if self.api.integrations().enable_csi {
+                    self.observe_csi_node_topology(name, obj, event.event);
+                }
             }
             ("", "services") => self.enqueue(Kind::Service, ns, name),
             // Hand-written Endpoints of selector-less Services are mirrored.
@@ -580,6 +589,26 @@ impl Manager {
     fn enqueue_csi_volumes(&mut self) {
         for key in self.api.store().keys_of_resource("", "persistentvolumes") {
             self.enqueue(Kind::CsiVolume, "", &key.name);
+        }
+    }
+
+    fn observe_csi_node_topology(&mut self, name: &str, node: &Value, event: EventType) {
+        if event == EventType::Deleted {
+            self.csi_node_labels.remove(name);
+        } else {
+            let labels = &node["metadata"]["labels"];
+            if self.csi_node_labels.get(name) == Some(labels) {
+                return;
+            }
+            self.csi_node_labels.insert(name.to_owned(), labels.clone());
+        }
+        for pod in self.api.store().list("", "pods", None).0 {
+            if util::s(&pod, "/spec/nodeName") == name {
+                let namespace = util::s(&pod, "/metadata/namespace");
+                for claim in csi::claims(&pod) {
+                    self.enqueue_claim(namespace, claim);
+                }
+            }
         }
     }
 

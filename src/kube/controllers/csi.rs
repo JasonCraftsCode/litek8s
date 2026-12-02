@@ -539,11 +539,13 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
     let bound = claim
         .as_ref()
         .is_some_and(|claim| util::claim_bound_to_volume(claim, &pv));
-    let accepting_consumers = bound
+    // The scheduler rejects deleting claims. A Pod already assigned to a
+    // protected claim can still finish attachment after a restart, even if
+    // the controller did not persist the Pod's own finalizer yet.
+    let usable_by_assigned_pods = bound
         && claim
             .as_ref()
-            .is_some_and(|claim| !util::is_deleting(claim));
-    let recovering_consumers = bound && claim.as_ref().is_some_and(claim_protected);
+            .is_some_and(|claim| !util::is_deleting(claim) || claim_protected(claim));
     let mut current: BTreeMap<String, Value> = api
         .store()
         .list(GROUP, "volumeattachments", None)
@@ -563,7 +565,7 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
             let node = s(pod, "/spec/nodeName");
             let protected = pod_protected(pod);
             let eligible = util::is_active(pod)
-                && (accepting_consumers || (recovering_consumers && protected))
+                && usable_by_assigned_pods
                 && (super::scheduler::volume_node_selector(&pv).is_none()
                     || api
                         .get_object("", "nodes", "", node)
@@ -986,7 +988,7 @@ mod tests {
         api.create_object(GROUP, "csinodes", None, json!({
             "metadata": {"name": "work"}, "spec": {"drivers": [{"name": "test.csi", "nodeID": "work"}]}
         }))?;
-        api.create_object(
+        let pod = api.create_object(
             "",
             "pods",
             Some("default"),
@@ -1000,6 +1002,7 @@ mod tests {
         reconcile_volume(&api, "disk")?;
         assert!(attachments().is_empty());
 
+        protect(&api, "pods", pod, POD_PROTECTION, false)?;
         api.delete_named("", "persistentvolumeclaims", "default", "data")?;
         let claim = api
             .get_object("", "persistentvolumeclaims", "default", "data")
@@ -1011,6 +1014,8 @@ mod tests {
         reconcile_volume(&api, "disk")?;
         assert_eq!(attachments().len(), 1);
         assert_eq!(s(&attachments()[0], "/spec/nodeName"), "work");
+        let pod = api.get_object("", "pods", "default", "consumer").unwrap();
+        assert!(pod_protected(&pod));
         Ok(())
     }
 
