@@ -57,6 +57,7 @@ start_node() {
         args="agent --join=https://$server_ip:6443"
     fi
     args+=" --runtime=crun --node-name=$name --node-ip=$ip --node-dir=$guest/node"
+    if [[ "${SPEC12_ENABLE_DRA:-0}" == 1 ]]; then args+=" --enable-dra"; fi
 
     "$vm" scp "$name" "$LITEK8S_BIN" /tmp/spec12-kube
     r "$name" "sudo install -d -m 0700 '$guest' && sudo install -m 0755 /tmp/spec12-kube '$guest/kube' && rm /tmp/spec12-kube"

@@ -1289,4 +1289,3 @@ message ResourceSliceSpec {
   // +featureGate=DRAPartitionableDevices
   repeated CounterSet sharedCounters = 8;
 }
-
