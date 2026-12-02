@@ -176,9 +176,10 @@ available with built-in reconciliation disabled. This is the default.
 The controller samples CPU and memory with the selected resource metrics
 provider. Utilization targets need resource requests. Stale and missing
 measurements are accounted for conservatively when considering scale-in.
-Numeric HPA quantities, including targets in the autoscaling/v1 metrics
-annotation, reject exponents outside the signed 32-bit range. Kubernetes
-v1.33 narrows some larger exponents into that range during decoding.
+Litek8s rejects numeric metric-target exponents outside the signed 32-bit
+range in JSON create and replace, JSON merge and strategic merge patches,
+the result of JSON Patch, and the `autoscaling/v1` metrics annotation.
+Kubernetes v1.33 narrows some larger exponents into that range.
 
 An aggregated APIService selected for resource metrics needs verified
 backend TLS and delegated authorization for the HPA metrics ServiceAccount.
