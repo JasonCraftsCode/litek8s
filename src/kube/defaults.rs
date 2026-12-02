@@ -25,8 +25,12 @@ fn set_default(map: &mut Map<String, Value>, key: &str, value: Value) {
     }
 }
 
+pub(crate) fn scheduler_name_is_unset(name: Option<&Value>) -> bool {
+    name.is_none_or(|name| name.is_null() || name == "")
+}
+
 pub(crate) fn default_scheduler(spec: &mut Map<String, Value>) {
-    if spec.get("schedulerName").is_none_or(|name| name.is_null() || name == "") {
+    if scheduler_name_is_unset(spec.get("schedulerName")) {
         spec.insert("schedulerName".into(), json!(DEFAULT_SCHEDULER));
     }
 }

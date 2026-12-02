@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use litek8s::kube::store::{ObjectKey, resource_version};
 use litek8s::kube::{ApiState, serve_listener};
 use litek8s::kube::token_auth::TokenAuthConfig;
 use serde_json::{Value, json};
@@ -290,7 +291,8 @@ async fn pod_bindings_reject_stale_and_competing_writers() -> Result<()> {
     let pods = "/api/v1/namespaces/default/pods";
     let pod_path = format!("{pods}/reused");
     let bind_path = format!("{pod_path}/binding");
-    let pod = json!({"metadata": {"name": "reused"}, "spec": {"schedulerName": "alternate",
+    let pod = json!({"metadata": {"name": "reused", "annotations": {"example.com/keep": "original", "example.com/replace": "original"}},
+        "spec": {"schedulerName": "alternate",
         "containers": [{"name": "c", "image": "busybox"}]}});
     let (code, original) = post(&addr, pods, pod.clone()).await?;
     assert_eq!(code, 201, "{original}");
@@ -300,7 +302,8 @@ async fn pod_bindings_reject_stale_and_competing_writers() -> Result<()> {
     assert_eq!(code, 201, "{replacement}");
 
     let binding = |identity: &Value, node: &str| json!({"apiVersion": "v1", "kind": "Binding",
-        "metadata": {"namespace": "default", "name": "reused", "uid": identity["metadata"]["uid"]},
+        "metadata": {"namespace": "default", "name": "reused", "uid": identity["metadata"]["uid"],
+            "annotations": {"example.com/replace": node, (format!("example.com/{node}")): "winner"}},
         "target": {"kind": "Node", "name": node}});
     let (code, response) = post(&addr, &bind_path, binding(&original, "a")).await?;
     assert_eq!(code, 409, "{response}");
@@ -316,10 +319,69 @@ async fn pod_bindings_reject_stale_and_competing_writers() -> Result<()> {
     let (a, b) = (a?, b?);
     assert!(matches!((a.0, b.0), (201, 409) | (409, 201)), "{a:?}, {b:?}");
     let (_, stored) = get(&addr, &pod_path).await?;
-    assert_eq!(stored["spec"]["nodeName"], if a.0 == 201 { "a" } else { "b" });
+    let winner = if a.0 == 201 { "a" } else { "b" };
+    assert_eq!(stored["spec"]["nodeName"], winner);
+    assert_eq!(stored["metadata"]["annotations"], json!({
+        "example.com/keep": "original", "example.com/replace": winner, (format!("example.com/{winner}")): "winner",
+    }));
     assert_eq!(stored["spec"]["schedulerName"], "alternate");
     assert_eq!(stored["metadata"]["generation"], replacement["metadata"]["generation"]);
-    assert!(stored["status"]["conditions"].as_array().unwrap().iter().any(|c| c["type"] == "PodScheduled" && c["status"] == "True"));
+    let scheduled = stored["status"]["conditions"].as_array().unwrap().iter().find(|c| c["type"] == "PodScheduled").unwrap();
+    assert_eq!(scheduled["status"], "True");
+    assert!(scheduled.get("lastUpdateTime").is_none());
+    assert!(scheduled.get("lastProbeTime").is_some_and(Value::is_null));
+    assert!(scheduled["lastTransitionTime"].is_string());
+    let (code, status) = call(&addr, "PUT", &format!("{pod_path}/status?fieldValidation=Strict"), "application/json", &stored.to_string()).await?;
+    assert_eq!(code, 200, "{status}");
+    let round_tripped = status["status"]["conditions"].as_array().unwrap().iter().find(|c| c["type"] == "PodScheduled").unwrap();
+    assert_eq!(round_tripped["status"], "True");
+    assert_eq!(round_tripped["lastTransitionTime"], scheduled["lastTransitionTime"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pod_binding_validates_the_body_identity_and_node_target() -> Result<()> {
+    let addr = start().await?;
+    let pods = "/api/v1/namespaces/default/pods";
+    let path = format!("{pods}/p/binding");
+    let (code, pod) = post(&addr, pods, json!({"metadata": {"name": "p"},
+        "spec": {"containers": [{"name": "c", "image": "busybox"}]}})).await?;
+    assert_eq!(code, 201, "{pod}");
+    let binding = json!({"apiVersion": "v1", "kind": "Binding", "metadata": {"name": "p"}, "target": {"name": "n"}});
+    for (field, value) in [
+        ("/metadata/name", json!("")),
+        ("/metadata/name", json!("other")),
+        ("/target/name", json!("")),
+        ("/target/kind", json!("Minion")),
+        ("/metadata/annotations", json!({"example.com/invalid": 1})),
+    ] {
+        let mut invalid = binding.clone();
+        let (parent, key) = field.rsplit_once('/').unwrap();
+        invalid.pointer_mut(parent).unwrap()[key] = value;
+        let (code, response) = post(&addr, &path, invalid).await?;
+        assert_eq!(code, 400, "{field}: {response}");
+    }
+    let mut unnamed = binding.clone();
+    unnamed["metadata"].as_object_mut().unwrap().remove("name");
+    assert_eq!(post(&addr, &path, unnamed).await?.0, 400);
+    let mut empty_kind = binding.clone();
+    empty_kind["target"]["kind"] = json!("");
+    assert_eq!(post(&addr, &format!("{path}?dryRun=All"), empty_kind).await?.0, 201);
+    let pod_path = format!("{pods}/p");
+    assert_eq!(get(&addr, &pod_path).await?.1, pod);
+    let mut old = pod;
+    let ready = json!({"type": "Ready", "status": "False", "lastTransitionTime": "2024-01-01T00:00:00Z"});
+    old["status"]["conditions"] = json!([ready, {
+        "type": "PodScheduled", "status": "True", "reason": "Existing", "lastTransitionTime": "2024-02-01T00:00:00Z",
+    }]);
+    let (code, status) = call(&addr, "PUT", &format!("{pod_path}/status"), "application/json", &old.to_string()).await?;
+    assert_eq!(code, 200, "{status}");
+    let (code, response) = post(&addr, &path, binding).await?;
+    assert_eq!(code, 201, "{response}");
+    let (_, bound) = get(&addr, &pod_path).await?;
+    assert_eq!(bound["status"]["conditions"], json!([ready, {
+        "type": "PodScheduled", "status": "True", "lastProbeTime": null, "lastTransitionTime": "2024-02-01T00:00:00Z",
+    }]));
     Ok(())
 }
 
@@ -343,6 +405,167 @@ async fn pod_binding_rejects_terminating_or_gated_pods() -> Result<()> {
         assert_eq!(code, 409, "{response}");
         let (_, pod) = get(&addr, &format!("{pods}/{name}")).await?;
         assert!(pod["spec"]["nodeName"].as_str().is_none_or(str::is_empty));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pod_updates_preserve_scheduling_ownership() -> Result<()> {
+    let addr = start().await?;
+    let pods = "/api/v1/namespaces/default/pods";
+    let path = format!("{pods}/p");
+    let (code, pod) = post(&addr, pods, json!({"metadata": {"name": "p"},
+        "spec": {"schedulerName": "alternate", "containers": [{"name": "c", "image": "busybox"}]}})).await?;
+    assert_eq!(code, 201, "{pod}");
+    for (content_type, patch, field) in [
+        ("application/merge-patch+json", json!({"spec": {"nodeName": "n"}}), "spec.nodeName"),
+        ("application/json-patch+json", json!([{"op": "replace", "path": "/spec/schedulerName", "value": ""}]), "spec.schedulerName"),
+        ("application/strategic-merge-patch+json", json!({"spec": {"schedulerName": null}}), "spec.schedulerName"),
+        ("application/apply-patch+yaml", json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"},
+            "spec": {"schedulerName": "different"}}), "spec.schedulerName"),
+    ] {
+        let path = format!("{path}?fieldManager=scheduler-test&force=true");
+        let (code, response) = call(&addr, "PATCH", &path, content_type, &patch.to_string()).await?;
+        assert_eq!(code, 422, "{response}");
+        assert_eq!(response["details"]["causes"][0]["field"], field);
+    }
+    assert_eq!(get(&addr, &path).await?.1, pod);
+    let (code, response) = post(&addr, &format!("{path}/binding"), json!({"metadata": {"name": "p"}, "target": {"name": "n"}})).await?;
+    assert_eq!(code, 201, "{response}");
+    let (_, bound) = get(&addr, &path).await?;
+    let mut changed = bound.clone();
+    changed["spec"]["nodeName"] = json!("");
+    let (code, response) = call(&addr, "PUT", &path, "application/json", &changed.to_string()).await?;
+    assert_eq!(code, 422, "{response}");
+    assert_eq!(response["details"]["causes"][0]["field"], "spec.nodeName");
+    let mut edited = bound;
+    edited["metadata"]["labels"]["edited"] = json!("yes");
+    edited["spec"]["containers"][0]["image"] = json!("busybox:1");
+    let (code, mut edited) = call(&addr, "PUT", &path, "application/json", &edited.to_string()).await?;
+    assert_eq!(code, 200, "{edited}");
+    assert_eq!(edited["metadata"]["labels"]["edited"], "yes");
+    assert_eq!(edited["spec"]["containers"][0]["image"], "busybox:1");
+    edited["spec"]["nodeName"] = json!("other");
+    edited["spec"]["schedulerName"] = json!("other");
+    edited["status"]["phase"] = json!("Running");
+    let (code, status) = call(&addr, "PUT", &format!("{path}/status"), "application/json", &edited.to_string()).await?;
+    assert_eq!(code, 200, "{status}");
+    assert_eq!(status["status"]["phase"], "Running");
+    assert_eq!(status["spec"]["nodeName"], "n");
+    assert_eq!(status["spec"]["schedulerName"], "alternate");
+    let (code, ephemeral) = call(&addr, "PATCH", &format!("{path}/ephemeralcontainers"), "application/merge-patch+json", &json!({
+        "spec": {"nodeName": "other", "schedulerName": "other", "ephemeralContainers": [{"name": "debug", "image": "busybox"}]},
+    }).to_string()).await?;
+    assert_eq!(code, 200, "{ephemeral}");
+    assert_eq!(ephemeral["spec"]["ephemeralContainers"][0]["name"], "debug");
+    assert_eq!(ephemeral["spec"]["nodeName"], "n");
+    assert_eq!(ephemeral["spec"]["schedulerName"], "alternate");
+    Ok(())
+}
+
+#[tokio::test]
+async fn pods_with_scheduling_gates_must_start_unassigned() -> Result<()> {
+    let addr = start().await?;
+    let pods = "/api/v1/namespaces/default/pods";
+    let path = format!("{pods}/gated");
+    let mut pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "gated"},
+        "spec": {"nodeName": "n", "containers": [{"name": "c", "image": "busybox"}],
+            "schedulingGates": [{"name": "example.com/ready"}]}});
+    let (code, response) = post(&addr, pods, pod.clone()).await?;
+    assert_eq!(code, 422, "{response}");
+    assert_eq!(response["details"]["causes"][0]["field"], "spec.nodeName");
+    let (code, response) = call(&addr, "PATCH", &format!("{path}?fieldManager=gate-test"), "application/apply-patch+yaml", &pod.to_string()).await?;
+    assert_eq!(code, 422, "{response}");
+    assert_eq!(get(&addr, &path).await?.0, 404);
+    pod["spec"].as_object_mut().unwrap().remove("nodeName");
+    let (code, response) = post(&addr, pods, pod).await?;
+    assert_eq!(code, 201, "{response}");
+    let (code, response) = call(&addr, "PATCH", &path, "application/merge-patch+json", r#"{"spec":{"schedulingGates":[{"name":"example.com/new"}]}}"#).await?;
+    assert_eq!(code, 422, "{response}");
+    let (code, response) = call(&addr, "PATCH", &path, "application/merge-patch+json", r#"{"spec":{"schedulingGates":[]}}"#).await?;
+    assert_eq!(code, 200, "{response}");
+    let (code, response) = post(&addr, &format!("{path}/binding"), json!({"metadata": {"name": "gated"}, "target": {"name": "n"}})).await?;
+    assert_eq!(code, 201, "{response}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn pod_scheduler_selectors_use_the_default_for_persisted_legacy_pods() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let key = |name| ObjectKey::new("", "pods", "default", name);
+    let legacy = [("empty", Some("")), ("missing", None), ("named", Some("alternate"))];
+    {
+        let state = ApiState::open(Some(dir.path()), addr.clone(), false)?;
+        for (name, scheduler) in legacy {
+            let mut pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "default", "generation": 1},
+                "spec": {"containers": [{"name": "c", "image": "busybox"}]}});
+            if let Some(scheduler) = scheduler {
+                pod["spec"]["schedulerName"] = json!(scheduler);
+            }
+            state.store().create(key(name), pod).unwrap();
+        }
+    }
+    let state = Arc::new(ApiState::open(Some(dir.path()), addr.clone(), false)?);
+    tokio::spawn(serve_listener(state.clone(), listener));
+    let pods = "/api/v1/namespaces/default/pods";
+    let names = |items: &[Value]| items.iter().map(|p| p["metadata"]["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    for (selector, expected) in [
+        ("spec.schedulerName=default-scheduler", vec!["empty", "missing"]),
+        ("spec.schedulerName==default-scheduler,spec.nodeName=", vec!["empty", "missing"]),
+        ("spec.schedulerName!=alternate,metadata.name=missing", vec!["missing"]),
+        ("spec.schedulerName!=default-scheduler", vec!["named"]),
+        ("spec.schedulerName=", vec![]),
+    ] {
+        let (code, list) = get(&addr, &format!("{pods}?fieldSelector={selector}")).await?;
+        assert_eq!(code, 200, "{list}");
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(names(items), expected, "{selector}");
+        for item in items {
+            let scheduler = if item["metadata"]["name"] == "named" { "alternate" } else { "default-scheduler" };
+            assert_eq!(item["spec"]["schedulerName"], scheduler);
+        }
+    }
+
+    let initial = format!("{pods}?watch=true&sendInitialEvents=true&timeoutSeconds=0&fieldSelector=spec.schedulerName==default-scheduler");
+    let (code, events) = get(&addr, &initial).await?;
+    assert_eq!(code, 200, "{events}");
+    let events: Vec<Value> = events.as_str().context("expected an initial watch stream")?.lines().map(serde_json::from_str).collect::<serde_json::Result<_>>()?;
+    let added: Vec<Value> = events.iter().filter(|event| event["type"] == "ADDED").map(|event| event["object"].clone()).collect();
+    assert_eq!(names(&added), ["empty", "missing"]);
+    assert!(added.iter().all(|pod| pod["spec"]["schedulerName"] == "default-scheduler"));
+
+    let rv = state.store().current_rv();
+    for (name, scheduler) in legacy {
+        let mut pod = state.store().get(&key(name)).unwrap();
+        assert_eq!(pod.pointer("/spec/schedulerName").and_then(Value::as_str), scheduler);
+        let expected = resource_version(&pod);
+        pod["metadata"]["labels"]["replayed"] = json!("yes");
+        state.store().update(key(name), pod, expected).unwrap();
+    }
+    let replay = format!("{pods}?watch=true&resourceVersion={rv}&timeoutSeconds=0&fieldSelector=spec.schedulerName!=,metadata.name=missing");
+    let (code, event) = get(&addr, &replay).await?;
+    assert_eq!(code, 200, "{event}");
+    assert_eq!(event["type"], "MODIFIED");
+    assert_eq!(event["object"]["metadata"]["name"], "missing");
+    assert_eq!(event["object"]["spec"]["schedulerName"], "default-scheduler");
+
+    for (name, scheduler) in legacy.into_iter().filter(|(_, scheduler)| *scheduler != Some("alternate")) {
+        let path = format!("{pods}/{name}");
+        let (code, mut pod) = get(&addr, &path).await?;
+        assert_eq!(code, 200, "{pod}");
+        assert_eq!(pod["spec"]["schedulerName"], "default-scheduler");
+        let spec = pod["spec"].as_object_mut().unwrap();
+        if let Some(scheduler) = scheduler {
+            spec.insert("schedulerName".into(), json!(scheduler));
+        } else {
+            spec.remove("schedulerName");
+        }
+        let (code, updated) = call(&addr, "PUT", &path, "application/json", &pod.to_string()).await?;
+        assert_eq!(code, 200, "{updated}");
+        assert_eq!(updated["metadata"]["generation"], 1);
+        assert_eq!(state.store().get(&key(name)).unwrap()["spec"]["schedulerName"], "default-scheduler");
     }
     Ok(())
 }

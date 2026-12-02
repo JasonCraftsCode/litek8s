@@ -1612,6 +1612,69 @@ mod tests {
         assert_eq!(err.message, "ValidatingAdmissionPolicy 'p' with binding 'b' denied request: team x is full");
     }
 
+    #[tokio::test]
+    async fn pod_scheduling_writes_use_the_admitted_object() -> Result<()> {
+        use crate::ui::client::Endpoint;
+        use hyper::Method;
+
+        let api = api();
+        api.create_object("", "pods", Some("default"), deployment_pod("web"))?;
+        let mut racing = api.create_object("", "pods", Some("default"), deployment_pod("racing"))?;
+        let hook_api = api.clone();
+        let hook = server(Duration::ZERO, Box::new(move |_, body| {
+            let request = &body["request"];
+            let ops = if request["subResource"] == "binding" {
+                assert_eq!(request["kind"]["kind"], "Binding");
+                json!([{"op": "add", "path": "/metadata/annotations/example.com~1admitted", "value": "yes"}])
+            } else if request["name"] == "racing" {
+                // An assignment can commit after the API has read the old Pod.
+                if request["oldObject"]["spec"]["nodeName"].is_null() {
+                    let key = ObjectKey::new("", "pods", "default", "racing");
+                    let mut pod = hook_api.store().get(&key).unwrap();
+                    let rv = super::super::store::resource_version(&pod);
+                    pod["spec"]["nodeName"] = json!("selected");
+                    hook_api.store().update(key, pod, rv).unwrap();
+                }
+                json!([])
+            } else if request["operation"] == "UPDATE" {
+                json!([{"op": "add", "path": "/spec/schedulerName", "value": "other"}])
+            } else {
+                json!([{"op": "add", "path": "/spec/nodeName", "value": "n"}])
+            };
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(ops)}))
+        })).await;
+        let fields = json!({"rules": [{"operations": ["CREATE", "UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods", "pods/binding"]}]});
+        webhook_config(&api, true, "scheduling", json!([url_hook("scheduling.example.com", &hook, "/", fields)]));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = Endpoint::parse_http(&format!("http://{}", listener.local_addr()?), None)?;
+        tokio::spawn(super::super::serve_listener(api.clone(), listener));
+        let pods = "/api/v1/namespaces/default/pods";
+        let mut gated = deployment_pod("gated");
+        gated["spec"]["schedulingGates"] = json!([{"name": "example.com/ready"}]);
+        let error = client.json(Method::POST, pods, Some(&gated)).await.unwrap_err();
+        assert!(error.to_string().contains("spec.nodeName"), "{error:#}");
+        assert!(api.get_object("", "pods", "default", "gated").is_none());
+
+        let binding = json!({"apiVersion": "v1", "kind": "Binding", "metadata": {"name": "web", "annotations": {"example.com/submitted": "yes"}},
+            "target": {"kind": "Node", "name": "n"}});
+        client.json(Method::POST, &format!("{pods}/web/binding"), Some(&binding)).await?;
+        let stored = api.get_object("", "pods", "default", "web").unwrap();
+        assert_eq!(stored["spec"]["nodeName"], "n");
+        assert_eq!(stored["metadata"]["annotations"], json!({"example.com/submitted": "yes", "example.com/admitted": "yes"}));
+
+        let patch = json!({"metadata": {"labels": {"changed": "yes"}}});
+        let error = client.json_typed(Method::PATCH, &format!("{pods}/web"), "application/merge-patch+json", Some(&patch)).await.unwrap_err();
+        assert!(error.to_string().contains("spec.schedulerName"), "{error:#}");
+        assert_eq!(api.get_object("", "pods", "default", "web").unwrap(), stored);
+
+        racing["metadata"].as_object_mut().unwrap().remove("resourceVersion");
+        let error = client.json(Method::PUT, &format!("{pods}/racing"), Some(&racing)).await.unwrap_err();
+        assert!(error.to_string().contains("spec.nodeName"), "{error:#}");
+        assert_eq!(api.get_object("", "pods", "default", "racing").unwrap()["spec"]["nodeName"], "selected");
+        Ok(())
+    }
+
     fn deployment_pod(name: &str) -> Value {
         json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "default", "labels": {"app": "a"}},
                "spec": {"containers": [{"name": "c", "image": "busybox"}]}})
