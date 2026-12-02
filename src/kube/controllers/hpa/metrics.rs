@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::kube::{aggregator, cel, rbac, server::ApiState};
+use crate::kube::{aggregator, cel, quantity, rbac, server::ApiState};
 use crate::obs::{resource_metrics, tsdb};
 
 use super::super::util;
@@ -36,8 +36,13 @@ impl Sample {
 
     fn from_aggregate(pod: &Value, container: &Value) -> Option<Self> {
         let timestamp = util::parse_time(pod["timestamp"].as_str()?)?.timestamp_millis();
-        let window = cel::eval::parse_go_duration(pod["window"].as_str()?).ok()? / 1_000_000;
-        let usage = |name: &str| aggregate_milli_value(&container["usage"][name]);
+        let nanos = cel::eval::parse_go_duration(pod["window"].as_str()?).ok()?;
+        // Keep the start of the sampled interval conservative when comparing
+        // it with the millisecond Pod and container timestamps.
+        let window = u64::try_from(nanos).ok()?.div_ceil(1_000_000) as i64;
+        let usage = |name: &str| {
+            quantity::nonnegative_milli_value(&container["usage"][name]).map(|value| value as f64)
+        };
         Some(Self {
             timestamp,
             window,
@@ -45,31 +50,6 @@ impl Sample {
             memory: usage("memory"),
         })
     }
-}
-
-fn aggregate_milli_value(value: &Value) -> Option<f64> {
-    use cel::lib::Quantity;
-
-    let quantity = match value {
-        Value::String(text) => Quantity::parse(text.trim())?,
-        Value::Number(number) => Quantity::parse(&number.to_string())?,
-        _ => return None,
-    };
-    let mantissa = u128::try_from(quantity.mantissa).ok()?;
-    if mantissa == 0 {
-        return Some(0.0);
-    }
-    // Kubernetes' MilliValue rounds up. Use the exact decimal so an
-    // integral millicore value cannot round up due to floating-point error.
-    let exponent = quantity.exp + 3;
-    let milli = if exponent < 0 {
-        10u128
-            .checked_pow(exponent.unsigned_abs())
-            .map_or(1, |divisor| mantissa.div_ceil(divisor))
-    } else {
-        mantissa.checked_mul(10u128.checked_pow(exponent as u32)?)?
-    };
-    i64::try_from(milli).ok().map(|value| value as f64)
 }
 
 pub(super) type PodSamples = HashMap<String, BTreeMap<String, Sample>>;
@@ -353,9 +333,23 @@ mod tests {
         assert_eq!(builtin.cpu, Some(2.0));
         assert_eq!(aggregate.cpu, builtin.cpu);
         assert_eq!(aggregate.memory, builtin.memory);
-        assert_eq!(aggregate_milli_value(&json!("15000000n")), Some(15.0));
-        assert_eq!(aggregate_milli_value(&json!(0.0011)), Some(2.0));
-        assert_eq!(aggregate_milli_value(&json!("1n")), Some(1.0));
-        assert_eq!(aggregate_milli_value(&json!("-1n")), None);
+        assert_eq!(
+            quantity::nonnegative_milli_value(&json!("15000000n")),
+            Some(15)
+        );
+        assert_eq!(quantity::nonnegative_milli_value(&json!(0.0011)), Some(2));
+        assert_eq!(quantity::nonnegative_milli_value(&json!("1n")), Some(1));
+        assert_eq!(quantity::nonnegative_milli_value(&json!("-1n")), None);
+    }
+
+    #[test]
+    fn aggregate_window_keeps_a_fractional_millisecond_before_container_start() {
+        let sample = Sample::from_aggregate(
+            &json!({"timestamp":"1970-01-01T00:01:40Z", "window":"4.0005s"}),
+            &json!({"usage":{"cpu":"1m"}}),
+        )
+        .unwrap();
+        assert_eq!(sample.window, 4_001);
+        assert!(sample.timestamp - sample.window < 96_000);
     }
 }

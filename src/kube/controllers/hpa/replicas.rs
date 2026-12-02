@@ -86,14 +86,14 @@ fn sum_requests<'a>(
 ) -> Result<f64, String> {
     let mut total = 0.0;
     for container in containers {
-        let request = quantity::milli_of(&container["resources"]["requests"][resource])
-            .filter(|v| *v >= 0)
-            .ok_or_else(|| {
-                format!(
-                    "missing {resource} request for container {} in Pod {pod}",
-                    container["name"].as_str().unwrap_or_default()
-                )
-            })?;
+        let request =
+            quantity::nonnegative_milli_value(&container["resources"]["requests"][resource])
+                .ok_or_else(|| {
+                    format!(
+                        "missing {resource} request for container {} in Pod {pod}",
+                        container["name"].as_str().unwrap_or_default()
+                    )
+                })?;
         total += request as f64;
     }
     Ok(total)
@@ -143,7 +143,7 @@ pub(super) fn recommendation(
             .as_f64()
             .filter(|v| *v > 0.0)
     } else {
-        quantity::milli_of(&source["target"]["averageValue"])
+        quantity::nonnegative_milli_value(&source["target"]["averageValue"])
             .filter(|v| *v > 0)
             .map(|v| v as f64)
     }
@@ -487,6 +487,42 @@ mod tests {
                 memory: Some(usage * 1024.0 * 1024.0 * 1000.0),
             },
         )])
+    }
+
+    #[test]
+    fn fractional_cpu_at_the_average_value_target_keeps_replica_count() {
+        let mut ready = pod("app");
+        ready["status"]["startTime"] = json!("1970-01-01T00:00:01Z");
+        ready["status"]["conditions"] = json!([{
+            "type":"Ready", "status":"True", "lastTransitionTime":"1970-01-01T00:00:02Z"
+        }]);
+        let pods = [ready];
+        for (quantity, milli) in [("1100u", 2.0), ("100u", 1.0)] {
+            let metric = json!({
+                "type":"Resource",
+                "resource":{"name":"cpu","target":{"type":"AverageValue","averageValue":quantity}}
+            });
+            let hpa = json!({"apiVersion":"autoscaling/v2","spec":{
+                "scaleTargetRef":{"apiVersion":"apps/v1","kind":"Deployment","name":"app"},
+                "minReplicas":1, "maxReplicas":10, "metrics":[metric.clone()]
+            }});
+            assert!(super::super::api::validate(&hpa).is_empty());
+            let samples = PodSamples::from([(
+                "app".into(),
+                BTreeMap::from([(
+                    "app".into(),
+                    Sample {
+                        timestamp: 100_000,
+                        window: 10_000,
+                        cpu: Some(milli),
+                        memory: None,
+                    },
+                )]),
+            )]);
+            let decision =
+                recommendation(&hpa, &metric, &pods, &samples, 1, 100_000, 30_000).unwrap();
+            assert_eq!(decision.replicas, 1, "{quantity}");
+        }
     }
 
     #[test]

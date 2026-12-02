@@ -1,5 +1,9 @@
 //! Kubernetes resource quantities (`500m`, `1.5`, `128Mi`, `2G`, `1e3`).
 
+use serde_json::Value;
+
+use super::cel::lib::Quantity;
+
 /// Parse a quantity into its value in base units, scaled by 1000 so CPU
 /// millicores survive (`"500m"` → 500, `"2"` → 2000, `"1Ki"` → 1_024_000).
 pub fn parse_milli(raw: &str) -> Option<i128> {
@@ -47,6 +51,33 @@ pub fn milli_of(value: &serde_json::Value) -> Option<i128> {
         serde_json::Value::Number(n) => n.as_f64().map(|f| (f * 1000.0).round() as i128),
         _ => None,
     }
+}
+
+pub(super) fn exact_quantity(value: &Value) -> Option<Quantity> {
+    match value {
+        Value::String(text) => Quantity::parse(text.trim()),
+        Value::Number(number) => Quantity::parse(&number.to_string()),
+        _ => None,
+    }
+}
+
+/// Kubernetes' MilliValue for non-negative quantities. Round up in exact
+/// decimal arithmetic so an integral millicore value stays integral.
+pub(super) fn nonnegative_milli_value(value: &Value) -> Option<i64> {
+    let quantity = exact_quantity(value)?;
+    let mantissa = u128::try_from(quantity.mantissa).ok()?;
+    if mantissa == 0 {
+        return Some(0);
+    }
+    let exponent = quantity.exp.checked_add(3)?;
+    let milli = if exponent < 0 {
+        10u128
+            .checked_pow(exponent.unsigned_abs())
+            .map_or(1, |divisor| mantissa.div_ceil(divisor))
+    } else {
+        mantissa.checked_mul(10u128.checked_pow(exponent as u32)?)?
+    };
+    i64::try_from(milli).ok()
 }
 
 #[cfg(test)]
