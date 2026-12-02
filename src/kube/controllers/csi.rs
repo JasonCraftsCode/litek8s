@@ -1,4 +1,4 @@
-//! Bind filesystem CSI PVs and coordinate external provisioners and
+//! Bind CSI PVs and coordinate external provisioners and
 //! attachers. The sidecars own operations on the storage system.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -158,6 +158,13 @@ pub(crate) fn driver(pv: &Value) -> &str {
     s(pv, "/spec/csi/driver")
 }
 
+pub(crate) fn volume_mode(volume: &Value) -> &str {
+    match s(volume, "/spec/volumeMode") {
+        "" => "Filesystem",
+        mode => mode,
+    }
+}
+
 pub(crate) fn driver_on_node(api: &ApiState, node: &str, driver: &str) -> bool {
     api.get_object(GROUP, "csinodes", "", node)
         .and_then(|object| {
@@ -231,9 +238,6 @@ pub(crate) fn matching_volume(
     claim: &Value,
     node: Option<&Value>,
 ) -> Option<Value> {
-    if s(claim, "/spec/volumeMode") == "Block" {
-        return None;
-    }
     let requested = s(claim, "/spec/volumeName");
     let (ns, name) = util::ns_name(claim);
     let uid = util::uid(claim);
@@ -252,7 +256,7 @@ pub(crate) fn matching_volume(
         .filter_map(|pv| {
             if driver(&pv).is_empty()
                 || util::is_deleting(&pv)
-                || s(&pv, "/spec/volumeMode") == "Block"
+                || volume_mode(&pv) != volume_mode(claim)
                 || (!requested.is_empty() && util::name(&pv) != requested)
                 || s(&pv, "/spec/storageClassName") != s(claim, "/spec/storageClassName")
                 || node.is_some_and(|n| !super::scheduler::volume_fits_node(&pv, n))
@@ -287,9 +291,9 @@ pub(crate) fn matching_volume(
 }
 
 pub(crate) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), ApiError> {
-    if s(claim, "/spec/volumeMode") == "Block" || s(&pv, "/spec/volumeMode") == "Block" {
+    if volume_mode(claim) != volume_mode(&pv) {
         return Err(ApiError::bad_request(
-            "CSI raw block volumes are unsupported",
+            "CSI claim and volume have different volume modes",
         ));
     }
     let (ns, name) = util::ns_name(claim);
@@ -452,9 +456,9 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         });
     // Binding reserves the PV before updating the PVC. A conflict updating
     // the claim leaves a live reservation for reconcile_claim to finish.
-    let bound = claim
-        .as_ref()
-        .is_some_and(|claim| s(claim, "/spec/volumeName") == name);
+    let bound = claim.as_ref().is_some_and(|claim| {
+        s(claim, "/spec/volumeName") == name && volume_mode(claim) == volume_mode(&pv)
+    });
     let pods = api.store().list("", "pods", Some(&ns)).0;
     let mut consumers: Vec<_> = pods
         .iter()
@@ -568,6 +572,45 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csi_block_claim_only_binds_a_block_volume() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let claim = api.create_object(
+            "",
+            "persistentvolumeclaims",
+            Some("default"),
+            json!({
+                "metadata": {"name": "data"},
+                "spec": {
+                    "storageClassName": "", "volumeMode": "Block", "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}}
+                }
+            }),
+        )?;
+        let (filesystem, block) = ("filesystem", "block");
+        for (name, mode) in [(filesystem, "Filesystem"), (block, "Block")] {
+            let pv = api.create_object("", "persistentvolumes", None, json!({
+                "metadata": {"name": name},
+                "spec": {
+                    "storageClassName": "", "volumeMode": mode, "accessModes": ["ReadWriteOnce"],
+                    "capacity": {"storage": "1Gi"},
+                    "csi": {"driver": "test.csi", "volumeHandle": name}
+                }
+            }))?;
+            if name == filesystem {
+                assert!(matching_volume(&api, &claim, None).is_none());
+                assert!(bind(&api, &claim, pv).is_err());
+            }
+        }
+        reconcile_claim(&api, "default", "data")?;
+        let claim = api
+            .get_object("", "persistentvolumeclaims", "default", "data")
+            .unwrap();
+        assert_eq!(claim["spec"]["volumeName"], block);
+        assert_eq!(claim["status"]["phase"], "Bound");
+        Ok(())
+    }
 
     #[test]
     fn csi_claim_reconcile_respects_a_bound_non_csi_source() -> anyhow::Result<()> {

@@ -293,9 +293,6 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             let class = pv.is_none().then(|| super::csi::class(api, &pvc)).flatten();
             let external = pv.as_ref().is_some_and(|pv| !super::csi::driver(pv).is_empty())
                 || class.as_ref().is_some_and(super::csi::external_class);
-            if external && s(&pvc, "/spec/volumeMode") == "Block" {
-                return unschedulable(api, &pod, "CSI raw block volumes are unsupported");
-            }
             if external && (super::csi::read_write_once_pod(&pvc) || pv.as_ref().is_some_and(super::csi::read_write_once_pod))
                 && api.store().list("", "pods", Some(ns)).0.iter().any(|other| {
                     super::csi::uses_volume(other, claim) && util::uid(other) != util::uid(&pod)
@@ -317,6 +314,9 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                 external_waiting.push((pvc, class));
                 continue;
             }
+        }
+        if super::csi::volume_mode(&pvc) == "Block" {
+            return unschedulable(api, &pod, "raw block volumes require a CSI driver");
         }
         if pv_name.is_empty() {
             if api.integrations().local_provisioner == crate::integrations::LocalProvisioner::Disabled {
@@ -567,6 +567,7 @@ pub(crate) fn provision(api: &ApiState, pvc: &Value, node: &str) -> Result<(), A
     };
     if s(&storage_class, "/provisioner") != super::local_volume::PROVISIONER
         || api.integrations().local_provisioner == crate::integrations::LocalProvisioner::Disabled
+        || super::csi::volume_mode(pvc) == "Block"
     {
         return Ok(());
     }

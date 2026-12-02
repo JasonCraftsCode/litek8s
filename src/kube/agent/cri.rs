@@ -42,6 +42,19 @@ const PULL_TIMEOUT: Duration = Duration::from_secs(180);
 const OWNER: &str = "litek8s.cri.owner";
 const LOG_PATH: &str = "litek8s.cri.log-path";
 
+fn block_device(device: &runtime::BlockDeviceSpec) -> Result<api::Device> {
+    runtime::block_device_metadata(&device.source)?;
+    Ok(api::Device {
+        host_path: device
+            .source
+            .to_str()
+            .context("CSI block path must be UTF-8")?
+            .into(),
+        container_path: device.target.clone(),
+        permissions: device.permissions().into(),
+    })
+}
+
 #[derive(Clone)]
 pub struct CriPods {
     inner: Arc<Inner>,
@@ -1008,6 +1021,11 @@ impl PodRuntime for CriPods {
                 .mounts
                 .iter()
                 .map(|mount| self.mount(mount))
+                .collect::<Result<_>>()?,
+            devices: spec
+                .block_devices
+                .iter()
+                .map(block_device)
                 .collect::<Result<_>>()?,
             labels: labels.clone(),
             log_path,

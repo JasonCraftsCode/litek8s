@@ -1459,6 +1459,9 @@ impl<R: PodRuntime> Worker<R> {
                     }
                     MountSource::Bind(path.to_string_lossy().into_owned())
                 }
+                Prepared::CsiBlock { .. } => {
+                    return Err(format!("block volume {vname:?} requires volumeDevices"));
+                }
             };
             let read_only = read_only || (matches!(prepared, Prepared::Dir(_)) && target == SA_MOUNT)
                 || matches!(prepared, Prepared::Csi { read_only: true, .. });
@@ -1481,6 +1484,7 @@ impl<R: PodRuntime> Worker<R> {
                 mounts.push(MountSpec { source: MountSource::Bind(path.to_string_lossy().to_string()), target: target.into(), read_only: false, propagation: Propagation::Private });
             }
         }
+        let block_devices = volumes::block_devices(spec, volumes, &mounts)?;
         let security = spec.get("securityContext").cloned().unwrap_or(Value::Null);
         let pod_security = self.pod.pointer("/spec/securityContext").cloned().unwrap_or(Value::Null);
         let run_as_group = security.get("runAsGroup")
@@ -1536,6 +1540,7 @@ impl<R: PodRuntime> Worker<R> {
             run_as_group,
             labels,
             mounts,
+            block_devices,
             tty: spec.get("tty").and_then(Value::as_bool) == Some(true),
             stdin: spec.get("stdin").and_then(Value::as_bool) == Some(true),
             stdin_once: spec.get("stdinOnce").and_then(Value::as_bool) == Some(true),

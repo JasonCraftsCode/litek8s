@@ -18,7 +18,8 @@ use base64::Engine;
 use serde_json::Value;
 
 use super::Agent;
-use super::runtime::{LABEL_POD_UID, PodRuntime};
+use super::runtime::{BlockDeviceSpec, LABEL_POD_UID, MountSpec, PodRuntime};
+use crate::kube::controllers::csi;
 use crate::kube::quantity;
 
 #[derive(Debug, Clone)]
@@ -28,7 +29,57 @@ pub(crate) enum Prepared {
     /// A runtime volume; `fresh` when just created (needs `chmod 0777`).
     Named { volume: String, fresh: bool, empty_dir: bool },
     HostPath(String),
-    Csi { path: PathBuf, read_only: bool },
+    Csi {
+        path: PathBuf,
+        read_only: bool,
+    },
+    CsiBlock {
+        path: PathBuf,
+        read_only: bool,
+    },
+}
+
+pub(super) fn block_devices(
+    container: &Value,
+    volumes: Option<&HashMap<String, Prepared>>,
+    mounts: &[MountSpec],
+) -> Result<Vec<BlockDeviceSpec>, String> {
+    use std::path::Component;
+
+    let mut devices: Vec<BlockDeviceSpec> = Vec::new();
+    for device in container
+        .get("volumeDevices")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = s(device, "/name");
+        let path = Path::new(s(device, "/devicePath"));
+        if !path.is_absolute()
+            || path.file_name().is_none()
+            || path.components().any(|part| part == Component::ParentDir)
+            || path.as_os_str().as_encoded_bytes().contains(&0)
+        {
+            return Err(format!(
+                "volumeDevice {name:?} requires an absolute file path without '..'"
+            ));
+        }
+        let target: PathBuf = path.components().collect();
+        if devices.iter().any(|d| Path::new(&d.target) == target)
+            || mounts.iter().any(|m| Path::new(&m.target) == target)
+        {
+            return Err(format!("duplicate volume device path {}", target.display()));
+        }
+        let Some(Prepared::CsiBlock { path, read_only }) = volumes.and_then(|v| v.get(name)) else {
+            return Err(format!("volumeDevice {name:?} requires a CSI block volume"));
+        };
+        devices.push(BlockDeviceSpec {
+            source: path.clone(),
+            target: target.to_string_lossy().into_owned(),
+            read_only: *read_only,
+        });
+    }
+    Ok(devices)
 }
 
 pub(crate) fn pv_volume_name(pv: &str) -> String {
@@ -216,6 +267,10 @@ impl<R: PodRuntime> Agent<R> {
                     return Err(format!("persistentvolume {pv:?} is not bound on this node"));
                 }
                 let csi_volume = pv_obj.pointer("/spec/csi").is_some();
+                let block = csi::volume_mode(&pv_obj) == "Block";
+                if (block || csi::volume_mode(&pvc) == "Block") && !csi_volume {
+                    return Err(format!("raw block volume {pv:?} requires a CSI driver"));
+                }
                 let claim_ref = &pv_obj["spec"]["claimRef"];
                 let matching = [("/uid", s(&pvc, "/metadata/uid")), ("/namespace", ns), ("/name", claim)]
                     .into_iter().all(|(field, expected)| {
@@ -227,14 +282,32 @@ impl<R: PodRuntime> Agent<R> {
                 }
                 let capacity = pv_obj.pointer("/spec/capacity/storage").and_then(Value::as_str).and_then(crate::kube::quantity::parse_units);
                 if csi_volume {
+                    if csi::volume_mode(&pvc) != csi::volume_mode(&pv_obj) {
+                        return Err(format!(
+                            "claim {ns}/{claim} and volume {pv:?} have different volume modes"
+                        ));
+                    }
                     let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
                     let read_only = volume.pointer("/persistentVolumeClaim/readOnly").and_then(Value::as_bool) == Some(true)
                         || pv_obj.pointer("/spec/csi/readOnly").and_then(Value::as_bool) == Some(true);
                     let request = serde_json::json!({"pod": s(pod, "/metadata/name"), "uid": uid, "claim": claim});
                     let inputs = self.lookup("csi-volume-context", ns, &request.to_string()).await?.ok_or("CSI volume is unavailable for this pod")?;
                     let path = csi.publish(pod, &pv_obj, &inputs, read_only).await.map_err(|e| e.to_string())?;
-                    self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(), path: path.clone(), capacity: capacity.map(|c| c as u64) });
-                    out.insert(name, Prepared::Csi { path, read_only });
+                    let prepared = if block {
+                        Prepared::CsiBlock { path, read_only }
+                    } else {
+                        self.track_claim(
+                            uid,
+                            crate::obs::node::ClaimRef {
+                                namespace: ns.to_string(),
+                                claim: claim.to_string(),
+                                path: path.clone(),
+                                capacity: capacity.map(|c| c as u64),
+                            },
+                        );
+                        Prepared::Csi { path, read_only }
+                    };
+                    out.insert(name, prepared);
                     continue;
                 }
                 let host_path = pv_obj.pointer("/spec/hostPath/path").and_then(Value::as_str);
@@ -495,6 +568,53 @@ fn apply_fs_group(dir: &Path, gid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csi_block_devices_are_container_scoped_and_require_a_block_source() {
+        use serde_json::json;
+
+        let path = PathBuf::from("/kubelet/publish/a/pod-uid");
+        let volumes = HashMap::from([
+            (
+                "disk".into(),
+                Prepared::CsiBlock {
+                    path: path.clone(),
+                    read_only: true,
+                },
+            ),
+            (
+                "files".into(),
+                Prepared::Csi {
+                    path: "/kubelet/mount".into(),
+                    read_only: false,
+                },
+            ),
+        ]);
+        let devices = |container| block_devices(&container, Some(&volumes), &[]);
+        let mapped =
+            devices(json!({"volumeDevices": [{"name": "disk", "devicePath": "/dev/test"}]}))
+                .unwrap();
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].source, path);
+        assert_eq!(mapped[0].target, "/dev/test");
+        assert_eq!(mapped[0].permissions(), "r");
+        assert!(devices(json!({})).unwrap().is_empty());
+        assert!(
+            devices(json!({"volumeDevices": [{"name": "files", "devicePath": "/dev/test"}]}))
+                .is_err()
+        );
+        assert!(
+            devices(json!({"volumeDevices": [{"name": "disk", "devicePath": "/dev/../test"}]}))
+                .is_err()
+        );
+        assert!(
+            devices(json!({"volumeDevices": [
+                {"name": "disk", "devicePath": "/dev/test"},
+                {"name": "disk", "devicePath": "/dev/./test"}
+            ]}))
+            .is_err()
+        );
+    }
 
     #[test]
     fn fs_group_can_read_private_files() {
