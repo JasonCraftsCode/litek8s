@@ -4,84 +4,17 @@
 # The supplied Linux litek8s binary is copied into the two fixture guests.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-profile=${1:?usage: integrations-network-e2e.sh cri|crun LINUX_LITEK8S}
-binary=${2:?Linux litek8s executable is required}
-node_a=${NODE_A:-cria}
-node_b=${NODE_B:-crib}
-a_ip=${A_IP:-192.168.77.31}
-b_ip=${B_IP:-192.168.77.32}
-[[ "$profile" == cri || "$profile" == crun ]]
-dir=/var/lib/litek8s-external-network-fixture
-state="$dir/test-$profile"
-runtime_args="--runtime=cri --pod-network=runtime --policy-provider=none --cri-endpoint=unix:///run/litek8s-external-network-fixture/containerd.sock"
-network_profile=runtime/none
-if [[ "$profile" == crun ]]; then
-  runtime_args="--runtime=crun --pod-network=cni --policy-provider=none --cni-config=$dir/cni/net.d/10-litek8s.conflist --cni-bin-dir=$dir/cni/bin"
-  network_profile=cni/none
-fi
-
-vm() { "$here/vm.sh" "$@"; }
-on_a() { vm ssh "$node_a" "$@"; }
-on_b() { vm ssh "$node_b" "$@"; }
-k() { on_a "sudo kubectl --kubeconfig=$state/kubeconfig $(printf '%q ' "$@")"; }
-remote_a() { on_a "sudo bash -se"; }
-remote_b() { on_b "sudo bash -se"; }
-log() { printf '[integration %s] %s\n' "$profile" "$*"; }
+[[ "${1:-}" == cri || "${1:-}" == crun ]] || {
+  echo "usage: integrations-network-e2e.sh cri|crun LINUX_LITEK8S" >&2
+  exit 2
+}
+# shellcheck source=bench/integrations-network-fixture.sh
+source "$here/integrations-network-fixture.sh"
 
 if [[ "${FIXTURE_USE_RUNNING:-0}" != 1 ]]; then
-  on_b "sudo systemctl stop litek8s-fixture-$profile-agent 2>/dev/null || true"
-  on_a "sudo systemctl stop litek8s-fixture-$profile-server 2>/dev/null || true"
-  for node in "$node_a" "$node_b"; do
-    vm scp "$node" "$binary" "/home/bench/litek8s-fixture-$profile"
-    vm ssh "$node" "sudo install -d -m 0700 $state && sudo install -m 0755 /home/bench/litek8s-fixture-$profile $state/litek8s"
-  done
-  remote_a <<EOF
-cat > /etc/systemd/system/litek8s-fixture-$profile-server.service <<UNIT
-[Service]
-Environment=LITEK8S_HOME=$state/home
-ExecStart=$state/litek8s apiserver --listen=0.0.0.0:6443 --data-dir=$state/api --kubeconfig=$state/kubeconfig --node-name=$node_a --node-ip=$a_ip --cluster-dns=$a_ip:53 --in-cluster-port=0 $runtime_args
-KillMode=process
-Delegate=yes
-Restart=on-failure
-UNIT
-systemctl daemon-reload
-systemctl restart litek8s-fixture-$profile-server
-EOF
-  log 'waiting for the local node'
-  for _ in $(seq 60); do
-    on_a "sudo test -s $state/api/agent-token" && break
-    sleep 1
-  done
-  {
-    printf 'LITEK8S_TOKEN='
-    on_a "sudo cat $state/api/agent-token"
-    printf '\n'
-  } | on_b "sudo sh -c 'umask 077; cat > $state/agent.env'"
-  remote_b <<EOF
-cat > /etc/systemd/system/litek8s-fixture-$profile-agent.service <<UNIT
-[Service]
-Environment=LITEK8S_HOME=$state/home
-EnvironmentFile=$state/agent.env
-ExecStart=$state/litek8s agent --join=https://$a_ip:6443 --node-name=$node_b --node-ip=$b_ip --node-dir=$state/agent $runtime_args
-KillMode=process
-Delegate=yes
-Restart=on-failure
-UNIT
-systemctl daemon-reload
-systemctl restart litek8s-fixture-$profile-agent
-EOF
+  start_fixture
 fi
-
-for _ in $(seq 60); do
-  if k get "node/$node_b" >/dev/null 2>&1; then break; fi
-  sleep 1
-done
-k version
-k wait --for=condition=Ready "node/$node_a" "node/$node_b" --timeout=120s
-for node in "$node_a" "$node_b"; do
-  [[ $(k get node "$node" -o 'jsonpath={.metadata.annotations.litek8s\.dev/pod-network-profile}') == "$network_profile" ]]
-done
-log 'both nodes report the no-policy network profile'
+wait_fixture
 
 namespace=external-network-e2e
 printf 'apiVersion: v1\nkind: Namespace\nmetadata: {name: %s}\n' "$namespace" | k apply -f -

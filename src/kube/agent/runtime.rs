@@ -326,6 +326,16 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn list(&self) -> impl Future<Output = Result<Vec<RuntimeContainer>>> + Send;
     fn exec(&self, id: &str, command: Vec<String>, tty: bool, stdin: bool) -> impl Future<Output = Result<ExecSession>> + Send;
     fn exec_exit_code(&self, exec_id: &str) -> impl Future<Output = Result<Option<i64>>> + Send;
+    /// Run a probe or hook that only needs the command's success status.
+    fn exec_check(&self, id: &str, command: Vec<String>, _timeout: Duration) -> impl Future<Output = bool> + Send {
+        async move {
+            let Ok(mut session) = self.exec(id, command, false, false).await else {
+                return false;
+            };
+            while session.output.next().await.is_some() {}
+            self.exec_exit_code(&session.id).await.ok().flatten() == Some(0)
+        }
+    }
     fn resize_exec(&self, exec_id: &str, width: u16, height: u16) -> impl Future<Output = Result<()>> + Send;
     /// Open a runtime-provided port-forward stream when it has one.
     fn forward(&self, _sandbox: &str, _port: u16) -> impl Future<Output = Result<Option<ExecSession>>> + Send {
@@ -1348,6 +1358,9 @@ impl PodRuntime for NodeRuntime {
     }
     async fn exec_exit_code(&self, exec_id: &str) -> Result<Option<i64>> {
         each!(self, rt => rt.exec_exit_code(exec_id).await)
+    }
+    async fn exec_check(&self, id: &str, command: Vec<String>, timeout: Duration) -> bool {
+        each!(self, rt => rt.exec_check(id, command, timeout).await)
     }
     async fn resize_exec(&self, exec_id: &str, width: u16, height: u16) -> Result<()> {
         each!(self, rt => rt.resize_exec(exec_id, width, height).await)

@@ -1230,6 +1230,24 @@ impl PodRuntime for CriPods {
         Ok(self.inner.streams.exit_code(exec_id))
     }
 
+    async fn exec_check(&self, id: &str, command: Vec<String>, timeout: Duration) -> bool {
+        if !matches!(self.owned_sandbox(id).await, Ok(Some(false))) {
+            return false;
+        }
+        let result: Result<api::ExecSyncResponse> = self
+            .runtime(
+                "ExecSync",
+                api::ExecSyncRequest {
+                    container_id: id.into(),
+                    cmd: command,
+                    timeout: timeout.as_secs().min(i32::MAX as u64) as i64,
+                },
+                timeout.saturating_add(RPC_TIMEOUT),
+            )
+            .await;
+        result.is_ok_and(|response| response.exit_code == 0)
+    }
+
     async fn resize_exec(&self, exec_id: &str, width: u16, height: u16) -> Result<()> {
         self.inner.streams.resize(exec_id, width, height);
         Ok(())
@@ -1592,4 +1610,85 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(tmp);
     }
     Ok(result?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::{BodyExt, StreamBody};
+    use hyper::body::{Frame, Incoming};
+    use hyper::server::conn::http2;
+    use hyper::service::service_fn;
+    use hyper::{HeaderMap, Request, Response};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::convert::Infallible;
+
+    #[tokio::test]
+    async fn cri_exec_check_uses_sync_rpc_and_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("cri.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.unwrap();
+            let service = service_fn(|request: Request<Incoming>| async move {
+                assert_eq!(request.uri().path(), "/runtime.v1.RuntimeService/ExecSync");
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                let exec = api::ExecSyncRequest::decode(&body[5..]).unwrap();
+                assert_eq!(exec.container_id, "container");
+                assert_eq!(exec.timeout, 3);
+                assert_eq!(&exec.cmd[..2], ["sh", "-c"]);
+                let output = api::ExecSyncResponse {
+                    exit_code: if exec.cmd[2] == "true" { 0 } else { 17 },
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                let mut message = vec![0];
+                message.extend_from_slice(&(output.len() as u32).to_be_bytes());
+                message.extend_from_slice(&output);
+                let mut trailers = HeaderMap::new();
+                trailers.insert("grpc-status", "0".parse().unwrap());
+                let frames = [
+                    Ok::<_, Infallible>(Frame::data(Bytes::from(message))),
+                    Ok(Frame::trailers(trailers)),
+                ];
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-type", "application/grpc")
+                        .body(StreamBody::new(stream::iter(frames)))
+                        .unwrap(),
+                )
+            });
+            http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(io), service)
+                .await
+                .unwrap();
+        });
+        let cri = CriPods {
+            inner: Arc::new(Inner {
+                client: GrpcClient::unix(socket),
+                root: dir.path().into(),
+                log_archive: dir.path().into(),
+                node: "node".into(),
+                owner: "test-owner".into(),
+                subnet: Subnet::parse("10.42.0.0/24").unwrap(),
+                node_ip: "127.0.0.1".into(),
+                cgroup_parent: "/litek8s-cri",
+                version: "2.1.6".into(),
+                streams: streaming::Streams::new(([127, 0, 0, 1], 1).into()),
+                known: Default::default(),
+            }),
+        };
+        cri.remember(RuntimeContainer {
+            id: "container".into(),
+            labels: HashMap::from([(LABEL_ROLE.into(), "container".into())]),
+            running: true,
+        });
+
+        let runtime = super::runtime::NodeRuntime::Cri(cri);
+        let command = |last: &str| vec!["sh".into(), "-c".into(), last.into()];
+        let timeout = Duration::from_secs(3);
+        assert!(runtime.exec_check("container", command("true"), timeout).await);
+        assert!(!runtime.exec_check("container", command("exit 17"), timeout).await);
+        server.abort();
+    }
 }

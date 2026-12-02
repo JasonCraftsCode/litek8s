@@ -1056,7 +1056,7 @@ impl<R: PodRuntime> Worker<R> {
         let target = self.hook_target(c, &id);
         let rt = self.agent.runtime().clone();
         tokio::spawn(async move {
-            let ok = tokio::time::timeout(Duration::from_secs(120), probe::run_handler(&*rt, &hook, &target)).await.unwrap_or(false);
+            let ok = probe::run_handler(&*rt, &hook, &target, Duration::from_secs(120)).await;
             if !ok {
                 let _ = rt.stop(&id, Duration::from_secs(2)).await;
             }
@@ -1872,7 +1872,7 @@ impl<R: PodRuntime> Worker<R> {
                 let target = self.hook_target(c, c.id.as_deref()?);
                 let rt = rt.clone();
                 Some(tokio::spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_secs(grace.max(1)), probe::run_handler(&*rt, &hook, &target)).await;
+                    probe::run_handler(&*rt, &hook, &target, Duration::from_secs(grace.max(1))).await;
                 }))
             })
             .collect();

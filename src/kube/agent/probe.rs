@@ -4,7 +4,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -139,7 +138,7 @@ pub(crate) async fn run<R: PodRuntime>(
             wait = (wait * 2).min(period);
         }
         first = false;
-        let ok = tokio::time::timeout(timeout, check(&*rt, &probe, &target)).await.unwrap_or(false);
+        let ok = tokio::time::timeout(timeout, check(&*rt, &probe, &target, timeout)).await.unwrap_or(false);
         let result = ProbeResult { container: target.container.clone(), container_id: target.container_id.clone(), kind, ok };
         if ok {
             fast = false;
@@ -152,18 +151,20 @@ pub(crate) async fn run<R: PodRuntime>(
 
 /// Run a lifecycle hook handler (`postStart`/`preStop`: exec, httpGet,
 /// tcpSocket or sleep); true when it succeeded.
-pub(crate) async fn run_handler<R: PodRuntime>(rt: &R, handler: &Value, target: &ProbeTarget) -> bool {
-    if let Some(seconds) = handler.pointer("/sleep/seconds").and_then(Value::as_u64) {
-        tokio::time::sleep(Duration::from_secs(seconds)).await;
-        return true;
-    }
-    check(rt, handler, target).await
+pub(crate) async fn run_handler<R: PodRuntime>(rt: &R, handler: &Value, target: &ProbeTarget, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, async {
+        if let Some(seconds) = handler.pointer("/sleep/seconds").and_then(Value::as_u64) {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            return true;
+        }
+        check(rt, handler, target, timeout).await
+    }).await.unwrap_or(false)
 }
 
-async fn check<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarget) -> bool {
+async fn check<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarget, timeout: Duration) -> bool {
     if let Some(command) = probe.pointer("/exec/command").and_then(Value::as_array) {
         let command: Vec<String> = command.iter().filter_map(Value::as_str).map(str::to_string).collect();
-        return exec_ok(rt, &target.container_id, command).await;
+        return rt.exec_check(&target.container_id, command, timeout).await;
     }
     if let Some(http) = probe.get("httpGet") {
         let Some(port) = resolve_port(http.get("port"), target) else { return false };
@@ -202,7 +203,7 @@ async fn check<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarget) -> bo
                     command.push("--no-check-certificate".into());
                 }
                 command.push(format!("{scheme}://{}{path}", host_port(host, port)));
-                in_pod_ok(rt, &sandbox, command, remember).await
+                in_pod_ok(rt, &sandbox, command, timeout, remember).await
             }
         };
     }
@@ -216,7 +217,7 @@ async fn check<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarget) -> bo
             Dial::Refused => false,
             // `-e true`: connect, then exit at once with success.
             Dial::InPod(sandbox, remember) => {
-                in_pod_ok(rt, &sandbox, vec!["nc".into(), host.into(), port.to_string(), "-e".into(), "true".into()], remember).await
+                in_pod_ok(rt, &sandbox, vec!["nc".into(), host.into(), port.to_string(), "-e".into(), "true".into()], timeout, remember).await
             }
         };
     }
@@ -275,8 +276,8 @@ async fn dial(host: &str, port: u16, target: &ProbeTarget) -> Dial {
     }
 }
 
-async fn in_pod_ok<R: PodRuntime>(rt: &R, sandbox: &str, command: Vec<String>, remember: Option<String>) -> bool {
-    let ok = exec_ok(rt, sandbox, command).await;
+async fn in_pod_ok<R: PodRuntime>(rt: &R, sandbox: &str, command: Vec<String>, timeout: Duration, remember: Option<String>) -> bool {
+    let ok = rt.exec_check(sandbox, command, timeout).await;
     if let Some(key) = remember.filter(|_| ok) {
         mark_unroutable(&key);
     }
@@ -285,16 +286,6 @@ async fn in_pod_ok<R: PodRuntime>(rt: &R, sandbox: &str, command: Vec<String>, r
 
 fn host_port(host: &str, port: u16) -> String {
     if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
-}
-
-/// Run `command` in container `id`; true when it exits 0.
-async fn exec_ok<R: PodRuntime>(rt: &R, id: &str, command: Vec<String>) -> bool {
-    let Ok(session) = rt.exec(id, command, false, false).await else {
-        return false;
-    };
-    let mut output = session.output;
-    while output.next().await.is_some() {}
-    rt.exec_exit_code(&session.id).await.ok().flatten() == Some(0)
 }
 
 /// A probe-style GET: success is any 2xx/3xx status.
