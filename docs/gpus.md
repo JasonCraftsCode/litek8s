@@ -135,9 +135,11 @@ kind. Drain devices in use before changing their provider.
   those IDs as healthy, and reuses the saved response. Keep the node data
   directory when restarting the agent.
 - **Teardown.** After a Pod terminates or is deleted, the agent confirms
-  its containers are stopped before releasing device IDs. The device plugin
-  protocol has no deallocation RPC. Drain the node before disabling the
-  feature or moving its allocations to another provider.
+  its containers are stopped before releasing device IDs. For graceful Pod
+  deletion, it retries failed cleanup before acknowledging deletion to
+  the API server. The device plugin protocol has no deallocation RPC.
+  Drain the node before disabling the feature or moving its allocations
+  to another provider.
 
 On a disposable Linux node running litek8s or Kubernetes v1.33.13, run
 `bench/device-plugin-e2e.sh <isolated-kubeconfig> <node> <restart-command> [args...]`

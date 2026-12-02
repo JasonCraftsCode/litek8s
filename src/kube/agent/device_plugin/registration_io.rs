@@ -1,6 +1,8 @@
 //! The stock Go device plugin dials a Unix socket by filesystem path. It
-//! also uses that percent-escaped path as its HTTP/2 authority. Normalize
-//! the registrar's host or standard container path before Hyper's URI validation.
+//! also uses that percent-escaped path as its HTTP/2 authority. The client
+//! can see a different mount path from the agent.
+
+use super::registration::SOCKET;
 
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
@@ -19,18 +21,51 @@ const CONTINUATION: u8 = 9;
 const END_HEADERS: u8 = 4;
 const MAX_HEADER_BLOCK: usize = 32 * 1024;
 
+fn socket_authority(mut authority: &[u8]) -> bool {
+    if !authority
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"%2f"))
+    {
+        return false;
+    }
+    let mut path = Vec::with_capacity(authority.len());
+    while !authority.is_empty() {
+        let (byte, rest) = match authority {
+            [b'%', high, low, rest @ ..] => {
+                let mut byte = [0];
+                if hex::decode_to_slice([*high, *low], &mut byte).is_err() {
+                    return false;
+                }
+                (byte[0], rest)
+            }
+            [byte, rest @ ..]
+                if byte.is_ascii_alphanumeric() || b"-_.~!$&'()*+,;=:[]@".contains(byte) =>
+            {
+                (*byte, rest)
+            }
+            _ => return false,
+        };
+        if byte.is_ascii_control() {
+            return false;
+        }
+        path.push(byte);
+        authority = rest;
+    }
+    path.strip_suffix(SOCKET.as_bytes())
+        .is_some_and(|parent| parent.ends_with(b"/"))
+}
+
 // The registration listener checks local peer credentials before using this
-// bridge. The node's TCP listeners still use Hyper directly.
+// bridge. The authority is never used to locate a socket on the agent.
 pub(super) async fn bridge(
     stream: UnixStream,
     server: DuplexStream,
-    authorities: &[String],
     registration_method: &str,
 ) -> Result<()> {
     let (requests, mut responses) = stream.into_split();
     let (mut from_server, to_server) = io::split(server);
     tokio::try_join!(
-        forward_requests(requests, to_server, authorities, registration_method),
+        forward_requests(requests, to_server, registration_method),
         async {
             io::copy(&mut from_server, &mut responses).await?;
             responses.shutdown().await?;
@@ -43,7 +78,6 @@ pub(super) async fn bridge(
 async fn forward_requests(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
-    authorities: &[String],
     registration_method: &str,
 ) -> Result<()> {
     let mut preface = [0; PREFACE.len()];
@@ -88,11 +122,10 @@ async fn forward_requests(
                     .path
                     .as_ref()
                     .is_some_and(|path| path.as_ref() == registration_method.as_bytes())
-                && pseudo.authority.as_ref().is_some_and(|value| {
-                    authorities
-                        .iter()
-                        .any(|authority| value.as_ref() == authority.as_bytes())
-                })
+                && pseudo
+                    .authority
+                    .as_ref()
+                    .is_some_and(|value| socket_authority(value.as_ref()))
             {
                 pseudo.set_authority(BytesStr::try_from(Bytes::from_static(b"localhost"))?);
             }

@@ -28,6 +28,7 @@ use tokio::task::JoinHandle;
 pub(super) const FEATURE: &str = "device-plugins";
 pub(super) const SOCKET_DIR: &str = "/var/lib/kubelet/device-plugins";
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const PRE_START_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCONNECT_GRACE: Duration = Duration::from_secs(300);
 
 pub(super) type Resources = BTreeMap<String, Resource>;
@@ -195,6 +196,7 @@ impl Manager {
             &client,
             "/v1beta1.DevicePlugin/GetDevicePluginOptions",
             api::Empty {},
+            RPC_TIMEOUT,
         )
         .await?;
 
@@ -489,6 +491,7 @@ impl Manager {
                         devices_ids: ids.clone(),
                     }],
                 },
+                RPC_TIMEOUT,
             )
             .await?;
             let [edits] = response
@@ -528,6 +531,7 @@ impl Manager {
                 api::PreStartContainerRequest {
                     devices_ids: assignment.ids.clone(),
                 },
+                PRE_START_TIMEOUT,
             )
             .await?;
             verify_devices(&self.state.lock().unwrap(), kind, &client, &assignment.ids)?;
@@ -540,13 +544,10 @@ async fn rpc<R: Message + Default>(
     client: &GrpcClient,
     path: &str,
     request: impl Message,
+    timeout: Duration,
 ) -> Result<R> {
-    R::decode(
-        client
-            .unary(path, request.encode_to_vec(), RPC_TIMEOUT)
-            .await?,
-    )
-    .context("decode device plugin response")
+    R::decode(client.unary(path, request.encode_to_vec(), timeout).await?)
+        .context("decode device plugin response")
 }
 
 struct Inventory {
@@ -617,13 +618,15 @@ async fn choose_devices(
                     allocation_size: i32::try_from(count)?,
                 }],
             },
+            RPC_TIMEOUT,
         )
         .await?;
-        let [preference] = response
+        let ids = response
             .container_responses
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("expected one preferred allocation response"))?;
-        for id in preference.device_i_ds {
+            .into_iter()
+            .next()
+            .map(|preference| preference.device_i_ds);
+        for id in ids.into_iter().flatten() {
             if reuse.len() == count {
                 break;
             }

@@ -7,7 +7,7 @@ use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::json;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::net::UnixListener;
 use tokio::task::JoinSet;
 
@@ -40,6 +40,7 @@ struct Calls {
     allocations: AtomicUsize,
     starts: AtomicUsize,
     preferences: AtomicUsize,
+    empty_preference: AtomicBool,
 }
 
 struct TestPlugin {
@@ -118,17 +119,21 @@ async fn handle(
         }
         "GetPreferredAllocation" => {
             calls.preferences.fetch_add(1, Ordering::Relaxed);
-            let request = api::PreferredAllocationRequest::decode(bytes).unwrap();
-            let last = request.container_requests[0]
-                .available_device_i_ds
-                .last()
-                .unwrap()
-                .clone();
-            success(api::PreferredAllocationResponse {
-                container_responses: vec![api::ContainerPreferredAllocationResponse {
-                    device_i_ds: vec![last],
-                }],
-            })
+            if calls.empty_preference.load(Ordering::Relaxed) {
+                success(api::PreferredAllocationResponse::default())
+            } else {
+                let request = api::PreferredAllocationRequest::decode(bytes).unwrap();
+                let last = request.container_requests[0]
+                    .available_device_i_ds
+                    .last()
+                    .unwrap()
+                    .clone();
+                success(api::PreferredAllocationResponse {
+                    container_responses: vec![api::ContainerPreferredAllocationResponse {
+                        device_i_ds: vec![last],
+                    }],
+                })
+            }
         }
         "Allocate" => {
             calls.allocations.fetch_add(1, Ordering::Relaxed);
@@ -209,6 +214,7 @@ impl Fixture {
                 resource_name: resource.into(),
                 options: None,
             },
+            RPC_TIMEOUT,
         )
         .await
     }
@@ -290,11 +296,17 @@ async fn device_plugin_accepts_go_unix_socket_authority() -> Result<()> {
     use std::future::poll_fn;
     use tokio::io::AsyncWriteExt;
 
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture.dir = fixture.root.path().join("custom # %");
     let registration = fixture.start().await;
     let _plugin = TestPlugin::start(&fixture.dir, "sample.sock");
     let socket = fixture.dir.join("kubelet.sock");
-    let authority = socket.to_string_lossy().replace('/', "%2F");
+    let authority = socket
+        .to_string_lossy()
+        .replace('%', "%25")
+        .replace(' ', "%20")
+        .replace('#', "%23")
+        .replace('/', "%2F");
     let mut stream = tokio::net::UnixStream::connect(&socket).await?;
     stream
         .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
@@ -311,8 +323,11 @@ async fn device_plugin_accepts_go_unix_socket_authority() -> Result<()> {
             "%2Fvar%2Flib%2Fkubelet%2Fdevice-plugins%2Fkubelet.sock",
             true,
         ),
-        (5, authority.as_str(), true),
-        (7, "%2Ftmp%2Fother%2Fkubelet.sock", false),
+        (5, "%2fcontainer%2fdifferent%2f%2fkubelet.sock", true),
+        (7, "%2Ftmp%2Fother%2Fplugin.sock", false),
+        (9, "%2Ftmp%00%2Fkubelet.sock", false),
+        (11, "%2Ftmp%2x%2Fkubelet.sock", false),
+        (13, authority.as_str(), true),
     ] {
         let id = StreamId::from(id);
         let mut pseudo = Pseudo::request(
@@ -407,6 +422,7 @@ async fn device_plugin_re_registers_after_its_endpoint_is_removed() -> Result<()
                 resource_name: RESOURCE.into(),
                 options: None,
             },
+            RPC_TIMEOUT,
         )
         .await?;
         Ok::<_, anyhow::Error>(replacement)
@@ -549,6 +565,106 @@ async fn device_plugin_environment_reaches_subpath_and_yields_to_explicit_pod_va
             matches!(&mount.source, MountSource::Volume { subpath: Some(path), .. } if path == expected)
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_plugin_falls_back_on_empty_allocation_preference() -> Result<()> {
+    let fixture = Fixture::new();
+    let registration = fixture.start().await;
+    let plugin = TestPlugin::start(&fixture.dir, "sample.sock");
+    plugin.calls.empty_preference.store(true, Ordering::Relaxed);
+    fixture.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&registration, 2, 2).await;
+    let spec = prepare(&registration, "pod", "app", &[]).await?;
+    assert_eq!(spec.env, ["DEVICE_ID=a"]);
+    assert_eq!(plugin.calls.preferences.load(Ordering::Relaxed), 1);
+    assert_eq!(plugin.calls.allocations.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_plugin_retries_teardown_before_acknowledging_pod_deletion() -> Result<()> {
+    use crate::kube::agent::{
+        Agent, AgentConfig, Link,
+        podcert_e2e::FakeRuntime,
+        protocol::{Frame as AgentFrame, Message as AgentMessage},
+        runtime::{LABEL_POD_UID, PodRuntime},
+    };
+
+    let fixture = Fixture::new();
+    let registration = fixture.start().await;
+    let plugin = TestPlugin::start(&fixture.dir, "sample.sock");
+    plugin.health.send_replace(devices(true, false));
+    fixture.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&registration, 2, 1).await;
+    let mut spec = prepare(&registration, "first-pod", "app", &[]).await?;
+    spec.labels.insert(LABEL_POD_UID.into(), "first-pod".into());
+    let agent = Agent::with_overlay(
+        FakeRuntime::default(),
+        AgentConfig {
+            node_name: "n1".into(),
+            root_dir: fixture.root.path().into(),
+            node: json!({"metadata": {"name": "n1"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: Default::default(),
+            enable_csi: false,
+        },
+        None,
+        Some(registration),
+    );
+    let runtime = agent.runtime();
+    let container = runtime.run_container("sandbox", &spec).await?;
+    runtime.removal_blocked.store(true, Ordering::Relaxed);
+    let (tx, mut frames) = tokio::sync::mpsc::channel(8);
+    agent.link.send_replace(Some(Arc::new(Link {
+        tx,
+        pending: Default::default(),
+        next_id: Default::default(),
+    })));
+    agent.upsert(json!({
+        "metadata": {
+            "uid": "first-pod", "namespace": "default", "name": "first",
+            "deletionTimestamp": "2026-01-01T00:00:00Z",
+        },
+        "spec": {
+            "nodeName": "n1",
+            "containers": [{"name": "app", "image": "x", "resources": {"limits": {(RESOURCE): 1}}}],
+        },
+    }));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while runtime.stop_attempts.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("first device teardown attempt")?;
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), frames.recv())
+            .await
+            .is_err()
+    );
+    let registration = agent.device_plugins.as_ref().unwrap();
+    assert!(registration.manager.has_allocations("first-pod"));
+    assert!(
+        prepare(registration, "second-pod", "app", &[])
+            .await
+            .is_err()
+    );
+    runtime.removal_blocked.store(false, Ordering::Relaxed);
+    runtime.remove(&container).await?;
+
+    let frame = tokio::time::timeout(Duration::from_secs(8), frames.recv()).await?;
+    assert!(
+        matches!(frame, Some(AgentFrame::Control(AgentMessage::PodTerminated { uid, .. })) if uid == "first-pod")
+    );
+    assert!(!registration.manager.has_allocations("first-pod"));
+    verify_disabled(fixture.root.path())?;
+    assert_eq!(
+        prepare(registration, "second-pod", "app", &[]).await?.env,
+        ["DEVICE_ID=a"]
+    );
     Ok(())
 }
 

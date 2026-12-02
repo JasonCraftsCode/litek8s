@@ -22,6 +22,7 @@ pub(super) struct FakeRuntime {
     pub(super) containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
     pub(super) removal_blocked: std::sync::atomic::AtomicBool,
+    pub(super) stop_attempts: std::sync::atomic::AtomicUsize,
 }
 
 impl PodRuntime for FakeRuntime {
@@ -63,6 +64,7 @@ impl PodRuntime for FakeRuntime {
         Ok(known.then(|| ContainerInfo { running: true, started_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() }))
     }
     async fn stop(&self, _: &str, _: Duration) -> Result<()> {
+        self.stop_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {

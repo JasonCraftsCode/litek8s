@@ -42,6 +42,7 @@ pub(crate) enum PodMsg {
 }
 
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
+const CLEANUP_RETRY: Duration = Duration::from_secs(5);
 const SA_MOUNT: &str = crate::kube::defaults::SA_MOUNT_PATH;
 
 #[derive(Debug, Clone)]
@@ -245,16 +246,16 @@ pub(crate) async fn run<R: PodRuntime>(
         if adopted && finished {
             // The terminal phase survived an agent restart. Finish cleanup
             // without running the pod again or rewriting its status.
-            w.release_completed_csi().await;
             w.release_completed_devices().await;
+            w.release_completed_csi().await;
         } else if adopted {
             w.step().await;
             w.refresh_certificates().await;
             w.publish_view();
             w.report().await;
             if matches!(w.phase(), "Succeeded" | "Failed") {
-                w.release_completed_csi().await;
                 w.release_completed_devices().await;
+                w.release_completed_csi().await;
             }
         }
         let wake = w.wake_at.take();
@@ -296,21 +297,10 @@ pub(crate) async fn run<R: PodRuntime>(
         }
     }
     w.teardown().await;
-    w.release_completed_devices().await;
     if deleting(&w.pod) {
-        w.notify_stopped().await;
-        let period = Duration::from_secs(5);
-        let mut retry = tokio::time::interval_at(Instant::now() + period, period);
-        while crate::kube::controllers::csi::pod_protected(&w.pod) {
-            tokio::select! {
-                message = rx.recv() => match message {
-                    Some(PodMsg::Update(pod)) => w.pod = pod,
-                    None | Some(PodMsg::Delete) => break,
-                    _ => {}
-                },
-                _ = retry.tick() => w.notify_stopped().await,
-            }
-        }
+        w.finish_deletion(&mut rx).await;
+    } else {
+        w.release_completed_devices().await;
     }
 }
 
@@ -322,10 +312,32 @@ async fn sleep_until(at: Option<Instant>) {
 }
 
 impl<R: PodRuntime> Worker<R> {
-    async fn release_completed_devices(&mut self) {
-        let Some(plugins) = &self.agent.device_plugins else { return };
+    async fn finish_deletion(&mut self, rx: &mut mpsc::UnboundedReceiver<PodMsg>) {
+        let mut retry = tokio::time::interval(CLEANUP_RETRY);
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                message = rx.recv() => match message {
+                    Some(PodMsg::Update(pod)) => self.pod = pod,
+                    None | Some(PodMsg::Delete) => break,
+                    _ => {}
+                },
+                _ = retry.tick() => {
+                    if self.release_completed_devices().await {
+                        self.notify_stopped().await;
+                        if !crate::kube::controllers::csi::pod_protected(&self.pod) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn release_completed_devices(&mut self) -> bool {
+        let Some(plugins) = &self.agent.device_plugins else { return true };
         if !plugins.manager.has_allocations(&self.uid) {
-            return;
+            return true;
         }
         let running = |c: &super::runtime::RuntimeContainer| {
             c.running && c.labels.get(LABEL_POD_UID) == Some(&self.uid)
@@ -344,16 +356,24 @@ impl<R: PodRuntime> Worker<R> {
         }.await;
         if let Err(error) = result {
             eprintln!("node-agent: device plugin cleanup {}: {error:#}", self.uid);
-            self.wake_in(Duration::from_secs(5));
-            return;
+            self.wake_in(CLEANUP_RETRY);
+            return false;
         }
         plugins.manager.prune(|uid| uid != self.uid);
-        if plugins.manager.has_allocations(&self.uid) {
-            self.wake_in(Duration::from_secs(5));
+        let released = !plugins.manager.has_allocations(&self.uid);
+        if !released {
+            self.wake_in(CLEANUP_RETRY);
         }
+        released
     }
 
     async fn notify_stopped(&self) {
+        // A completed pod can also reach this path through CSI cleanup.
+        if self.agent.device_plugins.as_ref()
+            .is_some_and(|plugins| plugins.manager.has_allocations(&self.uid))
+        {
+            return;
+        }
         if let Some(link) = self.agent.link() {
             let csi_released = crate::kube::controllers::csi::pod_protected(&self.pod)
                 && self.agent.csi.as_ref().map_or_else(

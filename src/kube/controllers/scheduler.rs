@@ -29,6 +29,7 @@ pub(crate) fn extended_requests(spec: &Value) -> Vec<(String, i128)> {
             .chain(limits.into_iter().flatten().filter(move |(name, _)| requests.is_none_or(|r| !r.contains_key(*name))))
             .filter(|(name, _)| !matches!(name.as_str(), "cpu" | "memory" | "ephemeral-storage") && !name.starts_with("hugepages-"))
             .map(|(name, value)| (name.as_str(), quantity::milli_of(value).unwrap_or(0)))
+            .filter(|(_, amount)| *amount > 0)
     }
 
     let mut out: Vec<(String, i128)> = Vec::new();
@@ -58,6 +59,13 @@ pub(crate) fn extended_requests(spec: &Value) -> Vec<(String, i128)> {
         }
     }
     out
+}
+
+fn extended_resource_used<'a>(pods: impl Iterator<Item = &'a Value>, resource: &str) -> i128 {
+    pods.flat_map(|p| extended_requests(p.get("spec").unwrap_or(&Value::Null)))
+        .filter(|(name, _)| name == resource)
+        .map(|(_, amount)| amount)
+        .sum()
 }
 
 /// Requested (milli-cpu, memory bytes) of a pod: the sum over containers,
@@ -406,9 +414,13 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             continue;
         }
         // Extended resources (device plugins, fake test resources): what the
-        // node advertises, absent meaning none.
+        // node advertises, absent meaning none. A terminating container can
+        // keep its devices until the agent acknowledges teardown.
         let short = want_ext.iter().find(|(res, want)| {
-            let used: i128 = on_node.iter().flat_map(|p| extended_requests(p.get("spec").unwrap_or(&Value::Null))).filter(|(n, _)| n == res).map(|(_, q)| q).sum();
+            let used = extended_resource_used(
+                pods.iter().filter(|p| s(p, "/spec/nodeName") == node_name && !util::is_terminal(p)),
+                res,
+            );
             used + want > alloc(res).unwrap_or(0)
         });
         if let Some((res, _)) = short {
@@ -484,6 +496,7 @@ fn preempt(api: &ApiState, pod: &Value, nodes: &[Value], pods: &[Value], volume_
     }
     let spec = pod.get("spec").cloned().unwrap_or_else(|| json!({}));
     let (want_cpu, want_mem) = pod_requests(&spec);
+    let want_ext = extended_requests(&spec);
     let mine = priority(pod);
     let mut best: Option<(String, Vec<&Value>)> = None;
     for node in nodes {
@@ -493,14 +506,20 @@ fn preempt(api: &ApiState, pod: &Value, nodes: &[Value], pods: &[Value], volume_
         }
         let alloc = |res: &str| node.pointer("/status/allocatable").and_then(|m| m.get(res)).and_then(quantity::milli_of);
         let mut on_node: Vec<&Value> = pods.iter().filter(|p| s(p, "/spec/nodeName") == node_name && util::is_active(p)).collect();
-        let want_ext = extended_requests(&spec);
+        let draining: Vec<_> = if want_ext.is_empty() {
+            Vec::new()
+        } else {
+            pods.iter().filter(|p| {
+                s(p, "/spec/nodeName") == node_name && util::is_deleting(p) && !util::is_terminal(p)
+            }).collect()
+        };
         let fits = |on: &[&Value]| {
             let (cpu, mem) = on.iter().map(|p| pod_requests(p.get("spec").unwrap_or(&Value::Null))).fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
             alloc("pods").is_none_or(|m| (on.len() as i128 + 1) * 1000 <= m)
                 && alloc("cpu").is_none_or(|c| cpu + want_cpu <= c)
                 && alloc("memory").is_none_or(|m| (mem + want_mem) * 1000 <= m)
                 && want_ext.iter().all(|(res, want)| {
-                    let used: i128 = on.iter().flat_map(|p| extended_requests(p.get("spec").unwrap_or(&Value::Null))).filter(|(n, _)| n == res).map(|(_, q)| q).sum();
+                    let used = extended_resource_used(on.iter().chain(&draining).copied(), res);
                     used + want <= alloc(res).unwrap_or(0)
                 })
         };
@@ -924,6 +943,37 @@ mod tests {
         assert_eq!(evs.len(), 1);
         assert_eq!(s(&evs[0], "/type"), "Warning");
         assert_eq!(node_of(&api, "big"), "");
+    }
+
+    #[test]
+    fn terminating_pods_hold_extended_resources_until_teardown_acknowledgment() {
+        let api = new_api();
+        let mut n = node("a");
+        n["status"]["allocatable"]["example.com/gpu"] = json!("1");
+        add_node(&api, n);
+        add_pod(&api, "holder", json!({"nodeName": "a", "containers": [
+            {"name": "app", "image": "x", "resources": {"limits": {"example.com/gpu": "1"}}},
+        ]}));
+        let holder = api.delete_named("", "pods", "default", "holder").unwrap();
+        assert!(util::is_deleting(&holder));
+        add_pod(&api, "waiting", json!({"priority": 10, "containers": [
+            {"name": "app", "image": "x", "resources": {"limits": {"example.com/gpu": "1"}}},
+        ]}));
+        assert!(matches!(schedule(&api, "default", "waiting").unwrap(), Outcome::Unschedulable));
+        assert!(scheduled_message(&api, "waiting").contains("Insufficient example.com/gpu"));
+        assert!(events(&api, "Preempted").is_empty());
+
+        // A Pod that explicitly requests zero devices can still fit.
+        add_pod(&api, "zero", json!({"containers": [
+            {"name": "app", "image": "x", "resources": {"limits": {"example.com/gpu": "0"}}},
+        ]}));
+        schedule(&api, "default", "zero").unwrap();
+        assert_eq!(node_of(&api, "zero"), "a");
+
+        api.finish_pod_deletion("a", "default", "holder", &util::uid(&holder), false);
+        assert!(get_pod(&api, "holder").is_none());
+        schedule(&api, "default", "waiting").unwrap();
+        assert_eq!(node_of(&api, "waiting"), "a");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use super::registration_io;
-use super::{Manager, RPC_TIMEOUT, SOCKET_DIR, api, cdi};
+use super::{Manager, RPC_TIMEOUT, api, cdi};
 use anyhow::{Context, Result, ensure};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Bytes, Frame, Incoming};
@@ -125,13 +125,6 @@ impl Drop for Registration {
 }
 
 async fn serve(listener: UnixListener, manager: Weak<Manager>, dir: PathBuf) {
-    let authorities = Arc::new([
-        dir.join(SOCKET).to_string_lossy().replace('/', "%2F"),
-        Path::new(SOCKET_DIR)
-            .join(SOCKET)
-            .to_string_lossy()
-            .replace('/', "%2F"),
-    ]);
     let dir = Arc::new(dir);
     let mut connections = JoinSet::new();
     let owner = unsafe { libc::geteuid() };
@@ -144,7 +137,6 @@ async fn serve(listener: UnixListener, manager: Weak<Manager>, dir: PathBuf) {
                     }
                     let manager = manager.clone();
                     let dir = dir.clone();
-                    let authorities = authorities.clone();
                     connections.spawn(async move {
                         let (server, bridge) = tokio::io::duplex(16 * 1024);
                         let service = service_fn(move |request| register(request, manager.clone(), dir.clone()));
@@ -152,7 +144,7 @@ async fn serve(listener: UnixListener, manager: Weak<Manager>, dir: PathBuf) {
                             .serve_connection(TokioIo::new(server), service);
                         let result = tokio::try_join!(
                             async { connection.await.context("serve device plugin registration") },
-                            registration_io::bridge(stream, bridge, &authorities[..], REGISTER),
+                            registration_io::bridge(stream, bridge, REGISTER),
                         );
                         if let Err(error) = result {
                             tracing::debug!(%error, "device plugin registration connection closed");
