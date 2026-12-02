@@ -762,10 +762,10 @@ async fn feed_pods(
             let received = tokio::select! {
                 event = live.recv() => event,
                 _ = async { tokio::time::sleep_until(policy_due.unwrap()).await }, if policy_due.is_some() => {
-                    if let Some(msg) = policy.as_mut().and_then(|p| p.recompute(&api, &node, false)) {
-                        if tx.send(Frame::Control(msg)).await.is_err() {
-                            return;
-                        }
+                    if let Some(msg) = policy.as_mut().and_then(|p| p.recompute(&api, &node, false))
+                        && tx.send(Frame::Control(msg)).await.is_err()
+                    {
+                        return;
                     }
                     continue;
                 }

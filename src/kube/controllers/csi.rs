@@ -362,17 +362,14 @@ pub(crate) fn reconcile_claim(
         return Ok(None);
     };
     let volume = api.get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName"));
-    if volume.as_ref().is_some_and(|pv| driver(pv).is_empty()) {
+    if volume.as_ref().is_some_and(|pv| driver(pv).is_empty())
+        || super::local_volume::local_claim_source(api, &claim, volume.as_ref())
+    {
         return Ok(None);
     }
     let explicitly_csi = volume.is_some();
     let class = class(api, &claim);
     let external = class.as_ref().is_some_and(external_class);
-    // The PV and StorageClass decide ownership. A restored PVC may still
-    // carry a provisioner annotation copied from its old StorageClass.
-    if !explicitly_csi && !external && super::local_volume::is_managed_claim(&claim) {
-        return Ok(None);
-    }
     if !external
         && !explicitly_csi
         && matching_volume(api, &claim, None).is_none()
@@ -608,6 +605,21 @@ mod tests {
         reconcile_claim(&api, "default", "restored")?;
         let claim = api.get_object("", "persistentvolumeclaims", "default", "restored").unwrap();
         assert_eq!(claim["metadata"]["annotations"][PROVISIONER], "test.csi");
+        Ok(())
+    }
+
+    #[test]
+    fn a_named_csi_volume_takes_precedence_over_a_stale_local_annotation() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let (claim, pv) = claim_and_volume(&api, "ReadWriteOnce")?;
+        bind(&api, &claim, pv)?;
+        let mut bound = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+        set_annotation(&mut bound, PROVISIONER, super::super::local_volume::PROVISIONER);
+        api.update_object("", "persistentvolumeclaims", bound)?;
+        super::super::local_volume::reconcile_claim(&api, "default", "data")?;
+        let current = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+        assert_eq!(current["status"]["phase"], "Bound");
+        assert_eq!(current["spec"]["volumeName"], "disk");
         Ok(())
     }
 

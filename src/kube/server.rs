@@ -4108,6 +4108,9 @@ impl ApiState {
                         obj["spec"]["storageClassName"] = json!(name_of(class));
                     }
                 }
+                if old.is_none() {
+                    super::controllers::local_volume::default_claim_protection(self, obj);
+                }
             }
             ("", "PersistentVolume") if old.is_none() => {
                 use super::controllers::local_volume;

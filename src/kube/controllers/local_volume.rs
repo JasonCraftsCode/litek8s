@@ -408,27 +408,32 @@ pub(super) fn binding_completed(claim: &Value) -> bool {
         ) == "yes"
 }
 
-fn local_binding(api: &ApiState, claim: &Value, pv: Option<&Value>) -> bool {
-    binding_completed(claim)
-        && (is_managed_claim(claim)
-            || if api.integrations().enable_csi {
-                // Older objects lack the PV UID annotation. Adopt them only when
-                // their current PV confirms the local binding.
-                pv.is_some_and(|pv| is_local(pv) && reserved_uid_matches(pv, claim))
-            } else {
-                pv.is_none_or(is_local)
-            })
+/// Prefer the persisted binding identity, then the current PV and class.
+pub(super) fn local_claim_source(api: &ApiState, claim: &Value, pv: Option<&Value>) -> bool {
+    if !recorded_volume_uid(claim).is_empty() {
+        return true;
+    }
+    if let Some(pv) = pv {
+        return is_local(pv);
+    }
+    if let Some(class) = super::csi::class(api, claim) {
+        if super::csi::external_class(&class) {
+            return false;
+        }
+        if s(&class, "/provisioner") == PROVISIONER {
+            return true;
+        }
+    }
+    is_managed_claim(claim) || (binding_completed(claim) && !api.integrations().enable_csi)
 }
 
-/// A claim from an older server can be deleted before startup reconciliation.
+/// Protect new local claims and adopt older claims before processing DELETE.
 pub(crate) fn default_claim_protection(api: &ApiState, claim: &mut Value) {
-    if has_finalizer(claim, CLAIM_PROTECTION) || !binding_completed(claim) {
+    if has_finalizer(claim, CLAIM_PROTECTION) {
         return;
     }
-    let pv = (!is_managed_claim(claim))
-        .then(|| api.get_object("", "persistentvolumes", "", s(claim, "/spec/volumeName")))
-        .flatten();
-    if local_binding(api, claim, pv.as_ref()) {
+    let pv = api.get_object("", "persistentvolumes", "", s(claim, "/spec/volumeName"));
+    if local_claim_source(api, claim, pv.as_ref()) {
         add_finalizers(claim, &[CLAIM_PROTECTION]);
     }
 }
@@ -464,7 +469,7 @@ pub(super) fn reconcile_claim(
     };
     let requested = s(&claim, "/spec/volumeName");
     let pv = api.get_object("", "persistentvolumes", "", requested);
-    let local = local_binding(api, &claim, pv.as_ref());
+    let local = local_claim_source(api, &claim, pv.as_ref());
     if util::is_deleting(&claim) {
         if local && !claim_in_use(api, ns, name) {
             protect(
@@ -475,7 +480,7 @@ pub(super) fn reconcile_claim(
                 false,
             )?;
         }
-    } else if local {
+    } else if local && binding_completed(&claim) {
         claim = protect(api, "persistentvolumeclaims", claim, CLAIM_PROTECTION, true)?;
         match pv {
             None => claim_lost(
@@ -679,10 +684,28 @@ mod tests {
     }
 
     #[test]
+    fn local_claim_protection_exists_before_binding_and_releases_an_unused_claim() {
+        let api = open(None);
+        let pending = claim(&api, "", "1Gi");
+        assert!(has_finalizer(&pending, CLAIM_PROTECTION));
+        api.delete_named("", "persistentvolumeclaims", "default", "data")
+            .unwrap();
+        assert!(util::is_deleting(&get_claim(&api)));
+        reconcile_claim(&api, "default", "data").unwrap();
+        assert!(
+            api.get_object("", "persistentvolumeclaims", "default", "data")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn binding_publishes_volume_name_and_claim_protection_together() {
         let api = open(None);
         volume(&api, "original", "Retain");
-        claim(&api, "", "1Gi");
+        let mut legacy = claim(&api, "", "1Gi");
+        legacy["metadata"]["finalizers"] = json!([]);
+        api.update_object("", "persistentvolumeclaims", legacy)
+            .unwrap();
         let mut watch = api.store().subscribe(None).unwrap().live;
 
         reconcile_claim(&api, "default", "data").unwrap();
