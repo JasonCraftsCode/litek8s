@@ -388,12 +388,15 @@ impl CriPods {
 
     fn mount(&self, mount: &MountSpec) -> Result<api::Mount> {
         let host_path = match &mount.source {
-            MountSource::Bind(path) => {
+            MountSource::Bind(path) | MountSource::HostPath { path, subpath: None, .. } => {
                 ensure!(
                     Path::new(path).is_absolute(),
                     "CRI mounts need an absolute host path"
                 );
                 path.clone()
+            }
+            MountSource::HostPath { subpath: Some(_), .. } => {
+                bail!("hostPath persistent volume subPath requires crun");
             }
             MountSource::Volume { name, subpath } => {
                 let path = self.volume_dir(name)?.canonicalize()?;

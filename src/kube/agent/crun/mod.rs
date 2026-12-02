@@ -24,6 +24,7 @@ pub(crate) mod logs;
 pub(crate) mod net;
 pub(crate) mod shim;
 pub(crate) mod spec;
+mod subpath;
 pub(crate) mod sys;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -552,15 +553,22 @@ impl CrunPods {
     }
 
     /// The image config a container runs with.
-    fn resolve_mounts(&self, spec: &ContainerSpec) -> Result<Vec<spec::ResolvedMount>> {
+    fn resolve_mounts(&self, spec: &ContainerSpec, bundle: &Path) -> Result<Vec<spec::ResolvedMount>> {
         let mut out = Vec::new();
-        for m in &spec.mounts {
+        for (index, m) in spec.mounts.iter().enumerate() {
             let (source, kind) = match &m.source {
                 MountSource::Bind(path) => {
                     if std::fs::symlink_metadata(path).is_err() {
                         std::fs::create_dir_all(path).with_context(|| format!("failed to create {path}"))?;
                     }
                     (path.clone(), spec::MountKind::Bind)
+                }
+                MountSource::HostPath { path, subpath, .. } => {
+                    let source = match subpath {
+                        Some(_) => subpath::target(bundle, index).to_string_lossy().into_owned(),
+                        None => path.clone(),
+                    };
+                    (source, spec::MountKind::Bind)
                 }
                 MountSource::Volume { name, subpath } => {
                     let mut dir = self.volume_dir(name);
@@ -626,7 +634,7 @@ impl CrunPods {
             pid,
             etc_files,
             shm: Some(sandbox_dir.join("shm").to_string_lossy().to_string()),
-            mounts: self.resolve_mounts(spec)?,
+            mounts: self.resolve_mounts(spec, dir)?,
             cgroups_path: cgroup.clone(),
         };
         let mut config = spec::config(&params)?;
@@ -981,32 +989,40 @@ impl PodRuntime for CrunPods {
                 return Err(e);
             }
         };
-        write_json(&dir.join("meta.json"), &meta)?;
-        let mut cmd = tokio::process::Command::new(if cfg!(target_os = "linux") { "/proc/self/exe" } else { "litek8s" });
-        cmd.arg0("litek8s")
-            .arg("crun-shim")
-            .args(["--id", &id, "--bundle"])
-            .arg(&dir)
-            .arg("--crun")
-            .arg(&self.inner.crun)
-            .arg("--root")
-            .arg(&self.inner.state_root)
-            .arg("--shim-cgroup")
-            .arg(Self::cgroup_dir("/litek8s/shims"))
-            .arg("--cgroup")
-            .arg(Self::cgroup_dir(&meta.cgroup));
-        if spec.tty {
-            cmd.arg("--tty").arg("--console").arg(Self::console_path(&id[..16]));
-        }
-        if spec.stdin {
-            cmd.arg("--stdin");
-        }
-        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-        let out = cmd.output().await.context("failed to start the container shim")?;
-        if !out.status.success() {
+        let started = async {
+            // Record the container before staging bind mounts so removal can
+            // recover them if the agent stops during startup.
+            write_json(&dir.join("meta.json"), &meta)?;
+            subpath::prepare(&dir, &spec.mounts)?;
+            let mut cmd = tokio::process::Command::new(if cfg!(target_os = "linux") { "/proc/self/exe" } else { "litek8s" });
+            cmd.arg0("litek8s")
+                .arg("crun-shim")
+                .args(["--id", &id, "--bundle"])
+                .arg(&dir)
+                .arg("--crun")
+                .arg(&self.inner.crun)
+                .arg("--root")
+                .arg(&self.inner.state_root)
+                .arg("--shim-cgroup")
+                .arg(Self::cgroup_dir("/litek8s/shims"))
+                .arg("--cgroup")
+                .arg(Self::cgroup_dir(&meta.cgroup));
+            if spec.tty {
+                cmd.arg("--tty").arg("--console").arg(Self::console_path(&id[..16]));
+            }
+            if spec.stdin {
+                cmd.arg("--stdin");
+            }
+            cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+            let out = cmd.output().await.context("failed to start the container shim")?;
+            anyhow::ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
+            Ok(())
+        }.await;
+        if let Err(e) = started {
+            subpath::cleanup(&dir)?;
             sys::unmount(&dir.join("rootfs"));
             let _ = std::fs::remove_dir_all(&dir);
-            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+            return Err(e);
         }
         match std::fs::read_to_string(dir.join("shim.pid")).ok().and_then(|p| p.trim().parse().ok()) {
             Some(pid) => self.watch_exit(id.clone(), pid),
@@ -1077,6 +1093,7 @@ impl PodRuntime for CrunPods {
             // The shim is gone without cleaning up (killed, or a reboot).
             let _ = self.crun(&["delete", "-f", id]).await;
         }
+        subpath::cleanup(&dir)?;
         sys::unmount(&dir.join("rootfs"));
         let _ = std::fs::remove_dir(Self::cgroup_dir(&meta.cgroup));
         // Its logs outlive it, in the node's log archive (crate::obs::logs).

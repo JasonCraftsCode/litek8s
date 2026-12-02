@@ -1426,7 +1426,7 @@ impl<R: PodRuntime> Worker<R> {
                 }
                 None => s(m, "/subPath").to_string(),
             };
-            if from_expr.is_some() && (sub.starts_with('/') || sub.split('/').any(|p| p == "..")) {
+            if sub.starts_with('/') || sub.contains('\0') || sub.split('/').any(|p| p == "..") {
                 return Err(format!("failed to prepare subPath for volumeMount \"{vname}\" of container \"{}\": subPath {sub:?} must be a relative path without \"..\"", c.name));
             }
             let sub = sub.trim_matches('/').to_string();
@@ -1455,7 +1455,14 @@ impl<R: PodRuntime> Worker<R> {
                     let p = if sub.is_empty() { path.clone() } else { format!("{}/{sub}", path.trim_end_matches('/')) };
                     MountSource::Bind(p)
                 }
-                Prepared::Static { path, .. } => {
+                Prepared::Static { path, host_path_type: Some(ty), .. } => {
+                    MountSource::HostPath {
+                        path: path.clone(),
+                        subpath: (!sub.is_empty()).then_some(sub),
+                        create_dir: ty == "DirectoryOrCreate",
+                    }
+                }
+                Prepared::Static { path, host_path_type: None, .. } => {
                     if !sub.is_empty() {
                         return Err("static persistent volume subPath mounts are unsupported".into());
                     }

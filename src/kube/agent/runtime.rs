@@ -22,7 +22,10 @@ use bollard::container::{
 use bollard::errors::Error as BollardError;
 use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
 use bollard::image::CreateImageOptions;
-use bollard::models::{HostConfig, Mount, MountBindOptions, MountTmpfsOptions, MountTypeEnum, MountVolumeOptions, PortBinding};
+use bollard::models::{
+    HostConfig, Mount, MountBindOptions, MountBindOptionsPropagationEnum, MountTmpfsOptions, MountTypeEnum,
+    MountVolumeOptions, PortBinding,
+};
 use bollard::network::CreateNetworkOptions;
 use bollard::system::EventsOptions;
 use bollard::volume::{CreateVolumeOptions, RemoveVolumeOptions};
@@ -81,6 +84,8 @@ pub fn connect_docker() -> Result<Docker> {
 pub enum MountSource {
     /// A directory or file on the node.
     Bind(String),
+    /// The declared path of a bound hostPath PV.
+    HostPath { path: String, subpath: Option<String>, create_dir: bool },
     /// A named runtime volume (emptyDir, persistent volumes).
     Volume { name: String, subpath: Option<String> },
     Tmpfs,
@@ -633,7 +638,7 @@ async fn local_shell(script: &str, stdin: Option<&str>) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn docker_mount(m: &MountSpec) -> Mount {
+fn docker_mount(m: &MountSpec) -> Result<Mount> {
     let mut bind_options = None;
     // A memory-backed emptyDir is world-writable, as the kubelet makes it;
     // Docker would otherwise copy the mode of the image's directory there
@@ -644,6 +649,18 @@ fn docker_mount(m: &MountSpec) -> Mount {
             bind_options = Some(MountBindOptions { create_mountpoint: Some(true), ..Default::default() });
             (MountTypeEnum::BIND, Some(path.clone()), None)
         }
+        MountSource::HostPath { path, subpath, create_dir } => {
+            if subpath.is_some() {
+                bail!("hostPath persistent volume subPath requires crun");
+            }
+            let propagation = match m.propagation {
+                Propagation::Private => None,
+                Propagation::HostToContainer => Some(MountBindOptionsPropagationEnum::RSLAVE),
+                Propagation::Bidirectional => Some(MountBindOptionsPropagationEnum::RSHARED),
+            };
+            bind_options = Some(MountBindOptions { create_mountpoint: Some(*create_dir), propagation, ..Default::default() });
+            (MountTypeEnum::BIND, Some(path.clone()), None)
+        }
         MountSource::Volume { name, subpath } => (
             MountTypeEnum::VOLUME,
             Some(name.clone()),
@@ -651,7 +668,7 @@ fn docker_mount(m: &MountSpec) -> Mount {
         ),
         MountSource::Tmpfs => (MountTypeEnum::TMPFS, None, None),
     };
-    Mount {
+    Ok(Mount {
         target: Some(m.target.clone()),
         source,
         typ: Some(typ),
@@ -660,7 +677,7 @@ fn docker_mount(m: &MountSpec) -> Mount {
         bind_options,
         tmpfs_options,
         ..Default::default()
-    }
+    })
 }
 
 fn not_found(e: &BollardError) -> bool {
@@ -796,6 +813,7 @@ impl PodRuntime for DockerPods {
                 .get_or_insert_with(Vec::new)
                 .push(PortBinding { host_ip: Some(host_ip), host_port: Some(host_port.to_string()) });
         }
+        let mounts = spec.mounts.iter().map(docker_mount).collect::<Result<Vec<_>>>()?;
         let host_config = HostConfig {
             network_mode: Some(if spec.host_network { "host".into() } else { POD_NETWORK.into() }),
             extra_hosts: (!spec.extra_hosts.is_empty()).then(|| spec.extra_hosts.clone()),
@@ -803,7 +821,7 @@ impl PodRuntime for DockerPods {
             dns: (!spec.dns_servers.is_empty()).then(|| spec.dns_servers.clone()),
             dns_search: (!spec.dns_search.is_empty()).then(|| spec.dns_search.clone()),
             dns_options: (!spec.dns_options.is_empty()).then(|| spec.dns_options.clone()),
-            mounts: (!spec.mounts.is_empty()).then(|| spec.mounts.iter().map(docker_mount).collect()),
+            mounts: (!mounts.is_empty()).then_some(mounts),
             ipc_mode: Some("shareable".into()),
             init: Some(true),
             sysctls: (!spec.sysctls.is_empty()).then(|| spec.sysctls.iter().cloned().collect()),
@@ -874,7 +892,7 @@ impl PodRuntime for DockerPods {
             bail!("CDI devices ({}) need the crun runtime", spec.cdi_devices.join(", "));
         }
         let ns = format!("container:{sandbox}");
-        let mut mounts: Vec<Mount> = spec.mounts.iter().map(docker_mount).collect();
+        let mut mounts = spec.mounts.iter().map(docker_mount).collect::<Result<Vec<_>>>()?;
         // The image's VOLUMEs: Docker would make anonymous volumes, named by
         // 64 hex digits, which some apps (vaultwarden) take for "no persistent
         // volume" and refuse to start. Kubernetes runtimes never do that; give
@@ -1397,8 +1415,38 @@ impl PodRuntime for NodeRuntime {
 }
 
 #[cfg(test)]
-mod non_root_tests {
-    use super::non_root_violation;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_binds_bound_hostpath_on_the_daemon() {
+        let mut mount = MountSpec {
+            source: MountSource::HostPath {
+                path: "/daemon-only/bound-path".into(),
+                subpath: None,
+                create_dir: false,
+            },
+            target: "/data".into(),
+            read_only: true,
+            propagation: Propagation::HostToContainer,
+        };
+        let docker = docker_mount(&mount).unwrap();
+        assert_eq!(docker.typ, Some(MountTypeEnum::BIND));
+        assert_eq!(docker.source.as_deref(), Some("/daemon-only/bound-path"));
+        assert_eq!(docker.target.as_deref(), Some("/data"));
+        assert_eq!(docker.read_only, Some(true));
+        assert_eq!(docker.volume_options, None);
+        let options = docker.bind_options.unwrap();
+        assert_eq!(options.create_mountpoint, Some(false));
+        assert_eq!(options.propagation, Some(MountBindOptionsPropagationEnum::RSLAVE));
+
+        mount.source = MountSource::HostPath {
+            path: "/daemon-only/bound-path".into(),
+            subpath: Some("nested".into()),
+            create_dir: false,
+        };
+        assert!(docker_mount(&mount).is_err());
+    }
 
     #[test]
     fn run_as_non_root_needs_a_numeric_non_zero_uid() {

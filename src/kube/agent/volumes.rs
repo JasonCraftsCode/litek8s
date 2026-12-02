@@ -30,7 +30,7 @@ pub(crate) enum Prepared {
     /// A runtime volume; `fresh` when just created (needs `chmod 0777`).
     Named { volume: String, fresh: bool, claim: Option<ClaimMount> },
     HostPath(String),
-    Static { path: String, claim: ClaimMount },
+    Static { path: String, host_path_type: Option<String>, claim: ClaimMount },
     Csi { path: PathBuf, read_only: bool },
 }
 
@@ -87,6 +87,19 @@ fn static_mount_path(path: &str, ty: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{} must refer to a directory or regular file below the host root", path.display()))
+    }
+}
+
+fn static_host_path_type<'a>(pv: &Value, ty: &'a str) -> Option<&'a str> {
+    pv.pointer("/spec/hostPath/path").and_then(Value::as_str).map(|_| ty)
+}
+
+fn prepare_static_mount(runtime: &str, path: &str, host_path_type: Option<&str>) -> Result<(), String> {
+    match runtime {
+        "crun" | "containerd" => static_mount_path(path, host_path_type.unwrap_or("Directory")),
+        // Docker resolves hostPath against the daemon's filesystem.
+        "docker" if host_path_type.is_some() => Ok(()),
+        _ => Err("static local persistent volumes require crun or containerd on the node".into()),
     }
 }
 
@@ -270,8 +283,10 @@ impl<R: PodRuntime> Agent<R> {
             (Prepared::Named { volume, .. }, Backing::LegacyRuntime) => {
                 self.existing_legacy_volume(s(&pv, "/metadata/name"), volume).await.map(|_| ())
             }
-            (Prepared::Static { path, .. }, Backing::Path { path: current, host_path_type }) if path == current => {
-                static_mount_path(current, host_path_type)
+            (Prepared::Static { path, host_path_type, .. }, Backing::Path { path: current, host_path_type: ty })
+                if path == current && host_path_type.as_deref() == static_host_path_type(&pv, ty) =>
+            {
+                prepare_static_mount(self.runtime().scheme(), current, host_path_type.as_deref())
             }
             _ => Err(format!("persistentvolumeclaim {:?} has a different backing", claim.name)),
         }
@@ -343,11 +358,16 @@ impl<R: PodRuntime> Agent<R> {
                     }
                     Backing::UnselectedLocal => unreachable!("local_mount_source rejects unselected backing"),
                     Backing::Path { path, host_path_type } => {
-                        if !matches!(self.runtime().scheme(), "crun" | "containerd") {
-                            return Err("static persistent volumes require crun or containerd on the node".into());
-                        }
-                        static_mount_path(path, host_path_type)?;
-                        (Prepared::Static { path: path.to_string(), claim: binding }, Some(PathBuf::from(path)))
+                        let host_path_type = static_host_path_type(&pv_obj, host_path_type);
+                        let runtime = self.runtime().scheme();
+                        prepare_static_mount(runtime, path, host_path_type)?;
+                        let data = (runtime != "docker").then(|| PathBuf::from(path));
+                        let prepared = Prepared::Static {
+                            path: path.to_string(),
+                            host_path_type: host_path_type.map(str::to_string),
+                            claim: binding,
+                        };
+                        (prepared, data)
                     }
                 };
                 if let Some(path) = data {
@@ -595,6 +615,18 @@ fn apply_fs_group(dir: &Path, gid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_checks_bound_hostpath_on_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("daemon-only");
+        let path = missing.to_str().unwrap();
+        assert!(prepare_static_mount("docker", path, Some("Directory")).is_ok());
+        assert!(prepare_static_mount("docker", path, Some("DirectoryOrCreate")).is_ok());
+        assert!(prepare_static_mount("docker", path, None).is_err());
+        assert!(prepare_static_mount("crun", path, Some("Directory")).is_err());
+        assert!(!missing.exists());
+    }
 
     #[test]
     fn local_mount_requires_the_bound_claim_uid_and_the_declared_node() {

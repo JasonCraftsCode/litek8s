@@ -108,6 +108,9 @@ cleanup() {
                 r "$worker" "set -eu
                     sudo -n test ! -L '$declared'
                     sudo -n test ! -L '$runtime'
+                    sudo -n test ! -L '$declared/mount-here'
+                    sudo -n rm -f -- '$declared/mount-here/contents'
+                    if sudo -n test -d '$declared/mount-here'; then sudo -n rmdir -- '$declared/mount-here'; fi
                     sudo -n rm -f -- '$declared/sentinel' '$runtime/sentinel' '$runtime.labels'
                     for dir in '$declared' '$runtime'; do
                         if sudo -n test -d \"\$dir\"; then sudo -n rmdir -- \"\$dir\"; fi
@@ -149,6 +152,27 @@ spec:
 EOF
 }
 
+hostpath_pod() {
+    k -n "$ns" create -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: legacy-hostpath}
+spec:
+  nodeName: $worker
+  terminationGracePeriodSeconds: 1
+  securityContext: {runAsUser: 12345, runAsGroup: 12346, fsGroup: 12347}
+  volumes: [{name: data, persistentVolumeClaim: {claimName: $external, readOnly: true}}]
+  containers:
+  - name: app
+    image: $image
+    command: [sh, -ec, 'while [ ! -f /tmp/restart ]; do sleep 1; done']
+    volumeMounts:
+    - {name: data, mountPath: /full}
+    - {name: data, mountPath: /data, subPath: mount-here}
+    - {name: data, mountPath: /file, subPath: mount-here/contents}
+EOF
+}
+
 volume() {
     local name=$1 selector=$2 source=${3:-"local: {path: $declared}"}
     k -n "$ns" create -f - <<EOF
@@ -181,6 +205,35 @@ host_digest() { r "$worker" "sudo -n sha256sum -- '$1/sentinel'" | awk 'NR == 1 
 pv_choice() { k get "pv/$1" -o "go-template={{index .metadata.annotations \"$annotation\"}}"; }
 object_uid() { k -n "$ns" get "$1" -o 'jsonpath={.metadata.uid}'; }
 
+check_hostpath() {
+    local observations expected_observations
+    observations=$(k -n "$ns" exec legacy-hostpath -- sh -ec '
+        test ! -e /data/sentinel
+        sha256sum /full/sentinel /data/contents /file
+        stat -c "%u:%g:%a" /data /data/contents /file
+    ')
+    expected_observations=$(printf '%s\n' "$control_hash  /full/sentinel" "$subpath_hash  /data/contents" \
+        "$subpath_hash  /file" '12345:12346:750' '12345:12346:640' '12345:12346:640')
+    expect "$observations" "$expected_observations" "external hostPath contents and ownership"
+}
+
+restart_hostpath_container() {
+    local before current='' deadline
+    before=$(k -n "$ns" get pod legacy-hostpath -o 'jsonpath={.status.containerStatuses[0].containerID}')
+    [[ -n "$before" ]] || fail "missing container ID before restart"
+    k -n "$ns" exec legacy-hostpath -- touch /tmp/restart
+    deadline=$((SECONDS + 75))
+    while ((SECONDS < deadline)); do
+        if current=$(bounded 8 kubectl --kubeconfig "$KUBECONFIG" --request-timeout=5s -n "$ns" get pod legacy-hostpath \
+            -o 'jsonpath={.status.containerStatuses[0].ready}/{.status.containerStatuses[0].containerID}') &&
+            [[ "$current" == true/* && "$current" != "true/$before" && "$current" != true/ ]]; then
+            return 0
+        fi
+        sleep 1
+    done
+    fail "external hostPath container did not restart (last status: $current)"
+}
+
 blocked() {
     local pod=$1 expected=$2 deadline=$((SECONDS + 50)) state=''
     while ((SECONDS < deadline)); do
@@ -208,7 +261,7 @@ echo "Testing $choice upgrade with fixture $ns on $worker"
 k create ns "$ns"
 owns_resources=1
 r "$worker" "sudo -n test ! -e '$runtime' && sudo -n test ! -L '$runtime' &&
-    sudo -n test ! -e '$runtime.labels' && sudo -n test ! -L '$runtime.labels' && sudo -n mkdir -- '$declared'"
+    sudo -n test ! -e '$runtime.labels' && sudo -n test ! -L '$runtime.labels' && sudo -n mkdir -m 0755 -- '$declared'"
 owns_dirs=1
 volume "$pv" "{matchExpressions: [{key: kubernetes.io/hostname, operator: In, values: [$worker]}]}"
 pv_uid=$(object_uid "pv/$pv")
@@ -226,7 +279,8 @@ control=$runtime
 if [[ "$choice" == legacy-runtime ]]; then original=$runtime; control=$declared; fi
 expect "$(host_digest "$original")" "$expected" "starting backing on $worker"
 if [[ "$control" == "$runtime" ]]; then r "$worker" "sudo -n mkdir -- '$runtime'"; fi
-r "$worker" "printf '%s\n' static-upgrade-controlx | sudo -n tee '$control/sentinel' >/dev/null"
+r "$worker" "printf '%s\n' static-upgrade-controlx | sudo -n tee '$control/sentinel' >/dev/null &&
+    sudo -n chmod 0644 '$control/sentinel'"
 control_hash=$(host_digest "$control")
 [[ "$control_hash" =~ ^[a-f0-9]{64}$ && "$control_hash" != "$expected" ]] || fail "invalid control checksum"
 
@@ -243,10 +297,19 @@ if [[ "$choice" == legacy-runtime ]]; then
         "{\"metadata\":{\"annotations\":{\"pv.kubernetes.io/provisioned-by\":\"rancher.io/local-path\"}},\"spec\":{\"claimRef\":{\"uid\":\"$external_claim_uid\"}}}"
     k patch "pv/$external" --subresource=status --type=merge -p '{"status":{"phase":"Bound"}}'
     k -n "$ns" patch "pvc/$external" --subresource=status --type=merge -p '{"status":{"phase":"Bound"}}'
-    pod legacy-hostpath "$external" "$worker" true
+    r "$worker" "set -eu
+        sudo -n mkdir -- '$declared/mount-here'
+        printf '%s\n' external-hostpath-subpath | sudo -n tee '$declared/mount-here/contents' >/dev/null
+        sudo -n chown 12345:12346 '$declared/mount-here' '$declared/mount-here/contents'
+        sudo -n chmod 0750 '$declared/mount-here'
+        sudo -n chmod 0640 '$declared/mount-here/contents'"
+    subpath_hash=$(r "$worker" "sudo -n sha256sum -- '$declared/mount-here/contents'" | awk 'NR == 1 {print $1}')
+    [[ "$subpath_hash" =~ ^[a-f0-9]{64}$ && "$subpath_hash" != "$control_hash" ]] || fail "invalid subPath checksum"
+    hostpath_pod
     ready legacy-hostpath
-    expect "$(pod_digest legacy-hostpath)" "$control_hash" "original external hostPath checksum"
-    k -n "$ns" delete pod legacy-hostpath --timeout=45s
+    external_pod_uid=$(object_uid pod/legacy-hostpath)
+    [[ -n "$external_pod_uid" ]] || fail "missing external hostPath Pod UID"
+    check_hostpath
 fi
 
 owned_cluster || fail "cluster identity changed before upgrade"
@@ -274,18 +337,24 @@ expect "$(object_uid "pvc/$pv")" "$pvc_uid" "upgraded claim UID"
 if [[ "$choice" == legacy-runtime ]]; then
     expect "$(object_uid "pv/$external")" "$external_pv_uid" "upgraded external volume UID"
     expect "$(object_uid "pvc/$external")" "$external_claim_uid" "upgraded external claim UID"
-    pod legacy-hostpath "$external" "$worker" true
     ready legacy-hostpath
-    expect "$(pod_digest legacy-hostpath)" "$control_hash" "mounted external hostPath checksum after upgrade"
+    check_hostpath
+    restart_hostpath_container
+    expect "$(object_uid pod/legacy-hostpath)" "$external_pod_uid" "external hostPath Pod UID after restart"
+    check_hostpath
+    k -n "$ns" exec legacy-hostpath -- sh -ec 'test ! -w /data && test ! -w /file' ||
+        fail "external hostPath subPath ignored PVC readOnly"
+    expect "$(r "$worker" "sudo -n stat -c '%u:%g:%a' '$declared/mount-here' '$declared/mount-here/contents'")" \
+        $'12345:12346:750\n12345:12346:640' "external host directory and file ownership after restart"
     k delete "pv/$external" --wait=false
     k get "pv/$external" -o json | jq -e '
         .metadata.deletionTimestamp and
         .metadata.annotations["pv.kubernetes.io/provisioned-by"] == "rancher.io/local-path" and
         .metadata.finalizers == ["kubernetes.io/pv-protection"]
     ' >/dev/null || fail "external hostPath volume did not retain binding protection"
-    expect "$(pod_digest legacy-hostpath)" "$control_hash" "external hostPath checksum during PV deletion"
+    check_hostpath
     k -n "$ns" delete pod legacy-hostpath --timeout=45s
-    echo "PASS existing external hostPath mount preserved $control_hash and held the bound PV during deletion"
+    echo "PASS existing external hostPath full and subPath mounts survived upgrade and container restart"
 fi
 pod reader "$pv" "$worker" true
 blocked reader "needs an explicit $annotation"
