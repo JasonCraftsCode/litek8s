@@ -1769,6 +1769,7 @@ async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<
             "localProvisioner": state.integrations.local_provisioner,
             "enableCsi": state.integrations.enable_csi,
             "hpaController": state.integrations.hpa_controller,
+            "scheduler": state.integrations.scheduler,
             "enableRolloutPolicy": state.integrations.enable_rollout_policy,
         }))),
         ["version"] if get => Ok(json_response(StatusCode::OK, &discovery::version())),
@@ -2020,7 +2021,7 @@ async fn resource_request(
         (&Method::GET | &Method::POST, Some(name), Some("portforward")) if is_pods(rt) => {
             super::pod_streams::port_forward(state, ns.unwrap_or_default(), name, req).await
         }
-        (&Method::POST, Some(name), Some("binding")) if is_pods(rt) => state.bind(ns.unwrap_or_default(), name, req),
+        (&Method::POST, Some(name), Some("binding")) if is_pods(rt) => state.bind(rt, ns.unwrap_or_default(), name, req).await,
         (&Method::POST, Some(name), Some("token")) if rt.group.is_empty() && rt.plural == "serviceaccounts" => {
             state.token_request(ns.unwrap_or_default(), name, req)
         }
@@ -2083,8 +2084,13 @@ fn versioned_builtin(rt: &ResourceType) -> bool {
     super::certificates::versioned(rt) || super::controllers::hpa::api::versioned(rt)
 }
 
-fn serve_builtin(rt: &ResourceType, object: Value) -> Value {
-    if super::controllers::hpa::api::versioned(rt) {
+fn serve_builtin(rt: &ResourceType, mut object: Value) -> Value {
+    if is_pods(rt) {
+        if let Some(spec) = object.get_mut("spec").and_then(Value::as_object_mut) {
+            defaults::default_scheduler(spec);
+        }
+        object
+    } else if super::controllers::hpa::api::versioned(rt) {
         super::controllers::hpa::api::serve_as(rt, object)
     } else {
         super::certificates::serve_as(rt, object)
@@ -2238,7 +2244,7 @@ impl ApiState {
             None => None,
         };
         let historical = self.etcd.as_ref().zip(exact);
-        if historical.is_none() && !rt.custom && !versioned_builtin(rt) && !req.wants_table() && !req.wants_partial() {
+        if historical.is_none() && !rt.custom && !self.convert_builtin_on_read(rt) && !req.wants_table() && !req.wants_partial() {
             return self.list_stored(rt, ns, req, &labels, &fields, continuation);
         }
         let (items, rv) = if let Some((backend, rv)) = historical {
@@ -2474,23 +2480,63 @@ impl ApiState {
     }
 
     /// `pods/binding`: what an external scheduler posts.
-    fn bind(&self, ns: &str, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
-        let binding = parse_body(req)?;
-        let node = binding.pointer("/target/name").and_then(Value::as_str).unwrap_or_default();
+    async fn bind(self: &Arc<Self>, rt: &ResourceType, ns: &str, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
+        use super::controllers::util::{conditions_of, is_deleting, s, set_condition};
+
+        let binding_type = ResourceType { kind: "Binding".into(), ..rt.clone() };
+        let attrs = admission::Attributes {
+            rt: &binding_type, operation: "CREATE", namespace: ns, name, sub: Some("binding"),
+            old: None, dry_run: req.dry_run(), user: req.user.as_ref(),
+        };
+        let binding = admission::admit(self, &attrs, parse_body(req)?).await?;
+        let binding_name = s(&binding, "/metadata/name");
+        let binding_namespace = s(&binding, "/metadata/namespace");
+        if (!binding_name.is_empty() && binding_name != name) || (!binding_namespace.is_empty() && binding_namespace != ns) {
+            return Err(ApiError::bad_request("binding metadata does not match the requested pod"));
+        }
+        let node = s(&binding, "/target/name");
         if node.is_empty() {
             return Err(ApiError::bad_request("binding target name is required"));
         }
-        let rt = self.builtin("", "pods");
-        let mut pod = self
-            .store
-            .get(&key_for(&rt, Some(ns), name))
-            .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, name))?;
-        if pod.pointer("/spec/nodeName").and_then(Value::as_str).is_some_and(|n| !n.is_empty()) {
-            return Err(ApiError::new(StatusCode::CONFLICT, "Conflict", format!("pod {name} is already assigned to a node")));
+        if !matches!(s(&binding, "/target/kind"), "" | "Node" | "Minion") {
+            return Err(ApiError::bad_request("binding target kind must be Node"));
         }
-        pod["spec"]["nodeName"] = json!(node);
-        self.update_object("", "pods", pod)?;
-        Ok(json_response(StatusCode::CREATED, &json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success", "code": 201})))
+        let uid = s(&binding, "/metadata/uid");
+        let requested_rv = s(&binding, "/metadata/resourceVersion");
+        let key = key_for(rt, Some(ns), name);
+        let conflict = |message: &str| ApiError::new(StatusCode::CONFLICT, "Conflict", format!("pod {name}: {message}"));
+        for _ in 0..8 {
+            let mut pod = self_get(self, &key, rt, name)?;
+            if (!uid.is_empty() && uid != s(&pod, "/metadata/uid"))
+                || (!requested_rv.is_empty() && requested_rv != s(&pod, "/metadata/resourceVersion"))
+            {
+                return Err(conflict("binding precondition failed"));
+            }
+            if is_deleting(&pod) {
+                return Err(conflict("pod is being deleted"));
+            }
+            if !s(&pod, "/spec/nodeName").is_empty() {
+                return Err(conflict("pod is already assigned to a node"));
+            }
+            if pod["spec"]["schedulingGates"].as_array().is_some_and(|gates| !gates.is_empty()) {
+                return Err(conflict("pod has scheduling gates"));
+            }
+            let expected = resource_version(&pod);
+            pod["spec"]["nodeName"] = json!(node);
+            let mut conditions = conditions_of(&pod);
+            set_condition(&mut conditions, "PodScheduled", "True", "", "");
+            patch::merge_patch(&mut pod, &json!({"status": {"conditions": conditions}}));
+            if !req.dry_run() {
+                match self.commit_http_update(rt, key.clone(), pod, expected).await {
+                    Ok(_) => {}
+                    // Recheck the pod and its UID if another writer changed it.
+                    Err(StoreError::Conflict) if requested_rv.is_empty() => continue,
+                    Err(e) => return Err(ApiError::from_store(e, rt, name)),
+                }
+            }
+            return Ok(json_response(StatusCode::CREATED, &json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success", "code": 201})));
+        }
+        Err(ApiError::from_store(StoreError::Conflict, rt, name))
     }
 
     /// Custom resources as the requested version (CRD conversion).
@@ -2510,6 +2556,12 @@ impl ApiState {
             }
         }
         Ok(objects)
+    }
+
+    fn convert_builtin_on_read(&self, rt: &ResourceType) -> bool {
+        // The stock scheduler needs a name even on older stored Pods. Keep
+        // the raw list fast path for the default bundled configuration.
+        versioned_builtin(rt) || (is_pods(rt) && self.integrations.scheduler == crate::integrations::Scheduler::External)
     }
 
     /// The version custom resources are stored as.
@@ -4074,6 +4126,9 @@ impl ApiState {
                     self.admit_pod(rt, &ns, obj)?;
                 } else if let Some(old) = old {
                     super::podsecurity::keep_annotations(obj, old);
+                    if let Some(spec) = obj.get_mut("spec").and_then(Value::as_object_mut) {
+                        defaults::default_scheduler(spec);
+                    }
                 }
             }
             ("", "PersistentVolumeClaim") => {
@@ -4594,7 +4649,7 @@ impl ApiState {
                 initial = kept;
             }
             let encode = |mut event: Value| -> Bytes {
-                if versioned_builtin(&rt) && event["type"] != "ERROR" && event["type"] != "BOOKMARK" {
+                if state.convert_builtin_on_read(&rt) && event["type"] != "ERROR" && event["type"] != "BOOKMARK" {
                     event["object"] = serve_builtin(&rt, event["object"].take());
                 }
                 if event["type"] == "ERROR" {
@@ -5278,6 +5333,21 @@ fn scale_of(obj: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_scheduler_profiles_see_the_default_name_on_legacy_pods() -> anyhow::Result<()> {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let rt = api.builtin("", "pods");
+        assert!(!api.convert_builtin_on_read(&rt));
+        api.integrations.scheduler = crate::integrations::Scheduler::External;
+        assert!(api.convert_builtin_on_read(&rt));
+        for name in [Value::Null, json!(""), json!("alternate")] {
+            let pod = serve_builtin(&rt, json!({"spec": {"schedulerName": name}}));
+            let expected = if name == "alternate" { "alternate" } else { defaults::DEFAULT_SCHEDULER };
+            assert_eq!(pod["spec"]["schedulerName"], expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn stale_namespace_delete_leaves_its_contents_intact() -> anyhow::Result<()> {

@@ -30,6 +30,14 @@ pub enum HpaController {
     Builtin,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Scheduler {
+    #[default]
+    Builtin,
+    External,
+}
+
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServerIntegrations {
@@ -57,6 +65,9 @@ pub struct ServerIntegrations {
     /// Horizontal Pod Autoscaler reconciliation.
     #[arg(long, value_enum, default_value = "disabled")]
     pub hpa_controller: HpaController,
+    /// Owner of the default-scheduler profile.
+    #[arg(long, value_enum, default_value = "builtin")]
+    pub scheduler: Scheduler,
     /// Allow Deployments to opt into rollout policies.
     #[arg(long)]
     pub enable_rollout_policy: bool,
@@ -122,6 +133,8 @@ pub struct DevIntegrations {
     pub local_provisioner: LocalProvisioner,
     #[arg(long, value_enum, default_value = "disabled")]
     pub hpa_controller: HpaController,
+    #[arg(long, value_enum, default_value = "builtin")]
+    pub scheduler: Scheduler,
     #[arg(long)]
     pub enable_rollout_policy: bool,
 }
@@ -140,6 +153,9 @@ impl DevIntegrations {
         if self.hpa_controller == HpaController::Builtin {
             args.push("--hpa-controller=builtin".into());
         }
+        if self.scheduler == Scheduler::External {
+            args.push("--scheduler=external".into());
+        }
         if self.enable_rollout_policy {
             args.push("--enable-rollout-policy".into());
         }
@@ -152,6 +168,7 @@ impl From<DevIntegrations> for ServerIntegrations {
         Self {
             local_provisioner: settings.local_provisioner,
             hpa_controller: settings.hpa_controller,
+            scheduler: settings.scheduler,
             enable_rollout_policy: settings.enable_rollout_policy,
             ..Default::default()
         }

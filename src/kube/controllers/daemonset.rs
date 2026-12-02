@@ -1,4 +1,4 @@
-//! DaemonSet: one pod on every eligible node, bound directly to it.
+//! DaemonSet: one pod targeted at every eligible node.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -11,6 +11,20 @@ use super::util::{self, i, s};
 use crate::kube::server::{ApiError, ApiState};
 
 const REVISION_LABEL: &str = "controller-revision-hash";
+const TARGET_AFFINITY: &str = "requiredDuringSchedulingIgnoredDuringExecution";
+
+fn target_node(pod: &Value) -> &str {
+    let node = s(pod, "/spec/nodeName");
+    if !node.is_empty() {
+        return node;
+    }
+    let field = &pod["spec"]["affinity"]["nodeAffinity"][TARGET_AFFINITY]["nodeSelectorTerms"][0]["matchFields"][0];
+    if field["key"] == "metadata.name" && field["operator"] == "In" {
+        s(field, "/values/0")
+    } else {
+        ""
+    }
+}
 
 /// Tolerations every daemon pod gets, so node conditions do not evict it.
 fn daemon_tolerations(spec: &mut Value) {
@@ -49,17 +63,19 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     let min_ready = i(&ds, "/spec/minReadySeconds").unwrap_or(0);
     let mut probe_spec = template.get("spec").cloned().unwrap_or_else(|| json!({}));
     daemon_tolerations(&mut probe_spec);
+    let explicit_node = s(&probe_spec, "/nodeName");
+    let bind_directly = scheduler::owns(api, &probe_spec) || !explicit_node.is_empty();
 
     let (nodes, _) = api.store().list("", "nodes", None);
+    let nodes = nodes.iter().filter(|node| !util::is_deleting(node) && (explicit_node.is_empty() || util::name(node) == explicit_node));
     let eligible: Vec<String> = nodes
-        .iter()
-        .filter(|n| !util::is_deleting(n) && scheduler::node_fits_constraints(&probe_spec, n, true).is_ok())
+        .clone()
+        .filter(|n| scheduler::node_fits_constraints(&probe_spec, n, true).is_ok())
         .map(util::name)
         .collect();
     // Nodes a running daemon pod may stay on (NoSchedule taints aside).
     let keeps: Vec<String> = nodes
-        .iter()
-        .filter(|n| !util::is_deleting(n) && scheduler::node_keeps_daemon_pod(&probe_spec, n))
+        .filter(|n| scheduler::node_keeps_daemon_pod(&probe_spec, n))
         .map(util::name)
         .collect();
 
@@ -71,7 +87,7 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
             continue;
         }
         if util::is_active(&pod) {
-            by_node.entry(s(&pod, "/spec/nodeName").to_string()).or_default().push(pod);
+            by_node.entry(target_node(&pod).to_string()).or_default().push(pod);
         }
     }
 
@@ -93,7 +109,17 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
             );
             pod["metadata"]["generateName"] = json!(format!("{name}-"));
             daemon_tolerations(&mut pod["spec"]);
-            pod["spec"]["nodeName"] = json!(node);
+            if bind_directly {
+                pod["spec"]["nodeName"] = json!(node);
+            } else {
+                // The controller already checked the template's required node
+                // affinity. Give the scheduler the exact eligible node.
+                crate::kube::patch::merge_patch(&mut pod["spec"], &json!({
+                    "affinity": {"nodeAffinity": {TARGET_AFFINITY: {
+                        "nodeSelectorTerms": [{"matchFields": [{"key": "metadata.name", "operator": "In", "values": [node]}]}]
+                    }}}
+                }));
+            }
             api.create_object("", "pods", Some(ns), pod)?;
         }
     }
@@ -253,6 +279,28 @@ mod tests {
         assert_eq!(st["numberUnavailable"], 0);
         assert_eq!(st["updatedNumberScheduled"], 3);
         assert_eq!(st["numberMisscheduled"], 0);
+    }
+
+    #[test]
+    fn external_daemon_pods_wait_once_per_eligible_node() {
+        let api = api();
+        add_node(&api, "a", json!({"role": "edge"}), json!([]));
+        add_node(&api, "b", json!({"role": "edge"}), json!([]));
+        add_node(&api, "c", json!({"role": "core"}), json!([]));
+        create_ds(&api, json!({"template": {"metadata": {"labels": {"app": "agent"}}, "spec": {
+            "schedulerName": "alternate", "nodeSelector": {"role": "edge"}, "containers": [{"name": "c", "image": "agent:1"}]
+        }}}));
+        reconcile(&api, "default", "agent").unwrap();
+        let before = live_pods(&api);
+        reconcile(&api, "default", "agent").unwrap();
+        assert_eq!(live_pods(&api), before);
+        let mut targets: Vec<_> = before.iter().map(target_node).collect();
+        targets.sort_unstable();
+        assert_eq!(targets, ["a", "b"]);
+        for pod in &before {
+            assert_eq!(s(pod, "/spec/schedulerName"), "alternate");
+            assert!(s(pod, "/spec/nodeName").is_empty());
+        }
     }
 
     #[test]

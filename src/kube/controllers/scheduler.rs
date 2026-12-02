@@ -11,12 +11,25 @@
 use serde_json::{Value, json};
 
 use super::util::{self, s};
-use crate::kube::quantity;
+use crate::integrations::Scheduler;
+use crate::kube::{defaults::DEFAULT_SCHEDULER, quantity};
 use crate::kube::server::{ApiError, ApiState};
 
 pub(crate) enum Outcome {
     Done,
     Unschedulable,
+}
+
+pub(super) fn owns(api: &ApiState, pod_spec: &Value) -> bool {
+    api.integrations().scheduler == Scheduler::Builtin
+        && matches!(s(pod_spec, "/schedulerName"), "" | DEFAULT_SCHEDULER)
+}
+
+pub(super) fn needs_scheduling(api: &ApiState, pod: &Value) -> bool {
+    owns(api, &pod["spec"])
+        && s(pod, "/spec/nodeName").is_empty()
+        && util::is_active(pod)
+        && pod["spec"]["schedulingGates"].as_array().is_none_or(Vec::is_empty)
 }
 
 /// Requests of extended resources (anything but cpu, memory, storage and
@@ -263,7 +276,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let Some(pod) = api.get_object("", "pods", ns, name) else {
         return Ok(Outcome::Done);
     };
-    if !util::needs_scheduling(&pod) {
+    if !needs_scheduling(api, &pod) {
         return Ok(Outcome::Done);
     }
     let spec = pod.get("spec").cloned().unwrap_or_else(|| json!({}));
@@ -822,6 +835,19 @@ mod tests {
         assert!(matches!(schedule(&api, "default", "bound").unwrap(), Outcome::Done));
         assert_eq!(node_of(&api, "bound"), "elsewhere");
         assert!(events(&api, "Scheduled").is_empty());
+    }
+
+    #[test]
+    fn external_scheduler_pods_are_skipped_before_any_scheduling_side_effect() {
+        let api = new_api();
+        add_node(&api, node("a"));
+        add_pod(&api, "alternate", json!({"schedulerName": "alternate", "containers": [{"name": "c", "image": "x"}],
+            "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "missing"}}]}));
+        let before = get_pod(&api, "alternate").unwrap();
+        assert!(matches!(schedule(&api, "default", "alternate").unwrap(), Outcome::Done));
+        assert_eq!(get_pod(&api, "alternate").unwrap(), before);
+        assert!(events(&api, "Scheduled").is_empty());
+        assert!(events(&api, "FailedScheduling").is_empty());
     }
 
     #[test]

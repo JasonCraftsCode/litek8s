@@ -284,6 +284,69 @@ async fn start_with_controllers() -> Result<String> {
     Ok(addr)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pod_bindings_reject_stale_and_competing_writers() -> Result<()> {
+    let addr = start().await?;
+    let pods = "/api/v1/namespaces/default/pods";
+    let pod_path = format!("{pods}/reused");
+    let bind_path = format!("{pod_path}/binding");
+    let pod = json!({"metadata": {"name": "reused"}, "spec": {"schedulerName": "alternate",
+        "containers": [{"name": "c", "image": "busybox"}]}});
+    let (code, original) = post(&addr, pods, pod.clone()).await?;
+    assert_eq!(code, 201, "{original}");
+    let (code, _) = call(&addr, "DELETE", &pod_path, "application/json", "").await?;
+    assert_eq!(code, 200);
+    let (code, replacement) = post(&addr, pods, pod).await?;
+    assert_eq!(code, 201, "{replacement}");
+
+    let binding = |identity: &Value, node: &str| json!({"apiVersion": "v1", "kind": "Binding",
+        "metadata": {"namespace": "default", "name": "reused", "uid": identity["metadata"]["uid"]},
+        "target": {"kind": "Node", "name": node}});
+    let (code, response) = post(&addr, &bind_path, binding(&original, "a")).await?;
+    assert_eq!(code, 409, "{response}");
+    let mut old_version = binding(&replacement, "a");
+    old_version["metadata"]["resourceVersion"] = original["metadata"]["resourceVersion"].clone();
+    let (code, response) = post(&addr, &bind_path, old_version).await?;
+    assert_eq!(code, 409, "{response}");
+    let (code, response) = post(&addr, &format!("{bind_path}?dryRun=All"), binding(&replacement, "a")).await?;
+    assert_eq!(code, 201, "{response}");
+    assert_eq!(get(&addr, &pod_path).await?.1, replacement);
+
+    let (a, b) = tokio::join!(post(&addr, &bind_path, binding(&replacement, "a")), post(&addr, &bind_path, binding(&replacement, "b")));
+    let (a, b) = (a?, b?);
+    assert!(matches!((a.0, b.0), (201, 409) | (409, 201)), "{a:?}, {b:?}");
+    let (_, stored) = get(&addr, &pod_path).await?;
+    assert_eq!(stored["spec"]["nodeName"], if a.0 == 201 { "a" } else { "b" });
+    assert_eq!(stored["spec"]["schedulerName"], "alternate");
+    assert_eq!(stored["metadata"]["generation"], replacement["metadata"]["generation"]);
+    assert!(stored["status"]["conditions"].as_array().unwrap().iter().any(|c| c["type"] == "PodScheduled" && c["status"] == "True"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pod_binding_rejects_terminating_or_gated_pods() -> Result<()> {
+    let addr = start().await?;
+    let pods = "/api/v1/namespaces/default/pods";
+    let container = json!([{"name": "c", "image": "busybox"}]);
+    let (code, response) = post(&addr, pods, json!({"metadata": {"name": "gated"},
+        "spec": {"containers": container, "schedulingGates": [{"name": "example.com/ready"}]}})).await?;
+    assert_eq!(code, 201, "{response}");
+    let (code, response) = post(&addr, pods, json!({"metadata": {"name": "deleting", "finalizers": ["example.com/hold"]},
+        "spec": {"containers": container}})).await?;
+    assert_eq!(code, 201, "{response}");
+    let (code, _) = call(&addr, "DELETE", &format!("{pods}/deleting"), "application/json", "").await?;
+    assert_eq!(code, 200);
+
+    for name in ["gated", "deleting"] {
+        let (code, response) = post(&addr, &format!("{pods}/{name}/binding"), json!({"apiVersion": "v1", "kind": "Binding",
+            "metadata": {"name": name}, "target": {"kind": "Node", "name": "a"}})).await?;
+        assert_eq!(code, 409, "{response}");
+        let (_, pod) = get(&addr, &format!("{pods}/{name}")).await?;
+        assert!(pod["spec"]["nodeName"].as_str().is_none_or(str::is_empty));
+    }
+    Ok(())
+}
+
 async fn eventually<F, Fut>(what: &str, mut check: F) -> Result<Value>
 where
     F: FnMut() -> Fut,

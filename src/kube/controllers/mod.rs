@@ -300,11 +300,13 @@ impl Manager {
             }
             self.enqueue(Kind::Node, "", &key.name);
         }
-        let (pods, _) = store.list("", "pods", None);
-        for pod in &pods {
-            if util::needs_scheduling(pod) {
-                let (ns, name) = util::ns_name(pod);
-                self.enqueue(Kind::Schedule, &ns, &name);
+        if api.integrations().scheduler == crate::integrations::Scheduler::Builtin {
+            let (pods, _) = store.list("", "pods", None);
+            for pod in &pods {
+                if scheduler::needs_scheduling(&api, pod) {
+                    let (ns, name) = util::ns_name(pod);
+                    self.enqueue(Kind::Schedule, &ns, &name);
+                }
             }
         }
         self.start_gc_scan();
@@ -422,7 +424,7 @@ impl Manager {
                 if util::controller_of(obj).is_none() {
                     self.enqueue_adopters(ns);
                 }
-                if event.event != EventType::Deleted && util::needs_scheduling(obj) {
+                if event.event != EventType::Deleted && scheduler::needs_scheduling(&self.api, obj) {
                     self.enqueue(Kind::Schedule, ns, name);
                 }
                 // A pod going away or finishing frees room on its node.

@@ -10,6 +10,7 @@ use super::quantity;
 pub const SA_MOUNT_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 pub const ROOT_CA_CONFIGMAP: &str = "kube-root-ca.crt";
 pub const DEFAULT_STORAGE_CLASS: &str = "local-path";
+pub(crate) const DEFAULT_SCHEDULER: &str = "default-scheduler";
 
 fn obj_entry<'a>(map: &'a mut Value, key: &str) -> &'a mut Map<String, Value> {
     if !map.get(key).is_some_and(Value::is_object) {
@@ -24,6 +25,12 @@ fn set_default(map: &mut Map<String, Value>, key: &str, value: Value) {
     }
 }
 
+pub(crate) fn default_scheduler(spec: &mut Map<String, Value>) {
+    if spec.get("schedulerName").is_none_or(|name| name.is_null() || name == "") {
+        spec.insert("schedulerName".into(), json!(DEFAULT_SCHEDULER));
+    }
+}
+
 /// `serviceAccount` is the pod's ServiceAccount object, if it exists (for
 /// `automountServiceAccountToken: false`). `suffix` names the token volume.
 /// `toleration_seconds` are the default not-ready and unreachable
@@ -32,7 +39,7 @@ pub fn pod_on_create(pod: &mut Value, service_account: Option<&Value>, suffix: &
     let spec = obj_entry(pod, "spec");
     set_default(spec, "restartPolicy", json!("Always"));
     set_default(spec, "dnsPolicy", json!("ClusterFirst"));
-    set_default(spec, "schedulerName", json!("default-scheduler"));
+    default_scheduler(spec);
     set_default(spec, "terminationGracePeriodSeconds", json!(30));
     set_default(spec, "securityContext", json!({}));
     set_default(spec, "enableServiceLinks", json!(true));
@@ -157,7 +164,7 @@ pub fn pod_template(obj: &mut Value, ptr: &str) {
 pub fn job_pod_template(obj: &mut Value, ptr: &str) {
     let Some(spec) = obj.pointer_mut(&format!("{ptr}/spec")).and_then(Value::as_object_mut) else { return };
     set_default(spec, "dnsPolicy", json!("ClusterFirst"));
-    set_default(spec, "schedulerName", json!("default-scheduler"));
+    default_scheduler(spec);
     set_default(spec, "terminationGracePeriodSeconds", json!(30));
     set_default(spec, "securityContext", json!({}));
     for field in ["initContainers", "containers"] {

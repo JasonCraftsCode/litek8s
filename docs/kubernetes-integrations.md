@@ -15,6 +15,7 @@ Each option below selects a specific external dependency or controller.
 | `--enable-csi` | apiserver and each participating agent | off |
 | `--local-provisioner=enabled\|disabled` | apiserver | enabled |
 | `--hpa-controller=disabled\|builtin` | apiserver | disabled |
+| `--scheduler=builtin\|external` | apiserver | builtin |
 | `--enable-rollout-policy` | apiserver | off |
 
 Use the service flags with `litek8s install server|agent`. In cluster
@@ -40,6 +41,61 @@ profiles. Keep the node runtime and networking mode through restarts.
 To change them, drain the node, finish Pod and network teardown, then
 replace its node data directory and rejoin. The API server and all
 joining nodes must agree on the Pod-network and policy profile.
+
+## External scheduler
+
+The bundled scheduler owns `default-scheduler`. A Pod with an omitted or
+empty `spec.schedulerName` uses that profile. To run a named profile beside
+it, set the name on the Pod or on the workload's Pod template and give the
+external scheduler that profile alone. A Pod owned by an unavailable scheduler
+stays Pending until that scheduler returns. Explicit `spec.nodeName` assigns a
+Pod directly. DaemonSets use node affinity to target externally scheduled
+Pods at individual nodes.
+
+Use stock `kube-scheduler` v1.33.13 with a kubeconfig for a dedicated identity.
+The [lab RBAC manifest](../compat/fixtures/external-scheduler-rbac.yaml) shows
+permissions for scheduling and a Lease in a dedicated namespace. Use a
+protected client key or token. Keep `DynamicResourceAllocation` disabled, its
+default in v1.33.13, because litek8s lacks the resource claim API. The lab
+disables the scheduler's HTTPS listener. Configure authentication and
+authorization separately if exposing that listener.
+
+```yaml
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+clientConnection:
+  kubeconfig: /etc/kube-scheduler/kubeconfig
+leaderElection:
+  leaderElect: true
+  resourceLock: leases
+  resourceNamespace: scheduler-lab
+  resourceName: litek8s-scheduler
+profiles:
+- schedulerName: alternate-scheduler
+```
+
+```sh
+kube-scheduler --config=/etc/kube-scheduler/config.yaml \
+  --secure-port=0 --feature-gates=DynamicResourceAllocation=false
+```
+
+To hand off the default profile, first verify the alternate profile. Add
+`--scheduler=external` to `litek8s apiserver` or `litek8s install server` and
+restart with the same data directory. For local dev, set
+`integrations.scheduler: external` in `config.yaml` and restart the dev cluster.
+For HA, set `--scheduler=external` on every API server and finish those restarts
+before adding `default-scheduler` to the external scheduler's `profiles` list.
+Replace the external scheduler process to load the new profile. Check the
+`scheduler` field at `/litek8s/v1/integrations` to confirm each server's mode.
+Existing bindings survive the change. Schedule a new Pod with an omitted
+`schedulerName` to verify the handoff.
+
+For rollback, remove `default-scheduler` from the external configuration and
+restart that scheduler. Then start each litek8s server with
+`--scheduler=builtin`. Pods assigned to the alternate profile continue to
+depend on the external scheduler. Use an external provisioner or pre-bound
+volumes for externally scheduled Pods. The bundled scheduler provisions
+`local-path` claims while placing Pods itself.
 
 ## External etcd
 
@@ -210,6 +266,13 @@ and release-level recovery as application operations.
   while the completed Pod is still present.
 - `bench/spec11-hpa.sh /path/to/isolated-kubeconfig` drives BusyBox
   1.36.1 through scale-up and stabilized scale-down.
+- [External scheduler lab](../bench/external-scheduler-e2e.sh) runs with
+  `bench/external-scheduler-e2e.sh /path/to/litek8s /path/to/kube-scheduler`.
+  It requires kube-scheduler v1.33.13, kubectl, Bash and Python 3. It runs a
+  disposable WAL server and stock scheduler against two simulated Nodes,
+  checks Pending behavior during outage, and verifies conflicts and restart.
+  It needs neither a container runtime nor cluster credentials. Set
+  `KEEP_SCHEDULER_LAB=1` to preserve the private logs and WAL after success.
 - `bench/rollout-policy-e2e.sh /path/to/isolated-kubeconfig` uses Helm
   4.0.0 and NGINX 1.28.0-alpine for upgrade and recovery.
 - `bench/integrations-combined-e2e.sh /path/to/isolated-kubeconfig` uses
