@@ -205,9 +205,10 @@ health checks remain available until Service deletion completes.
 
 For a provider that watches classless Services, set
 `--loadbalancer-owner=external` on every API server. In a dev cluster,
-set `integrations.loadbalancerOwner: external` in `config.yaml` and
+set `integrations.loadBalancerOwner: external` in `config.yaml` and
 restart the cluster. Agents learn the setting on connection. Upgrade all
 servers and agents before using mixed ownership or switching the owner.
+The API server logs a warning if an older agent connects in external mode.
 Check the setting at `/litek8s/v1/integrations`. Existing classless
 Services retain their last published status during the switch until the
 new owner updates it. For migration with overlapping frontends, create a
@@ -227,11 +228,14 @@ from the Service port when automatic NodePorts are disabled.
 For a LoadBalancer with `externalTrafficPolicy: Local`, the API allocates
 `healthCheckNodePort` from the same range as NodePorts even when data
 NodePort allocation is off. An HTTP request to that port on each node
-returns 200 when the node has a ready local endpoint and 503 otherwise.
-The TCP proxy also restricts Local traffic on NodePorts and bundled
-Service ports to ready endpoints on that node. The relay opens a new TCP
-connection to the backend, so the backend sees the relay's source
-address. A bundled status address can point at a node without a local
+returns 200 when the node has a ready local endpoint and its Service
+rules are current. A rule update that has been failing for 60 seconds or
+an empty local endpoint set returns 503. External connections to Local
+NodePorts use ready endpoints on the receiving node. Connections made
+from that node's host network can also reach ready endpoints on other
+nodes. The relay opens a new TCP connection to the backend, so the
+backend sees the relay's source address. A bundled status address can
+point at a node without a local
 endpoint. Use `Cluster` traffic policy for the bundled frontend if Pods
 may run on different nodes. With Local policy and an external frontend,
 configure the provider to probe the health check port on each node.
