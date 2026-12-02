@@ -429,7 +429,11 @@ enum Command {
         listen: std::net::SocketAddr,
         #[arg(long, help = "Directory for the object log; omit to keep objects in memory only")]
         data_dir: Option<PathBuf>,
-        #[arg(long, value_name = "FILE", help = "Kubernetes EncryptionConfiguration for standalone WAL objects; read at startup")]
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "Kubernetes EncryptionConfiguration for WAL or embedded Raft objects; read at startup"
+        )]
         encryption_provider_config: Option<PathBuf>,
         #[arg(long, help = "Write a kubeconfig that points at this server to this path")]
         kubeconfig: Option<PathBuf>,
@@ -768,7 +772,6 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
                 encryption_provider_config.as_deref(),
                 data_dir.as_deref(),
                 integrations.storage_backend,
-                cluster_init || server.is_some(),
             )?;
             integrations.validate(data_dir.as_deref(), cluster_init || server.is_some())?;
             crate::kube::etcd::validate_data_dir(data_dir.as_deref(), &integrations)?;
@@ -915,7 +918,6 @@ pub async fn run() -> Result<()> {
                 encryption_provider_config.as_deref(),
                 data_dir.as_deref(),
                 integrations.storage_backend,
-                cluster_init || server.is_some(),
             )?;
             integrations.validate(data_dir.as_deref(), cluster_init || server.is_some())?;
             if !no_node {

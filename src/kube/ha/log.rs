@@ -1,7 +1,8 @@
 //! The Raft log on disk.
 //!
 //! Entries are appended to segment files (`log-<first index>.seg`, a new one
-//! every [`SEGMENT_BYTES`]), each record `[len: u32][crc32: u32][JSON entry]`.
+//! every [`SEGMENT_BYTES`]), each record `[len: u32][crc32: u32][entry]`.
+//! Entries are JSON, or a versioned envelope for selected mutations.
 //! Nothing is rewritten in place: a conflict truncates the tail, a purge
 //! (after a snapshot) deletes whole segments. An append returns once the
 //! bytes are written; a flusher thread makes them durable (one `fdatasync`
@@ -21,16 +22,19 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
+use anyhow::{Context, ensure};
 use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
-use openraft::{Entry, ErrorSubject, ErrorVerb, LogId, StorageError, StorageIOError, Vote};
+use openraft::{Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, StorageError, StorageIOError, Vote};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::types::TypeConfig;
+use super::types::{Command, TypeConfig};
+use crate::kube::encryption::{self, Encryption};
 
 /// Start a new segment once the current one is this large.
 const SEGMENT_BYTES: u64 = 16 << 20;
 const HEADER: usize = 8;
+const SEALED_ENTRY_V1: &[u8] = b"\xfflitek8s:raft:entry:v1:";
 
 type NodeId = u64;
 
@@ -40,6 +44,50 @@ fn io_err(subject: ErrorSubject<NodeId>, verb: ErrorVerb, e: impl std::error::Er
 
 fn log_err(e: impl std::error::Error + 'static) -> StorageError<NodeId> {
     io_err(ErrorSubject::Logs, ErrorVerb::Write, e)
+}
+
+fn encode_entry(entry: &Entry<TypeConfig>, encryption: Option<&Encryption>) -> anyhow::Result<Vec<u8>> {
+    if let (Some(encryption), EntryPayload::Normal(command)) = (encryption, &entry.payload)
+        && encryption.encrypts(&command.mutation.key)
+    {
+        let mut payload = SEALED_ENTRY_V1.to_vec();
+        serde_json::to_writer(&mut payload, &entry.log_id)?;
+        let record = encryption
+            .seal_in_context(entry.log_id.index, &command.mutation.key, &serde_json::to_vec(command)?, &payload)?
+            .context("selected Raft entry was not encrypted")?;
+        payload.push(b'\n');
+        payload.extend_from_slice(&record);
+        return Ok(payload);
+    }
+    Ok(serde_json::to_vec(entry)?)
+}
+
+fn decode_entry(payload: &[u8], encryption: Option<&Encryption>) -> anyhow::Result<Entry<TypeConfig>> {
+    if payload.first() == Some(&encryption::MARKER) {
+        let versioned = payload
+            .strip_prefix(SEALED_ENTRY_V1)
+            .context("unsupported Raft encryption entry version")?;
+        let end = versioned
+            .iter()
+            .position(|b| *b == b'\n')
+            .context("missing encrypted Raft entry delimiter")?;
+        let log_id: LogId<NodeId> = serde_json::from_slice(&versioned[..end])?;
+        let (key, index, command): (_, _, Command) =
+            Encryption::open_in_context(encryption, &versioned[end + 1..], &payload[..SEALED_ENTRY_V1.len() + end])?;
+        ensure!(
+            key == command.mutation.key && index == log_id.index,
+            "encrypted Raft entry metadata does not match its command"
+        );
+        return Ok(Entry {
+            log_id,
+            payload: EntryPayload::Normal(command),
+        });
+    }
+    let entry: Entry<TypeConfig> = serde_json::from_slice(payload)?;
+    if let (Some(encryption), EntryPayload::Normal(command)) = (encryption, &entry.payload) {
+        encryption.check_plaintext(&command.mutation.key)?;
+    }
+    Ok(entry)
 }
 
 /// CRC-32 (IEEE), for torn or corrupt records.
@@ -161,6 +209,7 @@ enum Job {
     Write { records: Vec<Record>, done: Done },
     Truncate { segment: u64, offset: u64, remove: Vec<PathBuf> },
     Purge { purged: LogId<NodeId>, remove: Vec<PathBuf> },
+    SnapshotSaved(u64),
     Committed(Option<LogId<NodeId>>),
 }
 
@@ -171,12 +220,23 @@ pub struct LogStore {
     /// The Raft this log belongs to, once started: its ticks pause while
     /// a vote is saved (see `save_vote`).
     raft: Arc<std::sync::OnceLock<openraft::Raft<TypeConfig>>>,
+    encryption: Option<Arc<Encryption>>,
+}
+
+#[derive(Clone)]
+pub(super) struct SnapshotNotifier(mpsc::Sender<Job>);
+
+impl SnapshotNotifier {
+    pub(super) fn saved(&self, index: u64) {
+        let _ = self.0.send(Job::SnapshotSaved(index));
+    }
 }
 
 /// A reader sharing the log (replication tasks read concurrently).
 #[derive(Clone)]
 pub struct LogReader {
     inner: Arc<Mutex<Inner>>,
+    encryption: Option<Arc<Encryption>>,
 }
 
 fn segment_path(dir: &Path, first: u64) -> PathBuf {
@@ -186,6 +246,14 @@ fn segment_path(dir: &Path, first: u64) -> PathBuf {
 impl LogStore {
     /// Open (or create) the log in `dir`, dropping a torn tail.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
+        Self::open_with_encryption(dir, None, None)
+    }
+
+    pub(super) fn open_with_encryption(
+        dir: &Path,
+        encryption: Option<Arc<Encryption>>,
+        durable_snapshot: Option<u64>,
+    ) -> anyhow::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let last_purged: Option<LogId<NodeId>> = read_json(&dir.join("purged.json"))?;
         let vote: Option<Vote<NodeId>> = read_json(&dir.join("vote.json"))?;
@@ -200,16 +268,9 @@ impl LogStore {
         firsts.sort_unstable();
         let mut segments = BTreeMap::new();
         let mut index = BTreeMap::new();
-        let mut broken = false;
-        for first in firsts {
+        for (segment_number, &first) in firsts.iter().enumerate() {
             let path = segment_path(dir, first);
-            if broken {
-                // Everything after a corrupt record is unreachable.
-                eprintln!("apiserver: raft log: dropping {} after a corrupt record", path.display());
-                let _ = std::fs::remove_file(&path);
-                continue;
-            }
-            let file = OpenOptions::new().read(true).write(true).open(&path)?;
+            let file = File::open(&path)?;
             let mut data = Vec::new();
             (&file).read_to_end(&mut data)?;
             let mut pos = 0usize;
@@ -220,20 +281,32 @@ impl LogStore {
                 if len == 0 && crc == 0 {
                     break;
                 }
-                let Some(payload) = data.get(pos + HEADER..pos + HEADER + len) else { break };
+                let Some(payload) = data[pos + HEADER..].get(..len) else { break };
                 if crc32(payload) != crc {
                     break;
                 }
-                let Ok(entry) = serde_json::from_slice::<Entry<TypeConfig>>(payload) else { break };
+                // A complete, CRC-checked entry that cannot be decoded is
+                // a startup failure, including when the policy or key is wrong.
+                let entry = decode_entry(payload, encryption.as_deref())
+                    .with_context(|| format!("read Raft log {} at byte {pos}", path.display()))?;
                 index.insert(entry.log_id.index, Loc { segment: first, offset: pos as u64, len: len as u32, log_id: entry.log_id });
                 pos += HEADER + len;
             }
-            let rest_is_zero = data[pos..].iter().all(|b| *b == 0);
-            if !rest_is_zero {
-                eprintln!("apiserver: raft log: cutting {} at byte {pos} of {} (torn or corrupt record)", path.display(), data.len());
+            let file = OpenOptions::new().read(true).write(true).open(&path)?;
+            if !data[pos..].iter().all(|b| *b == 0) {
+                let recoverable = index.last_key_value().map_or(0, |(i, _)| *i).max(durable_snapshot.unwrap_or(0));
+                ensure!(
+                    segment_number + 1 == firsts.len() && committed.is_none_or(|c| c.index <= recoverable),
+                    "Raft log damage at byte {pos} of {} precedes retained or committed entries",
+                    path.display()
+                );
+                eprintln!(
+                    "apiserver: raft log: cutting {} at byte {pos} of {} (torn tail)",
+                    path.display(),
+                    data.len()
+                );
                 zero_tail(&file, pos as u64, data.len() as u64)?;
                 file.sync_all()?;
-                broken = true;
             }
             segments.insert(first, Segment { path, file: Some(Arc::new(file)), len: pos as u64 });
         }
@@ -253,8 +326,19 @@ impl LogStore {
         }));
         let (tx, rx) = mpsc::channel::<Job>();
         let shared = inner.clone();
-        std::thread::Builder::new().name("raft-log-flush".into()).spawn(move || flusher(rx, shared))?;
-        Ok(Self { inner, flusher: tx, raft: Arc::default() })
+        std::thread::Builder::new()
+            .name("raft-log-flush".into())
+            .spawn(move || flusher(rx, shared, durable_snapshot))?;
+        Ok(Self {
+            inner,
+            flusher: tx,
+            raft: Arc::default(),
+            encryption,
+        })
+    }
+
+    pub(super) fn snapshot_notifier(&self) -> SnapshotNotifier {
+        SnapshotNotifier(self.flusher.clone())
     }
 
     /// Where to put the Raft this log is given to, once it is started.
@@ -264,24 +348,50 @@ impl LogStore {
 
     /// Lay out `entries` in the log (in memory) and queue their write.
     fn queue_entries(&self, entries: impl IntoIterator<Item = Entry<TypeConfig>>, done: Done) -> Result<(), StorageError<NodeId>> {
+        // Encode the whole batch before changing the index or active offsets.
+        let entries = entries
+            .into_iter()
+            .map(|entry| -> anyhow::Result<_> {
+                let payload = encode_entry(&entry, self.encryption.as_deref())?;
+                let len = u32::try_from(payload.len()).context("Raft entry is too large")?;
+                Ok((entry.log_id, payload, len))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(|e| log_err(io::Error::other(format!("{e:#}"))))?;
         let mut records = Vec::new();
         {
             let mut inner = self.inner.lock().unwrap();
-            for entry in entries {
-                let payload = serde_json::to_vec(&entry).map_err(log_err)?;
-                let first = inner.active(entry.log_id.index, (HEADER + payload.len()) as u64);
+            for (log_id, payload, len) in entries {
+                let first = inner.active(log_id.index, HEADER as u64 + u64::from(len));
                 let seg = inner.segments.get_mut(&first).unwrap();
                 let mut bytes = Vec::with_capacity(HEADER + payload.len());
-                bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(&len.to_le_bytes());
                 bytes.extend_from_slice(&crc32(&payload).to_le_bytes());
                 bytes.extend_from_slice(&payload);
-                let loc = Loc { segment: first, offset: seg.len, len: payload.len() as u32, log_id: entry.log_id };
+                let loc = Loc {
+                    segment: first,
+                    offset: seg.len,
+                    len,
+                    log_id,
+                };
                 seg.len += bytes.len() as u64;
                 inner.seq += 1;
                 let seq = inner.seq;
-                inner.index.insert(entry.log_id.index, loc);
-                inner.pending.insert(entry.log_id.index, Pending { seq, payload: payload.into() });
-                records.push(Record { segment: first, offset: loc.offset, bytes, index: entry.log_id.index, seq });
+                inner.index.insert(log_id.index, loc);
+                inner.pending.insert(
+                    log_id.index,
+                    Pending {
+                        seq,
+                        payload: payload.into(),
+                    },
+                );
+                records.push(Record {
+                    segment: first,
+                    offset: loc.offset,
+                    bytes,
+                    index: log_id.index,
+                    seq,
+                });
             }
         }
         self.send(Job::Write { records, done })
@@ -349,7 +459,8 @@ fn segment_file(inner: &Arc<Mutex<Inner>>, segment: u64) -> io::Result<Option<Ar
 
 /// Do the disk work in order, syncing every write that queued up together
 /// with one `fdatasync` per file (group commit) before acknowledging them.
-fn flusher(rx: mpsc::Receiver<Job>, inner: Arc<Mutex<Inner>>) {
+fn flusher(rx: mpsc::Receiver<Job>, inner: Arc<Mutex<Inner>>, mut durable_snapshot: Option<u64>) {
+    let mut deferred_purge: Option<(LogId<NodeId>, Vec<PathBuf>)> = None;
     while let Ok(first) = rx.recv() {
         let mut jobs = vec![first];
         while let Ok(more) = rx.try_recv() {
@@ -396,19 +507,34 @@ fn flusher(rx: mpsc::Receiver<Job>, inner: Arc<Mutex<Inner>>) {
                         let _ = std::fs::remove_file(path);
                     }
                 }
-                Job::Purge { purged, remove } => {
-                    let dir = inner.lock().unwrap().dir.clone();
-                    if let Err(e) = write_json_atomic(&dir.join("purged.json"), &purged, true) {
-                        eprintln!("apiserver: raft log: saving the purge point: {e}");
-                    } else {
-                        for path in remove {
-                            let _ = std::fs::remove_file(path);
-                        }
+                Job::Purge { purged, mut remove } => {
+                    if let Some((_, paths)) = deferred_purge.take() {
+                        remove.extend(paths);
                     }
+                    deferred_purge = Some((purged, remove));
+                }
+                Job::SnapshotSaved(index) => {
+                    durable_snapshot = durable_snapshot.map(|saved| saved.max(index));
                 }
                 Job::Committed(committed) => {
                     let dir = inner.lock().unwrap().dir.clone();
                     let _ = write_json_atomic(&dir.join("committed.json"), &committed, false);
+                }
+            }
+            // OpenRaft can queue a purge while the state machine is still
+            // installing the snapshot. Keep the log on disk until its
+            // replacement has been synced and published.
+            if let Some((purged, remove)) = &deferred_purge
+                && durable_snapshot.is_none_or(|saved| saved >= purged.index)
+            {
+                let dir = inner.lock().unwrap().dir.clone();
+                if let Err(e) = write_json_atomic(&dir.join("purged.json"), purged, true) {
+                    eprintln!("apiserver: raft log: saving the purge point: {e}");
+                } else {
+                    for path in remove {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    deferred_purge = None;
                 }
             }
         }
@@ -476,7 +602,7 @@ impl Inner {
     }
 }
 
-fn read_entries(sources: Vec<Source>) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+fn read_entries(sources: Vec<Source>, encryption: Option<&Encryption>) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
     let mut out = Vec::with_capacity(sources.len());
     for source in sources {
         let (bytes, log_id): (std::borrow::Cow<'_, [u8]>, _) = match source {
@@ -489,7 +615,8 @@ fn read_entries(sources: Vec<Source>) -> Result<Vec<Entry<TypeConfig>>, StorageE
                 (std::borrow::Cow::Owned(buf), loc.log_id)
             }
         };
-        let entry = serde_json::from_slice(&bytes).map_err(|e| io_err(ErrorSubject::Log(log_id), ErrorVerb::Read, e))?;
+        let entry = decode_entry(&bytes, encryption)
+            .map_err(|e| io_err(ErrorSubject::Log(log_id), ErrorVerb::Read, io::Error::other(format!("{e:#}"))))?;
         out.push(entry);
     }
     Ok(out)
@@ -503,7 +630,7 @@ impl RaftLogReader<TypeConfig> for LogReader {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(&mut self, range: RB) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
         let (s, e) = bounds(&range);
         let sources = self.inner.lock().unwrap().read_range(s, e);
-        read_entries(sources)
+        read_entries(sources, self.encryption.as_deref())
     }
 }
 
@@ -511,7 +638,7 @@ impl RaftLogReader<TypeConfig> for LogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(&mut self, range: RB) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
         let (s, e) = bounds(&range);
         let sources = self.inner.lock().unwrap().read_range(s, e);
-        read_entries(sources)
+        read_entries(sources, self.encryption.as_deref())
     }
 }
 
@@ -525,7 +652,10 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn get_log_reader(&mut self) -> Self::LogReader {
-        LogReader { inner: self.inner.clone() }
+        LogReader {
+            inner: self.inner.clone(),
+            encryption: self.encryption.clone(),
+        }
     }
 
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
@@ -623,7 +753,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             inner.index.retain(|i, _| *i > log_id.index);
             inner.pending.retain(|i, _| *i > log_id.index);
             // A segment goes once the next one starts at or before the first
-            // entry still needed; the active (last) one always stays.
+            // entry still needed. Retire the active segment too if the snapshot
+            // covers the entire local log (a lagging member installing one).
             let firsts: Vec<u64> = inner.segments.keys().copied().collect();
             let mut remove = Vec::new();
             for pair in firsts.windows(2) {
@@ -633,6 +764,13 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                     }
                 }
             }
+            if inner.index.is_empty()
+                && let Some(&first) = firsts.last()
+                && first <= log_id.index
+                && let Some(seg) = inner.segments.remove(&first)
+            {
+                remove.push(seg.path);
+            }
             Job::Purge { purged: log_id, remove }
         };
         self.send(job)
@@ -641,8 +779,11 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_encryption;
     use super::*;
-    use openraft::{CommittedLeaderId, EntryPayload};
+    use crate::kube::store::{Mutation, MutationKind, ObjectKey};
+    use openraft::CommittedLeaderId;
+    use serde_json::json;
 
     fn entry(term: u64, index: u64) -> Entry<TypeConfig> {
         Entry { log_id: LogId::new(CommittedLeaderId::new(term, 1), index), payload: EntryPayload::Blank }
@@ -680,6 +821,120 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn raft_encryption_reopens_mixed_entries_and_rejects_bad_keys_without_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = test_encryption(&[("old", 1)], true);
+        let rotated = test_encryption(&[("new", 2), ("old", 1)], true);
+        let cmd = |index, resource, marker| Entry {
+            log_id: LogId::new(CommittedLeaderId::new(2, 1), index),
+            payload: EntryPayload::Normal(Command {
+                session: 6,
+                seq: index,
+                acked: 1,
+                mutation: Mutation::new(
+                    MutationKind::Update,
+                    ObjectKey::new("", resource, "default", "fixture"),
+                    Some(json!({"marker": marker})),
+                    Some(11),
+                )
+                .unwrap(),
+            }),
+        };
+        let expected = vec![
+            cmd(1, "secrets", "legacy-visible"),
+            cmd(2, "secrets", "old-confidential"),
+            cmd(3, "secrets", "new-confidential"),
+            cmd(4, "configmaps", "public-visible"),
+        ];
+        for (policy, range) in [(None, 0..1), (Some(old.clone()), 1..2), (Some(rotated.clone()), 2..4)] {
+            let mut log = LogStore::open_with_encryption(dir.path(), policy, None).unwrap();
+            append(&mut log, expected[range].to_vec()).await;
+        }
+        let segment = segment_path(dir.path(), 1);
+        let bytes = std::fs::read(&segment).unwrap();
+        let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
+        for needle in [b"old-confidential".as_slice(), b"new-confidential"] {
+            assert!(!contains(needle));
+        }
+        for needle in [
+            b"legacy-visible".as_slice(),
+            b"public-visible",
+            SEALED_ENTRY_V1,
+            b"\"name\":\"old\"",
+            b"\"name\":\"new\"",
+        ] {
+            assert!(contains(needle));
+        }
+        for (policy, error) in [
+            (None, "requires --encryption-provider-config"),
+            (Some(test_encryption(&[("new", 2)], true)), "missing decryption key"),
+            (Some(test_encryption(&[("old", 3)], true)), "failed authentication"),
+            (
+                Some(test_encryption(&[("new", 2), ("old", 1)], false)),
+                "requires an identity provider",
+            ),
+        ] {
+            let failed = LogStore::open_with_encryption(dir.path(), policy, None).err().expect(error);
+            assert!(format!("{failed:#}").contains(error), "{failed:#}");
+            assert_eq!(std::fs::read(&segment).unwrap(), bytes);
+        }
+        let mut log = LogStore::open_with_encryption(dir.path(), Some(rotated), None).unwrap();
+        let mut reader = log.get_log_reader().await;
+        let got = reader.try_get_log_entries(..).await.unwrap();
+        assert_eq!(serde_json::to_value(got).unwrap(), serde_json::to_value(expected).unwrap());
+
+        let mut encoded = encode_entry(&cmd(5, "secrets", "test"), Some(&old)).unwrap();
+        let end = encoded.iter().position(|b| *b == b'\n').unwrap();
+        let mut id: LogId<NodeId> = serde_json::from_slice(&encoded[SEALED_ENTRY_V1.len()..end]).unwrap();
+        id.leader_id = CommittedLeaderId::new(3, 1);
+        encoded.splice(SEALED_ENTRY_V1.len()..end, serde_json::to_vec(&id).unwrap());
+        assert!(format!("{:#}", decode_entry(&encoded, Some(&old)).unwrap_err()).contains("failed authentication"));
+
+        // A future-version record with a valid CRC is complete. It must not
+        // be silently erased as part of torn-tail repair.
+        drop(reader);
+        drop(log);
+        let end = log_end(&segment);
+        let future = b"\xfflitek8s:raft:entry:v2:future";
+        let file = OpenOptions::new().write(true).open(&segment).unwrap();
+        file.write_all_at(&(future.len() as u32).to_le_bytes(), end).unwrap();
+        file.write_all_at(&crc32(future).to_le_bytes(), end + 4).unwrap();
+        file.write_all_at(future, end + HEADER as u64).unwrap();
+        let before = std::fs::read(&segment).unwrap();
+        let policy = test_encryption(&[("new", 2), ("old", 1)], true);
+        let error = LogStore::open_with_encryption(dir.path(), Some(policy), None).err().unwrap();
+        assert!(format!("{error:#}").contains("unsupported Raft encryption entry version"));
+        assert_eq!(std::fs::read(&segment).unwrap(), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn raft_encryption_defers_disk_purge_until_snapshot_is_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = LogStore::open_with_encryption(dir.path(), None, Some(0)).unwrap();
+        append(&mut log, vec![entry(1, 1)]).await;
+        log.inner.lock().unwrap().segments.get_mut(&1).unwrap().len = SEGMENT_BYTES - 10;
+        append(&mut log, vec![entry(1, 2)]).await;
+        let purged = LogId::new(CommittedLeaderId::new(1, 1), 1);
+        log.purge(purged).await.unwrap();
+        settle(&log);
+        let path = dir.path().join("purged.json");
+        assert!(!path.exists());
+        assert!(segment_path(dir.path(), 1).exists());
+        log.snapshot_notifier().saved(1);
+        settle(&log);
+        assert_eq!(read_json::<LogId<NodeId>>(&path).unwrap(), Some(purged));
+        assert!(!segment_path(dir.path(), 1).exists());
+
+        // Installation on a lagging member can cover its last segment too.
+        log.purge(LogId::new(CommittedLeaderId::new(1, 1), 2)).await.unwrap();
+        settle(&log);
+        assert!(segment_path(dir.path(), 2).exists());
+        log.snapshot_notifier().saved(2);
+        settle(&log);
+        assert!(!segment_path(dir.path(), 2).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn append_truncate_purge_and_reopen() {
         let dir = tempfile::tempdir().unwrap();
         {
@@ -713,7 +968,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         log.queue_entries((1..=5).map(|i| entry(1, i)), Done::Test(tx)).unwrap();
         // Before or after the flusher got to them, they read the same.
-        let mut reader = LogReader { inner: log.inner.clone() };
+        let mut reader = LogReader {
+            inner: log.inner.clone(),
+            encryption: log.encryption.clone(),
+        };
         assert_eq!(reader.try_get_log_entries(..).await.unwrap().len(), 5);
         rx.recv().unwrap().unwrap();
         assert!(log.inner.lock().unwrap().pending.is_empty());
