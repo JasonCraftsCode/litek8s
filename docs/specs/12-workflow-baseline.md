@@ -45,7 +45,7 @@ The upstream harness verifies the add-on manifests by SHA-256. Its smoke test co
 
 ## Reproduce paired performance checks
 
-Measure equivalent release builds on the same quiet Linux guest. Build the base and candidate with the same toolchain and flags. For base against base, use the same Kubernetes revision on both sides. The API driver can be run from the base checkout using its absolute path in a separate fixture checkout.
+Measure equivalent litek8s release builds on the same quiet Linux guest. Build the base and candidate with the same toolchain and flags. To measure repeatability, run the same litek8s revision on both sides. Run the API driver by its absolute path from the checkout containing the candidate revision.
 
 ```sh
 export PERF_WORK=/absolute/path/to/api-results
@@ -80,13 +80,15 @@ The bundled L0–L3 corpus passed all 85 cases. The post-review bundled fixture 
 
 Upstream Kubernetes earned **100/100**, passing all 23 scored cases on fixture revision `a4af5eef85434059bedb2acfbd148fb28390fb22`, and passed all 85 L0–L3 compatibility cases. The API server and kubectl both reported release commit `c029d48d28322ad0369aabdcf8b656fd3195cd30`. The CPU and memory HPAs each scaled out under load and back in when it stopped. The PVC checksum survived both a changed worker kubelet PID and a replacement API server container.
 
+After the fixture ownership changes, the bundled run at `431b066` and the upstream run at `d986d3c` reproduced their scores. Both passed the two affected L1 Pod admission cases. Each harness refused both restart actions when its kubeconfig selected the other live cluster. Both clusters were torn down after verification.
+
 The original `invalid_job_restart` compatibility case reproduced a message mismatch against upstream. Both servers reject the invalid setting and identify the allowed policies. The revised case checks that behavior and the field path. [Pinned Job validation](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/apis/batch/validation/validation.go#L278-L285)
 
 - `workflow_hpa_cpu` and `workflow_hpa_memory` reported that the bundled profile has the built-in HPA controller disabled.
 - `workflow_topology` bound the fourth Pod even though its requested skew allowed only one matching Pod per domain.
 - `workflow_affinity` bound Pods that should have stayed pending under required affinity and anti-affinity rules with a peer-namespace selector.
 
-All 825 tests passed on the base and fixture candidate using Rust 1.99.0 and `cargo-nextest` 0.9.140 on arm64 macOS. Six tests were skipped. One run marked the service account token binding test as leaky. It passed three isolated reruns without that annotation. The compatibility runner completed repeated immediate exits and terminated descendant processes on success, failure, timeout, and interruption in isolated checks. Helm lint, Bash syntax, ShellCheck, Python compilation, and Git whitespace checks passed.
+All 825 tests passed on the base and fixture candidate using Rust 1.99.0 and `cargo-nextest` 0.9.140 on arm64 macOS. Six tests were skipped. Separate runs marked the service account token binding test and the NetworkPolicy selector test as leaky. Both passed isolated reruns without that annotation. The compatibility runner completed repeated immediate exits and terminated descendant processes on success, failure, timeout, and interruption in isolated checks. Helm lint, Bash syntax, ShellCheck, Python compilation, and Git whitespace checks passed.
 
 ### Linux performance
 
@@ -112,4 +114,6 @@ API measurements used a separate 8-vCPU Linux guest and three pairs with `PERF_S
 
 The three API comparisons against fixture revision `a78e71f1` passed the same gate. Median GET throughput moved from 295,619 to 299,354 ops/s and p99 from 0.184 to 0.183 ms. Median write-to-watch p99 moved from 0.173 to 0.162 ms. The load-average warnings include recent compilation and benchmark runs on the measurement guest. Samples are an initial repeatability estimate.
 
-The local evidence under `target/spec12/` includes `bundled-upstream-comparison/` and `upstream-coverage/` with case logs, `upstream-up.log`, `upstream-package-versions.txt`, `upstream-components.json`, both L0–L3 compatibility matrices, the nextest logs, both footprint reports and raw trials under `footprint/results/`, and `api-pairs.tar.gz`. The paired reports reproduced the original summaries and rejected omission of a required scenario after review.
+Three fresh pairs against `431b066c872c6a78df2fdcae339635f430046a9a` passed with sample validation enabled. Median GET throughput moved from 291,549 to 297,435 ops/s and median write-to-watch p99 from 0.168 to 0.149 ms. The raw trials and report are in `api-ownership-pairs.tar.gz`.
+
+The local evidence under `target/spec12/` includes `bundled-ownership-coverage/` and `reference-ownership-coverage/` with workflow results and logs, `ownership-context-guard.log` with the restart rejection results, and both L0–L3 compatibility matrices. The reference package and component versions are in `upstream-package-versions.txt` and `upstream-components.json`. The nextest logs, footprint reports, raw trials under `footprint/results/`, and both API comparison archives are in the same evidence directory.
