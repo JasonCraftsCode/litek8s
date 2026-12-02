@@ -172,6 +172,23 @@ impl Set {
         self.children.remove(pe);
     }
 
+    /// Drop one leaf path and any parents that then have nothing under them.
+    pub fn drop_path(&mut self, path: &[Pe]) {
+        match path {
+            [] => {}
+            [last] => {
+                self.remove_subtree(last);
+            }
+            [first, rest @ ..] => {
+                let Some(child) = self.children.get_mut(first) else { return };
+                child.drop_path(rest);
+                if child.is_empty() {
+                    self.children.remove(first);
+                }
+            }
+        }
+    }
+
     /// The `fieldsV1` encoding.
     pub fn to_fields_v1(&self) -> Value {
         let mut m = Map::new();
@@ -869,6 +886,34 @@ pub struct Request<'a> {
     pub api_version: &'a str,
     pub scope: Scope<'a>,
     pub now: &'a str,
+}
+
+/// A Scale writer that owns the current version's replica path also owns
+/// that logical field in every other version. Take each manager's own
+/// replica path, not the path of the version being written.
+pub fn release_versioned_paths(
+    entries: &mut Vec<Entry>,
+    mappings: &std::collections::HashMap<String, Vec<String>>,
+    current_version: &str,
+    manager: &str,
+) {
+    let Some(current) = mappings.get(current_version) else { return };
+    let current_path: Vec<Pe> = current.iter().map(|field| Pe::Field(field.clone())).collect();
+    let claimed = entries.iter().any(|entry| {
+        entry.manager == manager && entry.subresource == "scale" && entry.set.has(&current_path)
+    });
+    if !claimed {
+        return;
+    }
+    for entry in entries.iter_mut() {
+        if entry.manager == manager && entry.subresource == "scale" && entry.api_version == current_version {
+            continue;
+        }
+        let Some(path) = mappings.get(&entry.api_version) else { continue };
+        let path: Vec<Pe> = path.iter().map(|field| Pe::Field(field.clone())).collect();
+        entry.set.drop_path(&path);
+    }
+    entries.retain(|entry| !entry.set.is_empty());
 }
 
 /// managedFields after an update (create, update, patch) from `old` to

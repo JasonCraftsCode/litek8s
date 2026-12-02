@@ -585,7 +585,17 @@ impl Backend {
         if mutation.kind != MutationKind::Delete {
             ops.push(put(&self.keys.receipt, nonce.clone(), 0));
         }
-        let committed = match self.client.txn(vec![fence, precondition], ops).await {
+        let mut compares = vec![fence, precondition];
+        if let Some(guard) = &mutation.guard {
+            let guarded = store.get(&guard.key).ok_or(StoreError::Conflict)?;
+            let rv = super::store::resource_version(&guarded).ok_or(StoreError::Conflict)?;
+            if rv != guard.rv {
+                return Err(StoreError::Conflict);
+            }
+            let revision = self.etcd_rv(guard.rv).map_err(|_| StoreError::Conflict)?;
+            compares.push(modification(&self.keys.object(&guard.key), revision));
+        }
+        let committed = match self.client.txn(compares, ops).await {
             Ok(result) => {
                 let revision = self.revision(result.header).map_err(unavailable)?;
                 if !result.succeeded {

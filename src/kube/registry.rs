@@ -221,12 +221,15 @@ impl Registry {
             .cloned()
     }
 
-    /// Namespaced local resources with a discoverable Scale endpoint, in
-    /// discovery order. The HPA resolves a GroupKind to these REST mappings.
+    /// Namespaced local resources with a discoverable Scale endpoint.
+    /// Stable versions come before beta and alpha, as discovery's preferred
+    /// version does, so an HPA does not bind a listed-first v1beta1.
     pub(crate) fn scale_resources(&self, group: &str, kind: &str) -> Vec<ResourceType> {
-        self.types.read().unwrap().iter().filter(|rt| {
+        let mut found: Vec<_> = self.types.read().unwrap().iter().filter(|rt| {
             rt.group == group && rt.kind == kind && rt.namespaced && rt.has_scale && !rt.aggregated
-        }).cloned().collect()
+        }).cloned().collect();
+        found.sort_by(|a, b| cmp_kube_aware(&b.version, &a.version));
+        found
     }
 
     /// API groups in registration order, each with its versions (the first
@@ -298,6 +301,7 @@ impl Registry {
 }
 
 /// CRD Scale paths use dot-separated object fields.
+#[derive(Clone)]
 pub(super) struct ScalePaths {
     pub spec: Vec<String>,
     pub status: Vec<String>,
@@ -331,6 +335,67 @@ impl ScalePaths {
     }
 }
 
+/// A new or changed Scale declaration must parse. One already stored may
+/// stay; registration then serves that version without a Scale endpoint.
+pub(super) fn validate_scale_declarations(crd: &Value, previous: Option<&Value>) -> Result<()> {
+    let versions = crd.pointer("/spec/versions").and_then(Value::as_array).context("CRD spec.versions is required")?;
+    for version in versions {
+        if version.pointer("/subresources/scale").filter(|scale| !scale.is_null()).is_none() {
+            continue;
+        }
+        let name = version.get("name").and_then(Value::as_str).unwrap_or("");
+        let unchanged = previous
+            .and_then(|stored| stored.pointer("/spec/versions"))
+            .and_then(Value::as_array)
+            .and_then(|versions| versions.iter().find(|v| v.get("name").and_then(Value::as_str) == Some(name)))
+            .is_some_and(|prior| prior.pointer("/subresources/scale") == version.pointer("/subresources/scale"));
+        if !unchanged {
+            ScalePaths::of_version(version)?;
+        }
+    }
+    Ok(())
+}
+
+/// Preferred discovery order: kube-like GA, then beta, then alpha, higher
+/// numbers first. Anything else sorts after those, lexicographically.
+pub(crate) fn cmp_kube_aware(a: &str, b: &str) -> std::cmp::Ordering {
+    if a == b {
+        return std::cmp::Ordering::Equal;
+    }
+    match (kube_version(a), kube_version(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => a.cmp(b),
+    }
+}
+
+/// `(major, qualifier, minor)` with qualifier GA=2, beta=1, alpha=0.
+fn kube_version(version: &str) -> Option<(u64, u8, u64)> {
+    let rest = version.strip_prefix('v')?;
+    let (major, rest) = leading_number(rest)?;
+    if rest.is_empty() {
+        return Some((major, 2, 0));
+    }
+    let (qualifier, rest) = if let Some(rest) = rest.strip_prefix("beta") {
+        (1, rest)
+    } else if let Some(rest) = rest.strip_prefix("alpha") {
+        (0, rest)
+    } else {
+        return None;
+    };
+    let (minor, rest) = leading_number(rest)?;
+    rest.is_empty().then_some((major, qualifier, minor))
+}
+
+fn leading_number(text: &str) -> Option<(u64, &str)> {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    Some((text[..digits].parse().ok()?, &text[digits..]))
+}
+
 /// The resource types a CRD defines, one per served version.
 pub fn crd_types(crd: &Value) -> Result<Vec<ResourceType>> {
     let spec = crd.get("spec").context("CRD has no spec")?;
@@ -354,7 +419,9 @@ pub fn crd_types(crd: &Value) -> Result<Vec<ResourceType>> {
         .context("CRD spec.versions is required")?;
     let mut types = Vec::new();
     for version in versions {
-        let scale = ScalePaths::of_version(version)?;
+        // A path stored by an older server must not hide the resource or
+        // block deleting its instances. Admission rejects a new bad path.
+        let scale = ScalePaths::of_version(version).unwrap_or(None);
         if version.get("served").and_then(Value::as_bool) != Some(true) {
             continue;
         }
@@ -397,4 +464,18 @@ pub fn crd_types(crd: &Value) -> Result<Vec<ResourceType>> {
         bail!("CRD serves no versions");
     }
     Ok(types)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmp_kube_aware;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn stable_versions_sort_ahead_of_beta_and_alpha() {
+        let mut versions = ["v1beta1", "v1alpha2", "foo", "v2", "v1", "v10beta1", "v1beta2"];
+        versions.sort_by(|a, b| cmp_kube_aware(b, a));
+        assert_eq!(versions, ["v10beta1", "v2", "v1", "v1beta2", "v1beta1", "v1alpha2", "foo"]);
+        assert_eq!(cmp_kube_aware("v1", "v1"), Ordering::Equal);
+    }
 }

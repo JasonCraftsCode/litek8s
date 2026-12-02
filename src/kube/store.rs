@@ -105,6 +105,15 @@ pub enum MutationKind {
     Delete,
 }
 
+/// Another object's resourceVersion that must still match when this
+/// mutation is applied. A Scale write carries the CRD revision it read the
+/// replica path from, so a mapping change cannot commit underneath it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionGuard {
+    pub key: ObjectKey,
+    pub rv: u64,
+}
+
 /// One store mutation, self-contained: its preconditions are checked when
 /// it is applied. In HA mode this is what the Raft log carries, so every
 /// server applies the same mutations in the same order and assigns the same
@@ -118,6 +127,9 @@ pub struct Mutation {
     /// The object to store (create/update), as compact JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object: Option<Box<serde_json::value::RawValue>>,
+    /// Checked under the same lock as `expected_rv`, before the write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<RevisionGuard>,
 }
 
 impl Mutation {
@@ -125,7 +137,7 @@ impl Mutation {
         let object = object
             .map(|o| serde_json::value::to_raw_value(&o).map_err(|e| StoreError::Unavailable(format!("unencodable object: {e}"))))
             .transpose()?;
-        Ok(Self { kind, key, expected_rv, object })
+        Ok(Self { kind, key, expected_rv, object, guard: None })
     }
 }
 
@@ -522,7 +534,7 @@ impl Store {
     }
 
     pub fn create(&self, key: ObjectKey, object: Value) -> Result<Value, StoreError> {
-        self.mutate(MutationKind::Create, key, Some(object), None)
+        self.mutate(MutationKind::Create, key, Some(object), None, None)
     }
 
     /// Replace an object. `expected_rv` is the caller's resourceVersion
@@ -533,17 +545,41 @@ impl Store {
         object: Value,
         expected_rv: Option<u64>,
     ) -> Result<Value, StoreError> {
-        self.mutate(MutationKind::Update, key, Some(object), expected_rv)
+        self.mutate(MutationKind::Update, key, Some(object), expected_rv, None)
+    }
+
+    /// [`Self::update`] that also requires `guard` to still be at `guard.rv`.
+    pub fn update_guarded(
+        &self,
+        key: ObjectKey,
+        object: Value,
+        expected_rv: Option<u64>,
+        guard: RevisionGuard,
+    ) -> Result<Value, StoreError> {
+        self.mutate(MutationKind::Update, key, Some(object), expected_rv, Some(guard))
     }
 
     pub fn delete(&self, key: &ObjectKey, expected_rv: Option<u64>) -> Result<Value, StoreError> {
-        self.mutate(MutationKind::Delete, key.clone(), None, expected_rv)
+        self.mutate(MutationKind::Delete, key.clone(), None, expected_rv, None)
     }
 
-    fn mutate(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>) -> Result<Value, StoreError> {
+    pub(crate) fn delete_guarded(&self, key: &ObjectKey, expected_rv: Option<u64>, guard: RevisionGuard) -> Result<Value, StoreError> {
+        self.mutate(MutationKind::Delete, key.clone(), None, expected_rv, Some(guard))
+    }
+
+    fn mutate(
+        &self,
+        kind: MutationKind,
+        key: ObjectKey,
+        object: Option<Value>,
+        expected_rv: Option<u64>,
+        guard: Option<RevisionGuard>,
+    ) -> Result<Value, StoreError> {
+        let mut mutation = Mutation::new(kind, key, object, expected_rv)?;
+        mutation.guard = guard;
         match self.replicator.get() {
-            Some(replicator) => replicator.replicate(Mutation::new(kind, key, object, expected_rv)?),
-            None => self.apply_local(kind, key, object, expected_rv),
+            Some(replicator) => replicator.replicate(mutation),
+            None => self.apply(&mutation),
         }
     }
 
@@ -555,15 +591,25 @@ impl Store {
             Some(raw) => Some(serde_json::from_str(raw.get()).unwrap_or(Value::Null)),
             None => None,
         };
-        self.apply_local(mutation.kind, mutation.key.clone(), object, mutation.expected_rv)
+        self.apply_local(mutation.kind, mutation.key.clone(), object, mutation.expected_rv, mutation.guard.clone())
     }
 
-    fn apply_local(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>) -> Result<Value, StoreError> {
+    fn apply_local(
+        &self,
+        kind: MutationKind,
+        key: ObjectKey,
+        object: Option<Value>,
+        expected_rv: Option<u64>,
+        guard: Option<RevisionGuard>,
+    ) -> Result<Value, StoreError> {
         let mut inner = self.inner.lock().unwrap();
         let result = match kind {
             MutationKind::Create => {
                 if inner.objects.contains_key(&key) {
                     return Err(StoreError::AlreadyExists);
+                }
+                if !guard_holds(&inner, guard.as_ref()) {
+                    return Err(StoreError::Conflict);
                 }
                 self.commit(&mut inner, key, Some(object.unwrap_or(Value::Null)), EventType::Added)
             }
@@ -571,7 +617,7 @@ impl Store {
                 let Some(current) = inner.objects.get(&key) else {
                     return Err(StoreError::NotFound);
                 };
-                if expected_rv.is_some_and(|expected| current.rv != expected) {
+                if expected_rv.is_some_and(|expected| current.rv != expected) || !guard_holds(&inner, guard.as_ref()) {
                     return Err(StoreError::Conflict);
                 }
                 if kind == MutationKind::Update {
@@ -921,6 +967,21 @@ mod tests {
     }
 
     #[test]
+    fn guarded_update_is_atomic_with_the_other_revision() {
+        let store = Store::open(None).unwrap();
+        let target = store.create(key("target"), cm("target")).unwrap();
+        let crd_key = ObjectKey::new("apiextensions.k8s.io", "customresourcedefinitions", "", "widgets.example");
+        let crd = store.create(crd_key.clone(), json!({"metadata": {"name": "widgets.example"}, "spec": {"path": ".spec.count"}})).unwrap();
+        let guard = RevisionGuard { key: crd_key.clone(), rv: resource_version(&crd).unwrap() };
+        let updated = store.update_guarded(key("target"), cm("target"), resource_version(&target), guard.clone()).unwrap();
+        assert_eq!(resource_version(&updated), Some(3));
+        store.update(crd_key, json!({"metadata": {"name": "widgets.example"}, "spec": {"path": ".spec.wanted"}}), None).unwrap();
+        let stale = store.update_guarded(key("target"), json!({"metadata": {"name": "target"}, "data": {"moved": "1"}}), resource_version(&updated), guard);
+        assert_eq!(stale, Err(StoreError::Conflict));
+        assert!(store.get(&key("target")).unwrap()["data"].is_null());
+    }
+
+    #[test]
     fn subscribe_replays_only_newer_events() {
         let store = Store::open(None).unwrap();
         store.create(key("a"), cm("a")).unwrap();
@@ -1067,6 +1128,10 @@ mod tests {
         let c = store.create(key("c"), cm("c")).unwrap();
         assert_eq!(resource_version(&c), Some(4));
     }
+}
+
+fn guard_holds(inner: &Inner, guard: Option<&RevisionGuard>) -> bool {
+    guard.is_none_or(|guard| inner.objects.get(&guard.key).is_some_and(|current| current.rv == guard.rv))
 }
 
 /// Memory a store holding real objects takes: `LITEK8S_STORE_FIXTURE` is a

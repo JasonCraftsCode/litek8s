@@ -182,12 +182,36 @@ fn webhook_matches(api: &ApiState, hook: &Value, a: &Attributes, obj: &Value) ->
 
 /// Run mutating then validating webhooks on `obj`; returns the (possibly
 /// patched) object.
-pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Value) -> Result<Value, ApiError> {
+pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, obj: Value) -> Result<Value, ApiError> {
+    admit_phases(api, a, obj, true, true).await
+}
+
+/// Mutating webhooks only. Scale runs this on the submitted object, then
+/// validates a fresh projection of the parent.
+pub(crate) async fn admit_mutating(api: &Arc<ApiState>, a: &Attributes<'_>, obj: Value) -> Result<Value, ApiError> {
+    admit_phases(api, a, obj, true, false).await
+}
+
+/// Validating webhooks and policies. They cannot change `obj`.
+pub(crate) async fn admit_validating(api: &Arc<ApiState>, a: &Attributes<'_>, obj: Value) -> Result<(), ApiError> {
+    admit_phases(api, a, obj, false, true).await.map(|_| ())
+}
+
+async fn admit_phases(
+    api: &Arc<ApiState>,
+    a: &Attributes<'_>,
+    mut obj: Value,
+    run_mutating: bool,
+    run_validating: bool,
+) -> Result<Value, ApiError> {
     // Webhook configurations themselves are never subject to webhooks.
     if a.rt.group == "admissionregistration.k8s.io" {
         return Ok(obj);
     }
     for (plural, mutating) in [("mutatingwebhookconfigurations", true), ("validatingwebhookconfigurations", false)] {
+        if (mutating && !run_mutating) || (!mutating && !run_validating) {
+            continue;
+        }
         let (mut configs, _) = api.store().list("admissionregistration.k8s.io", plural, None);
         if configs.is_empty() {
             continue;
@@ -249,10 +273,12 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
             }
         }
     }
-    if matches!(a.operation, "CREATE" | "UPDATE") && super::controllers::hpa::api::versioned(a.rt) {
-        super::controllers::hpa::api::validate_metric_annotation(&obj).map_err(ApiError::bad_request)?;
+    if run_validating {
+        if matches!(a.operation, "CREATE" | "UPDATE") && super::controllers::hpa::api::versioned(a.rt) {
+            super::controllers::hpa::api::validate_metric_annotation(&obj).map_err(ApiError::bad_request)?;
+        }
+        validating_policies(api, a, &obj)?;
     }
-    validating_policies(api, a, &obj)?;
     Ok(obj)
 }
 
@@ -1746,5 +1772,126 @@ mod tests {
         let mut ok = deployment_pod("web-2");
         ok["metadata"]["labels"]["app"] = json!("b");
         api.create_object("", "pods", Some("default"), ok).unwrap();
+    }
+
+    async fn http_status(addr: &str, method: &str, path: &str, content_type: &str, body: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        text.split(' ').nth(1).unwrap().parse().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scale_commit_conflicts_when_the_mapping_changes_during_admission() {
+        let api = api();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(crate::kube::serve_listener(api.clone(), listener));
+        let scale = json!({"specReplicasPath": ".spec.count", "statusReplicasPath": ".status.replicas"});
+        api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, json!({
+            "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+            "metadata": {"name": "widgets.race.example.test"},
+            "spec": {"group": "race.example.test", "scope": "Namespaced",
+                "names": {"plural": "widgets", "kind": "Widget"},
+                "versions": [{"name": "v1", "served": true, "storage": true,
+                    "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}},
+                    "subresources": {"scale": scale}}]}
+        })).unwrap();
+        api.create_object("race.example.test", "widgets", Some("default"), json!({
+            "apiVersion": "race.example.test/v1", "kind": "Widget", "metadata": {"name": "one"},
+            "spec": {"count": 1, "pool": "keep"}
+        })).unwrap();
+        let hooked = api.clone();
+        let s = server(Duration::ZERO, Box::new(move |_path, body| {
+            let crd_key = ObjectKey::new("apiextensions.k8s.io", "customresourcedefinitions", "", "widgets.race.example.test");
+            let mut crd = hooked.store().get(&crd_key).unwrap();
+            crd["spec"]["versions"][0]["subresources"]["scale"]["specReplicasPath"] = json!(".spec.other");
+            let crd_rv = crd["metadata"]["resourceVersion"].as_str().unwrap().parse().unwrap();
+            hooked.store().update(crd_key, crd, Some(crd_rv)).unwrap();
+            let obj_key = ObjectKey::new("race.example.test", "widgets", "default", "one");
+            let mut object = hooked.store().get(&obj_key).unwrap();
+            object["spec"]["pool"] = json!("edited");
+            let obj_rv = object["metadata"]["resourceVersion"].as_str().unwrap().parse().unwrap();
+            hooked.store().update(obj_key, object, Some(obj_rv)).unwrap();
+            review(body, json!({"allowed": true}))
+        })).await;
+        webhook_config(&api, false, "scale", json!([url_hook("scale.example.test", &s, "/scale", json!({
+            "rules": [{"operations": ["UPDATE"], "apiGroups": ["race.example.test"], "apiVersions": ["*"], "resources": ["widgets/scale"]}]
+        }))]));
+        let status = http_status(&addr, "PATCH", "/apis/race.example.test/v1/namespaces/default/widgets/one/scale", "application/merge-patch+json", r#"{"spec":{"replicas":9}}"#).await;
+        assert_eq!(status, 409);
+        let object = api.get_object("race.example.test", "widgets", "default", "one").unwrap();
+        assert_eq!(object["spec"]["count"], 1);
+        assert_eq!(object["spec"]["pool"], "edited");
+        assert!(object["spec"].get("other").is_none_or(Value::is_null), "{object}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_scale_conversion_does_not_block_other_controllers() {
+        let mut state = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        state.set_hpa_controller(crate::integrations::HpaController::Builtin);
+        let api = Arc::new(state);
+        let s = server(Duration::from_secs(3), Box::new(|_path, body| {
+            let desired = body.pointer("/request/desiredAPIVersion").cloned().unwrap_or(json!("blocks.example.test/v2"));
+            let mut objects = body.pointer("/request/objects").cloned().unwrap_or(json!([]));
+            if let Some(list) = objects.as_array_mut() {
+                for object in list.iter_mut() {
+                    object["apiVersion"] = desired.clone();
+                }
+            }
+            (200, json!({"response": {"uid": body.pointer("/request/uid").cloned().unwrap_or(json!("")), "result": {"status": "Success"}, "convertedObjects": objects}}))
+        })).await;
+        let version = |name: &str, storage: bool| json!({
+            "name": name, "served": true, "storage": storage,
+            "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}},
+            "subresources": {"scale": {"specReplicasPath": ".spec.replicas", "statusReplicasPath": ".status.replicas", "labelSelectorPath": ".status.selector"}}
+        });
+        api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, json!({
+            "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+            "metadata": {"name": "workers.blocks.example.test"},
+            "spec": {"group": "blocks.example.test", "scope": "Namespaced",
+                "names": {"plural": "workers", "kind": "Worker"},
+                "conversion": {"strategy": "Webhook", "webhook": {"conversionReviewVersions": ["v1"], "clientConfig": {"url": format!("https://localhost:{}/convert", s.port), "caBundle": s.ca}}},
+                "versions": [version("v1", true), version("v2", false)]}
+        })).unwrap();
+        api.create_object("blocks.example.test", "workers", Some("default"), json!({
+            "apiVersion": "blocks.example.test/v1", "kind": "Worker", "metadata": {"name": "one"}, "spec": {"replicas": 2}
+        })).unwrap();
+        api.create_object("autoscaling", "horizontalpodautoscalers", Some("default"), json!({
+            "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": {"name": "one", "namespace": "default"},
+            "spec": {"scaleTargetRef": {"apiVersion": "blocks.example.test/v1", "kind": "Worker", "name": "one"}, "minReplicas": 1, "maxReplicas": 3}
+        })).unwrap();
+        tokio::spawn(crate::kube::controllers::run(api.clone()));
+        let started = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !s.seen.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await;
+        assert!(started.is_ok(), "the scale read never called conversion");
+        assert_eq!(s.seen.lock().unwrap()[0].1["request"]["desiredAPIVersion"], "blocks.example.test/v2");
+        api.create_object("apps", "deployments", Some("default"), json!({
+            "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": "default"},
+            "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "web"}},
+                "template": {"metadata": {"labels": {"app": "web"}}, "spec": {"containers": [{"name": "app", "image": "nginx"}]}}}
+        })).unwrap();
+        let reconciled = tokio::time::timeout(Duration::from_millis(800), async {
+            loop {
+                if !api.store().keys_of_resource("apps", "replicasets").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await;
+        assert!(reconciled.is_ok(), "a deployment reconcile waited on scale conversion");
     }
 }

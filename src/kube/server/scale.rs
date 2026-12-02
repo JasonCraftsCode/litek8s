@@ -1,6 +1,9 @@
 //! Shared Scale subresource for HTTP clients and the bundled autoscaler.
 
+use std::collections::HashMap;
+
 use super::*;
+use crate::kube::store::RevisionGuard;
 use crate::kube::{aggregator, registry::ScalePaths};
 
 #[derive(Clone, Copy)]
@@ -9,12 +12,15 @@ enum ScaleWrite<'a> {
     Hpa(&'a Value),
 }
 
+#[derive(Clone)]
 pub(crate) struct ScaleSnapshot {
     key: ObjectKey,
     object: Value,
     view: Value,
     paths: Option<ScalePaths>,
     definition: Option<(ObjectKey, u64)>,
+    /// specReplicasPath of every CRD version, keyed by its apiVersion.
+    replica_paths: HashMap<String, Vec<String>>,
 }
 
 impl ScaleSnapshot {
@@ -36,9 +42,11 @@ impl ApiState {
     /// The registry also supplies discovery for the public API. Use the
     /// discovered plural and served versions of the referenced GroupKind.
     pub(crate) fn hpa_scale_resource(&self, reference: &Value) -> Option<ResourceType> {
-        let kind = reference["kind"].as_str()?;
-        let group = match reference["apiVersion"].as_str()?.split_once('/') {
-            Some((group, version)) if !version.contains('/') => group,
+        let kind = reference["kind"].as_str().filter(|kind| !kind.is_empty())?;
+        // An omitted apiVersion is the core group, as ParseGroupVersion("") is.
+        let raw = reference["apiVersion"].as_str().unwrap_or("");
+        let group = match raw.split_once('/') {
+            Some((group, version)) if !version.is_empty() && !version.contains('/') => group,
             Some(_) => return None,
             None => "",
         };
@@ -46,6 +54,23 @@ impl ApiState {
             .scale_resources(group, kind)
             .into_iter()
             .find(|rt| aggregator::service_for(self, &rt.group, &rt.version).is_none())
+    }
+
+    /// True when reading or writing this version must call a conversion webhook.
+    pub(crate) fn scale_webhook_required(&self, rt: &ResourceType, stored_version: &str) -> bool {
+        rt.custom
+            && stored_version != rt.api_version()
+            && self.crd(rt).is_some_and(|crd| crd.pointer("/spec/conversion/strategy").and_then(Value::as_str) == Some("Webhook"))
+    }
+
+    pub(crate) fn scale_read_needs_webhook(&self, rt: &ResourceType, ns: Option<&str>, name: &str) -> bool {
+        let Some(object) = self.store.get(&key_for(rt, ns, name)) else { return false };
+        let stored = object.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+        self.scale_webhook_required(rt, stored)
+    }
+
+    pub(crate) fn scale_write_needs_webhook(&self, rt: &ResourceType) -> bool {
+        self.storage_version(rt).is_some_and(|(_, storage)| self.scale_webhook_required(rt, &storage))
     }
 
     pub(crate) async fn load_scale(
@@ -57,6 +82,7 @@ impl ApiState {
         let key = key_for(rt, ns, name);
         let mut paths = None;
         let mut definition = None;
+        let mut replica_paths = HashMap::new();
         if rt.custom {
             let crd = self.crd(rt).ok_or_else(ApiError::not_found_path)?;
             let version = crd["spec"]["versions"]
@@ -78,6 +104,7 @@ impl ApiState {
             );
             let rv = resource_version(&crd).ok_or_else(ApiError::not_found_path)?;
             definition = Some((crd_key, rv));
+            replica_paths = replica_paths_of(&crd);
         }
         let object = self
             .store
@@ -91,6 +118,7 @@ impl ApiState {
             view,
             paths,
             definition,
+            replica_paths,
         })
     }
 
@@ -113,9 +141,16 @@ impl ApiState {
                 "unsupported verb on scale",
             ));
         }
+        let media = req.content_type.split(';').next().unwrap_or("").trim();
+        if *method == Method::PATCH && (media.starts_with("application/apply-patch") || media.contains("yaml")) {
+            return Err(ApiError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "UnsupportedMediaType",
+                format!("the patch content type `{media}` is not supported on scale"),
+            ));
+        }
         let body = parse_body(req)?;
-        let json_patch =
-            *method == Method::PATCH && req.content_type.starts_with("application/json-patch+json");
+        let json_patch = *method == Method::PATCH && media == "application/json-patch+json";
         // An unconditional write can retry against a new version of the
         // same object. If it was replaced, stop even without a client UID.
         let mut first_uid = None;
@@ -158,6 +193,7 @@ impl ApiState {
                     if e.is_conflict()
                         && can_retry
                         && attempt < 63
+                        && !definition_moved(&self.store, &snapshot)
                         && self.store.resource_version_of(&snapshot.key)
                             != resource_version(&snapshot.object) =>
                 {
@@ -220,7 +256,7 @@ impl ApiState {
             user,
         };
         let requested = replicas_of(&desired)?;
-        let desired = admission::admit(self, &attrs, desired).await?;
+        let desired = admission::admit_mutating(self, &attrs, desired).await?;
         let replicas = replicas_of(&desired)?;
         if matches!(write, ScaleWrite::Hpa(_)) && replicas != requested {
             return Err(ApiError::bad_request(
@@ -250,6 +286,9 @@ impl ApiState {
             ));
         }
         view["metadata"]["resourceVersion"] = current["metadata"]["resourceVersion"].clone();
+        // Validators see the parent after the replica write, including the
+        // live status, which is what v1.33 projects for both native and custom Scale.
+        admission::admit_validating(self, &attrs, view.clone()).await?;
         if dry_run {
             return Ok(view);
         }
@@ -259,6 +298,11 @@ impl ApiState {
             ScaleWrite::Hpa(_) => "horizontal-pod-autoscaler".into(),
         };
         self.track_fields_as(rt, Some(old), &mut new, None, &manager, Some("scale"));
+        if rt.custom {
+            let mut entries = crate::kube::managed::decode(&new);
+            crate::kube::managed::release_versioned_paths(&mut entries, &snapshot.replica_paths, &rt.api_version(), &manager);
+            set_managed_fields(&mut new, entries);
+        }
         let new = self.to_storage(rt, new).await?;
         // Admission and conversion may await other writers. The target's
         // revision is checked at commit, and definition or HPA changes
@@ -278,13 +322,31 @@ impl ApiState {
                 return Err(conflict());
             }
         }
+        let guard = snapshot.definition.as_ref().map(|(key, rv)| RevisionGuard { key: key.clone(), rv: *rv });
         let stored = self
-            .commit_http_update(rt, key.clone(), new, Some(expected))
+            .commit_http_update_guarded(rt, key.clone(), new, Some(expected), guard)
             .await
             .map_err(|e| ApiError::from_store(e, rt, &key.name))?;
         view["metadata"]["resourceVersion"] = stored["metadata"]["resourceVersion"].clone();
         Ok(view)
     }
+}
+
+fn definition_moved(store: &Store, snapshot: &ScaleSnapshot) -> bool {
+    snapshot.definition.as_ref().is_some_and(|(key, rv)| store.resource_version_of(key) != Some(*rv))
+}
+
+fn replica_paths_of(crd: &Value) -> HashMap<String, Vec<String>> {
+    let group = crd.pointer("/spec/group").and_then(Value::as_str).unwrap_or("");
+    let mut paths = HashMap::new();
+    for version in crd.pointer("/spec/versions").and_then(Value::as_array).into_iter().flatten() {
+        let Some(name) = version.get("name").and_then(Value::as_str) else { continue };
+        if let Ok(Some(scale)) = ScalePaths::of_version(version) {
+            let api_version = if group.is_empty() { name.to_string() } else { format!("{group}/{name}") };
+            paths.insert(api_version, scale.spec);
+        }
+    }
+    paths
 }
 
 fn check_scale_preconditions(
