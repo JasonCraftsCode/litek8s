@@ -1,6 +1,6 @@
 //! Pod volumes on the node.
 //!
-//! - `emptyDir` and persistent volumes are runtime volumes (they live where
+//! - `emptyDir` and bundled persistent volumes are runtime volumes (they live where
 //!   the containers run, keep ownership semantics, and work the same on a
 //!   Linux host and on a VM-backed Docker); `medium: Memory` is a
 //!   tmpfs-backed one (with Docker), shared by the pod's containers.
@@ -8,7 +8,7 @@
 //!   service account token, pod certificates and trust bundles, see
 //!   `podcert.rs`) are files written under the agent's directory and
 //!   bind-mounted read-only.
-//! - `hostPath` is a bind mount.
+//! - `hostPath` and static local persistent volumes are bind mounts.
 
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::PermissionsExt;
@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use super::Agent;
 use super::runtime::{LABEL_POD_UID, PodRuntime};
+use crate::kube::controllers::local_volume::{self, Backing};
 use crate::kube::quantity;
 
 #[derive(Debug, Clone)]
@@ -26,9 +27,28 @@ pub(crate) enum Prepared {
     /// Files on the node, bind-mounted.
     Dir(PathBuf),
     /// A runtime volume; `fresh` when just created (needs `chmod 0777`).
-    Named { volume: String, fresh: bool, empty_dir: bool },
+    Named { volume: String, fresh: bool, claim: Option<ClaimMount> },
     HostPath(String),
+    Static { path: String, claim: ClaimMount },
     Csi { path: PathBuf, read_only: bool },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ClaimMount {
+    name: String,
+    claim_uid: String,
+    pv_uid: String,
+    pub(crate) read_only: bool,
+}
+
+impl Prepared {
+    pub(crate) fn local_claim(&self) -> Option<&ClaimMount> {
+        match self {
+            Self::Named { claim, .. } => claim.as_ref(),
+            Self::Static { claim, .. } => Some(claim),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn pv_volume_name(pv: &str) -> String {
@@ -41,6 +61,29 @@ pub(crate) fn empty_dir_volume(uid: &str, name: &str) -> String {
 
 fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
     v.pointer(ptr).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn local_mount_source<'a>(pv: &'a Value, pvc: &Value, node: &Value) -> Result<Backing<'a>, String> {
+    let name = s(pv, "/metadata/name");
+    let source = local_volume::backing(pv).ok_or_else(|| format!("persistentvolume {name:?} has unsupported backing"))?;
+    if !local_volume::mountable(pv, pvc) {
+        return Err(format!("persistentvolume {name:?} does not match the bound claim"));
+    }
+    if !source.fits_node(pv, node) {
+        return Err(format!("persistentvolume {name:?} cannot be mounted on this node"));
+    }
+    Ok(source)
+}
+
+fn static_mount_path(path: &str, ty: &str) -> Result<(), String> {
+    let path = Path::new(path);
+    host_path_type(path, ty)?;
+    let metadata = std::fs::metadata(path).map_err(|e| format!("cannot access {}: {e}", path.display()))?;
+    if (metadata.is_dir() || metadata.is_file()) && path.canonicalize().is_ok_and(|path| path.parent().is_some()) {
+        Ok(())
+    } else {
+        Err(format!("{} must refer to a directory or regular file below the host root", path.display()))
+    }
 }
 
 /// A downward API `fieldRef` value.
@@ -174,6 +217,36 @@ impl<R: PodRuntime> Agent<R> {
         self.lookup(resource, ns, name).await.ok().flatten()
     }
 
+    async fn claim_volume(&self, ns: &str, claim: &str) -> Result<(Value, Value), String> {
+        let pvc = self.lookup("persistentvolumeclaims", ns, claim).await?
+            .ok_or_else(|| format!("persistentvolumeclaim {claim:?} not found"))?;
+        let pv = s(&pvc, "/spec/volumeName");
+        if pv.is_empty() {
+            return Err(format!("persistentvolumeclaim {claim:?} is not bound"));
+        }
+        let volume = self.lookup("persistentvolumes", "", pv).await?
+            .ok_or_else(|| format!("persistentvolume {pv:?} not found"))?;
+        Ok((pvc, volume))
+    }
+
+    /// A container restart can reuse a prepared volume. Check the live binding
+    /// before mounting it again, including after a forced deletion or rebind.
+    pub(crate) async fn verify_local_mount(&self, prepared: &Prepared, ns: &str, node: &Value) -> Result<(), String> {
+        let Some(claim) = prepared.local_claim() else { return Ok(()) };
+        let (pvc, pv) = self.claim_volume(ns, &claim.name).await?;
+        let source = local_mount_source(&pv, &pvc, node)?;
+        if claim.claim_uid != s(&pvc, "/metadata/uid") || claim.pv_uid != s(&pv, "/metadata/uid") {
+            return Err(format!("persistentvolumeclaim {:?} has a different binding", claim.name));
+        }
+        match (prepared, source) {
+            (Prepared::Named { .. }, Backing::Managed(_)) => Ok(()),
+            (Prepared::Static { path, .. }, Backing::Path { path: current, host_path_type }) if path == current => {
+                static_mount_path(current, host_path_type)
+            }
+            _ => Err(format!("persistentvolumeclaim {:?} has a different backing", claim.name)),
+        }
+    }
+
     /// Make every volume of `pod` available; errors read like the kubelet's
     /// (they end up in the pod's waiting reason).
     pub(crate) async fn prepare_volumes(&self, pod: &Value, pod_dir: &Path, node: &Value) -> Result<HashMap<String, Prepared>, String> {
@@ -197,39 +270,22 @@ impl<R: PodRuntime> Agent<R> {
                         .ensure_volume(&v, labels)
                         .await
                         .map_err(|e| format!("{e:#}"))?;
-                    Prepared::Named { volume: v, fresh, empty_dir: true }
+                    Prepared::Named { volume: v, fresh, claim: None }
                 }
             } else if let Some(claim) = volume.pointer("/persistentVolumeClaim/claimName").and_then(Value::as_str) {
-                let pvc = self
-                    .lookup("persistentvolumeclaims", ns, claim)
-                    .await?
-                    .ok_or_else(|| format!("persistentvolumeclaim \"{claim}\" not found"))?;
+                let (pvc, pv_obj) = self.claim_volume(ns, claim).await?;
                 let pv = s(&pvc, "/spec/volumeName");
-                if pv.is_empty() {
-                    return Err(format!("persistentvolumeclaim \"{claim}\" is not bound"));
-                }
-                let pv_obj = self.lookup("persistentvolumes", "", pv).await?
-                    .ok_or_else(|| format!("persistentvolume {pv:?} not found"))?;
-                if let Some(owner) = crate::kube::controllers::local_volume::managed_node(&pv_obj)
-                    && (owner != self.config.node_name || s(&pvc, "/status/phase") != "Bound")
-                {
-                    return Err(format!("persistentvolume {pv:?} is not bound on this node"));
-                }
-                let csi_volume = pv_obj.pointer("/spec/csi").is_some();
-                let claim_ref = &pv_obj["spec"]["claimRef"];
-                let matching = [("/uid", s(&pvc, "/metadata/uid")), ("/namespace", ns), ("/name", claim)]
-                    .into_iter().all(|(field, expected)| {
-                        let recorded = s(claim_ref, field);
-                        recorded == expected || (recorded.is_empty() && !csi_volume)
-                    });
-                if !matching || (csi_volume && s(&pvc, "/status/phase") != "Bound") {
-                    return Err(format!("persistentvolume {pv:?} is not bound to claim {ns}/{claim}"));
-                }
                 let capacity = pv_obj.pointer("/spec/capacity/storage").and_then(Value::as_str).and_then(crate::kube::quantity::parse_units);
-                if csi_volume {
+                let read_only = volume.pointer("/persistentVolumeClaim/readOnly").and_then(Value::as_bool) == Some(true);
+                if pv_obj.pointer("/spec/csi").is_some_and(|source| !source.is_null()) {
+                    let claim_ref = &pv_obj["spec"]["claimRef"];
+                    let matching = [("/uid", s(&pvc, "/metadata/uid")), ("/namespace", ns), ("/name", claim)]
+                        .into_iter().all(|(field, expected)| s(claim_ref, field) == expected);
+                    if !matching || s(&pvc, "/status/phase") != "Bound" {
+                        return Err(format!("persistentvolume {pv:?} is not bound to claim {ns}/{claim}"));
+                    }
                     let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
-                    let read_only = volume.pointer("/persistentVolumeClaim/readOnly").and_then(Value::as_bool) == Some(true)
-                        || pv_obj.pointer("/spec/csi/readOnly").and_then(Value::as_bool) == Some(true);
+                    let read_only = read_only || pv_obj.pointer("/spec/csi/readOnly").and_then(Value::as_bool) == Some(true);
                     let request = serde_json::json!({"pod": s(pod, "/metadata/name"), "uid": uid, "claim": claim});
                     let inputs = self.lookup("csi-volume-context", ns, &request.to_string()).await?.ok_or("CSI volume is unavailable for this pod")?;
                     let path = csi.publish(pod, &pv_obj, &inputs, read_only).await.map_err(|e| e.to_string())?;
@@ -237,23 +293,30 @@ impl<R: PodRuntime> Agent<R> {
                     out.insert(name, Prepared::Csi { path, read_only });
                     continue;
                 }
-                let host_path = pv_obj.pointer("/spec/hostPath/path").and_then(Value::as_str);
-                let data = host_path.map(std::path::PathBuf::from).or_else(|| self.runtime().volume_path(&pv_volume_name(pv)));
+                let binding = ClaimMount {
+                    name: claim.to_string(), claim_uid: s(&pvc, "/metadata/uid").to_string(),
+                    pv_uid: s(&pv_obj, "/metadata/uid").to_string(), read_only,
+                };
+                let (prepared, data) = match local_mount_source(&pv_obj, &pvc, node)? {
+                    Backing::Managed(_) => {
+                        let v = pv_volume_name(pv);
+                        let fresh = self.runtime().ensure_volume(&v, HashMap::from([("litek8s.pv".to_string(), pv.to_string())]))
+                            .await.map_err(|e| format!("{e:#}"))?;
+                        let data = self.runtime().volume_path(&v);
+                        (Prepared::Named { volume: v, fresh, claim: Some(binding) }, data)
+                    }
+                    Backing::Path { path, host_path_type } => {
+                        if !matches!(self.runtime().scheme(), "crun" | "containerd") {
+                            return Err("static persistent volumes require crun or containerd on the node".into());
+                        }
+                        static_mount_path(path, host_path_type)?;
+                        (Prepared::Static { path: path.to_string(), claim: binding }, Some(PathBuf::from(path)))
+                    }
+                };
                 if let Some(path) = data {
                     self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(), path, capacity: capacity.map(|c| c as u64) });
                 }
-                match host_path {
-                    Some(path) => Prepared::HostPath(path.to_string()),
-                    None => {
-                        let v = pv_volume_name(pv);
-                        let fresh = self
-                            .runtime()
-                            .ensure_volume(&v, HashMap::from([("litek8s.pv".to_string(), pv.to_string())]))
-                            .await
-                            .map_err(|e| format!("{e:#}"))?;
-                        Prepared::Named { volume: v, fresh, empty_dir: false }
-                    }
-                }
+                prepared
             } else if let Some(path) = volume.pointer("/hostPath/path").and_then(Value::as_str) {
                 // Where containers see this host's files (crun): the
                 // kubelet's type checks, and DirectoryOrCreate/FileOrCreate.
@@ -306,7 +369,7 @@ impl<R: PodRuntime> Agent<R> {
                     .ensure_volume(&v, HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string()), (super::runtime::LABEL_NODE.to_string(), self.config().node_name.clone())]))
                     .await
                     .map_err(|e| format!("{e:#}"))?;
-                Prepared::Named { volume: v, fresh, empty_dir: true }
+                Prepared::Named { volume: v, fresh, claim: None }
             };
             out.insert(name, prepared);
         }
@@ -495,6 +558,73 @@ fn apply_fs_group(dir: &Path, gid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_mount_requires_the_bound_claim_uid_and_the_declared_node() {
+        let mut pv = serde_json::json!({
+            "metadata": {"name": "volume", "uid": "pv-uid"}, "status": {"phase": "Bound"},
+            "spec": {"local": {"path": "/var/lib/litek8s/volumes/volume"},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                    {"key": "kubernetes.io/hostname", "operator": "In", "values": ["worker"]},
+                ]}]}},
+            },
+        });
+        let mut pvc = serde_json::json!({
+            "metadata": {"name": "data", "namespace": "default", "uid": "claim-uid"},
+            "spec": {"volumeName": "volume"}, "status": {"phase": "Bound"},
+        });
+        let node = serde_json::json!({"metadata": {"name": "worker"}});
+        for reference in [Value::Null, serde_json::json!({"namespace": "default", "name": "data"}),
+            serde_json::json!({"namespace": "default", "name": "data", "uid": "old-claim-uid"}),
+            serde_json::json!({"namespace": "default", "uid": "claim-uid"}),
+        ] {
+            pv["spec"]["claimRef"] = reference;
+            assert!(local_mount_source(&pv, &pvc, &node).is_err());
+        }
+        pv["spec"]["claimRef"] = serde_json::json!({"namespace": "default", "name": "data", "uid": "claim-uid"});
+        assert_eq!(local_mount_source(&pv, &pvc, &node).unwrap(), Backing::Managed("worker"));
+        assert!(local_mount_source(&pv, &pvc, &serde_json::json!({"metadata": {"name": "other"}})).is_err());
+        pvc["status"]["phase"] = serde_json::json!("Pending");
+        assert!(local_mount_source(&pv, &pvc, &node).is_err());
+    }
+
+    #[test]
+    fn static_pv_uses_the_declared_host_path_and_rejects_unsupported_backing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().to_str().unwrap();
+        let node = serde_json::json!({"metadata": {"name": "worker"}});
+        let pvc = serde_json::json!({
+            "metadata": {"name": "data", "namespace": "default", "uid": "claim-uid"},
+            "spec": {"volumeName": "volume"}, "status": {"phase": "Bound"},
+        });
+        let mut pv = serde_json::json!({
+            "metadata": {"name": "volume", "uid": "pv-uid"}, "status": {"phase": "Bound"},
+            "spec": {"local": {"path": path}, "claimRef": {"namespace": "default", "name": "data", "uid": "claim-uid"},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchFields": [
+                    {"key": "metadata.name", "operator": "In", "values": ["worker"]},
+                ]}]}},
+            },
+        });
+        assert_eq!(local_mount_source(&pv, &pvc, &node).unwrap(), Backing::Path { path, host_path_type: "Directory" });
+        static_mount_path(path, "Directory").unwrap();
+        let missing = temp.path().join("missing");
+        assert!(static_mount_path(missing.to_str().unwrap(), "Directory").is_err());
+        assert!(!missing.exists());
+        let mut mixed = pv.clone();
+        mixed["spec"]["nfs"] = serde_json::json!({"server": "server", "path": "/"});
+        assert!(local_mount_source(&mixed, &pvc, &node).is_err());
+        pv["spec"]["local"]["fsType"] = serde_json::json!("ext4");
+        assert!(local_mount_source(&pv, &pvc, &node).is_err());
+        pv["spec"]["local"] = Value::Null;
+        pv["spec"]["hostPath"] = serde_json::json!({"path": missing, "type": "DirectoryOrCreate"});
+        let Backing::Path { path, host_path_type } = local_mount_source(&pv, &pvc, &node).unwrap() else {
+            panic!("expected a host path");
+        };
+        static_mount_path(path, host_path_type).unwrap();
+        assert!(missing.is_dir());
+        pv["spec"]["hostPath"]["type"] = serde_json::json!("BlockDevice");
+        assert!(local_mount_source(&pv, &pvc, &node).is_err());
+    }
 
     #[test]
     fn fs_group_can_read_private_files() {

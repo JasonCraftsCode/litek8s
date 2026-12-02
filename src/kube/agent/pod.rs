@@ -817,10 +817,11 @@ impl<R: PodRuntime> Worker<R> {
         let mut mounts = Vec::new();
         let mut fresh: Vec<String> = Vec::new();
         for (name, prepared) in self.volumes.iter().flatten() {
-            if let Prepared::Named { volume, fresh: is_fresh, empty_dir } = prepared {
+            if let Prepared::Named { volume, fresh: is_fresh, claim } = prepared {
+                self.agent.verify_local_mount(prepared, &self.ns, &self.node).await.map_err(anyhow::Error::msg)?;
                 let target = format!("/.litek8s/volumes/{name}");
                 mounts.push(MountSpec { source: MountSource::Volume { name: volume.clone(), subpath: None }, target: target.clone(), read_only: false, propagation: Propagation::Private });
-                if *is_fresh || *empty_dir {
+                if *is_fresh || claim.is_none() {
                     fresh.push(target);
                 }
             }
@@ -1432,6 +1433,7 @@ impl<R: PodRuntime> Worker<R> {
             let Some(prepared) = volumes.and_then(|v| v.get(vname)) else {
                 return Err(format!("volume \"{vname}\" not found"));
             };
+            self.agent.verify_local_mount(prepared, &self.ns, &self.node).await?;
             let source = match prepared {
                 Prepared::Dir(dir) => {
                     let path = if sub.is_empty() { dir.clone() } else { dir.join(&sub) };
@@ -1453,6 +1455,12 @@ impl<R: PodRuntime> Worker<R> {
                     let p = if sub.is_empty() { path.clone() } else { format!("{}/{sub}", path.trim_end_matches('/')) };
                     MountSource::Bind(p)
                 }
+                Prepared::Static { path, .. } => {
+                    if !sub.is_empty() {
+                        return Err("static persistent volume subPath mounts are unsupported".into());
+                    }
+                    MountSource::Bind(path.clone())
+                }
                 Prepared::Csi { path, .. } => {
                     if !sub.is_empty() {
                         return Err("CSI subPath mounts are unsupported".into());
@@ -1461,7 +1469,8 @@ impl<R: PodRuntime> Worker<R> {
                 }
             };
             let read_only = read_only || (matches!(prepared, Prepared::Dir(_)) && target == SA_MOUNT)
-                || matches!(prepared, Prepared::Csi { read_only: true, .. });
+                || matches!(prepared, Prepared::Csi { read_only: true, .. })
+                || prepared.local_claim().is_some_and(|claim| claim.read_only);
             let propagation = Propagation::parse(s(m, "/mountPropagation"));
             mounts.push(MountSpec { source, target, read_only, propagation });
         }
@@ -1930,7 +1939,7 @@ impl<R: PodRuntime> Worker<R> {
             }
         }
         for (_, prepared) in self.volumes.take().into_iter().flatten() {
-            if let Prepared::Named { volume, empty_dir: true, .. } = prepared {
+            if let Prepared::Named { volume, claim: None, .. } = prepared {
                 let _ = rt.remove_volume(&volume).await;
             }
         }

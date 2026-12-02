@@ -495,15 +495,17 @@ impl Manager {
                 if event.event != EventType::Deleted {
                     self.enqueue(Kind::LocalVolume, "", name);
                 }
-                // A claim can request a free PV before an operator creates it.
-                if event.event == EventType::Added && local_volume::is_local(obj)
-                    && obj.pointer("/spec/claimRef").is_none_or(Value::is_null)
-                {
-                    for claim in self.api.store().list("", "persistentvolumeclaims", None).0 {
-                        if util::s(&claim, "/spec/volumeName") == name {
-                            let (ns, claim_name) = util::ns_name(&claim);
-                            self.enqueue(Kind::LocalClaim, &ns, &claim_name);
-                        }
+                let claim_name = util::s(obj, "/spec/claimRef/name");
+                if !claim_name.is_empty() {
+                    self.enqueue(Kind::LocalClaim, util::s(obj, "/spec/claimRef/namespace"), claim_name);
+                }
+                // The PV can vanish or its reservation can be cleared or moved.
+                for claim in self.api.store().list("", "persistentvolumeclaims", None).0 {
+                    if util::s(&claim, "/spec/volumeName") == name
+                        && (local_volume::is_local(obj) || local_volume::is_managed_claim(&claim))
+                    {
+                        let (ns, claim_name) = util::ns_name(&claim);
+                        self.enqueue(Kind::LocalClaim, &ns, &claim_name);
                     }
                 }
                 if self.api.integrations().enable_csi {

@@ -10,6 +10,7 @@
 
 use serde_json::{Value, json};
 
+use super::local_volume;
 use super::util::{self, s};
 use crate::kube::quantity;
 use crate::kube::server::{ApiError, ApiState};
@@ -226,17 +227,6 @@ fn fits(spec: &Value, node: &Value, daemon: bool, effects: &[&str]) -> Result<()
     Ok(())
 }
 
-/// The node a local PersistentVolume is pinned to.
-fn volume_node(pv: &Value) -> Option<String> {
-    pv.pointer("/spec/nodeAffinity/required/nodeSelectorTerms/0/matchExpressions")?
-        .as_array()?
-        .iter()
-        .find(|e| s(e, "/key") == "kubernetes.io/hostname")
-        .and_then(|e| e.pointer("/values/0"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
 pub(crate) fn volume_fits_node(pv: &Value, node: &Value) -> bool {
     if let Some(required) = pv.pointer("/spec/nodeAffinity/required") {
         node_affinity_matches(&json!({"affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": required}}}), node)
@@ -271,6 +261,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     // Claims: all must exist; bound ones pin the node.
     let mut pinned = Vec::new();
     let mut unbound = Vec::new();
+    let mut local_bound = Vec::new();
     let mut external_waiting = Vec::new();
     let mut external_bound = Vec::new();
     for volume in spec.get("volumes").and_then(Value::as_array).into_iter().flatten() {
@@ -278,14 +269,17 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         if claim.is_empty() {
             continue;
         }
-        let Some(pvc) = api.get_object("", "persistentvolumeclaims", ns, claim) else {
+        let Some(mut pvc) = api.get_object("", "persistentvolumeclaims", ns, claim) else {
             return unschedulable(api, &pod, &format!("persistentvolumeclaim \"{claim}\" not found"));
         };
         if util::is_deleting(&pvc) {
             return unschedulable(api, &pod, "persistentvolumeclaim is being deleted");
         }
         let pv_name = s(&pvc, "/spec/volumeName");
-        let pv = (!pv_name.is_empty()).then(|| api.get_object("", "persistentvolumes", "", pv_name)).flatten();
+        if pv_name.is_empty() && local_volume::binding_completed(&pvc) {
+            return unschedulable(api, &pod, "bound persistentvolumeclaim has lost its volume reference");
+        }
+        let mut pv = (!pv_name.is_empty()).then(|| api.get_object("", "persistentvolumes", "", pv_name)).flatten();
         if !pv_name.is_empty() && pv.is_none() {
             return unschedulable(api, &pod, &format!("persistentvolume {pv_name:?} not found"));
         }
@@ -318,23 +312,37 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                 continue;
             }
         }
-        if pv_name.is_empty() {
+        if pv.is_none() && let Some(reserved) = local_volume::reserved_volume(api, &pvc) {
+            let name = util::name(&reserved);
+            local_volume::bind(api, &pvc, reserved)?;
+            let Some(current) = api.get_object("", "persistentvolumeclaims", ns, claim)
+                .filter(|current| s(current, "/spec/volumeName") == name && !util::is_deleting(current)) else {
+                return unschedulable(api, &pod, "persistentvolumeclaim has an incompatible volume reservation");
+            };
+            pvc = current;
+            pv = api.get_object("", "persistentvolumes", "", &name);
+            if pv.is_none() {
+                return unschedulable(api, &pod, &format!("persistentvolume {name:?} not found"));
+            }
+        }
+        if let Some(pv) = pv {
+            if local_volume::backing(&pv).is_none() {
+                return unschedulable(api, &pod, "persistentvolume has unsupported backing");
+            }
+            if !local_volume::bound_to(&pv, &pvc) {
+                return unschedulable(api, &pod, "pod has an unbound local persistentvolumeclaim");
+            }
+            local_bound.push(pv);
+        } else {
             if api.integrations().local_provisioner == crate::integrations::LocalProvisioner::Disabled {
                 return unschedulable(api, &pod, "pod has an unbound persistentvolumeclaim and local provisioning is disabled");
             }
             if let Some(existing) = api.get_object("", "persistentvolumes", "", &format!("pvc-{}", util::uid(&pvc)))
-                && let Some(node) = super::local_volume::managed_node(&existing)
+                && let Some(node) = local_volume::managed_node(&existing)
             {
                 pinned.push(node.to_string());
             }
             unbound.push(pvc);
-        } else if let Some(pv) = pv {
-            if super::local_volume::managed_node(&pv).is_some() && s(&pvc, "/status/phase") != "Bound" {
-                return unschedulable(api, &pod, "pod has an unbound local persistentvolumeclaim");
-            }
-            if let Some(node) = volume_node(&pv) {
-                pinned.push(node);
-            }
         }
     }
 
@@ -347,7 +355,9 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let mut best: Option<((usize, f64, usize), String)> = None;
     let volume_constraints = |node: &Value| {
         let node_name = util::name(node);
-        if pinned.iter().any(|name| *name != node_name) {
+        if pinned.iter().any(|name| *name != node_name)
+            || local_bound.iter().any(|pv| local_volume::backing(pv).is_none_or(|source| !source.fits_node(pv, node)))
+        {
             return Err("node(s) had volume node affinity conflict");
         }
         if external_bound.iter().any(|pv| !volume_fits_node(pv, node) || !super::csi::driver_on_node(api, &node_name, super::csi::driver(pv))) {
@@ -435,7 +445,9 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         return unschedulable(api, &pod, "waiting for CSI volume binding");
     }
     for pvc in unbound {
-        provision(api, &pvc, &node)?;
+        if !provision(api, &pvc, &node)? {
+            return unschedulable(api, &pod, "pod has an unbound local persistentvolumeclaim");
+        }
     }
     let mut bound = pod.clone();
     bound["spec"]["nodeName"] = json!(node);
@@ -559,18 +571,25 @@ fn set_scheduled(api: &ApiState, mut pod: Value, status: &str, reason: &str, mes
 }
 
 /// Create a node-local PersistentVolume for `pvc` on `node` and bind both.
-pub(crate) fn provision(api: &ApiState, pvc: &Value, node: &str) -> Result<(), ApiError> {
+fn provision(api: &ApiState, pvc: &Value, node: &str) -> Result<bool, ApiError> {
     let (ns, claim) = util::ns_name(pvc);
+    if !matches!(s(pvc, "/spec/volumeMode"), "" | "Filesystem") {
+        return Ok(false);
+    }
+    // A PV reservation may have arrived since node selection.
+    let pv_name = format!("pvc-{}", util::uid(pvc));
+    if local_volume::reserved_volume(api, pvc).is_some_and(|pv| util::name(&pv) != pv_name) {
+        return Ok(false);
+    }
     let class = s(pvc, "/spec/storageClassName");
     let Some(storage_class) = api.get_object("storage.k8s.io", "storageclasses", "", class) else {
-        return Ok(());
+        return Ok(false);
     };
     if s(&storage_class, "/provisioner") != super::local_volume::PROVISIONER
         || api.integrations().local_provisioner == crate::integrations::LocalProvisioner::Disabled
     {
-        return Ok(());
+        return Ok(false);
     }
-    let pv_name = format!("pvc-{}", util::uid(pvc));
     let storage = pvc.pointer("/spec/resources/requests/storage").cloned().unwrap_or_else(|| json!("1Gi"));
     let access_modes = pvc.pointer("/spec/accessModes").cloned().unwrap_or_else(|| json!(["ReadWriteOnce"]));
     let reclaim = storage_class.get("reclaimPolicy").and_then(Value::as_str).unwrap_or("Delete");
@@ -605,10 +624,16 @@ pub(crate) fn provision(api: &ApiState, pvc: &Value, node: &str) -> Result<(), A
         });
         api.create_object("", "persistentvolumes", None, pv)?
     };
-    if !super::local_volume::provisioned_for(&pv, pvc) {
+    if !local_volume::provisioned_for(&pv, pvc) {
         return Err(ApiError::bad_request("existing persistentvolume does not belong to this claim"));
     }
-    super::local_volume::bind(api, pvc, pv)
+    let volume_name = util::name(&pv);
+    local_volume::bind(api, pvc, pv)?;
+    let bound = api.get_object("", "persistentvolumeclaims", &ns, &claim)
+        .zip(api.get_object("", "persistentvolumes", "", &volume_name))
+        .is_some_and(|(claim, pv)| local_volume::bound_to(&pv, &claim) && !util::is_deleting(&claim)
+            && local_volume::managed_node(&pv) == Some(node));
+    Ok(bound)
 }
 
 #[cfg(test)]
@@ -631,7 +656,7 @@ mod tests {
     }
 
     fn node(name: &str) -> Value {
-        json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": name},
+        json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": name, "labels": {"kubernetes.io/hostname": name}},
             "status": {"allocatable": {"cpu": "2", "memory": "1Gi", "pods": "110"}, "conditions": [{"type": "Ready", "status": "True"}]}})
     }
 
@@ -994,17 +1019,19 @@ mod tests {
     #[test]
     fn a_claim_bound_to_a_local_volume_pins_the_node() {
         let api = new_api();
-        for n in ["a", "b"] {
-            add_node(&api, node(n));
-        }
+        add_node(&api, node("a"));
+        let mut b = node("b");
+        b["metadata"]["labels"]["zone"] = json!("z");
+        add_node(&api, b);
         let pv = json!({"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": "pv-b"},
-            "spec": {"capacity": {"storage": "2Gi"}, "accessModes": ["ReadWriteOnce"], "local": {"path": "/x"},
+            "spec": {"capacity": {"storage": "2Gi"}, "accessModes": ["ReadWriteOnce"], "storageClassName": "local-path", "local": {"path": "/x"},
                 "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
                     {"key": "zone", "operator": "In", "values": ["z"]},
                     {"key": "kubernetes.io/hostname", "operator": "In", "values": ["b"]},
                 ]}]}}}});
         api.create_object("", "persistentvolumes", None, pv).unwrap();
-        api.create_object("", "persistentvolumeclaims", Some("default"), pvc("data", "", "pv-b")).unwrap();
+        api.create_object("", "persistentvolumeclaims", Some("default"), pvc("data", "local-path", "pv-b")).unwrap();
+        local_volume::reconcile_claim(&api, "default", "data").unwrap();
         add_pod(&api, "p", claim_pod("data"));
         schedule(&api, "default", "p").unwrap();
         assert_eq!(node_of(&api, "p"), "b");
@@ -1018,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_bound_to_a_volume_without_node_affinity_does_not_pin() {
+    fn unsupported_persistent_volume_source_stays_pending() {
         let api = new_api();
         add_node(&api, node("a"));
         let pv = json!({"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": "nfs"},
@@ -1026,8 +1053,10 @@ mod tests {
         api.create_object("", "persistentvolumes", None, pv).unwrap();
         api.create_object("", "persistentvolumeclaims", Some("default"), pvc("data", "", "nfs")).unwrap();
         add_pod(&api, "p", claim_pod("data"));
-        schedule(&api, "default", "p").unwrap();
-        assert_eq!(node_of(&api, "p"), "a");
+        local_volume::reconcile_claim(&api, "default", "data").unwrap();
+        assert!(matches!(schedule(&api, "default", "p").unwrap(), Outcome::Unschedulable));
+        assert_eq!(scheduled_message(&api, "p"), "persistentvolume has unsupported backing");
+        assert_eq!(s(&api.get_object("", "persistentvolumeclaims", "default", "data").unwrap(), "/status/phase"), "Pending");
     }
 
     #[test]
@@ -1052,7 +1081,7 @@ mod tests {
         assert_eq!(s(&claim, "/status/capacity/storage"), "2Gi");
         assert_eq!(claim.pointer("/metadata/annotations/volume.kubernetes.io~1selected-node"), Some(&json!("b")));
         let pv = api.get_object("", "persistentvolumes", "", &pv_name).unwrap();
-        assert_eq!(volume_node(&pv).as_deref(), Some("b"));
+        assert_eq!(local_volume::managed_node(&pv), Some("b"));
         assert_eq!(s(&pv, "/spec/persistentVolumeReclaimPolicy"), "Retain");
         assert_eq!(s(&pv, "/spec/claimRef/name"), "data");
         assert_eq!(s(&pv, "/spec/volumeMode"), "Filesystem");
@@ -1060,7 +1089,34 @@ mod tests {
 
         provision(&api, &claim, "a").unwrap();
         assert_eq!(api.store().list("", "persistentvolumes", None).0.len(), 1);
-        assert_eq!(volume_node(&api.get_object("", "persistentvolumes", "", &pv_name).unwrap()).as_deref(), Some("b"));
+        assert_eq!(local_volume::managed_node(&api.get_object("", "persistentvolumes", "", &pv_name).unwrap()), Some("b"));
+    }
+
+    #[test]
+    fn administrative_reservation_wins_before_delayed_local_provisioning() {
+        let api = new_api();
+        for name in ["a", "b"] {
+            add_node(&api, node(name));
+        }
+        api.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name": "reserved"},
+            "spec": {"storageClassName": "local-path", "capacity": {"storage": "2Gi"},
+                "accessModes": ["ReadWriteOnce"], "claimRef": {"namespace": "default", "name": "data"},
+                "local": {"path": "/srv/volumes/data"},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchFields": [
+                    {"key": "metadata.name", "operator": "In", "values": ["b"]},
+                ]}]}},
+            },
+        })).unwrap();
+        api.create_object("", "persistentvolumeclaims", Some("default"), pvc("data", "local-path", "")).unwrap();
+        add_pod(&api, "p", claim_pod("data"));
+        assert!(matches!(schedule(&api, "default", "p").unwrap(), Outcome::Done));
+        assert_eq!(node_of(&api, "p"), "b");
+        let pvc = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+        let (volumes, _) = api.store().list("", "persistentvolumes", None);
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(s(&pvc, "/spec/volumeName"), "reserved");
+        assert!(local_volume::bound_to(&volumes[0], &pvc));
     }
 
     #[test]
@@ -1075,8 +1131,7 @@ mod tests {
             {"name": "a", "persistentVolumeClaim": {"claimName": "none"}},
             {"name": "b", "persistentVolumeClaim": {"claimName": "unknown"}},
         ]}));
-        schedule(&api, "default", "p").unwrap();
-        assert_eq!(node_of(&api, "p"), "a");
+        assert!(matches!(schedule(&api, "default", "p").unwrap(), Outcome::Unschedulable));
         for c in ["none", "unknown"] {
             assert_eq!(s(&api.get_object("", "persistentvolumeclaims", "default", c).unwrap(), "/spec/volumeName"), "");
         }

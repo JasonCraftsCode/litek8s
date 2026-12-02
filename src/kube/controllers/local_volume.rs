@@ -1,6 +1,7 @@
 //! Binding and reclaim of bundled node-local volumes. A Delete PV remains
 //! in the store until the owning node confirms removal of its runtime volume.
 
+use std::path::{Component, Path};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -13,12 +14,14 @@ use crate::kube::server::{ApiError, ApiState};
 pub(crate) const PROVISIONER: &str = "litek8s.dev/local-path";
 pub(crate) const NAMESPACE_PROTECTION: &str = "storage.litek8s.dev/local-volume-namespace-cleanup";
 pub(crate) const RECLAIM_FINALIZER: &str = "storage.litek8s.dev/local-volume-reclaim";
+const BOUND_VOLUME_UID: &str = "storage.litek8s.dev/bound-volume-uid";
+const BIND_COMPLETED: &str = "pv.kubernetes.io/bind-completed";
 
 fn provisioner(pv: &Value) -> &str {
     s(pv, "/metadata/annotations/pv.kubernetes.io~1provisioned-by")
 }
 
-pub(super) fn is_local(pv: &Value) -> bool {
+pub(crate) fn is_local(pv: &Value) -> bool {
     (pv.pointer("/spec/local").is_some_and(Value::is_object)
         || pv.pointer("/spec/hostPath").is_some_and(Value::is_object))
         && pv.pointer("/spec/csi").is_none_or(Value::is_null)
@@ -59,6 +62,118 @@ pub(crate) fn managed_node(pv: &Value) -> Option<&str> {
     node.as_str().filter(|node| !node.is_empty())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Backing<'a> {
+    Managed(&'a str),
+    Path {
+        path: &'a str,
+        host_path_type: &'a str,
+    },
+}
+
+/// The binder and agent use the same supported PV sources.
+pub(crate) fn backing(pv: &Value) -> Option<Backing<'_>> {
+    if !is_local(pv) || !filesystem(pv) {
+        return None;
+    }
+    let spec = pv.get("spec")?.as_object()?;
+    // PersistentVolumeSpec inlines its source. A PV must describe one source.
+    let mut sources = spec.iter().filter(|(key, value)| {
+        !value.is_null()
+            && !matches!(
+                key.as_str(),
+                "capacity"
+                    | "accessModes"
+                    | "claimRef"
+                    | "persistentVolumeReclaimPolicy"
+                    | "storageClassName"
+                    | "mountOptions"
+                    | "volumeMode"
+                    | "nodeAffinity"
+                    | "volumeAttributesClassName"
+            )
+    });
+    let (kind, source) = sources.next()?;
+    if sources.next().is_some() {
+        return None;
+    }
+    if let Some(node) = managed_node(pv) {
+        return Some(Backing::Managed(node));
+    }
+    let path = source.get("path")?.as_str()?;
+    let host_path = Path::new(path);
+    if path.contains('\0')
+        || !host_path.is_absolute()
+        || !host_path
+            .components()
+            .any(|part| matches!(part, Component::Normal(_)))
+        || host_path
+            .components()
+            .any(|part| part == Component::ParentDir)
+        || spec.get("mountOptions").is_some_and(|options| {
+            !options.is_null() && !options.as_array().is_some_and(Vec::is_empty)
+        })
+    {
+        return None;
+    }
+    let affinity = pv
+        .pointer("/spec/nodeAffinity")
+        .filter(|value| !value.is_null());
+    if affinity.is_some_and(|affinity| {
+        affinity
+            .pointer("/required/nodeSelectorTerms")
+            .and_then(Value::as_array)
+            .is_none_or(|terms| {
+                terms.is_empty()
+                    || terms.iter().any(|term| {
+                        !["matchExpressions", "matchFields"].iter().any(|field| {
+                            term.get(field)
+                                .and_then(Value::as_array)
+                                .is_some_and(|entries| !entries.is_empty())
+                        })
+                    })
+            })
+    }) {
+        return None;
+    }
+    let host_path_type = match kind.as_str() {
+        "local"
+            if affinity.is_some()
+                && source
+                    .get("fsType")
+                    .is_none_or(|value| value.is_null() || value == "") =>
+        {
+            "Directory"
+        }
+        "hostPath" => match source.get("type") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(ty)) => match ty.as_str() {
+                "" | "Directory" | "DirectoryOrCreate" | "File" | "FileOrCreate" => ty,
+                _ => return None,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Backing::Path {
+        path,
+        host_path_type,
+    })
+}
+
+impl Backing<'_> {
+    pub(crate) fn fits_node(&self, pv: &Value, node: &Value) -> bool {
+        match self {
+            Backing::Managed(owner) => *owner == s(node, "/metadata/name"),
+            Backing::Path { .. } => super::scheduler::volume_fits_node(pv, node),
+        }
+    }
+}
+
+fn filesystem(obj: &Value) -> bool {
+    matches!(s(obj, "/spec/volumeMode"), "" | "Filesystem")
+}
+
 pub(crate) fn has_finalizer(obj: &Value, finalizer: &str) -> bool {
     obj.pointer("/metadata/finalizers")
         .and_then(Value::as_array)
@@ -66,10 +181,13 @@ pub(crate) fn has_finalizer(obj: &Value, finalizer: &str) -> bool {
 }
 
 pub(crate) fn default_finalizers(pv: &mut Value) {
-    if managed_node(pv).is_none() {
-        return;
+    if managed_node(pv).is_some() {
+        add_finalizers(pv, &[VOLUME_PROTECTION, RECLAIM_FINALIZER]);
     }
-    let entries = pv["metadata"]
+}
+
+fn add_finalizers(obj: &mut Value, finalizers: &[&str]) {
+    let entries = obj["metadata"]
         .as_object_mut()
         .unwrap()
         .entry("finalizers")
@@ -78,7 +196,7 @@ pub(crate) fn default_finalizers(pv: &mut Value) {
         *entries = json!([]);
     }
     if let Some(entries) = entries.as_array_mut() {
-        for finalizer in [VOLUME_PROTECTION, RECLAIM_FINALIZER] {
+        for &finalizer in finalizers {
             if !entries.iter().any(|entry| entry == finalizer) {
                 entries.push(json!(finalizer));
             }
@@ -113,20 +231,67 @@ pub(crate) fn complete_reclaim(
     Ok(())
 }
 
-fn claim_matches(pv: &Value, claim: &Value) -> bool {
+fn reserved_for(pv: &Value, claim: &Value) -> bool {
     let reference = &pv["spec"]["claimRef"];
-    reference.is_null()
-        || (s(reference, "/namespace") == s(claim, "/metadata/namespace")
-            && s(reference, "/name") == s(claim, "/metadata/name")
-            && (s(reference, "/uid").is_empty()
-                || s(reference, "/uid") == s(claim, "/metadata/uid")))
+    reference.is_object()
+        && s(reference, "/namespace") == s(claim, "/metadata/namespace")
+        && s(reference, "/name") == s(claim, "/metadata/name")
+        && (s(reference, "/uid").is_empty() || s(reference, "/uid") == s(claim, "/metadata/uid"))
+}
+
+fn reserved_uid_matches(pv: &Value, claim: &Value) -> bool {
+    !s(pv, "/spec/claimRef/uid").is_empty() && reserved_for(pv, claim)
+}
+
+fn recorded_volume_uid(claim: &Value) -> &str {
+    claim
+        .pointer("/metadata/annotations")
+        .map_or("", |annotations| {
+            annotations
+                .get(BOUND_VOLUME_UID)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        })
+}
+
+fn same_volume(pv: &Value, claim: &Value) -> bool {
+    let uid = recorded_volume_uid(claim);
+    uid.is_empty() || uid == s(pv, "/metadata/uid")
+}
+
+pub(crate) fn bound_to(pv: &Value, claim: &Value) -> bool {
+    s(claim, "/status/phase") == "Bound"
+        && s(pv, "/status/phase") == "Bound"
+        && s(claim, "/spec/volumeName") == s(pv, "/metadata/name")
+        && reserved_uid_matches(pv, claim)
+        && same_volume(pv, claim)
+        && filesystem(claim)
+}
+
+pub(crate) fn mountable(pv: &Value, claim: &Value) -> bool {
+    bound_to(pv, claim) && (!util::is_deleting(claim) || has_finalizer(claim, CLAIM_PROTECTION))
 }
 
 pub(super) fn provisioned_for(pv: &Value, claim: &Value) -> bool {
-    managed_node(pv).is_some()
+    matches!(backing(pv), Some(Backing::Managed(_)))
         && !util::is_deleting(pv)
-        && !s(pv, "/spec/claimRef/uid").is_empty()
-        && claim_matches(pv, claim)
+        && reserved_uid_matches(pv, claim)
+}
+
+/// Even a delayed-binding claim can have a PV reserved by its administrator.
+pub(super) fn reserved_volume(api: &ApiState, claim: &Value) -> Option<Value> {
+    api.store()
+        .list("", "persistentvolumes", None)
+        .0
+        .into_iter()
+        .filter(|pv| {
+            reserved_for(pv, claim)
+                && !util::is_deleting(pv)
+                && (is_local(pv)
+                    || s(pv, "/spec/storageClassName") == s(claim, "/spec/storageClassName")
+                        && pv.pointer("/spec/csi").is_none_or(Value::is_null))
+        })
+        .min_by_key(|pv| backing(pv).is_none() || !fits_claim(pv, claim))
 }
 
 fn fits_claim(pv: &Value, claim: &Value) -> bool {
@@ -147,31 +312,57 @@ fn fits_claim(pv: &Value, claim: &Value) -> bool {
             })
 }
 
-/// Finish either an explicit prebind or an interrupted local provisioning.
+/// Finish an explicit prebind, repair a reservation or finish provisioning.
 /// Commit the PV reservation first, so another claim cannot use those files.
 pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), ApiError> {
     let pv_name = util::name(&pv);
     let requested = s(claim, "/spec/volumeName");
+    let Some(source) = backing(&pv) else {
+        return Ok(());
+    };
+    let managed = match source {
+        Backing::Managed(node) => Some(node.to_owned()),
+        Backing::Path { .. } => None,
+    };
+    let free = pv["spec"]["claimRef"].is_null();
     if util::is_deleting(claim)
-        || util::is_deleting(&pv)
         || (!requested.is_empty() && requested != pv_name)
-        || !is_local(&pv)
-        || !claim_matches(&pv, claim)
-        || s(&pv, "/spec/volumeMode") == "Block"
-        || s(claim, "/spec/volumeMode") == "Block"
+        || !same_volume(&pv, claim)
+        || (!free && !reserved_for(&pv, claim))
+        || !filesystem(claim)
+        || (util::is_deleting(&pv) && !bound_to(&pv, claim))
         // An explicit request for a free PV must satisfy the claim. An
         // existing matching reservation is completed as in syncUnboundClaim.
-        || (pv["spec"]["claimRef"].is_null() && !fits_claim(&pv, claim))
+        || ((requested.is_empty() || free && !binding_completed(claim)) && !fits_claim(&pv, claim))
+    {
+        return Ok(());
+    }
+    if free
+        && !binding_completed(claim)
+        && api
+            .store()
+            .list("", "persistentvolumeclaims", None)
+            .0
+            .iter()
+            .any(|other| {
+                s(other, "/spec/volumeName") == pv_name
+                    && binding_completed(other)
+                    && same_volume(&pv, other)
+            })
     {
         return Ok(());
     }
     let (ns, name) = util::ns_name(claim);
     let uid = util::uid(claim);
-    if s(&pv, "/spec/claimRef/uid") != uid {
-        pv["spec"]["claimRef"] = json!({
-            "apiVersion": "v1", "kind": "PersistentVolumeClaim",
-            "namespace": ns, "name": name, "uid": uid,
-        });
+    let reserved = reserved_uid_matches(&pv, claim);
+    if !util::is_deleting(&pv) && (!reserved || !has_finalizer(&pv, VOLUME_PROTECTION)) {
+        if !reserved {
+            pv["spec"]["claimRef"] = json!({
+                "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                "namespace": ns, "name": name, "uid": uid,
+            });
+        }
+        add_finalizers(&mut pv, &[VOLUME_PROTECTION]);
         pv = api.update_object("", "persistentvolumes", pv)?;
     }
     let pv = volume_phase(api, pv, "Bound")?;
@@ -183,19 +374,19 @@ pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
         .unwrap()
         .entry("annotations")
         .or_insert_with(|| json!({}));
-    annotations["pv.kubernetes.io/bind-completed"] = json!("yes");
+    annotations[BIND_COMPLETED] = json!("yes");
+    annotations[BOUND_VOLUME_UID] = pv["metadata"]["uid"].clone();
     if requested.is_empty() {
         annotations["pv.kubernetes.io/bound-by-controller"] = json!("yes");
     }
-    if let Some(node) = managed_node(&pv) {
+    if let Some(node) = managed {
         annotations["volume.kubernetes.io/selected-node"] = json!(node);
         annotations["volume.kubernetes.io/storage-provisioner"] = json!(PROVISIONER);
     }
+    // The spec and its protection must become visible in the same write.
+    add_finalizers(&mut bound, &[CLAIM_PROTECTION]);
     if &bound != claim {
         bound = api.update_object("", "persistentvolumeclaims", bound)?;
-    }
-    if managed_node(&pv).is_some() {
-        bound = protect(api, "persistentvolumeclaims", bound, CLAIM_PROTECTION, true)?;
     }
     util::write_status(
         api,
@@ -208,30 +399,74 @@ pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
     )
 }
 
+pub(super) fn binding_completed(claim: &Value) -> bool {
+    !recorded_volume_uid(claim).is_empty()
+        || matches!(s(claim, "/status/phase"), "Bound" | "Lost")
+        || s(
+            claim,
+            "/metadata/annotations/pv.kubernetes.io~1bind-completed",
+        ) == "yes"
+}
+
+fn local_binding(api: &ApiState, claim: &Value, pv: Option<&Value>) -> bool {
+    binding_completed(claim)
+        && (is_managed_claim(claim)
+            || if api.integrations().enable_csi {
+                // Older objects lack the PV UID annotation. Adopt them only when
+                // their current PV confirms the local binding.
+                pv.is_some_and(|pv| is_local(pv) && reserved_uid_matches(pv, claim))
+            } else {
+                pv.is_none_or(is_local)
+            })
+}
+
+/// A claim from an older server can be deleted before startup reconciliation.
+pub(crate) fn default_claim_protection(api: &ApiState, claim: &mut Value) {
+    if has_finalizer(claim, CLAIM_PROTECTION) || !binding_completed(claim) {
+        return;
+    }
+    let pv = (!is_managed_claim(claim))
+        .then(|| api.get_object("", "persistentvolumes", "", s(claim, "/spec/volumeName")))
+        .flatten();
+    if local_binding(api, claim, pv.as_ref()) {
+        add_finalizers(claim, &[CLAIM_PROTECTION]);
+    }
+}
+
+fn claim_lost(api: &ApiState, claim: &Value, reason: &str, message: &str) -> Result<(), ApiError> {
+    if s(claim, "/status/phase") != "Lost" {
+        util::write_status(
+            api,
+            "",
+            "persistentvolumeclaims",
+            claim,
+            json!({"phase": "Lost"}),
+        )?;
+        util::record_event(
+            api,
+            claim,
+            "Warning",
+            reason,
+            message,
+            "persistentvolume-controller",
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn reconcile_claim(
     api: &ApiState,
     ns: &str,
     name: &str,
 ) -> Result<super::Requeue, ApiError> {
-    let Some(claim) = api.get_object("", "persistentvolumeclaims", ns, name) else {
+    let Some(mut claim) = api.get_object("", "persistentvolumeclaims", ns, name) else {
         return Ok(None);
     };
-    let Some(pv) = api.get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName"))
-    else {
-        // The claim can outlive a force-removed volume. Let its deletion finish.
-        if util::is_deleting(&claim) && is_managed_claim(&claim) {
-            protect(
-                api,
-                "persistentvolumeclaims",
-                claim,
-                CLAIM_PROTECTION,
-                false,
-            )?;
-        }
-        return Ok(None);
-    };
+    let requested = s(&claim, "/spec/volumeName");
+    let pv = api.get_object("", "persistentvolumes", "", requested);
+    let local = local_binding(api, &claim, pv.as_ref());
     if util::is_deleting(&claim) {
-        if managed_node(&pv).is_some() && !claim_in_use(api, ns, name) {
+        if local && !claim_in_use(api, ns, name) {
             protect(
                 api,
                 "persistentvolumeclaims",
@@ -240,26 +475,61 @@ pub(super) fn reconcile_claim(
                 false,
             )?;
         }
-    } else if s(&claim, "/status/phase") != "Bound" {
+    } else if local {
+        claim = protect(api, "persistentvolumeclaims", claim, CLAIM_PROTECTION, true)?;
+        match pv {
+            None => claim_lost(
+                api,
+                &claim,
+                "ClaimLost",
+                "Bound claim has lost its PersistentVolume",
+            )?,
+            Some(pv)
+                if !same_volume(&pv, &claim)
+                    || (!pv["spec"]["claimRef"].is_null() && !reserved_for(&pv, &claim))
+                    || (util::is_deleting(&pv) && !reserved_uid_matches(&pv, &claim)) =>
+            {
+                claim_lost(
+                    api,
+                    &claim,
+                    "ClaimMisbound",
+                    "PersistentVolume no longer matches this claim's binding",
+                )?;
+            }
+            Some(pv) if backing(&pv).is_none() || !filesystem(&claim) => {
+                claim_lost(
+                    api,
+                    &claim,
+                    "ClaimMisbound",
+                    "PersistentVolume backing is unsupported for this claim",
+                )?;
+            }
+            Some(pv) => bind(api, &claim, pv)?,
+        }
+    } else if !binding_completed(&claim)
+        && let Some(pv) = pv.or_else(|| {
+            requested
+                .is_empty()
+                .then(|| reserved_volume(api, &claim))
+                .flatten()
+        })
+    {
         bind(api, &claim, pv)?;
-    } else if managed_node(&pv).is_some() && claim_matches(&pv, &claim) {
-        protect(api, "persistentvolumeclaims", claim, CLAIM_PROTECTION, true)?;
     }
     Ok(None)
 }
 
 pub(crate) fn is_managed_claim(claim: &Value) -> bool {
-    s(
-        claim,
-        "/metadata/annotations/volume.kubernetes.io~1storage-provisioner",
-    ) == PROVISIONER
+    !recorded_volume_uid(claim).is_empty()
+        || s(
+            claim,
+            "/metadata/annotations/volume.kubernetes.io~1storage-provisioner",
+        ) == PROVISIONER
 }
 
 fn claim_in_use(api: &ApiState, ns: &str, name: &str) -> bool {
     api.store().list("", "pods", Some(ns)).0.iter().any(|pod| {
-        !s(pod, "/spec/nodeName").is_empty()
-            && !util::is_terminal(pod)
-            && super::csi::claims(pod).any(|claim| claim == name)
+        !s(pod, "/spec/nodeName").is_empty() && super::csi::claims(pod).any(|claim| claim == name)
     })
 }
 
@@ -284,7 +554,7 @@ pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
     let current_claim = api.get_object("", "persistentvolumeclaims", &ns, &claim_name);
     let claim = current_claim
         .as_ref()
-        .filter(|claim| claim_matches(&pv, claim));
+        .filter(|claim| reserved_for(&pv, claim));
     if !util::is_deleting(&pv) {
         // Adopt already-bound volumes and persist the deletion intent before
         // removing their API object. Do not change their name or affinity.
@@ -294,15 +564,7 @@ pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         }
         if let Some(claim) = claim {
             let requested = s(claim, "/spec/volumeName");
-            if requested == name
-                || (requested.is_empty() && !uid.is_empty() && managed_node(&pv).is_some())
-            {
-                if s(claim, "/status/phase") != "Bound" {
-                    bind(api, claim, pv)?;
-                }
-                return Ok(None);
-            }
-            if requested.is_empty() && uid.is_empty() {
+            if requested == name || requested.is_empty() {
                 return Ok(None);
             }
         }
@@ -401,6 +663,138 @@ mod tests {
     fn get_claim(api: &ApiState) -> Value {
         api.get_object("", "persistentvolumeclaims", "default", "data")
             .unwrap()
+    }
+
+    fn consumer(api: &ApiState, phase: &str) -> Value {
+        let mut pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "consumer"},
+            "spec": {
+                "nodeName": "worker",
+                "containers": [{"name": "consumer", "image": "busybox"}],
+                "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}],
+            },
+        })).unwrap();
+        pod["status"]["phase"] = json!(phase);
+        api.update_status("", "pods", pod).unwrap()
+    }
+
+    #[test]
+    fn binding_publishes_volume_name_and_claim_protection_together() {
+        let api = open(None);
+        volume(&api, "original", "Retain");
+        claim(&api, "", "1Gi");
+        let mut watch = api.store().subscribe(None).unwrap().live;
+
+        reconcile_claim(&api, "default", "data").unwrap();
+
+        let first_binding = std::iter::from_fn(|| watch.try_recv().ok())
+            .find(|event| {
+                event.key.resource == "persistentvolumeclaims"
+                    && s(&event.object, "/spec/volumeName") == "original"
+            })
+            .expect("claim binding was published");
+        assert!(has_finalizer(&first_binding.object, CLAIM_PROTECTION));
+        assert!(bound_to(&get_pv(&api, "original"), &get_claim(&api)));
+    }
+
+    #[test]
+    fn legacy_claim_delete_waits_for_finished_scheduled_pod_even_without_the_pv() {
+        for phase in ["Succeeded", "Failed"] {
+            let api = open(None);
+            volume(&api, "original", "Retain");
+            claim(&api, "original", "1Gi");
+            reconcile_claim(&api, "default", "data").unwrap();
+            let mut old = get_claim(&api);
+            old["metadata"]["finalizers"] = Value::Null;
+            old["metadata"]["annotations"]
+                .as_object_mut()
+                .unwrap()
+                .remove(BOUND_VOLUME_UID);
+            api.update_object("", "persistentvolumeclaims", old)
+                .unwrap();
+            let pod = consumer(&api, phase);
+
+            api.delete_named("", "persistentvolumeclaims", "default", "data")
+                .unwrap();
+            let deleting = get_claim(&api);
+            assert!(util::is_deleting(&deleting));
+            assert!(has_finalizer(&deleting, CLAIM_PROTECTION));
+            api.store()
+                .delete(
+                    &crate::kube::store::ObjectKey::new("", "persistentvolumes", "", "original"),
+                    None,
+                )
+                .unwrap();
+            reconcile_claim(&api, "default", "data").unwrap();
+            assert_eq!(get_claim(&api), deleting);
+
+            api.delete_current("", "pods", &pod).unwrap();
+            reconcile_claim(&api, "default", "data").unwrap();
+            assert!(
+                api.get_object("", "persistentvolumeclaims", "default", "data")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn a_bound_claim_repairs_its_reservation_and_reports_foreign_claim_uid() {
+        let api = open(None);
+        volume(&api, "original", "Retain");
+        claim(&api, "original", "1Gi");
+        reconcile_claim(&api, "default", "data").unwrap();
+        let claim = get_claim(&api);
+        let mut pv = get_pv(&api, "original");
+        let reference = pv["spec"]["claimRef"].clone();
+
+        for reservation in [Value::Null, json!({"namespace": "default", "name": "data"})] {
+            pv["spec"]["claimRef"] = reservation;
+            let unreserved = api.update_object("", "persistentvolumes", pv).unwrap();
+            assert!(!mountable(&unreserved, &claim));
+            reconcile_claim(&api, "default", "data").unwrap();
+            pv = get_pv(&api, "original");
+            assert_eq!(pv["spec"]["claimRef"], reference);
+            assert!(mountable(&pv, &get_claim(&api)));
+        }
+
+        pv["spec"]["claimRef"]["uid"] = json!("foreign");
+        api.update_object("", "persistentvolumes", pv).unwrap();
+        reconcile_claim(&api, "default", "data").unwrap();
+        assert_eq!(s(&get_claim(&api), "/status/phase"), "Lost");
+        assert_eq!(s(&get_claim(&api), "/spec/volumeName"), "original");
+        assert_eq!(
+            s(&get_pv(&api, "original"), "/spec/claimRef/uid"),
+            "foreign"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_pv_reconciles_the_claim_to_lost_and_a_replacement_stays_unbound() {
+        let api = std::sync::Arc::new(open(None));
+        volume(&api, "original", "Retain");
+        claim(&api, "original", "1Gi");
+        reconcile_claim(&api, "default", "data").unwrap();
+        let controller = tokio::spawn(super::super::run(api.clone()));
+        // Make sure the controller has already subscribed to the store.
+        tokio::task::yield_now().await;
+        api.store()
+            .delete(
+                &crate::kube::store::ObjectKey::new("", "persistentvolumes", "", "original"),
+                None,
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while s(&get_claim(&api), "/status/phase") != "Lost" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        controller.abort();
+        volume(&api, "original", "Retain");
+        reconcile_claim(&api, "default", "data").unwrap();
+        assert_eq!(s(&get_claim(&api), "/status/phase"), "Lost");
+        assert_eq!(s(&get_pv(&api, "original"), "/spec/claimRef/uid"), "");
     }
 
     #[test]

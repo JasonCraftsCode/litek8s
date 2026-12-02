@@ -2934,6 +2934,11 @@ impl ApiState {
             // the race with the controller's startup reconcile.
             super::controllers::local_volume::default_finalizers(&mut old);
         }
+        if rt.group.is_empty() && rt.plural == "persistentvolumeclaims"
+            && !meta(&old).contains_key("deletionTimestamp")
+        {
+            super::controllers::local_volume::default_claim_protection(self, &mut old);
+        }
         if has_finalizers(&old) {
             if meta(&old).contains_key("deletionTimestamp") {
                 return Ok(old);
@@ -4108,7 +4113,7 @@ impl ApiState {
                 use super::controllers::local_volume;
                 local_volume::default_finalizers(obj);
                 if obj.pointer("/status/phase").is_none() {
-                    let bound = if local_volume::managed_node(obj).is_some() {
+                    let bound = if local_volume::is_local(obj) {
                         obj.pointer("/spec/claimRef/uid").and_then(Value::as_str).is_some_and(|uid| !uid.is_empty())
                     } else {
                         obj.pointer("/spec/claimRef").is_some_and(|reference| !reference.is_null())
