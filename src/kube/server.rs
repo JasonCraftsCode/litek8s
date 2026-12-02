@@ -2076,7 +2076,7 @@ async fn resource_request(
     }
 }
 
-pub(crate) fn validate_binding_wire_types(binding: &Value) -> Result<(), ApiError> {
+pub(crate) fn normalize_binding(binding: &mut Value) -> Result<(), ApiError> {
     if !binding.is_object() {
         return Err(ApiError::bad_request("binding must be an object"));
     }
@@ -2095,11 +2095,17 @@ pub(crate) fn validate_binding_wire_types(binding: &Value) -> Result<(), ApiErro
         }
     }
     for field in ["labels", "annotations"] {
-        if let Some(value) = binding["metadata"].get(field)
-            && !value.is_null()
-            && !value.as_object().is_some_and(|map| map.values().all(Value::is_string))
-        {
-            return Err(ApiError::bad_request(format!("binding {field} must be a map of strings")));
+        let Some(value) = binding.get_mut("metadata").and_then(|metadata| metadata.get_mut(field))
+            .filter(|value| !value.is_null()) else { continue };
+        let invalid = || ApiError::bad_request(format!("binding {field} must be a map of strings"));
+        let map = value.as_object_mut().ok_or_else(invalid)?;
+        for entry in map.values_mut() {
+            // Decoding a null map entry into a Kubernetes string leaves its zero value.
+            if entry.is_null() {
+                *entry = Value::String(String::new());
+            } else if !entry.is_string() {
+                return Err(invalid());
+            }
         }
     }
     Ok(())
@@ -2598,8 +2604,8 @@ impl ApiState {
             rt: &binding_type, operation: "CREATE", namespace: ns, name, sub: Some("binding"),
             old: None, dry_run: req.dry_run(), user: req.user.as_ref(),
         };
-        let binding = parse_body(req)?;
-        validate_binding_wire_types(&binding)?;
+        let mut binding = parse_body(req)?;
+        normalize_binding(&mut binding)?;
         let binding = admission::admit(self, &attrs, binding).await?;
         let binding_name = s(&binding, "/metadata/name");
         let binding_namespace = s(&binding, "/metadata/namespace");

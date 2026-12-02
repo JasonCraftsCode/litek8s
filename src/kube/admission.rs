@@ -228,7 +228,7 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
                                     };
                                     patch::json_patch(&mut obj, &ops).map_err(|error| invalid_patch(error.to_string()))?;
                                     if a.rt.group.is_empty() && a.rt.plural == "pods" && a.sub == Some("binding") {
-                                        super::server::validate_binding_wire_types(&obj)
+                                        super::server::normalize_binding(&mut obj)
                                             .map_err(|error| invalid_patch(error.to_string()))?;
                                     }
                                 }
@@ -999,6 +999,36 @@ mod tests {
         let seen = s.seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert!(seen[0].0.starts_with("/invalid"));
+    }
+
+    #[tokio::test]
+    async fn binding_normalizes_null_map_entries_between_webhooks() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|path, request| {
+            let response = if path.starts_with("/first") {
+                let ops = json!([
+                    {"op":"add", "path":"/metadata/labels", "value":{"zone":null}},
+                    {"op":"add", "path":"/metadata/annotations", "value":{"note":null}}
+                ]);
+                json!({"allowed":true, "patchType":"JSONPatch", "patch":b64_patch(ops)})
+            } else {
+                let metadata = &request["request"]["object"]["metadata"];
+                json!({"allowed":metadata["labels"]["zone"] == "" && metadata["annotations"]["note"] == ""})
+            };
+            review(request, response)
+        })).await;
+        let rules = json!({"rules":[{"operations":["CREATE"],"apiGroups":[""],"apiVersions":["v1"],"resources":["pods/binding"]}]});
+        webhook_config(&api, true, "binding-maps", json!([
+            url_hook("first.example.com", &s, "/first", rules.clone()),
+            url_hook("second.example.com", &s, "/second", rules),
+        ]));
+        let pods = api.resource("", "pods").unwrap();
+        let binding = ResourceType { kind: "Binding".into(), ..pods };
+        let request = Attributes { sub: Some("binding"), ..attrs(&binding, "CREATE") };
+        let object = json!({"apiVersion":"v1", "kind":"Binding", "metadata":{"name":"p"},
+            "target":{"kind":"Node", "name":"node-a"}});
+        admit(&api, &request, object).await.unwrap();
+        assert_eq!(s.seen.lock().unwrap().len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

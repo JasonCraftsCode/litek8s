@@ -303,7 +303,8 @@ async fn pod_bindings_reject_stale_and_competing_writers() -> Result<()> {
 
     let binding = |identity: &Value, node: &str| json!({"apiVersion": "v1", "kind": "Binding",
         "metadata": {"namespace": "default", "name": "reused", "uid": identity["metadata"]["uid"],
-            "annotations": {"example.com/replace": node, (format!("example.com/{node}")): "winner"}},
+            "labels": {"zone": null},
+            "annotations": {"example.com/replace": node, "example.com/empty": null, (format!("example.com/{node}")): "winner"}},
         "target": {"kind": "Node", "name": node}});
     let (code, response) = post(&addr, &bind_path, binding(&original, "a")).await?;
     assert_eq!(code, 409, "{response}");
@@ -322,7 +323,7 @@ async fn pod_bindings_reject_stale_and_competing_writers() -> Result<()> {
     let winner = if a.0 == 201 { "a" } else { "b" };
     assert_eq!(stored["spec"]["nodeName"], winner);
     assert_eq!(stored["metadata"]["annotations"], json!({
-        "example.com/keep": "original", "example.com/replace": winner, (format!("example.com/{winner}")): "winner",
+        "example.com/keep": "original", "example.com/replace": winner, "example.com/empty": "", (format!("example.com/{winner}")): "winner",
     }));
     assert_eq!(stored["spec"]["schedulerName"], "alternate");
     assert_eq!(stored["metadata"]["generation"], replacement["metadata"]["generation"]);
