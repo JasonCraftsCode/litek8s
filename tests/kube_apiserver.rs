@@ -92,6 +92,113 @@ async fn discovery_and_default_objects() -> Result<()> {
 }
 
 #[tokio::test]
+async fn standalone_wal_encrypts_api_secret_writes_and_replays_after_restart() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let root = tempfile::tempdir()?;
+    let data = root.path().join("state");
+    let policy = root.path().join("encryption.yaml");
+    let kubeconfig = root.path().join("kubeconfig");
+    std::fs::write(
+        &policy,
+        format!(
+            "apiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\n\
+             resources:\n- resources: [secrets]\n  providers:\n  - aesgcm:\n      keys:\n      - name: api-test\n        secret: {}\n",
+            STANDARD.encode([42; 32]),
+        ),
+    )?;
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_litek8s"));
+        cmd.kill_on_drop(true)
+            .env("LITEK8S_HOME", root.path().join("home"))
+            .args([
+                "apiserver",
+                "--listen",
+                "127.0.0.1:0",
+                "--no-node",
+                "--no-cluster-dns",
+                "--no-observability",
+                "--in-cluster-port",
+                "0",
+                "--authorization-mode",
+                "AlwaysAllow",
+            ])
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("--kubeconfig")
+            .arg(&kubeconfig)
+            .stdout(Stdio::null());
+        cmd
+    };
+    let wait_ready = || async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(content) = std::fs::read(&kubeconfig)
+                    && let Ok(config) = serde_yaml::from_slice::<Value>(&content)
+                    && let Some(addr) = config
+                        .pointer("/clusters/0/cluster/server")
+                        .and_then(Value::as_str)
+                    && let Some(addr) = addr.strip_prefix("https://")
+                    && matches!(get(addr, "/readyz").await, Ok((200, _)))
+                {
+                    return addr.to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("encrypted WAL API server did not become ready")
+    };
+
+    let mut first = command()
+        .arg("--encryption-provider-config")
+        .arg(&policy)
+        .spawn()?;
+    let addr = wait_ready().await?;
+    let secret = json!({
+        "apiVersion": "v1", "kind": "Secret", "metadata": {"name": "wal-secret"},
+        "data": {"password": "YXBpLXRlc3Qtc2VjcmV0"}
+    });
+    let resource = "/api/v1/namespaces/default/secrets";
+    let (status, created) = post(&addr, resource, secret).await?;
+    assert_eq!(status, 201, "{created}");
+    first.kill().await?;
+
+    let wal = data.join("objects.wal");
+    let bytes = std::fs::read(&wal)?;
+    let inspection = String::from_utf8_lossy(&bytes);
+    assert!(inspection.contains("litek8s:wal:aesgcm:v1:"));
+    assert!(!inspection.contains("YXBpLXRlc3Qtc2VjcmV0"));
+    assert!(inspection.contains("\"kind\":\"Namespace\""));
+    std::fs::remove_file(&kubeconfig)?;
+
+    let missing = tokio::time::timeout(Duration::from_secs(5), command().output()).await??;
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr)
+            .contains("encrypted WAL requires --encryption-provider-config")
+    );
+    assert_eq!(std::fs::read(&wal)?, bytes);
+
+    let mut restarted = command()
+        .arg("--encryption-provider-config")
+        .arg(&policy)
+        .spawn()?;
+    let addr = wait_ready().await?;
+    let (status, read) = get(&addr, &format!("{resource}/wal-secret")).await?;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["data"], created["data"]);
+    assert_eq!(
+        read["metadata"]["resourceVersion"],
+        created["metadata"]["resourceVersion"]
+    );
+    restarted.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn reports_where_its_nodes_memory_goes() -> Result<()> {
     let addr = start().await?;
     let (code, mem) = get(&addr, "/litek8s/v1/memory").await?;

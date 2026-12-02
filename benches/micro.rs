@@ -65,6 +65,32 @@ fn filled_store(n: usize) -> Store {
     store
 }
 
+fn wal_fixture(dir: &std::path::Path, encrypted: bool) -> impl Fn() -> Store + '_ {
+    let policy = dir.join("encryption.yaml");
+    if encrypted {
+        // Public fixture key, used only to compare the same workload.
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        std::fs::write(
+            &policy,
+            serde_json::to_vec(&json!({
+                "apiVersion": "apiserver.config.k8s.io/v1", "kind": "EncryptionConfiguration",
+                "resources": [{"resources": ["configmaps"], "providers": [{"aesgcm": {
+                    "keys": [{"name": "bench", "secret": STANDARD.encode([1; 32]) }]
+                }}]}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    move || {
+        if encrypted {
+            Store::open_encrypted(dir, &policy).unwrap()
+        } else {
+            Store::open(Some(dir)).unwrap()
+        }
+    }
+}
+
 fn store(c: &mut Criterion) {
     let mut g = c.benchmark_group("store");
 
@@ -81,16 +107,18 @@ fn store(c: &mut Criterion) {
     });
 
     // Create with the WAL on disk: what `apiserver` does by default.
-    g.bench_function("create/wal", |b| {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(Some(dir.path())).unwrap();
-        let mut i = 0u64;
-        b.iter(|| {
-            i += 1;
-            let name = format!("cm-{i}");
-            store.create(key("default", &name), configmap("default", &name)).unwrap()
-        })
-    });
+    for (label, encrypted) in [("create/wal", false), ("create/wal_encrypted", true)] {
+        g.bench_function(label, |b| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = wal_fixture(dir.path(), encrypted)();
+            let mut i = 0u64;
+            b.iter(|| {
+                i += 1;
+                let name = format!("cm-{i}");
+                store.create(key("default", &name), configmap("default", &name)).unwrap()
+            })
+        });
+    }
 
     let big = filled_store(10_000);
     g.bench_function("get", |b| b.iter(|| big.get(black_box(&key("ns-3", "cm-5003"))).unwrap()));
@@ -131,17 +159,21 @@ fn store(c: &mut Criterion) {
 
     // Replaying a WAL of 10k objects: server start time.
     g.sample_size(10);
-    g.bench_function("open_wal/10000", |b| {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let store = Store::open(Some(dir.path())).unwrap();
-            for i in 0..10_000 {
-                let name = format!("cm-{i}");
-                store.create(key("default", &name), configmap("default", &name)).unwrap();
+    g.throughput(Throughput::Elements(10_000));
+    for (label, encrypted) in [("open_wal/10000", false), ("open_wal_encrypted/10000", true)] {
+        g.bench_function(label, |b| {
+            let dir = tempfile::tempdir().unwrap();
+            let open = wal_fixture(dir.path(), encrypted);
+            {
+                let store = open();
+                for i in 0..10_000 {
+                    let name = format!("cm-{i}");
+                    store.create(key("default", &name), configmap("default", &name)).unwrap();
+                }
             }
-        }
-        b.iter(|| Store::open(Some(dir.path())).unwrap())
-    });
+            b.iter(open)
+        });
+    }
     g.finish();
 }
 

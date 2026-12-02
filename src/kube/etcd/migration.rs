@@ -233,7 +233,16 @@ fn read_local(path: &Path, raft: bool) -> Result<Archive> {
     }
     let mut objects = BTreeMap::new();
     for (index, line) in lines.enumerate() {
-        let line = line?;
+        let line = line.with_context(|| {
+            if raft {
+                format!("cannot read snapshot record at line {}", index + 2)
+            } else {
+                format!(
+                    "cannot read object record at line {}; offline export requires a plaintext WAL",
+                    index + 1
+                )
+            }
+        })?;
         if line.is_empty() {
             continue;
         }

@@ -52,6 +52,7 @@ impl Server {
             node_integrations: Default::default(),
             listen: addr.parse().unwrap(),
             data_dir: Some(dir.to_path_buf()),
+            encryption_provider_config: None,
             kubeconfig_out: None,
             log_requests: false,
             run_node: false,

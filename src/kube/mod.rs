@@ -15,6 +15,7 @@ pub mod crd_schema;
 pub mod defaults;
 pub mod discovery;
 pub mod dns;
+pub(crate) mod encryption;
 pub mod fields;
 pub(crate) mod grpc;
 pub mod ha;

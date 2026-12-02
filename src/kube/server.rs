@@ -66,6 +66,8 @@ pub struct ApiServerConfig {
     pub listen: SocketAddr,
     /// Where the object WAL lives; `None` keeps everything in memory.
     pub data_dir: Option<PathBuf>,
+    /// Optional Kubernetes EncryptionConfiguration for the standalone WAL.
+    pub encryption_provider_config: Option<PathBuf>,
     /// Write a kubeconfig pointing at this server here.
     pub kubeconfig_out: Option<PathBuf>,
     /// Log one line per request to stderr.
@@ -487,6 +489,12 @@ impl ApiState {
 pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     use crate::integrations::StorageBackend;
     let ha_mode = config.cluster_init || config.join_server.is_some() || config.data_dir.as_deref().is_some_and(super::ha::is_member);
+    super::encryption::validate_backend(
+        config.encryption_provider_config.as_deref(),
+        config.data_dir.as_deref(),
+        config.integrations.storage_backend,
+        ha_mode,
+    )?;
     config.integrations.validate(config.data_dir.as_deref(), ha_mode)?;
     if config.run_node {
         config.node_integrations.validate(config.runtime)?;
@@ -521,7 +529,10 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             eprintln!("apiserver: got the cluster's certificates and keys from {server}");
         }
     }
-    let store = Arc::new(Store::open(if ha_mode || external { None } else { config.data_dir.as_deref() })?);
+    let store = Arc::new(match (&config.encryption_provider_config, &config.data_dir) {
+        (Some(policy), Some(dir)) => Store::open_encrypted(dir, policy)?,
+        _ => Store::open(if ha_mode || external { None } else { config.data_dir.as_deref() })?,
+    });
     let etcd = if external {
         Some(super::etcd::Backend::open(&config.integrations, &store, config.data_dir.as_deref().unwrap()).await?)
     } else {

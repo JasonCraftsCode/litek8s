@@ -88,7 +88,9 @@ compaction, snapshots and maintenance. [etcd authentication and authorization](h
    the Raft cluster's maintenance procedure to confirm that a consistent
    snapshot contains its last applied writes. Protect a backup of the
    source and the cluster identity.
-2. Create an object archive with `litek8s storage export-local --wal
+2. If the source WAL is encrypted, follow the plaintext rewrite procedure before
+   exporting. [WAL encryption and rollback](wal-encryption.md#roll-back)
+   Create an object archive with `litek8s storage export-local --wal
    /path/to/objects.wal --output /secure/objects.json`. For Raft, pass
    `--raft-snapshot /path/to/snap-*.snap` with the specific verified
    snapshot file. Exported objects include Secrets and RBAC. Protect the
