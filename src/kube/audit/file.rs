@@ -1,5 +1,6 @@
 //! A single writer for the local JSON Lines log and its size-based rotation.
 
+use std::cmp::Reverse;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -112,7 +113,7 @@ impl LogFile {
                 backups.push((stamp.and_utc(), entry.path()));
             }
         }
-        backups.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        backups.sort_unstable_by_key(|(stamp, _)| Reverse(*stamp));
         let now = Utc::now();
         for (index, (stamp, path)) in backups.into_iter().enumerate() {
             let exceeds_count = self.max_backups != 0 && index >= self.max_backups;
