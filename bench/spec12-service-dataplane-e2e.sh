@@ -151,6 +151,7 @@ fi
 # verifies that the bundled controller still creates its own EndpointSlices.
 k create namespace "$ns"
 created=true
+kn create serviceaccount fixture
 kn apply -f - <<'YAML'
 apiVersion: v1
 kind: Service
@@ -174,6 +175,7 @@ kind: Pod
 metadata: {name: $backend, labels: {backend: $backend}}
 spec:
   nodeName: $node_a
+  serviceAccountName: fixture
   terminationGracePeriodSeconds: 1
   containers:
   - name: web
@@ -184,7 +186,7 @@ YAML
 done
 for client in allowed denied; do
   kn run "$client" --image="$image" --restart=Never --labels="access=$client" \
-    --overrides="{\"spec\":{\"nodeName\":\"$node_b\",\"terminationGracePeriodSeconds\":1}}" --command -- sleep 1800
+    --overrides="{\"spec\":{\"nodeName\":\"$node_b\",\"serviceAccountName\":\"fixture\",\"terminationGracePeriodSeconds\":1}}" --command -- sleep 1800
 done
 kn wait --for=condition=Ready pod/first pod/second pod/allowed pod/denied --timeout=170s
 first_ip=$(kn get pod first -o 'jsonpath={.status.podIP}')
@@ -296,6 +298,7 @@ else
   on_b "sudo kill -STOP $proxy_pid"
 fi
 poll 15 paused_on_worker
+update_started=$SECONDS
 kn patch endpointslice manual --type=merge -p \
   "{\"endpoints\":[{\"addresses\":[\"$second_ip\"],\"conditions\":{\"ready\":true},\"nodeName\":\"$node_a\"}]}"
 # The live proxy on the control-plane node should see the same update
@@ -304,6 +307,7 @@ control_fetch() {
   [[ "$(on_a "curl -fsS --max-time 3 http://$vip/")" == second ]]
 }
 poll 60 control_fetch
+printf 'endpoint_update_seconds=%s\n' "$((SECONDS - update_started))"
 service_fetch first
 assert_exclusive present
 
@@ -322,6 +326,7 @@ poll 45 service_fetch first
 assert_exclusive present
 log 'Worker agent restart during the proxy outage kept the selected owner and existing forwarding'
 
+recovery_started=$SECONDS
 end_outage
 if [[ "$target" == upstream ]]; then
   on_b "sudo crictl stop --timeout 5 $proxy_id" >/dev/null
@@ -330,6 +335,7 @@ if [[ "$target" == upstream ]]; then
 fi
 poll 60 proxy_health "$node_b"
 poll 60 service_fetch second
+printf 'proxy_recovery_seconds=%s\n' "$((SECONDS - recovery_started))"
 assert_exclusive present
 kn delete service manual
 retired() {
