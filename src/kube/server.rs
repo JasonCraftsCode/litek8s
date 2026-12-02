@@ -2701,7 +2701,7 @@ impl ApiState {
             let bytes = if ct == "application/merge-patch+json" {
                 quantity_json::resource_body(&req.body, rt, sub)
             } else {
-                std::borrow::Cow::Borrowed(req.body.as_slice())
+                std::borrow::Cow::Borrowed(req.body.as_ref())
             };
             (None, serde_json::from_slice(&bytes).map_err(invalid_patch)?)
         };
