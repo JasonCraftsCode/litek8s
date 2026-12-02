@@ -1230,10 +1230,11 @@ impl PodRuntime for CriPods {
         Ok(self.inner.streams.exit_code(exec_id))
     }
 
-    async fn exec_check(&self, id: &str, command: Vec<String>, timeout: Duration) -> bool {
-        if !matches!(self.owned_sandbox(id).await, Ok(Some(false))) {
-            return false;
-        }
+    async fn exec_check(&self, id: &str, command: Vec<String>, timeout: Duration) -> Result<bool> {
+        ensure!(
+            self.owned_sandbox(id).await? == Some(false),
+            "CRI exec check requires an owned container"
+        );
         let result: Result<api::ExecSyncResponse> = self
             .runtime(
                 "ExecSync",
@@ -1245,7 +1246,19 @@ impl PodRuntime for CriPods {
                 timeout.saturating_add(RPC_TIMEOUT),
             )
             .await;
-        result.is_ok_and(|response| response.exit_code == 0)
+        match result {
+            Ok(response) => Ok(response.exit_code == 0),
+            // The runtime reports a command timeout as DEADLINE_EXCEEDED.
+            // A locally elapsed RPC deadline has no gRPC status to match.
+            Err(error)
+                if error
+                    .downcast_ref::<GrpcStatus>()
+                    .is_some_and(|status| status.code == 4) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn resize_exec(&self, exec_id: &str, width: u16, height: u16) -> Result<()> {
@@ -1624,39 +1637,65 @@ mod tests {
     use std::convert::Infallible;
 
     #[tokio::test]
-    async fn cri_exec_check_uses_sync_rpc_and_exit_code() {
+    async fn cri_exec_probes_distinguish_results_from_runtime_errors() {
+        use crate::kube::agent::pod::PodMsg;
+        use crate::kube::agent::probe::{self, ProbeKind, ProbeTarget};
+
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("cri.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let attempts = Arc::new(std::sync::Mutex::new(HashMap::<String, usize>::new()));
+        let mock_attempts = attempts.clone();
         let server = tokio::spawn(async move {
             let (io, _) = listener.accept().await.unwrap();
-            let service = service_fn(|request: Request<Incoming>| async move {
-                assert_eq!(request.uri().path(), "/runtime.v1.RuntimeService/ExecSync");
-                let body = request.into_body().collect().await.unwrap().to_bytes();
-                let exec = api::ExecSyncRequest::decode(&body[5..]).unwrap();
-                assert_eq!(exec.container_id, "container");
-                assert_eq!(exec.timeout, 3);
-                assert_eq!(&exec.cmd[..2], ["sh", "-c"]);
-                let output = api::ExecSyncResponse {
-                    exit_code: if exec.cmd[2] == "true" { 0 } else { 17 },
-                    ..Default::default()
+            let service = service_fn(move |request: Request<Incoming>| {
+                let attempts = mock_attempts.clone();
+                async move {
+                    assert_eq!(request.uri().path(), "/runtime.v1.RuntimeService/ExecSync");
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    let exec = api::ExecSyncRequest::decode(&body[5..]).unwrap();
+                    assert_eq!(exec.container_id, "container");
+                    assert_eq!(exec.timeout, 1);
+                    assert_eq!(&exec.cmd[..2], ["sh", "-c"]);
+                    let count = {
+                        let mut attempts = attempts.lock().unwrap();
+                        let count = attempts.entry(exec.cmd[2].clone()).or_default();
+                        *count += 1;
+                        *count
+                    };
+                    if exec.cmd[2] == "slow-success" {
+                        // Command completed, but process setup and output
+                        // delivery together exceed the command's one second.
+                        tokio::time::sleep(Duration::from_millis(1250)).await;
+                    }
+                    let code = match exec.cmd[2].as_str() {
+                        "unavailable" => "14",
+                        "transient" if count < 3 => "14",
+                        "command-timeout" => "4",
+                        _ => "0",
+                    };
+                    let mut frames = Vec::new();
+                    if code == "0" {
+                        let output = api::ExecSyncResponse {
+                            exit_code: if exec.cmd[2] == "exit 17" { 17 } else { 0 },
+                            ..Default::default()
+                        }
+                        .encode_to_vec();
+                        let mut message = vec![0];
+                        message.extend_from_slice(&(output.len() as u32).to_be_bytes());
+                        message.extend_from_slice(&output);
+                        frames.push(Ok::<_, Infallible>(Frame::data(Bytes::from(message))));
+                    }
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("grpc-status", code.parse().unwrap());
+                    frames.push(Ok(Frame::trailers(trailers)));
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(StreamBody::new(stream::iter(frames)))
+                            .unwrap(),
+                    )
                 }
-                .encode_to_vec();
-                let mut message = vec![0];
-                message.extend_from_slice(&(output.len() as u32).to_be_bytes());
-                message.extend_from_slice(&output);
-                let mut trailers = HeaderMap::new();
-                trailers.insert("grpc-status", "0".parse().unwrap());
-                let frames = [
-                    Ok::<_, Infallible>(Frame::data(Bytes::from(message))),
-                    Ok(Frame::trailers(trailers)),
-                ];
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .header("content-type", "application/grpc")
-                        .body(StreamBody::new(stream::iter(frames)))
-                        .unwrap(),
-                )
             });
             http2::Builder::new(TokioExecutor::new())
                 .serve_connection(TokioIo::new(io), service)
@@ -1684,11 +1723,65 @@ mod tests {
             running: true,
         });
 
-        let runtime = super::runtime::NodeRuntime::Cri(cri);
-        let command = |last: &str| vec!["sh".into(), "-c".into(), last.into()];
-        let timeout = Duration::from_secs(3);
-        assert!(runtime.exec_check("container", command("true"), timeout).await);
-        assert!(!runtime.exec_check("container", command("exit 17"), timeout).await);
+        let runtime = Arc::new(super::runtime::NodeRuntime::Cri(cri));
+        let worker = |command: &str| {
+            let (_, started) = tokio::sync::watch::channel(true);
+            let (tx, rx) = mpsc::unbounded_channel();
+            let probe = serde_json::json!({
+                "exec": {"command": ["sh", "-c", command]},
+                "timeoutSeconds": 1,
+                "periodSeconds": 30,
+            });
+            let target = ProbeTarget {
+                container: "app".into(),
+                container_id: "container".into(),
+                sandbox_id: None,
+                host_network: false,
+                host: "127.0.0.1".into(),
+                ports: Vec::new(),
+            };
+            let task = tokio::spawn(probe::run(
+                runtime.clone(),
+                ProbeKind::Liveness,
+                probe,
+                target,
+                started,
+                tx,
+            ));
+            (task, rx)
+        };
+        for (command, expected, calls) in [
+            ("slow-success", true, 1),
+            ("transient", true, 3),
+            ("exit 17", false, 1),
+            ("command-timeout", false, 1),
+        ] {
+            let (task, mut results) = worker(command);
+            let Some(PodMsg::Probe(result)) =
+                tokio::time::timeout(Duration::from_secs(5), results.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!("missing probe result for {command}");
+            };
+            assert_eq!(result.ok, expected, "{command}");
+            assert_eq!(attempts.lock().unwrap()[command], calls);
+            task.abort();
+        }
+        let (task, mut results) = worker("unavailable");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while attempts.lock().unwrap().get("unavailable") != Some(&3) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), results.recv())
+                .await
+                .is_err()
+        );
+        task.abort();
         server.abort();
     }
 }

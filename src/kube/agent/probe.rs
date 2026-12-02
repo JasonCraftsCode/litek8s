@@ -138,7 +138,13 @@ pub(crate) async fn run<R: PodRuntime>(
             wait = (wait * 2).min(period);
         }
         first = false;
-        let ok = tokio::time::timeout(timeout, check(&*rt, &probe, &target, timeout)).await.unwrap_or(false);
+        if tx.is_closed() {
+            return;
+        }
+        let Some(ok) = sample(&*rt, &probe, &target, timeout).await else {
+            // A runtime error tells us nothing about the container's health.
+            continue;
+        };
         let result = ProbeResult { container: target.container.clone(), container_id: target.container_id.clone(), kind, ok };
         if ok {
             fast = false;
@@ -149,6 +155,24 @@ pub(crate) async fn run<R: PodRuntime>(
     }
 }
 
+async fn sample<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarget, timeout: Duration) -> Option<bool> {
+    let Some(command) = exec_command(probe) else {
+        return Some(tokio::time::timeout(timeout, check_network(rt, probe, target, timeout)).await.unwrap_or(false));
+    };
+    // Let the runtime enforce the command deadline. CRI needs additional
+    // time for process setup and to deliver the result after command exit.
+    for _ in 0..3 {
+        if let Ok(ok) = rt.exec_check(&target.container_id, command.clone(), timeout).await {
+            return Some(ok);
+        }
+    }
+    None
+}
+
+fn exec_command(handler: &Value) -> Option<Vec<String>> {
+    Some(handler.pointer("/exec/command")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_string).collect())
+}
+
 /// Run a lifecycle hook handler (`postStart`/`preStop`: exec, httpGet,
 /// tcpSocket or sleep); true when it succeeded.
 pub(crate) async fn run_handler<R: PodRuntime>(rt: &R, handler: &Value, target: &ProbeTarget, timeout: Duration) -> bool {
@@ -157,15 +181,14 @@ pub(crate) async fn run_handler<R: PodRuntime>(rt: &R, handler: &Value, target: 
             tokio::time::sleep(Duration::from_secs(seconds)).await;
             return true;
         }
-        check(rt, handler, target, timeout).await
+        if let Some(command) = exec_command(handler) {
+            return rt.exec_check(&target.container_id, command, timeout).await.unwrap_or(false);
+        }
+        check_network(rt, handler, target, timeout).await
     }).await.unwrap_or(false)
 }
 
-async fn check<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarget, timeout: Duration) -> bool {
-    if let Some(command) = probe.pointer("/exec/command").and_then(Value::as_array) {
-        let command: Vec<String> = command.iter().filter_map(Value::as_str).map(str::to_string).collect();
-        return rt.exec_check(&target.container_id, command, timeout).await;
-    }
+async fn check_network<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarget, timeout: Duration) -> bool {
     if let Some(http) = probe.get("httpGet") {
         let Some(port) = resolve_port(http.get("port"), target) else { return false };
         let host = http.get("host").and_then(Value::as_str).filter(|h| !h.is_empty()).unwrap_or(&target.host);
@@ -277,7 +300,7 @@ async fn dial(host: &str, port: u16, target: &ProbeTarget) -> Dial {
 }
 
 async fn in_pod_ok<R: PodRuntime>(rt: &R, sandbox: &str, command: Vec<String>, timeout: Duration, remember: Option<String>) -> bool {
-    let ok = rt.exec_check(sandbox, command, timeout).await;
+    let ok = rt.exec_check(sandbox, command, timeout).await.unwrap_or(false);
     if let Some(key) = remember.filter(|_| ok) {
         mark_unroutable(&key);
     }
