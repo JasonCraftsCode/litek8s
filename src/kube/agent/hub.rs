@@ -1296,7 +1296,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_distinguishes_namespace_cascade_from_explicit_zero_grace() -> anyhow::Result<()> {
+    async fn api_distinguishes_namespace_cascade_from_zero_grace() -> anyhow::Result<()> {
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1305,6 +1305,12 @@ mod tests {
         let api = Arc::new(ApiState::open(None, address.to_string(), false)?);
         api.create_object("", "namespaces", None, json!({"metadata": {"name": "shop"}}))?;
         let forced = put_pod(&api, pod("forced", "n1", "web", "10.42.0.5"));
+        let mut zero = pod("zero", "n1", "web", "10.42.0.7");
+        zero["spec"]["terminationGracePeriodSeconds"] = json!(0);
+        let zero = put_pod(&api, zero);
+        let mut finished = pod("finished", "n1", "web", "10.42.0.8");
+        finished["status"]["phase"] = json!("Succeeded");
+        let finished = put_pod(&api, finished);
         let cascaded = put_pod(&api, pod("cascaded", "n1", "web", "10.42.0.6"));
         let (tx, mut rx) = mpsc::channel(32);
         let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None));
@@ -1317,6 +1323,8 @@ mod tests {
             }
             for (path, body, expected, expected_force) in [
                 ("/api/v1/namespaces/shop/pods/forced", r#"{"gracePeriodSeconds":0}"#, &forced, true),
+                ("/api/v1/namespaces/shop/pods/zero", "", &zero, true),
+                ("/api/v1/namespaces/shop/pods/finished", r#"{"gracePeriodSeconds":30}"#, &finished, true),
                 ("/api/v1/namespaces/shop", "", &cascaded, false),
             ] {
                 let mut client = tokio::net::TcpStream::connect(address).await?;

@@ -2920,15 +2920,23 @@ impl ApiState {
     ) -> Result<Value, StoreError> {
         let mut marked_force = false;
         if is_pods(rt) {
-            let grace = grace.map(|seconds| if seconds < 0 { 1 } else { seconds });
-            if let Some(marked) = self.graceful_pod_delete(key, &old, expected, grace)? {
+            let node = super::controllers::util::s(&old, "/spec/nodeName");
+            let grace = if node.is_empty() || super::controllers::util::is_terminal(&old) {
+                0
+            } else {
+                match grace.or_else(|| old.pointer("/spec/terminationGracePeriodSeconds").and_then(Value::as_i64)) {
+                    Some(seconds) if seconds < 0 => 1,
+                    Some(seconds) => seconds,
+                    None => 30,
+                }
+            };
+            if let Some(marked) = self.graceful_pod_delete(key, &old, expected, node, grace)? {
                 return Ok(marked);
             }
-            if grace == Some(0)
-                && old.pointer("/spec/nodeName").and_then(Value::as_str).is_some_and(|node| !node.is_empty())
+            if grace == 0 && !node.is_empty()
                 && meta(&old).get("deletionGracePeriodSeconds").and_then(Value::as_i64) != Some(0)
             {
-                // Persist explicit zero grace before removing the Pod. Agents
+                // Persist effective zero grace before removing the Pod. Agents
                 // see the same intent whether they process the update or the deletion.
                 old["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
                 old["metadata"]["deletionGracePeriodSeconds"] = json!(0);
@@ -3017,21 +3025,18 @@ impl ApiState {
         key: &ObjectKey,
         old: &Value,
         expected: Option<u64>,
-        grace: Option<i64>,
+        node: &str,
+        grace: i64,
     ) -> Result<Option<Value>, StoreError> {
-        let node = old.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
-        let phase = old.pointer("/status/phase").and_then(Value::as_str).unwrap_or_default();
-        let grace = grace
-            .or_else(|| old.pointer("/spec/terminationGracePeriodSeconds").and_then(Value::as_i64))
-            .unwrap_or(30)
-            .max(0);
-        let node_ready = !node.is_empty()
-            && self.store.get(&ObjectKey::new("", "nodes", "", node)).is_some_and(|n| {
-                n.pointer("/status/conditions")
-                    .and_then(Value::as_array)
-                    .is_some_and(|cs| cs.iter().any(|c| c["type"] == "Ready" && c["status"] == "True"))
-            });
-        if grace == 0 || !node_ready || matches!(phase, "Succeeded" | "Failed") {
+        if grace == 0 {
+            return Ok(None);
+        }
+        let node_ready = self.store.get(&ObjectKey::new("", "nodes", "", node)).is_some_and(|n| {
+            n.pointer("/status/conditions")
+                .and_then(Value::as_array)
+                .is_some_and(|cs| cs.iter().any(|c| c["type"] == "Ready" && c["status"] == "True"))
+        });
+        if !node_ready {
             return Ok(None);
         }
         let current = meta(old).get("deletionGracePeriodSeconds").and_then(Value::as_i64);
