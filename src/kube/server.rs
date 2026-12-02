@@ -711,8 +711,10 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             external_ip: config.node_external_ip.map(|ip| ip.to_string()),
             loadbalancer_ports: config.loadbalancer_ports,
         };
+        let device_plugins = config.node_integrations.enable_device_plugins;
         match super::agent::node_agent_with_integrations(config.runtime, Some(node_name), node_dir, network, None, config.node_integrations).await {
             Ok(agent) => Some(agent),
+            Err(error) if device_plugins => return Err(error).context("start local node with device plugins"),
             Err(error) => {
                 eprintln!("apiserver: not running a local node: {error:#}");
                 None

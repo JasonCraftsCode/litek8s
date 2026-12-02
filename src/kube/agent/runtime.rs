@@ -81,6 +81,8 @@ pub fn connect_docker() -> Result<Docker> {
 pub enum MountSource {
     /// A directory or file on the node.
     Bind(String),
+    /// A bind source provided by a device plugin, which must already exist.
+    ExistingBind(String),
     /// A named runtime volume (emptyDir, persistent volumes).
     Volume { name: String, subpath: Option<String> },
     Tmpfs,
@@ -152,6 +154,13 @@ pub struct SandboxInfo {
     pub ip: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DeviceMapping {
+    pub host_path: String,
+    pub container_path: String,
+    pub permissions: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ContainerSpec {
     pub name: String,
@@ -198,9 +207,10 @@ pub struct ContainerSpec {
     pub share_process_namespace: bool,
     /// `spec.hostPID`: use the node's PID namespace.
     pub host_pid: bool,
-    /// CDI devices for the container, fully qualified (`nvidia.com/gpu=0`);
-    /// crun only.
+    /// CDI devices for the container, fully qualified (`nvidia.com/gpu=0`).
     pub cdi_devices: Vec<String>,
+    pub devices: Vec<DeviceMapping>,
+    pub annotations: HashMap<String, String>,
 }
 
 /// Why a container with `runAsNonRoot` may not start as `user` (the pod's
@@ -644,6 +654,7 @@ fn docker_mount(m: &MountSpec) -> Mount {
             bind_options = Some(MountBindOptions { create_mountpoint: Some(true), ..Default::default() });
             (MountTypeEnum::BIND, Some(path.clone()), None)
         }
+        MountSource::ExistingBind(path) => (MountTypeEnum::BIND, Some(path.clone()), None),
         MountSource::Volume { name, subpath } => (
             MountTypeEnum::VOLUME,
             Some(name.clone()),

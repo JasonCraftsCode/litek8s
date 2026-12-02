@@ -102,4 +102,14 @@ fn main() {
 
     let cri = protox::compile([root.join("cri/api.proto")], [root]).expect("compile CRI v1 schema");
     prost_build::Config::new().compile_fds(cri).expect("generate CRI v1 types");
+
+    let device_plugin = protox::compile([root.join("device-plugin/api.proto")], [root]).expect("compile device plugin schema");
+    prost_build::Config::new()
+        .btree_map([".v1beta1.ContainerAllocateResponse"])
+        .type_attribute(".v1beta1.ContainerAllocateResponse", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .type_attribute(".v1beta1.Mount", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .type_attribute(".v1beta1.DeviceSpec", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .type_attribute(".v1beta1.CDIDevice", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .compile_fds(device_plugin)
+        .expect("generate device plugin v1beta1 types");
 }

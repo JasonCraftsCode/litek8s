@@ -136,7 +136,7 @@ impl GrpcClient {
         &self,
         path: &str,
         body: Body,
-        timeout: Duration,
+        timeout: Option<Duration>,
         metadata: Option<(&'static str, &'static str)>,
     ) -> Result<Response<Incoming>> {
         let uri = Uri::builder()
@@ -144,11 +144,13 @@ impl GrpcClient {
             .authority(self.authority.clone())
             .path_and_query(path)
             .build()?;
-        let deadline_ms = timeout.as_millis().clamp(1, 99_999_999);
         let mut request = Request::post(uri)
             .header("content-type", "application/grpc")
-            .header("te", "trailers")
-            .header("grpc-timeout", format!("{deadline_ms}m"));
+            .header("te", "trailers");
+        if let Some(timeout) = timeout {
+            let deadline_ms = timeout.as_millis().clamp(1, 99_999_999);
+            request = request.header("grpc-timeout", format!("{deadline_ms}m"));
+        }
         if let Some((name, value)) = metadata {
             request = request.header(name, value);
         }
@@ -184,7 +186,7 @@ impl GrpcClient {
         let message = record(message.into())?;
         tokio::time::timeout(timeout, async {
             let response = self
-                .request(path, Full::new(message).boxed_unsync(), timeout, None)
+                .request(path, Full::new(message).boxed_unsync(), Some(timeout), None)
                 .await?;
             let mut stream = GrpcStream::new(response, None);
             let payload = stream
@@ -225,7 +227,7 @@ impl GrpcClient {
         let request = self.request(
             path,
             StreamBody::new(frames).boxed_unsync(),
-            Duration::from_secs(86_400),
+            Some(Duration::from_secs(86_400)),
             Some(metadata),
         );
         let response = tokio::time::timeout(timeout, request)
@@ -239,11 +241,12 @@ impl GrpcClient {
         path: &str,
         message: impl Into<Bytes>,
         timeout: Duration,
+        deadline: Option<Duration>,
     ) -> Result<GrpcStream> {
         let body = Full::new(record(message.into())?).boxed_unsync();
         let response = tokio::time::timeout(
             timeout,
-            self.request(path, body, Duration::from_secs(86_400), None),
+            self.request(path, body, deadline, None),
         )
         .await
         .with_context(|| format!("gRPC deadline expired opening {path}"))??;

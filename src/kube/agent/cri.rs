@@ -388,11 +388,14 @@ impl CriPods {
 
     fn mount(&self, mount: &MountSpec) -> Result<api::Mount> {
         let host_path = match &mount.source {
-            MountSource::Bind(path) => {
+            MountSource::Bind(path) | MountSource::ExistingBind(path) => {
                 ensure!(
                     Path::new(path).is_absolute(),
                     "CRI mounts need an absolute host path"
                 );
+                if matches!(&mount.source, MountSource::ExistingBind(_)) {
+                    std::fs::metadata(path).with_context(|| format!("device plugin bind source {path}"))?;
+                }
                 path.clone()
             }
             MountSource::Volume { name, subpath } => {
@@ -1010,6 +1013,12 @@ impl PodRuntime for CriPods {
                 .map(|mount| self.mount(mount))
                 .collect::<Result<_>>()?,
             labels: labels.clone(),
+            annotations: spec.annotations.clone(),
+            devices: spec.devices.iter().map(|device| api::Device {
+                container_path: device.container_path.clone(),
+                host_path: device.host_path.clone(),
+                permissions: device.permissions.clone(),
+            }).collect(),
             log_path,
             stdin: spec.stdin,
             stdin_once: spec.stdin_once,
@@ -1372,7 +1381,7 @@ impl CriPods {
         loop {
             let stream = tokio::select! {
                 _ = tx.closed() => return,
-                stream = self.inner.client.server_stream(PATH, Bytes::new(), Duration::from_secs(30)) => stream,
+                stream = self.inner.client.server_stream(PATH, Bytes::new(), Duration::from_secs(30), Some(Duration::from_secs(86_400))) => stream,
             };
             match stream {
                 Ok(mut stream) => loop {

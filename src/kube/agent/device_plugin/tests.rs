@@ -1,0 +1,380 @@
+use super::*;
+use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
+use hyper::body::{Bytes, Frame, Incoming};
+use hyper::server::conn::http2;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use serde_json::json;
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::net::UnixListener;
+use tokio::task::JoinSet;
+
+const RESOURCE: &str = "example.com/device";
+const REGISTER: &str = "/v1beta1.Registration/Register";
+type Body = UnsyncBoxBody<Bytes, Infallible>;
+
+fn frame(message: impl Message) -> Frame<Bytes> {
+    let data = message.encode_to_vec();
+    let mut wire = Vec::with_capacity(5 + data.len());
+    wire.push(0);
+    wire.extend((data.len() as u32).to_be_bytes());
+    wire.extend(data);
+    Frame::data(wire.into())
+}
+
+fn success(message: impl Message) -> Body {
+    let trailers = [("grpc-status".parse().unwrap(), "0".parse().unwrap())]
+        .into_iter()
+        .collect();
+    StreamBody::new(futures_util::stream::iter([
+        Ok(frame(message)),
+        Ok(Frame::trailers(trailers)),
+    ]))
+    .boxed_unsync()
+}
+
+#[derive(Default)]
+struct Calls {
+    allocations: AtomicUsize,
+    starts: AtomicUsize,
+    preferences: AtomicUsize,
+}
+
+struct TestPlugin {
+    health: watch::Sender<api::ListAndWatchResponse>,
+    calls: Arc<Calls>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for TestPlugin {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl TestPlugin {
+    fn start(dir: &Path, endpoint: &str) -> Self {
+        let (health, reports) = watch::channel(devices(true, true));
+        let calls = Arc::new(Calls::default());
+        let listener = UnixListener::bind(dir.join(endpoint)).unwrap();
+        let task_calls = calls.clone();
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    socket = listener.accept() => {
+                        let (socket, _) = socket.unwrap();
+                        let reports = reports.clone();
+                        let calls = task_calls.clone();
+                        connections.spawn(async move {
+                            let service = service_fn(move |request| handle(request, reports.clone(), calls.clone()));
+                            let _ = http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(socket), service).await;
+                        });
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                }
+            }
+        });
+        Self {
+            health,
+            calls,
+            task,
+        }
+    }
+}
+
+async fn handle(
+    request: Request<Incoming>,
+    mut reports: watch::Receiver<api::ListAndWatchResponse>,
+    calls: Arc<Calls>,
+) -> Result<Response<Body>, Infallible> {
+    let (parts, body) = request.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes().slice(5..);
+    let body = match parts.uri.path().rsplit('/').next().unwrap() {
+        "GetDevicePluginOptions" => success(api::DevicePluginOptions {
+            pre_start_required: true,
+            get_preferred_allocation_available: true,
+        }),
+        "ListAndWatch" => {
+            let initial = reports.borrow_and_update().clone();
+            let initial = futures_util::stream::once(async move { Ok(frame(initial)) });
+            let updates = futures_util::stream::unfold(reports, |mut reports| async {
+                reports.changed().await.ok()?;
+                let update = reports.borrow_and_update().clone();
+                Some((Ok(frame(update)), reports))
+            });
+            use futures_util::StreamExt;
+            StreamBody::new(initial.chain(updates)).boxed_unsync()
+        }
+        "GetPreferredAllocation" => {
+            calls.preferences.fetch_add(1, Ordering::Relaxed);
+            let request = api::PreferredAllocationRequest::decode(bytes).unwrap();
+            let last = request.container_requests[0]
+                .available_device_i_ds
+                .last()
+                .unwrap()
+                .clone();
+            success(api::PreferredAllocationResponse {
+                container_responses: vec![api::ContainerPreferredAllocationResponse {
+                    device_i_ds: vec![last],
+                }],
+            })
+        }
+        "Allocate" => {
+            calls.allocations.fetch_add(1, Ordering::Relaxed);
+            let request = api::AllocateRequest::decode(bytes).unwrap();
+            let id = request.container_requests[0].devices_ids[0].clone();
+            success(api::AllocateResponse {
+                container_responses: vec![api::ContainerAllocateResponse {
+                    envs: [("DEVICE_ID".into(), id)].into(),
+                    mounts: vec![api::Mount {
+                        host_path: "/host".into(),
+                        container_path: "/mount".into(),
+                        read_only: true,
+                    }],
+                    devices: vec![api::DeviceSpec {
+                        host_path: "/dev/null".into(),
+                        container_path: "/dev/plugin".into(),
+                        permissions: "r".into(),
+                    }],
+                    annotations: [("example.com/allocated".into(), "yes".into())].into(),
+                    cdi_devices: vec![api::CdiDevice {
+                        name: "example.com/class=item".into(),
+                    }],
+                }],
+            })
+        }
+        "PreStartContainer" => {
+            calls.starts.fetch_add(1, Ordering::Relaxed);
+            let request = api::PreStartContainerRequest::decode(bytes).unwrap();
+            assert_eq!(request.devices_ids.len(), 1);
+            success(api::PreStartContainerResponse {})
+        }
+        other => panic!("unexpected method {other}"),
+    };
+    Ok(Response::builder()
+        .header("content-type", "application/grpc")
+        .body(body)
+        .unwrap())
+}
+
+fn devices(a: bool, b: bool) -> api::ListAndWatchResponse {
+    api::ListAndWatchResponse {
+        devices: [("a", a), ("b", b)]
+            .into_iter()
+            .map(|(id, healthy)| api::Device {
+                id: id.into(),
+                health: if healthy { "Healthy" } else { "Unhealthy" }.into(),
+                topology: None,
+            })
+            .collect(),
+    }
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    dir: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("dp");
+        Self { root, dir }
+    }
+
+    async fn start(&self) -> Registration {
+        Registration::start(self.dir.clone(), self.root.path(), Arc::default())
+            .await
+            .unwrap()
+    }
+
+    async fn register(&self, version: &str, resource: &str, endpoint: &str) -> Result<api::Empty> {
+        rpc(
+            &GrpcClient::unix(self.dir.join("kubelet.sock")),
+            REGISTER,
+            api::RegisterRequest {
+                version: version.into(),
+                endpoint: endpoint.into(),
+                resource_name: resource.into(),
+                options: None,
+            },
+        )
+        .await
+    }
+}
+
+async fn wait_resources(reg: &Registration, capacity: usize, allocatable: usize) {
+    let mut reports = reg.manager.subscribe();
+    let expected = Resource {
+        capacity,
+        allocatable,
+    };
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        reports.wait_for(|report| report.get(RESOURCE) == Some(&expected)),
+    )
+    .await
+    .expect("inventory update")
+    .unwrap();
+}
+
+async fn prepare(
+    reg: &Registration,
+    uid: &str,
+    container: &str,
+    reusable: &[&str],
+) -> Result<ContainerSpec> {
+    let mut spec = ContainerSpec {
+        env: vec!["DEVICE_ID=old".into()],
+        ..ContainerSpec::default()
+    };
+    reg.manager
+        .prepare(
+            uid,
+            container,
+            &json!({"resources": {"limits": {RESOURCE: 1}}}),
+            reusable,
+            &mut spec,
+        )
+        .await?;
+    Ok(spec)
+}
+
+#[tokio::test]
+async fn device_plugin_registers_qualified_resources_and_preserves_socket_ownership() {
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let _plugin = TestPlugin::start(&f.dir, "sample.sock");
+    for (version, resource, endpoint) in [
+        ("v1alpha", RESOURCE, "sample.sock"),
+        ("v1beta1", "kubernetes.io/native", "sample.sock"),
+        ("v1beta1", "example.com/bad name", "sample.sock"),
+        ("v1beta1", RESOURCE, "../sample.sock"),
+        ("v1beta1", RESOURCE, "kubelet.sock"),
+    ] {
+        assert!(f.register(version, resource, endpoint).await.is_err());
+    }
+    assert!(
+        Registration::start(f.dir.clone(), f.root.path(), Arc::default())
+            .await
+            .is_err()
+    );
+    f.register("v1beta1", RESOURCE, "sample.sock")
+        .await
+        .unwrap();
+    wait_resources(&reg, 2, 2).await;
+    drop(reg);
+    assert!(!f.dir.join("kubelet.sock").exists());
+
+    // A process crash can leave the registration socket on disk.
+    let socket = f.dir.join("kubelet.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let _reg = f.start().await;
+}
+
+#[tokio::test]
+async fn device_plugin_health_excludes_unhealthy_devices_and_teardown_releases_ids() {
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    f.register("v1beta1", RESOURCE, "sample.sock")
+        .await
+        .unwrap();
+    wait_resources(&reg, 2, 2).await;
+    plugin.health.send_replace(devices(true, false));
+    wait_resources(&reg, 2, 1).await;
+    let first = prepare(&reg, "one", "init", &[]).await.unwrap();
+    assert_eq!(first.env, ["DEVICE_ID=a"]);
+    assert_eq!(first.cdi_devices, ["example.com/class=item"]);
+    assert!(
+        first.mounts[0].read_only
+            && matches!(&first.mounts[0].source, MountSource::ExistingBind(path) if path == "/host")
+    );
+    assert_eq!(first.devices[0].permissions, "r");
+    assert_eq!(first.annotations["example.com/allocated"], "yes");
+    let mut oci = json!({});
+    cdi::apply_device_mapping(&mut oci, &first.devices[0]).unwrap();
+    assert_eq!(oci["linux"]["devices"][0]["path"], "/dev/plugin");
+    assert_eq!(oci["linux"]["resources"]["devices"][0]["access"], "r");
+
+    assert!(prepare(&reg, "two", "app", &[]).await.is_err());
+    assert_eq!(
+        prepare(&reg, "one", "app", &["init"]).await.unwrap().env,
+        ["DEVICE_ID=a"]
+    );
+    assert!(prepare(&reg, "one", "sidecar", &["init"]).await.is_err());
+
+    plugin.health.send_replace(devices(false, false));
+    wait_resources(&reg, 2, 0).await;
+    assert!(prepare(&reg, "one", "app", &["init"]).await.is_err());
+    plugin.health.send_replace(devices(true, true));
+    wait_resources(&reg, 2, 2).await;
+
+    reg.manager.prune(|uid| uid == "one");
+    assert!(reg.manager.has_allocations("one"));
+    reg.manager.prune(|_| false);
+    verify_disabled(f.root.path()).unwrap();
+    let (left, right) = tokio::join!(
+        prepare(&reg, "two", "app", &[]),
+        prepare(&reg, "three", "app", &[])
+    );
+    assert_ne!(left.unwrap().env, right.unwrap().env);
+
+    drop(plugin);
+    wait_resources(&reg, 2, 0).await;
+    assert!(prepare(&reg, "new", "app", &[]).await.is_err());
+}
+
+#[tokio::test]
+async fn device_plugin_checkpoint_survives_agent_and_plugin_restart() {
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let original = TestPlugin::start(&f.dir, "original.sock");
+    f.register("v1beta1", RESOURCE, "original.sock")
+        .await
+        .unwrap();
+    wait_resources(&reg, 2, 2).await;
+    assert_eq!(
+        prepare(&reg, "one", "app", &[]).await.unwrap().env,
+        ["DEVICE_ID=b"]
+    );
+    assert_eq!(original.calls.preferences.load(Ordering::Relaxed), 1);
+    assert_eq!(original.calls.allocations.load(Ordering::Relaxed), 1);
+    assert_eq!(original.calls.starts.load(Ordering::Relaxed), 1);
+    assert!(verify_disabled(f.root.path()).is_err());
+
+    // New registrations get fresh inventory; allocations come from disk.
+    drop(reg);
+    let reg = f.start().await;
+    assert!(reg.manager.subscribe().borrow().is_empty());
+    assert!(prepare(&reg, "one", "app", &[]).await.is_err());
+    f.register("v1beta1", RESOURCE, "original.sock")
+        .await
+        .unwrap();
+    wait_resources(&reg, 2, 2).await;
+    assert_eq!(
+        prepare(&reg, "one", "app", &[]).await.unwrap().env,
+        ["DEVICE_ID=b"]
+    );
+    assert_eq!(original.calls.allocations.load(Ordering::Relaxed), 1);
+
+    let replacement = TestPlugin::start(&f.dir, "replacement.sock");
+    f.register("v1beta1", RESOURCE, "replacement.sock")
+        .await
+        .unwrap();
+    drop(original);
+    wait_resources(&reg, 2, 2).await;
+    assert_eq!(
+        prepare(&reg, "one", "app", &[]).await.unwrap().env,
+        ["DEVICE_ID=b"]
+    );
+    assert_eq!(replacement.calls.allocations.load(Ordering::Relaxed), 0);
+    assert_eq!(replacement.calls.starts.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        prepare(&reg, "two", "app", &[]).await.unwrap().env,
+        ["DEVICE_ID=a"]
+    );
+}

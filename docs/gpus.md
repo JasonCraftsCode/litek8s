@@ -1,4 +1,10 @@
-# GPUs and other devices (CDI)
+# GPUs and other devices
+
+Linux nodes can advertise devices directly from CDI specs or through a
+Kubernetes v1beta1 device plugin. Direct CDI remains the default on crun.
+See [Device plugins](#device-plugins) to enable registration on a node.
+
+## Bundled CDI
 
 A node with GPUs (or any other device a vendor describes with the
 [Container Device Interface](https://github.com/cncf-tags/container-device-interface))
@@ -7,7 +13,7 @@ DaemonSet: the node agent reads the node's CDI specs, advertises one unit per
 device, and gives each container the devices it asked for. Linux nodes on the
 crun runtime (servers and agents); not the Docker runtime of macOS servers.
 
-## On the node
+### On the node
 
 Install the vendor's driver and its CDI tool, and write the spec. NVIDIA:
 
@@ -36,7 +42,7 @@ Specs are read from `/etc/cdi` and `/var/run/cdi` (later files win for a
 device defined twice); `LITEK8S_CDI_SPEC_DIRS=/a:/b` in the service's
 environment reads others instead, and an empty value turns CDI off.
 
-## In a pod
+### In a Pod
 
 Ask in `limits`, as for any device plugin's resource:
 
@@ -78,13 +84,73 @@ To keep other pods off GPU nodes, taint them (`gpu=true:NoSchedule`, in a
 [cluster file](clusters.md#a-cluster-file) too) and tolerate the taint in
 the GPU pods.
 
+## Device plugins
+
+Pass `--enable-device-plugins` to the `litek8s agent` or the
+`litek8s apiserver` that runs the local node. For managed services, pass it
+through `litek8s install agent` or `litek8s install server`. Apply it on each
+node that runs a plugin. Device plugins require privileged Linux with
+cgroup v2 and the crun or CRI runtime. CRI requires its usual endpoint and
+network configuration, and CDI devices returned by plugins require CDI
+support enabled in the CRI runtime. Install the vendor driver on the host.
+
+The agent listens on `/var/lib/kubelet/device-plugins/kubelet.sock`. Run the
+plugin as a trusted node service or a privileged DaemonSet with that
+directory mounted at the standard path. The directory must be writable
+only by its owner and the plugin must run as the agent's Unix UID. Reserve
+it for one agent or kubelet. A dedicated node can set `--device-plugin-dir`
+to a different absolute host directory and mount it at the path the
+plugin expects. The plugin serves its endpoint in the same directory and
+registers with `v1beta1.Registration/Register`.
+
+The plugin registers a qualified resource such as `vendor.example/gpu`.
+Request a whole number of devices in the container's resource limits, with
+the same request if specified. On a plugin-enabled node, these extended
+resources must be supplied by a registered plugin or bundled CDI.
+Bundled CDI owns any kind it already advertises. For a plugin whose CDI
+spec defines the same kind, pass `--device-plugin-resource vendor.example/gpu`
+to give the plugin ownership of the resource count while leaving that
+CDI spec available for Allocate responses. Repeat the flag for each such
+kind. Drain devices in use before changing their provider.
+
+- **Inventory.** `ListAndWatch` updates the Node's capacity with all
+  reported devices and allocatable with the healthy ones. Disconnecting
+  makes the resource unavailable for new allocations. Its last capacity
+  remains for five minutes, then the resource is removed unless the plugin
+  re-registers. A health change leaves already running containers alone.
+- **Allocation.** Device IDs are exclusive across Pods and concurrently
+  running containers. Ordinary init containers can lend their devices to
+  later containers in the same Pod. If advertised, the agent uses the
+  plugin's preferred allocation and calls its pre-start hook. Allocate
+  responses can add environment variables, bind mounts, device mappings
+  and permissions, runtime annotations, and fully qualified CDI names.
+- **Restart.** The agent recreates `kubelet.sock`. The plugin watches for
+  the new socket and re-registers, as it does with kubelet. A checkpoint
+  in `<node dir>/device-plugin-allocations.json` saves device IDs and the
+  Allocate response by Pod UID and container. A running container keeps
+  its devices. Starting it again requires a registered plugin reporting
+  those IDs as healthy, and reuses the saved response. Keep the node data
+  directory when restarting the agent.
+- **Teardown.** After a Pod terminates or is deleted, the agent confirms
+  its containers are stopped before releasing device IDs. The device plugin
+  protocol has no deallocation RPC. Drain the node before disabling the
+  feature or moving its allocations to another provider.
+
+On a disposable Linux node running litek8s or Kubernetes v1.33.13, run
+`bench/device-plugin-e2e.sh <isolated-kubeconfig> <node> <restart-command> [args...]`
+as root. Use the default socket path and supply the appropriate agent or
+kubelet restart command. The script uses Kubernetes' unmodified
+`sample-device-plugin:1.7` image and checks allocation, contention, agent
+and plugin restart, and device reuse after Pod deletion. It requires
+`kubectl`, `jq`, and registry access for the sample and BusyBox images.
+[Kubernetes device plugin API](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1/api.proto)
+
 ## Not supported
 
-- Time-slicing, MIG partitions and other sharing of one device by several
-  pods (MIG devices that `nvidia-ctk` lists as their own CDI devices are
-  separate units, as any other device).
-- Dynamic Resource Allocation (`resource.k8s.io` ResourceClaims) and device
-  plugins: CDI specs are the only source of devices.
-- Choosing devices by topology (NUMA, NVLink): a pod gets the free devices
-  in the spec's order.
+- Built-in time-slicing or sharing one advertised device ID across Pods.
+  A vendor plugin can expose separate logical devices or MIG partitions
+  as separate IDs.
+- Dynamic Resource Allocation (`resource.k8s.io` ResourceClaims), the
+  separate `plugins_registry` discovery service, and PodResources gRPC.
+- Topology Manager placement (NUMA or NVLink affinity).
 - GPU metrics: run NVIDIA's DCGM exporter and point a Prometheus at it.

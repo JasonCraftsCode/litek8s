@@ -200,20 +200,45 @@ fn device_numbers(node: &Value, host_path: &str) -> Result<(String, i64, i64)> {
     if let (Some(ty), Some(major), Some(minor)) = (ty.clone(), major, minor) {
         return Ok((ty, major, minor));
     }
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let meta = std::fs::metadata(host_path).with_context(|| format!("CDI device node {host_path}"))?;
+    let (found, host_major, host_minor) = host_device_numbers(&meta, host_path)?;
+    Ok((ty.unwrap_or_else(|| found.to_string()), major.unwrap_or(host_major), minor.unwrap_or(host_minor)))
+}
+
+fn host_device_numbers(meta: &std::fs::Metadata, host_path: &str) -> Result<(&'static str, i64, i64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let ft = meta.file_type();
     let found = if ft.is_char_device() {
         "c"
     } else if ft.is_block_device() {
         "b"
     } else {
-        bail!("CDI device node {host_path} is not a device");
+        bail!("{host_path} is not a device node");
     };
     let rdev = meta.rdev();
     let host_major = ((rdev >> 8) & 0xfff | (rdev >> 32) & !0xfff) as i64;
     let host_minor = (rdev & 0xff | (rdev >> 12) & !0xff) as i64;
-    Ok((ty.unwrap_or_else(|| found.to_string()), major.unwrap_or(host_major), minor.unwrap_or(host_minor)))
+    Ok((found, host_major, host_minor))
+}
+
+fn insert_device(config: &mut Value, device: Value, access: &str) {
+    let rule = json!({"allow": true, "type": device["type"], "major": device["major"], "minor": device["minor"], "access": access});
+    let devices = arr(&mut config["linux"], "devices");
+    devices.retain(|existing| existing["path"] != device["path"]);
+    devices.push(device);
+    arr(&mut config["linux"]["resources"], "devices").push(rule);
+}
+
+pub(super) fn apply_device_mapping(config: &mut Value, mapping: &super::runtime::DeviceMapping) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(&mapping.host_path).with_context(|| format!("device plugin mapping {}", mapping.host_path))?;
+    let (ty, major, minor) = host_device_numbers(&meta, &mapping.host_path)?;
+    let device = json!({
+        "path": mapping.container_path, "type": ty, "major": major, "minor": minor,
+        "fileMode": meta.mode() & 0o7777, "uid": meta.uid(), "gid": meta.gid(),
+    });
+    insert_device(config, device, &mapping.permissions);
+    Ok(())
 }
 
 /// One CDI `containerEdits` object onto the OCI config: environment (a
@@ -239,11 +264,8 @@ fn apply_edits(config: &mut Value, edits: &Value) -> Result<()> {
                 dev[field] = v.clone();
             }
         }
-        let devices = arr(&mut config["linux"], "devices");
-        devices.retain(|d| d.get("path").and_then(Value::as_str) != Some(path));
-        devices.push(dev);
         let access = node.get("permissions").and_then(Value::as_str).filter(|p| !p.is_empty()).unwrap_or("rwm");
-        arr(&mut config["linux"]["resources"], "devices").push(json!({"allow": true, "type": ty, "major": major, "minor": minor, "access": access}));
+        insert_device(config, dev, access);
     }
     for m in edits.get("mounts").and_then(Value::as_array).into_iter().flatten() {
         let source = m.get("hostPath").and_then(Value::as_str).context("CDI mount without hostPath")?;
@@ -325,6 +347,18 @@ impl Devices {
     /// Whether `resource` is one of this node's CDI kinds.
     pub fn provides(&self, resource: &str) -> bool {
         self.inventory.contains_key(resource)
+    }
+
+    /// Leave these kinds in the registry for CDI edits from Allocate responses.
+    pub(super) fn exclude(&mut self, resources: &[String]) -> Result<()> {
+        for resource in resources {
+            anyhow::ensure!(
+                !self.held.get_mut().unwrap().values().any(|kinds| kinds.contains_key(resource)),
+                "{resource} is allocated by bundled CDI; drain the node before changing providers"
+            );
+            self.inventory.remove(resource);
+        }
+        Ok(())
     }
 
     /// `count` devices of `kind` for pod `uid`: the ones it already holds,

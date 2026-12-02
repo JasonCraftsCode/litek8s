@@ -562,6 +562,10 @@ impl CrunPods {
                     }
                     (path.clone(), spec::MountKind::Bind)
                 }
+                MountSource::ExistingBind(path) => {
+                    std::fs::metadata(path).with_context(|| format!("device plugin bind source {path}"))?;
+                    (path.clone(), spec::MountKind::Bind)
+                }
                 MountSource::Volume { name, subpath } => {
                     let mut dir = self.volume_dir(name);
                     if let Some(sub) = subpath.as_deref().filter(|s| !s.is_empty()) {
@@ -630,6 +634,12 @@ impl CrunPods {
             cgroups_path: cgroup.clone(),
         };
         let mut config = spec::config(&params)?;
+        for device in &spec.devices {
+            super::cdi::apply_device_mapping(&mut config, device)?;
+        }
+        if !spec.annotations.is_empty() {
+            config["annotations"] = json!(spec.annotations);
+        }
         if !spec.cdi_devices.is_empty() {
             // Read now, not at startup: the vendor tool may have regenerated
             // the specs (a driver upgrade) since.

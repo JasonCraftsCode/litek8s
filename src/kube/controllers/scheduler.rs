@@ -22,18 +22,39 @@ pub(crate) enum Outcome {
 /// Requests of extended resources (anything but cpu, memory, storage and
 /// hugepages), in milli-units: (name, amount).
 pub(crate) fn extended_requests(spec: &Value) -> Vec<(String, i128)> {
+    fn requests(container: &Value) -> impl Iterator<Item = (&str, i128)> {
+        let requests = container.pointer("/resources/requests").and_then(Value::as_object);
+        let limits = container.pointer("/resources/limits").and_then(Value::as_object);
+        requests.into_iter().flatten()
+            .chain(limits.into_iter().flatten().filter(move |(name, _)| requests.is_none_or(|r| !r.contains_key(*name))))
+            .filter(|(name, _)| !matches!(name.as_str(), "cpu" | "memory" | "ephemeral-storage") && !name.starts_with("hugepages-"))
+            .map(|(name, value)| (name.as_str(), quantity::milli_of(value).unwrap_or(0)))
+    }
+
     let mut out: Vec<(String, i128)> = Vec::new();
     for c in spec.get("containers").and_then(Value::as_array).into_iter().flatten() {
-        let reqs = c.pointer("/resources/requests").or_else(|| c.pointer("/resources/limits")).and_then(Value::as_object);
-        for (k, v) in reqs.into_iter().flatten() {
-            if matches!(k.as_str(), "cpu" | "memory" | "ephemeral-storage") || k.starts_with("hugepages-") {
-                continue;
-            }
-            let q = quantity::milli_of(v).unwrap_or(0);
+        for (k, q) in requests(c) {
             match out.iter_mut().find(|(n, _)| n == k) {
                 Some((_, total)) => *total += q,
-                None => out.push((k.clone(), q)),
+                None => out.push((k.to_string(), q)),
             }
+        }
+    }
+    let mut init = std::collections::BTreeMap::<&str, (i128, i128)>::new();
+    for c in spec.get("initContainers").and_then(Value::as_array).into_iter().flatten() {
+        let sidecar = c["restartPolicy"] == "Always";
+        for (name, amount) in requests(c) {
+            let (ongoing, peak) = init.entry(name).or_default();
+            *peak = (*peak).max(*ongoing + amount);
+            if sidecar {
+                *ongoing += amount;
+            }
+        }
+    }
+    for (name, (ongoing, peak)) in init {
+        match out.iter_mut().find(|(n, _)| n == name) {
+            Some((_, app)) => *app = (*app + ongoing).max(peak),
+            None => out.push((name.to_string(), peak)),
         }
     }
     out
@@ -716,6 +737,25 @@ mod tests {
         ]});
         assert_eq!(extended_requests(&spec), vec![("example.com/gpu".to_string(), 3000), ("example.com/fpga".to_string(), 1000)]);
         assert!(extended_requests(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn device_plugin_requests_account_for_init_containers_and_sidecars() {
+        let spec = json!({
+            "initContainers": [
+                {"resources": {"limits": {"example.com/gpu": "4", "example.com/init-only": "1"}}},
+                {"restartPolicy": "Always", "resources": {"limits": {"example.com/gpu": "2"}}},
+                {"resources": {"limits": {"example.com/gpu": "3"}}},
+                {"restartPolicy": "Always", "resources": {"limits": {"example.com/gpu": "1"}}}
+            ],
+            "containers": [
+                {"resources": {"requests": {"cpu": "1"}, "limits": {"example.com/gpu": "3"}}}
+            ]
+        });
+        assert_eq!(extended_requests(&spec), vec![("example.com/gpu".into(), 6000), ("example.com/init-only".into(), 1000)]);
+        let mut init_peak = spec;
+        init_peak["initContainers"][2]["resources"]["limits"]["example.com/gpu"] = json!("5");
+        assert_eq!(extended_requests(&init_peak)[0].1, 7000);
     }
 
     #[test]

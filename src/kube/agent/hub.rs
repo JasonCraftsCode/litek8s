@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
+use super::device_plugin::{self, Resources};
 use super::netpol::{self, PodRules};
 use super::overlay::{ANNOTATION_ENDPOINT, ANNOTATION_PUBLIC_KEY, NodePeer};
 use super::relay::{self, MeshNode, Route};
@@ -238,6 +239,7 @@ impl AgentHub {
             }
         });
         let dns_ip = api.cluster_dns.get().copied();
+        let device_plugin_reports = features.iter().any(|f| f == device_plugin::FEATURE);
         let _ = tx
             .send(Frame::Control(Message::Welcome {
                 node: node_name.clone(),
@@ -250,13 +252,15 @@ impl AgentHub {
                 network_policy: features.iter().any(|f| f == netpol::FEATURE),
                 pod_events: features.iter().any(|f| f == super::protocol::POD_EVENTS_FEATURE),
                 csi_enabled: api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE),
+                device_plugin_reports,
             }))
             .await;
         let policies = features.iter().any(|f| f == netpol::FEATURE);
         let guards = features.iter().any(|f| f == netpol::GUARD_FEATURE);
         let feed_task = tokio::spawn(feed_pods(api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards)));
 
-        let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
+        let mut status = node.get("status").cloned().unwrap_or_else(|| json!({}));
+        let mut devices = Resources::new();
         // This connection's metric series ids → the store's.
         let mut metric_ids: HashMap<u32, Option<u32>> = HashMap::new();
         let result = async {
@@ -267,6 +271,17 @@ impl AgentHub {
                 };
                 let Some(frame) = frame else { break };
                 match frame {
+                    Frame::Control(Message::DevicePluginResources { resources }) if device_plugin_reports => {
+                        if hub.nodes.lock().unwrap().get(&node_name).is_some_and(|c| c.id == conn_id) {
+                            let resources = resources.into_iter().filter(|(name, r)| {
+                                device_plugin::valid_resource(name) && r.allocatable <= r.capacity
+                                    && !node.pointer("/status/capacity").is_some_and(|cap| cap.get(name).is_some())
+                            }).collect();
+                            write_device_resources(&api, &node_name, &devices, &resources)?;
+                            set_device_resources(&mut status, &devices, &resources);
+                            devices = resources;
+                        }
+                    }
                     Frame::Control(Message::Heartbeat) => {
                         renew_lease(&api, &node_name);
                         if ensure_ready(&api, &node_name, &status) {
@@ -364,6 +379,36 @@ fn register_node(api: &ApiState, node: &Value) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{e}"))?,
     };
     util::write_status(api, "", "nodes", &current, status).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+fn write_device_resources(api: &ApiState, node: &str, previous: &Resources, resources: &Resources) -> Result<()> {
+    for attempt in 0..5 {
+        let Some(current) = api.get_object("", "nodes", "", node) else { return Ok(()) };
+        let mut status = current["status"].clone();
+        set_device_resources(&mut status, previous, resources);
+        match util::write_status(api, "", "nodes", &current, status) {
+            Err(err) if err.is_conflict() && attempt < 4 => continue,
+            result => return result.map_err(|err| anyhow::anyhow!("device plugin resources for {node}: {err}")),
+        }
+    }
+    unreachable!()
+}
+
+fn set_device_resources(status: &mut Value, previous: &Resources, resources: &Resources) {
+    for field in ["capacity", "allocatable"] {
+        if !resources.is_empty() && !status.get(field).is_some_and(Value::is_object) {
+            status[field] = json!({});
+        }
+        if let Some(values) = status.get_mut(field).and_then(Value::as_object_mut) {
+            for name in previous.keys().filter(|name| !resources.contains_key(*name)) {
+                values.remove(name);
+            }
+        }
+    }
+    for (name, count) in resources {
+        status["capacity"][name] = json!(count.capacity.to_string());
+        status["allocatable"][name] = json!(count.allocatable.to_string());
+    }
 }
 
 fn micro_time() -> String {
@@ -1289,6 +1334,57 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("events never matched: {:?}", shop_events(api));
+    }
+
+    #[tokio::test]
+    async fn device_plugin_reports_preserve_bundled_capacity_and_survive_readiness_updates() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let (agent_end, server_end) = tokio::io::duplex(1 << 20);
+        let _server = tokio::spawn(AgentHub::serve_agent(api.clone(), server_end, "10.0.0.1".into(), 6443, None));
+        let (mut r, mut w) = tokio::io::split(agent_end);
+        let node = json!({
+            "metadata": {"name": "n1"},
+            "status": {
+                "capacity": {"cpu": "4", "example.com/bundled": "3"},
+                "allocatable": {"cpu": "4", "example.com/bundled": "3"},
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }
+        });
+        let hello = Message::Hello { node, features: vec![device_plugin::FEATURE.into()] };
+        write_frame(&mut w, &Frame::Control(hello)).await.unwrap();
+        let msgs = until(&mut r, |m| matches!(m, Message::Welcome { .. })).await;
+        assert!(matches!(msgs.last().unwrap(), Message::Welcome { device_plugin_reports: true, .. }));
+
+        let report = Message::DevicePluginResources { resources: [
+            ("example.com/device".into(), device_plugin::Resource { capacity: 2, allocatable: 1 }),
+            ("example.com/bundled".into(), device_plugin::Resource { capacity: 9, allocatable: 9 }),
+        ].into() };
+        let ack = async |r: &mut _| {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if matches!(read_frame(r).await.unwrap().unwrap(), Frame::Control(Message::HeartbeatAck)) {
+                        return;
+                    }
+                }
+            }).await.unwrap();
+        };
+        write_frame(&mut w, &Frame::Control(report)).await.unwrap();
+        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: false })).await.unwrap();
+        ack(&mut r).await;
+        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: true })).await.unwrap();
+        ack(&mut r).await;
+
+        let current = || api.get_object("", "nodes", "", "n1").unwrap();
+        assert!(util::condition_true(&current(), "Ready"));
+        assert_eq!(current()["status"]["capacity"], json!({"cpu": "4", "example.com/bundled": "3", "example.com/device": "2"}));
+        assert_eq!(current()["status"]["allocatable"], json!({"cpu": "4", "example.com/bundled": "3", "example.com/device": "1"}));
+
+        write_frame(&mut w, &Frame::Control(Message::DevicePluginResources { resources: Resources::new() })).await.unwrap();
+        write_frame(&mut w, &Frame::Control(Message::Heartbeat)).await.unwrap();
+        ack(&mut r).await;
+        for field in ["capacity", "allocatable"] {
+            assert_eq!(current()["status"][field], json!({"cpu": "4", "example.com/bundled": "3"}));
+        }
     }
 
     #[tokio::test]
