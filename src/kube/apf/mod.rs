@@ -914,11 +914,13 @@ mod tests {
     }
 
     fn queue_fixture(queues: usize, length: usize) -> Arc<Mutex<State>> {
-        let mut state = State::default();
-        state.seats = SeatPool {
-            budget: 1,
-            used: 1,
-            executing: 0,
+        let mut state = State {
+            seats: SeatPool {
+                budget: 1,
+                used: 1,
+                executing: 0,
+            },
+            ..State::default()
         };
         let flow = config::mandatory_flow("catch-all");
         let mode = Mode::Queue(Queuing {
