@@ -662,6 +662,7 @@ async fn hpa_resumes_scale_writes_after_leader_failover() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_volume_reclaims_on_a_follower_across_leader_failover() -> anyhow::Result<()> {
+    use anyhow::Context;
     use litek8s::kube::agent::protocol::{
         Frame, Message, VOLUME_RECLAIM_FEATURE, read_frame, write_frame,
     };
@@ -686,13 +687,30 @@ async fn local_volume_reclaims_on_a_follower_across_leader_failover() -> anyhow:
     let token = std::fs::read_to_string(root.path().join("s1/join-token"))?;
     let mut client = Client::new(&format!("https://{follower}"), &token, node, &root.path().join(node))?;
     client.join().await?;
-    let mut session = client.connect().await?;
-    write_frame(&mut session, &Frame::Control(Message::Hello {
+    let hello = Frame::Control(Message::Hello {
         node: json!({"metadata":{"name":node},"status":{}}),
         features: vec![VOLUME_RECLAIM_FEATURE.into()],
-    })).await?;
-    let welcome = tokio::time::timeout(T, read_frame(&mut session)).await??;
-    assert!(matches!(welcome, Some(Frame::Control(Message::Welcome { .. }))));
+    });
+    let mut session = tokio::time::timeout(T, async {
+        loop {
+            let mut session = client.connect().await?;
+            write_frame(&mut session, &hello).await?;
+            match read_frame(&mut session).await? {
+                Some(Frame::Control(Message::Welcome { node: registered, .. })) => {
+                    assert_eq!(registered, node);
+                    return anyhow::Ok(session);
+                }
+                Some(_) => anyhow::bail!("expected Welcome from the follower"),
+                None => {
+                    // A concurrent Node update can close the registration
+                    // stream. Real agents reconnect to the server after EOF.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    })
+    .await
+    .context("follower did not welcome the reclaim worker")??;
 
     let volumes = "/api/v1/persistentvolumes";
     let name = "follower-disk";
