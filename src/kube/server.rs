@@ -465,7 +465,7 @@ impl ApiState {
         }
         self.prepare_create(rt, ns, &mut obj, false)
             .map_err(|e| anyhow::anyhow!(e.message))?;
-        default_volume_backing(rt, &mut obj);
+        prepare_volume_create(rt, &mut obj).map_err(|e| anyhow::anyhow!(e.message))?;
         match self.store.create(key, obj) {
             Ok(stored) => {
                 self.after_write(rt, &stored);
@@ -2580,7 +2580,7 @@ impl ApiState {
             user: req.user.as_ref(),
         };
         let mut obj = admission::admit(self, &attrs, obj).await?;
-        default_volume_backing(rt, &mut obj);
+        prepare_volume_create(rt, &mut obj)?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         if is_pods(rt) {
             // Mutating webhooks may add containers: default them too.
@@ -2658,6 +2658,7 @@ impl ApiState {
             user: req.user.as_ref(),
         };
         let mut new = admission::admit(self, &attrs, new).await?;
+        keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
         let expected = validate_volume_update(rt, &old, &new, name, expected)?;
         self.check_rbac_escalation(rt, ns, &new, req)?;
         self.track_fields(rt, Some(&old), &mut new, incoming, req, sub);
@@ -2717,7 +2718,7 @@ impl ApiState {
                         user: req.user.as_ref(),
                     };
                     let mut obj = admission::admit(self, &attrs, obj).await?;
-                    default_volume_backing(rt, &mut obj);
+                    prepare_volume_create(rt, &mut obj)?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
                     set_managed_fields(&mut obj, entries);
                     if req.dry_run() {
@@ -2778,6 +2779,7 @@ impl ApiState {
                 user: req.user.as_ref(),
             };
             let mut new = admission::admit(self, &attrs, new).await?;
+            keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, explicit_rv.or(stored_rv))?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
             match applied {
@@ -5004,7 +5006,7 @@ impl ApiState {
         self.prepare_create(&rt, ns, &mut obj, true)?;
         let name = name_of(&obj);
         let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
-        default_volume_backing(&rt, &mut obj);
+        prepare_volume_create(&rt, &mut obj)?;
         if is_pods(&rt) {
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
@@ -5053,7 +5055,9 @@ impl ApiState {
         let old = if super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
         let expected = resource_version(&obj);
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
+        let bound_volume_uid = claim_volume_uid(&rt, &new).cloned();
         let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;
+        keep_claim_volume_uid(&rt, &mut new, bound_volume_uid.as_ref())?;
         let expected = validate_volume_update(&rt, &old, &new, &name, expected)?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
         self.commit_update(&rt, key, new, expected)
@@ -5297,12 +5301,46 @@ fn item_order(obj: &Value) -> (&str, &str) {
     )
 }
 
-fn default_volume_backing(rt: &ResourceType, obj: &mut Value) {
+fn prepare_volume_create(rt: &ResourceType, obj: &mut Value) -> Result<(), ApiError> {
     if rt.group.is_empty() && rt.plural == "persistentvolumes" {
         use super::controllers::local_volume;
         local_volume::default_backing(obj);
         local_volume::default_finalizers(obj);
     }
+    keep_claim_volume_uid(rt, obj, None)
+}
+
+fn claim_volume_uid<'a>(rt: &ResourceType, obj: &'a Value) -> Option<&'a Value> {
+    use super::controllers::local_volume::BOUND_VOLUME_UID;
+
+    if rt.group.is_empty() && rt.plural == "persistentvolumeclaims" {
+        meta(obj).get("annotations")?.get(BOUND_VOLUME_UID)
+    } else {
+        None
+    }
+}
+
+/// The local binder owns the reverse identity used to protect volumes from reclaim.
+fn keep_claim_volume_uid(rt: &ResourceType, obj: &mut Value, uid: Option<&Value>) -> Result<(), ApiError> {
+    use super::controllers::local_volume::BOUND_VOLUME_UID;
+
+    if claim_volume_uid(rt, obj) == uid {
+        return Ok(());
+    }
+    if let Some(uid) = uid {
+        let metadata = obj.get_mut("metadata").and_then(Value::as_object_mut)
+            .ok_or_else(|| ApiError::bad_request("metadata must be an object"))?;
+        let annotations = metadata.entry("annotations").or_insert_with(|| json!({}));
+        if annotations.is_null() {
+            *annotations = json!({});
+        }
+        annotations.as_object_mut()
+            .ok_or_else(|| ApiError::bad_request("metadata.annotations must be an object"))?
+            .insert(BOUND_VOLUME_UID.into(), uid.clone());
+    } else if let Some(annotations) = obj.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut) {
+        annotations.remove(BOUND_VOLUME_UID);
+    }
+    Ok(())
 }
 
 /// Keep binding and reclaim preconditions tied to the same stored revision,

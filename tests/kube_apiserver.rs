@@ -1451,6 +1451,85 @@ async fn pvc_volume_name_can_only_be_set_once() -> Result<()> {
 }
 
 #[tokio::test]
+async fn claim_metadata_writes_preserve_the_volume_identity_used_for_reclaim() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let state = Arc::new(ApiState::open(None, addr.clone(), false)?);
+    let controllers = tokio::spawn(litek8s::kube::controllers::run(state.clone()));
+    let server = tokio::spawn(serve_listener(state, listener));
+    let claims = "/api/v1/namespaces/default/persistentvolumeclaims";
+    let volumes = "/api/v1/persistentvolumes";
+    let key = "storage.litek8s.dev/bound-volume-uid";
+    let merge = "application/merge-patch+json";
+
+    for (name, apply) in [("data", false), ("apply-data", true)] {
+        let claim = json!({
+            "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": name, "annotations": {(key): "injected"}},
+            "spec": {"volumeName": "disk", "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}}},
+        });
+        let (code, created) = if apply {
+            let path = format!("{claims}/{name}?fieldManager=fixture");
+            call(&addr, "PATCH", &path, "application/apply-patch+yaml", &claim.to_string()).await?
+        } else {
+            post(&addr, claims, claim).await?
+        };
+        assert_eq!(code, 201, "{created}");
+        assert!(created["metadata"]["annotations"].get(key).is_none(), "{created}");
+    }
+
+    let (code, pv) = post(&addr, volumes, json!({
+        "metadata": {"name": "disk"},
+        "spec": {
+            "accessModes": ["ReadWriteOnce"], "capacity": {"storage": "1Gi"},
+            "claimRef": {"namespace": "default", "name": "data"},
+            "persistentVolumeReclaimPolicy": "Delete",
+            "local": {"path": "/var/lib/litek8s/volumes/disk"},
+            "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "kubernetes.io/hostname", "operator": "In", "values": ["worker"]}
+            ]}]}},
+        },
+    })).await?;
+    assert_eq!(code, 201, "{pv}");
+    let uid = &pv["metadata"]["uid"];
+    let path = format!("{claims}/data");
+    let mut bound = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (_, claim) = get(&addr, &path).await?;
+            if claim["status"]["phase"] == "Bound" {
+                return Ok::<_, anyhow::Error>(claim);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await??;
+    assert_eq!(&bound["metadata"]["annotations"][key], uid);
+
+    let spoofed = json!({"metadata": {"annotations": {(key): "wrong", "example.com/edit": "kept"}}});
+    for path in [&path, &format!("{path}/status")] {
+        let (code, updated) = call(&addr, "PATCH", path, merge, &spoofed.to_string()).await?;
+        assert_eq!(code, 200, "{updated}");
+        assert_eq!(&updated["metadata"]["annotations"][key], uid);
+        assert_eq!(updated["metadata"]["annotations"]["example.com/edit"], "kept");
+        bound = updated;
+    }
+    bound["metadata"].as_object_mut().unwrap().remove("annotations");
+    let (code, omitted) = call(&addr, "PUT", &path, "application/json", &bound.to_string()).await?;
+    assert_eq!(code, 200, "{omitted}");
+    assert_eq!(&omitted["metadata"]["annotations"][key], uid);
+
+    let (code, deleting) = call(&addr, "DELETE", &format!("{volumes}/disk"), "application/json", "").await?;
+    assert!(matches!(code, 200 | 202), "{deleting}");
+    let (_, current) = get(&addr, &format!("{volumes}/disk")).await?;
+    assert!(current["metadata"]["finalizers"].as_array()
+        .is_some_and(|finalizers| finalizers.contains(&json!("kubernetes.io/pv-protection"))));
+    assert_eq!(&get(&addr, &path).await?.1["metadata"]["annotations"][key], uid);
+    controllers.abort();
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn deleting_local_pv_can_switch_to_retain_only_while_protected() -> Result<()> {
     let addr = start().await?;
     let volumes = "/api/v1/persistentvolumes";
