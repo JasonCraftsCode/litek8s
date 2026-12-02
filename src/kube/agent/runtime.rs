@@ -12,7 +12,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use std::path::{Component, Path, PathBuf};
 use bollard::Docker;
 use sha2::{Digest, Sha256};
 use bollard::container::{
@@ -638,6 +639,28 @@ async fn local_shell(script: &str, stdin: Option<&str>) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// An existing ordinary file or directory inside a bound hostPath. Docker and
+/// containerd receive that path. Symlinks may stay inside the volume; a path
+/// that leaves it is rejected.
+pub(crate) fn ordinary_host_subpath(root: &Path, subpath: &str) -> Result<PathBuf> {
+    ensure!(root.is_absolute(), "hostPath must be absolute");
+    let root = root.canonicalize().context("hostPath does not exist")?;
+    ensure!(root != Path::new("/"), "hostPath must be below the host root");
+    ensure!(root.is_dir(), "hostPath subPath requires a directory source");
+    let relative = Path::new(subpath);
+    ensure!(
+        !subpath.is_empty()
+            && !subpath.contains('\0')
+            && relative.components().all(|part| matches!(part, Component::Normal(_))),
+        "invalid hostPath subPath"
+    );
+    let resolved = root.join(relative).canonicalize().context("hostPath subPath must be an existing file or directory")?;
+    ensure!(resolved.starts_with(&root) && resolved != root, "hostPath subPath escapes its volume");
+    let metadata = std::fs::symlink_metadata(&resolved)?;
+    ensure!(metadata.is_file() || metadata.is_dir(), "hostPath subPath must be a directory or regular file");
+    Ok(resolved)
+}
+
 fn docker_mount(m: &MountSpec) -> Result<Mount> {
     let mut bind_options = None;
     // A memory-backed emptyDir is world-writable, as the kubelet makes it;
@@ -650,16 +673,23 @@ fn docker_mount(m: &MountSpec) -> Result<Mount> {
             (MountTypeEnum::BIND, Some(path.clone()), None)
         }
         MountSource::HostPath { path, subpath, create_dir } => {
-            if subpath.is_some() {
-                bail!("hostPath persistent volume subPath requires crun");
-            }
+            let source = match subpath {
+                Some(subpath) => ordinary_host_subpath(Path::new(path), subpath)?.to_string_lossy().into_owned(),
+                None => path.clone(),
+            };
             let propagation = match m.propagation {
                 Propagation::Private => None,
                 Propagation::HostToContainer => Some(MountBindOptionsPropagationEnum::RSLAVE),
                 Propagation::Bidirectional => Some(MountBindOptionsPropagationEnum::RSHARED),
             };
-            bind_options = Some(MountBindOptions { create_mountpoint: Some(*create_dir), propagation, ..Default::default() });
-            (MountTypeEnum::BIND, Some(path.clone()), None)
+            // The selected file or directory already exists. Creating a mountpoint
+            // would turn a file subPath into a directory.
+            bind_options = Some(MountBindOptions {
+                create_mountpoint: Some(*create_dir && subpath.is_none()),
+                propagation,
+                ..Default::default()
+            });
+            (MountTypeEnum::BIND, Some(source), None)
         }
         MountSource::Volume { name, subpath } => (
             MountTypeEnum::VOLUME,
@@ -1440,12 +1470,42 @@ mod tests {
         assert_eq!(options.create_mountpoint, Some(false));
         assert_eq!(options.propagation, Some(MountBindOptionsPropagationEnum::RSLAVE));
 
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().join("volume");
+        std::fs::create_dir(&volume).unwrap();
+        std::fs::create_dir(volume.join("nested")).unwrap();
+        std::fs::write(volume.join("nested").join("file"), b"kept").unwrap();
+        std::os::unix::fs::symlink("/etc", volume.join("escape")).unwrap();
+        let volume_path = volume.to_string_lossy().into_owned();
+
         mount.source = MountSource::HostPath {
-            path: "/daemon-only/bound-path".into(),
+            path: volume_path.clone(),
             subpath: Some("nested".into()),
+            create_dir: true,
+        };
+        let docker = docker_mount(&mount).unwrap();
+        assert_eq!(docker.source.as_deref(), Some(volume.join("nested").canonicalize().unwrap().to_str().unwrap()));
+        assert_eq!(docker.bind_options.unwrap().create_mountpoint, Some(false));
+
+        mount.source = MountSource::HostPath {
+            path: volume_path.clone(),
+            subpath: Some("nested/file".into()),
             create_dir: false,
         };
-        assert!(docker_mount(&mount).is_err());
+        let docker = docker_mount(&mount).unwrap();
+        assert_eq!(
+            docker.source.as_deref(),
+            Some(volume.join("nested").join("file").canonicalize().unwrap().to_str().unwrap())
+        );
+
+        for subpath in ["escape", "missing", "../outside", "/absolute", ""] {
+            mount.source = MountSource::HostPath {
+                path: volume_path.clone(),
+                subpath: Some(subpath.into()),
+                create_dir: false,
+            };
+            assert!(docker_mount(&mount).is_err(), "{subpath}");
+        }
     }
 
     #[test]

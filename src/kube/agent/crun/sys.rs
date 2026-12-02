@@ -116,9 +116,13 @@ mod linux {
     }
 
     pub(crate) fn bind(source: &Path, target: &Path) -> Result<()> {
+        bind_flags(source, target, libc::MS_BIND as u64)
+    }
+
+    pub(crate) fn bind_flags(source: &Path, target: &Path, flags: u64) -> Result<()> {
         let (s, t) = (cstr(source)?, cstr(target)?);
-        // SAFETY: valid strings.
-        let rc = unsafe { libc::mount(s.as_ptr(), t.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
+        // SAFETY: valid strings. flags is a Linux mount(2) bit set.
+        let rc = unsafe { libc::mount(s.as_ptr(), t.as_ptr(), std::ptr::null(), flags as libc::c_ulong, std::ptr::null()) };
         check(rc, || format!("failed to bind {} to {}", source.display(), target.display()))
     }
 

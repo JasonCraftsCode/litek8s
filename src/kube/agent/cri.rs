@@ -395,8 +395,8 @@ impl CriPods {
                 );
                 path.clone()
             }
-            MountSource::HostPath { subpath: Some(_), .. } => {
-                bail!("hostPath persistent volume subPath requires crun");
+            MountSource::HostPath { path, subpath: Some(subpath), .. } => {
+                runtime::ordinary_host_subpath(Path::new(path), subpath)?.to_string_lossy().into_owned()
             }
             MountSource::Volume { name, subpath } => {
                 let path = self.volume_dir(name)?.canonicalize()?;

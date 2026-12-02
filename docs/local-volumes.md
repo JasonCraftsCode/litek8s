@@ -33,10 +33,13 @@ sets the claim phase to `Lost` and keeps its `spec.volumeName`.
   provisioner can own the lifecycle of a bound `hostPath` PV while
   litek8s mounts it using the existing claim UID and declared path.
 
-Static path mounts require crun or containerd. They use a single source
-with an absolute path below the host root, no `..` components, and
-`Filesystem` volume mode. Static mount options, filesystem formatting,
-block devices, and `subPath` mounts are unsupported. Use `Retain` for static
+Static path mounts use a single source with an absolute path below the
+host root, no `..` components, and `Filesystem` volume mode. Docker,
+containerd, and crun can mount an existing ordinary file or directory
+selected by `subPath`. That path must stay inside the source. crun also
+creates a missing directory `subPath` and keeps a filesystem already
+mounted inside the selected directory. Static mount options, filesystem
+formatting, and block devices are unsupported. Use `Retain` for static
 backing. litek8s manages cleanup of bundled runtime volumes.
 
 ### Upgrading existing static local PVs
@@ -76,6 +79,10 @@ before resuming writers. Keep the legacy data until the migration is verified.
   deletion. Bring the worker back with a compatible agent so cleanup can
   finish. In a Raft cluster the API server holding the worker's connection
   delivers the committed reclaim request, including across a leader change.
+  A claim completed before the PV UID was recorded still protects that
+  volume, including when `claimRef` is empty. Reclaim waits until the claim
+  is gone or the controller records the same PV UID. A scheduled Pod that
+  still names the claim also waits.
 
 A terminating bundled PV can still switch from `Delete` to `Retain` while
 `kubernetes.io/pv-protection` is present. Once the controller removes that

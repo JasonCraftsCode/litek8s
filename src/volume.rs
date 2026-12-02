@@ -59,6 +59,7 @@ pub struct MoveArgs {
 pub struct Owner {
     pub kind: &'static str,
     pub name: String,
+    pub uid: String,
     pub replicas: i64,
 }
 
@@ -654,29 +655,66 @@ async fn owners_of(ep: &Endpoint, ns: &str, pods: &[&Value]) -> Result<Vec<Owner
         let mut owner = Owner {
             kind,
             name,
+            uid: String::new(),
             replicas: 0,
         };
         let obj = ep.json(Method::GET, &owner.path(ns), None).await?;
-        owner.replicas = obj
-            .pointer("/spec/replicas")
-            .and_then(Value::as_i64)
-            .unwrap_or(1);
+        owner.uid = s(&obj, "/metadata/uid").to_string();
+        if owner.uid.is_empty() {
+            bail!("{} {} has no uid", owner.kind, owner.name);
+        }
+        owner.replicas = observed_replicas(&obj);
         out.push(owner);
     }
     Ok(out)
 }
 
+fn observed_replicas(obj: &Value) -> i64 {
+    obj.pointer("/spec/replicas").and_then(Value::as_i64).unwrap_or(1)
+}
+
+/// Pause or resume only while this is still the recorded owner in the replica
+/// state the move expects. A replacement with the same name is not patched.
+fn scale_change(owner: &Owner, current: &Value, to_zero: bool) -> Result<Option<Value>> {
+    let uid = s(current, "/metadata/uid");
+    if owner.uid.is_empty() || uid != owner.uid {
+        bail!(
+            "{} {} uid is {uid:?}, expected {}: leaving its replica count unchanged",
+            owner.kind, owner.name, owner.uid
+        );
+    }
+    let observed = observed_replicas(current);
+    let expected = if to_zero { owner.replicas } else { 0 };
+    if observed != expected {
+        bail!(
+            "{} {} has {observed} replicas, expected {expected}: leaving its replica count unchanged",
+            owner.kind, owner.name
+        );
+    }
+    let desired = if to_zero { 0 } else { owner.replicas };
+    if observed == desired {
+        return Ok(None);
+    }
+    let mut ops = vec![json!({"op": "test", "path": "/metadata/uid", "value": owner.uid})];
+    if current.pointer("/spec/replicas").is_some() {
+        ops.push(json!({"op": "test", "path": "/spec/replicas", "value": expected}));
+        ops.push(json!({"op": "replace", "path": "/spec/replicas", "value": desired}));
+    } else {
+        ops.push(json!({"op": "add", "path": "/spec/replicas", "value": desired}));
+    }
+    Ok(Some(Value::Array(ops)))
+}
+
 async fn scale(ep: &Endpoint, ns: &str, owners: &[Owner], to_zero: bool) -> Result<()> {
     for o in owners {
+        let current = ep.json(Method::GET, &o.path(ns), None).await.with_context(|| format!("reading {} {}", o.kind, o.name))?;
+        let Some(patch) = scale_change(o, &current, to_zero)? else {
+            continue;
+        };
         let replicas = if to_zero { 0 } else { o.replicas };
-        ep.json_typed(
-            Method::PATCH,
-            &o.path(ns),
-            "application/merge-patch+json",
-            Some(&json!({"spec": {"replicas": replicas}})),
-        )
-        .await
-        .with_context(|| format!("scaling {} {} to {replicas}", o.kind, o.name))?;
+        ep.json_typed(Method::PATCH, &o.path(ns), "application/json-patch+json", Some(&patch))
+            .await
+            .with_context(|| format!("scaling {} {} to {replicas} while its uid and replica count still match", o.kind, o.name))?;
         println!("  {} {} → {replicas}", o.kind, o.name);
     }
     Ok(())
@@ -1336,6 +1374,33 @@ printf archive
         assert!(verifier_container(&pod).is_err());
         pod["status"]["containerStatuses"][0]["containerID"] = json!("crun://../bundle");
         assert!(verifier_container(&pod).is_err());
+    }
+
+    #[test]
+    fn scale_change_leaves_a_replacement_owner_unchanged() {
+        let owner = Owner { kind: "Deployment", name: "web".into(), uid: "deploy-1".into(), replicas: 3 };
+        let replacement = json!({"metadata": {"uid": "deploy-2"}, "spec": {"replicas": 1}});
+        let error = scale_change(&owner, &replacement, false).unwrap_err();
+        assert!(error.to_string().contains("leaving its replica count unchanged"));
+        assert!(scale_change(&owner, &replacement, true).is_err());
+
+        let running = json!({"metadata": {"uid": "deploy-1"}, "spec": {"replicas": 3}});
+        let pause = scale_change(&owner, &running, true).unwrap().unwrap();
+        assert_eq!(pause[0]["path"], "/metadata/uid");
+        assert_eq!(pause[0]["value"], "deploy-1");
+        assert_eq!(pause[1]["value"], 3);
+        assert_eq!(pause[2]["op"], "replace");
+        assert_eq!(pause[2]["value"], 0);
+
+        let paused = json!({"metadata": {"uid": "deploy-1"}, "spec": {"replicas": 0}});
+        let resume = scale_change(&owner, &paused, false).unwrap().unwrap();
+        assert_eq!(resume[1]["op"], "test");
+        assert_eq!(resume[1]["value"], 0);
+        assert_eq!(resume[2]["value"], 3);
+        assert!(scale_change(&owner, &paused, true).is_err());
+        assert!(scale_change(&owner, &running, false).is_err());
+        let drifted = json!({"metadata": {"uid": "deploy-1"}, "spec": {"replicas": 2}});
+        assert!(scale_change(&owner, &drifted, true).is_err());
     }
 
     #[test]

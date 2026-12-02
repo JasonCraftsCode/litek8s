@@ -9,6 +9,28 @@ use super::super::runtime::{MountSource, MountSpec};
 
 const DIR: &str = "volume-subpaths";
 
+/// Linux `mount(2)` flags for a hostPath subPath staging bind.
+/// A directory uses `MS_BIND|MS_REC` so a filesystem already mounted inside
+/// the selection stays visible. Older crun mounts bound that directory
+/// recursively; a plain staging bind would hide it after upgrade.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn subpath_bind_flags(directory: bool) -> u64 {
+    const MS_BIND: u64 = 4096;
+    const MS_REC: u64 = 16384;
+    if directory { MS_BIND | MS_REC } else { MS_BIND }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::subpath_bind_flags;
+
+    #[test]
+    fn directory_subpath_keeps_nested_mounts() {
+        assert_eq!(subpath_bind_flags(false), 4096);
+        assert_eq!(subpath_bind_flags(true), 4096 | 16384);
+    }
+}
+
 pub(super) fn target(bundle: &Path, index: usize) -> PathBuf {
     bundle.join(DIR).join(index.to_string())
 }
@@ -111,7 +133,7 @@ mod linux {
         } else {
             File::create_new(target)?;
         }
-        super::super::sys::bind(&fd_path(&source), target)
+        super::super::sys::bind_flags(&fd_path(&source), target, super::subpath_bind_flags(metadata.is_dir()))
     }
 
     fn open_subpath(path: &Path, relative: &Path) -> Result<File> {
