@@ -16,7 +16,12 @@ separately to storage that survives loss of that node.
   terminating until its owning agent confirms storage removal. A disconnected
   agent or an older agent that lacks reclaim support leaves that PV pending
   deletion. Bring the worker back with a compatible agent so cleanup can
-  finish.
+  finish. In a Raft cluster the API server holding the worker's connection
+  delivers the committed reclaim request, including across a leader change.
+
+A terminating bundled PV can still switch from `Delete` to `Retain` while
+`kubernetes.io/pv-protection` is present. Once the controller removes that
+finalizer, storage removal may already be in progress and the policy is frozen.
 
 Deleting an in-use bundled claim waits for its scheduled consumers to finish.
 For a planned move with both nodes reachable, use
