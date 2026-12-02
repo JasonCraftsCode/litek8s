@@ -8,14 +8,13 @@ source "$here/spec12-vm-state.sh"
 : "${KUBECONFIG:?Set KUBECONFIG to the kubeconfig for the running Spec 12 cluster}"
 export BENCH_WORK
 
-config="$BENCH_WORK/spec12.kubeconfig"
-if [[ ! "$KUBECONFIG" -ef "$config" ]] || ! spec12_check_uid "$BENCH_WORK" "$config"; then
+if [[ ! -f "$KUBECONFIG" ]] || ! spec12_check_uid "$BENCH_WORK" "$KUBECONFIG"; then
     echo "local PVC hooks require the Spec 12 cluster's kubeconfig and identity" >&2
     exit 2
 fi
 if spec12_owns "$BENCH_WORK" bundled; then
     unit=spec12-kube
-elif spec12_owns "$BENCH_WORK" upstream; then
+elif spec12_owns "$BENCH_WORK" reference; then
     unit=kubelet
 else
     echo "local PVC hooks require a running disposable Spec 12 cluster" >&2
@@ -34,7 +33,7 @@ fi
 vm="$here/vm.sh"
 case "$action" in
     check)
-        kubectl --kubeconfig "$config" --request-timeout=5s get node "$node" -o name >/dev/null
+        kubectl --kubeconfig "$KUBECONFIG" --request-timeout=5s get node "$node" -o name >/dev/null
         ;;
     stop|start)
         "$vm" ssh "$node" "sudo systemctl $action $unit"
