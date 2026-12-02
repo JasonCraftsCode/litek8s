@@ -124,7 +124,7 @@ pub(crate) async fn pod_metrics(state: &ApiState, api: &Value, namespace: &str, 
         }
         let bytes = Limited::new(response.into_body(), 8 * 1024 * 1024).collect().await
             .map_err(|err| anyhow::anyhow!("{err}")).context("reading resource metrics")?.to_bytes();
-        let mut list: Value = serde_json::from_slice(&super::quantity_json::POD_METRICS.preserve(&bytes, false))?;
+        let mut list: Value = serde_json::from_slice(&super::quantity_json::POD_METRICS.preserve(&bytes))?;
         if list["kind"] != "PodMetricsList" {
             bail!("expected a PodMetricsList from the resource metrics APIService");
         }

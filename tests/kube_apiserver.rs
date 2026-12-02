@@ -1203,20 +1203,27 @@ async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
     ] {
         let path = format!("{collection}/precise");
         let apply_path = format!("{path}?fieldManager=precise&force=true");
-        for (method, url, content_type, token, code) in [
-            ("POST", collection, "application/json", "0.00100000000000000001", 201),
-            ("PUT", &path, "application/json", "0.00100000000000000002", 200),
-            ("PATCH", &path, "application/merge-patch+json", "0.00100000000000000003", 200),
-            ("PATCH", &path, "application/strategic-merge-patch+json", "0.00100000000000000004", 200),
-            ("PATCH", &apply_path, "application/apply-patch+yaml", "0.00100000000000000005", 200),
+        // v1.33.13's unstructured conversion rounds this down to 0.001.
+        let token = "0.0010000000000000001025";
+        for (method, url, content_type, expected, code) in [
+            ("POST", collection, "application/json", token, 201),
+            ("PUT", &path, "application/json", token, 200),
+            ("PATCH", &path, "application/merge-patch+json", token, 200),
+            ("PATCH", &path, "application/strategic-merge-patch+json", "0.001", 200),
+            ("PATCH", &apply_path, "application/apply-patch+yaml", "0.001", 200),
         ] {
             let (actual, object) = call(&addr, method, url, content_type, &body.replace("QUANTITY", token)).await?;
             assert_eq!(actual, code, "{method} {url} {content_type}: {object}");
-            assert_eq!(object.pointer(quantity_path).and_then(Value::as_str), Some(token), "{object}");
+            assert_eq!(object.pointer(quantity_path).and_then(Value::as_str), Some(expected), "{object}");
         }
 
         let token = "100.000000000000000001E-5";
-        let patch = format!(r#"[{{"op":"replace","path":"{quantity_path}","value":{token}}}]"#);
+        let patch = format!(r#"[
+            {{"op":"replace","path":"{quantity_path}","value":1}},
+            {{"op":"test","path":"{quantity_path}","value":1}},
+            {{"op":"replace","path":"{quantity_path}","value":{token}}},
+            {{"op":"test","path":"{quantity_path}","value":{token}}}
+        ]"#);
         let (code, object) = call(&addr, "PATCH", &path, "application/json-patch+json", &patch).await?;
         assert_eq!(code, 200, "{object}");
         assert_eq!(object.pointer(quantity_path).and_then(Value::as_str), Some(token), "{object}");

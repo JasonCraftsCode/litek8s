@@ -43,6 +43,7 @@ use super::metrics::{self, Metrics};
 use super::openapi;
 use super::patch;
 use super::protobuf;
+use super::quantity_json::{self, JsonPatch};
 use super::registry::{Registry, ResourceType};
 use super::sa_token::BoundObjectRef;
 use super::selector::{FieldSelector, LabelSelector};
@@ -1883,7 +1884,7 @@ fn parse_body(req: &Req) -> Result<Value, ApiError> {
 }
 
 fn parse_resource_body(req: &Req, rt: &ResourceType, sub: Option<&str>) -> Result<Value, ApiError> {
-    let body = super::quantity_json::resource_body(&req.body, rt, sub, false);
+    let body = quantity_json::resource_body(&req.body, rt, sub);
     parse_body_bytes(req, &body)
 }
 
@@ -2689,11 +2690,20 @@ impl ApiState {
     ) -> Result<Response<Body>, ApiError> {
         let ct = req.content_type.split(';').next().unwrap_or_default().trim();
         let is_apply = ct == "application/apply-patch+yaml" || ct == "application/apply-patch+cbor";
-        let bytes = super::quantity_json::resource_body(&req.body, rt, sub, ct == "application/json-patch+json");
-        let body: Value = if is_apply || ct.contains("yaml") {
-            serde_yaml::from_slice(&bytes).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?
+        let invalid_patch = |e| ApiError::bad_request(format!("invalid patch: {e}"));
+        let (json_patch, body): (_, Value) = if ct == "application/json-patch+json" {
+            (Some(JsonPatch::decode(&req.body, rt, sub).map_err(invalid_patch)?), Value::Null)
+        } else if is_apply || ct.contains("yaml") {
+            (None, serde_yaml::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?)
+        } else if ct == "application/strategic-merge-patch+json" {
+            (None, quantity_json::strategic_body(&req.body, rt, sub).map_err(invalid_patch)?)
         } else {
-            serde_json::from_slice(&bytes).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?
+            let bytes = if ct == "application/merge-patch+json" {
+                quantity_json::resource_body(&req.body, rt, sub)
+            } else {
+                std::borrow::Cow::Borrowed(req.body.as_slice())
+            };
+            (None, serde_json::from_slice(&bytes).map_err(invalid_patch)?)
         };
         if is_apply {
             self.strict_fields(rt, req, &body, true)?;
@@ -2709,6 +2719,7 @@ impl ApiState {
                 if is_apply && sub.is_none() {
                     // Server-side apply creates missing objects.
                     let (mut obj, entries) = self.apply_config(rt, None, &body, req, sub)?;
+                    quantity_json::normalize_resource(rt, sub, &mut obj);
                     if name_of(&obj).is_empty() {
                         obj["metadata"]["name"] = json!(name);
                     }
@@ -2745,7 +2756,7 @@ impl ApiState {
             let mut target = old.clone();
             let mut applied: Option<Vec<super::managed::Entry>> = None;
             match ct {
-                "application/json-patch+json" => patch::json_patch(&mut target, &body)
+                "application/json-patch+json" => json_patch.as_ref().unwrap().apply(&mut target)
                     .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid", e.to_string()))?,
                 "application/merge-patch+json" => patch::merge_patch(&mut target, &body),
                 "application/strategic-merge-patch+json" => {
@@ -2770,6 +2781,9 @@ impl ApiState {
                         format!("unsupported patch content type `{other}`"),
                     ));
                 }
+            }
+            if json_patch.is_none() {
+                quantity_json::normalize_resource(rt, sub, &mut target);
             }
             let incoming = target.pointer("/metadata/managedFields").cloned().filter(|m| Some(m) != old.pointer("/metadata/managedFields"));
             let new = self.prepare_update(rt, &old, target, sub, name)?;

@@ -1,11 +1,14 @@
 //! Preserve JSON numbers at the typed quantity fields that feed the HPA.
 //! Quantities enter the object store as strings, like protobuf quantities.
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+};
 
-use serde_json::value::RawValue;
+use serde_json::{Number, Value, value::RawValue};
 
-use super::registry::ResourceType;
+use super::{patch, registry::ResourceType};
 
 #[derive(Clone, Copy)]
 pub(super) enum Fields {
@@ -82,22 +85,234 @@ pub(super) fn resource_body<'a>(
     bytes: &'a [u8],
     rt: &ResourceType,
     sub: Option<&str>,
-    json_patch: bool,
 ) -> Cow<'a, [u8]> {
-    if sub.is_some() || rt.custom {
-        return Cow::Borrowed(bytes);
-    }
-    let fields = match (rt.group.as_str(), rt.version.as_str(), rt.plural.as_str()) {
-        ("", "v1", "pods") => POD,
-        ("", "v1", "limitranges") => LIMIT_RANGE,
-        ("", "v1", "replicationcontrollers")
-        | ("apps", _, "deployments" | "replicasets" | "statefulsets" | "daemonsets")
-        | ("batch", _, "jobs") => POD_TEMPLATE,
-        ("batch", _, "cronjobs") => Object(&[("spec", Object(&[("jobTemplate", POD_TEMPLATE)]))]),
-        ("autoscaling", "v2", "horizontalpodautoscalers") => HPA,
-        _ => return Cow::Borrowed(bytes),
+    resource_fields(rt, sub).map_or(Cow::Borrowed(bytes), |fields| fields.preserve(bytes))
+}
+
+pub(super) fn strategic_body(
+    bytes: &[u8],
+    rt: &ResourceType,
+    sub: Option<&str>,
+) -> serde_json::Result<Value> {
+    let Some(fields) = resource_fields(rt, sub) else {
+        return serde_json::from_slice(bytes);
     };
-    fields.preserve(bytes, json_patch)
+    let mut tokens = Vec::new();
+    let encoded = fields.rewrite_numbers(bytes, |token, output| {
+        output.extend_from_slice(tokens.len().to_string().as_bytes());
+        tokens.push(token);
+    });
+    let mut body = serde_json::from_slice(&encoded)?;
+    // Kubernetes' unstructured JSON decoder keeps i64 integers and otherwise
+    // rounds once to f64. serde_json's default parser can round differently.
+    fields.transform_numbers(&mut body, &mut |id| {
+        let token = tokens[id.as_u64().unwrap() as usize];
+        if let Ok(integer) = token.parse::<i64>() {
+            return Ok(Value::Number(integer.into()));
+        }
+        if let Ok(float) = token.parse::<f64>()
+            && let Some(number) = Number::from_f64(float)
+        {
+            return Ok(Value::Number(number));
+        }
+        serde_json::from_str::<Number>(token).map(Value::Number)
+    })?;
+    Ok(body)
+}
+
+pub(super) fn normalize_resource(rt: &ResourceType, sub: Option<&str>, obj: &mut Value) {
+    if let Some(fields) = resource_fields(rt, sub) {
+        fields.normalize(obj, &|number| {
+            // The apply YAML decoder can retain unsigned integers that the
+            // upstream unstructured representation passes through f64.
+            if number.is_u64() && !number.is_i64() {
+                return Number::from_f64(number.as_f64().unwrap())
+                    .unwrap()
+                    .to_string();
+            }
+            number.to_string()
+        });
+    }
+}
+
+fn resource_fields(rt: &ResourceType, sub: Option<&str>) -> Option<Fields> {
+    if sub.is_some() || rt.custom {
+        return None;
+    }
+    Some(
+        match (rt.group.as_str(), rt.version.as_str(), rt.plural.as_str()) {
+            ("", "v1", "pods") => POD,
+            ("", "v1", "limitranges") => LIMIT_RANGE,
+            ("", "v1", "replicationcontrollers")
+            | ("apps", _, "deployments" | "replicasets" | "statefulsets" | "daemonsets")
+            | ("batch", _, "jobs") => POD_TEMPLATE,
+            ("batch", _, "cronjobs") => {
+                Object(&[("spec", Object(&[("jobTemplate", POD_TEMPLATE)]))])
+            }
+            ("autoscaling", "v2", "horizontalpodautoscalers") => HPA,
+            _ => return None,
+        },
+    )
+}
+
+pub(super) struct JsonPatch<'a> {
+    ops: Value,
+    quantities: Option<(Fields, NumberTokens<'a>)>,
+}
+
+impl<'a> JsonPatch<'a> {
+    pub(super) fn decode(
+        bytes: &'a [u8],
+        rt: &ResourceType,
+        sub: Option<&str>,
+    ) -> serde_json::Result<Self> {
+        let Some(fields) = resource_fields(rt, sub) else {
+            return Ok(Self {
+                ops: serde_json::from_slice(bytes)?,
+                quantities: None,
+            });
+        };
+        let mut tokens = NumberTokens::default();
+        let ops = tokens.decode_patch(bytes)?;
+        Ok(Self {
+            ops,
+            quantities: Some((fields, tokens)),
+        })
+    }
+
+    pub(super) fn is_array(&self) -> bool {
+        self.ops.is_array()
+    }
+
+    pub(super) fn apply(&self, target: &mut Value) -> anyhow::Result<()> {
+        let Some((fields, tokens)) = &self.quantities else {
+            return patch::json_patch(target, &self.ops);
+        };
+        if tokens.entries.is_empty() {
+            patch::json_patch(target, &self.ops)?;
+            fields.normalize(target, &Number::to_string);
+            return Ok(());
+        }
+
+        let mut tokens = tokens.clone();
+        let mut patched = target.clone();
+        tokens.encode_document(&mut patched);
+        patch::json_patch(&mut patched, &self.ops)?;
+        fields.normalize(&mut patched, &|number| {
+            tokens.token(number).spelling.to_string()
+        });
+        tokens.restore_document(&mut patched)?;
+        *target = patched;
+        Ok(())
+    }
+}
+
+/// JSON Patch only compares and transports numbers. Represent each exact
+/// numeric token by a distinct temporary JSON number while applying the patch.
+/// This keeps strings distinct and lets tests, copies and moves work even when
+/// a number passes through a field that is not a quantity.
+#[derive(Clone, Default)]
+struct NumberTokens<'a> {
+    ids: HashMap<Cow<'a, str>, u64>,
+    entries: Vec<NumberToken<'a>>,
+}
+
+#[derive(Clone)]
+struct NumberToken<'a> {
+    spelling: Cow<'a, str>,
+    original: Option<Number>,
+}
+
+impl<'a> NumberTokens<'a> {
+    fn id(&mut self, spelling: Cow<'a, str>) -> u64 {
+        *self.ids.entry(spelling.clone()).or_insert_with(|| {
+            let id = self.entries.len() as u64;
+            self.entries.push(NumberToken {
+                spelling,
+                original: None,
+            });
+            id
+        })
+    }
+
+    fn token(&self, id: &Number) -> &NumberToken<'a> {
+        // All numbers in both inputs were assigned an ID before patching.
+        &self.entries[id.as_u64().unwrap() as usize]
+    }
+
+    fn decode_patch(&mut self, bytes: &'a [u8]) -> serde_json::Result<Value> {
+        // RawValue validates JSON without converting numbers to floats. In
+        // validated JSON only strings can contain non-token digits.
+        let raw: &RawValue = serde_json::from_slice(bytes)?;
+        let text = raw.get().as_bytes();
+        let mut encoded = Vec::new();
+        let mut cursor = 0;
+        let mut pos = 0;
+        while pos < text.len() {
+            match text[pos] {
+                b'"' => {
+                    pos += 1;
+                    while text[pos] != b'"' {
+                        pos += if text[pos] == b'\\' { 2 } else { 1 };
+                    }
+                    pos += 1;
+                }
+                b'-' | b'0'..=b'9' => {
+                    let start = pos;
+                    while text.get(pos).is_some_and(|b| {
+                        matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'-' | b'+')
+                    }) {
+                        pos += 1;
+                    }
+                    let id = self.id(Cow::Borrowed(&raw.get()[start..pos]));
+                    encoded.extend_from_slice(&text[cursor..start]);
+                    encoded.extend_from_slice(id.to_string().as_bytes());
+                    cursor = pos;
+                }
+                _ => pos += 1,
+            }
+        }
+        if encoded.is_empty() {
+            return serde_json::from_slice(bytes);
+        }
+        encoded.extend_from_slice(&text[cursor..]);
+        serde_json::from_slice(&encoded)
+    }
+
+    fn encode_document(&mut self, obj: &mut Value) {
+        visit_numbers(obj, &mut |number| {
+            let id = self.id(Cow::Owned(number.to_string()));
+            // Retain existing numbers without a floating-point roundtrip.
+            self.entries[id as usize].original = Some(std::mem::replace(number, id.into()));
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+    }
+
+    fn restore_document(&self, obj: &mut Value) -> serde_json::Result<()> {
+        visit_numbers(obj, &mut |number| {
+            let token = self.token(number);
+            *number = match &token.original {
+                Some(original) => original.clone(),
+                None => serde_json::from_str(&token.spelling)?,
+            };
+            Ok(())
+        })
+    }
+}
+
+fn visit_numbers<E>(
+    val: &mut Value,
+    f: &mut impl FnMut(&mut Number) -> Result<(), E>,
+) -> Result<(), E> {
+    match val {
+        Value::Object(fields) => fields
+            .values_mut()
+            .try_for_each(|val| visit_numbers(val, f)),
+        Value::Array(items) => items.iter_mut().try_for_each(|val| visit_numbers(val, f)),
+        Value::Number(number) => f(number),
+        _ => Ok(()),
+    }
 }
 
 type RawObject<'a> = BTreeMap<String, &'a RawValue>;
@@ -106,16 +321,24 @@ impl Fields {
     /// Quote numeric tokens before the regular JSON or YAML decoder sees them.
     /// The rest of the input goes through the original decoder, including syntax
     /// errors and YAML input outside the JSON subset.
-    pub(super) fn preserve(self, bytes: &[u8], json_patch: bool) -> Cow<'_, [u8]> {
+    pub(super) fn preserve(self, bytes: &[u8]) -> Cow<'_, [u8]> {
+        self.rewrite_numbers(bytes, |token, output| {
+            output.push(b'"');
+            output.extend_from_slice(token.as_bytes());
+            output.push(b'"');
+        })
+    }
+
+    fn rewrite_numbers<'a>(
+        self,
+        bytes: &'a [u8],
+        mut write: impl FnMut(&'a str, &mut Vec<u8>),
+    ) -> Cow<'a, [u8]> {
         let Ok(root) = serde_json::from_slice::<&RawValue>(bytes) else {
             return Cow::Borrowed(bytes);
         };
         let mut numbers = Vec::new();
-        if json_patch {
-            self.patch_numbers(root, &mut numbers);
-        } else {
-            self.numbers(root, &mut numbers);
-        }
+        self.numbers(root, &mut numbers);
         if numbers.is_empty() {
             return Cow::Borrowed(bytes);
         }
@@ -128,9 +351,7 @@ impl Fields {
             let start = token.as_ptr() as usize - bytes.as_ptr() as usize;
             let end = start + token.len();
             output.extend_from_slice(&bytes[cursor..start]);
-            output.push(b'"');
-            output.extend_from_slice(&bytes[start..end]);
-            output.push(b'"');
+            write(token, &mut output);
             cursor = end;
         }
         output.extend_from_slice(&bytes[cursor..]);
@@ -163,46 +384,39 @@ impl Fields {
         }
     }
 
-    fn patch_numbers<'a>(self, raw: &'a RawValue, numbers: &mut Vec<&'a str>) {
-        let Ok(ops) = serde_json::from_str::<Vec<&RawValue>>(raw.get()) else {
-            return;
-        };
-        for op in ops {
-            let Ok(op) = serde_json::from_str::<RawObject>(op.get()) else {
-                continue;
-            };
-            let (Some(name), Some(path), Some(value)) =
-                (op.get("op"), op.get("path"), op.get("value"))
-            else {
-                continue;
-            };
-            if !matches!(
-                serde_json::from_str::<String>(name.get()).as_deref(),
-                Ok("add" | "replace")
-            ) {
-                continue;
-            }
-            if let Ok(path) = serde_json::from_str::<String>(path.get())
-                && let Some(fields) = self.at_pointer(&path)
-            {
-                fields.numbers(value, numbers);
-            }
-        }
+    fn normalize(self, val: &mut Value, spelling: &impl Fn(&Number) -> String) {
+        self.transform_numbers(val, &mut |number| {
+            Ok::<_, std::convert::Infallible>(Value::String(spelling(number)))
+        })
+        .unwrap();
     }
 
-    fn at_pointer(mut self, path: &str) -> Option<Self> {
-        if path.is_empty() {
-            return Some(self);
+    fn transform_numbers<E>(
+        self,
+        val: &mut Value,
+        f: &mut impl FnMut(&Number) -> Result<Value, E>,
+    ) -> Result<(), E> {
+        match (self, val) {
+            (Quantity, value) => {
+                if let Value::Number(number) = value {
+                    *value = f(number)?;
+                }
+            }
+            (Object(fields), Value::Object(object)) => {
+                for (key, child) in fields {
+                    if let Some(value) = object.get_mut(*key) {
+                        child.transform_numbers(value, f)?;
+                    }
+                }
+            }
+            (Array(child), Value::Array(items)) => {
+                for item in items {
+                    child.transform_numbers(item, f)?;
+                }
+            }
+            _ => {}
         }
-        for token in path.strip_prefix('/')?.split('/') {
-            // Quantity paths use plain keys, with array indexes or '-' for append.
-            self = match self {
-                Object(fields) => fields.iter().find(|(key, _)| *key == token)?.1,
-                Array(child) if token == "-" || token.parse::<usize>().is_ok() => *child,
-                _ => return None,
-            };
-        }
-        Some(self)
+        Ok(())
     }
 }
 
@@ -210,7 +424,8 @@ impl Fields {
 mod tests {
     use super::*;
     use crate::kube::quantity::nonnegative_milli_value;
-    use serde_json::Value;
+    use crate::kube::registry::Registry;
+    use serde_json::json;
 
     #[test]
     fn unquoted_tokens_match_the_string_oracle_at_each_hpa_input() {
@@ -254,7 +469,7 @@ mod tests {
                 for spelling in [token.to_owned(), format!(r#""{token}""#)] {
                     let body = body.replace("TOKEN", &spelling);
                     let object: Value =
-                        serde_json::from_slice(&fields.preserve(body.as_bytes(), false)).unwrap();
+                        serde_json::from_slice(&fields.preserve(body.as_bytes())).unwrap();
                     assert_eq!(
                         nonnegative_milli_value(object.pointer(pointer).unwrap()),
                         Some(milli),
@@ -266,19 +481,58 @@ mod tests {
     }
 
     #[test]
-    fn json_patch_follows_the_destination_of_each_value() {
-        let token = "0.00100000000000000001";
-        let body = r#"[
-            {"op":"add","path":"/spec/containers/-","value":{"resources":{"requests":{"cpu":TOKEN}}}},
-            {"op":"replace","path":"/spec/containers/0/resources/limits/memory","value":TOKEN},
-            {"op":"add","path":"/metadata/labels/cpu","value":TOKEN},
-            {"op":"test","path":"/spec/containers/0/resources/requests/cpu","value":TOKEN}
-        ]"#.replace("TOKEN", token);
-        let patch: Value = serde_json::from_slice(&POD.preserve(body.as_bytes(), true)).unwrap();
-        assert_eq!(patch[0]["value"]["resources"]["requests"]["cpu"], token);
-        assert_eq!(patch[1]["value"], token);
-        assert!(patch[2]["value"].is_number());
-        assert!(patch[3]["value"].is_number());
+    fn json_patch_retains_numbers_until_all_operations_finish() {
+        let rt = Registry::with_builtins()
+            .find("autoscaling", "v2", "horizontalpodautoscalers")
+            .unwrap();
+        let mut object = json!({
+            "metadata": {"generation": 1, "name": "scale123"},
+            "spec": {"metrics": [{"resource": {"target": {"averageValue": "1"}}}]},
+        });
+        let quantity = "/spec/metrics/0/resource/target/averageValue";
+        let body = br#"[
+            {"op":"test","path":"/metadata/name","value":"scale123"},
+            {"op":"test","path":"/metadata/generation","value":1},
+            {"op":"test","path":"/spec/metrics/0/resource/target/averageValue","value":"1"},
+            {"op":"replace","path":"/spec/metrics/0/resource/target/averageValue","value":1},
+            {"op":"test","path":"/spec/metrics/0/resource/target/averageValue","value":1},
+            {"op":"add","path":"/metadata/scratch","value":{"n":100.000000000000000001E-5}},
+            {"op":"copy","from":"/metadata/scratch","path":"/spec/scratch"},
+            {"op":"move","from":"/spec/scratch/n","path":"/spec/metrics/0/resource/target/averageValue"},
+            {"op":"test","path":"/spec/metrics/0/resource/target/averageValue","value":100.000000000000000001E-5},
+            {"op":"remove","path":"/spec/scratch"}
+        ]"#;
+        JsonPatch::decode(body, &rt, None)
+            .unwrap()
+            .apply(&mut object)
+            .unwrap();
+        assert_eq!(
+            object.pointer(quantity).unwrap(),
+            "100.000000000000000001E-5"
+        );
+        assert_eq!(
+            nonnegative_milli_value(object.pointer(quantity).unwrap()),
+            Some(2)
+        );
+        assert_eq!(object["metadata"]["generation"], 1);
+        assert!(object["metadata"]["scratch"]["n"].is_number());
+
+        let original = object.clone();
+        for test_value in [r#""1""#, "1.0"] {
+            let body = format!(
+                r#"[
+                {{"op":"replace","path":"{quantity}","value":1}},
+                {{"op":"test","path":"{quantity}","value":{test_value}}}
+            ]"#
+            );
+            assert!(
+                JsonPatch::decode(body.as_bytes(), &rt, None)
+                    .unwrap()
+                    .apply(&mut object)
+                    .is_err()
+            );
+            assert_eq!(object, original);
+        }
     }
 
     #[test]
@@ -286,7 +540,7 @@ mod tests {
         let body = br#"{"metadata":{"cpu":1.23},"spec":{"metrics":[{"resource":{"target":{
             "averageValue":0.00100000000000000001,"averageUtilization":80,"other":0.00100000000000000001
         }}}]}}"#;
-        let rewritten = String::from_utf8(HPA.preserve(body, false).into_owned()).unwrap();
+        let rewritten = String::from_utf8(HPA.preserve(body).into_owned()).unwrap();
         assert_eq!(
             rewritten,
             std::str::from_utf8(body).unwrap().replace(
@@ -295,6 +549,6 @@ mod tests {
             ),
         );
         let yaml = b"spec:\n  metrics: []\n";
-        assert!(matches!(HPA.preserve(yaml, false), Cow::Borrowed(_)));
+        assert!(matches!(HPA.preserve(yaml), Cow::Borrowed(_)));
     }
 }

@@ -32,7 +32,7 @@ use super::agent::hub::StreamEvent;
 use super::cel;
 use super::agent::protocol::Message;
 use super::controllers::util;
-use super::patch;
+use super::quantity_json::JsonPatch;
 use super::registry::ResourceType;
 use super::selector::LabelSelector;
 use super::server::{ApiError, ApiState};
@@ -212,24 +212,18 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
                             return Err(ApiError::new(code, reason, message));
                         }
                         if mutating {
-                            if let Some(p) = response.get("patch").and_then(Value::as_str) {
-                                let ops: Value = base64::engine::general_purpose::STANDARD
-                                    .decode(p)
-                                    .ok()
-                                    .and_then(|b| {
-                                        let bytes = super::quantity_json::resource_body(&b, a.rt, a.sub, true);
-                                        serde_json::from_slice(&bytes).ok()
-                                    })
-                                    .unwrap_or(Value::Null);
-                                if ops.is_array() {
-                                    patch::json_patch(&mut obj, &ops).map_err(|e| {
-                                        ApiError::new(
-                                            StatusCode::INTERNAL_SERVER_ERROR,
-                                            "InternalError",
-                                            format!("admission webhook \"{hook_name}\" returned an invalid patch: {e}"),
-                                        )
-                                    })?;
-                                }
+                            if let Some(p) = response.get("patch").and_then(Value::as_str)
+                                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(p)
+                                && let Ok(ops) = JsonPatch::decode(&bytes, a.rt, a.sub)
+                                && ops.is_array()
+                            {
+                                ops.apply(&mut obj).map_err(|e| {
+                                    ApiError::new(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "InternalError",
+                                        format!("admission webhook \"{hook_name}\" returned an invalid patch: {e}"),
+                                    )
+                                })?;
                             }
                         }
                     }
@@ -1017,6 +1011,26 @@ mod tests {
         assert_eq!(req["options"]["kind"], "CreateOptions");
         assert_eq!(req["userInfo"]["username"], "system:admin");
         assert!(req.get("subResource").is_none());
+    }
+
+    #[tokio::test]
+    async fn mutating_webhook_quantity_patch_tests_numeric_values_before_conversion() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|_, body| {
+            let patch = br#"[
+                {"op":"replace","path":"/spec/containers/0/resources/requests/cpu","value":1},
+                {"op":"test","path":"/spec/containers/0/resources/requests/cpu","value":1},
+                {"op":"replace","path":"/spec/containers/0/resources/requests/cpu","value":0.00100000000000000001}
+            ]"#;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(patch);
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": encoded}))
+        })).await;
+        webhook_config(&api, true, "quantity", json!([url_hook("quantity.example.com", &s, "/", json!({}))]));
+        let pods = api.resource("", "pods").unwrap();
+        let mut object = pod();
+        object["spec"]["containers"] = json!([{"resources": {"requests": {"cpu": "1m"}}}]);
+        let out = admit(&api, &attrs(&pods, "CREATE"), object).await.unwrap();
+        assert_eq!(out["spec"]["containers"][0]["resources"]["requests"]["cpu"], "0.00100000000000000001");
     }
 
     #[tokio::test]
