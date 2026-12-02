@@ -1,6 +1,7 @@
 //! A single writer for the local JSON Lines log and its size-based rotation.
 
 use std::cmp::Reverse;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -71,13 +72,13 @@ impl LogFile {
     }
 
     fn rotate(&mut self) -> io::Result<()> {
-        let (stem, extension) = backup_parts(&self.path);
+        let (prefix, suffix) = backup_parts(&self.path);
         let mut stamp = Utc::now();
         loop {
-            let backup = self.path.with_file_name(format!(
-                "{stem}-{}{extension}",
-                stamp.format(BACKUP_TIMESTAMP)
-            ));
+            let mut name = prefix.clone();
+            name.push(stamp.format(BACKUP_TIMESTAMP).to_string());
+            name.push(&suffix);
+            let backup = self.path.with_file_name(name);
             if !backup.try_exists()? {
                 fs::rename(&self.path, backup)?;
                 break;
@@ -95,19 +96,11 @@ impl LogFile {
         if self.max_backups == 0 && self.max_age.is_none() {
             return Ok(());
         }
-        let (stem, extension) = backup_parts(&self.path);
-        let prefix = format!("{stem}-");
+        let (prefix, suffix) = backup_parts(&self.path);
         let mut backups = Vec::new();
         for entry in fs::read_dir(parent(&self.path))? {
             let entry = entry?;
-            let name = entry.file_name();
-            let Some(stamp) = name
-                .to_str()
-                .and_then(|s| s.strip_prefix(&prefix)?.strip_suffix(extension))
-            else {
-                continue;
-            };
-            if let Ok(stamp) = NaiveDateTime::parse_from_str(stamp, BACKUP_TIMESTAMP)
+            if let Some(stamp) = backup_timestamp(&entry.file_name(), &prefix, &suffix)
                 && entry.file_type()?.is_file()
             {
                 backups.push((stamp.and_utc(), entry.path()));
@@ -148,18 +141,29 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn backup_parts(path: &Path) -> (&str, &str) {
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-    (stem, &name[stem.len()..])
+fn backup_parts(path: &Path) -> (OsString, OsString) {
+    let mut prefix = path.file_stem().unwrap_or_default().to_os_string();
+    prefix.push("-");
+    let mut suffix = OsString::new();
+    if let Some(extension) = path.extension() {
+        suffix.push(".");
+        suffix.push(extension);
+    }
+    (prefix, suffix)
+}
+
+fn backup_timestamp(name: &OsStr, prefix: &OsStr, suffix: &OsStr) -> Option<NaiveDateTime> {
+    let stamp = name
+        .as_encoded_bytes()
+        .strip_prefix(prefix.as_encoded_bytes())?
+        .strip_suffix(suffix.as_encoded_bytes())?;
+    NaiveDateTime::parse_from_str(std::str::from_utf8(stamp).ok()?, BACKUP_TIMESTAMP).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -188,5 +192,16 @@ mod tests {
         contents.sort();
         assert_eq!(contents, ["four\n", "three\n", "unrelated\n"]);
         Ok(())
+    }
+
+    #[test]
+    fn retention_keeps_non_utf8_filenames_distinct() {
+        let name = |name: &[u8]| OsString::from_vec(name.to_vec());
+        let path = name(b"audit\xff.jsonl");
+        let own = name(b"audit\xff-2000-01-01T00-00-00.000.jsonl");
+        let other = name(b"audit\xfe-2000-01-01T00-00-00.000.jsonl");
+        let (prefix, suffix) = backup_parts(Path::new(&path));
+        assert!(backup_timestamp(&own, &prefix, &suffix).is_some());
+        assert!(backup_timestamp(&other, &prefix, &suffix).is_none());
     }
 }
