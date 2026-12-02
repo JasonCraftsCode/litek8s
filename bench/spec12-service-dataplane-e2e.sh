@@ -56,6 +56,24 @@ poll() {
   until "$@"; do ((SECONDS < deadline)) || return 1; sleep 2; done
 }
 
+configure_proxy_clients() {
+  # Prepare the server's config on the server. Only the worker needs a copy.
+  on_a "sudo bash -se -- $(printf '%q ' "$state" "$a_ip")" <<'GUEST'
+set -euo pipefail
+umask 077
+state=$1 server_ip=$2
+tmp=$(mktemp "$state/.proxy.conf.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+kubectl --kubeconfig="$state/kubeconfig" config view --minify --raw --flatten > "$tmp"
+cluster=$(kubectl --kubeconfig="$tmp" config view --minify -o 'jsonpath={.contexts[0].context.cluster}')
+test -n "$cluster"
+kubectl --kubeconfig="$tmp" config set-cluster "$cluster" --server="https://$server_ip:6443" \
+  --tls-server-name=kubernetes.default.svc >/dev/null
+mv -f "$tmp" "$state/proxy.conf"
+GUEST
+  on_a "sudo cat '$state/proxy.conf'" | on_b "sudo sh -c 'umask 077; cat > $state/proxy.conf'"
+}
+
 prepare_proxy() {
   local node=$1
   vm ssh "$node" "sudo bash -se -- $state $node $a_ip $proxy_version $proxy_unit" <<'GUEST'
@@ -131,13 +149,10 @@ if [[ "$target" == external ]]; then
   wait_fixture
   k get --raw /litek8s/v1/integrations | jq -e '.serviceDataplane == "external" and .networkProfile == "builtin/builtin"'
   on_a "sudo $state/litek8s --version"
+  configure_proxy_clients
   for node in "$node_a" "$node_b"; do
     [[ $(k get node "$node" -o 'jsonpath={.metadata.annotations.litek8s\.dev/service-dataplane}') == external ]]
     vm ssh "$node" 'test -e /sys/class/net/litek8s0 && test -e /sys/class/net/litek8s-wg'
-    on_a "sudo kubectl --kubeconfig=$state/kubeconfig config view --raw --flatten" |
-      sed -e "s|server: https://127.0.0.1:6443|server: https://$a_ip:6443|"           -e '/^    server: /a\
-    tls-server-name: kubernetes.default.svc' |
-      vm ssh "$node" "sudo sh -c 'umask 077; cat > $state/proxy.conf'"
     prepare_proxy "$node"
   done
 else
