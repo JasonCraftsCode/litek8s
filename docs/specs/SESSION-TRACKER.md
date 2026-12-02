@@ -21,7 +21,7 @@
 | `docs/specs/08-ai-inference-mesh.md` | P3 | Deferred | Reabrir después de multi-VM liviano, scheduler por capacidad y conectividad privada |
 | `docs/specs/09-pod-certificates.md` | P1 | Implementado | `hostPath` type y `mountPropagation` en crun, luego instalar Substrate (`docs/substrate.md`) |
 | [`docs/specs/11-kubernetes-integrations.md`](11-kubernetes-integrations.md) | Por definir | Implementado, validación de release pendiente | Completar la validación de release después de Spec 12 |
-| [`docs/specs/12-kubernetes-workflow-coverage.md`](12-kubernetes-workflow-coverage.md) | P1 | Pieza 1 en revisión | Revisar la [referencia de cobertura y rendimiento](12-workflow-baseline.md) e integrarla antes de iniciar la recuperación de PVC (pieza 2) |
+| [`docs/specs/12-kubernetes-workflow-coverage.md`](12-kubernetes-workflow-coverage.md) | P1 | Pieza 1 integrada en `613267d` | Completar la validación y las dos revisiones de la recuperación de PVC (pieza 2). [Estado por pieza](12-workflow-status.md) · [Referencia de cobertura y rendimiento](12-workflow-baseline.md) |
 
 ## Sesión actual recomendada
 

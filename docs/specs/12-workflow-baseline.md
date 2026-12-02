@@ -72,6 +72,8 @@ The report uses three trials per binary in alternating order. PSS measures the l
 
 ## Initial measurements
 
+The baseline merged into local `main` at `613267d9f2cba072f6966588b7be2921f9eb87c6` after both required independent reviews approved the same head. At that revision, bundled litek8s scored 85/100 with all three required workflows passing, and stock kubeadm Kubernetes v1.33.13 scored 100/100. Both runs verified that the primary and peer namespaces were removed. The post-merge smoke passed all 13 fixture tests and reproduced both scorecards. The retained API and Rust measurements come from `774f821`, which has the same product and benchmark code. [Review record](../../target/spec12/review-record.md) · [Bundled run](../../target/spec12/bundled-peer-cleanup-coverage/coverage.md) · [Upstream run](../../target/spec12/reference-peer-cleanup-coverage/coverage.md) · [Post-merge smoke](../../target/spec12/piece1-merged-smoke.log)
+
 The implementation base was `443bb63212035c61f27aa44ff36a53c9ce8d9557`. It advances the spec's starting revision `9957e58db63f89eb5461bc0b66014456870ce702` with documentation changes. The live fixture ran on Ubuntu 24.04.5 LTS arm64 with Linux 6.8.0-147 and QEMU 11.1.1 on Apple Silicon. The guest image SHA-256 was `50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e`. The bundled release used crun 1.14.1.
 
 The bundled profile earned **85/100**. Deployment, Services and DNS, and PVC integrity all passed. The PVC case verified 32 KiB of data by SHA-256 after replacing the writer Pod, restarting its worker agent, and restarting the API server. The missed weights were CPU HPA (5), memory HPA (3), hard topology spread (4), and required Pod affinity and anti-affinity (3).
