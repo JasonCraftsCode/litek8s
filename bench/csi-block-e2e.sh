@@ -153,6 +153,12 @@ agent_stopped=true
 "$HOOK" agent start "$node"
 agent_stopped=false
 k wait "node/$node" --for=condition=Ready --timeout=3m
+# The node can stay Ready while the restarted kubelet reloads its Pod cache.
+deadline=$((SECONDS + 45))
+until ns --request-timeout=5s exec writer -c app -- true; do
+    ((SECONDS < deadline)) || die "Block consumer exec did not recover after the node agent restarted"
+    sleep 1
+done
 [[ $(checksum writer) == "$proof" ]]
 app_id() { ns get pod writer -o jsonpath='{.status.containerStatuses[?(@.name=="app")].containerID}'; }
 before=$(app_id)

@@ -11,7 +11,7 @@ use tokio::process::Command;
 pub(super) async fn pin(target: &Path) -> Result<()> {
     let sys_block = Path::new("/sys/block");
     if locks(sys_block, target)?.is_empty() {
-        losetup("--find", Some("--read-only"), target).await?;
+        losetup(&["--find", "--read-only", "--"], target).await?;
         ensure!(
             !locks(sys_block, target)?.is_empty(),
             "CSI block device pin is not visible in sysfs"
@@ -25,7 +25,7 @@ pub(super) async fn unpin(target: &Path) -> Result<()> {
     // /sys/block on the non-Linux hosts that run the mock CSI tests.
     if cfg!(target_os = "linux") {
         for device in locks(Path::new("/sys/block"), target)? {
-            losetup("--detach", None, &device).await?;
+            losetup(&["--detach"], &device).await?;
         }
     }
     Ok(())
@@ -59,12 +59,10 @@ fn locks(sys_block: &Path, target: &Path) -> Result<Vec<PathBuf>> {
     Ok(devices)
 }
 
-async fn losetup(action: &str, option: Option<&str>, path: &Path) -> Result<()> {
+async fn losetup(options: &[&str], path: &Path) -> Result<()> {
     let mut command = Command::new("losetup");
     command
-        .args([action])
-        .args(option)
-        .arg("--")
+        .args(options)
         .arg(path)
         .kill_on_drop(true);
     let output = tokio::time::timeout(super::TIMEOUT, command.output())
@@ -73,7 +71,8 @@ async fn losetup(action: &str, option: Option<&str>, path: &Path) -> Result<()> 
         .context("run losetup for CSI block device")?;
     ensure!(
         output.status.success(),
-        "losetup {action} failed: {}",
+        "losetup {} failed: {}",
+        options.join(" "),
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(())
