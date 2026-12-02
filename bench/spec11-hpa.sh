@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Real resource-metrics HPA acceptance test. Pass an isolated Linux
-# cluster's kubeconfig. Start its apiserver with --hpa-controller=builtin
-# and a local runtime with working per-container cgroup metrics.
+# cluster's kubeconfig. For the built-in path, use a local runtime with
+# working per-container cgroup metrics. Pass disabled to check manual scale.
 set -euo pipefail
 
-kubeconfig="${1:?usage: bench/spec11-hpa.sh /path/to/isolated-kubeconfig}"
+kubeconfig="${1:?usage: bench/spec11-hpa.sh /path/to/isolated-kubeconfig [builtin|disabled]}"
+controller="${2:-builtin}"
+case "$controller" in
+  builtin) min_replicas=1 ;;
+  disabled) min_replicas=2 ;;
+  *) echo "expected builtin or disabled, got $controller" >&2; exit 2 ;;
+esac
 namespace="spec11-hpa-$(date +%s)-$$"
 k() { kubectl --kubeconfig "$kubeconfig" --request-timeout=15s "$@"; }
 workload() { k -n "$namespace" "$@"; }
@@ -38,7 +44,7 @@ scale_down_stabilized() {
 }
 
 k get --raw /version | grep -q '+litek8s'
-k get --raw /litek8s/v1/integrations | grep -Eq '"hpaController":[[:space:]]*"builtin"'
+k get --raw /litek8s/v1/integrations | grep -Eq '"hpaController":[[:space:]]*"'"$controller"'"'
 k version
 k get --raw /litek8s/v1/integrations
 k create namespace "$namespace"
@@ -77,7 +83,7 @@ metadata:
   name: exercise
 spec:
   scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: exercise}
-  minReplicas: 1
+  minReplicas: $min_replicas
   maxReplicas: 2
   metrics:
   - type: Resource
@@ -88,6 +94,22 @@ spec:
     scaleDown:
       stabilizationWindowSeconds: 60
 EOF_MANIFEST
+
+if [[ "$controller" == disabled ]]; then
+  wait_for 120 "one Pod Ready" ready_replicas 1
+  replicas 1
+  workload scale deployment/exercise --replicas=3
+  wait_for 120 "three manually scaled Pods Ready" ready_replicas 3
+  # Observe the manually set count outside the HPA bounds for a full sync interval.
+  for _ in {1..8}; do
+    replicas 3
+    [[ -z "$(workload get hpa exercise -o jsonpath='{.status.conditions}')" ]]
+    sleep 2
+  done
+  replicas 3
+  workload get hpa,deploy -o wide
+  exit 0
+fi
 
 echo "Waiting for CPU load from $image to increase the Deployment to two replicas"
 wait_for 240 "CPU-driven scale-up" replicas 2

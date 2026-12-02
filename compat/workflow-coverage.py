@@ -18,6 +18,7 @@ KUBERNETES = "v1.33.13"
 KUBERNETES_COMMIT = "c029d48d28322ad0369aabdcf8b656fd3195cd30"
 HELM = "v3.18.6"
 THRESHOLD = 80
+BUNDLED_HPA_MODES = {"bundled": "disabled", "bundled-hpa": "builtin"}
 BUNDLED_COMPONENTS = {
     "storageBackend": "wal",
     "storageReady": True,
@@ -25,7 +26,6 @@ BUNDLED_COMPONENTS = {
     "policyProvider": "builtin",
     "localProvisioner": "enabled",
     "enableCsi": False,
-    "hpaController": "disabled",
 }
 
 
@@ -61,12 +61,13 @@ def validate_profile(metadata):
             if node["kubelet"] != KUBERNETES:
                 raise ValueError(f"expected kubelet {KUBERNETES} on reference Node {node['name']}")
         return
-    if profile != "bundled" or not server.endswith("+litek8s"):
+    if profile not in BUNDLED_HPA_MODES or not server.endswith("+litek8s"):
         raise ValueError(f"unexpected server {server} for profile {profile}")
     integrations = metadata["integrations"]
-    for component, expected in BUNDLED_COMPONENTS.items():
+    requirements = dict(BUNDLED_COMPONENTS, hpaController=BUNDLED_HPA_MODES[profile])
+    for component, expected in requirements.items():
         if integrations.get(component) != expected:
-            raise ValueError(f"bundled {component} must be {expected}, got {integrations.get(component)}")
+            raise ValueError(f"{profile} {component} must be {expected}, got {integrations.get(component)}")
     if metadata["default_provisioners"] != ["litek8s.dev/local-path"]:
         raise ValueError("bundled coverage requires one default class owned by the local provisioner")
     for node in metadata["nodes"]:
@@ -129,7 +130,7 @@ def run_pinned(args, workflows, output, hook, env):
         "command": argv, "restart_hook": str(hook),
         "catalog_sha256": hashlib.sha256(CATALOG.read_bytes()).hexdigest(),
     }
-    if args.profile == "bundled":
+    if args.profile in BUNDLED_HPA_MODES:
         node_networks = {
             node["metadata"]["name"]: node["metadata"].get("annotations", {}).get(
                 "litek8s.dev/pod-network-profile", "builtin/builtin"
@@ -205,7 +206,8 @@ def score(results, profile, workflows):
             f"| {workflow['name']} | {points}/{workflow['weight']} | "
             f"{'yes' if workflow['required'] else 'no'} | {', '.join(misses) or 'pass'} |"
         )
-    passed = not missed_required and earned >= (THRESHOLD if profile == "bundled" else 100)
+    minimum = THRESHOLD if profile in BUNDLED_HPA_MODES else 100
+    passed = not missed_required and earned >= minimum
     report = [
         f"# Spec 12 {profile} workflow coverage", "",
         f"**{earned}/100 ({earned}%)** · gate {'passed' if passed else 'failed'}", "",
@@ -223,7 +225,7 @@ def main():
     run_args.add_argument("--kubeconfig", type=Path, required=True)
     run_args.add_argument("--restart-hook", type=Path, required=True)
     run_args.add_argument("--output", type=Path, required=True, help="new artifacts directory")
-    run_args.add_argument("--profile", choices=("bundled", "reference"), required=True)
+    run_args.add_argument("--profile", choices=(*BUNDLED_HPA_MODES, "reference"), required=True)
     score_args = subs.add_parser("score", help="rescore a retained complete corpus run")
     score_args.add_argument("output", type=Path, help="retained run directory containing run.json")
 

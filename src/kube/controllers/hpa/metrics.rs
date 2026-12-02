@@ -27,21 +27,21 @@ impl Sample {
         Self {
             timestamp: usage.ts,
             window: usage.window_ms,
-            cpu: usage
-                .cpu_cores
-                .is_finite()
-                .then_some(usage.cpu_cores * 1000.0),
+            // Match the milli-value of the nanocore quantity served by metrics.k8s.io.
+            cpu: (usage.cpu_cores.is_finite() && usage.cpu_cores >= 0.0)
+                .then_some(((usage.cpu_cores * 1e9).round() / 1e6).ceil()),
             memory: has_memory.then_some(usage.memory_bytes * 1000.0),
         }
     }
 
     fn from_aggregate(pod: &Value, container: &Value) -> Option<Self> {
         let timestamp = util::parse_time(pod["timestamp"].as_str()?)?.timestamp_millis();
-        let window = cel::eval::parse_go_duration(pod["window"].as_str()?).ok()? / 1_000_000;
+        let nanos = cel::eval::parse_go_duration(pod["window"].as_str()?).ok()?;
+        // Keep the start of the sampled interval conservative when comparing
+        // it with the millisecond Pod and container timestamps.
+        let window = u64::try_from(nanos).ok()?.div_ceil(1_000_000) as i64;
         let usage = |name: &str| {
-            quantity::milli_of(&container["usage"][name])
-                .filter(|q| *q >= 0)
-                .map(|q| q as f64)
+            quantity::nonnegative_milli_value(&container["usage"][name]).map(|value| value as f64)
         };
         Some(Self {
             timestamp,
@@ -188,8 +188,14 @@ mod tests {
         api.set_authorization_mode(rbac::Mode::Rbac);
         let api = Arc::new(api);
         let token = credential(&api, "default")?;
-        assert!(api.authenticate_service_account(&token, &crate::kube::sa_token::DEFAULT_AUDIENCES).is_err());
-        assert!(api.authenticate_service_account(&token, &["https://metrics.k8s.io"]).is_ok());
+        assert!(
+            api.authenticate_service_account(&token, &crate::kube::sa_token::DEFAULT_AUDIENCES)
+                .is_err()
+        );
+        assert!(
+            api.authenticate_service_account(&token, &["https://metrics.k8s.io"])
+                .is_ok()
+        );
         let payload = token.split('.').nth(1).expect("JWT payload");
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload)?;
         let claims: Value = serde_json::from_slice(&payload)?;
@@ -276,14 +282,12 @@ mod tests {
                         request.headers().get("authorization").unwrap().to_str()?,
                         expected
                     );
-                    let response = json!({"kind":"PodMetricsList","items":[{
+                    let response = r#"{"kind":"PodMetricsList","items":[{
                         "metadata":{"name":"web","namespace":"default"},
                         "timestamp":"2026-01-01T01:02:03Z","window":"12.5s",
-                        "containers":[{"name":"app","usage":{"cpu":"125m","memory":"128Mi"}}],
-                    }]});
-                    Ok::<_, anyhow::Error>(Response::new(Full::new(Bytes::from(
-                        response.to_string(),
-                    ))))
+                        "containers":[{"name":"app","usage":{"cpu":0.00100000000000000001,"memory":"128Mi"}}]
+                    }]}"#;
+                    Ok::<_, anyhow::Error>(Response::new(Full::new(Bytes::from(response))))
                 }
             });
             http1::Builder::new()
@@ -298,7 +302,7 @@ mod tests {
             token.clone(),
         )
         .await?;
-        assert_eq!(samples["web"]["app"].cpu, Some(125.0));
+        assert_eq!(samples["web"]["app"].cpu, Some(2.0));
         assert_eq!(samples["web"]["app"].window, 12_500);
         backend.await??;
 
@@ -306,5 +310,58 @@ mod tests {
         let result = aggregate(state, selected, "default".into(), token).await;
         assert!(result.is_err_and(|error| error.to_string().contains("requires verified TLS")));
         Ok(())
+    }
+
+    #[test]
+    fn aggregated_usage_uses_kubernetes_milli_value() {
+        let builtin = Sample::from_builtin(
+            resource_metrics::Usage {
+                ts: 100_000,
+                window_ms: 10_000,
+                cpu_cores: 0.0011,
+                memory_bytes: 128.0 * 1024.0 * 1024.0,
+            },
+            true,
+        );
+        let aggregate = Sample::from_aggregate(
+            &json!({"timestamp":"1970-01-01T00:01:40Z", "window":"10s"}),
+            &json!({"usage":{"cpu":"1100000n","memory":"128Mi"}}),
+        )
+        .unwrap();
+        assert_eq!(builtin.cpu, Some(2.0));
+        assert_eq!(aggregate.cpu, builtin.cpu);
+        assert_eq!(aggregate.memory, builtin.memory);
+        assert_eq!(
+            quantity::nonnegative_milli_value(&json!("15000000n")),
+            Some(15)
+        );
+        assert_eq!(quantity::nonnegative_milli_value(&json!(0.0011)), Some(2));
+        assert_eq!(quantity::nonnegative_milli_value(&json!("1n")), Some(1));
+        assert_eq!(quantity::nonnegative_milli_value(&json!("-1n")), None);
+    }
+
+    #[test]
+    fn aggregated_cpu_preserves_long_decimal_quantities() {
+        let pod = json!({"timestamp":"1970-01-01T00:01:40Z", "window":"10s"});
+        for (cpu, milli) in [
+            ("0.1000000000000000000000000000000000", 100.0),
+            ("0.0009999999999999999999999999999999999", 1.0),
+            ("0.0010000000000000000000000000000000001", 2.0),
+            ("100.00000000000000000000000000000000001E-5", 2.0),
+        ] {
+            let sample = Sample::from_aggregate(&pod, &json!({"usage":{"cpu":cpu}})).unwrap();
+            assert_eq!(sample.cpu, Some(milli), "{cpu}");
+        }
+    }
+
+    #[test]
+    fn aggregate_window_keeps_a_fractional_millisecond_before_container_start() {
+        let sample = Sample::from_aggregate(
+            &json!({"timestamp":"1970-01-01T00:01:40Z", "window":"4.0005s"}),
+            &json!({"usage":{"cpu":"1m"}}),
+        )
+        .unwrap();
+        assert_eq!(sample.window, 4_001);
+        assert!(sample.timestamp - sample.window < 96_000);
     }
 }

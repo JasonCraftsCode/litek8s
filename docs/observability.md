@@ -181,7 +181,8 @@ serves, from the store: `NodeMetrics` and `PodMetrics`, get and list,
 label and field selectors, per namespace or across all, and a table for
 `kubectl get pods.metrics.k8s.io`. So `kubectl top nodes`, `kubectl top
 pods -A [--containers]` and other metrics-server clients work with
-nothing installed (litek8s has no HorizontalPodAutoscaler controller yet). The numbers are metrics-server's:
+nothing installed. The opt-in HPA controller also uses these metrics by default.
+The measurements follow metrics-server's definitions. [Enable HPA](kubernetes-integrations.md#workload-controllers)
 
 | | CPU | memory |
 |---|---|---|

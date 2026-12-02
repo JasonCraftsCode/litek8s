@@ -1239,6 +1239,155 @@ async fn pod_security_and_untrusted_namespaces() -> Result<()> {
 }
 
 #[tokio::test]
+async fn hpa_quantity_tokens_survive_json_api_writes() -> Result<()> {
+    let addr = start().await?;
+    for (collection, body, quantity_path, exact, exponent) in [
+        (
+            "/apis/autoscaling/v2/namespaces/default/horizontalpodautoscalers",
+            r#"{"apiVersion":"autoscaling/v2","kind":"HorizontalPodAutoscaler","metadata":{"name":"precise"},
+                "spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"Deployment","name":"web"},"maxReplicas":4,
+                "metrics":[{"type":"Resource","resource":{"name":"cpu","target":{"type":"AverageValue","averageValue":QUANTITY}}}]}}"#,
+            "/spec/metrics/0/resource/target/averageValue",
+            "1000001n",
+            "1000001e-9",
+        ),
+        (
+            "/api/v1/namespaces/default/pods",
+            r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"precise"},
+                "spec":{"containers":[{"name":"app","image":"nginx","resources":{"requests":{"cpu":QUANTITY}}}]}}"#,
+            "/spec/containers/0/resources/requests/cpu",
+            "2m",
+            "2e-3",
+        ),
+    ] {
+        let path = format!("{collection}/precise");
+        let apply_path = format!("{path}?fieldManager=precise&force=true");
+        // Raw quantity decoding must reject unsupported exponents before
+        // wrapping the token in a string or lossily rounding it to zero.
+        for invalid in ["1e10000000000", "1e-10000000000"] {
+            let invalid = body.replace("QUANTITY", invalid);
+            let (code, error) = call(&addr, "POST", collection, "application/json", &invalid).await?;
+            assert_eq!(code, 400, "{error}");
+            assert!(error["message"].as_str().unwrap().contains("quantity exponent"), "{error}");
+        }
+        // v1.33.13's unstructured conversion rounds this down to 0.001.
+        let token = "0.0010000000000000001025";
+        for (method, url, content_type, expected, code) in [
+            ("POST", collection, "application/json", exact, 201),
+            ("PUT", &path, "application/json", exact, 200),
+            ("PATCH", &path, "application/merge-patch+json", exact, 200),
+            ("PATCH", &path, "application/strategic-merge-patch+json", "1m", 200),
+            ("PATCH", &apply_path, "application/apply-patch+yaml", "1m", 200),
+        ] {
+            let (actual, object) = call(&addr, method, url, content_type, &body.replace("QUANTITY", token)).await?;
+            assert_eq!(actual, code, "{method} {url} {content_type}: {object}");
+            assert_eq!(object.pointer(quantity_path).and_then(Value::as_str), Some(expected), "{object}");
+        }
+
+        let (_, earlier) = get(&addr, &path).await?;
+        let other_manager = format!("{path}?fieldManager=second");
+        let (code, conflict) = call(
+            &addr, "PATCH", &other_manager, "application/apply-patch+yaml", &body.replace("QUANTITY", token),
+        ).await?;
+        assert_eq!(code, 409, "{conflict}");
+        let (_, unchanged) = get(&addr, &path).await?;
+        assert_eq!(unchanged.pointer(quantity_path).and_then(Value::as_str), Some("1m"), "{unchanged}");
+        assert_eq!(unchanged["metadata"]["generation"], earlier["metadata"]["generation"]);
+
+        let (code, scaled) = call(&addr, "PATCH", &path, "application/strategic-merge-patch+json", &body.replace("QUANTITY", "0.000001")).await?;
+        assert_eq!(code, 200, "{scaled}");
+        let canonical = if quantity_path.starts_with("/spec/metrics/") { "1u" } else { "1m" };
+        let test = format!(r#"[{{"op":"test","path":"{quantity_path}","value":"{canonical}"}}]"#);
+        let (code, object) = call(&addr, "PATCH", &path, "application/json-patch+json", &test).await?;
+        assert_eq!(code, 200, "{object}");
+
+        for (index, marker) in ["", "---\n"].into_iter().enumerate() {
+            let name = format!("yaml-precision-{index}");
+            let payload = body.replace("precise", &name).replace("QUANTITY", token);
+            let payload = format!("{marker}{payload}");
+            let (code, created) = call(&addr, "POST", collection, "application/yaml", &payload).await?;
+            assert_eq!(code, 201, "{created}");
+            assert_eq!(created.pointer(quantity_path).and_then(Value::as_str), Some("1m"), "{created}");
+
+            let yaml_path = format!("{collection}/{name}");
+            let (code, replaced) = call(&addr, "PUT", &yaml_path, "application/yaml", &payload).await?;
+            assert_eq!(code, 200, "{replaced}");
+            assert_eq!(replaced.pointer(quantity_path).and_then(Value::as_str), Some("1m"), "{replaced}");
+
+            let unsigned = "10000000000000000001";
+            let payload = payload.replace(token, unsigned);
+            let (code, replaced) = call(&addr, "PUT", &yaml_path, "application/yaml", &payload).await?;
+            assert_eq!(code, 200, "{replaced}");
+            assert_eq!(replaced.pointer(quantity_path).and_then(Value::as_str), Some(unsigned), "{replaced}");
+        }
+
+        let token = "100.000000000000000001E-5";
+        let patch = format!(r#"[
+            {{"op":"replace","path":"{quantity_path}","value":1}},
+            {{"op":"test","path":"{quantity_path}","value":1}},
+            {{"op":"replace","path":"{quantity_path}","value":{token}}},
+            {{"op":"test","path":"{quantity_path}","value":{token}}}
+        ]"#);
+        let (code, object) = call(&addr, "PATCH", &path, "application/json-patch+json", &patch).await?;
+        assert_eq!(code, 200, "{object}");
+        assert_eq!(object.pointer(quantity_path).and_then(Value::as_str), Some(exponent), "{object}");
+        let (code, stored) = get(&addr, &path).await?;
+        assert_eq!(code, 200, "{stored}");
+        assert_eq!(stored.pointer(quantity_path).and_then(Value::as_str), Some(exponent), "{stored}");
+
+        let (code, object) = call(&addr, "PUT", &path, "application/json", &body.replace("QUANTITY", "1.5")).await?;
+        assert_eq!(code, 200, "{object}");
+        assert_eq!(object.pointer(quantity_path).and_then(Value::as_str), Some("1500m"), "{object}");
+        let patch = format!(r#"[{{"op":"test","path":"{quantity_path}","value":"1500m"}}]"#);
+        let (code, object) = call(&addr, "PATCH", &path, "application/json-patch+json", &patch).await?;
+        assert_eq!(code, 200, "{object}");
+        let patch = format!(r#"[{{"op":"test","path":"{quantity_path}","value":"1.5"}}]"#);
+        let (code, object) = call(&addr, "PATCH", &path, "application/json-patch+json", &patch).await?;
+        assert_eq!(code, 422, "{object}");
+        let invalid = "1e-10000000000";
+        for content_type in ["application/merge-patch+json", "application/strategic-merge-patch+json"] {
+            let (code, error) = call(&addr, "PATCH", &path, content_type, &body.replace("QUANTITY", invalid)).await?;
+            assert_eq!(code, 400, "{error}");
+            assert!(error["message"].as_str().unwrap().contains("quantity exponent"), "{error}");
+        }
+        let patch = format!(r#"[{{"op":"replace","path":"{quantity_path}","value":{invalid}}}]"#);
+        let (code, error) = call(&addr, "PATCH", &path, "application/json-patch+json", &patch).await?;
+        assert_eq!(code, 422, "{error}");
+        assert!(error["message"].as_str().unwrap().contains("quantity exponent"), "{error}");
+        assert_eq!(get(&addr, &path).await?.1.pointer(quantity_path).and_then(Value::as_str), Some("1500m"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn hpa_v1_rejects_numeric_exponent_overflow_in_metric_annotations() -> Result<()> {
+    let addr = start().await?;
+    let collection = "/apis/autoscaling/v1/namespaces/default/horizontalpodautoscalers";
+    let annotation = "autoscaling.alpha.kubernetes.io/metrics";
+    let mut payload = json!({
+        "apiVersion": "autoscaling/v1", "kind": "HorizontalPodAutoscaler",
+        "metadata": {"name": "annotated"},
+        "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}, "maxReplicas": 4},
+    });
+    let metrics = r#"[{"type":"Resource","resource":{"name":"memory","targetAverageValue":QUANTITY}}]"#;
+    payload["metadata"]["annotations"][annotation] = json!(metrics.replace("QUANTITY", "1e4294967296"));
+    let (code, error) = post(&addr, collection, payload.clone()).await?;
+    assert_eq!(code, 422, "{error}");
+    assert!(error["message"].as_str().unwrap().contains("quantity exponent"), "{error}");
+    payload["metadata"]["annotations"][annotation] = json!(metrics.replace("QUANTITY", "1048576"));
+    let (code, created) = post(&addr, collection, payload.clone()).await?;
+    assert_eq!(code, 201, "{created}");
+    payload["metadata"]["annotations"][annotation] = json!(metrics.replace("QUANTITY", "1e-4294967296"));
+    let path = format!("{collection}/annotated");
+    let (code, error) = call(&addr, "PUT", &path, "application/json", &payload.to_string()).await?;
+    assert_eq!(code, 422, "{error}");
+    let (_, stored) = get(&addr, &path).await?;
+    assert_eq!(stored["metadata"]["annotations"][annotation], created["metadata"]["annotations"][annotation]);
+    assert!(stored["spec"]["targetCPUUtilizationPercentage"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
 async fn hpa_versions_preserve_resource_metrics_and_behavior() -> Result<()> {
     let addr = start().await?;
     let v1 = "/apis/autoscaling/v1/namespaces/default/horizontalpodautoscalers";
@@ -1305,6 +1454,9 @@ async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
     let state = Arc::new(ApiState::open(None, addr.clone(), false)?);
     let controllers = tokio::spawn(litek8s::kube::controllers::run(state.clone()));
     let server = tokio::spawn(serve_listener(state, listener));
+    let (code, integrations) = get(&addr, "/litek8s/v1/integrations").await?;
+    assert_eq!(code, 200, "{integrations}");
+    assert_eq!(integrations["hpaController"], "disabled");
     let deployments = "/apis/apps/v1/namespaces/default/deployments";
     let hpas = "/apis/autoscaling/v1/namespaces/default/horizontalpodautoscalers";
     let (code, response) = post(&addr, deployments, json!({
@@ -1322,13 +1474,14 @@ async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
     assert_eq!(response["spec"]["targetCPUUtilizationPercentage"], 80);
 
     let scale = format!("{deployments}/manual/scale");
-    let (code, updated) = call(&addr, "PATCH", &scale, "application/merge-patch+json", r#"{"spec":{"replicas":3}}"#).await?;
+    let (code, updated) = call(&addr, "PATCH", &scale, "application/merge-patch+json", r#"{"spec":{"replicas":5}}"#).await?;
     assert_eq!(code, 200, "{updated}");
-    assert_eq!(updated["spec"]["replicas"], 3);
+    assert_eq!(updated["spec"]["replicas"], 5);
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let (_, deployment) = get(&addr, &format!("{deployments}/manual")).await?;
-            if deployment["status"]["observedGeneration"].is_number() {
+            if deployment["status"]["observedGeneration"].is_number()
+                && deployment["status"]["observedGeneration"] == deployment["metadata"]["generation"] {
                 return Ok::<_, anyhow::Error>(());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1336,7 +1489,7 @@ async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
     }).await??;
     let (_, hpa) = get(&addr, &format!("{hpas}/manual")).await?;
     assert!(hpa["status"].is_null());
-    assert_eq!(get(&addr, &scale).await?.1["spec"]["replicas"], 3);
+    assert_eq!(get(&addr, &scale).await?.1["spec"]["replicas"], 5);
     controllers.abort();
     server.abort();
     let _ = tokio::join!(controllers, server);

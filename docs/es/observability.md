@@ -190,8 +190,8 @@ desde el almacén: `NodeMetrics` y `PodMetrics`, get y list, selectores de
 labels y de campos, por namespace o en todos, y una tabla para
 `kubectl get pods.metrics.k8s.io`. Así que `kubectl top nodes`, `kubectl top
 pods -A [--containers]` y otros clientes de metrics-server funcionan sin nada
-instalado (litek8s todavía no tiene controlador de HorizontalPodAutoscaler).
-Las cifras son las de metrics-server:
+instalado. Si activas el controlador HPA, también usa estas métricas por defecto.
+Las cifras siguen las definiciones de metrics-server. [Activar HPA](../kubernetes-integrations.md#workload-controllers)
 
 | | CPU | memoria |
 |---|---|---|

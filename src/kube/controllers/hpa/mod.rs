@@ -38,10 +38,10 @@ struct Target<'a> {
 impl<'a> Target<'a> {
     fn from_hpa(hpa: &'a Value) -> Option<Self> {
         let reference = &hpa["spec"]["scaleTargetRef"];
-        if !matches!(
-            reference["apiVersion"].as_str().unwrap_or_default(),
-            "" | "apps/v1"
-        ) {
+        // Kubernetes resolves HPA targets by group and kind, even when the
+        // reference uses a version the API server no longer serves.
+        let (group, version) = reference["apiVersion"].as_str()?.split_once('/')?;
+        if group != "apps" || version.contains('/') {
             return None;
         }
         let plural = match reference["kind"].as_str()? {
@@ -164,7 +164,7 @@ impl Controller {
                 api,
                 &hpa,
                 "FailedGetScale",
-                "supported targets are apps/v1 Deployments and StatefulSets",
+                "supported targets are Deployments and StatefulSets in the apps group",
             );
         };
         let Some(workload) = api
@@ -541,6 +541,25 @@ mod tests {
     use crate::kube::store::ObjectKey;
     use crate::obs::server::{Obs, ObsConfig};
 
+    #[test]
+    fn target_reference_resolves_removed_apps_versions() {
+        for (version, expected) in [
+            ("", None),
+            ("v1", None),
+            ("apps/v1", Some("deployments")),
+            ("apps/v1beta2", Some("deployments")),
+            ("example.org/v1", None),
+            ("apps/v1beta2/invalid", None),
+        ] {
+            let hpa = json!({"spec": {"scaleTargetRef": {
+                "apiVersion": version,
+                "kind": "Deployment",
+                "name": "web"
+            }}});
+            assert_eq!(Target::from_hpa(&hpa).map(|target| target.plural), expected);
+        }
+    }
+
     #[tokio::test]
     async fn controller_scales_only_the_subresource_with_current_resource_metrics()
     -> anyhow::Result<()> {
@@ -574,7 +593,7 @@ mod tests {
         }))?;
         let observed = tsdb::now_ms();
         let obs = api.obs.get().unwrap();
-        for (at, cpu) in [(observed - 1000, 1.0), (observed, 1.125)] {
+        for (at, cpu) in [(observed - 1000, 1.0), (observed, 1.1254)] {
             let labels = [
                 ("__name__", "container_cpu_usage_seconds_total"),
                 ("namespace", "default"),
@@ -611,7 +630,7 @@ mod tests {
         assert_eq!(hpa["status"]["desiredReplicas"], 3);
         assert_eq!(
             hpa["status"]["currentMetrics"][0]["resource"]["current"]["averageUtilization"],
-            125
+            126
         );
 
         let mut rollout = scaled.clone();
@@ -634,6 +653,136 @@ mod tests {
                 .unwrap()["spec"]["replicas"],
             3
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bundled_cpu_and_memory_scale_in_after_stale_and_missing_samples_recover()
+    -> anyhow::Result<()> {
+        for resource in ["cpu", "memory"] {
+            let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+            let obs = Arc::new(Obs::open(ObsConfig::default())?);
+            api.obs.set(obs.clone()).ok().unwrap();
+            let containers = json!([{"name":"app", "image":"nginx", "resources":{
+                "requests":{"cpu":"100m", "memory":"16Mi"}
+            }}]);
+            api.create_object(
+                "apps",
+                "deployments",
+                Some("default"),
+                json!({
+                    "metadata":{"name":"web"},
+                    "spec":{"replicas":1, "selector":{"matchLabels":{"app":"web"}}, "template":{
+                        "metadata":{"labels":{"app":"web"}}, "spec":{"containers":containers}
+                    }}
+                }),
+            )?;
+            api.create_object(GROUP, PLURAL, Some("default"), json!({
+                "metadata":{"name":"web"},
+                "spec":{"scaleTargetRef":{"apiVersion":"apps/v1", "kind":"Deployment", "name":"web"},
+                    "minReplicas":1, "maxReplicas":2,
+                    "metrics":[{"type":"Resource", "resource":{"name":resource,
+                        "target":{"type":"Utilization", "averageUtilization":50}}}],
+                    "behavior":{"scaleDown":{"stabilizationWindowSeconds":0}}
+                }
+            }))?;
+            let earlier = util::rfc3339(util::now() - chrono::Duration::seconds(120));
+            let add_pod = |name| -> anyhow::Result<()> {
+                let mut pod = api.create_object(
+                    "",
+                    "pods",
+                    Some("default"),
+                    json!({
+                        "metadata":{"name":name, "labels":{"app":"web"}},
+                        "spec":{"containers":containers}
+                    }),
+                )?;
+                pod["metadata"]["creationTimestamp"] = json!(earlier);
+                pod["status"] = json!({"phase":"Running", "startTime":earlier, "conditions":[{
+                    "type":"Ready", "status":"True", "lastTransitionTime":earlier
+                }]});
+                api.store()
+                    .update(ObjectKey::new("", "pods", "default", name), pod, None)
+                    .expect("set the test Pod's creation and readiness timestamps");
+                Ok(())
+            };
+            let sample = |pod: &str, at, cpu, memory| {
+                let labels = |metric: &str| {
+                    [
+                        ("__name__", metric),
+                        ("namespace", "default"),
+                        ("pod", pod),
+                        ("container", "app"),
+                    ]
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .to_vec()
+                };
+                let samples = [
+                    ("container_cpu_usage_seconds_total", cpu),
+                    ("container_memory_working_set_bytes", memory),
+                ]
+                .into_iter()
+                .filter_map(|(metric, value): (_, Option<f64>)| Some((labels(metric), value?)))
+                .collect();
+                obs.db.append(pod, at, samples)
+            };
+            let now = tsdb::now_ms();
+            let mib = 1024.0 * 1024.0;
+            let mut controller = Controller::default();
+            let mut scale = |expected| -> anyhow::Result<()> {
+                // Drive each reconcile directly without waiting for the work queue timer.
+                if let Some(entry) = controller
+                    .history
+                    .get_mut(&("default".into(), "web".into()))
+                {
+                    entry.sampled_at = None;
+                }
+                assert_eq!(
+                    controller.reconcile(&api, "default", "web")?,
+                    Some(INTERVAL)
+                );
+                let deployment = api
+                    .get_object("apps", "deployments", "default", "web")
+                    .unwrap();
+                let hpa = api.get_object(GROUP, PLURAL, "default", "web").unwrap();
+                assert_eq!(
+                    deployment["spec"]["replicas"], expected,
+                    "{resource}: {hpa}"
+                );
+                assert_eq!(
+                    hpa["status"]["desiredReplicas"], expected,
+                    "{resource}: {hpa}"
+                );
+                assert_eq!(
+                    util::condition(&hpa, "ScalingActive").unwrap()["reason"],
+                    "ValidMetricFound"
+                );
+                Ok(())
+            };
+
+            add_pod("web-0")?;
+            sample("web-0", now - 8_000, Some(1.0), Some(16.0 * mib))?;
+            sample("web-0", now - 7_000, Some(1.125), Some(16.0 * mib))?;
+            scale(2)?;
+
+            add_pod("web-1")?;
+            sample("web-0", now - 6_000, Some(1.125), Some(mib))?;
+            sample("web-1", now - 46_000, Some(1.0), Some(mib))?;
+            sample("web-1", now - 45_000, Some(1.0), Some(mib))?;
+            scale(2)?;
+
+            // Omitting the selected resource produces a stale marker even
+            // when the other resource is still reported by the same source.
+            let cpu = (resource != "cpu").then_some(1.0);
+            let memory = (resource != "memory").then_some(mib);
+            sample("web-1", now - 5_000, cpu, memory)?;
+            sample("web-1", now - 4_000, cpu, memory)?;
+            scale(2)?;
+
+            sample("web-1", now - 3_000, Some(1.0), Some(mib))?;
+            sample("web-1", now - 2_000, Some(1.0), Some(mib))?;
+            scale(1)?;
+        }
         Ok(())
     }
 }

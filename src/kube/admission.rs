@@ -32,7 +32,7 @@ use super::agent::hub::StreamEvent;
 use super::cel;
 use super::agent::protocol::Message;
 use super::controllers::util;
-use super::patch;
+use super::quantity_json::JsonPatch;
 use super::registry::ResourceType;
 use super::selector::LabelSelector;
 use super::server::{ApiError, ApiState};
@@ -212,21 +212,18 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
                             return Err(ApiError::new(code, reason, message));
                         }
                         if mutating {
-                            if let Some(p) = response.get("patch").and_then(Value::as_str) {
-                                let ops: Value = base64::engine::general_purpose::STANDARD
-                                    .decode(p)
-                                    .ok()
-                                    .and_then(|b| serde_json::from_slice(&b).ok())
-                                    .unwrap_or(Value::Null);
-                                if ops.is_array() {
-                                    patch::json_patch(&mut obj, &ops).map_err(|e| {
-                                        ApiError::new(
-                                            StatusCode::INTERNAL_SERVER_ERROR,
-                                            "InternalError",
-                                            format!("admission webhook \"{hook_name}\" returned an invalid patch: {e}"),
-                                        )
-                                    })?;
-                                }
+                            if let Some(p) = response.get("patch").and_then(Value::as_str)
+                                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(p)
+                                && let Ok(ops) = JsonPatch::decode(&bytes, a.rt, a.sub)
+                                && ops.is_array()
+                            {
+                                ops.apply(&mut obj).map_err(|e| {
+                                    ApiError::new(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "InternalError",
+                                        format!("admission webhook \"{hook_name}\" returned an invalid patch: {e}"),
+                                    )
+                                })?;
                             }
                         }
                     }
@@ -241,6 +238,9 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
                 }
             }
         }
+    }
+    if matches!(a.operation, "CREATE" | "UPDATE") && super::controllers::hpa::api::versioned(a.rt) {
+        super::controllers::hpa::api::validate_metric_annotation(&obj).map_err(ApiError::bad_request)?;
     }
     validating_policies(api, a, &obj)?;
     Ok(obj)
@@ -1014,6 +1014,52 @@ mod tests {
         assert_eq!(req["options"]["kind"], "CreateOptions");
         assert_eq!(req["userInfo"]["username"], "system:admin");
         assert!(req.get("subResource").is_none());
+    }
+
+    #[tokio::test]
+    async fn mutating_webhook_quantity_patch_tests_numeric_values_before_conversion() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|_, body| {
+            let patch = br#"[
+                {"op":"replace","path":"/spec/containers/0/resources/requests/cpu","value":1},
+                {"op":"test","path":"/spec/containers/0/resources/requests/cpu","value":1},
+                {"op":"replace","path":"/spec/containers/0/resources/requests/cpu","value":0.00100000000000000001}
+            ]"#;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(patch);
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": encoded}))
+        })).await;
+        webhook_config(&api, true, "quantity", json!([url_hook("quantity.example.com", &s, "/", json!({}))]));
+        let pods = api.resource("", "pods").unwrap();
+        let mut object = pod();
+        object["spec"]["containers"] = json!([{"resources": {"requests": {"cpu": "1m"}}}]);
+        let out = admit(&api, &attrs(&pods, "CREATE"), object).await.unwrap();
+        assert_eq!(out["spec"]["containers"][0]["resources"]["requests"]["cpu"], "2m");
+    }
+
+    #[tokio::test]
+    async fn webhook_hpa_annotation_validation_matches_dry_run_and_persisted_writes() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|_, body| {
+            let metrics = r#"[{"type":"Resource","resource":{"name":"memory","targetAverageValue":1e4294967296}}]"#;
+            let patch = json!([{"op": "add", "path": "/metadata/annotations", "value": {
+                "autoscaling.alpha.kubernetes.io/metrics": metrics
+            }}]);
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(patch)}))
+        })).await;
+        webhook_config(&api, true, "hpa-quantity", json!([url_hook("hpa-quantity.example.com", &s, "/", json!({
+            "rules": [{"operations": ["CREATE", "UPDATE"], "apiGroups": ["autoscaling"],
+                "apiVersions": ["v1"], "resources": ["horizontalpodautoscalers"]}]
+        }))]));
+        let hpa = ResourceType { version: "v1".into(), ..api.resource("autoscaling", "horizontalpodautoscalers").unwrap() };
+        let object = json!({"apiVersion": "autoscaling/v1", "metadata": {"name": "p"}});
+        for operation in ["CREATE", "UPDATE"] {
+            for dry_run in [false, true] {
+                let request = Attributes { dry_run, ..attrs(&hpa, operation) };
+                let error = admit(&api, &request, object.clone()).await.unwrap_err();
+                assert!(error.to_string().contains("numeric quantity exponent is out of range"), "{error}");
+            }
+        }
+        assert_eq!(s.seen.lock().unwrap().len(), 4);
     }
 
     #[tokio::test]

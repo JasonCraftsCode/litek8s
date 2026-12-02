@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::{GROUP, PLURAL};
-use crate::kube::{quantity, registry::ResourceType};
+use crate::kube::{quantity, quantity_json, registry::ResourceType};
 
 const METRICS: &str = "autoscaling.alpha.kubernetes.io/metrics";
 const CURRENT: &str = "autoscaling.alpha.kubernetes.io/current-metrics";
@@ -53,8 +53,26 @@ fn take_annotation(obj: &mut Value, key: &str) -> Value {
     obj.pointer_mut("/metadata/annotations")
         .and_then(Value::as_object_mut)
         .and_then(|a| a.remove(key))
-        .and_then(|v| serde_json::from_str(v.as_str()?).ok())
+        .and_then(|v| {
+            let text = v.as_str()?;
+            if key == METRICS {
+                let bytes = quantity_json::HPA_V1_METRICS.preserve(text.as_bytes()).ok()?;
+                serde_json::from_slice(&bytes).ok()
+            } else {
+                serde_json::from_str(text).ok()
+            }
+        })
         .unwrap_or_default()
+}
+
+pub(crate) fn validate_metric_annotation(obj: &Value) -> Result<(), String> {
+    if obj["apiVersion"] == "autoscaling/v1"
+        && let Some(text) = obj["metadata"]["annotations"][METRICS].as_str()
+    {
+        quantity_json::HPA_V1_METRICS.preserve(text.as_bytes())
+            .map_err(|error| format!("metadata.annotations[{METRICS}]: {error}"))?;
+    }
+    Ok(())
 }
 
 fn field(obj: &mut Value, key: &str, value: Value) {
@@ -370,6 +388,9 @@ pub(crate) fn preserve_subresource_annotations(old: &Value, new: &mut Value, sta
 
 pub(crate) fn validate(obj: &Value) -> Vec<String> {
     let mut errors = Vec::new();
+    if let Err(error) = validate_metric_annotation(obj) {
+        errors.push(error);
+    }
     if let Some(cpu) = obj.pointer("/spec/targetCPUUtilizationPercentage")
         && !integer_in(cpu, 1, i32::MAX.into())
     {
@@ -422,7 +443,7 @@ pub(crate) fn validate(obj: &Value) -> Vec<String> {
                         let valid = if t == "Utilization" {
                             integer_in(value, 1, i32::MAX.into())
                         } else {
-                            quantity::milli_of(value).is_some_and(|n| n > 0)
+                            quantity::is_positive_quantity(value)
                         };
                         if !valid {
                             errors.push(format!(

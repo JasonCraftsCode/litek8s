@@ -159,14 +159,14 @@ esac
 
 
 class RunValidation(unittest.TestCase):
-    def test_default_profile_rejects_opt_in_autoscaling(self):
+    def test_bundled_profiles_require_their_own_autoscaling_mode(self):
         module = load_runner()
         metadata = {
             "profile": "bundled",
             "versions": {"clientVersion": {"gitVersion": module.KUBERNETES},
                          "serverVersion": {"gitVersion": "v1.33.0+litek8s"}},
             "helm": module.HELM,
-            "integrations": dict(module.BUNDLED_COMPONENTS),
+            "integrations": dict(module.BUNDLED_COMPONENTS, hpaController="disabled"),
             "default_provisioners": ["litek8s.dev/local-path"],
             "nodes": [{"name": name, "network": "builtin/builtin", "runtime": "crun://1"}
                       for name in ("lk1", "lk2", "lk3")],
@@ -174,6 +174,20 @@ class RunValidation(unittest.TestCase):
         module.validate_profile(metadata)
         metadata["integrations"]["hpaController"] = "builtin"
         with self.assertRaisesRegex(ValueError, "bundled hpaController must be disabled"):
+            module.validate_profile(metadata)
+        metadata["profile"] = "bundled-hpa"
+        module.validate_profile(metadata)
+        workflows = module.catalog()
+        misses = {"workflow_topology", "workflow_affinity"}
+        results = "\n".join(
+            json.dumps(dict(id=case, status="fail" if case in misses else "pass"))
+            for case in sorted({case for workflow in workflows for case in workflow["cases"]})
+        )
+        report, passed = module.score(results, metadata["profile"], workflows)
+        self.assertIn("**93/100 (93%)**", report)
+        self.assertTrue(passed)
+        metadata["integrations"]["hpaController"] = "disabled"
+        with self.assertRaisesRegex(ValueError, "bundled-hpa hpaController must be builtin"):
             module.validate_profile(metadata)
 
     def test_reference_rejects_identical_but_unpinned_commits(self):
