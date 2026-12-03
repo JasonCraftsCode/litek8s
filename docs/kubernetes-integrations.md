@@ -283,7 +283,9 @@ The disposable etcd 3.6.5 multi-frontend fixture runs with
    the Raft cluster's maintenance procedure to confirm that a consistent
    snapshot contains its last applied writes. Protect a backup of the
    source and the cluster identity.
-2. Create an object archive with `litek8s storage export-local --wal
+2. If the source WAL is encrypted, follow the plaintext rewrite procedure before
+   exporting. [WAL encryption and rollback](wal-encryption.md#roll-back)
+   Create an object archive with `litek8s storage export-local --wal
    /path/to/objects.wal --output /secure/objects.json`. For Raft, pass
    `--raft-snapshot /path/to/snap-*.snap` with the specific verified
    snapshot file. Exported objects include Secrets and RBAC. Protect the
@@ -296,6 +298,13 @@ The disposable etcd 3.6.5 multi-frontend fixture runs with
    range. If interrupted, repeat with the same archive and prefix.
 4. Start the API server in etcd mode. Relist client caches and verify
    the cluster's identity and workloads before reopening traffic.
+
+To repair Event ordering from a completed legacy etcd import, stop the API
+server and rerun `storage import-etcd` with `--repair-event-order`, the
+original archive, and the same prefix. The repair verifies the archive
+against the current contents and checks that each Event copy it would
+rewrite is still its original import record. If interrupted, repeat with
+the same flag and archive before restarting the server.
 
 To return to WAL, stop the etcd-backed API server and use
 `litek8s storage export-etcd --output /secure/latest.json --data-dir

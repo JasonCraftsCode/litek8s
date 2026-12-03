@@ -5,6 +5,10 @@ use serde_json::Value;
 
 use crate::kube::store::{Mutation, StoreError};
 
+/// Generation for `Mutation::precondition` and `Mutation::absent`. Other
+/// mutation formats must declare the generation their own apply logic needs.
+pub(super) const EVENT_GUARD_GENERATION: u32 = 1;
+
 /// A member of the control plane.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerNode {
@@ -15,6 +19,16 @@ pub struct ServerNode {
     /// `host:port` of its Raft listener (default: the API port + 1).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raft: String,
+    /// This member applies `Mutation::precondition` and `Mutation::absent`.
+    /// Baseline `9957e58` leaves the flag unset and ignores both fields.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforces_precondition: bool,
+}
+
+/// True when every member has published that it enforces two-object mutation
+/// guards. An empty membership is not proof.
+pub fn members_enforce_mutation_guards(nodes: &[ServerNode]) -> bool {
+    !nodes.is_empty() && nodes.iter().all(|node| node.enforces_precondition)
 }
 
 impl ServerNode {
@@ -42,9 +56,39 @@ pub struct Command {
     pub mutation: Mutation,
 }
 
+pub(super) fn required_guard_generation(mutation: &Mutation) -> u32 {
+    if mutation.precondition.is_some() || mutation.absent.is_some() {
+        EVENT_GUARD_GENERATION
+    } else {
+        0
+    }
+}
+
 /// What applying an entry gave: `None` for blank and membership entries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Applied(pub Option<Result<Value, StoreError>>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(enforces: bool) -> ServerNode {
+        ServerNode {
+            name: "a".into(),
+            addr: "127.0.0.1:1".into(),
+            raft: String::new(),
+            enforces_precondition: enforces,
+        }
+    }
+
+    #[test]
+    fn mutation_guards_require_every_member() {
+        assert!(!members_enforce_mutation_guards(&[]));
+        assert!(!members_enforce_mutation_guards(&[node(false)]));
+        assert!(!members_enforce_mutation_guards(&[node(true), node(false)]));
+        assert!(members_enforce_mutation_guards(&[node(true), node(true)]));
+    }
+}
 
 openraft::declare_raft_types!(
     pub TypeConfig:

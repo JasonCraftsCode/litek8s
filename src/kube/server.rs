@@ -69,6 +69,8 @@ pub struct ApiServerConfig {
     pub listen: SocketAddr,
     /// Where the object WAL lives; `None` keeps everything in memory.
     pub data_dir: Option<PathBuf>,
+    /// Optional Kubernetes EncryptionConfiguration for the standalone WAL.
+    pub encryption_provider_config: Option<PathBuf>,
     /// Write a kubeconfig pointing at this server here.
     pub kubeconfig_out: Option<PathBuf>,
     /// Log one line per request to stderr.
@@ -314,7 +316,7 @@ impl ApiState {
     }
 
     pub(crate) fn storage_ready(&self) -> bool {
-        self.etcd.as_ref().is_none_or(|backend| backend.ready())
+        self.store.write_ready() && self.etcd.as_ref().is_none_or(|backend| backend.ready())
     }
 
     /// `--authorization-mode` (before serving).
@@ -336,9 +338,10 @@ impl ApiState {
 
     /// Register the stored CRDs' resource types.
     pub(crate) fn register_stored_crds(&self) {
+        let _cache = self.crd_cache.lock().unwrap();
         let (crds, _) = self
             .store
-            .list("apiextensions.k8s.io", "customresourcedefinitions", None);
+            .list(CRD_GROUP, CRD_RESOURCE, None);
         let types = crds.iter().filter_map(|crd| match super::registry::crd_types(crd) {
             Ok(types) => Some(types),
             Err(error) => {
@@ -356,6 +359,27 @@ impl ApiState {
             self.register_stored_crds();
             *registered = revision;
         }
+    }
+
+    fn sync_crd_registration(&self, crd: &Value) {
+        if self.etcd_multi().is_some() {
+            self.sync_external_crds();
+            return;
+        }
+
+        let name = name_of(crd);
+        let key = ObjectKey::new(CRD_GROUP, CRD_RESOURCE, "", &name);
+        let mut cache = self.crd_cache.lock().unwrap();
+        // A cleanup delete and a new create can publish side effects in a
+        // different order from the writes. Register the current definition.
+        if let Some(current) = self.store.get(&key) {
+            if let Err(error) = self.registry.register_crd(&current) {
+                eprintln!("apiserver: failed to register CRD {name}: {error:#}");
+            }
+        } else if let Ok(types) = super::registry::crd_types(crd) {
+            self.registry.unregister_crd(&types[0].group, &types[0].plural);
+        }
+        cache.remove(&name);
     }
 
     /// Re-register stored CRDs and create the objects every cluster has.
@@ -579,10 +603,9 @@ impl ApiState {
             .map_err(|e| anyhow::anyhow!(e.message))?;
         prepare_volume_create(rt, &mut obj).map_err(|e| anyhow::anyhow!(e.message))?;
         match self.store.create(key, obj) {
-            Ok(stored) => {
-                self.after_write(rt, &stored);
-                Ok(())
-            }
+            Ok(stored) => self
+                .after_write(rt, &stored, None)
+                .map_err(|error| anyhow::anyhow!("bootstrap create failed: {error:?}")),
             Err(StoreError::AlreadyExists) => Ok(()),
             Err(other) => Err(anyhow::anyhow!("bootstrap create failed: {other:?}")),
         }
@@ -600,6 +623,12 @@ impl ApiState {
 pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     use crate::integrations::StorageBackend;
     let ha_mode = config.cluster_init || config.join_server.is_some() || config.data_dir.as_deref().is_some_and(super::ha::is_member);
+    super::encryption::validate_backend(
+        config.encryption_provider_config.as_deref(),
+        config.data_dir.as_deref(),
+        config.integrations.storage_backend,
+        ha_mode,
+    )?;
     config.integrations.validate(config.data_dir.as_deref(), ha_mode)?;
     config.network.validate(&config.node_integrations)?;
     let dual_stack = config.network.cluster_cidr_v6.is_some();
@@ -684,7 +713,10 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             eprintln!("apiserver: got the cluster's certificates and keys from {server}");
         }
     }
-    let store = Arc::new(Store::open(if ha_mode || external { None } else { config.data_dir.as_deref() })?);
+    let store = Arc::new(match (&config.encryption_provider_config, &config.data_dir) {
+        (Some(policy), Some(dir)) => Store::open_encrypted(dir, policy)?,
+        _ => Store::open(if ha_mode || external { None } else { config.data_dir.as_deref() })?,
+    });
     let etcd = if external {
         Some(super::etcd::Backend::open(&config.integrations, &store, config.data_dir.as_deref().unwrap(), multi).await?)
     } else {
@@ -1202,16 +1234,8 @@ async fn follow_crds(state: Arc<ApiState>) {
         }
         loop {
             match live.recv().await {
-                Ok(event) if event.key.group == "apiextensions.k8s.io" && event.key.resource == "customresourcedefinitions" => {
-                    if state.etcd_multi().is_some() {
-                        state.sync_external_crds();
-                    } else if event.event == super::store::EventType::Deleted {
-                        if let Ok(types) = super::registry::crd_types(&event.object) {
-                            state.registry.unregister_crd(&types[0].group, &types[0].plural);
-                        }
-                    } else if let Err(e) = state.registry.register_crd(&event.object) {
-                        eprintln!("apiserver: failed to register CRD {}: {e:#}", name_of(&event.object));
-                    }
+                Ok(event) if event.key.group == CRD_GROUP && event.key.resource == CRD_RESOURCE => {
+                    state.sync_crd_registration(&event.object);
                 }
                 Ok(_) => {}
                 // Fell behind, or a snapshot replaced the state: resync.
@@ -2825,6 +2849,9 @@ pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Op
         ["readyz", ..] if get && state.ha().is_some_and(|c| !c.ready()) => {
             Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "this server has no cluster leader"))
         }
+        ["readyz", ..] if get && !state.storage_ready() => {
+            Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "API storage is not ready"))
+        }
         [probe, ..] if get && matches!(*probe, "healthz" | "livez" | "readyz") => Ok(text_response("ok")),
         ["api"] if get && aggregated => Ok(json_response_typed(
             StatusCode::OK,
@@ -3448,6 +3475,183 @@ fn has_finalizers(obj: &Value) -> bool {
         .is_some_and(|f| !f.is_empty())
 }
 
+pub(crate) use super::events::GROUPS as EVENT_GROUPS;
+pub(crate) use super::events::same_identity as same_event_identity;
+use super::events::{self, other_group as event_mirror_group, peer as event_peer, pending_delete as event_delete_pending};
+
+fn copy_event_deletion_meta(peer: &Value, target_meta: &mut serde_json::Map<String, Value>) {
+    for field in ["deletionTimestamp", "deletionGracePeriodSeconds"] {
+        if let Some(value) = meta(peer).get(field) {
+            target_meta.insert(field.into(), value.clone());
+        }
+    }
+}
+
+fn finalizer_list(obj: &Value) -> Vec<Value> {
+    meta(obj).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+fn list_contains(items: &[Value], item: &Value) -> bool {
+    items.iter().any(|other| other == item)
+}
+
+/// Reconcile `target` finalizers with a newer peer, relative to the object
+/// the request started from. A benign write echoes `old` and adopts the
+/// peer's additions and removals. A request removes a finalizer only when
+/// that finalizer was in `old` and is absent from the request; that removal
+/// wins over the peer. Additions the request did not see stay.
+fn carry_event_peer_finalizers(old: &Value, peer: &Value, target: &mut Value) {
+    let old_items = finalizer_list(old);
+    let peer_items = finalizer_list(peer);
+    let request_items = finalizer_list(target);
+    let reconciled = if request_items == old_items {
+        peer_items
+    } else {
+        let mut reconciled = Vec::new();
+        for item in &request_items {
+            let removed_by_peer = list_contains(&old_items, item) && !list_contains(&peer_items, item);
+            if !removed_by_peer && !list_contains(&reconciled, item) {
+                reconciled.push(item.clone());
+            }
+        }
+        for item in &peer_items {
+            let added_by_peer = !list_contains(&old_items, item);
+            let removed_by_request = list_contains(&old_items, item) && !list_contains(&request_items, item);
+            if added_by_peer && !removed_by_request && !list_contains(&reconciled, item) {
+                reconciled.push(item.clone());
+            }
+        }
+        reconciled
+    };
+    let metadata = target["metadata"].as_object_mut().unwrap();
+    if reconciled.is_empty() {
+        metadata.remove("finalizers");
+    } else {
+        metadata.insert("finalizers".into(), Value::Array(reconciled));
+    }
+}
+
+/// One same-UID peer observation. Create, update, patch and delete carry this
+/// value through admission to the commit instead of reading the peer again.
+#[derive(Clone, Debug)]
+struct EventPeerView {
+    key: ObjectKey,
+    /// Store revision of `key`. `None` means the key was absent.
+    revision: Option<u64>,
+    same: Option<Value>,
+    peer_authoritative: bool,
+}
+
+impl EventPeerView {
+    fn absent(key: ObjectKey) -> Self {
+        Self { key, revision: None, same: None, peer_authoritative: false }
+    }
+
+    fn from_entry(key: ObjectKey, event: &Value, entry: Option<(u64, Value)>) -> Result<Self, StoreError> {
+        let Some((revision, peer)) = entry else { return Ok(Self::absent(key)) };
+        let same = same_event_identity(event, &peer).then_some(peer);
+        if same.as_ref().is_some_and(|peer| resource_version(peer) != Some(revision)) {
+            return Err(StoreError::Conflict);
+        }
+        let group = event_mirror_group(&key.group, &key.resource).ok_or(StoreError::Conflict)?;
+        let peer_authoritative = events::use_peer(group, Some(event), same.as_ref());
+        Ok(Self { key, revision: Some(revision), same, peer_authoritative })
+    }
+}
+
+/// The logical owner and the storage observations for finalizing it.
+pub(crate) struct EventGcOwner {
+    pub(crate) object: Value,
+    key: ObjectKey,
+    peer: EventPeerView,
+}
+
+struct PreparedUpdate {
+    object: Value,
+    peer: Option<EventPeerView>,
+}
+
+type PeerMutationGuard = (Option<(ObjectKey, u64)>, Option<ObjectKey>);
+
+/// The peer observed for one Event delete decision. The paired delete uses
+/// this revision and does not adopt a newer object.
+///
+/// The peer revision is `Mutation::precondition` (or `absent` when the peer
+/// key was empty). Baseline `9957e58` ignores both fields, so a Raft leader
+/// refuses the proposal unless every member has published that it enforces
+/// them. Local and etcd commits check the observation in the same mutation
+/// as the write.
+#[derive(Clone, Debug)]
+pub(crate) struct EventDeleteFence {
+    pub(crate) key: ObjectKey,
+    pub(crate) action: EventDeleteAction,
+    /// Same-UID peer at `action`'s revision. Later reads are not a substitute.
+    same: Option<Value>,
+    /// The peer supplies the logical payload and finalizers.
+    peer_authoritative: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum EventDeleteAction {
+    /// Delete the same-UID peer only while it remains at this revision.
+    DeleteAt(u64),
+    /// Do not delete the peer key. `None` means it was absent; `Some` is a
+    /// different event that must remain at that revision.
+    Leave(Option<u64>),
+}
+
+fn event_followup_error(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Conflict | StoreError::AlreadyExists | StoreError::NotFound => StoreError::Unavailable(
+            "the Event write committed, but a concurrent change interrupted synchronization of its API representations".into(),
+        ),
+        error => error,
+    }
+}
+
+pub(crate) const CRD_GROUP: &str = "apiextensions.k8s.io";
+pub(crate) const CRD_RESOURCE: &str = "customresourcedefinitions";
+const CRD_CLEANUP: &str = "customresourcecleanup.apiextensions.k8s.io";
+
+fn is_crd(rt: &ResourceType) -> bool {
+    !rt.custom && rt.group == CRD_GROUP && rt.plural == CRD_RESOURCE
+}
+
+fn crd_key(rt: &ResourceType) -> ObjectKey {
+    ObjectKey::new(CRD_GROUP, CRD_RESOURCE, "", &format!("{}.{}", rt.plural, rt.group))
+}
+
+fn has_crd_cleanup_finalizer(crd: &Value) -> bool {
+    meta(crd).get("finalizers").and_then(Value::as_array)
+        .is_some_and(|f| f.iter().any(|entry| entry == CRD_CLEANUP))
+}
+
+fn set_crd_termination(crd: &mut Value, status: &str, reason: &str, message: &str) {
+    use super::controllers::util;
+    let mut conditions = util::conditions_of(crd);
+    util::set_condition(&mut conditions, "Terminating", status, reason, message);
+    if let Some(condition) = conditions.iter_mut().find(|c| c["type"] == "Terminating").and_then(Value::as_object_mut) {
+        condition.remove("lastUpdateTime");
+    }
+    if !crd["status"].is_object() {
+        crd["status"] = json!({});
+    }
+    crd["status"]["conditions"] = json!(conditions);
+}
+
+fn mark_crd_for_cleanup(mut crd: Value) -> Value {
+    if !super::controllers::util::is_deleting(&crd) {
+        crd["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+    }
+    if !has_crd_cleanup_finalizer(&crd) {
+        let mut finalizers = meta(&crd).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default();
+        finalizers.push(json!(CRD_CLEANUP));
+        crd["metadata"]["finalizers"] = json!(finalizers);
+    }
+    set_crd_termination(&mut crd, "True", "InstanceDeletionPending", "CustomResourceDefinition marked for deletion; CustomResource deletion will begin soon");
+    crd
+}
+
 /// Everything but metadata and status, to decide whether `generation` moves.
 fn spec_part(obj: &Value) -> Value {
     let mut v = obj.clone();
@@ -3552,18 +3756,25 @@ impl ApiState {
             None => None,
         };
         let historical = self.etcd.as_ref().zip(exact);
+        let event_group = event_mirror_group(&rt.group, &rt.plural);
         // PersistentVolumeClaims project a legacy snapshot source on read, so
         // they cannot be copied out of the store as raw bytes.
-        if historical.is_none() && !rt.custom && !versioned_builtin(rt) && !is_persistent_volume_claim(rt) && !req.wants_table() && !req.wants_partial() {
+        if event_group.is_none() && historical.is_none() && !rt.custom && !versioned_builtin(rt) && !is_persistent_volume_claim(rt) && !req.wants_table() && !req.wants_partial() {
             return self.list_stored(rt, ns, req, &labels, &fields, continuation).await;
         }
         let (items, rv) = if let Some((backend, rv)) = historical {
             let namespace = if rt.namespaced { ns } else { Some("") };
-            let items = backend
-                .list_at(&rt.group, &rt.plural, namespace, rv)
-                .await
-                .map_err(|error| ApiError::from_store(error, rt, ""))?;
+            let at = |group| backend.list_at(group, &rt.plural, namespace, rv);
+            let items = at(&rt.group).await.map_err(|error| ApiError::from_store(error, rt, ""))?;
+            let items = if let Some(other) = event_group {
+                let peer = at(other).await.map_err(|error| ApiError::from_store(error, rt, ""))?;
+                events::list(&rt.group, items, peer)
+            } else {
+                items
+            };
             (items, rv)
+        } else if event_group.is_some() {
+            self.store.list_events(&rt.group, ns)
         } else if let Some(name) = fields.exact_name().filter(|_| ns.is_some() || !rt.namespaced) {
             let found = self.store.get(&key_for(rt, ns, name));
             (found.into_iter().collect(), self.store.current_rv())
@@ -3904,7 +4115,7 @@ impl ApiState {
             self.finish_volume_assignment(rt, ns, None, &mut pod, None, req.dry_run())?;
             mark_pod_scheduled(&mut pod);
             if !req.dry_run() {
-                match self.commit_http_update(rt, key.clone(), pod, expected).await {
+                match self.commit_http_update(rt, key.clone(), pod, expected, None).await {
                     Ok(_) => {}
                     // Recheck the pod and its UID if another writer changed it.
                     Err(StoreError::Conflict) if requested_rv.is_empty() => continue,
@@ -3969,9 +4180,8 @@ impl ApiState {
     }
 
     async fn get(&self, rt: &ResourceType, ns: Option<&str>, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
-        let obj = self
-            .store
-            .get(&key_for(rt, ns, name))
+        let key = key_for(rt, ns, name);
+        let obj = self.get_logical_object(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
         let obj = project_claim(rt, self.served_as(rt, vec![obj]).await?.remove(0));
         if req.wants_table() {
@@ -3985,6 +4195,7 @@ impl ApiState {
     }
 
     async fn create(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
+        let precondition = self.crd_create_precondition(rt)?;
         let mut obj = parse_resource_body(req, rt, None)?;
         self.strict_fields(rt, req, &obj, false)?;
         let generated = meta(&obj).get("name").and_then(Value::as_str).unwrap_or_default().is_empty();
@@ -4023,17 +4234,10 @@ impl ApiState {
         loop {
             let name = name_of(&obj);
             let key = key_for(rt, ns, &name);
-            let committed = if let Some(backend) = &self.etcd {
-                match Mutation::new(MutationKind::Create, key, Some(obj.clone()), None) {
-                    Ok(mutation) => backend.write(mutation).await,
-                    Err(error) => Err(error),
-                }
-            } else {
-                self.store.create(key, obj.clone())
-            };
+            let committed = self.commit_http_create(key, obj.clone(), precondition.clone()).await;
             match committed {
                 Ok(stored) => {
-                    self.after_write(rt, &stored);
+                    self.after_create(rt, &stored).map_err(|e| ApiError::from_store(e, rt, &name))?;
                     let stored = project_claim(rt, self.served_as(rt, vec![stored]).await?.remove(0));
                     return Ok(json_response(StatusCode::CREATED, &stored));
                 }
@@ -4073,7 +4277,9 @@ impl ApiState {
         let requested = requested.filter(|rv| *rv != 0 || !allow_zero_rv);
         let incoming = obj.pointer("/metadata/managedFields").cloned();
         for _ in 0..8 {
-            let old = self_get(self, &key, rt, name)?;
+            let (key, old, peer) = self.observe_api_object(key.clone())
+                .map_err(|e| ApiError::from_store(e, rt, name))?
+                .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
             if allow_zero_rv && uid.is_some_and(|uid| meta(&old).get("uid").and_then(Value::as_str) != Some(uid)) {
                 return Err(ApiError::from_store(StoreError::Conflict, rt, name));
             }
@@ -4086,11 +4292,17 @@ impl ApiState {
                 }
                 observed
             } else {
-                requested
+                requested.or_else(|| {
+                    (is_crd(rt) || peer.is_some()).then(|| resource_version(&old)).flatten()
+                })
             };
+            if peer.is_some() && expected != resource_version(&old) {
+                return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+            }
             let old = self.served_as(rt, vec![old]).await?.remove(0);
             let mut allocation = self.service_allocation(req.dry_run());
-            let new = self.prepare_update(rt, &old, obj.clone(), sub, name)?;
+            let prepared = self.prepare_update_with_peer(rt, &old, obj.clone(), sub, name, peer)?;
+            let new = prepared.object;
             let attrs = admission::Attributes {
                 rt,
                 operation: "UPDATE",
@@ -4115,12 +4327,16 @@ impl ApiState {
             self.finish_volume_assignment(rt, ns.unwrap_or_default(), Some(&old), &mut new, sub, req.dry_run())?;
             self.track_fields(rt, Some(&old), &mut new, incoming.clone(), req, sub);
             if req.dry_run() {
+                self.validate_cleanup_update(&key, &old, &new).map_err(|e| ApiError::from_store(e, rt, name))?;
                 return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
             }
             let new = self.to_storage(rt, new).await?;
             let _service_ips = self.lock_service_ips(rt, &new, Some(&old)).await?;
-            match self.commit_http_update(rt, key.clone(), new, expected).await {
+            let storage_rt = self.event_storage_type(rt, &key);
+            let new = self.event_api_version(&storage_rt, new);
+            match self.commit_http_update(&storage_rt, key, new, expected, prepared.peer.as_ref()).await {
                 Ok(stored) => {
+                    let stored = self.event_api_version(rt, stored);
                     let stored = project_claim(rt, self.served_as(rt, vec![stored]).await?.remove(0));
                     return Ok(json_response(StatusCode::OK, &stored));
                 }
@@ -4179,9 +4395,11 @@ impl ApiState {
             .and_then(|s| s.parse::<u64>().ok());
 
         for _ in 0..8 {
-            let Some(old) = self.store.get(&key) else {
+            let Some((storage_key, old, peer)) = self.observe_api_object(key.clone())
+                .map_err(|e| ApiError::from_store(e, rt, name))? else {
                 if is_apply && sub.is_none() {
                     // Server-side apply creates missing objects.
+                    let precondition = self.crd_create_precondition(rt)?;
                     let (mut obj, entries) = self.apply_config(rt, None, &body, req, sub)?;
                     quantity_json::normalize_resource(rt, sub, &mut obj);
                     if name_of(&obj).is_empty() {
@@ -4217,10 +4435,10 @@ impl ApiState {
                     let obj = self.to_storage(rt, obj).await?;
                     let _service_ips = self.lock_service_ips(rt, &obj, None).await?;
                     let stored = self
-                        .store
-                        .create(key.clone(), obj)
+                        .commit_http_create(key.clone(), obj, precondition)
+                        .await
                         .map_err(|e| ApiError::from_store(e, rt, name))?;
-                    self.after_write(rt, &stored);
+                    self.after_create(rt, &stored).map_err(|e| ApiError::from_store(e, rt, name))?;
                     let stored = project_claim(rt, self.served_as(rt, vec![stored]).await?.remove(0));
                     return Ok(json_response(StatusCode::CREATED, &stored));
                 }
@@ -4228,7 +4446,7 @@ impl ApiState {
             };
             let stored_rv = resource_version(&old);
             let explicit_rv = explicit_rv.filter(|rv| *rv != 0 || !is_pod_spec_preserving_subresource(rt, sub));
-            if (is_pods(rt) || is_service(rt)) && explicit_rv.is_some() && explicit_rv != stored_rv {
+            if (is_pods(rt) || is_service(rt) || peer.is_some()) && explicit_rv.is_some() && explicit_rv != stored_rv {
                 return Err(ApiError::from_store(StoreError::Conflict, rt, name));
             }
             let old = self.served_as(rt, vec![old]).await?.remove(0);
@@ -4273,7 +4491,8 @@ impl ApiState {
             let prior = if sub == Some("status") && is_persistent_volume_claim(rt) { &old } else { &claimed };
             let incoming = target.pointer("/metadata/managedFields").cloned().filter(|m| Some(m) != prior.pointer("/metadata/managedFields"));
             let mut allocation = self.service_allocation(req.dry_run());
-            let new = self.prepare_update(rt, prior, target, sub, name)?;
+            let prepared = self.prepare_update_with_peer(rt, prior, target, sub, name, peer)?;
+            let new = prepared.object;
             let attrs = admission::Attributes {
                 rt,
                 operation: "UPDATE",
@@ -4302,12 +4521,19 @@ impl ApiState {
                 None => self.track_fields(rt, Some(prior), &mut new, incoming, req, sub),
             }
             if req.dry_run() {
+                self.validate_cleanup_update(&storage_key, &old, &new).map_err(|e| ApiError::from_store(e, rt, name))?;
                 return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
             }
             let new = self.to_storage(rt, new).await?;
             let _service_ips = self.lock_service_ips(rt, &new, Some(&old)).await?;
-            match self.commit_http_update(rt, key.clone(), new, expected).await {
+            let storage_rt = self.event_storage_type(rt, &storage_key);
+            let new = self.event_api_version(&storage_rt, new);
+            match self
+                .commit_http_update(&storage_rt, storage_key, new, expected, prepared.peer.as_ref())
+                .await
+            {
                 Ok(stored) => {
+                    let stored = self.event_api_version(rt, stored);
                     let stored = project_claim(rt, self.served_as(rt, vec![stored]).await?.remove(0));
                     return Ok(json_response(StatusCode::OK, &stored));
                 }
@@ -4319,11 +4545,65 @@ impl ApiState {
         Err(ApiError::from_store(StoreError::Conflict, rt, name))
     }
 
+    async fn commit_http_create(
+        &self,
+        mut key: ObjectKey,
+        mut obj: Value,
+        precondition: Option<(ObjectKey, u64)>,
+    ) -> Result<Value, StoreError> {
+        let group = Self::event_create_storage(&mut key, &mut obj);
+        let absent = event_peer(&key);
+        let mut mutation = Mutation::new(MutationKind::Create, key.clone(), Some(obj), None)?;
+        mutation.precondition = precondition;
+        mutation.absent = absent.clone();
+        let result = if let Some(backend) = &self.etcd {
+            backend.write(mutation).await
+        } else {
+            self.store.commit_mutation(mutation)
+        };
+        let stored = result.map_err(|error| self.map_event_create_conflict(error, absent.as_ref()))?;
+        self.finish_create(stored, group.as_deref(), absent)
+    }
+
+    fn finish_create(&self, stored: Value, group: Option<&str>, absent: Option<ObjectKey>) -> Result<Value, StoreError> {
+        if let Some(group) = group {
+            let view = absent.map(EventPeerView::absent);
+            self.mirror_event("", &stored, view.as_ref()).map_err(event_followup_error)?;
+            return Ok(events::convert(group, stored));
+        }
+        Ok(stored)
+    }
+
+    fn map_event_create_conflict(&self, error: StoreError, alternate: Option<&ObjectKey>) -> StoreError {
+        if error == StoreError::Conflict
+            && alternate.is_some_and(|key| self.store.resource_version_of(key).is_some())
+        {
+            StoreError::AlreadyExists
+        } else {
+            error
+        }
+    }
+
+    fn crd_create_precondition(&self, rt: &ResourceType) -> Result<Option<(ObjectKey, u64)>, ApiError> {
+        if !rt.custom {
+            return Ok(None);
+        }
+        let crd = self.crd(rt).ok_or_else(ApiError::not_found_path)?;
+        if super::controllers::util::is_deleting(&crd) {
+            return Err(ApiError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "MethodNotAllowed",
+                "create not allowed while custom resource definition is terminating",
+            ));
+        }
+        // Check this same revision at the storage commit, after admission
+        // and version conversion. Cleanup can otherwise miss a late create.
+        Ok(Some((crd_key(rt), resource_version(&crd).ok_or_else(ApiError::not_found_path)?)))
+    }
+
     async fn delete(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
-        let key = key_for(rt, ns, name);
-        let old = self
-            .store
-            .get(&key)
+        let (key, old, view) = self.observe_api_object(key_for(rt, ns, name))
+            .map_err(|e| ApiError::from_store(e, rt, name))?
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
         let opts: Value = if req.body.is_empty() {
             Value::Null
@@ -4346,6 +4626,7 @@ impl ApiState {
         // Admission can run while another request replaces the object.
         // Commit only against the object whose UID and contents were checked.
         let expected = expected.or(observed);
+        let dry_run = req.dry_run() || opts.get("dryRun").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
         let attrs = admission::Attributes {
             rt,
             operation: "DELETE",
@@ -4353,13 +4634,26 @@ impl ApiState {
             name,
             sub: None,
             old: Some(&old),
-            dry_run: req.dry_run(),
+            dry_run,
             user: req.user.as_ref(),
         };
         admission::admit(self, &attrs, old.clone()).await?;
         let _service_ips = if is_default_service_cidr(rt, name) { Some(self.service_write.lock().await) } else { None };
         self.check_default_service_cidr_delete(rt, name)?;
-        if req.dry_run() || opts.get("dryRun").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        if is_crd(rt) && !super::controllers::util::is_deleting(&old) {
+            let stored = if dry_run {
+                mark_crd_for_cleanup(old)
+            } else {
+                self.delete_object(rt, &key, old, expected).map_err(|e| ApiError::from_store(e, rt, name))?
+            };
+            let status = if opts.get("orphanDependents").and_then(Value::as_bool) == Some(false) {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            return Ok(json_response(status, &stored));
+        }
+        if dry_run {
             return Ok(json_response(StatusCode::OK, &old));
         }
         let policy = opts.get("propagationPolicy").and_then(Value::as_str).or(req.q("propagationPolicy"));
@@ -4368,33 +4662,61 @@ impl ApiState {
         // has deleted its blocking dependents. Orphan: until it has dropped
         // the dependents' references (also of ones created meanwhile).
         let finalizer = if policy == Some("Foreground") { Some("foregroundDeletion") } else if orphan { Some("orphan") } else { None };
-        if let (Some(finalizer), false) = (finalizer, is_pods(rt)) {
-            if super::controllers::util::is_deleting(&old) {
+        let storage_rt = self.event_storage_type(rt, &key);
+        let mut old = self.event_api_version(&storage_rt, old);
+        use super::controllers::util::is_deleting;
+        let deleting = is_deleting(&old);
+        let deleting_peer = view.as_ref().and_then(|view| view.same.as_ref()).filter(|peer| is_deleting(peer));
+        let deleting_event = view.is_some() && (deleting || deleting_peer.is_some());
+        if deleting_event {
+            old = self.confirm_unchanged_event(&key, old, view.as_ref())
+                .map_err(|e| ApiError::from_store(e, rt, name))?;
+            if let Some(peer) = deleting_peer.filter(|peer| !deleting && has_finalizers(peer)) {
+                // Only the peer has recorded deletion. Leave its finalizers
+                // for GC and Event reconciliation.
+                copy_event_deletion_meta(peer, old["metadata"].as_object_mut().unwrap());
+                events::carry_deletion_propagation(peer, &mut old);
+                return Ok(json_response(StatusCode::OK, &self.event_api_version(rt, old)));
+            }
+        }
+        // A retry can finish a pending delete or synchronize its mirror, but
+        // the first deletion's propagation cannot be changed by either API.
+        if let (Some(finalizer), false) = (finalizer, is_pods(rt) || deleting_event) {
+            if deleting {
                 return Ok(json_response(StatusCode::OK, &old));
             }
-            let mut marked = old;
+            let mut marked = old.clone();
             self.adopt_storage_protection(&key, &mut marked);
-            marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
-            marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+            if !meta(&marked).contains_key("deletionTimestamp") {
+                marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+            }
             let mut finalizers = meta(&marked).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default();
             if !finalizers.iter().any(|f| f == finalizer) {
                 finalizers.push(json!(finalizer));
             }
             marked["metadata"]["finalizers"] = json!(finalizers);
-            let stored = self.store.update(key, marked, expected).map_err(|e| ApiError::from_store(e, rt, name))?;
-            return Ok(json_response(StatusCode::OK, &stored));
+            let fence = view
+                .as_ref()
+                .map(|view| self.fence_from_view(view))
+                .transpose()
+                .map_err(|e| ApiError::from_store(e, rt, name))?;
+            let stored = self
+                .mark_for_deletion(&key, marked, expected, None, fence.as_ref())
+                .map_err(|e| ApiError::from_store(e, rt, name))?;
+            return Ok(json_response(StatusCode::OK, &self.event_api_version(rt, stored)));
         }
         let grace = opts
             .get("gracePeriodSeconds")
             .and_then(Value::as_i64)
             .or_else(|| req.q("gracePeriodSeconds").and_then(|g| g.parse().ok()));
-        if orphan {
+        if orphan && !deleting_event {
             self.orphan_dependents(&old);
         }
         let result = self
-            .delete_object_grace(rt, &key, old, expected, grace)
+            .delete_object_observed(&storage_rt, &key, old, expected, grace, None, view.as_ref())
             .map_err(|e| ApiError::from_store(e, rt, name))?;
-        Ok(json_response(StatusCode::OK, &result))
+        Ok(json_response(StatusCode::OK, &self.event_api_version(rt, result)))
     }
 
     async fn delete_collection(&self, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
@@ -4405,7 +4727,12 @@ impl ApiState {
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let fields = FieldSelector::parse(req.q("fieldSelector").unwrap_or_default())
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        let (items, _) = self.store.list(&rt.group, &rt.plural, if rt.namespaced { ns } else { None });
+        let is_event = event_mirror_group(&rt.group, &rt.plural).is_some();
+        let (items, _) = if is_event {
+            self.store.list_events(&rt.group, ns)
+        } else {
+            self.store.list(&rt.group, &rt.plural, if rt.namespaced { ns } else { None })
+        };
         // Custom resources are selected as the requested version.
         let items = if rt.custom { self.served_as(rt, items).await? } else { items };
         let items: Vec<_> = items.into_iter().filter(|o| labels.matches(o) && fields.matches(o)).collect();
@@ -4424,8 +4751,28 @@ impl ApiState {
             }
             let o_ns = meta(&obj).get("namespace").and_then(Value::as_str).map(str::to_string);
             let key = key_for(rt, o_ns.as_deref(), &name_of(&obj));
-            if let Ok(d) = self.delete_object(rt, &key, obj, None) {
-                deleted.push(d);
+            let result = if is_event {
+                match self.observe_api_object(key.clone()) {
+                    Ok(Some((physical, current, peer)))
+                        if same_event_identity(&obj, &current) && resource_version(&obj) == resource_version(&current) =>
+                    {
+                        let storage_rt = self.event_storage_type(rt, &physical);
+                        let expected = resource_version(&current);
+                        let current = self.event_api_version(&storage_rt, current);
+                        self.delete_object_observed(&storage_rt, &physical, current, expected, None, None, peer.as_ref())
+                    }
+                    Ok(Some(_)) => Err(StoreError::Conflict),
+                    Ok(None) => Err(StoreError::NotFound),
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.delete_object(rt, &key, obj, None)
+            };
+            match result {
+                Ok(item) => deleted.push(self.event_api_version(rt, item)),
+                // A concurrent deletion already removed this item.
+                Err(StoreError::NotFound) => {}
+                Err(error) => return Err(ApiError::from_store(error, rt, &key.name)),
             }
         }
         Ok(json_response(
@@ -4456,16 +4803,31 @@ impl ApiState {
         expected: Option<u64>,
     ) -> Result<Value, StoreError> {
         let expected = expected.or_else(|| resource_version(&old));
-        self.delete_object_grace(rt, key, old, expected, None)
+        self.delete_object_grace(rt, key, old, expected, None, None)
     }
 
     fn delete_object_grace(
         &self,
         rt: &ResourceType,
         key: &ObjectKey,
+        old: Value,
+        expected: Option<u64>,
+        grace: Option<i64>,
+        precondition: Option<(ObjectKey, u64)>,
+    ) -> Result<Value, StoreError> {
+        self.delete_object_observed(rt, key, old, expected, grace, precondition, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn delete_object_observed(
+        &self,
+        rt: &ResourceType,
+        key: &ObjectKey,
         mut old: Value,
         mut expected: Option<u64>,
         grace: Option<i64>,
+        precondition: Option<(ObjectKey, u64)>,
+        peer: Option<&EventPeerView>,
     ) -> Result<Value, StoreError> {
         let mut marked_force = false;
         if is_pods(rt) {
@@ -4498,16 +4860,49 @@ impl ApiState {
             return self.delete_namespace(key, old, expected);
         }
         self.adopt_storage_protection(key, &mut old);
+        if is_crd(rt) && (!super::controllers::util::is_deleting(&old)
+            || (!has_crd_cleanup_finalizer(&old) && self.crd_has_instances(&old)?))
+        {
+            return self.store.update(key.clone(), mark_crd_for_cleanup(old), expected);
+        }
+        let fence = match peer {
+            Some(peer) => Some(self.fence_from_view(peer)?),
+            None => self.event_delete_fence(key, &old)?,
+        };
+        if let Some(fence) = fence.as_ref() {
+            let mut marked = old.clone();
+            if let Some(peer) = &fence.same {
+                if fence.peer_authoritative {
+                    marked = events::convert(&key.group, peer.clone());
+                }
+                if super::controllers::util::is_deleting(&old) {
+                    copy_event_deletion_meta(&old, marked["metadata"].as_object_mut().unwrap());
+                } else if super::controllers::util::is_deleting(peer) {
+                    copy_event_deletion_meta(peer, marked["metadata"].as_object_mut().unwrap());
+                }
+            }
+            if has_finalizers(&marked) {
+                if super::controllers::util::is_deleting(&old) {
+                    return self.sync_event_deletion(key, &old, peer).map_err(event_followup_error);
+                }
+                if !meta(&marked).contains_key("deletionTimestamp") {
+                    marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                    marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+                }
+                return self.mark_for_deletion(key, marked, expected, precondition, Some(fence));
+            }
+            return self.delete_event_fenced(key, marked, expected, fence);
+        }
         if has_finalizers(&old) {
             if super::controllers::util::is_deleting(&old) {
                 return Ok(old);
             }
-            let mut marked = old.clone();
+            let mut marked = old;
             marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
             marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
-            return self.store.update(key.clone(), marked, expected);
+            return self.mark_for_deletion(key, marked, expected, precondition, None);
         }
-        let gone = match self.store.delete(key, expected) {
+        let gone = match self.store.mutate(MutationKind::Delete, key.clone(), None, expected, precondition) {
             Err(StoreError::NotFound) if marked_force => return Ok(old),
             result => result?,
         };
@@ -4526,6 +4921,49 @@ impl ApiState {
                 _ => {}
             }
         }
+    }
+
+    fn mark_for_deletion(
+        &self,
+        key: &ObjectKey,
+        marked: Value,
+        expected: Option<u64>,
+        precondition: Option<(ObjectKey, u64)>,
+        fence: Option<&EventDeleteFence>,
+    ) -> Result<Value, StoreError> {
+        let (precondition, absent) = match fence.map(|fence| &fence.action) {
+            Some(EventDeleteAction::DeleteAt(rv) | EventDeleteAction::Leave(Some(rv))) => {
+                (Some((fence.unwrap().key.clone(), *rv)), None)
+            }
+            Some(EventDeleteAction::Leave(None)) => {
+                (precondition, Some(fence.unwrap().key.clone()))
+            }
+            None => (precondition, None),
+        };
+        let stored = self.commit_guarded(
+            MutationKind::Update,
+            key.clone(),
+            Some(marked),
+            expected,
+            precondition,
+            absent,
+        )?;
+        if event_mirror_group(&key.group, &key.resource).is_some() {
+            let peer = fence.map(|fence| EventPeerView {
+                key: fence.key.clone(),
+                revision: match fence.action {
+                    EventDeleteAction::DeleteAt(rv) | EventDeleteAction::Leave(Some(rv)) => {
+                        Some(rv)
+                    }
+                    EventDeleteAction::Leave(None) => None,
+                },
+                same: fence.same.clone(),
+                peer_authoritative: false,
+            });
+            self.mirror_event(&key.group, &stored, peer.as_ref())
+                .map_err(event_followup_error)?;
+        }
+        Ok(stored)
     }
 
     fn delete_namespace(&self, key: &ObjectKey, old: Value, expected: Option<u64>) -> Result<Value, StoreError> {
@@ -4595,6 +5033,79 @@ impl ApiState {
         Ok(self.store.resource_version_of(&key).is_some())
     }
 
+    fn crd_instance_type(&self, crd: &Value) -> Result<Option<ResourceType>, StoreError> {
+        let types = super::registry::crd_types(crd)
+            .map_err(|e| StoreError::Unavailable(format!("invalid stored CRD {}: {e}", name_of(crd))))?;
+        let rt = types.into_iter().next().unwrap();
+        // An overlapping built-in shares these storage keys.
+        Ok((!self.registry.find_plural(&rt.group, &rt.plural).is_some_and(|r| !r.custom && !r.aggregated))
+            .then_some(rt))
+    }
+
+    fn crd_has_instances(&self, crd: &Value) -> Result<bool, StoreError> {
+        Ok(self.crd_instance_type(crd)?
+            .is_some_and(|rt| !self.store.keys_of_resource(&rt.group, &rt.plural).is_empty()))
+    }
+
+    pub(crate) fn reconcile_crd_cleanup(&self, name: &str) -> Result<super::controllers::Requeue, ApiError> {
+        let rt = self.builtin(CRD_GROUP, CRD_RESOURCE);
+        let key = ObjectKey::new(CRD_GROUP, CRD_RESOURCE, "", name);
+        let Some(mut crd) = self.store.get(&key) else { return Ok(None) };
+        if !super::controllers::util::is_deleting(&crd) {
+            return Ok(None);
+        }
+        let api_error = |e| ApiError::from_store(e, &rt, name);
+        let expected = resource_version(&crd);
+        if !has_crd_cleanup_finalizer(&crd) {
+            // A CRD already terminating on upgrade may only have a
+            // foreground or user finalizer.
+            if self.crd_has_instances(&crd).map_err(api_error)? {
+                self.store.update(key, mark_crd_for_cleanup(crd), expected).map_err(api_error)?;
+            }
+            return Ok(None);
+        }
+        let instances = self.crd_instance_type(&crd).map_err(api_error)?;
+        if let Some(instance) = &instances {
+            let parent_rv = expected.ok_or_else(|| api_error(StoreError::Conflict))?;
+            for child in self.store.keys_of_resource(&instance.group, &instance.plural) {
+                let Some(old) = self.store.get(&child) else { continue };
+                let child_rv = resource_version(&old);
+                let parent = Some((key.clone(), parent_rv));
+                match self.delete_object_grace(instance, &child, old, child_rv, None, parent) {
+                    Ok(_) | Err(StoreError::NotFound) => {}
+                    Err(error) => return Err(ApiError::from_store(error, instance, &child.name)),
+                }
+            }
+            if !self
+                .store
+                .keys_of_resource(&instance.group, &instance.plural)
+                .is_empty()
+            {
+                set_crd_termination(
+                    &mut crd,
+                    "True",
+                    "InstanceDeletionInProgress",
+                    "CustomResource deletion is in progress",
+                );
+                self.commit_update(&rt, key, crd, expected, None)
+                    .map_err(api_error)?;
+                return Ok(Some(Duration::from_secs(1)));
+            }
+        }
+        if instances.is_some() {
+            set_crd_termination(&mut crd, "False", "InstanceDeletionCompleted", "removed all instances");
+        } else {
+            set_crd_termination(&mut crd, "False", "OverlappingBuiltInResource", "instances overlap with built-in resources in storage");
+        }
+        crd["metadata"]["finalizers"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|f| f != CRD_CLEANUP);
+        self.commit_update(&rt, key, crd, expected, None)
+            .map_err(api_error)?;
+        Ok(None)
+    }
+
     /// A running pod is not removed right away: it gets a deletionTimestamp
     /// `grace` seconds ahead, its node stops the containers, then the node
     /// confirms ([`Self::finish_pod_deletion`]). `None` means delete now.
@@ -4646,10 +5157,13 @@ impl ApiState {
                 if !csi_released || (!deleting && !util::is_terminal(&pod)) {
                     return;
                 }
-                pod["metadata"]["finalizers"].as_array_mut().unwrap().retain(|f| f != csi::POD_PROTECTION);
-                self.commit_update(&rt, key.clone(), pod, expected)
+                pod["metadata"]["finalizers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|f| f != csi::POD_PROTECTION);
+                self.commit_update(&rt, key.clone(), pod, expected, None)
             } else if deleting && !has_finalizers(&pod) {
-                self.store.delete(&key, expected).inspect(|gone| self.after_delete(&rt, gone))
+                self.store.delete(&key, expected)
             } else {
                 return;
             };
@@ -4683,56 +5197,151 @@ impl ApiState {
         key: ObjectKey,
         new: Value,
         expected: Option<u64>,
+        peer: Option<&EventPeerView>,
     ) -> Result<Value, StoreError> {
-        match self.update_action(&key, &new, expected) {
+        match self.update_action(&key, &new, expected)? {
             UpdateAction::Delete => {
+                // Finalizers were reconciled with the peer observed while the
+                // request was prepared. A newer object conflicts instead of
+                // becoming the delete target.
+                if event_peer(&key).is_some() {
+                    let peer = peer.ok_or(StoreError::Conflict)?;
+                    let fence = self.fence_from_view(peer)?;
+                    return self.delete_event_fenced(&key, new, expected, &fence);
+                }
                 let gone = self.store.delete(&key, expected)?;
                 self.after_delete(rt, &gone);
                 Ok(gone)
             }
             UpdateAction::Write => {
-                let stored = self.store.update(key, new, expected)?;
-                self.after_write(rt, &stored);
+                let (precondition, absent) = self.peer_mutation_guard(None, peer)?;
+                let stored = self.commit_guarded(
+                    MutationKind::Update,
+                    key,
+                    Some(new),
+                    expected,
+                    precondition,
+                    absent,
+                )?;
+                self.after_write(rt, &stored, peer)?;
                 Ok(stored)
             }
-            UpdateAction::Unchanged(current) => Ok(current),
+            UpdateAction::Unchanged(current) => self.confirm_unchanged_event(&key, current, peer),
         }
     }
 
     /// Ordinary async API updates await etcd directly. The synchronous
     /// controller API uses the same mutation and watches its commit too.
-    async fn commit_http_update(&self, rt: &ResourceType, key: ObjectKey, new: Value, expected: Option<u64>) -> Result<Value, StoreError> {
-        let Some(backend) = &self.etcd else { return self.commit_update(rt, key, new, expected) };
-        let (kind, object) = match self.update_action(&key, &new, expected) {
+    async fn commit_http_update(
+        &self,
+        rt: &ResourceType,
+        key: ObjectKey,
+        new: Value,
+        expected: Option<u64>,
+        peer: Option<&EventPeerView>,
+    ) -> Result<Value, StoreError> {
+        let Some(backend) = &self.etcd else {
+            return self.commit_update(rt, key.clone(), new, expected, peer);
+        };
+        let action = self.update_action(&key, &new, expected)?;
+        let fence = if matches!(action, UpdateAction::Delete) && event_peer(&key).is_some() {
+            Some(self.fence_from_view(peer.ok_or(StoreError::Conflict)?)?)
+        } else {
+            None
+        };
+        let (kind, mut object) = match action {
             UpdateAction::Delete => (MutationKind::Delete, None),
             UpdateAction::Write => (MutationKind::Update, Some(new)),
-            UpdateAction::Unchanged(current) => return Ok(current),
+            UpdateAction::Unchanged(current) => return self.confirm_unchanged_event(&key, current, peer),
         };
-        let stored = backend.write(Mutation::new(kind, key, object, expected)?).await?;
+        if event_peer(&key).is_some() && let Some(object) = &mut object {
+            events::strip_provenance(object);
+        }
+        let mut mutation = Mutation::new(kind, key, object, expected)?;
+        if fence.is_none() {
+            let (precondition, absent) = self.peer_mutation_guard(None, peer)?;
+            mutation.precondition = precondition;
+            mutation.absent = absent;
+        }
+        if let Some(fence) = fence {
+            return backend.delete_event(mutation, fence).await;
+        }
+        let stored = backend.write(mutation).await?;
         if kind == MutationKind::Delete {
             self.after_delete(rt, &stored);
         } else {
-            self.after_write(rt, &stored);
+            self.after_write(rt, &stored, peer)?;
         }
         Ok(stored)
     }
 
-    fn update_action(&self, key: &ObjectKey, new: &Value, expected: Option<u64>) -> UpdateAction {
-        // Only the namespace deleter checks for remaining contents.
+    fn confirm_unchanged_event(
+        &self,
+        key: &ObjectKey,
+        current: Value,
+        peer: Option<&EventPeerView>,
+    ) -> Result<Value, StoreError> {
+        if let Some(peer) = peer {
+            let (own, alternate) = self.store.event_pair(key, &peer.key);
+            if own.map(|(rv, _)| rv) != resource_version(&current)
+                || alternate.map(|(rv, _)| rv) != peer.revision
+            {
+                return Err(StoreError::Conflict);
+            }
+        }
+        Ok(current)
+    }
+
+    fn validate_crd_finalizer_update(&self, current: &Value, new: &Value) -> Result<(), StoreError> {
+        if meta(current).get("deletionTimestamp") != meta(new).get("deletionTimestamp")
+            || (super::controllers::util::is_deleting(current)
+                && !has_crd_cleanup_finalizer(new)
+                && self.crd_has_instances(current)?)
+        {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    fn validate_cleanup_update(&self, key: &ObjectKey, current: &Value, new: &Value) -> Result<(), StoreError> {
+        if key.group == CRD_GROUP && key.resource == CRD_RESOURCE {
+            self.validate_crd_finalizer_update(current, new)?;
+        }
+        if self.etcd.is_none()
+            && let Some(peer) = event_peer(key)
+        {
+            let pending = event_delete_pending(current)
+                || self.store.get(&peer).is_some_and(|peer| same_event_identity(current, &peer) && event_delete_pending(&peer));
+            if pending && (!event_delete_pending(new) || !same_event_identity(current, new)) {
+                return Err(StoreError::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    fn update_action(&self, key: &ObjectKey, new: &Value, expected: Option<u64>) -> Result<UpdateAction, StoreError> {
+        let current = self.store.get(key);
+        if let Some(current) = current.as_ref() {
+            self.validate_cleanup_update(key, current, new)?;
+        }
+        // Only the namespace deleter can finalize a namespace.
         if !(key.group.is_empty() && key.resource == "namespaces")
             && meta(new).contains_key("deletionTimestamp") && !has_finalizers(new)
         {
-            return UpdateAction::Delete;
+            return Ok(UpdateAction::Delete);
         }
         // A write that changes nothing is not a write: no new
         // resourceVersion, no watch event (watchers would react to it).
-        if let Some(current) = self.store.get(key) {
+        if let Some(mut current) = current {
             let expected_ok = expected.is_none_or(|rv| resource_version(&current) == Some(rv));
+            if event_peer(key).is_some() {
+                events::strip_provenance(&mut current);
+            }
             if expected_ok && same_content(&current, new) {
-                return UpdateAction::Unchanged(current);
+                return Ok(UpdateAction::Unchanged(current));
             }
         }
-        UpdateAction::Write
+        Ok(UpdateAction::Write)
     }
 
     fn scale(
@@ -4781,7 +5390,13 @@ impl ApiState {
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty() && *method == Method::PUT)
                 .and_then(|v| v.parse::<u64>().ok());
-            match self.commit_update(rt, key.clone(), new, explicit.or(resource_version(&old))) {
+            match self.commit_update(
+                rt,
+                key.clone(),
+                new,
+                explicit.or(resource_version(&old)),
+                None,
+            ) {
                 Ok(stored) => return Ok(json_response(StatusCode::OK, &scale_of(&stored))),
                 Err(StoreError::Conflict) if explicit.is_none() && attempt < 63 => continue,
                 Err(e) => return Err(ApiError::from_store(e, rt, name)),
@@ -4795,7 +5410,7 @@ impl ApiState {
             .ok_or_else(|| ApiError::bad_request("scale needs spec.replicas"))?;
         let mut updated = old.clone();
         updated["spec"]["replicas"] = json!(replicas);
-        self.prepare_update(rt, old, updated, None, name)
+        Ok(self.prepare_update(rt, old, updated, None, name)?.object)
     }
 
     /// Apply the autoscaler's decision through the scale subresource,
@@ -4816,9 +5431,23 @@ impl ApiState {
             return Err(ApiError::bad_request("admission changed the autoscaler's replica decision"));
         }
         let mut new = self.prepare_scale_update(&rt, old, &desired, &name)?;
-        self.track_fields_as(&rt, Some(old), &mut new, None, "horizontal-pod-autoscaler", Some("scale"));
-        self.commit_update(&rt, key_for(&rt, Some(ns), &name), new, Some(expected))
-            .map(|_| ()).map_err(|e| ApiError::from_store(e, &rt, &name))
+        self.track_fields_as(
+            &rt,
+            Some(old),
+            &mut new,
+            None,
+            "horizontal-pod-autoscaler",
+            Some("scale"),
+        );
+        self.commit_update(
+            &rt,
+            key_for(&rt, Some(ns), &name),
+            new,
+            Some(expected),
+            None,
+        )
+        .map(|_| ())
+        .map_err(|e| ApiError::from_store(e, &rt, &name))
     }
 
     // -----------------------------------------------------------------------
@@ -4971,10 +5600,26 @@ impl ApiState {
         &self,
         rt: &ResourceType,
         old: &Value,
+        new: Value,
+        sub: Option<&str>,
+        url_name: &str,
+    ) -> Result<PreparedUpdate, ApiError> {
+        let ns = meta(old).get("namespace").and_then(Value::as_str);
+        let key = key_for(rt, ns, url_name);
+        let peer = self.observe_event_peer(&key, old)
+            .map_err(|err| ApiError::from_store(err, rt, url_name))?;
+        self.prepare_update_with_peer(rt, old, new, sub, url_name, peer)
+    }
+
+    fn prepare_update_with_peer(
+        &self,
+        rt: &ResourceType,
+        old: &Value,
         mut new: Value,
         sub: Option<&str>,
         url_name: &str,
-    ) -> Result<Value, ApiError> {
+        peer: Option<EventPeerView>,
+    ) -> Result<PreparedUpdate, ApiError> {
         if !new.is_object() {
             return Err(ApiError::bad_request("the request body must be a JSON object"));
         }
@@ -5010,7 +5655,10 @@ impl ApiState {
                 let generation = meta(old).get("generation").and_then(Value::as_i64).unwrap_or(1);
                 result["metadata"]["generation"] = json!(generation + 1);
             }
-            return Ok(result);
+            return Ok(PreparedUpdate {
+                object: result,
+                peer: None,
+            });
         }
         if sub == Some("status") {
             let mut result = old.clone();
@@ -5043,7 +5691,10 @@ impl ApiState {
                     return Err(ApiError::invalid_fields(rt, url_name, &errs));
                 }
             }
-            return Ok(result);
+            return Ok(PreparedUpdate {
+                object: result,
+                peer: None,
+            });
         }
         new["kind"] = json!(rt.kind);
         new["apiVersion"] = json!(rt.api_version());
@@ -5053,7 +5704,19 @@ impl ApiState {
         if !new.get("metadata").is_some_and(Value::is_object) {
             new["metadata"] = json!({});
         }
-        let old_meta = meta(old).clone();
+        let mut old_meta = meta(old).clone();
+        if let Some(view) = &peer && let Some(mirror) = &view.same {
+            if !super::controllers::util::is_deleting(old)
+                && super::controllers::util::is_deleting(mirror)
+            {
+                copy_event_deletion_meta(mirror, &mut old_meta);
+            }
+            // A lagging write keeps the finalizer changes it actually made.
+            // Newer peer removals and additions survive a label-only update.
+            if view.peer_authoritative {
+                carry_event_peer_finalizers(old, mirror, &mut new);
+            }
+        }
         {
             let m = new["metadata"].as_object_mut().unwrap();
             m.insert("name".into(), json!(url_name));
@@ -5099,7 +5762,7 @@ impl ApiState {
         if !is_service(rt) {
             validate_builtin(rt, &new, Some(old), url_name)?;
         }
-        Ok(new)
+        Ok(PreparedUpdate { object: new, peer })
     }
 
     /// A signed token for a service account, optionally bound to an object.
@@ -5385,7 +6048,7 @@ impl ApiState {
             return None;
         }
         let name = format!("{}.{}", rt.plural, rt.group);
-        let key = ObjectKey::new("apiextensions.k8s.io", "customresourcedefinitions", "", &name);
+        let key = crd_key(rt);
         let Some(rv) = self.store.resource_version_of(&key) else {
             self.crd_cache.lock().unwrap().remove(&name);
             return None;
@@ -6236,73 +6899,426 @@ impl ApiState {
             .collect()
     }
 
-    fn after_write(&self, rt: &ResourceType, stored: &Value) {
+    fn after_write(
+        &self,
+        rt: &ResourceType,
+        stored: &Value,
+        peer: Option<&EventPeerView>,
+    ) -> Result<(), StoreError> {
         if rt.group == super::rbac::GROUP {
             self.rbac.invalidate();
         }
         match (rt.group.as_str(), rt.plural.as_str()) {
-            ("apiextensions.k8s.io", "customresourcedefinitions") => {
-                if self.etcd_multi().is_some() {
-                    self.sync_external_crds();
-                } else if let Err(error) = self.registry.register_crd(stored) {
-                    eprintln!("apiserver: failed to register CRD {}: {error:#}", name_of(stored));
-                }
-            }
+            (CRD_GROUP, CRD_RESOURCE) if is_crd(rt) => self.sync_crd_registration(stored),
             ("", "namespaces") => {
                 let _ = self.ensure_default_service_account(&name_of(stored));
             }
-            ("", "events") | ("events.k8s.io", "events") => self.mirror_event(&rt.group, stored),
+            ("" | "events.k8s.io", "events") => {
+                // The primary write is already committed. In particular, a
+                // PATCH must not reapply its operations after a mirror conflict.
+                self.mirror_event(&rt.group, stored, peer)
+                    .map_err(event_followup_error)?;
+            }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Both Event APIs create the core key first. The store's normal create
+    /// check therefore reserves the logical name across both APIs and all
+    /// frontends without adding a new Raft mutation format.
+    fn event_create_storage(key: &mut ObjectKey, obj: &mut Value) -> Option<String> {
+        event_peer(key)?;
+        events::strip_provenance(obj);
+        let group = std::mem::take(&mut key.group);
+        if !group.is_empty() {
+            *obj = events::convert("", std::mem::take(obj));
+        }
+        Some(group)
+    }
+
+    fn after_create(&self, rt: &ResourceType, stored: &Value) -> Result<(), StoreError> {
+        if event_mirror_group(&rt.group, &rt.plural).is_some() {
+            return Ok(());
+        }
+        self.after_write(rt, stored, None)
     }
 
     /// core/v1 and events.k8s.io/v1 Events are one resource in Kubernetes:
     /// each write is mirrored, converted, into the other group.
-    fn mirror_event(&self, group: &str, stored: &Value) {
-        let core = group.is_empty();
-        let (other_group, mirrored) = if core {
-            ("events.k8s.io", super::defaults::event_to_v1(stored))
-        } else {
-            ("", super::defaults::event_to_core(stored))
-        };
+    fn mirror_event(
+        &self,
+        group: &str,
+        stored: &Value,
+        observed: Option<&EventPeerView>,
+    ) -> Result<(), StoreError> {
+        let other_group = event_mirror_group(group, "events").ok_or(StoreError::Conflict)?;
+        let mut mirrored = events::convert(other_group, stored.clone());
         let ns = meta(stored).get("namespace").and_then(Value::as_str).unwrap_or_default();
-        let key = ObjectKey::new(other_group, "events", ns, &name_of(stored));
-        let mut mirrored = mirrored;
-        if let Some(m) = mirrored.pointer_mut("/metadata").and_then(Value::as_object_mut) {
-            m.remove("resourceVersion");
+        let name = name_of(stored);
+        let key = ObjectKey::new(other_group, "events", ns, &name);
+        let source_key = ObjectKey::new(group, "events", ns, &name);
+        let revision = resource_version(stored).ok_or(StoreError::Conflict)?;
+        let precondition = Some((source_key.clone(), revision));
+        mirrored["metadata"].as_object_mut().unwrap().remove("resourceVersion");
+        let view = match observed {
+            Some(view) if view.key == key => view.clone(),
+            Some(_) => return Err(StoreError::Conflict),
+            None => self.observe_event_peer(&source_key, stored)?.ok_or(StoreError::Conflict)?,
+        };
+        let Some(peer_revision) = view.revision else {
+            events::mark_mirror(&mut mirrored, revision);
+            return self.store.create_checked(key, mirrored, precondition).map(|_| ());
+        };
+        let mut current = view.same.ok_or(StoreError::Conflict)?;
+        events::strip_provenance(&mut current);
+        if same_content(&current, &mirrored) {
+            return Ok(());
         }
-        match self.store.get(&key) {
-            Some(current) if same_content(&current, &mirrored) => {}
-            Some(_) => {
-                let _ = self.store.update(key, mirrored, None);
+        if event_delete_pending(&current)
+            || (super::controllers::util::is_deleting(&current)
+                && !super::controllers::util::is_deleting(stored))
+        {
+            return Err(StoreError::Conflict);
+        }
+        events::mark_mirror(&mut mirrored, revision);
+        self.store
+            .mutate(MutationKind::Update, key, Some(mirrored), Some(peer_revision), precondition)
+            .map(|_| ())
+    }
+
+    /// One observation of the Event's peer. `Ok(None)` is not an Event.
+    /// A same-UID peer whose revision cannot be established is a conflict:
+    /// callers must not fall through to a single-key delete.
+    fn event_delete_fence(
+        &self,
+        key: &ObjectKey,
+        event: &Value,
+    ) -> Result<Option<EventDeleteFence>, StoreError> {
+        let Some(view) = self.observe_event_peer(key, event)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.fence_from_view(&view)?))
+    }
+
+    fn observe_api_object(&self, key: ObjectKey) -> Result<Option<(ObjectKey, Value, Option<EventPeerView>)>, StoreError> {
+        let Some(peer_key) = event_peer(&key) else {
+            return Ok(self.store.get(&key).map(|obj| (key, obj, None)));
+        };
+        let group = key.group.clone();
+        Ok(self.observe_event_storage(key, peer_key)?
+            .map(|(key, old, peer)| (key, events::convert(&group, old), Some(peer))))
+    }
+
+    fn observe_event_storage(
+        &self,
+        mut key: ObjectKey,
+        mut peer_key: ObjectKey,
+    ) -> Result<Option<(ObjectKey, Value, EventPeerView)>, StoreError> {
+        let (mut own, mut peer) = self.store.event_pair(&key, &peer_key);
+        if events::use_peer(&key.group, own.as_ref().map(|(_, o)| o), peer.as_ref().map(|(_, o)| o)) {
+            std::mem::swap(&mut key, &mut peer_key);
+            std::mem::swap(&mut own, &mut peer);
+        }
+        let Some((revision, old)) = own else { return Ok(None) };
+        if resource_version(&old) != Some(revision) {
+            return Err(StoreError::Conflict);
+        }
+        let view = EventPeerView::from_entry(peer_key, &old, peer)?;
+        Ok(Some((key, old, view)))
+    }
+
+    fn event_storage_type(&self, rt: &ResourceType, key: &ObjectKey) -> ResourceType {
+        if rt.group == key.group { rt.clone() } else { self.builtin(&key.group, "events") }
+    }
+
+    fn event_api_version(&self, rt: &ResourceType, stored: Value) -> Value {
+        if event_mirror_group(&rt.group, &rt.plural).is_some() {
+            events::convert(&rt.group, stored)
+        } else {
+            stored
+        }
+    }
+
+    fn observe_event_peer(
+        &self,
+        key: &ObjectKey,
+        event: &Value,
+    ) -> Result<Option<EventPeerView>, StoreError> {
+        let Some(peer_key) = event_peer(key) else {
+            return Ok(None);
+        };
+        let (_, entry) = self.store.event_pair(key, &peer_key);
+        EventPeerView::from_entry(peer_key, event, entry).map(Some)
+    }
+
+    fn fence_from_view(
+        &self,
+        view: &EventPeerView,
+    ) -> Result<EventDeleteFence, StoreError> {
+        let action = match &view.same {
+            Some(peer) => {
+                EventDeleteAction::DeleteAt(resource_version(peer).ok_or(StoreError::Conflict)?)
             }
-            None => {
-                let _ = self.store.create(key, mirrored);
+            None => EventDeleteAction::Leave(view.revision),
+        };
+        Ok(EventDeleteFence {
+            key: view.key.clone(),
+            action,
+            same: view.same.clone(),
+            peer_authoritative: view.peer_authoritative,
+        })
+    }
+
+    /// The observation's peer check, plus a caller precondition when the
+    /// peer key was absent (the caller check is not an Event peer).
+    fn peer_mutation_guard(
+        &self,
+        caller: Option<(ObjectKey, u64)>,
+        peer: Option<&EventPeerView>,
+    ) -> Result<PeerMutationGuard, StoreError> {
+        let Some(peer) = peer else {
+            return Ok((caller, None));
+        };
+        match peer.revision {
+            Some(rv) => Ok((Some((peer.key.clone(), rv)), None)),
+            None => Ok((caller, Some(peer.key.clone()))),
+        }
+    }
+
+    fn commit_guarded(
+        &self,
+        kind: MutationKind,
+        key: ObjectKey,
+        mut object: Option<Value>,
+        expected: Option<u64>,
+        precondition: Option<(ObjectKey, u64)>,
+        absent: Option<ObjectKey>,
+    ) -> Result<Value, StoreError> {
+        if event_peer(&key).is_some() && let Some(object) = &mut object {
+            events::strip_provenance(object);
+        }
+        let mut mutation = Mutation::new(kind, key, object, expected)?;
+        mutation.precondition = precondition;
+        mutation.absent = absent;
+        self.store.commit_mutation(mutation)
+    }
+
+    fn delete_event_fenced(
+        &self, key: &ObjectKey, mut event: Value, expected: Option<u64>, fence: &EventDeleteFence,
+    ) -> Result<Value, StoreError> {
+        if let Some(backend) = &self.etcd {
+            let mutation = Mutation::new(MutationKind::Delete, key.clone(), None, expected)?;
+            return backend.delete_event_blocking(mutation, fence.clone());
+        }
+        let current = self.store.get(key).ok_or(StoreError::NotFound)?;
+        let revision = resource_version(&current).ok_or(StoreError::Conflict)?;
+        if expected.is_some_and(|expected| expected != revision) || !same_event_identity(&current, &event) {
+            return Err(StoreError::Conflict);
+        }
+        if !super::controllers::util::is_deleting(&event) {
+            event["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+            event["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+        }
+        // Keep the requested Event as the durable cleanup record until its
+        // mirror is gone. A stopped writer can resume from this object.
+        // The marker carries the peer observation: a finalizer added after
+        // the decision conflicts this write instead of becoming the older copy.
+        let wrote = !same_content(&current, &event);
+        let marked = if wrote {
+            let (precondition, absent) = match fence.action {
+                EventDeleteAction::DeleteAt(rv) | EventDeleteAction::Leave(Some(rv)) => {
+                    (Some((fence.key.clone(), rv)), None)
+                }
+                EventDeleteAction::Leave(None) => (None, Some(fence.key.clone())),
+            };
+            self.commit_guarded(
+                MutationKind::Update,
+                key.clone(),
+                Some(event),
+                Some(revision),
+                precondition,
+                absent,
+            )?
+        } else {
+            current
+        };
+        // A peer-revision conflict before the cleanup record is written is a
+        // conflict. After that write, the primary is already committed.
+        self.finish_event_delete_fenced(key, marked, fence).map_err(|error| if wrote { event_followup_error(error) } else { error })
+    }
+
+    /// Re-observe and finish. Production commits pass the preparation fence
+    /// instead; this remains for tests that intentionally look again.
+    #[cfg(test)]
+    fn finish_event_delete(&self, key: &ObjectKey, event: Value) -> Result<Value, StoreError> {
+        let fence = self
+            .event_delete_fence(key, &event)?
+            .ok_or(StoreError::Conflict)?;
+        self.finish_event_delete_fenced(key, event, &fence)
+    }
+
+    fn finish_event_delete_fenced(&self, key: &ObjectKey, event: Value, fence: &EventDeleteFence) -> Result<Value, StoreError> {
+        let revision = resource_version(&event).ok_or(StoreError::Conflict)?;
+        let result = (|| {
+            match fence.action {
+                EventDeleteAction::DeleteAt(peer_rv) => {
+                    match self.store.mutate(
+                        MutationKind::Delete, fence.key.clone(), None, Some(peer_rv), Some((key.clone(), revision)),
+                    ) {
+                        Ok(_) | Err(StoreError::NotFound) => {}
+                        Err(error) => return Err(error),
+                    }
+                    // The peer delete committed only at the observed revision.
+                    // The primary delete fails if that key was recreated.
+                    self.commit_guarded(
+                        MutationKind::Delete,
+                        key.clone(),
+                        None,
+                        Some(revision),
+                        None,
+                        Some(fence.key.clone()),
+                    )
+                }
+                // A different event, or no peer, stays. The check is the same
+                // mutation as the primary delete.
+                EventDeleteAction::Leave(Some(peer_rv)) => self.commit_guarded(
+                    MutationKind::Delete,
+                    key.clone(),
+                    None,
+                    Some(revision),
+                    Some((fence.key.clone(), peer_rv)),
+                    None,
+                ),
+                EventDeleteAction::Leave(None) => self.commit_guarded(
+                    MutationKind::Delete,
+                    key.clone(),
+                    None,
+                    Some(revision),
+                    None,
+                    Some(fence.key.clone()),
+                ),
+            }
+        })();
+        match result {
+            // Another cleanup can finish between this request's marker and its
+            // final deletes. A replacement has a different UID and is untouched.
+            Err(StoreError::NotFound | StoreError::Conflict)
+                if self.store.get(key).is_none_or(|current| !same_event_identity(&event, &current)) => Ok(event),
+            result => result,
+        }
+    }
+
+    fn sync_event_deletion(
+        &self,
+        key: &ObjectKey,
+        event: &Value,
+        observed: Option<&EventPeerView>,
+    ) -> Result<Value, StoreError> {
+        let view = match observed {
+            Some(view) => view.clone(),
+            None => self.observe_event_peer(key, event)?.ok_or(StoreError::Conflict)?,
+        };
+        if view.revision.is_some() && view.same.is_none() {
+            return Ok(event.clone());
+        }
+        let mut event = event.clone();
+        if let Some(peer) = &view.same {
+            let peer_deleting = super::controllers::util::is_deleting(peer);
+            if view.peer_authoritative
+                && (!peer_deleting || finalizer_list(&event) != finalizer_list(peer))
+            {
+                // Keep the authoritative payload and user finalizers.
+                let mut reconciled = events::convert(&key.group, peer.clone());
+                copy_event_deletion_meta(&event, reconciled["metadata"].as_object_mut().unwrap());
+                if !peer_deleting {
+                    events::carry_deletion_propagation(&event, &mut reconciled);
+                }
+                let (precondition, absent) = self.peer_mutation_guard(None, Some(&view))?;
+                event = self.commit_guarded(
+                    MutationKind::Update,
+                    key.clone(),
+                    Some(reconciled),
+                    resource_version(&event),
+                    precondition,
+                    absent,
+                )?;
+                if event_delete_pending(&event) {
+                    return Ok(event);
+                }
+            }
+            // A pending peer is handled by the deletion reconciler with its
+            // own observation, which decides whether to restore finalizers.
+            if event_delete_pending(peer)
+                || (peer_deleting && finalizer_list(&event) == finalizer_list(peer))
+            {
+                return Ok(event);
             }
         }
+        self.mirror_event(&key.group, &event, Some(&view))?;
+        Ok(event)
+    }
+
+    pub(crate) fn reconcile_event_delete(&self, ns: &str, name: &str) -> Result<super::controllers::Requeue, ApiError> {
+        for group in EVENT_GROUPS {
+            let key = ObjectKey::new(group, "events", ns, name);
+            if let Some(event) = self.store.get(&key).filter(super::controllers::util::is_deleting) {
+                let result = if event_delete_pending(&event) {
+                    let fence = match self.event_delete_fence(&key, &event) {
+                        Ok(Some(fence)) => fence,
+                        Ok(None) => {
+                            return Err(ApiError::from_store(
+                                StoreError::Conflict,
+                                &self.builtin(group, "events"),
+                                name,
+                            ));
+                        }
+                        Err(error) => {
+                            return Err(ApiError::from_store(
+                                error,
+                                &self.builtin(group, "events"),
+                                name,
+                            ));
+                        }
+                    };
+                    if let Some(peer) = fence.same.as_ref()
+                        .filter(|peer| fence.peer_authoritative && has_finalizers(peer))
+                    {
+                        let EventDeleteAction::DeleteAt(peer_rv) = fence.action else {
+                            return Err(ApiError::from_store(StoreError::Conflict, &self.builtin(group, "events"), name));
+                        };
+                        let mut updated = events::convert(group, peer.clone());
+                        copy_event_deletion_meta(&event, updated["metadata"].as_object_mut().unwrap());
+                        self.commit_guarded(
+                            MutationKind::Update,
+                            key,
+                            Some(updated),
+                            resource_version(&event),
+                            Some((fence.key.clone(), peer_rv)),
+                            None,
+                        )
+                        .map(|_| ())
+                    } else if self.etcd.is_some() {
+                        let expected = resource_version(&event);
+                        self.delete_event_fenced(&key, event, expected, &fence).map(|_| ())
+                    } else {
+                        self.finish_event_delete_fenced(&key, event, &fence).map(|_| ())
+                    }
+                } else {
+                    self.sync_event_deletion(&key, &event, None).map(|_| ())
+                };
+                result.map_err(|error| ApiError::from_store(error, &self.builtin(group, "events"), name))?;
+            }
+        }
+        Ok(None)
     }
 
     fn after_delete(&self, rt: &ResourceType, gone: &Value) {
         if rt.group == super::rbac::GROUP {
             self.rbac.invalidate();
         }
-        if rt.plural == "events" && (rt.group.is_empty() || rt.group == "events.k8s.io") {
-            let other = if rt.group.is_empty() { "events.k8s.io" } else { "" };
-            let ns = meta(gone).get("namespace").and_then(Value::as_str).unwrap_or_default();
-            let _ = self.store.delete(&ObjectKey::new(other, "events", ns, &name_of(gone)), None);
-        }
-        if rt.group == "apiextensions.k8s.io" && rt.plural == "customresourcedefinitions"
-            && let Ok(types) = super::registry::crd_types(gone)
-        {
-            let (group, plural) = (types[0].group.clone(), types[0].plural.clone());
-            if self.etcd_multi().is_some() {
-                self.sync_external_crds();
-            } else {
-                self.registry.unregister_crd(&group, &plural);
-            }
-            for key in self.store.keys_of_resource(&group, &plural) {
-                let _ = self.store.delete(&key, None);
-            }
+        if is_crd(rt) {
+            self.sync_crd_registration(gone);
         }
     }
 
@@ -6310,6 +7326,8 @@ impl ApiState {
     // Watch
 
     async fn watch(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, req: &Req, seat: Option<apf::Seat>) -> Result<Response<Body>, ApiError> {
+        const INITIAL_EVENT_BATCH_BYTES: usize = 256 * 1024;
+
         let timeout = req.q("timeoutSeconds")
             .and_then(|t| t.parse::<u64>().ok())
             .filter(|&seconds| seconds != 0)
@@ -6329,18 +7347,16 @@ impl ApiState {
             Some(raw) => Some(raw.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion"))?),
         };
         let filter_ns = if rt.namespaced { ns.map(str::to_string) } else { None };
+        let is_event = event_mirror_group(&rt.group, &rt.plural).is_some();
+        let watch_resource = if is_event { events::WATCH_RESOURCE.into() } else { rt.plural.clone() };
         let selective = !labels.is_empty() || req.q("fieldSelector").is_some();
         let pod_defaults = is_pods(rt);
         // With a selector, an object that stops matching is DELETED for the
         // watcher and one that starts matching is ADDED: track which match.
         let resumed = since.is_some();
         let classify = {
-            let (group, plural, labels, fields, filter_ns) =
-                (rt.group.clone(), rt.plural.clone(), labels.clone(), fields.clone(), filter_ns.clone());
+            let (labels, fields) = (labels.clone(), fields.clone());
             move |e: &WatchEvent, seen: &mut std::collections::HashMap<String, bool>| -> Option<&'static str> {
-                if e.key.group != group || e.key.resource != plural || filter_ns.as_ref().is_some_and(|ns| &e.key.namespace != ns) {
-                    return None;
-                }
                 let now = labels.matches(&e.object) && fields.matches_with_pod_defaults(&e.object, pod_defaults);
                 if !selective {
                     return now.then(|| e.event.as_str());
@@ -6375,7 +7391,7 @@ impl ApiState {
         };
         let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         let wanted = {
-            let (group, plural, filter_ns) = (rt.group.clone(), rt.plural.clone(), filter_ns.clone());
+            let (group, plural, filter_ns) = (rt.group.clone(), watch_resource, filter_ns.clone());
             move |k: &ObjectKey| k.group == group && k.resource == plural && filter_ns.as_ref().is_none_or(|ns| &k.namespace == ns)
         };
         let mut initial: VecDeque<Value> = VecDeque::new();
@@ -6400,26 +7416,55 @@ impl ApiState {
                 // Subscribe before listing so nothing falls in between; events
                 // already covered by the list are skipped by rv below.
                 let sub = self.store.subscribe(None).map_err(|e| ApiError::from_store(e, rt, ""))?;
-                let (items, list_rv) = self.store.list_raw(&rt.group, &rt.plural, filter_ns.as_deref());
-                // Parse large snapshots cooperatively so controller writes
-                // and agent heartbeats can run on the same runtime.
-                for (i, (_, raw)) in items.into_iter().enumerate() {
-                    if i % 128 == 0 {
+                let list_rv = if is_event {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(initialization_timeout());
+                    }
+                    let (pairs, list_rv) = self.store.raw_event_snapshot(&rt.group, filter_ns.as_deref());
+                    let mut work = 0;
+                    for (i, pair) in pairs.enumerate() {
+                        if work >= INITIAL_EVENT_BATCH_BYTES || (i > 0 && i % 128 == 0) {
+                            tokio::task::yield_now().await;
+                            work = 0;
+                        }
                         if tokio::time::Instant::now() >= deadline {
                             return Err(initialization_timeout());
                         }
-                        if i > 0 {
-                            tokio::task::yield_now().await;
+                        work += pair.iter().flatten().map(|raw| raw.len()).sum::<usize>();
+                        let Some(obj) = events::logical_raw(&rt.group, pair) else { continue };
+                        if labels.matches(&obj) && fields.matches(&obj) {
+                            if selective {
+                                seen.insert(item_cursor(&obj), true);
+                            }
+                            let mut event = json!({"type": "ADDED"});
+                            event["object"] = obj;
+                            initial.push_back(event);
                         }
                     }
-                    let Ok(obj) = serde_json::from_slice(&raw) else { continue };
-                    if rt.custom || (labels.matches(&obj) && fields.matches_with_pod_defaults(&obj, pod_defaults)) {
-                        if selective && !rt.custom {
-                            seen.insert(item_cursor(&obj), true);
+                    list_rv
+                } else {
+                    let (items, list_rv) = self.store.list_raw(&rt.group, &rt.plural, filter_ns.as_deref());
+                    // Parse large snapshots cooperatively so controller writes
+                    // and agent heartbeats can run on the same runtime.
+                    for (i, (_, raw)) in items.into_iter().enumerate() {
+                        if i % 128 == 0 {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(initialization_timeout());
+                            }
+                            if i > 0 {
+                                tokio::task::yield_now().await;
+                            }
                         }
-                        initial.push_back(json!({"type": "ADDED", "object": obj}));
+                        let Ok(obj) = serde_json::from_slice(&raw) else { continue };
+                        if rt.custom || (labels.matches(&obj) && fields.matches_with_pod_defaults(&obj, pod_defaults)) {
+                            if selective && !rt.custom {
+                                seen.insert(item_cursor(&obj), true);
+                            }
+                            initial.push_back(json!({"type": "ADDED", "object": obj}));
+                        }
                     }
-                }
+                    list_rv
+                };
                 if send_initial {
                     initial.push_back(json!({"type": "BOOKMARK", "object": {
                         "kind": rt.kind, "apiVersion": rt.api_version(),
@@ -6477,6 +7522,31 @@ impl ApiState {
                 line.push(b'\n');
                 Bytes::from(line)
             };
+            // Live delivery, replay and lag recovery all stop at the same
+            // identity transition and require a fresh list.
+            let send_change = async |e: &WatchEvent, seen: &mut std::collections::HashMap<String, bool>| {
+                if !wanted(&e.key) {
+                    return true;
+                }
+                if e.event == super::store::EventType::Invalidated {
+                    if e.object.as_array().is_some_and(|objects| {
+                        objects.iter().any(|object| sel_labels.matches(object) && sel_fields.matches(object))
+                    }) {
+                        let status = watch_expired(format!("Event identity changed at resource version {}. Relist to resume.", e.rv));
+                        let _ = tx.send(encode(status)).await;
+                        return false;
+                    }
+                    // Neither identity matched. Record that fact so a later
+                    // matching update is ADDED even on a resumed watch.
+                    seen.insert(format!("{}/{}", e.key.namespace, e.key.name), false);
+                    return true;
+                }
+                if let Some(kind) = classify(e, seen) {
+                    let event = json!({"type": kind, "object": e.object});
+                    return tx.send(encode(event)).await.is_ok();
+                }
+                true
+            };
             // APF counts a watch until the initial snapshot or replay is
             // enqueued. The live stream does not occupy a seat.
             let initialized = async {
@@ -6502,8 +7572,25 @@ impl ApiState {
                     }
                     initial = kept;
                 }
+                let mut work = 0;
                 for event in initial {
-                    if tx.send(encode(event)).await.is_err() {
+                    if is_event {
+                        if work >= INITIAL_EVENT_BATCH_BYTES {
+                            tokio::task::yield_now().await;
+                            work = 0;
+                        }
+                        if tx.is_closed() || tokio::time::Instant::now() >= deadline {
+                            return None;
+                        }
+                    }
+                    let line = encode(event);
+                    if is_event {
+                        if tokio::time::Instant::now() >= deadline {
+                            return None;
+                        }
+                        work += line.len();
+                    }
+                    if tx.send(line).await.is_err() {
                         return None;
                     }
                 }
@@ -6522,11 +7609,8 @@ impl ApiState {
                         } else {
                             e
                         };
-                        if let Some(kind) = classify(e, &mut seen) {
-                            let event = json!({"type": kind, "object": e.object});
-                            if tx.send(encode(event)).await.is_err() {
-                                return None;
-                            }
+                        if !send_change(e, &mut seen).await {
+                            return None;
                         }
                     }
                 }
@@ -6539,6 +7623,12 @@ impl ApiState {
             };
             let Some((mut last_rv, mut live)) = result else { return };
             drop(seat);
+            let mut seen_rv = last_rv;
+            let mut skip_through = last_rv;
+            let mut sent_rv = last_rv;
+            let mut last_bookmark = 0u64;
+            let mut delivery_rv = last_rv;
+            let mut delivered = HashSet::new();
             let mut tick = tokio::time::interval(Duration::from_secs(if bookmarks { 30 } else { 5 }));
             tick.tick().await;
             loop {
@@ -6550,21 +7640,30 @@ impl ApiState {
                             return;
                         }
                         if bookmarks {
-                            // etcd can advance through unrelated revisions
+                            // Advertise only a closed revision. A quiescent
+                            // receiver has consumed every event published so
+                            // far, including the previous same-revision batch.
+                            // etcd can also advance through unrelated revisions
                             // without broadcasting object changes.
-                            if state.etcd.is_some() {
-                                match state.store.bookmark_progress(&live) {
-                                    Ok(Some(current)) => last_rv = last_rv.max(current),
-                                    Ok(None) => {}
-                                    Err(_) => {
-                                        let _ = tx.send(encode(expired_event(last_rv, state.store.current_rv()))).await;
-                                        return;
-                                    }
+                            match state.store.bookmark_progress(&live) {
+                                Ok(Some(current)) => {
+                                    close_watch_revision(&mut seen_rv, &mut skip_through, current);
                                 }
+                                Ok(None) => {}
+                                Err(_) if state.etcd.is_some() => {
+                                    let _ = tx.send(encode(expired_event(sent_rv, state.store.current_rv()))).await;
+                                    return;
+                                }
+                                Err(_) => {}
                             }
+                            let Some(bookmark_rv) = monotonic_bookmark(skip_through, sent_rv, last_bookmark) else {
+                                continue;
+                            };
+                            last_rv = bookmark_rv;
+                            last_bookmark = bookmark_rv;
                             let bookmark = json!({"type": "BOOKMARK", "object": {
                                 "kind": rt.kind, "apiVersion": rt.api_version(),
-                                "metadata": {"resourceVersion": last_rv.to_string()},
+                                "metadata": {"resourceVersion": bookmark_rv.to_string()},
                             }});
                             if tx.send(encode(bookmark)).await.is_err() {
                                 return;
@@ -6573,10 +7672,9 @@ impl ApiState {
                     }
                     received = live.recv() => match received {
                         Ok(e) => {
-                            if e.rv <= last_rv {
+                            if e.rv <= skip_through || watch_already_delivered(delivery_rv, &delivered, e.rv, &e.key, e.event) {
                                 continue;
                             }
-                            last_rv = e.rv;
                             let converted;
                             let e = if rt.custom && e.key.resource == rt.plural && e.key.group == rt.group {
                                 converted = view(&e).await;
@@ -6584,27 +7682,32 @@ impl ApiState {
                             } else {
                                 &*e
                             };
-                            if let Some(kind) = classify(e, &mut seen) {
-                                let event = json!({"type": kind, "object": e.object});
-                                if tx.send(encode(event)).await.is_err() {
-                                    return;
-                                }
+                            // A sibling at e.rv may still be unpublished. Close only
+                            // the previous revision; a bookmark waits until it can
+                            // advance past every event this watch has sent.
+                            note_watch_revision(&mut seen_rv, &mut skip_through, e.rv);
+                            note_watch_delivery(&mut delivery_rv, &mut delivered, e.rv, &e.key, e.event);
+                            sent_rv = sent_rv.max(e.rv);
+                            if !send_change(e, &mut seen).await {
+                                return;
                             }
                         }
                         // Fell behind the live feed (a burst of writes):
                         // catch up from the history, or end the watch if it
                         // no longer reaches back; clients then re-list.
+                        // Resume from the closed revision, not the open one.
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let Ok(caught_up) = state.store.subscribe_for(Some(last_rv), &wanted) else {
-                                let _ = tx.send(encode(expired_event(last_rv, state.store.current_rv()))).await;
+                            let Ok(caught_up) = state.store.subscribe_for(Some(skip_through), &wanted) else {
+                                let _ = tx.send(encode(expired_event(skip_through, state.store.current_rv()))).await;
                                 return;
                             };
                             live = caught_up.live;
+                            let mut snapshot_rv = skip_through;
                             for e in &caught_up.backlog {
-                                if e.rv <= last_rv {
+                                if e.rv <= skip_through || watch_already_delivered(delivery_rv, &delivered, e.rv, &e.key, e.event) {
                                     continue;
                                 }
-                                last_rv = e.rv;
+                                snapshot_rv = snapshot_rv.max(e.rv);
                                 let converted;
                                 let e = if rt.custom && e.key.resource == rt.plural && e.key.group == rt.group {
                                     converted = view(e).await;
@@ -6612,13 +7715,24 @@ impl ApiState {
                                 } else {
                                     &**e
                                 };
-                                if let Some(kind) = classify(e, &mut seen) {
-                                    let event = json!({"type": kind, "object": e.object});
-                                    if tx.send(encode(event)).await.is_err() {
-                                        return;
-                                    }
+                                note_watch_revision(&mut seen_rv, &mut skip_through, e.rv);
+                                note_watch_delivery(&mut delivery_rv, &mut delivered, e.rv, &e.key, e.event);
+                                sent_rv = sent_rv.max(e.rv);
+                                if !send_change(e, &mut seen).await {
+                                    return;
                                 }
                             }
+                            match state.store.bookmark_progress(&live) {
+                                Ok(Some(current)) => close_watch_revision(&mut seen_rv, &mut skip_through, current.max(snapshot_rv)),
+                                // A same-revision event may already be queued.
+                                // Leave the snapshot's highest revision open.
+                                Ok(None) => seen_rv = seen_rv.max(snapshot_rv),
+                                Err(_) => {
+                                    let _ = tx.send(encode(expired_event(skip_through, state.store.current_rv()))).await;
+                                    return;
+                                }
+                            }
+                            last_rv = sent_rv.max(skip_through);
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             if state.etcd.is_some() {
@@ -6676,11 +7790,68 @@ fn event_last_seen(event: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
         .max()
 }
 
+// An Event name can lose one UID and expose another in the same commit.
+fn watch_already_delivered(
+    open_rv: u64,
+    delivered: &HashSet<(ObjectKey, super::store::EventType)>,
+    event_rv: u64,
+    key: &ObjectKey,
+    kind: super::store::EventType,
+) -> bool {
+    event_rv == open_rv && delivered.contains(&(key.clone(), kind))
+}
+
+fn note_watch_delivery(
+    open_rv: &mut u64,
+    delivered: &mut HashSet<(ObjectKey, super::store::EventType)>,
+    event_rv: u64,
+    key: &ObjectKey,
+    kind: super::store::EventType,
+) {
+    if event_rv != *open_rv {
+        delivered.clear();
+        *open_rv = event_rv;
+    }
+    delivered.insert((key.clone(), kind));
+}
+
+/// A bookmark may repeat the last advertised revision. It may not move
+/// backwards from an event the client has already been sent.
+fn monotonic_bookmark(closed: u64, sent_rv: u64, last_bookmark: u64) -> Option<u64> {
+    if closed < sent_rv {
+        None
+    } else {
+        (closed >= last_bookmark).then_some(closed)
+    }
+}
+
+/// Record a live watch event. `closed_rv` stays strictly behind `event_rv`
+/// so a same-revision sibling that has not been broadcast is still delivered
+/// on resume. A later revision closes the previous one: it was broadcast
+/// only after that revision's batch.
+fn note_watch_revision(seen_rv: &mut u64, closed_rv: &mut u64, event_rv: u64) {
+    if event_rv > *seen_rv {
+        *closed_rv = (*closed_rv).max(*seen_rv);
+        *seen_rv = event_rv;
+    }
+}
+
+/// The receiver is quiescent through `through`, or a history snapshot taken
+/// under the store lock has every event of that revision.
+fn close_watch_revision(seen_rv: &mut u64, closed_rv: &mut u64, through: u64) {
+    *seen_rv = (*seen_rv).max(through);
+    *closed_rv = (*closed_rv).max(through);
+}
+
 /// The watch event that ends a watch whose resourceVersion is too old.
 fn expired_event(rv: u64, current: u64) -> Value {
+    watch_expired(format!("too old resource version: {rv} ({current})"))
+}
+
+fn watch_expired(message: String) -> Value {
     json!({"type": "ERROR", "object": {
         "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
-        "message": format!("too old resource version: {rv} ({current})"), "reason": "Expired", "code": 410,
+        "message": message, "reason": "Expired", "code": 410,
     }})
 }
 
@@ -6982,6 +8153,7 @@ impl ApiState {
     /// Create an object; `metadata.generateName` is honoured.
     pub(crate) fn create_object(&self, group: &str, plural: &str, ns: Option<&str>, mut obj: Value) -> Result<Value, ApiError> {
         let rt = self.internal_rt(group, plural)?;
+        let precondition = self.crd_create_precondition(&rt)?;
         let generated = name_of(&obj).is_empty();
         let mut allocation = self.service_allocation(false);
         self.prepare_create(&rt, ns, &mut obj, true)?;
@@ -7015,9 +8187,18 @@ impl ApiState {
         self.track_fields_as(&rt, None, &mut obj, None, CONTROLLER_MANAGER, None);
         for _ in 0..5 {
             let name = name_of(&obj);
-            match self.store.create(key_for(&rt, ns, &name), obj.clone()) {
+            let mut key = key_for(&rt, ns, &name);
+            let mut input = obj.clone();
+            let group = Self::event_create_storage(&mut key, &mut input);
+            let absent = event_peer(&key);
+            let committed = self
+                .commit_guarded(MutationKind::Create, key, Some(input), None, precondition.clone(), absent.clone())
+                .map_err(|error| self.map_event_create_conflict(error, absent.as_ref()));
+            match committed {
                 Ok(stored) => {
-                    self.after_write(&rt, &stored);
+                    let stored = self.finish_create(stored, group.as_deref(), absent)
+                        .map_err(|error| ApiError::from_store(error, &rt, &name))?;
+                    self.after_create(&rt, &stored).map_err(|e| ApiError::from_store(e, &rt, &name))?;
                     return Ok(stored);
                 }
                 Err(StoreError::AlreadyExists) if generated => {
@@ -7040,6 +8221,44 @@ impl ApiState {
     pub(crate) fn bind_scheduled_pod(&self, mut pod: Value, node: &str) -> Result<Value, ApiError> {
         pod["spec"]["nodeName"] = json!(node);
         self.internal_update("", "pods", pod, None, Some(node))
+    }
+
+    pub(crate) fn get_logical_object(&self, key: &ObjectKey) -> Option<Value> {
+        let Some(peer) = event_peer(key) else { return self.store.get(key) };
+        let (own, peer) = self.store.event_pair(key, &peer);
+        events::logical(&key.group, own.as_ref().map(|(_, object)| object), peer.as_ref().map(|(_, object)| object))
+    }
+
+    /// GC can be queued by either physical row. Resolve the policy and UID
+    /// from the same logical view as GET and keep the observed peer fence.
+    pub(crate) fn event_gc_owner(&self, key: ObjectKey, peer: ObjectKey) -> Result<Option<EventGcOwner>, ApiError> {
+        let rt = self.builtin(&key.group, "events");
+        let name = key.name.clone();
+        let Some((key, old, peer)) = self.observe_event_storage(key, peer)
+            .map_err(|err| ApiError::from_store(err, &rt, &name))?
+        else { return Ok(None) };
+        if key.group != rt.group && peer.same.is_none() {
+            // The queued row is gone. A same-name Event in the other group
+            // has its own queue entry and may have a different UID.
+            return Ok(None);
+        }
+        Ok(events::logical(&key.group, Some(&old), peer.same.as_ref())
+            .map(|object| EventGcOwner { object, key, peer }))
+    }
+
+    pub(crate) fn remove_event_finalizer(&self, owner: EventGcOwner, finalizer: &str) -> Result<Value, ApiError> {
+        let EventGcOwner { object: old, key, peer } = owner;
+        let rt = self.builtin(&key.group, "events");
+        let expected = resource_version(&old);
+        let mut done = old.clone();
+        if let Some(finalizers) = done.pointer_mut("/metadata/finalizers").and_then(Value::as_array_mut) {
+            finalizers.retain(|entry| entry.as_str() != Some(finalizer));
+        }
+        let prepared = self.prepare_update_with_peer(&rt, &old, done, None, &key.name, Some(peer))?;
+        let new = self.admit_internal_update(&rt, &key.namespace, &key.name, &old, prepared.object, None)?;
+        let name = key.name.clone();
+        self.commit_update(&rt, key, new, expected, prepared.peer.as_ref())
+            .map_err(|err| ApiError::from_store(err, &rt, &name))
     }
 
     /// Replace an object's status, guarded by the resourceVersion `obj` carries.
@@ -7073,8 +8292,12 @@ impl ApiState {
         if scheduled_node.is_some() && (expected.is_none() || expected != resource_version(&old)) {
             return Err(ApiError::from_store(StoreError::Conflict, &rt, &name));
         }
+        let expected = expected.or_else(|| {
+            (is_crd(&rt) || event_peer(&key).is_some()).then(|| resource_version(&old)).flatten()
+        });
         let mut allocation = self.service_allocation(false);
-        let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
+        let prepared = self.prepare_update(&rt, &old, obj, sub, &name)?;
+        let new = prepared.object;
         let reservations = is_persistent_volume_claim(&rt)
             .then(|| super::controllers::csi::reservation_annotation(&new).to_owned());
         let publication_keys = super::controllers::csi::publication_keys(&rt.group, &rt.plural);
@@ -7097,8 +8320,21 @@ impl ApiState {
         }
         self.finish_volume_assignment(&rt, ns.as_deref().unwrap_or_default(), Some(&old), &mut new, sub, false)?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
-        self.commit_update(&rt, key, new, expected)
+        self.commit_update(&rt, key, new, expected, prepared.peer.as_ref())
             .map_err(|e| ApiError::from_store(e, &rt, &name))
+    }
+
+    fn admit_internal_update(
+        &self, rt: &ResourceType, ns: &str, name: &str, old: &Value, obj: Value, sub: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        let mut allocation = self.service_allocation(false);
+        let mut new = self.admit_internal(
+            &InternalAdmission { rt, operation: "UPDATE", namespace: ns, name, sub, old: Some(old) },
+            obj,
+            &mut allocation,
+        )?;
+        self.track_fields_as(rt, Some(old), &mut new, None, CONTROLLER_MANAGER, sub);
+        Ok(new)
     }
 
     /// Delete an object (background propagation: the garbage collector
@@ -7663,7 +8899,7 @@ mod tests {
         let expected = resource_version(&pod);
         api.store.set_replicator(Arc::new(UnavailableStorage));
 
-        let failure = api.delete_object_grace(&api.builtin("", "pods"), &key, pod.clone(), expected, Some(0));
+        let failure = api.delete_object_grace(&api.builtin("", "pods"), &key, pod.clone(), expected, Some(0), None);
         assert!(matches!(failure, Err(StoreError::Unavailable(_))));
         assert_eq!(api.store.get(&key), Some(pod));
         Ok(())
@@ -7681,7 +8917,7 @@ mod tests {
         }))?;
         let key = ObjectKey::new("", "pods", "default", "example");
         let expected = resource_version(&pod);
-        let marked = api.delete_object_grace(&api.builtin("", "pods"), &key, pod, expected, Some(-1))
+        let marked = api.delete_object_grace(&api.builtin("", "pods"), &key, pod, expected, Some(-1), None)
             .expect("delete with normalized grace");
         assert_eq!(marked["metadata"]["deletionGracePeriodSeconds"], 1);
         assert!(api.store().get(&key).is_some());
@@ -8390,6 +9626,1380 @@ mod tests {
         assert_eq!(labeled["spec"]["ports"][0]["nodePort"], 30060);
         assert_eq!(labeled["spec"]["healthCheckNodePort"], 30060);
         assert_eq!(labeled["metadata"]["labels"]["kept"], "yes");
+    }
+
+    #[tokio::test]
+    async fn crd_wal_cleanup_resumes_after_a_child_append_fails() -> anyhow::Result<()> {
+        use crate::kube::controllers::{self, util};
+
+        let dir = tempfile::tempdir()?;
+        let open = || ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false);
+        let definition = json!({
+            "metadata": {"name": "widgets.example.dev"},
+            "spec": {
+                "group": "example.dev", "scope": "Namespaced",
+                "names": {"plural": "widgets", "kind": "Widget"},
+                "versions": [{"name": "v1", "served": true, "storage": true}],
+            },
+        });
+        let name = "widgets.example.dev";
+        let child = ObjectKey::new("example.dev", "widgets", "kube-system", "retained");
+        let removed = ObjectKey::new("example.dev", "widgets", "default", "removed");
+        let pending_create;
+        let retained;
+        let marked;
+        {
+            let api = open()?;
+            api.create_object(CRD_GROUP, CRD_RESOURCE, None, definition.clone())?;
+            let resource = api.resource(&child.group, &child.resource).unwrap();
+            pending_create = api.crd_create_precondition(&resource)?;
+            api.create_object(&removed.group, &removed.resource, Some(&removed.namespace),
+                json!({"metadata":{"name":removed.name}}))?;
+            retained = api.create_object(&child.group, &child.resource, Some(&child.namespace),
+                json!({"metadata":{"name":child.name}}))?;
+
+            marked = api.delete_named(CRD_GROUP, CRD_RESOURCE, "", name)?;
+            assert!(has_crd_cleanup_finalizer(&marked));
+            assert!(util::is_deleting(&marked));
+            assert_eq!(util::condition(&marked, "Terminating").unwrap()["reason"], "InstanceDeletionPending");
+            let late = ObjectKey::new("example.dev", "widgets", "default", "late");
+            assert_eq!(api.store.create_checked(late, json!({"metadata":{"name":"late"}}), pending_create.clone()), Err(StoreError::Conflict));
+
+            let mark_rv = resource_version(&marked).unwrap();
+            api.store.make_wal_appender_read_only_at(mark_rv + 2);
+            let failure = api.reconcile_crd_cleanup(name).unwrap_err();
+            assert_eq!(failure.code, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(failure.details.unwrap()["name"], child.name);
+            assert!(!api.storage_ready());
+            assert_eq!(api.store.current_rv(), mark_rv + 1);
+            assert!(api.store.get(&removed).is_none());
+            assert_eq!(api.store.get(&child), Some(retained.clone()));
+            assert_eq!(api.delete_named(CRD_GROUP, CRD_RESOURCE, "", name)?, marked);
+        }
+
+        let previous = {
+            let api = Arc::new(open()?);
+            assert_eq!(api.get_object(CRD_GROUP, CRD_RESOURCE, "", name), Some(marked.clone()));
+            assert!(api.resource(&child.group, &child.resource).is_some());
+            assert!(api.store.get(&removed).is_none());
+            assert_eq!(api.store.get(&child), Some(retained));
+            let controllers = tokio::spawn(controllers::run(api.clone()));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while api.get_object(CRD_GROUP, CRD_RESOURCE, "", name).is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await?;
+            controllers.abort();
+            let _ = controllers.await;
+            assert!(api.store.get(&child).is_none());
+            Arc::downgrade(&api)
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while previous.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        }).await.context("the restarted API server did not release the WAL")?;
+        let api = open()?;
+        assert!(api.get_object(CRD_GROUP, CRD_RESOURCE, "", name).is_none());
+        api.create_object(CRD_GROUP, CRD_RESOURCE, None, definition)?;
+        assert_eq!(api.store.create_checked(child.clone(), json!({"metadata":{"name":"retained"}}),
+            pending_create), Err(StoreError::Conflict));
+        assert!(api.store.keys_of_resource("example.dev", "widgets").is_empty());
+        let stale_parent = Some((ObjectKey::new(CRD_GROUP, CRD_RESOURCE, "", name), resource_version(&marked).unwrap()));
+        let resource = api.resource(&child.group, &child.resource).unwrap();
+        for finalizers in [json!([]), json!(["example.dev/hold"])] {
+            let replacement = api.create_object(&child.group, &child.resource, Some(&child.namespace),
+                json!({"metadata":{"name":child.name, "finalizers":finalizers}}))?;
+            assert_eq!(api.delete_object_grace(&resource, &child, replacement.clone(), resource_version(&replacement), None, stale_parent.clone()),
+                Err(StoreError::Conflict));
+            assert_eq!(api.store.get(&child), Some(replacement));
+            api.store.delete(&child, None).unwrap();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn event_mirror_must_create_if_the_observed_peer_was_absent() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "event");
+        let alternate = event_peer(&core).unwrap();
+        let event = api.store.create(core.clone(), json!({
+            "apiVersion":"v1", "kind":"Event",
+            "metadata":{"name":"event", "namespace":"default", "uid":"same"}
+        })).unwrap();
+        let observed = api.observe_event_peer(&core, &event).unwrap().unwrap();
+        let mut new_peer = events::convert(&alternate.group, event.clone());
+        new_peer["metadata"]["finalizers"] = json!(["example.dev/late"]);
+        let new_peer = api.store.create(alternate.clone(), new_peer).unwrap();
+        assert_eq!(api.mirror_event("", &event, Some(&observed)), Err(StoreError::AlreadyExists));
+        assert_eq!(api.store.get(&alternate), Some(new_peer));
+        Ok(())
+    }
+
+    #[test]
+    fn event_deletion_recovery_preserves_newer_peer_finalizers() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let api = ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "held");
+        let alternate = event_peer(&core).unwrap();
+        let mut event = api.create_object("", "events", Some("default"), json!({
+            "metadata":{"name":"held", "finalizers":["example.dev/original"]}
+        }))?;
+        event["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+        let marked = api.store.update(core.clone(), event.clone(), resource_version(&event)).unwrap();
+        let mut peer = api.store.get(&alternate).unwrap();
+        peer["metadata"]["finalizers"] = json!(["example.dev/original", "example.dev/new"]);
+        api.store.update(alternate.clone(), peer, None).unwrap();
+        drop(api);
+
+        let api = ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false)?;
+        let observed = api.observe_event_peer(&core, &marked).unwrap().unwrap();
+        let mut newer = api.store.get(&alternate).unwrap();
+        newer["metadata"]["finalizers"] = json!(["example.dev/original", "example.dev/new", "example.dev/later"]);
+        api.store.update(alternate.clone(), newer, None).unwrap();
+        assert_eq!(api.sync_event_deletion(&core, &marked, Some(&observed)), Err(StoreError::Conflict));
+
+        let mut newer_source = marked.clone();
+        newer_source["metadata"]["labels"] = json!({"changed": "after-observation"});
+        api.store.update(core.clone(), newer_source, resource_version(&marked)).unwrap();
+        // Recreate the earlier ordering without changing the Event identity.
+        let newer = api.store.get(&alternate).unwrap();
+        api.store.update(alternate.clone(), newer, None).unwrap();
+        let observed = api.observe_event_peer(&core, &marked).unwrap().unwrap();
+        assert_eq!(api.sync_event_deletion(&core, &marked, Some(&observed)), Err(StoreError::Conflict));
+        api.reconcile_event_delete("default", "held")?;
+        for key in [&core, &alternate] {
+            let object = api.store.get(key).unwrap();
+            assert_eq!(object["metadata"]["deletionTimestamp"], marked["metadata"]["deletionTimestamp"]);
+            assert_eq!(object["metadata"]["finalizers"], json!(["example.dev/original", "example.dev/new", "example.dev/later"]));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_cleanup_uses_core_authority_for_equal_revisions() -> anyhow::Result<()> {
+        use http_body_util::BodyExt;
+
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "tied");
+        let alternate = event_peer(&core).unwrap();
+        for core_holds in [true, false] {
+            let row = |group: &str, held: bool| {
+                let mut event = events::convert(group, json!({
+                    "apiVersion":"v1", "kind":"Event", "message":"tied",
+                    "metadata":{"name":"tied", "namespace":"default", "uid":"same",
+                        "deletionTimestamp":"2026-01-02T03:04:05Z"}
+                }));
+                if held {
+                    event["metadata"]["finalizers"] = json!(["example.dev/hold"]);
+                }
+                event
+            };
+            let rv = api.store.current_rv() + 1;
+            api.store.apply_external(vec![
+                (core.clone(), Some(row("", core_holds)), rv),
+                (alternate.clone(), Some(row(&alternate.group, !core_holds)), rv),
+            ]);
+            for group in EVENT_GROUPS {
+                let rt = api.builtin(group, "events");
+                let get = event_request(Method::GET, Value::Null);
+                let response = api.get(&rt, Some("default"), "tied", &get).await?;
+                let object: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+                assert_eq!(has_finalizers(&object), core_holds);
+            }
+            api.reconcile_event_delete("default", "tied")?;
+            for key in [&core, &alternate] {
+                if core_holds {
+                    assert!(has_finalizers(&api.store.get(key).unwrap()));
+                } else {
+                    assert!(api.store.get(key).is_none());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_event_recovery_restores_authoritative_peer_payload() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "pending");
+        let alternate = event_peer(&core).unwrap();
+        let event = api.store.create(core.clone(), json!({
+            "apiVersion":"v1", "kind":"Event", "message":"stale", "reason":"Previous",
+            "metadata":{"name":"pending", "namespace":"default", "uid":"same",
+                "labels":{"side":"old"}, "deletionTimestamp":"2026-01-02T03:04:05Z",
+                "deletionGracePeriodSeconds":0}
+        })).unwrap();
+        let peer = api.store.create(alternate.clone(), json!({
+            "apiVersion":"events.k8s.io/v1", "kind":"Event", "note":"current", "reason":"Latest",
+            "regarding":{"kind":"Pod", "name":"example"},
+            "metadata":{"name":"pending", "namespace":"default", "uid":"same",
+                "labels":{"side":"authoritative"}, "finalizers":["example.dev/hold"]}
+        })).unwrap();
+        api.reconcile_event_delete("default", "pending")?;
+        assert_eq!(api.get_object("", "events", "default", "pending").unwrap()["message"], "current");
+        // The restored physical row queues another pass to sync its peer.
+        api.reconcile_event_delete("default", "pending")?;
+        for key in [&core, &alternate] {
+            let object = api.store.get(key).unwrap();
+            let mut expected = events::convert(&key.group, peer.clone());
+            copy_event_deletion_meta(&event, expected["metadata"].as_object_mut().unwrap());
+            expected["metadata"]["resourceVersion"] = object["metadata"]["resourceVersion"].clone();
+            assert_eq!(events::convert(&key.group, object), expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_creation_fences_an_alternate_key_inserted_at_commit() -> anyhow::Result<()> {
+        struct Applier {
+            store: std::sync::Weak<Store>,
+            alternate: ObjectKey,
+        }
+        impl super::super::store::Replicator for Applier {
+            fn replicate(&self, mutation: Mutation) -> Result<Value, StoreError> {
+                let store = self.store.upgrade().unwrap();
+                assert_eq!(mutation.kind, MutationKind::Create);
+                assert_eq!(mutation.absent.as_ref(), Some(&self.alternate));
+                let late = Mutation::new(MutationKind::Create, self.alternate.clone(), Some(json!({
+                    "apiVersion":"events.k8s.io/v1", "kind":"Event",
+                    "metadata":{"name":"held", "namespace":"default", "uid":"older"}
+                })), None).unwrap();
+                store.apply(&late)?;
+                store.apply(&mutation)
+            }
+        }
+
+        for group in EVENT_GROUPS {
+            for http in [true, false] {
+                let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+                let core = ObjectKey::new("", "events", "default", "held");
+                let alternate = event_peer(&core).unwrap();
+                api.store.set_replicator(Arc::new(Applier {
+                    store: Arc::downgrade(&api.store), alternate: alternate.clone(),
+                }));
+                let body = json!({"metadata":{"name":"held"}});
+                let error = if http {
+                    let rt = api.builtin(group, "events");
+                    api.create(&rt, Some("default"), &event_request(Method::POST, body)).await.unwrap_err()
+                } else {
+                    api.create_object(group, "events", Some("default"), body).unwrap_err()
+                };
+                assert!(error.is_already_exists());
+                assert!(api.store.get(&core).is_none());
+                assert_eq!(api.store.get(&alternate).unwrap()["metadata"]["uid"], "older");
+            }
+        }
+        Ok(())
+    }
+
+    fn event_request(method: Method, body: Value) -> Req {
+        Req::for_test(method, "", "application/json", &serde_json::to_vec(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn event_api_groups_share_resource_versions_and_conditional_writes() -> anyhow::Result<()> {
+        use http_body_util::BodyExt;
+
+        async fn body(response: Response<Body>) -> anyhow::Result<Value> {
+            Ok(serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?)
+        }
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let core = api.builtin("", "events");
+        let alternate = api.builtin("events.k8s.io", "events");
+        let ns = Some("default");
+        let mut watch = event_request(Method::GET, Value::Null);
+        watch.query.insert("resourceVersion".into(), api.store.current_rv().to_string());
+        let mut core_watch = api.watch(&core, ns, &watch, None).await?;
+        let mut alternate_watch = api.watch(&alternate, ns, &watch, None).await?;
+        let create = event_request(Method::POST, json!({
+            "metadata":{"name":"shared"}, "note":"before",
+            "reportingController":"example.dev/controller",
+            "deprecatedSource":{"host":"worker-1"}
+        }));
+        let created = body(api.create(&alternate, ns, &create).await?).await?;
+        assert_eq!(created["apiVersion"], "events.k8s.io/v1");
+        let get = event_request(Method::GET, Value::Null);
+        let core_get = body(api.get(&core, ns, "shared", &get).await?).await?;
+        let alternate_get = body(api.get(&alternate, ns, "shared", &get).await?).await?;
+        let source = json!({"component":"example.dev/controller", "host":"worker-1"});
+        assert_eq!(created["deprecatedSource"], source);
+        assert_eq!(alternate_get["deprecatedSource"], source);
+        assert_eq!(core_get["source"], source);
+        let rv = &created["metadata"]["resourceVersion"];
+        assert_eq!(rv, &core_get["metadata"]["resourceVersion"]);
+        assert_eq!(rv, &alternate_get["metadata"]["resourceVersion"]);
+        for rt in [&core, &alternate] {
+            let listed = body(api.list(rt, ns, &get).await?).await?;
+            assert_eq!(rv, &listed["items"][0]["metadata"]["resourceVersion"]);
+        }
+
+        let mut put = core_get;
+        put["message"] = json!("after");
+        let updated = body(api.update(&core, ns, "shared", None, &event_request(Method::PUT, put)).await?).await?;
+        let after_update = &updated["metadata"]["resourceVersion"];
+        assert_ne!(rv, after_update);
+        let mut patch = event_request(Method::PATCH, json!({
+            "metadata":{"resourceVersion":after_update}, "note":"patched"
+        }));
+        patch.content_type = "application/merge-patch+json".into();
+        let patched = body(api.patch(&alternate, ns, "shared", None, &patch).await?).await?;
+        let after_patch = &patched["metadata"]["resourceVersion"];
+        assert_ne!(after_update, after_patch);
+
+        let stale = event_request(Method::DELETE, json!({"preconditions":{"resourceVersion":rv}}));
+        assert_eq!(api.delete(&core, ns, "shared", &stale).await.unwrap_err().code, StatusCode::CONFLICT);
+        let valid = event_request(Method::DELETE, json!({"preconditions":{"resourceVersion":after_patch}}));
+        let deleted = body(api.delete(&core, ns, "shared", &valid).await?).await?;
+        assert_eq!(api.get(&alternate, ns, "shared", &get).await.unwrap_err().code, StatusCode::NOT_FOUND);
+
+        for watch in [&mut core_watch, &mut alternate_watch] {
+            for (kind, rv) in [("ADDED", rv), ("MODIFIED", after_update), ("MODIFIED", after_patch)] {
+                let frame = tokio::time::timeout(Duration::from_secs(2), watch.body_mut().frame()).await?.unwrap()?;
+                let event: Value = serde_json::from_slice(&frame.into_data().unwrap())?;
+                assert_eq!(event["type"], kind);
+                assert_eq!(&event["object"]["metadata"]["resourceVersion"], rv);
+                assert!(event["object"].get("litek8sEventMirroredFrom").is_none());
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(2), watch.body_mut().frame()).await?.unwrap()?;
+            let event: Value = serde_json::from_slice(&frame.into_data().unwrap())?;
+            assert_eq!(event["type"], "DELETED");
+            assert_eq!(event["object"]["metadata"]["resourceVersion"], deleted["metadata"]["resourceVersion"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn event_writes_report_a_failed_mirror_wal_append() -> anyhow::Result<()> {
+        for update in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let api = ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false)?;
+            let input = json!({"metadata":{"name":"event"}, "message":"original"});
+            let mirror = ObjectKey::new("events.k8s.io", "events", "default", "event");
+            let old_mirror;
+            let result = if update {
+                let mut stored = api.create_object("", "events", Some("default"), input)?;
+                old_mirror = api.store.get(&mirror);
+                stored["message"] = json!("updated");
+                api.store.make_wal_appender_read_only_at(api.store.current_rv() + 2);
+                api.update_object("", "events", stored)
+            } else {
+                old_mirror = None;
+                api.store.make_wal_appender_read_only_at(api.store.current_rv() + 2);
+                api.create_object("", "events", Some("default"), input)
+            };
+            let error = result.unwrap_err();
+            assert_eq!(error.code, StatusCode::GATEWAY_TIMEOUT);
+            assert!(error.message.contains("failed to append to WAL"));
+            assert!(api.get_object("", "events", "default", "event").is_some());
+            assert_eq!(api.store.get(&mirror), old_mirror);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_delete_resumes_after_a_failed_wal_append() -> anyhow::Result<()> {
+        for (group, fail_at) in [("", 2), ("events.k8s.io", 3)] {
+            let dir = tempfile::tempdir()?;
+            let open = || ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false);
+            let key = ObjectKey::new(group, "events", "default", "mirrored");
+            let mirror = ObjectKey::new(event_mirror_group(&key.group, &key.resource).unwrap(), "events", "default", "mirrored");
+            {
+                let api = open()?;
+                api.create_object(group, "events", Some("default"), json!({"metadata":{"name":"mirrored"}}))?;
+                api.store.make_wal_appender_read_only_at(api.store.current_rv() + fail_at);
+                let error = api.delete_named(group, "events", "default", "mirrored").unwrap_err();
+                assert_eq!(error.code, StatusCode::GATEWAY_TIMEOUT);
+                assert!(error.message.contains("failed to append to WAL"));
+            }
+            let api = Arc::new(open()?);
+            assert!(api.store.get(&key).is_some_and(|event| event_delete_pending(&event)));
+            assert_eq!(api.store.get(&mirror).is_some(), fail_at == 2);
+            let controller = tokio::spawn(super::super::controllers::run(api.clone()));
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                while api.store.get(&key).is_some() || api.store.get(&mirror).is_some() {
+                    tokio::task::yield_now().await;
+                }
+            }).await;
+            controller.abort();
+            let _ = controller.await;
+            result.context("Event deletion did not resume after restart")?;
+            let (objects, _) = Store::read_wal(&dir.path().join("objects.wal"))?;
+            assert!(objects.iter().all(|(stored, _)| stored != &key && stored != &mirror));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn event_cleanup_preserves_a_replacement_and_fences_stale_mirroring() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let key = ObjectKey::new("", "events", "default", "event");
+        let mirror = ObjectKey::new("events.k8s.io", "events", "default", "event");
+        let original = api.create_object("", "events", Some("default"), json!({"metadata":{"name":"event"}}))?;
+        let mut marked = original.clone();
+        marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+        let marked = api.store.update(key.clone(), marked, resource_version(&original)).unwrap();
+        api.store.delete(&mirror, None).unwrap();
+        assert_eq!(
+            api.mirror_event("", &original, None),
+            Err(StoreError::Conflict)
+        );
+        assert!(api.store.get(&mirror).is_none());
+
+        let replacement = api.store.create(mirror.clone(), json!({"metadata":{"name":"event","uid":"replacement"}})).unwrap();
+        api.finish_event_delete(&key, marked).unwrap();
+        assert!(api.store.get(&key).is_none());
+        assert_eq!(api.store.get(&mirror), Some(replacement));
+        Ok(())
+    }
+
+    #[test]
+    fn event_cleanup_waits_for_a_user_finalizer() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        for group in EVENT_GROUPS {
+            let other = event_mirror_group(group, "events").unwrap();
+            api.create_object(group, "events", Some("default"), json!({"metadata":{
+                "name":"event", "finalizers":["example.dev/hold"]
+            }}))?;
+            let held = api.delete_named(group, "events", "default", "event")?;
+            api.reconcile_event_delete("default", "event")?;
+            assert_eq!(api.get_object(group, "events", "default", "event"), Some(held));
+
+            let mut mirror = api.get_object(other, "events", "default", "event").unwrap();
+            mirror["metadata"]["finalizers"] = json!([]);
+            api.update_object(other, "events", mirror)?;
+            assert!(api.get_object(other, "events", "default", "event").is_none());
+            assert!(api.get_object(group, "events", "default", "event").is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_foreground_deletion_preserves_finalizers_across_api_groups() -> anyhow::Result<()> {
+        for fail_mirror in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let open = || ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false);
+            let target = "pending";
+            let core = ObjectKey::new("", "events", "default", target);
+            let alternate = ObjectKey::new("events.k8s.io", "events", "default", target);
+            {
+                let api = Arc::new(open()?);
+                api.create_object("", "events", Some("default"), json!({"metadata":{"name":target}}))?;
+                if fail_mirror {
+                    api.store.make_wal_appender_read_only_at(api.store.current_rv() + 2);
+                }
+                let req = Req::for_test(Method::DELETE, "propagationPolicy=Foreground", "application/json", b"");
+                let rt = api.resource("", "events").unwrap();
+                let response = api.delete(&rt, Some("default"), target, &req).await;
+                if fail_mirror {
+                    assert_eq!(response.unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
+                    assert!(!has_finalizers(&api.store.get(&alternate).unwrap()));
+                    assert!(!super::super::controllers::util::is_deleting(&api.store.get(&alternate).unwrap()));
+                } else {
+                    assert_eq!(response?.status(), StatusCode::OK);
+                    assert!(has_finalizers(&api.store.get(&alternate).unwrap()));
+                }
+            }
+            let api = open()?;
+            let mut alternate_update = api.store.get(&alternate).unwrap();
+            alternate_update["metadata"]["labels"] = json!({"verify":"label-only"});
+            api.update_object("events.k8s.io", "events", alternate_update)?;
+            for key in [&core, &alternate] {
+                let current = api.store.get(key).unwrap();
+                assert_eq!(current.pointer("/metadata/finalizers/0"), Some(&json!("foregroundDeletion")));
+                assert!(super::super::controllers::util::is_deleting(&current));
+            }
+            let mut remove = api.store.get(&alternate).unwrap();
+            remove["metadata"]["finalizers"] = json!([]);
+            api.update_object("events.k8s.io", "events", remove)?;
+            assert!(api.store.get(&core).is_none() && api.store.get(&alternate).is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_delete_retries_preserve_cross_group_gc_propagation() -> anyhow::Result<()> {
+        for (first_group, first_policy, retry_group, retry_policy, finalizer) in [
+            ("", "Foreground", "events.k8s.io", "Orphan", "foregroundDeletion"),
+            ("events.k8s.io", "Orphan", "", "Foreground", "orphan"),
+        ] {
+            let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+            let ns = Some("default");
+            let name = "owner";
+            let owner = api.create_object("", "events", ns, json!({"metadata":{"name":name}}))?;
+            let refs = json!([{"apiVersion":"v1", "kind":"Event", "name":name,
+                "uid":owner["metadata"]["uid"], "blockOwnerDeletion":true}]);
+            let dependent = ObjectKey::new("", "configmaps", "default", "dependent");
+            api.create_object("", "configmaps", ns, json!({
+                "metadata":{"name":dependent.name, "ownerReferences":refs}
+            }))?;
+            let response = api.delete(&api.builtin(first_group, "events"), ns, name,
+                &event_request(Method::DELETE, json!({"propagationPolicy":first_policy}))).await?;
+            let first: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+            let response = api.delete(&api.builtin(retry_group, "events"), ns, name,
+                &event_request(Method::DELETE, json!({"propagationPolicy":retry_policy}))).await?;
+            let retry: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+            assert_eq!(retry["metadata"]["finalizers"], json!([finalizer]));
+            assert_eq!(retry["metadata"]["resourceVersion"], first["metadata"]["resourceVersion"]);
+            assert_eq!(retry["metadata"]["deletionTimestamp"], first["metadata"]["deletionTimestamp"]);
+            assert_eq!(api.store.get(&dependent).unwrap()["metadata"]["ownerReferences"], refs);
+
+            let controllers = tokio::spawn(super::super::controllers::run(api.clone()));
+            let done = tokio::time::timeout(Duration::from_secs(5), async {
+                while EVENT_GROUPS.iter().any(|group| api.store.get(&ObjectKey::new(group, "events", "default", name)).is_some()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+            controllers.abort();
+            done.context("controllers did not finish Event deletion")?;
+            if first_policy == "Foreground" {
+                assert!(api.store.get(&dependent).is_none());
+            } else {
+                let dependent = api.store.get(&dependent).context("orphaned dependent was deleted")?;
+                assert_eq!(dependent["metadata"]["ownerReferences"], json!([]));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_delete_uses_only_same_uid_peer_intent() -> anyhow::Result<()> {
+        for same_uid in [true, false] {
+            let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+            let core = ObjectKey::new("", "events", "default", "held");
+            let alternate = event_peer(&core).unwrap();
+            let mut core_event = json!({"apiVersion":"v1", "kind":"Event",
+                "metadata":{"name":"held", "namespace":"default", "uid":"owner"}});
+            let alternate_event = events::convert(&alternate.group, core_event.clone());
+            core_event["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+            core_event["metadata"]["finalizers"] = json!(["orphan"]);
+            let marked = api.store.create(core.clone(), core_event).unwrap();
+            let mut alternate_event = alternate_event;
+            alternate_event["note"] = json!("newer payload");
+            if !same_uid {
+                alternate_event["metadata"]["uid"] = json!("other-owner");
+            }
+            let unmarked = api.store.create(alternate.clone(), alternate_event).unwrap();
+            let req = event_request(Method::DELETE, json!({"propagationPolicy":"Foreground"}));
+            let rt = api.builtin(&alternate.group, "events");
+            let response = api.delete(&rt, Some("default"), "held", &req).await;
+            assert_eq!(api.store.get(&core).unwrap(), marked);
+            let current = api.store.get(&alternate).unwrap();
+            if same_uid {
+                let result: Value = serde_json::from_slice(&response?.into_body().collect().await?.to_bytes())?;
+                assert_eq!(current, unmarked);
+                assert_eq!(result["metadata"]["deletionTimestamp"], marked["metadata"]["deletionTimestamp"]);
+                assert_eq!(result["metadata"]["finalizers"], json!(["orphan"]));
+
+                let dependent = ObjectKey::new("", "configmaps", "default", "dependent");
+                api.store.create(dependent.clone(), json!({
+                    "apiVersion":"v1", "kind":"ConfigMap", "metadata":{
+                        "name":"dependent", "namespace":"default", "uid":"dependent-uid",
+                        "ownerReferences":[{"apiVersion":"v1", "kind":"Event", "name":"held", "uid":"owner",
+                            "blockOwnerDeletion":true}]
+                    }
+                })).unwrap();
+                assert_eq!(api.get_logical_object(&alternate).unwrap()["metadata"]["finalizers"], json!(["orphan"]));
+                api.reconcile_event_delete("default", "held")?;
+                for key in [&core, &alternate] {
+                    let observed = api.store.get(key).context("deletion reconciliation discarded the Event")?;
+                    assert_eq!(observed["metadata"]["finalizers"], json!(["orphan"]));
+                }
+                assert_eq!(api.get_logical_object(&alternate).unwrap()["note"], "newer payload");
+                let controllers = tokio::spawn(super::super::controllers::run(api.clone()));
+                let done = tokio::time::timeout(Duration::from_secs(5), async {
+                    while api.store.get(&core).is_some() || api.store.get(&alternate).is_some() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await;
+                controllers.abort();
+                done.context("controllers did not finish the orphaned Event deletion")?;
+                let dependent = api.store.get(&dependent).context("orphaned dependent was deleted")?;
+                assert_eq!(dependent["metadata"]["ownerReferences"], json!([]));
+            } else {
+                // The existing mirror conflict follows the committed local mark.
+                assert_eq!(response.unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
+                assert_eq!(current["metadata"]["uid"], "other-owner");
+                assert_eq!(current["metadata"]["finalizers"], json!(["foregroundDeletion"]));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_initial_watch_times_out_and_preserves_snapshot_handoff() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let ns = Some("default");
+        let rt = api.builtin("events.k8s.io", "events");
+        for i in 0..128 {
+            api.create_object("", "events", ns, json!({"metadata":{"name":format!("ignored-{i:03}")}}))?;
+        }
+        let before = api.create_object("", "events", ns, json!({"message":"before", "metadata":{"name":"target"}}))?;
+        let snapshot_rv = api.store.current_rv().to_string();
+        let apf = apf::Apf::default();
+        let attrs = super::super::rbac::Attributes::non_resource("get", "/openapi/v2");
+        let seat = apf.admit(api.store(), None, &attrs, None).await.1.unwrap().unwrap();
+        let executing = || {
+            let mut metrics = String::new();
+            apf.render(&mut metrics);
+            metrics.lines().any(|line| line.starts_with("litek8s_apf_executing_requests{") && line.ends_with(" 1"))
+        };
+        let query = "watch=true&sendInitialEvents=true&fieldSelector=metadata.name=target";
+        let req = Req::for_test(Method::GET, &format!("{query}&timeoutSeconds=1"), "", b"");
+        let mut expired = std::pin::pin!(api.watch(&rt, ns, &req, Some(seat)));
+        assert!(futures_util::poll!(&mut expired).is_pending());
+        assert!(executing());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(expired.await.unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
+        assert!(!executing());
+
+        let req = Req::for_test(Method::GET, &format!("{query}&timeoutSeconds=5"), "", b"");
+        let mut initializing = std::pin::pin!(api.watch(&rt, ns, &req, None));
+        assert!(futures_util::poll!(&mut initializing).is_pending());
+        // Change the selected Event before initialization reaches its pair.
+        // The initial stream sees the captured pair and then the live change.
+        let mut after = before.clone();
+        after["message"] = json!("after");
+        let after = api.update_object("", "events", after)?;
+        let mut watch = initializing.await?;
+        for (kind, object) in [("ADDED", Some(before)), ("BOOKMARK", None), ("MODIFIED", Some(after))] {
+            let frame = tokio::time::timeout(Duration::from_secs(2), watch.body_mut().frame())
+                .await?.context("watch ended")??;
+            let event: Value = serde_json::from_slice(&frame.into_data().unwrap())?;
+            assert_eq!(event["type"], kind);
+            if let Some(object) = object {
+                assert_eq!(event["object"], events::convert(&rt.group, object));
+            } else {
+                assert_eq!(event["object"]["metadata"]["resourceVersion"], snapshot_rv);
+                assert_eq!(event["object"]["metadata"]["annotations"]["k8s.io/initial-events-end"], "true");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_watch_receives_same_revision_external_delete() -> anyhow::Result<()> {
+        use http_body_util::BodyExt;
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let core = ObjectKey::new("", "events", "default", "shared-rv");
+        let alternate = ObjectKey::new("events.k8s.io", "events", "default", "shared-rv");
+        let base = api.store.current_rv();
+        api.store.apply_external(vec![
+            (core.clone(), Some(json!({"apiVersion":"v1","kind":"Event","metadata":{"name":"shared-rv","namespace":"default","uid":"u1"}})), base + 1),
+            (alternate.clone(), Some(json!({"apiVersion":"events.k8s.io/v1","kind":"Event","metadata":{"name":"shared-rv","namespace":"default","uid":"u1"}})), base + 2),
+        ]);
+        let req = Req::for_test(Method::GET, &format!("watch=true&resourceVersion={}", base + 2), "", b"");
+        let rt = api.resource("events.k8s.io", "events").unwrap();
+        let mut resp = api.watch(&rt, Some("default"), &req, None).await?;
+        let delete_rv = base + 3;
+        api.store.apply_external(vec![(core, None, delete_rv), (alternate, None, delete_rv)]);
+        let frame = tokio::time::timeout(Duration::from_secs(2), resp.body_mut().frame())
+            .await
+            .context("timed out waiting for same-revision DELETED watch event")?
+            .context("watch stream ended")??;
+        let data = frame.into_data().unwrap();
+        let event: Value = serde_json::from_slice(&data)?;
+        assert_eq!(event["type"], "DELETED");
+        assert_eq!(event.pointer("/object/metadata/name"), Some(&json!("shared-rv")));
+        assert_eq!(event.pointer("/object/metadata/resourceVersion"), Some(&json!(delete_rv.to_string())));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_collision_watch_requires_relist_and_keeps_survivor_writable() -> anyhow::Result<()> {
+        use http_body_util::BodyExt;
+
+        async fn body(response: Response<Body>) -> anyhow::Result<Value> {
+            Ok(serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?)
+        }
+
+        async fn next(response: &mut Response<Body>) -> anyhow::Result<Value> {
+            let frame = tokio::time::timeout(Duration::from_secs(2), response.body_mut().frame())
+                .await?.context("watch ended")??;
+            Ok(serde_json::from_slice(&frame.into_data().unwrap())?)
+        }
+
+        async fn assert_expired(mut response: Response<Body>) -> anyhow::Result<()> {
+            assert_eq!(response.status(), StatusCode::OK);
+            let expired = next(&mut response).await?;
+            assert_eq!(expired["type"], "ERROR");
+            assert_eq!(expired["object"]["reason"], "Expired");
+            assert_eq!(expired["object"]["code"], 410);
+            assert!(expired.pointer("/object/metadata/resourceVersion").is_none());
+            assert!(tokio::time::timeout(Duration::from_secs(2), response.body_mut().frame()).await?.is_none());
+            Ok(())
+        }
+
+        for restart in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let open = || ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false);
+            let api = Arc::new(open()?);
+            let core_key = ObjectKey::new("", "events", "default", "collision");
+            let alternate_key = event_peer(&core_key).unwrap();
+            for (key, uid) in [(&core_key, "survivor"), (&alternate_key, "removed")] {
+                let object = events::convert(&key.group, json!({
+                    "apiVersion":"v1", "kind":"Event", "message":uid,
+                    "metadata":{"name":"collision", "namespace":"default", "uid":uid}
+                }));
+                api.store.create(key.clone(), object).unwrap();
+            }
+            let ns = Some("default");
+            let alternate = api.builtin(&alternate_key.group, "events");
+            let get = event_request(Method::GET, Value::Null);
+            let listed = body(api.list(&alternate, ns, &get).await?).await?;
+            let since = listed["metadata"]["resourceVersion"].as_str().unwrap();
+            assert_eq!(listed["items"][0]["metadata"]["uid"], "removed");
+            let mut watch = event_request(Method::GET, Value::Null);
+            watch.query.insert("resourceVersion".into(), since.into());
+            watch.query.insert("fieldSelector".into(), "metadata.name=collision".into());
+            watch.query.insert("timeoutSeconds".into(), "2".into());
+            let live = api.watch(&alternate, ns, &watch, None).await?;
+
+            let delete = event_request(Method::DELETE, json!({"preconditions":{"uid":"removed"}}));
+            let deleted = body(api.delete(&alternate, ns, "collision", &delete).await?).await?;
+            assert_eq!(deleted["metadata"]["uid"], "removed");
+            assert_expired(live).await?;
+            // Reconnecting at the last pre-collision list cursor also gets
+            // the relist signal. The error itself advertises no cursor.
+            assert_expired(api.watch(&alternate, ns, &watch, None).await?).await?;
+            let relist = body(api.list(&alternate, ns, &get).await?).await?;
+            let survivor = &relist["items"][0];
+            assert_eq!(survivor["metadata"]["uid"], "survivor");
+            assert_eq!(survivor["note"], "survivor");
+            assert_eq!(relist["metadata"]["resourceVersion"], deleted["metadata"]["resourceVersion"]);
+            assert!(resource_version(survivor).unwrap() < resource_version(&relist).unwrap());
+
+            let api = if restart {
+                let previous = Arc::downgrade(&api);
+                drop(api);
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while previous.upgrade().is_some() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await?;
+                Arc::new(open()?)
+            } else {
+                api
+            };
+            assert_expired(api.watch(&alternate, ns, &watch, None).await?).await?;
+            watch.query.insert("resourceVersion".into(), survivor["metadata"]["resourceVersion"].as_str().unwrap().into());
+            assert_expired(api.watch(&alternate, ns, &watch, None).await?).await?;
+            assert_eq!(body(api.get(&alternate, ns, "collision", &get).await?).await?, *survivor);
+            let listed = body(api.list(&alternate, ns, &get).await?).await?;
+            assert_eq!(listed["items"], json!([survivor]));
+            watch.query.insert("resourceVersion".into(), listed["metadata"]["resourceVersion"].as_str().unwrap().into());
+            let mut resumed = api.watch(&alternate, ns, &watch, None).await?;
+
+            let mut patch = event_request(Method::PATCH, json!({
+                "metadata":{"resourceVersion":survivor["metadata"]["resourceVersion"]},
+                "note":"updated"
+            }));
+            patch.content_type = "application/merge-patch+json".into();
+            let updated = body(api.patch(&alternate, ns, "collision", None, &patch).await?).await?;
+            assert_eq!(updated["metadata"]["uid"], "survivor");
+            assert_eq!(updated["note"], "updated");
+            assert_eq!(next(&mut resumed).await?, json!({"type":"MODIFIED", "object":updated}));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_collision_watch_applies_selectors_to_both_identities() -> anyhow::Result<()> {
+        use http_body_util::BodyExt;
+
+        async fn next(response: &mut Response<Body>) -> anyhow::Result<Value> {
+            let data = tokio::time::timeout(Duration::from_secs(2), response.body_mut().frame())
+                .await?.context("watch ended")??.into_data().unwrap();
+            Ok(serde_json::from_slice(&data)?)
+        }
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let core = ObjectKey::new("", "events", "default", "collision");
+        let alternate = event_peer(&core).unwrap();
+        let sibling = ObjectKey::new("", "events", "default", "sibling");
+        let row = |name, uid, label, reason| json!({
+            "apiVersion":"v1", "kind":"Event", "reason":reason,
+            "metadata":{"name":name, "namespace":"default", "uid":uid, "labels":{"track":label}}
+        });
+        let since = api.store.current_rv() + 2;
+        api.store.apply_external(vec![
+            (core.clone(), Some(row("collision", "survivor", "new", "New")), since - 1),
+            (alternate.clone(), Some(events::convert(&alternate.group, row("collision", "removed", "old", "Old"))), since),
+        ]);
+        let rt = api.builtin(&alternate.group, "events");
+        let open = |ns, labels: &str, fields: &str| {
+            let mut req = event_request(Method::GET, Value::Null);
+            req.query.extend([
+                ("resourceVersion".into(), since.to_string()),
+                ("labelSelector".into(), labels.into()),
+                ("fieldSelector".into(), fields.into()),
+                ("timeoutSeconds".into(), "2".into()),
+            ]);
+            let api = &api;
+            let rt = &rt;
+            async move { api.watch(rt, ns, &req, None).await }
+        };
+        for replay in [false, true] {
+            let mut old = open(Some("default"), "track=old", "reason=Old").await?;
+            let mut new = open(Some("default"), "track=new", "reason=New").await?;
+            let mut unaffected = open(Some("default"), "track=old", "reason=New").await?;
+            let mut by_name = open(Some("default"), "", "metadata.name=sibling").await?;
+            let mut by_namespace = open(Some("other"), "", "metadata.name=collision").await?;
+            if !replay {
+                // The sibling also matches the old watch. Check that the
+                // collision is delivered first at this external revision.
+                api.store.apply_external(vec![
+                    (sibling.clone(), Some(row("sibling", "sibling", "old", "Old")), since + 1),
+                    (alternate.clone(), None, since + 1),
+                ]);
+                api.store.apply_external(vec![
+                    (core.clone(), Some(row("collision", "survivor", "old", "New")), since + 2),
+                    (ObjectKey::new("", "events", "other", "collision"), Some(json!({
+                        "apiVersion":"v1", "kind":"Event",
+                        "metadata":{"name":"collision", "namespace":"other", "uid":"other"}
+                    })), since + 2),
+                ]);
+            }
+            for watch in [&mut old, &mut new] {
+                let event = next(watch).await?;
+                assert_eq!(event["type"], "ERROR");
+                assert_eq!(event["object"]["code"], 410);
+                assert_eq!(event["object"]["reason"], "Expired");
+            }
+            for (watch, uid) in [
+                (&mut unaffected, "survivor"), (&mut by_name, "sibling"), (&mut by_namespace, "other"),
+            ] {
+                let event = next(watch).await?;
+                assert_eq!(event["type"], "ADDED");
+                assert_eq!(event["object"]["metadata"]["uid"], uid);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn event_external_collision_invalidates_before_a_sibling_at_the_same_revision() -> anyhow::Result<()> {
+        let store = Store::open(None)?;
+        let core = ObjectKey::new("", "events", "default", "collision");
+        let alternate = event_peer(&core).unwrap();
+        let sibling = ObjectKey::new("", "events", "default", "alphabetically-first");
+        let row = |name, uid| json!({
+            "apiVersion":"v1", "kind":"Event",
+            "metadata":{"name":name, "namespace":"default", "uid":uid}
+        });
+        store.apply_external(vec![
+            (core.clone(), Some(row("collision", "survivor")), 1),
+            (alternate.clone(), Some(events::convert(&alternate.group, row("collision", "removed"))), 2),
+        ]);
+        store.apply_external(vec![
+            (sibling, Some(row("alphabetically-first", "sibling")), 3),
+            (alternate.clone(), None, 3),
+        ]);
+        let sub = store.subscribe_for(Some(2), |key| key.group == alternate.group && key.resource == events::WATCH_RESOURCE).unwrap();
+        assert_eq!(sub.backlog.len(), 2);
+        assert_eq!(sub.backlog[0].event, super::super::store::EventType::Invalidated);
+        assert_eq!(sub.backlog[1].event, super::super::store::EventType::Added);
+        Ok(())
+    }
+
+    #[test]
+    fn event_external_collision_delete_does_not_expose_a_removed_peer() -> anyhow::Result<()> {
+        let store = Store::open(None)?;
+        let core = ObjectKey::new("", "events", "default", "collision");
+        let alternate = event_peer(&core).unwrap();
+        let row = |group, uid| events::convert(group, json!({
+            "apiVersion":"v1", "kind":"Event",
+            "metadata":{"name":"collision", "namespace":"default", "uid":uid}
+        }));
+        store.apply_external(vec![
+            (core.clone(), Some(row("", "core")), 1),
+            (alternate.clone(), Some(row(&alternate.group, "alternate")), 2),
+        ]);
+        store.apply_external(vec![(core, None, 3), (alternate, None, 3)]);
+        for (group, uid) in [("", "core"), ("events.k8s.io", "alternate")] {
+            let key = events::watch_key(group, "default", "collision");
+            let sub = store.subscribe_for(Some(2), |candidate| candidate == &key).unwrap();
+            assert_eq!(sub.backlog.len(), 1);
+            assert_eq!(sub.backlog[0].event.as_str(), "DELETED");
+            assert_eq!(sub.backlog[0].object["metadata"]["uid"], uid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn watch_resume_stays_behind_an_open_same_revision() {
+        let mut seen = 4;
+        let mut closed = 4;
+        note_watch_revision(&mut seen, &mut closed, 5);
+        note_watch_revision(&mut seen, &mut closed, 5);
+        assert_eq!((seen, closed), (5, 4));
+        assert!(5 > closed, "catch-up from the closed revision still includes both events");
+        note_watch_revision(&mut seen, &mut closed, 6);
+        assert_eq!((seen, closed), (6, 5));
+        close_watch_revision(&mut seen, &mut closed, 6);
+        assert_eq!((seen, closed), (6, 6));
+    }
+
+    #[test]
+    fn watch_replay_skips_events_already_sent_at_the_open_revision() {
+        let first = ObjectKey::new("", "configmaps", "default", "first");
+        let second = ObjectKey::new("", "configmaps", "default", "second");
+        let mut open = 4u64;
+        let mut delivered = HashSet::new();
+        assert!(!watch_already_delivered(open, &delivered, 5, &first, super::super::store::EventType::Deleted));
+        note_watch_delivery(&mut open, &mut delivered, 5, &first, super::super::store::EventType::Deleted);
+        assert!(watch_already_delivered(open, &delivered, 5, &first, super::super::store::EventType::Deleted));
+        assert!(
+            !watch_already_delivered(open, &delivered, 5, &second, super::super::store::EventType::Deleted),
+            "a sibling at the open revision is still delivered"
+        );
+        note_watch_delivery(&mut open, &mut delivered, 6, &second, super::super::store::EventType::Deleted);
+        assert!(
+            !watch_already_delivered(open, &delivered, 6, &first, super::super::store::EventType::Deleted),
+            "the next revision starts a new delivery set"
+        );
+        assert_eq!(
+            monotonic_bookmark(4, 5, 0),
+            None,
+            "a bookmark stays behind an event already sent"
+        );
+        assert_eq!(monotonic_bookmark(5, 5, 0), Some(5));
+        assert_eq!(monotonic_bookmark(5, 5, 5), Some(5));
+        assert_eq!(monotonic_bookmark(4, 5, 5), None);
+    }
+
+    #[tokio::test]
+    async fn watch_delivers_every_same_revision_delete() -> anyhow::Result<()> {
+        use http_body_util::BodyExt;
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let first = ObjectKey::new("", "configmaps", "default", "first");
+        let second = ObjectKey::new("", "configmaps", "default", "second");
+        let base = api.store.current_rv();
+        let cm = |name: &str| json!({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": name, "namespace": "default", "uid": name}
+        });
+        api.store.apply_external(vec![
+            (first.clone(), Some(cm("first")), base + 1),
+            (second.clone(), Some(cm("second")), base + 2),
+        ]);
+        let req = Req::for_test(Method::GET, &format!("watch=true&resourceVersion={}", base + 2), "", b"");
+        let rt = api.resource("", "configmaps").unwrap();
+        let mut resp = api.watch(&rt, Some("default"), &req, None).await?;
+        let delete_rv = base + 3;
+        api.store.apply_external(vec![(first, None, delete_rv), (second, None, delete_rv)]);
+        for name in ["first", "second"] {
+            let frame = tokio::time::timeout(Duration::from_secs(2), resp.body_mut().frame())
+                .await
+                .context("timed out waiting for a same-revision DELETED watch event")?
+                .context("watch stream ended")??;
+            let event: Value = serde_json::from_slice(&frame.into_data().unwrap())?;
+            assert_eq!(event["type"], "DELETED");
+            assert_eq!(event.pointer("/object/metadata/name"), Some(&json!(name)));
+            assert_eq!(event.pointer("/object/metadata/resourceVersion"), Some(&json!(delete_rv.to_string())));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_event_label_update_does_not_restore_removed_finalizers() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = || ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false);
+        let core = ObjectKey::new("", "events", "default", "held");
+        let alternate = ObjectKey::new("events.k8s.io", "events", "default", "held");
+        {
+            let api = open()?;
+            api.create_object("", "events", Some("default"), json!({"metadata":{
+                "name": "held", "finalizers": ["example.dev/hold", "example.dev/keep"]
+            }}))?;
+            let mut drop_hold = api.store.get(&core).unwrap();
+            drop_hold["metadata"]["finalizers"] = json!(["example.dev/keep"]);
+            api.store.make_wal_appender_read_only_at(api.store.current_rv() + 2);
+            assert_eq!(api.update_object("", "events", drop_hold).unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
+        }
+        let api = Arc::new(open()?);
+        assert_eq!(api.store.get(&core).unwrap()["metadata"]["finalizers"], json!(["example.dev/keep"]));
+        assert_eq!(
+            api.store.get(&alternate).unwrap()["metadata"]["finalizers"],
+            json!(["example.dev/hold", "example.dev/keep"])
+        );
+        let rt = api.resource("events.k8s.io", "events").unwrap();
+        let req = Req::for_test(Method::PATCH, "", "application/json-patch+json", br#"[{"op":"add","path":"/metadata/labels","value":{"side":"stale"}}]"#);
+        assert_eq!(api.patch(&rt, Some("default"), "held", None, &req).await?.status(), StatusCode::OK);
+        for key in [&core, &alternate] {
+            let current = api.store.get(key).unwrap();
+            assert_eq!(current["metadata"]["finalizers"], json!(["example.dev/keep"]), "{current}");
+            assert_eq!(current["metadata"]["labels"]["side"], "stale");
+        }
+
+        let mut newer = api.store.get(&core).unwrap();
+        newer["metadata"]["finalizers"] = json!(["example.dev/keep", "example.dev/added"]);
+        let core_rv = resource_version(&newer);
+        api.store.update(core.clone(), newer, core_rv).unwrap();
+        let mut request = api.store.get(&alternate).unwrap();
+        request["metadata"]["finalizers"] = json!(["example.dev/extra"]);
+        api.update_object("events.k8s.io", "events", request)?;
+        for key in [&core, &alternate] {
+            let fins = api.store.get(key).unwrap()["metadata"]["finalizers"].as_array().unwrap().clone();
+            assert!(fins.contains(&json!("example.dev/extra")), "{fins:?}");
+            assert!(fins.contains(&json!("example.dev/added")), "{fins:?}");
+            assert!(!fins.iter().any(|item| item == "example.dev/keep" || item == "example.dev/hold"), "{fins:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_event_delete_does_not_drop_a_newer_peer_finalizer() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "held");
+        let mirror = ObjectKey::new("events.k8s.io", "events", "default", "held");
+        api.create_object("", "events", Some("default"), json!({"metadata":{"name":"held"}}))?;
+        let event = api.store.get(&core).unwrap();
+        let fence = api.event_delete_fence(&core, &event).unwrap().unwrap();
+        let EventDeleteAction::DeleteAt(observed) = fence.action else {
+            panic!("mirror should be deleted at its observed revision");
+        };
+        assert_eq!(observed, resource_version(&api.store.get(&mirror).unwrap()).unwrap());
+        let mut held = api.store.get(&mirror).unwrap();
+        held["metadata"]["finalizers"] = json!(["example.dev/hold"]);
+        api.store.update(mirror.clone(), held, Some(observed)).unwrap();
+        assert_eq!(api.finish_event_delete_fenced(&core, event, &fence).unwrap_err(), StoreError::Conflict);
+        assert_eq!(api.store.get(&mirror).unwrap()["metadata"]["finalizers"], json!(["example.dev/hold"]));
+        assert!(api.store.get(&core).is_some());
+
+        api.delete_named("", "events", "default", "held")?;
+        for key in [&core, &mirror] {
+            let current = api.store.get(key).unwrap();
+            assert!(super::super::controllers::util::is_deleting(&current), "{current}");
+            assert_eq!(current["metadata"]["finalizers"], json!(["example.dev/hold"]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_event_observation_rejects_a_finalizer_added_before_commit() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "held");
+        let mirror = ObjectKey::new("events.k8s.io", "events", "default", "held");
+        let rt = api.resource("", "events").unwrap();
+        api.create_object(
+            "",
+            "events",
+            Some("default"),
+            json!({"metadata":{"name":"held","finalizers":["example.dev/hold"]}}),
+        )?;
+        let old = api.store.get(&core).unwrap();
+        let prepared = api.prepare_update(&rt, &old, old.clone(), None, "held")?;
+        let observed = prepared.peer.as_ref().unwrap().revision.unwrap();
+        let mut added = api.store.get(&mirror).unwrap();
+        added["metadata"]["finalizers"] = json!(["example.dev/hold", "example.dev/late"]);
+        api.store
+            .update(mirror.clone(), added, Some(observed))
+            .unwrap();
+        let mut stale = api.store.get(&core).unwrap();
+        stale["metadata"]["labels"] = json!({"side": "stale"});
+        let stale_view = EventPeerView {
+            key: mirror.clone(),
+            revision: Some(observed),
+            same: None,
+            peer_authoritative: false,
+        };
+        let error = api.commit_update(
+            &rt,
+            core.clone(),
+            stale,
+            resource_version(&api.store.get(&core).unwrap()),
+            Some(&stale_view),
+        );
+        assert_eq!(error.unwrap_err(), StoreError::Conflict);
+        assert_eq!(
+            api.store.get(&mirror).unwrap()["metadata"]["finalizers"],
+            json!(["example.dev/hold", "example.dev/late"])
+        );
+        assert!(
+            api.store
+                .get(&core)
+                .unwrap()
+                .pointer("/metadata/labels")
+                .is_none()
+        );
+
+        let event = api.store.get(&core).unwrap();
+        let fence = api
+            .fence_from_view(
+                &EventPeerView {
+                    key: mirror.clone(),
+                    revision: Some(observed),
+                    same: None,
+                    peer_authoritative: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            api.delete_event_fenced(
+                &core,
+                event,
+                resource_version(&api.store.get(&core).unwrap()),
+                &fence
+            )
+            .unwrap_err(),
+            StoreError::Conflict
+        );
+        assert!(
+            api.store
+                .get(&core)
+                .unwrap()
+                .pointer("/metadata/deletionTimestamp")
+                .is_none()
+        );
+        assert_eq!(
+            api.store.get(&mirror).unwrap()["metadata"]["finalizers"],
+            json!(["example.dev/hold", "example.dev/late"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn revisionless_same_uid_peer_does_not_delete_one_copy() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key_json = |group: &str| {
+            serde_json::to_string(&ObjectKey::new(group, "events", "default", "legacy")).unwrap()
+        };
+        let obj = r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"legacy","namespace":"default","uid":"same"}}"#;
+        let mut wal = String::new();
+        for group in ["", "events.k8s.io"] {
+            wal.push_str(&format!(
+                "{{\"rv\":1,\"key\":{},\"obj\":{obj}}}\n",
+                key_json(group)
+            ));
+        }
+        std::fs::write(dir.path().join("objects.wal"), wal)?;
+        let api = ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "legacy");
+        let mirror = ObjectKey::new("events.k8s.io", "events", "default", "legacy");
+        assert!(resource_version(&api.store.get(&mirror).unwrap()).is_none());
+        assert_eq!(
+            api.delete_named("", "events", "default", "legacy")
+                .unwrap_err()
+                .code,
+            StatusCode::CONFLICT
+        );
+        assert!(api.store.get(&core).is_some());
+        assert!(api.store.get(&mirror).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn event_finalizer_removal_does_not_resurrect_from_lagging_mirror() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = || ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false);
+        let core = ObjectKey::new("", "events", "default", "multi-fin");
+        let alternate = ObjectKey::new("events.k8s.io", "events", "default", "multi-fin");
+        {
+            let api = open()?;
+            api.create_object("", "events", Some("default"), json!({
+                "metadata": {"name": "multi-fin", "finalizers": ["example.dev/first", "example.dev/second"]}
+            }))?;
+            api.delete_named("", "events", "default", "multi-fin")?;
+            let mut drop_first = api.store.get(&core).unwrap();
+            drop_first["metadata"]["finalizers"] = json!(["example.dev/second"]);
+            api.store.make_wal_appender_read_only_at(api.store.current_rv() + 2);
+            let error = api.update_object("", "events", drop_first).unwrap_err();
+            assert_eq!(error.code, StatusCode::GATEWAY_TIMEOUT);
+        }
+        let api = open()?;
+        assert_eq!(api.store.get(&core).unwrap()["metadata"]["finalizers"], json!(["example.dev/second"]));
+        assert_eq!(
+            api.store.get(&alternate).unwrap()["metadata"]["finalizers"],
+            json!(["example.dev/first", "example.dev/second"])
+        );
+        let mut drop_second = api.store.get(&core).unwrap();
+        drop_second["metadata"]["finalizers"] = json!([]);
+        api.update_object("", "events", drop_second)?;
+        assert!(api.store.get(&core).is_none() && api.store.get(&alternate).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_delete_on_lagging_copy_honors_peer_finalizers_and_pending_delete() -> anyhow::Result<()> {
+        // 1. A plain DELETE on a lagging copy must honor an un-mirrored peer finalizer.
+        let dir = tempfile::tempdir()?;
+        let open = || ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false);
+        let core = ObjectKey::new("", "events", "default", "held");
+        let alternate = ObjectKey::new("events.k8s.io", "events", "default", "held");
+        {
+            let api = open()?;
+            api.create_object("", "events", Some("default"), json!({"metadata":{"name":"held"}}))?;
+            let mut add_fin = api.store.get(&core).unwrap();
+            add_fin["metadata"]["finalizers"] = json!(["example.dev/hold"]);
+            api.store.make_wal_appender_read_only_at(api.store.current_rv() + 2);
+            assert_eq!(api.update_object("", "events", add_fin).unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
+        }
+        let api = open()?;
+        assert!(!has_finalizers(&api.store.get(&alternate).unwrap()));
+        api.delete_named("events.k8s.io", "events", "default", "held")?;
+        for key in [&core, &alternate] {
+            let current = api.store.get(key).unwrap();
+            assert!(super::super::controllers::util::is_deleting(&current));
+            assert_eq!(current["metadata"]["finalizers"], json!(["example.dev/hold"]));
+        }
+
+        // 2. A Foreground DELETE cannot revive a pending-delete Event on either group.
+        let dir2 = tempfile::tempdir()?;
+        let open2 = || ApiState::open(Some(dir2.path()), "127.0.0.1:0".into(), false);
+        let core2 = ObjectKey::new("", "events", "default", "dying");
+        let alt2 = ObjectKey::new("events.k8s.io", "events", "default", "dying");
+        {
+            let api = open2()?;
+            api.create_object("", "events", Some("default"), json!({"metadata":{"name":"dying"}}))?;
+            api.store.make_wal_appender_read_only_at(api.store.current_rv() + 2);
+            assert_eq!(api.delete_named("", "events", "default", "dying").unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
+        }
+        let api = Arc::new(open2()?);
+        assert!(event_delete_pending(&api.store.get(&core2).unwrap()));
+        let req = Req::for_test(Method::DELETE, "propagationPolicy=Foreground", "application/json", b"");
+        let alt_rt = api.resource("events.k8s.io", "events").unwrap();
+        assert_eq!(
+            api.delete(&alt_rt, Some("default"), "dying", &req).await?.status(),
+            StatusCode::OK
+        );
+        assert!(api.store.get(&core2).is_none() && api.store.get(&alt2).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn event_creates_reserve_the_name_across_api_groups() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "event");
+        let alternate = ObjectKey::new("events.k8s.io", "events", "default", "event");
+        let legacy = api.store.create(alternate.clone(), json!({"metadata":{"name":"event","uid":"old"}})).unwrap();
+        let event = json!({"metadata":{"name":"event"}});
+        assert!(api.create_object("", "events", Some("default"), event.clone()).unwrap_err().is_already_exists());
+        assert!(api.store.get(&core).is_none());
+        assert_eq!(api.store.get(&alternate), Some(legacy));
+        api.store.delete(&alternate, None).unwrap();
+
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            EVENT_GROUPS.map(|group| {
+                let event = &event;
+                let api = &api;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    api.create_object(group, "events", Some("default"), event.clone())
+                })
+            }).map(|attempt| attempt.join().unwrap())
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(results.iter().filter_map(|result| result.as_ref().err()).all(ApiError::is_already_exists));
+        assert!(same_event_identity(&api.store.get(&core).unwrap(), &api.store.get(&alternate).unwrap()));
+        Ok(())
+    }
+
+    #[test]
+    fn events_v1_create_returns_v1_representation_and_mirrors_core() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let created = api.create_object(
+            "events.k8s.io",
+            "events",
+            Some("default"),
+            json!({"metadata":{"name":"v1-event"}}),
+        )?;
+        assert_eq!(created["apiVersion"], "events.k8s.io/v1");
+        let core = api.store.get(&ObjectKey::new("", "events", "default", "v1-event")).unwrap();
+        let mirror = api.store.get(&ObjectKey::new("events.k8s.io", "events", "default", "v1-event")).unwrap();
+        assert_eq!(core["apiVersion"], "v1");
+        assert_eq!(mirror["apiVersion"], "events.k8s.io/v1");
+        assert!(same_event_identity(&core, &mirror));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_patch_does_not_retry_after_a_mirror_conflict() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let rt = api.resource("", "events").unwrap();
+        api.create_object("", "events", Some("default"), json!({"metadata":{
+            "name":"event", "finalizers":["example.dev/first", "example.dev/second"]
+        }}))?;
+        let mirror = ObjectKey::new("events.k8s.io", "events", "default", "event");
+        let mut divergent = api.store.get(&mirror).unwrap();
+        divergent["metadata"]["uid"] = json!("older-event");
+        api.store.update(mirror, divergent, None).unwrap();
+        let req = Req::for_test(Method::PATCH, "", "application/json-patch+json", br#"[{"op":"remove","path":"/metadata/finalizers/0"}]"#);
+        let error = api.patch(&rt, Some("default"), "event", None, &req).await.unwrap_err();
+        assert_eq!(error.code, StatusCode::GATEWAY_TIMEOUT);
+        assert!(error.message.contains("the Event write committed"));
+        let stored = api.get_object("", "events", "default", "event").unwrap();
+        assert_eq!(stored["metadata"]["finalizers"], json!(["example.dev/second"]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wal_append_failure_rejects_collection_deletes_and_readiness() -> anyhow::Result<()> {
+        use hyper::client::conn::http1::{SendRequest, handshake};
+        use tokio::net::TcpStream;
+
+        async fn request(
+            client: &mut SendRequest<Full<Bytes>>,
+            method: Method,
+            path: &str,
+        ) -> anyhow::Result<(StatusCode, Value)> {
+            let response = client
+                .send_request(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(hyper::header::HOST, "localhost")
+                        .body(Full::default())?,
+                )
+                .await?;
+            let status = response.status();
+            let body = response.into_body().collect().await?.to_bytes();
+            Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+        }
+
+        let dir = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let api = Arc::new(ApiState::open(Some(dir.path()), addr.to_string(), false)?);
+        let secret = api.create_object("", "secrets", Some("default"), json!({
+            "metadata": { "name": "retained", "labels": { "test": "wal-failure" } },
+            "type": "Opaque"
+        }))?;
+        let rv = api.store.current_rv();
+        let server = tokio::spawn(serve_listener(api.clone(), listener));
+        let (mut client, connection) = handshake(TokioIo::new(TcpStream::connect(addr).await?)).await?;
+        let connection = tokio::spawn(connection);
+        assert_eq!(request(&mut client, Method::GET, "/readyz").await?.0, StatusCode::OK);
+
+        api.store.make_wal_appender_read_only();
+        let (status, body) = request(
+            &mut client,
+            Method::DELETE,
+            "/api/v1/namespaces/default/secrets?labelSelector=test%3Dwal-failure",
+        ).await?;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body["kind"], "Status");
+        assert_eq!(body["status"], "Failure");
+        assert_eq!(body["details"]["name"], "retained");
+        assert_eq!(api.store.current_rv(), rv);
+
+        assert_eq!(request(&mut client, Method::GET, "/readyz").await?.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(request(&mut client, Method::GET, "/livez").await?.0, StatusCode::OK);
+        let (status, integrations) = request(&mut client, Method::GET, "/litek8s/v1/integrations").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(integrations["storageReady"], false);
+        let (status, stored) = request(&mut client, Method::GET, "/api/v1/namespaces/default/secrets/retained").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stored["metadata"]["uid"], secret["metadata"]["uid"]);
+        assert_eq!(stored["metadata"]["resourceVersion"], secret["metadata"]["resourceVersion"]);
+        connection.abort();
+        server.abort();
+        Ok(())
     }
 
     #[test]
