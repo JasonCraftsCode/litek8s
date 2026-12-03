@@ -189,8 +189,11 @@ server. Keep the node's CSI journal through restarts.
    disabled, the built-in controller leaves new `local-path` claims pending.
    A claim that names a compatible local or hostPath PV can bind with
    CSI disabled. The controller repairs interrupted bindings and checks
-   the claim UID before a Pod can use the volume. Upgrade the API servers
-   before the agents so mount checks can read the current Node labels.
+   the claim UID before a Pod can use the volume. For clusters already
+   running CSI, upgrade the node agents before updating the API servers.
+   The current API checks the PVC and PV UIDs and the driver's volume handle
+   when the agent requests publication. Older agents cannot provide that
+   identity when they prepare a new CSI mount.
    A completed claim becomes `Lost` if its named PV is missing or no longer
    has this claim's reservation. Restoring the original claim UID to the
    intended PV lets reconciliation recover the binding.

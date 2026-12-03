@@ -231,7 +231,13 @@ impl<R: PodRuntime> Agent<R> {
                     let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
                     let read_only = volume.pointer("/persistentVolumeClaim/readOnly").and_then(Value::as_bool) == Some(true)
                         || pv_obj.pointer("/spec/csi/readOnly").and_then(Value::as_bool) == Some(true);
-                    let request = serde_json::json!({"pod": s(pod, "/metadata/name"), "uid": uid, "claim": claim});
+                    let request = serde_json::json!({
+                        "pod": s(pod, "/metadata/name"), "uid": uid,
+                        "claim": claim, "claimUid": util::uid(&pvc),
+                        "volumeUid": util::uid(&pv_obj),
+                        "driver": s(&pv_obj, "/spec/csi/driver"),
+                        "volumeHandle": s(&pv_obj, "/spec/csi/volumeHandle"),
+                    });
                     let inputs = self.lookup("csi-volume-context", ns, &request.to_string()).await?.ok_or("CSI volume is unavailable for this pod")?;
                     let path = csi.publish(pod, &pv_obj, &inputs, read_only).await.map_err(|e| e.to_string())?;
                     self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(), path: path.clone(), capacity: capacity.map(|c| c as u64) });

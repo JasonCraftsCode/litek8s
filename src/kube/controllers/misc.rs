@@ -310,30 +310,88 @@ pub(crate) fn reconcile_namespace(api: &ApiState, ns: &str) -> Result<Requeue, A
 
 pub(crate) const LOCAL_PROVISIONER: &str = "litek8s.dev/local-path";
 
-/// A finished binding, not a parent-format prebind.
+/// Claim identity captured after `claim_bound_to_volume` succeeded.
+///
+/// `namespace/name/uid`. A boolean `bound-by-controller` mark or a
+/// provisioner name is written with the claimRef reservation, before the
+/// claim update, and stays behind if that claimRef is later rewritten. Neither
+/// identifies the claim whose binding completed.
+pub(crate) const VERIFIED_CLAIM: &str = "storage.litek8s.dev/verified-claim";
+
+pub(crate) fn verified_claim(pv: &Value) -> Option<(&str, &str, &str)> {
+    let raw = s(pv, "/metadata/annotations/storage.litek8s.dev~1verified-claim");
+    let mut parts = raw.split('/');
+    let ns = parts.next()?;
+    let name = parts.next()?;
+    let uid = parts.next()?;
+    if ns.is_empty() || name.is_empty() || uid.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some((ns, name, uid))
+}
+
+/// A finished binding to a specific claim, not a parent-format prebind.
 ///
 /// The previous apiserver set phase Bound for every PV with a claimRef,
 /// including a UID prebind whose claim never existed. Phase Bound is not
-/// evidence. `pv.kubernetes.io/bound-by-controller` is written on the PV in
-/// the same update as claimRef, before the claim is updated. A parent
-/// provisioned volume has `pv.kubernetes.io/provisioned-by` instead, because
-/// that leader did not write the controller annotation. A static parent PV
-/// with neither annotation is left alone: it cannot be distinguished from
-/// the prebind, including when another PV with the same claimRef is eligible.
+/// evidence. The verified-claim annotation is written only once the claim
+/// itself is bound to this PV. A static parent PV with no such annotation is
+/// left alone, including when another PV shares the claimRef.
+///
+/// Mixed version: a PV written by an older leader has `bound-by-controller`
+/// or `provisioned-by` and no verified claim. While its original claim is
+/// still live and `claim_bound_to_volume` matches, reconcile stamps the
+/// identity. If that claim is already gone, this leader does not reclaim the
+/// PV from the old mark. A claimRef rewritten onto that mark cannot be told
+/// from the original binding, so deleting it would be the wrong volume.
 pub(crate) fn finished_volume_binding(pv: &Value) -> bool {
-    s(pv, "/metadata/annotations/pv.kubernetes.io~1bound-by-controller") == "yes"
-        || !s(pv, "/metadata/annotations/pv.kubernetes.io~1provisioned-by").is_empty()
+    verified_claim(pv).is_some()
 }
 
-/// A scheduled Pod still references this claim. An assignment annotation
-/// limits that to the claim UID recorded with `nodeName`. A Pod assigned by
-/// an older leader has no annotation; its scheduled reference holds every
-/// reclaim of that claim name until the Pod object is gone.
+/// Record the live claim on the PV after the binding is complete.
+pub(crate) fn record_verified_claim(api: &ApiState, pv: &Value, claim: &Value) -> Result<Value, ApiError> {
+    if pv.pointer("/spec/csi").is_some()
+        || !util::claim_bound_to_volume(claim, pv)
+        || s(pv, "/status/phase") != "Bound"
+    {
+        return Ok(pv.clone());
+    }
+    let (ns, name) = util::ns_name(claim);
+    let uid = util::uid(claim);
+    if uid.is_empty() {
+        return Ok(pv.clone());
+    }
+    util::ensure_annotation(
+        api,
+        "",
+        "persistentvolumes",
+        pv,
+        VERIFIED_CLAIM,
+        &format!("{ns}/{name}/{uid}"),
+    )
+}
+
+/// A scheduled Pod still references this claim.
+///
+/// A pair in the assignment annotation limits that claim name to the UID
+/// recorded with `nodeName`. A different UID is a later claim and does not
+/// hold this one. A claim the annotation does not mention still holds: CSI
+/// is disabled here, so there is no PVC finalizer, and stock protection
+/// counts the scheduled Pod's ordinary claim reference. That includes a
+/// claim mounted after a partial stamp and a Pod assigned by an older leader
+/// that wrote no annotation.
 fn scheduled_claim_holder(api: &ApiState, ns: &str, claim: &str, uid: &str) -> bool {
     api.store().list("", "pods", Some(ns)).0.iter().any(|pod| {
-        !s(pod, "/spec/nodeName").is_empty()
-            && super::csi::claims(pod).any(|name| name == claim)
-            && (super::csi::assignment_annotation(pod).is_empty() || super::csi::assignment_covers(pod, claim, uid))
+        if s(pod, "/spec/nodeName").is_empty() || !super::csi::claims(pod).any(|name| name == claim) {
+            return false;
+        }
+        match super::csi::assignment_pairs(pod)
+            .into_iter()
+            .find(|(name, _)| *name == claim)
+        {
+            Some((_, recorded)) => recorded == uid,
+            None => true,
+        }
     })
 }
 
@@ -343,13 +401,14 @@ fn scheduled_claim_holder(api: &ApiState, ns: &str, claim: &str, uid: &str) -> b
 /// one eligible volume must not sweep an Available sibling or a parent-format
 /// prebind that shares the claimRef.
 ///
-/// Piece 2's local controller owns `kubernetes.io/pvc-protection` for an
-/// ordinary local claim, including when CSI is disabled. This leader does not
-/// install that finalizer unless CSI is enabled, so the claim object can
-/// disappear while a scheduled Pod still uses it. Reclaim waits instead of
-/// deleting or releasing that Pod's volume. At integration, Piece 2 keeps the
-/// claim itself; this wait remains the guard for a leader that never
-/// installed the finalizer.
+/// Piece 2 owns local binding, protection, and reclaim on integration,
+/// including the mounted holder check. This fallback is only the CSI-disabled
+/// leader's guard: it does not install `kubernetes.io/pvc-protection`, so the
+/// claim object can disappear while a scheduled Pod still references it.
+/// Reclaim waits instead of deleting that Pod's volume. It deletes a PV only
+/// when the verified claim identity and the claimRef both name this claim.
+/// Running this delete beside Piece 2's holder checks would reclaim a volume
+/// Piece 2 still considers mounted; integration should keep Piece 2's path.
 pub(crate) fn reclaim_volumes(api: &ApiState, ns: &str, claim: &str, uid: &str) -> Result<Requeue, ApiError> {
     if uid.is_empty()
         || api
@@ -379,7 +438,14 @@ pub(crate) fn reclaim_volumes(api: &ApiState, ns: &str, claim: &str, uid: &str) 
             continue;
         }
         let phase = s(&pv, "/status/phase");
-        if !finished_volume_binding(&pv) || (phase != "Bound" && phase != "Released") {
+        let verified = verified_claim(&pv);
+        // The mark has to be this claim. A rewritten claimRef keeps a boolean
+        // or provisioner annotation from a reservation that never completed
+        // for the new UID; that PV stays.
+        if !finished_volume_binding(&pv)
+            || verified != Some((ns, claim, uid))
+            || (phase != "Bound" && phase != "Released")
+        {
             continue;
         }
         if scheduled_claim_holder(api, ns, claim, uid) {
@@ -961,7 +1027,10 @@ mod tests {
 
     fn pv(api: &ApiState, name: &str, claim: &str, uid: &str, policy: &str) {
         let pv = json!({"apiVersion": "v1", "kind": "PersistentVolume",
-            "metadata": {"name": name, "annotations": {"pv.kubernetes.io/bound-by-controller": "yes"}},
+            "metadata": {"name": name, "annotations": {
+                "pv.kubernetes.io/bound-by-controller": "yes",
+                "storage.litek8s.dev/verified-claim": format!("default/{claim}/{uid}"),
+            }},
             "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"], "hostPath": {"path": "/tmp/x"},
                 "persistentVolumeReclaimPolicy": policy, "claimRef": {"namespace": "default", "name": claim, "uid": uid}}});
         let created = api.create_object("", "persistentvolumes", None, pv).unwrap();

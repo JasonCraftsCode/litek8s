@@ -445,10 +445,12 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     }
     let mut bound = pod.clone();
     bound["spec"]["nodeName"] = json!(node);
-    // Same write as nodeName. A claim that began deletion since the earlier
-    // check is omitted, so it cannot be recovered as a pre-deletion assignment.
-    super::csi::stamp_volume_assignment(api, ns, &mut bound);
-    let bound = api.update_object("", "pods", bound)?;
+    let bound = match api.update_object("", "pods", bound) {
+        Err(error) if error.message.contains("being deleted") => {
+            return unschedulable(api, &pod, &error.message);
+        }
+        result => result?,
+    };
     util::record_event(api, &bound, "Normal", "Scheduled", &format!("Successfully assigned {ns}/{name} to {node}"), "default-scheduler");
     set_scheduled(api, bound, "True", "", "")?;
     Ok(Outcome::Done)
@@ -649,6 +651,12 @@ pub(crate) fn provision(api: &ApiState, pvc: &Value, node: &str) -> Result<(), A
         &bound,
         json!({"phase": "Bound", "accessModes": access_modes, "capacity": {"storage": storage}}),
     )?;
+    if let (Some(pv), Some(claim)) = (
+        api.get_object("", "persistentvolumes", "", &pv_name),
+        api.get_object("", "persistentvolumeclaims", &ns, &claim),
+    ) {
+        super::misc::record_verified_claim(api, &pv, &claim)?;
+    }
     Ok(())
 }
 

@@ -292,25 +292,21 @@ impl Manager {
             if csi::has_csi_source(&pv) {
                 continue;
             }
-            let claim_ns = util::s(&pv, "/spec/claimRef/namespace");
-            let claim_name = util::s(&pv, "/spec/claimRef/name");
-            let claim_uid = util::s(&pv, "/spec/claimRef/uid");
-            // Phase Bound is not enough. The previous apiserver defaulted
-            // every claimRef to Bound, including a UID prebind whose claim
-            // never existed. Only a provisioned volume or one this leader
-            // marked bound-by-controller is a finished binding. reclaim_volumes
-            // checks that again for every PV, so one eligible volume cannot
-            // sweep a sibling that shares the claim reference.
-            if misc::finished_volume_binding(&pv)
-                && util::s(&pv, "/status/phase") == "Bound"
-                && !claim_ns.is_empty()
-                && !claim_name.is_empty()
-                && !claim_uid.is_empty()
-                && !api
-                    .get_object("", "persistentvolumeclaims", claim_ns, claim_name)
-                    .is_some_and(|c| util::uid(&c) == claim_uid)
-            {
-                self.enqueue(Kind::VolumeClaim, claim_ns, &format!("{claim_name}|{claim_uid}"));
+            // Phase Bound and a boolean binding mark are not enough. Reclaim
+            // runs for the claim identity captured when the binding completed.
+            // A rewritten claimRef does not select that work, and a parent
+            // prebind with no captured identity is not enqueued.
+            if let Some((claim_ns, claim_name, claim_uid)) = misc::verified_claim(&pv) {
+                if util::s(&pv, "/status/phase") == "Bound"
+                    && util::s(&pv, "/spec/claimRef/namespace") == claim_ns
+                    && util::s(&pv, "/spec/claimRef/name") == claim_name
+                    && util::s(&pv, "/spec/claimRef/uid") == claim_uid
+                    && !api
+                        .get_object("", "persistentvolumeclaims", claim_ns, claim_name)
+                        .is_some_and(|c| util::uid(&c) == claim_uid)
+                {
+                    self.enqueue(Kind::VolumeClaim, claim_ns, &format!("{claim_name}|{claim_uid}"));
+                }
             }
         }
         if api.integrations().enable_csi {

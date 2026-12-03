@@ -2075,6 +2075,33 @@ async fn resource_request(
     }
 }
 
+fn finish_claim_update(rt: &ResourceType, old: &Value, claim: &mut Value, reserved: &str) -> Result<(), ApiError> {
+    if meta(claim).get("uid") != meta(old).get("uid") {
+        return Err(ApiError::from_store(StoreError::Conflict, rt, &name_of(old)));
+    }
+    super::controllers::csi::restore_claim_reservations(reserved, claim);
+    Ok(())
+}
+
+fn validate_csi_publication_identity(rt: &ResourceType, old: &Value, new: &Value) -> Result<(), ApiError> {
+    use super::controllers::csi;
+    let paths: &[&str] = match (rt.group.as_str(), rt.plural.as_str()) {
+        ("", "persistentvolumes") if [old, new].into_iter().any(csi::has_csi_source) => {
+            &["/metadata/uid", "/spec/csi/driver", "/spec/csi/volumeHandle"]
+        }
+        (csi::GROUP, "volumeattachments") => &["/metadata/uid", "/spec"],
+        _ => return Ok(()),
+    };
+    if paths.iter().any(|path| old.pointer(path) != new.pointer(path)) {
+        return Err(ApiError::invalid_fields(rt, &name_of(old), &["spec: CSI publication identity is immutable".into()]));
+    }
+    Ok(())
+}
+
+fn is_persistent_volume_claim(rt: &ResourceType) -> bool {
+    rt.group.is_empty() && rt.plural == "persistentvolumeclaims"
+}
+
 fn is_pods(rt: &ResourceType) -> bool {
     rt.group.is_empty() && rt.plural == "pods"
 }
@@ -2475,25 +2502,41 @@ impl ApiState {
 
     /// Reject assigning a Pod to a node while any referenced PVC is deleting.
     /// Existing holders that already have the same nodeName are unaffected.
-    fn check_pod_deleting_claims(&self, ns: &str, old: Option<&Value>, new: &Value) -> Result<(), ApiError> {
-        let new_node = new.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
-        if new_node.is_empty() {
+    fn finish_volume_assignment(
+        &self,
+        rt: &ResourceType,
+        ns: &str,
+        old: Option<&Value>,
+        pod: &mut Value,
+        sub: Option<&str>,
+        dry_run: bool,
+    ) -> Result<(), ApiError> {
+        if !is_pods(rt) {
             return Ok(());
         }
-        if old.is_some_and(|o| o.pointer("/spec/nodeName").and_then(Value::as_str) == Some(new_node)) {
-            return Ok(());
+        let metadata = meta(pod);
+        if metadata.get("annotations").is_some_and(|annotations| !annotations.is_object() && !annotations.is_null()) {
+            return Err(ApiError::bad_request("metadata.annotations must be an object"));
         }
-        for claim in super::controllers::csi::claims(new) {
-            if self
-                .get_object("", "persistentvolumeclaims", ns, claim)
-                .is_some_and(|pvc| super::controllers::util::is_deleting(&pvc))
-            {
-                return Err(ApiError::bad_request(format!(
-                    "persistentvolumeclaim \"{claim}\" is being deleted"
-                )));
+        use super::controllers::{csi, util};
+        if let Some(old) = old {
+            if util::uid(old) != util::uid(pod) {
+                return Err(ApiError::from_store(StoreError::Conflict, rt, &name_of(old)));
+            }
+            if sub == Some("status") {
+                pod["spec"] = old["spec"].clone();
+            }
+            let earlier = util::s(old, "/spec/nodeName");
+            let current = util::s(pod, "/spec/nodeName");
+            if (sub.is_some() || !earlier.is_empty()) && current != earlier {
+                return Err(ApiError::invalid_fields(rt, &name_of(old), &["spec.nodeName: field is immutable".into()]));
+            }
+            if earlier == current {
+                csi::preserve_assignment(old, pod);
+                return Ok(());
             }
         }
-        Ok(())
+        csi::prepare_volume_assignment(self, ns, pod, !dry_run)
     }
 
     /// `pods/binding`: what an external scheduler posts.
@@ -2512,8 +2555,6 @@ impl ApiState {
             return Err(ApiError::new(StatusCode::CONFLICT, "Conflict", format!("pod {name} is already assigned to a node")));
         }
         pod["spec"]["nodeName"] = json!(node);
-        self.check_pod_deleting_claims(ns, None, &pod)?;
-        super::controllers::csi::stamp_volume_assignment(self, ns, &mut pod);
         self.update_object("", "pods", pod)?;
         Ok(json_response(StatusCode::CREATED, &json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success", "code": 201})))
     }
@@ -2606,7 +2647,6 @@ impl ApiState {
         let mut obj = admission::admit(self, &attrs, obj).await?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         if is_pods(rt) {
-            self.check_pod_deleting_claims(ns.unwrap_or_default(), None, &obj)?;
             // Mutating webhooks may add containers: default them too.
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
@@ -2615,6 +2655,12 @@ impl ApiState {
             }
         }
         self.track_fields(rt, None, &mut obj, incoming, req, None);
+        if is_persistent_volume_claim(rt) {
+            super::controllers::csi::restore_claim_reservations("", &mut obj);
+        }
+        let keys = super::controllers::csi::publication_keys(&rt.group, &rt.plural);
+        super::controllers::csi::restore_publication_annotations(keys, None, &mut obj);
+        self.finish_volume_assignment(rt, ns.unwrap_or_default(), None, &mut obj, None, req.dry_run())?;
         if req.dry_run() {
             return Ok(json_response(StatusCode::CREATED, &obj));
         }
@@ -2669,6 +2715,16 @@ impl ApiState {
             .filter(|s| !s.is_empty())
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
+        let publication_keys = super::controllers::csi::publication_keys(&rt.group, &rt.plural);
+        let expected = if is_pods(rt) || is_persistent_volume_claim(rt) || !publication_keys.is_empty() {
+            let observed = resource_version(&old);
+            if expected.is_some() && expected != observed {
+                return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+            }
+            observed
+        } else {
+            expected
+        };
         let incoming = obj.pointer("/metadata/managedFields").cloned();
         let new = self.prepare_update(rt, &old, obj, sub, name)?;
         let attrs = admission::Attributes {
@@ -2683,14 +2739,12 @@ impl ApiState {
         };
         let mut new = admission::admit(self, &attrs, new).await?;
         self.check_rbac_escalation(rt, ns, &new, req)?;
-        if is_pods(rt) && sub.is_none() {
-            self.check_pod_deleting_claims(ns.unwrap_or_default(), Some(&old), &new)?;
-            let old_node = old.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
-            let new_node = new.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
-            if old_node.is_empty() && !new_node.is_empty() {
-                super::controllers::csi::stamp_volume_assignment(self, ns.unwrap_or_default(), &mut new);
-            }
+        if is_persistent_volume_claim(rt) {
+            finish_claim_update(rt, &old, &mut new, super::controllers::csi::reservation_annotation(&old))?;
         }
+        validate_csi_publication_identity(rt, &old, &new)?;
+        super::controllers::csi::restore_publication_annotations(publication_keys, old.pointer("/metadata/annotations"), &mut new);
+        self.finish_volume_assignment(rt, ns.unwrap_or_default(), Some(&old), &mut new, sub, req.dry_run())?;
         self.track_fields(rt, Some(&old), &mut new, incoming, req, sub);
         if req.dry_run() {
             return Ok(json_response(StatusCode::OK, &new));
@@ -2749,10 +2803,13 @@ impl ApiState {
                     };
                     let mut obj = admission::admit(self, &attrs, obj).await?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
-                    if is_pods(rt) {
-                        self.check_pod_deleting_claims(ns.unwrap_or_default(), None, &obj)?;
-                    }
                     set_managed_fields(&mut obj, entries);
+                    if is_persistent_volume_claim(rt) {
+                        super::controllers::csi::restore_claim_reservations("", &mut obj);
+                    }
+                    let keys = super::controllers::csi::publication_keys(&rt.group, &rt.plural);
+                    super::controllers::csi::restore_publication_annotations(keys, None, &mut obj);
+                    self.finish_volume_assignment(rt, ns.unwrap_or_default(), None, &mut obj, None, req.dry_run())?;
                     if req.dry_run() {
                         return Ok(json_response(StatusCode::CREATED, &obj));
                     }
@@ -2812,14 +2869,13 @@ impl ApiState {
             };
             let mut new = admission::admit(self, &attrs, new).await?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
-            if is_pods(rt) && sub.is_none() {
-                self.check_pod_deleting_claims(ns.unwrap_or_default(), Some(&old), &new)?;
-                let old_node = old.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
-                let new_node = new.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
-                if old_node.is_empty() && !new_node.is_empty() {
-                    super::controllers::csi::stamp_volume_assignment(self, ns.unwrap_or_default(), &mut new);
-                }
+            if is_persistent_volume_claim(rt) {
+                finish_claim_update(rt, &old, &mut new, super::controllers::csi::reservation_annotation(&old))?;
             }
+            validate_csi_publication_identity(rt, &old, &new)?;
+            let keys = super::controllers::csi::publication_keys(&rt.group, &rt.plural);
+            super::controllers::csi::restore_publication_annotations(keys, old.pointer("/metadata/annotations"), &mut new);
+            self.finish_volume_assignment(rt, ns.unwrap_or_default(), Some(&old), &mut new, sub, req.dry_run())?;
             match applied {
                 Some(entries) => set_managed_fields(&mut new, entries),
                 None => self.track_fields(rt, Some(&old), &mut new, incoming, req, sub),
@@ -5021,16 +5077,18 @@ impl ApiState {
         let generated = name_of(&obj).is_empty();
         self.prepare_create(&rt, ns, &mut obj, true)?;
         let name = name_of(&obj);
+        let publication_keys = super::controllers::csi::publication_keys(&rt.group, &rt.plural);
+        let publication_annotations = if publication_keys.is_empty() { None } else { obj.pointer("/metadata/annotations").cloned() };
         let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
+        super::controllers::csi::restore_publication_annotations(publication_keys, publication_annotations.as_ref(), &mut obj);
         if is_pods(&rt) {
-            self.check_pod_deleting_claims(ns.unwrap_or_default(), None, &obj)?;
-            super::controllers::csi::stamp_volume_assignment(self, ns.unwrap_or_default(), &mut obj);
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
                     defaults::containers(list);
                 }
             }
         }
+        self.finish_volume_assignment(&rt, ns.unwrap_or_default(), None, &mut obj, None, false)?;
         self.track_fields_as(&rt, None, &mut obj, None, CONTROLLER_MANAGER, None);
         for _ in 0..5 {
             let name = name_of(&obj);
@@ -5072,7 +5130,17 @@ impl ApiState {
         let old = if super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
         let expected = resource_version(&obj);
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
+        let reservations = is_persistent_volume_claim(&rt)
+            .then(|| super::controllers::csi::reservation_annotation(&new).to_owned());
+        let publication_keys = super::controllers::csi::publication_keys(&rt.group, &rt.plural);
+        let publication_annotations = if publication_keys.is_empty() { None } else { new.pointer("/metadata/annotations").cloned() };
         let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;
+        validate_csi_publication_identity(&rt, &old, &new)?;
+        super::controllers::csi::restore_publication_annotations(publication_keys, publication_annotations.as_ref(), &mut new);
+        if let Some(reservations) = reservations {
+            finish_claim_update(&rt, &old, &mut new, &reservations)?;
+        }
+        self.finish_volume_assignment(&rt, ns.as_deref().unwrap_or_default(), Some(&old), &mut new, sub, false)?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
         self.commit_update(&rt, key, new, expected)
             .map_err(|e| ApiError::from_store(e, &rt, &name))
@@ -5372,6 +5440,37 @@ mod tests {
         let gone = api.delete_namespace(&key, marked, None).expect("delete the current namespace");
         assert_eq!(gone["status"]["phase"], "Terminating");
         assert!(api.get_object("", "configmaps", "work", "inside").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn preassigned_pod_writes_a_claim_reservation_and_preserves_its_assignment() -> anyhow::Result<()> {
+        use super::super::controllers::{csi, util};
+
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.integrations.enable_csi = true;
+        api.create_object("storage.k8s.io", "storageclasses", None, json!({
+            "metadata": {"name": "external"}, "provisioner": "test.csi",
+        }))?;
+        let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata": {"name": "data"},
+            "spec": {"storageClassName": "external", "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}}},
+        }))?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "consumer", "annotations": {csi::VOLUME_ASSIGNMENT: "wrong=fake"}},
+            "spec": {"nodeName": "worker", "containers": [{"name": "app", "image": "busybox"}],
+                "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]},
+        }))?;
+        assert_eq!(csi::assignment_annotation(&pod), format!("data={}", util::uid(&claim)));
+        let protected = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+        assert!(csi::claim_protected(&protected));
+        assert!(resource_version(&protected) < resource_version(&pod));
+
+        let mut update = pod.clone();
+        update["metadata"]["annotations"][csi::VOLUME_ASSIGNMENT] = json!("data=edited");
+        let updated = api.update_object("", "pods", update)?;
+        assert_eq!(csi::assignment_annotation(&updated), csi::assignment_annotation(&pod));
         Ok(())
     }
 
