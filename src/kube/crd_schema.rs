@@ -922,7 +922,19 @@ fn check_stored_rule(program: &cel::Program, vars: &BTreeMap<String, check::Var>
     Ok(())
 }
 
-fn run_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_root: bool, budget: &mut Budget, out: &mut Vec<String>) {
+#[derive(Clone, Copy)]
+struct RuleCorrelation<'a> {
+    old: Option<&'a Value>,
+    unchanged_ancestor: bool,
+}
+
+impl RuleCorrelation<'_> {
+    fn unchanged(self, value: &Value) -> bool {
+        self.old.map_or(self.unchanged_ancestor, |old| old == value)
+    }
+}
+
+fn run_rules(v: &Value, correlation: RuleCorrelation<'_>, s: &Value, path: &str, resource_root: bool, budget: &mut Budget, out: &mut Vec<String>) {
     let rules = rules_of(s);
     if rules.is_empty() || v.is_null() || budget.stopped {
         return;
@@ -935,7 +947,8 @@ fn run_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_roo
         return;
     }
     let self_val = typed(v, s, resource_root);
-    let old_val = old.filter(|v| !v.is_null()).map(|o| typed(o, s, resource_root));
+    let old_val = correlation.old.filter(|v| !v.is_null()).map(|o| typed(o, s, resource_root));
+    let unchanged = correlation.unchanged(v);
     for r in rules {
         let src = str_of(r, "rule");
         if src.trim().is_empty() {
@@ -959,7 +972,7 @@ fn run_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_roo
         if transition && old_val.is_none() && !optional_old {
             continue;
         }
-        let ratchet = !transition && old == Some(v);
+        let ratchet = !transition && unchanged;
         let mut env = cel::Env::default();
         env.vars.insert("self".into(), self_val.clone());
         let old_binding = match (&old_val, optional_old) {
@@ -1020,13 +1033,16 @@ fn run_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_roo
                         _ => {}
                     }
                 }
-                if !ratchet {
-                    out.push(match str_of(r, "reason") {
-                        "FieldValueForbidden" => format!("{target}: Forbidden: {msg}"),
-                        "FieldValueRequired" => format!("{target}: Required value: {msg}"),
-                        "FieldValueDuplicate" => format!("{target}: Duplicate value: {}", go_quote(ty)),
-                        _ => format!("{target}: Invalid value: {}: {msg}", go_quote(ty)),
-                    });
+                let error = match str_of(r, "reason") {
+                    "FieldValueForbidden" => format!("{target}: Forbidden: {msg}"),
+                    "FieldValueRequired" => format!("{target}: Required value: {msg}"),
+                    "FieldValueDuplicate" => format!("{target}: Duplicate value: {}", go_quote(ty)),
+                    _ => format!("{target}: Invalid value: {}: {msg}", go_quote(ty)),
+                };
+                if ratchet {
+                    super::server::add_warning(error);
+                } else {
+                    out.push(error);
                 }
             }
             Ok(other) => out.push(format!("{at}: Invalid value: {}: rule did not evaluate to a bool (got {}) evaluating rule: {rule_str}", go_quote(ty), other.type_name())),
@@ -1039,8 +1055,11 @@ fn run_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_roo
     }
 }
 
-fn walk_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_root: bool, budget: &mut Budget, out: &mut Vec<String>) {
-    run_rules(v, old, s, path, resource_root, budget, out);
+fn walk_rules(v: &Value, correlation: RuleCorrelation<'_>, s: &Value, path: &str, resource_root: bool, budget: &mut Budget, out: &mut Vec<String>) {
+    run_rules(v, correlation, s, path, resource_root, budget, out);
+    if budget.stopped {
+        return;
+    }
     match v {
         Value::Object(map) => {
             let props = s.get("properties").and_then(Value::as_object);
@@ -1050,16 +1069,27 @@ fn walk_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_ro
                     continue;
                 }
                 let Some(cs) = props.and_then(|ps| ps.get(k)).or(add) else { continue };
-                let child_old = old.and_then(|o| o.get(k));
+                let old = correlation.old.and_then(|o| o.get(k));
+                let child_correlation = RuleCorrelation { old, unchanged_ancestor: correlation.unchanged_ancestor };
                 let child_path = if props.and_then(|ps| ps.get(k)).is_some() { join(path, k) } else { format!("{path}[{k}]") };
-                walk_rules(child, child_old, cs, &child_path, flag(cs, "x-kubernetes-embedded-resource"), budget, out);
+                walk_rules(child, child_correlation, cs, &child_path, flag(cs, "x-kubernetes-embedded-resource"), budget, out);
+                if budget.stopped {
+                    break;
+                }
             }
         }
         Value::Array(items) => {
             if let Some(is) = s.get("items") {
-                let olds = correlate_items(items, old, s);
-                for (i, item) in items.iter().enumerate() {
-                    walk_rules(item, olds[i], is, &format!("{path}[{i}]"), flag(is, "x-kubernetes-embedded-resource"), budget, out);
+                let olds = correlate_items(items, correlation.old, s);
+                // Items of atomic and set lists have no oldSelf. A rule can
+                // still ratchet when the entire list is unchanged.
+                let unchanged_ancestor = olds.contains(&None) && correlation.unchanged(v);
+                for (i, (item, old)) in items.iter().zip(olds).enumerate() {
+                    let child_correlation = RuleCorrelation { old, unchanged_ancestor };
+                    walk_rules(item, child_correlation, is, &format!("{path}[{i}]"), flag(is, "x-kubernetes-embedded-resource"), budget, out);
+                    if budget.stopped {
+                        break;
+                    }
                 }
             }
         }
@@ -1092,7 +1122,8 @@ pub fn validate(obj: &Value, old: Option<&Value>, schema: &Value) -> Vec<String>
             errs.push("<nil>: Invalid value: \"null\": some validation rules were not checked because the object was invalid; correct the existing errors to complete validation".into());
         } else {
             let mut budget = Budget { remaining: RUNTIME_BUDGET, stopped: false };
-            walk_rules(obj, old, schema, "", true, &mut budget, &mut errs);
+            let correlation = RuleCorrelation { old, unchanged_ancestor: false };
+            walk_rules(obj, correlation, schema, "", true, &mut budget, &mut errs);
         }
     }
     errs
@@ -1322,11 +1353,11 @@ mod runtime_cost_tests {
         let schema = json!({"type": "string", "x-kubernetes-validations": [{"rule": "isSemver(self, true)"}]});
         let mut budget = Budget { remaining: RUNTIME_BUDGET, stopped: false };
         let mut errors = Vec::new();
-        run_rules(&value, None, &schema, "spec.value", false, &mut budget, &mut errors);
+        run_rules(&value, RuleCorrelation { old: None, unchanged_ancestor: false }, &schema, "spec.value", false, &mut budget, &mut errors);
         assert!(errors.is_empty(), "{errors:?}");
 
         let schema = json!({"type": "string", "x-kubernetes-validations": [{"rule": "true || unavailable"}]});
-        run_rules(&value, None, &schema, "spec.value", false, &mut budget, &mut errors);
+        run_rules(&value, RuleCorrelation { old: None, unchanged_ancestor: false }, &schema, "spec.value", false, &mut budget, &mut errors);
         assert!(errors.iter().any(|error| error.contains("rule compilation failed") && error.contains("unavailable")), "{errors:?}");
     }
 
@@ -1340,7 +1371,7 @@ mod runtime_cost_tests {
         for old in [None, Some(&value)] {
             let mut budget = Budget { remaining: 10, stopped: false };
             let mut errors = Vec::new();
-            run_rules(&value, old, &schema, "spec.value", false, &mut budget, &mut errors);
+            run_rules(&value, RuleCorrelation { old, unchanged_ancestor: false }, &schema, "spec.value", false, &mut budget, &mut errors);
             assert_eq!(errors.len(), 2, "{errors:?}");
             assert!(errors.iter().all(|error| error.contains("rule compilation failed")));
         }
@@ -1352,7 +1383,7 @@ mod runtime_cost_tests {
         for (remaining, exhausted) in [(4, false), (3, true)] {
             let mut budget = Budget { remaining, stopped: false };
             let mut errors = Vec::new();
-            run_rules(&value, Some(&value), &schema, "spec.value", false, &mut budget, &mut errors);
+            run_rules(&value, RuleCorrelation { old: Some(&value), unchanged_ancestor: false }, &schema, "spec.value", false, &mut budget, &mut errors);
             assert_eq!(budget.stopped, exhausted, "{errors:?}");
             assert_eq!(errors.len(), usize::from(exhausted), "{errors:?}");
             assert_eq!(budget.remaining, 0);
@@ -1367,10 +1398,51 @@ mod runtime_cost_tests {
         ]});
         let mut budget = Budget { remaining: 2, stopped: false };
         let mut errors = Vec::new();
-        run_rules(&json!(5), None, &schema, "spec.value", false, &mut budget, &mut errors);
+        run_rules(&json!(5), RuleCorrelation { old: None, unchanged_ancestor: false }, &schema, "spec.value", false, &mut budget, &mut errors);
         assert!(budget.stopped);
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("messageExpression evaluation failed due to running out of cost budget"), "{errors:?}");
+    }
+
+    #[test]
+    fn rules_under_atomic_lists_use_the_nearest_correlatable_ancestor() {
+        let schema = json!({"type": "object", "properties": {
+            "note": {"type": "string"},
+            "items": {"type": "array", "x-kubernetes-list-type": "atomic", "items": {
+                "type": "object", "properties": {
+                    "value": {"type": "integer", "x-kubernetes-validations": [{"rule": "self > 0"}]},
+                    "other": {"type": "string"}
+                }
+            }}
+        }});
+        let old = json!({"note": "old", "items": [{"value": 0, "other": "a"}]});
+        let mut new = old.clone();
+        new["note"] = json!("new");
+        assert!(validate(&new, Some(&old), &schema).is_empty());
+        assert_eq!(validate(&new, None, &schema).len(), 1);
+        new["items"][0]["other"] = json!("b");
+        let errors = validate(&new, Some(&old), &schema);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("items[0].value:"), "{errors:?}");
+    }
+
+    #[test]
+    fn ratcheted_message_budget_failure_still_stops_all_rules() {
+        let schema = json!({"type": "object", "properties": {
+            "items": {"type": "array", "items": {"type": "integer", "x-kubernetes-validations": [
+                {"rule": "false", "messageExpression": "string(self + 1)"},
+                {"rule": "false", "message": "same item"}
+            ]}},
+            "later": {"type": "integer", "x-kubernetes-validations": [{"rule": "false", "message": "later field"}]}
+        }});
+        let old = json!({"items": [5], "later": 1});
+        let new = json!({"items": [5], "later": 2});
+        let mut budget = Budget { remaining: 2, stopped: false };
+        let mut errors = Vec::new();
+        let correlation = RuleCorrelation { old: Some(&old), unchanged_ancestor: false };
+        walk_rules(&new, correlation, &schema, "", true, &mut budget, &mut errors);
+        assert!(budget.stopped);
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

@@ -2688,7 +2688,7 @@ impl ApiState {
         let key = key_for(rt, ns, name);
         let claim = is_dra_claim(rt);
         let explicit_rv = if claim {
-            requested_resource_version(&obj)?
+            None
         } else {
             meta(&obj)
                 .get("resourceVersion")
@@ -2697,18 +2697,14 @@ impl ApiState {
                 .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
                 .transpose()?
         };
-        let retry = claim && explicit_rv.is_none();
         let mut incoming = obj.pointer("/metadata/managedFields").cloned();
         for _ in 0..8 {
             let old = self.store.get(&key)
                 .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
             let stored_rv = resource_version(&old);
             let old = self.served_as(rt, vec![old]).await?.remove(0);
-            if claim && explicit_rv.is_some() && explicit_rv != stored_rv {
-                return Err(ApiError::from_store(StoreError::Conflict, rt, name));
-            }
             let expected = if claim { stored_rv } else { explicit_rv };
-            let target = if retry { obj.clone() } else { std::mem::take(&mut obj) };
+            let target = if claim { obj.clone() } else { std::mem::take(&mut obj) };
             let new = self.prepare_update(rt, &old, target, sub, name)?;
             let attrs = admission::Attributes {
                 rt,
@@ -2722,15 +2718,9 @@ impl ApiState {
             };
             let mut new = admission::admit(self, &attrs, new).await?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
-            let fields = if retry { incoming.clone() } else { incoming.take() };
+            let fields = if claim { incoming.clone() } else { incoming.take() };
             self.track_fields(rt, Some(&old), &mut new, fields, req, sub);
             if req.dry_run() {
-                if claim && self.store.resource_version_of(&key) != stored_rv {
-                    if retry {
-                        continue;
-                    }
-                    return Err(ApiError::from_store(StoreError::Conflict, rt, name));
-                }
                 return Ok(json_response(StatusCode::OK, &new));
             }
             let new = self.to_storage(rt, new).await?;
@@ -2739,7 +2729,8 @@ impl ApiState {
                     let stored = self.served_as(rt, vec![stored]).await?.remove(0);
                     return Ok(json_response(StatusCode::OK, &stored));
                 }
-                Err(StoreError::Conflict) if retry => continue,
+                // Rebuild the candidate and run admission against the new snapshot.
+                Err(StoreError::Conflict) if claim => continue,
                 Err(e) => return Err(ApiError::from_store(e, rt, name)),
             }
         }
@@ -2766,11 +2757,7 @@ impl ApiState {
         }
         let key = key_for(rt, ns, name);
         let claim = is_dra_claim(rt);
-        let explicit_rv = if claim {
-            requested_resource_version(&body)?
-        } else {
-            resource_version(&body)
-        };
+        let explicit_rv = if claim { None } else { resource_version(&body) };
 
         for _ in 0..8 {
             let Some(old) = self.store.get(&key) else {
@@ -2848,15 +2835,6 @@ impl ApiState {
                     ));
                 }
             }
-            if claim {
-                // JSON Patch can set the version in its operations rather than
-                // carrying it in a top-level metadata field.
-                let target_rv = requested_resource_version(&target)?;
-                if explicit_rv.or(target_rv).is_some_and(|rv| Some(rv) != stored_rv) {
-                    return Err(ApiError::from_store(StoreError::Conflict, rt, name));
-                }
-            }
-            let retry = explicit_rv.is_none();
             let incoming = target.pointer("/metadata/managedFields").cloned().filter(|m| Some(m) != old.pointer("/metadata/managedFields"));
             let mut new = self.prepare_update(rt, &old, target, sub, name)?;
             // DRA apply sends the managed fields calculated by apply
@@ -2883,12 +2861,6 @@ impl ApiState {
                 None => {}
             }
             if req.dry_run() {
-                if claim && self.store.resource_version_of(&key) != stored_rv {
-                    if retry {
-                        continue;
-                    }
-                    return Err(ApiError::from_store(StoreError::Conflict, rt, name));
-                }
                 return Ok(json_response(StatusCode::OK, &new));
             }
             let new = self.to_storage(rt, new).await?;
@@ -2899,7 +2871,7 @@ impl ApiState {
                     return Ok(json_response(StatusCode::OK, &stored));
                 }
                 // Lost a race with another writer: re-read and re-apply.
-                Err(StoreError::Conflict) if retry => continue,
+                Err(StoreError::Conflict) if explicit_rv.is_none() => continue,
                 Err(e) => return Err(ApiError::from_store(e, rt, name)),
             }
         }
@@ -3465,10 +3437,11 @@ impl ApiState {
             return Ok(());
         }
         let claim_status = is_dra_claim_status(a.rt, a.sub);
-        if is_dra_claim(a.rt) && let Some(old) = a.old {
+        let updating_claim = a.old.filter(|_| is_dra_claim(a.rt));
+        if let Some(old) = updating_claim {
             // Admission can supply a resourceVersion even on an unconditional
             // request. Check it against the same object used to prepare the write.
-            let requested = requested_resource_version(obj)?;
+            let requested = effective_claim_resource_version(obj)?;
             if requested.is_some() && requested != resource_version(old) {
                 return Err(ApiError::from_store(StoreError::Conflict, a.rt, a.name));
             }
@@ -3481,7 +3454,7 @@ impl ApiState {
                 copy_metadata_fields(old, metadata, DRA_STATUS_RESET_METADATA);
             }
         }
-        if !mutated && !claim_status {
+        if !mutated && updating_claim.is_none() {
             return Ok(());
         }
         let map = obj.as_object_mut().ok_or_else(|| ApiError::invalid(a.rt, a.name, "object must be an object"))?;
@@ -3520,6 +3493,9 @@ impl ApiState {
         if !new.is_object() {
             return Err(ApiError::bad_request("the request body must be a JSON object"));
         }
+        if is_dra_claim(rt) && new.pointer("/metadata/resourceVersion").is_some_and(|rv| !rv.is_null() && !rv.is_string()) {
+            return Err(ApiError::bad_request("invalid resourceVersion"));
+        }
         if !rt.custom {
             super::fields::drop_typed_nulls(&rt.group, &rt.plural, &mut new);
         }
@@ -3553,21 +3529,26 @@ impl ApiState {
         }
         if sub == Some("status") {
             let mut result = old.clone();
-            match new.get("status") {
-                Some(status) => result["status"] = status.clone(),
-                None => {
-                    if let Some(m) = result.as_object_mut() {
-                        m.remove("status");
-                    }
-                }
+            let result_fields = result.as_object_mut().unwrap();
+            if let Some(status) = new.as_object_mut().unwrap().remove("status") {
+                result_fields.insert("status".into(), status);
+            } else {
+                result_fields.remove("status");
             }
-            let metadata = result["metadata"].as_object_mut().expect("stored object metadata");
             if is_dra_claim(rt) {
-                // The status strategy resets these fields after mutating admission.
+                // Mutating admission sees the submitted spec and metadata.
+                // The status strategy restores the stored values afterwards.
+                if let Some(spec) = new.as_object_mut().unwrap().remove("spec") {
+                    result_fields.insert("spec".into(), spec);
+                } else {
+                    result_fields.remove("spec");
+                }
+                let metadata = result["metadata"].as_object_mut().expect("stored object metadata");
                 copy_metadata_fields(&new, metadata, DRA_STATUS_RESET_METADATA);
                 copy_metadata_fields(&new, metadata, &["resourceVersion"]);
                 return Ok(result);
             }
+            let metadata = result["metadata"].as_object_mut().expect("stored object metadata");
             for field in ["labels", "annotations"] {
                 match meta(&new).get(field).filter(|v| !v.is_null()) {
                     Some(v) => { metadata.insert(field.into(), v.clone()); }
@@ -3607,6 +3588,13 @@ impl ApiState {
             }
             m.remove("managedFields");
         }
+        if is_dra_claim(rt) {
+            // The typed claim carries an empty status when omitted. The
+            // strategy restores the stored status after mutating admission.
+            new.as_object_mut().unwrap().entry("status").or_insert_with(|| json!({}));
+            new["metadata"]["generation"] = json!(old_meta.get("generation").and_then(Value::as_i64).unwrap_or(1));
+            return Ok(new);
+        }
         if rt.has_status {
             match old.get("status") {
                 Some(status) => new["status"] = status.clone(),
@@ -3638,7 +3626,7 @@ impl ApiState {
                 .map_err(|error| ApiError::invalid(rt, url_name, error))?;
         }
         if rt.group == super::controllers::dra::GROUP
-            && matches!(rt.plural.as_str(), "resourceclaims" | "resourceclaimtemplates")
+            && rt.plural == "resourceclaimtemplates"
             && new.get("spec") != old.get("spec")
         {
             return Err(ApiError::invalid(rt, url_name, "spec is immutable"));
@@ -4051,6 +4039,7 @@ impl ApiState {
         if let Some(m) = live.as_mut().and_then(|l| l.get_mut("metadata")).and_then(Value::as_object_mut) {
             m.remove("managedFields");
         }
+        let submitted_spec = config.get("spec");
         let scoped_config = is_dra_claim(rt).then(|| {
             let mut config = config.clone();
             let field = if sub == Some("status") { "spec" } else { "status" };
@@ -4080,14 +4069,24 @@ impl ApiState {
                 }
             }
         }
-        result.map_err(|e| match e {
+        let (mut merged, entries) = result.map_err(|e| match e {
             super::managed::ApplyError::Invalid(msg) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid", msg),
             super::managed::ApplyError::Conflicts(c) => {
                 let mut err = ApiError::new(StatusCode::CONFLICT, "Conflict", c.message());
                 err.details = Some(json!({"causes": c.causes()}));
                 err
             }
-        })
+        })?;
+        // Include the merged spec in the /status admission candidate. The
+        // apply calculation above excludes spec from ownership and conflicts.
+        if is_dra_claim_status(rt, sub) && let Some(submitted) = submitted_spec {
+            let spec = super::managed::merge(live.as_ref().and_then(|obj| obj.get("spec")), Some(submitted), ty.field("spec"))
+                .map_err(|error| ApiError::invalid(rt, &name_of(&merged), error))?;
+            if let Some(spec) = spec {
+                merged["spec"] = spec;
+            }
+        }
+        Ok((merged, entries))
     }
 
     /// Custom resources: drop fields the schema does not declare, fill in
@@ -5337,15 +5336,21 @@ const CONTROLLER_MANAGER: &str = "kube-controller-manager";
 /// Who the server's own writes are, to admission (kube-controller-manager's user).
 const INTERNAL_USER: &str = "system:kube-controller-manager";
 
-fn requested_resource_version(obj: &Value) -> Result<Option<u64>, ApiError> {
-    match obj.pointer("/metadata/resourceVersion") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if value.is_empty() => Ok(None),
-        Some(Value::String(value)) => value.parse::<u64>()
-            .map(|rv| Some(rv).filter(|rv| *rv != 0))
-            .map_err(|_| ApiError::bad_request("invalid resourceVersion")),
-        Some(_) => Err(ApiError::bad_request("invalid resourceVersion")),
+fn effective_claim_resource_version(obj: &Value) -> Result<Option<u64>, ApiError> {
+    let invalid = || ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "Internal error occurred: invalid resourceVersion");
+    let version = match obj.pointer("/metadata/resourceVersion") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(version)) => version,
+        Some(_) => return Err(invalid()),
+    };
+    if version.is_empty() {
+        return Ok(None);
     }
+    if !version.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let rv: u64 = version.parse().map_err(|_| invalid())?;
+    Ok((rv != 0).then_some(rv))
 }
 
 /// Store managedFields on an object (none if empty).
