@@ -860,6 +860,11 @@ impl<R: PodRuntime> Agent<R> {
                 self.link.send_replace(Some(link.clone()));
             }
             Message::Peers { peers, relay } => {
+                // Peer pod CIDRs cover overlay sources. Peer endpoints are
+                // the addresses installed masquerade shows for a pod that
+                // dialed another node's NodePort.
+                self.proxy.recognize_pod_networks(peers.iter().map(|p| p.pod_cidr.as_str()));
+                self.proxy.recognize_node_addresses(peers.iter().flat_map(|p| std::iter::once(p.endpoint.as_str()).chain(p.endpoints.iter().map(String::as_str))));
                 if let Some(overlay) = self.overlay.clone() {
                     tokio::spawn(async move {
                         if let Err(e) = overlay.apply(&peers, relay).await {
@@ -1477,6 +1482,7 @@ pub async fn node_agent_with_integrations(
     eprintln!("node-agent: running pods with {}", node.pointer("/status/nodeInfo/containerRuntimeVersion").and_then(Value::as_str).unwrap_or("?"));
     let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices: Arc::new(devices), enable_csi: options.enable_csi }, overlay);
     agent.proxy.recognize_pod_networks([&network.pod_cidr, &network.cluster_cidr]);
+    agent.proxy.recognize_node_addresses(local_addresses());
     agent.proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);
     tokio::spawn(kubelet::serve(agent.clone(), kubelet::PORT));
     Ok(agent)

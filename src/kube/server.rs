@@ -2129,12 +2129,16 @@ fn allocates_node_ports(service: &Value) -> bool {
             || service.pointer("/spec/allocateLoadBalancerNodePorts").and_then(Value::as_bool) != Some(false))
 }
 
-/// `allocateLoadBalancerNodePorts` and `externalTrafficPolicy`, the Service
-/// defaults a mutating webhook is documented to see.
+/// `sessionAffinity`, `allocateLoadBalancerNodePorts` and
+/// `externalTrafficPolicy`, the Service defaults each mutating webhook
+/// sees. Allocation is not part of this pass.
 fn apply_documented_service_defaults(obj: &mut Value) {
     let load_balancer = super::service::is_load_balancer(obj);
     let external = super::service::externally_accessible(obj);
     let Some(spec) = obj.get_mut("spec").and_then(Value::as_object_mut) else { return };
+    if spec.get("sessionAffinity").is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
+        spec.insert("sessionAffinity".into(), json!("None"));
+    }
     if load_balancer && spec.get("allocateLoadBalancerNodePorts").is_none_or(|v| v.is_null()) {
         spec.insert("allocateLoadBalancerNodePorts".into(), json!(true));
     }
@@ -4454,7 +4458,7 @@ impl ApiState {
             spec["ipFamilies"] = json!(["IPv4"]);
             spec["ipFamilyPolicy"] = json!("SingleStack");
         }
-        if spec.get("sessionAffinity").is_none() {
+        if spec.get("sessionAffinity").is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
             spec["sessionAffinity"] = json!("None");
         }
         if node_ports {

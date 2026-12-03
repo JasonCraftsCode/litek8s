@@ -219,6 +219,48 @@ pub fn parse_dhcp_reply(buf: &[u8], xid: u32) -> Option<(u8, Lease)> {
     Some((kind, lease))
 }
 
+/// Local `/32` routes for forwarded peers, counted per network namespace.
+/// One process splices into several cells. A count keyed only by address
+/// would skip the route in the second cell and, depending on which splice
+/// closed first, delete it from the wrong namespace.
+#[derive(Debug)]
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+struct RouteRegistry {
+    counts: std::collections::BTreeMap<(u64, std::net::Ipv4Addr), usize>,
+}
+
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+impl RouteRegistry {
+    const fn new() -> Self {
+        Self { counts: std::collections::BTreeMap::new() }
+    }
+
+    fn needs_install(&self, netns: u64, ip: std::net::Ipv4Addr) -> bool {
+        self.counts.get(&(netns, ip)).copied().unwrap_or(0) == 0
+    }
+
+    fn retain(&mut self, netns: u64, ip: std::net::Ipv4Addr) {
+        *self.counts.entry((netns, ip)).or_insert(0) += 1;
+    }
+
+    /// `true` when this namespace's last splice released `ip`.
+    fn release(&mut self, netns: u64, ip: std::net::Ipv4Addr) -> bool {
+        let Some(count) = self.counts.get_mut(&(netns, ip)) else { return false };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.counts.remove(&(netns, ip));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// `BTreeMap::new` is const. `HashMap::new` is not, so a `HashMap` static
+/// does not compile for the Linux guest or an installed Linux binary.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+static LOCAL_ROUTES: std::sync::Mutex<RouteRegistry> = std::sync::Mutex::new(RouteRegistry::new());
+
 #[cfg(target_os = "linux")]
 pub use init::main;
 
@@ -276,34 +318,41 @@ mod init {
         Ok(())
     }
 
-    static LOCAL_ROUTES: std::sync::Mutex<std::collections::HashMap<std::net::Ipv4Addr, usize>> = std::sync::Mutex::new(std::collections::HashMap::new());
+    /// Inode of this thread's network namespace (`setns` does not change
+    /// the process-wide `/proc/self/ns/net`).
+    fn current_netns() -> u64 {
+        let Ok(target) = std::fs::read_link("/proc/thread-self/ns/net") else { return 0 };
+        let text = target.to_string_lossy();
+        text.strip_prefix("net:[").and_then(|s| s.strip_suffix(']')).and_then(|s| s.parse().ok()).unwrap_or(0)
+    }
 
-    /// A local route for one forwarded peer, shared by concurrent splices
-    /// of that address and removed when the last of them ends.
+    /// A local route for one forwarded peer in this thread's network
+    /// namespace, shared by concurrent splices there and removed when the
+    /// last of them ends.
     struct LocalRoute {
+        netns: u64,
         ip: std::net::Ipv4Addr,
     }
 
     impl LocalRoute {
         fn install(ip: std::net::Ipv4Addr) -> std::io::Result<Self> {
-            let mut routes = LOCAL_ROUTES.lock().unwrap_or_else(|e| e.into_inner());
-            if routes.get(&ip).copied().unwrap_or(0) == 0 {
+            let netns = current_netns();
+            let mut routes = super::LOCAL_ROUTES.lock().unwrap_or_else(|e| e.into_inner());
+            if routes.needs_install(netns, ip) {
                 local_route(true, ip)?;
             }
-            *routes.entry(ip).or_insert(0) += 1;
-            Ok(Self { ip })
+            routes.retain(netns, ip);
+            Ok(Self { netns, ip })
         }
     }
 
     impl Drop for LocalRoute {
         fn drop(&mut self) {
-            let mut routes = LOCAL_ROUTES.lock().unwrap_or_else(|e| e.into_inner());
-            let left = routes.get(&self.ip).copied().unwrap_or(0).saturating_sub(1);
-            if left == 0 {
-                routes.remove(&self.ip);
+            let mut routes = super::LOCAL_ROUTES.lock().unwrap_or_else(|e| e.into_inner());
+            // Delete only from the namespace that holds the route. A splice
+            // thread that has moved would otherwise remove another cell's.
+            if routes.release(self.netns, self.ip) && current_netns() == self.netns {
                 let _ = local_route(false, self.ip);
-            } else {
-                routes.insert(self.ip, left);
             }
         }
     }
@@ -996,6 +1045,28 @@ mod tests {
         assert_eq!(parse_vsock_forward("tcp 6443"), Some(VsockForward { port: 6443, cell: None, source: None }));
         assert!(parse_vsock_forward("tcp 80 src not-an-ip").is_none());
         assert!(parse_vsock_forward("stats").is_none());
+    }
+
+    #[test]
+    fn local_routes_are_owned_by_each_network_namespace() {
+        let mut routes = RouteRegistry::new();
+        let ip = "192.0.2.8".parse().unwrap();
+        let (cell_a, cell_b) = (11, 22);
+        assert!(routes.needs_install(cell_a, ip));
+        routes.retain(cell_a, ip);
+        // The same LAN client in another cell still needs a route there.
+        assert!(routes.needs_install(cell_b, ip));
+        routes.retain(cell_b, ip);
+        routes.retain(cell_a, ip);
+        // Closing one cell removes only that cell's route.
+        assert!(routes.release(cell_b, ip));
+        assert!(routes.needs_install(cell_b, ip));
+        assert!(!routes.needs_install(cell_a, ip));
+        // The first cell keeps its route until its own splices end.
+        assert!(!routes.release(cell_a, ip));
+        assert!(routes.release(cell_a, ip));
+        assert!(routes.needs_install(cell_a, ip));
+        assert!(!routes.release(cell_a, ip));
     }
 
     #[test]

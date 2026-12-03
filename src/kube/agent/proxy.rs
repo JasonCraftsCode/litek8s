@@ -57,9 +57,13 @@ pub(crate) struct Proxy {
     node: String,
     node_ip: Option<IpAddr>,
     /// Pod networks whose clients use cluster endpoints under Local policy
-    /// (kube-proxy's pod-source detector: this node's pod CIDR and the
-    /// cluster CIDR).
+    /// (this node's pod CIDR, the cluster CIDR, and peer pod CIDRs). An
+    /// overlay source stays inside those networks.
     pod_networks: Mutex<Vec<(u32, u8)>>,
+    /// Addresses of this host and of other nodes. Installed crun masquerades
+    /// a pod that dials another node's NodePort, so the receiver sees the
+    /// sending node's address rather than the pod's.
+    node_addresses: Mutex<HashSet<IpAddr>>,
     pending_sync: Mutex<Option<Instant>>,
     node_ports: Listeners,
     /// Listeners on the dev host's loopback, see [`crate::dev::broker`].
@@ -90,6 +94,19 @@ fn ipv4_network_contains(net: (u32, u8), ip: std::net::Ipv4Addr) -> bool {
     let (addr, prefix) = net;
     let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
     (u32::from(ip) & mask) == addr
+}
+
+/// A node address, or the host of a `host:port` endpoint. Loopback and
+/// unspecified addresses are not node identities.
+fn node_address(text: &str) -> Option<IpAddr> {
+    let text = text.trim();
+    let parsed = text.parse::<IpAddr>().ok().or_else(|| {
+        let (host, port) = text.rsplit_once(':')?;
+        port.parse::<u16>().ok()?;
+        host.parse().ok()
+    })?;
+    let ip = parsed.to_canonical();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
 }
 
 fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
@@ -140,11 +157,35 @@ impl Proxy {
         }
     }
 
-    /// Host traffic (loopback or this node's address) and pod clients keep
-    /// cluster-wide endpoints. Other sources are external.
-    fn local_traffic_source(&self, source: IpAddr) -> bool {
+    /// Remember node and host addresses (`192.0.2.10` or `192.0.2.10:51820`).
+    pub(crate) fn recognize_node_addresses(&self, addrs: impl IntoIterator<Item = impl AsRef<str>>) {
+        let mut known = self.node_addresses.lock().unwrap();
+        for addr in addrs {
+            if let Some(ip) = node_address(addr.as_ref()) {
+                known.insert(ip);
+            }
+        }
+    }
+
+    /// Host traffic and pod clients keep cluster-wide endpoints. A LAN
+    /// client that is not a known node does not.
+    ///
+    /// `arrived_on` is the address the accepted socket was reached on. With
+    /// `--publish all`, a Linux dev host dialing its own LAN address is
+    /// that address on both sides, while the proxy's node address is the
+    /// cell's. An external client of the same listener has a different peer.
+    fn local_traffic_source(&self, source: IpAddr, arrived_on: Option<IpAddr>) -> bool {
         let source = source.to_canonical();
         if source.is_loopback() || self.node_ip == Some(source) {
+            return true;
+        }
+        if arrived_on.is_some_and(|ip| {
+            let ip = ip.to_canonical();
+            !ip.is_unspecified() && ip == source
+        }) {
+            return true;
+        }
+        if self.node_addresses.lock().unwrap().contains(&source) {
             return true;
         }
         let IpAddr::V4(ip) = source else { return false };
@@ -267,11 +308,11 @@ impl Proxy {
 
     /// Resolve the current target at accept time so a listener can be reused
     /// when a different Service takes over the same port.
-    fn port_target(&self, listen_port: u16, kind: PortKind, source: IpAddr) -> (Vec<Backend>, Option<u64>) {
+    fn port_target(&self, listen_port: u16, kind: PortKind, source: IpAddr, arrived_on: Option<IpAddr>) -> (Vec<Backend>, Option<u64>) {
         // Host-originated and pod-originated connections use cluster
         // endpoints even when external traffic is restricted to local
-        // endpoints. A LAN or other-node client does not.
-        let local_source = self.local_traffic_source(source);
+        // endpoints. A LAN client does not.
+        let local_source = self.local_traffic_source(source, arrived_on);
         let services = self.services.lock().unwrap();
         for (svc, eps) in services.entries.values() {
             let field = match kind {
@@ -423,13 +464,14 @@ async fn serve_port(proxy: Arc<Proxy>, listener: TcpListener, port: u16, host: b
     let mut sticky: HashMap<std::net::IpAddr, (Backend, std::time::Instant)> = HashMap::new();
     loop {
         let Ok((mut client, peer)) = listener.accept().await else { continue };
+        let arrived_on = client.local_addr().ok().map(|addr| addr.ip());
         let kind = proxy.listeners(host).lock().unwrap().get(&port).map(|(kind, _)| *kind);
         let Some(kind) = kind else { continue };
         if kind == PortKind::HealthCheck {
             tokio::spawn(serve_health_check(proxy.clone(), client, port));
             continue;
         }
-        let (backends, affinity) = proxy.port_target(port, kind, peer.ip());
+        let (backends, affinity) = proxy.port_target(port, kind, peer.ip(), arrived_on);
         if backends.is_empty() {
             continue;
         }
@@ -553,7 +595,7 @@ mod tests {
         assert!(rules.ends_with("COMMIT\n"));
         assert!(!rules.contains("REJECT"), "{rules}");
         assert_eq!(proxy.wanted_ports(true), BTreeMap::from([(30080, PortKind::NodePort)]));
-        assert_eq!(proxy.port_target(30080, PortKind::NodePort, [192, 0, 2, 1].into()).0.len(), 2);
+        assert_eq!(proxy.port_target(30080, PortKind::NodePort, [192, 0, 2, 1].into(), None).0.len(), 2);
         proxy.update("ns".into(), "web".into(), None, None);
         assert!(!proxy.rules().contains("DNAT"));
     }
@@ -647,10 +689,10 @@ mod tests {
         };
         proxy.update("ns".into(), "front".into(), Some(svc.clone()), Some(eps.clone()));
         let external = [192, 0, 2, 1].into();
-        assert!(proxy.port_target(32000, PortKind::NodePort, external).0.is_empty());
+        assert!(proxy.port_target(32000, PortKind::NodePort, external, None).0.is_empty());
         for local in [[127, 0, 0, 1], [192, 168, 77, 81]] {
             assert_eq!(
-                proxy.port_target(32000, PortKind::NodePort, local.into()).0,
+                proxy.port_target(32000, PortKind::NodePort, local.into(), None).0,
                 [Backend { ip: "10.42.0.2".into(), port: 8080 }]
             );
         }
@@ -661,7 +703,7 @@ mod tests {
         subset["addresses"].as_array_mut().unwrap().push(json!({"ip": "10.42.1.2", "nodeName": "local"}));
         subset.as_object_mut().unwrap().remove("notReadyAddresses");
         proxy.update("ns".into(), "front".into(), Some(svc), Some(ready));
-        assert_eq!(proxy.port_target(32000, PortKind::NodePort, external).0, [Backend { ip: "10.42.1.2".into(), port: 8080 }]);
+        assert_eq!(proxy.port_target(32000, PortKind::NodePort, external, None).0, [Backend { ip: "10.42.1.2".into(), port: 8080 }]);
         let response = request().await;
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("x-load-balancing-endpoint-weight: 1"), "{response}");
@@ -684,12 +726,26 @@ mod tests {
         proxy.update("ns".into(), "front".into(), Some(svc), Some(eps));
         let remote = [Backend { ip: "10.42.2.2".into(), port: 8080 }];
         for source in [[127, 0, 0, 1], [192, 168, 77, 81], [10, 42, 1, 9], [10, 42, 8, 4]] {
-            assert_eq!(proxy.port_target(32000, PortKind::NodePort, source.into()).0, remote, "{source:?}");
+            assert_eq!(proxy.port_target(32000, PortKind::NodePort, source.into(), None).0, remote, "{source:?}");
         }
-        // Another node's address and a LAN client stay on local endpoints.
-        for source in [[192, 168, 77, 90], [203, 0, 113, 5]] {
-            assert!(proxy.port_target(32000, PortKind::NodePort, source.into()).0.is_empty(), "{source:?}");
+        // An address this proxy has not been told is a node stays external,
+        // as does a LAN client, including one that reached a published address.
+        let published = IpAddr::from([192, 168, 1, 20]);
+        let lan = IpAddr::from([203, 0, 113, 5]);
+        for source in [IpAddr::from([192, 168, 77, 90]), lan] {
+            assert!(proxy.port_target(32000, PortKind::NodePort, source, Some(published)).0.is_empty(), "{source}");
         }
+        // The dev host dialing its own published LAN address is host traffic
+        // even though that address is not the cell's node IP.
+        assert_eq!(proxy.port_target(32000, PortKind::NodePort, published, Some(published)).0, remote);
+        // Installed crun presents a masqueraded pod as the sending node's
+        // endpoint. A peer pod CIDR covers an overlay source the cluster
+        // CIDR was not given.
+        proxy.recognize_node_addresses(["192.168.77.90:51820", "not-an-ip", "0.0.0.0", "127.0.0.1"]);
+        proxy.recognize_pod_networks(["198.18.0.0/15"]);
+        assert_eq!(proxy.port_target(32000, PortKind::NodePort, [192, 168, 77, 90].into(), Some(published)).0, remote);
+        assert_eq!(proxy.port_target(32000, PortKind::NodePort, [198, 18, 1, 9].into(), None).0, remote);
+        assert!(proxy.port_target(32000, PortKind::NodePort, lan, Some(published)).0.is_empty());
         assert_eq!(proxy.health_check(32001).0, 0);
         assert_eq!(proxy.wanted_ports(true), BTreeMap::from([(32000, PortKind::NodePort), (32001, PortKind::HealthCheck)]));
     }
