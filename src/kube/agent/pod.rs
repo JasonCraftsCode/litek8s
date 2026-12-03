@@ -640,7 +640,7 @@ impl<R: PodRuntime> Worker<R> {
             for c in containers.iter_mut().filter(|c| !c.ephemeral) {
                 // An init attempt that already started keeps its image.
                 // Update unstarted slots and reconcile pending starts below.
-                if c.init && c.id.is_some() && c.pending_start.is_none() {
+                if c.init && c.pending_start.is_none() && (c.id.is_some() || matches!(c.state, State::Terminated { .. })) {
                     continue;
                 }
                 let Some(spec) = specs.iter().find(|spec| s(spec, "/name") == c.name) else { continue };
@@ -3258,6 +3258,52 @@ mod tests {
         assert_eq!(init["state"]["terminated"]["exitCode"], 0);
         assert_eq!(init["image"], "cached:test");
         assert_eq!(*runtime.create_calls.lock().unwrap(), [id, next, "c-k8s_app_job_demo_test-pod_0"]);
+        tx.send(PodMsg::Delete).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adopted_completed_init_keeps_its_reported_image() {
+        use super::super::podcert_e2e::FakeRuntime;
+        use RuntimeContainerState::{Exited, Running};
+
+        let root = tempfile::tempdir().unwrap();
+        let uid = "test-pod";
+        let id = "c-k8s_app_job_demo_test-pod_0";
+        let app = json!({"name": "app", "image": "cached:test"});
+        let runtime = FakeRuntime::default();
+        runtime.listed.lock().unwrap().extend([
+            RuntimeContainer { id: "test-sandbox".into(), state: Running, labels: HashMap::from([
+                (LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into()),
+            ]) },
+            RuntimeContainer { id: id.into(), state: Running, labels: HashMap::from([
+                (LABEL_POD_UID.into(), uid.into()), (LABEL_CONTAINER.into(), "app".into()),
+                (LABEL_HASH.into(), Worker::<FakeRuntime>::container_hash(&app)),
+            ]) },
+        ]);
+        let agent = Agent::new(runtime, super::super::AgentConfig {
+            node_name: "worker".into(), root_dir: root.path().into(), node: json!({"metadata": {"name": "worker"}}),
+            node_ip: "10.0.0.5".into(), devices: Default::default(), enable_csi: false,
+        });
+        let mut frames = agent.install_test_link();
+        let mut pod = json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+            "spec": {"restartPolicy": "Never", "initContainers": [{"name": "init", "image": "old:test"}], "containers": [app]},
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+        let adopted = wait_for_pod_status(&mut frames, "the app to be adopted", |status| status["phase"] == "Running").await;
+        let prior = &adopted["initContainerStatuses"][0];
+        assert_eq!(prior["state"]["terminated"]["exitCode"], 0);
+        assert_eq!(prior["image"], "old:test");
+        pod["spec"]["initContainers"][0]["image"] = json!("new:test");
+        tx.send(PodMsg::Update(pod)).unwrap();
+        agent.runtime().inspect_results.lock().unwrap().insert(id.into(), [Ok(Some(ContainerInfo {
+            state: Exited, exit_code: Some(0), ..Default::default()
+        }))].into());
+        tx.send(PodMsg::Died(id.into())).unwrap();
+        let status = wait_for_pod_status(&mut frames, "the adopted app to finish", |status| status["phase"] == "Succeeded").await;
+        assert_eq!(&status["initContainerStatuses"][0], prior);
         tx.send(PodMsg::Delete).unwrap();
         worker.await.unwrap();
     }
