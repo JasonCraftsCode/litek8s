@@ -6,6 +6,8 @@
 //! container joined to it. The trait speaks in those terms only; everything
 //! Kubernetes-specific stays in the agent.
 
+pub use super::proxy::kernel::RuleUpdate;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::future::Future;
@@ -334,9 +336,12 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn logs(&self, id: &str, options: LogOptions) -> ByteStream;
     /// (cumulative CPU nanoseconds, memory working set bytes) of a container.
     fn stats(&self, id: &str) -> impl Future<Output = Result<Option<(u64, u64)>>> + Send;
-    /// Load the service NAT chain (`iptables-restore` input) where pod
-    /// traffic is routed.
-    fn apply_service_rules(&self, rules: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Reconcile Service rules where pod traffic is routed.
+    fn apply_service_rules(&self, update: RuleUpdate<'_>) -> impl Future<Output = Result<()>> + Send;
+
+    fn apply_peer_node_port_rules(&self, update: RuleUpdate<'_>) -> impl Future<Output = Result<()>> + Send {
+        super::proxy::transparent::apply(update)
+    }
 
     /// The Pod subnet on the bundled bridge, where the proxy can intercept
     /// Pod connections before they leave the node.
@@ -572,19 +577,27 @@ fn host_iptables() -> bool {
 /// from PREROUTING and OUTPUT (ClusterIP DNAT), filter from FORWARD (pods)
 /// and OUTPUT (the node) for the REJECT of ports without endpoints.
 fn service_chains_setup(chain: &str) -> String {
+    let external = super::proxy::LOCAL_EXTERNAL_CHAIN;
     format!(
-        "iptables -t nat -N {chain} 2>/dev/null; for c in PREROUTING OUTPUT; do \
+        "iptables -t nat -N {external} 2>/dev/null; iptables -t nat -N {chain} 2>/dev/null; for c in PREROUTING OUTPUT; do \
          iptables -t nat -C $c -j {chain} 2>/dev/null || iptables -t nat -I $c 1 -j {chain}; done; \
          iptables -t filter -N {chain} 2>/dev/null; for c in FORWARD OUTPUT; do \
          iptables -t filter -C $c -j {chain} 2>/dev/null || iptables -t filter -I $c 1 -j {chain}; done"
     )
 }
 
-pub(crate) async fn apply_rules_on_host(rules: &str, external_subnet: Option<super::crun::net::Subnet>) -> Result<()> {
+const SAVE_SERVICE_RULES: &str = "iptables-save -t nat && iptables-save -t filter";
+
+pub(crate) async fn apply_rules_on_host(update: RuleUpdate<'_>, external_subnet: Option<super::crun::net::Subnet>) -> Result<()> {
     use tokio::process::Command;
     let chain = super::proxy::CHAIN;
     let mut setup = service_chains_setup(chain);
-    let mut rules = std::borrow::Cow::Borrowed(rules);
+    let installed = if update.needs_installed_rules() {
+        local_shell(SAVE_SERVICE_RULES, None).await.context("read installed Service rules")?
+    } else {
+        String::new()
+    };
+    let mut rules = update.restore_input(&installed);
     if let Some(subnet) = external_subnet {
         // Pods on the same CNI link can reply directly to each other.
         // Masquerade local Service connections so replies go through conntrack.
@@ -1147,14 +1160,20 @@ impl PodRuntime for DockerPods {
         Ok(Some((stats.cpu_stats.cpu_usage.total_usage, usage.saturating_sub(inactive))))
     }
 
-    async fn apply_service_rules(&self, rules: &str) -> Result<()> {
+    async fn apply_service_rules(&self, update: RuleUpdate<'_>) -> Result<()> {
         if host_iptables() {
-            return apply_rules_on_host(rules, None).await;
+            return apply_rules_on_host(update, None).await;
         }
+        let installed = if update.needs_installed_rules() {
+            self.host_shell(SAVE_SERVICE_RULES, None).await.context("read installed Docker Service rules")?
+        } else {
+            String::new()
+        };
+        let rules = update.restore_input(&installed);
         // Re-check the PREROUTING/OUTPUT jumps every time: Docker (or its VM)
         // restarting rebuilds those chains without them.
         let script = format!("{}; exec iptables-restore --noflush", service_chains_setup(super::proxy::CHAIN));
-        self.host_shell(&script, Some(rules)).await.map(drop)
+        self.host_shell(&script, Some(&rules)).await.map(drop)
     }
 
     fn network_policy(&self, node: &str) -> Option<super::netpol::Target> {
@@ -1372,8 +1391,8 @@ impl PodRuntime for NodeRuntime {
     async fn stats(&self, id: &str) -> Result<Option<(u64, u64)>> {
         each!(self, rt => rt.stats(id).await)
     }
-    async fn apply_service_rules(&self, rules: &str) -> Result<()> {
-        each!(self, rt => rt.apply_service_rules(rules).await)
+    async fn apply_service_rules(&self, update: RuleUpdate<'_>) -> Result<()> {
+        each!(self, rt => rt.apply_service_rules(update).await)
     }
     fn bundled_pod_cidr(&self) -> Option<String> {
         each!(self, rt => rt.bundled_pod_cidr())

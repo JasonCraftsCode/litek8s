@@ -18,7 +18,8 @@
 //!   When the node cannot reach the endpoint's address (Docker in a VM, see
 //!   `probe.rs`), the relay goes through the pod's sandbox instead.
 
-mod transparent;
+pub(super) mod kernel;
+pub(super) mod transparent;
 #[cfg(target_os = "linux")]
 pub(crate) use transparent::cleanup as cleanup_peer_node_ports;
 
@@ -43,23 +44,27 @@ use crate::kube::service::{self, PortKind, has_node_ports, port_number};
 pub(crate) type InPodDial = Arc<dyn Fn(String, u16) -> futures_util::future::BoxFuture<'static, Option<ExecSession>> + Send + Sync>;
 
 pub(crate) const CHAIN: &str = "LITEK8S-SERVICES";
-const LOCAL_EXTERNAL_CHAIN: &str = "LITEK8S-LOCAL-EXTERNAL";
+pub(super) const LOCAL_EXTERNAL_CHAIN: &str = "LITEK8S-LOCAL-EXTERNAL";
 const PROXY_SYNC_DEADLINE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Services {
-    entries: ServiceEntries,
+    entries: BTreeMap<ServiceKey, ServiceEntry>,
     owner: LoadBalancerOwner,
     staged: Option<ServiceSync>,
     ready: bool,
+    /// Only a completed marked snapshot proves this process knows the
+    /// whole ruleset. Legacy reconnects merge into that state.
+    authoritative: bool,
 }
 
-type ServiceEntries = BTreeMap<(String, String), (Value, Option<Value>)>;
+type ServiceKey = (String, String);
+type ServiceEntry = (Value, Option<Value>);
 
 #[derive(Default)]
 struct ServiceSync {
     owner: LoadBalancerOwner,
-    entries: ServiceEntries,
+    entries: BTreeMap<ServiceKey, Option<ServiceEntry>>,
     state: SyncState,
 }
 
@@ -72,6 +77,22 @@ enum SyncState {
 }
 
 impl Services {
+    fn apply(&mut self, key: ServiceKey, entry: Option<ServiceEntry>) {
+        match entry {
+            Some(entry) => {
+                self.entries.insert(key, entry);
+                self.ready = true;
+            }
+            None => {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.ready && self.staged.is_none()
+    }
+
     fn port(&self, listen_port: u16, kind: PortKind) -> Option<(&Value, Option<&Value>, &Value)> {
         self.entries.values().find_map(|(svc, endpoints)| {
             let field = match kind {
@@ -331,6 +352,13 @@ impl Proxy {
         services.staged = Some(ServiceSync { owner: owner.unwrap_or_default(), state, ..ServiceSync::default() });
     }
 
+    pub(crate) fn disconnect(&self) {
+        if let Some(stage) = self.services.lock().unwrap().staged.as_mut() {
+            stage.entries.clear();
+            stage.state = SyncState::LegacyUpdates;
+        }
+    }
+
     pub(crate) fn begin_sync(&self) {
         let mut services = self.services.lock().unwrap();
         let owner = services.staged.as_ref().map_or(services.owner, |stage| stage.owner);
@@ -340,44 +368,39 @@ impl Proxy {
     pub(crate) fn sync_done(&self) {
         let mut services = self.services.lock().unwrap();
         let Some(stage) = services.staged.take() else { return };
-        if stage.state == SyncState::Snapshot || (stage.state == SyncState::BeforePodSync && !stage.entries.is_empty()) {
-            services.owner = stage.owner;
-            services.entries = stage.entries;
+        if stage.state == SyncState::Snapshot {
+            services.entries.clear();
+            services.authoritative = true;
             services.ready = true;
-            self.changed.notify_one();
-        } else {
-            // A bare SyncDone cannot clear the installed Services. Apply
-            // later frames as individual updates until an explicit snapshot.
+        } else if stage.entries.is_empty() {
+            // A bare Pod SyncDone has no authority to replace Service state.
             services.staged = Some(ServiceSync { state: SyncState::LegacyUpdates, ..stage });
+            return;
+        }
+        services.owner = stage.owner;
+        for (key, entry) in stage.entries {
+            services.apply(key, entry);
+        }
+        if services.ready {
+            self.changed.notify_one();
         }
     }
 
     pub(crate) fn update(&self, namespace: String, name: String, service: Option<Value>, endpoints: Option<Value>) {
         let mut services = self.services.lock().unwrap();
-        let entries = if let Some(stage) = services.staged.as_mut().filter(|stage| stage.state != SyncState::LegacyUpdates) {
-            &mut stage.entries
-        } else {
-            if let Some(stage) = services.staged.take() {
-                services.owner = stage.owner;
-            }
-            &mut services.entries
-        };
         let key = (namespace, name);
-        match service {
-            Some(svc) => entries.insert(key, (svc, endpoints)),
-            None => entries.remove(&key),
-        };
-        if services.staged.is_none() {
-            services.ready |= !services.entries.is_empty();
-            if services.ready {
-                self.changed.notify_one();
-            }
+        let entry = service.map(|svc| (svc, endpoints));
+        if let Some(stage) = services.staged.as_mut().filter(|stage| stage.state != SyncState::LegacyUpdates) {
+            stage.entries.insert(key, entry);
+            return;
         }
-    }
-
-    fn ready(&self) -> bool {
-        let services = self.services.lock().unwrap();
-        services.ready && services.staged.is_none()
+        if let Some(stage) = services.staged.take() {
+            services.owner = stage.owner;
+        }
+        services.apply(key, entry);
+        if services.ready {
+            self.changed.notify_one();
+        }
     }
 
     /// The Services of a namespace, for pods' service environment variables.
@@ -397,11 +420,15 @@ impl Proxy {
     /// kube-proxy does): without it the SYN goes nowhere and the client
     /// waits for its TCP timeout (about two minutes on Linux), an app that
     /// starts before its database included.
+    #[cfg(test)]
     fn rules(&self, external_ports: Option<&BTreeMap<u16, PortKind>>) -> String {
+        self.service_rules(&self.services.lock().unwrap(), external_ports)
+    }
+
+    fn service_rules(&self, services: &Services, external_ports: Option<&BTreeMap<u16, PortKind>>) -> String {
         // Flush the external rules as well when a runtime stops using them.
         let mut out = format!("*nat\n:{CHAIN} - [0:0]\n:{LOCAL_EXTERNAL_CHAIN} - [0:0]\n");
         let mut reject = String::new();
-        let services = self.services.lock().unwrap();
         for ((ns, name), (svc, eps)) in &services.entries {
             // Pods reach the API server at its own address (what
             // kubernetes.default.svc resolves to) on the Service's port
@@ -436,7 +463,7 @@ impl Proxy {
             }
         }
         if let Some(bound) = external_ports {
-            self.local_external_rules(&mut out, &services, bound);
+            self.local_external_rules(&mut out, services, bound);
         }
         out.push_str("COMMIT\n");
         let _ = write!(out, "*filter\n:{CHAIN} - [0:0]\n{reject}COMMIT\n");
@@ -532,9 +559,8 @@ impl Proxy {
         service::listener_ports(services.entries.values().map(|(svc, _)| svc), services.owner, publish_lb)
     }
 
-    fn peer_node_port_rules(&self, cidr: &str, bound: &BTreeSet<u16>) -> String {
+    fn peer_node_port_rules(&self, services: &Services, cidr: &str, bound: &BTreeSet<u16>) -> String {
         let destinations = self.pod_networks.lock().unwrap().node_destinations.clone();
-        let services = self.services.lock().unwrap();
         let ports = services.entries.values().map(|(svc, _)| svc)
             .filter(|svc| service::external_traffic_local(svc) && has_node_ports(svc))
             .flat_map(|svc| svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten())
@@ -549,8 +575,8 @@ impl Proxy {
 /// Keep the node's rules and listeners in line with the Services, forever.
 pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
     let cidr = rt.bundled_pod_cidr();
-    let mut applied = String::new();
-    let mut applied_peer_rules = None;
+    let mut service_sync = kernel::RuleSync::default();
+    let mut peer_sync = kernel::RuleSync::default();
     let mut retry = false;
     loop {
         if retry {
@@ -563,7 +589,7 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
         }
         // Debounce: a rollout changes many endpoints at once.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if !proxy.ready() {
+        if !proxy.services.lock().unwrap().ready() {
             retry = false;
             continue;
         }
@@ -574,36 +600,41 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
             sync_ports(&proxy, true, true, false);
         }
         let mut failures = false;
-        let bound = cidr.as_ref().map(|_| {
-            proxy.node_ports.lock().unwrap().iter()
-                .filter(|(_, listener)| !listener.task.is_finished())
-                .map(|(port, listener)| (*port, listener.kind))
-                .collect()
-        });
-        let rules = proxy.rules(bound.as_ref());
-        // Reconcile even an empty initial snapshot after a restart. Kernel
-        // rules from the previous process can outlive its listeners.
-        if rules != applied {
-            match rt.apply_service_rules(&rules).await {
-                Ok(()) => applied = rules,
-                Err(e) => {
-                    eprintln!("node-agent: service rules not applied: {e:#}");
-                    failures = true;
-                }
+        let (authoritative, rules, peer_rules) = {
+            let services = proxy.services.lock().unwrap();
+            if !services.ready() {
+                retry = false;
+                continue;
+            }
+            let listeners = proxy.node_ports.lock().unwrap();
+            let bound = cidr.as_ref().map(|_| {
+                listeners.iter().filter(|(_, listener)| !listener.task.is_finished())
+                    .map(|(port, listener)| (*port, listener.kind)).collect()
+            });
+            let rules = proxy.service_rules(&services, bound.as_ref());
+            let peer_rules = cidr.as_ref().map(|cidr| {
+                let ports = listeners.iter().filter(|(_, listener)| {
+                    listener.kind == PortKind::NodePort && listener.transparent && !listener.task.is_finished()
+                }).map(|(port, _)| *port).collect();
+                proxy.peer_node_port_rules(&services, cidr, &ports)
+            });
+            (services.authoritative, rules, peer_rules)
+        };
+        if let Some(update) = service_sync.update(&rules, authoritative) {
+            let result = rt.apply_service_rules(update).await;
+            service_sync.finish(rules, authoritative, result.is_ok());
+            if let Err(e) = result {
+                eprintln!("node-agent: service rules not applied: {e:#}");
+                failures = true;
             }
         }
-        if let Some(cidr) = &cidr {
-            let ports = proxy.node_ports.lock().unwrap().iter()
-                .filter(|(_, listener)| listener.kind == PortKind::NodePort && listener.transparent && !listener.task.is_finished())
-                .map(|(port, _)| *port).collect();
-            let rules = proxy.peer_node_port_rules(cidr, &ports);
-            if applied_peer_rules.as_ref() != Some(&rules) {
-                match transparent::apply(&rules).await {
-                    Ok(()) => applied_peer_rules = Some(rules),
-                    Err(e) => {
-                        eprintln!("node-agent: peer NodePort rules not applied: {e:#}");
-                        failures = true;
-                    }
+        if let Some(rules) = peer_rules {
+            if let Some(update) = peer_sync.update(&rules, authoritative) {
+                let result = rt.apply_peer_node_port_rules(update).await;
+                peer_sync.finish(rules, authoritative, result.is_ok());
+                if let Err(e) = result {
+                    eprintln!("node-agent: peer NodePort rules not applied: {e:#}");
+                    failures = true;
                 }
             }
         }
@@ -820,7 +851,7 @@ async fn relay_exec(client: TcpStream, session: ExecSession) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::podcert_e2e::FakeRuntime;
+    use super::super::podcert_e2e::{FakeIptables, FakeRuntime};
     use serde_json::json;
 
     #[test]
@@ -936,109 +967,153 @@ mod tests {
         assert!(proxy.rules(Some(&bound)).contains("--dport 80 -j DNAT --to-destination 10.42.1.8:8080"));
     }
 
-    async fn wait_for_rules(rt: &FakeRuntime, count: usize) {
+    async fn wait_for_rules(kernel: &Mutex<FakeIptables>, count: usize) {
         tokio::time::timeout(Duration::from_secs(3), async {
-            while rt.service_rules.lock().unwrap().len() < count {
+            while kernel.lock().unwrap().applications < count {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn proxy_keeps_installed_cluster_ips_until_it_gets_a_complete_snapshot() {
-        let proxy = Arc::new(Proxy::default());
-        let rt = Arc::new(FakeRuntime::default());
-        let preexisting = "preexisting ClusterIP rules".to_string();
-        rt.service_rules.lock().unwrap().push(preexisting.clone());
-        let task = tokio::spawn(run(proxy.clone(), rt.clone()));
+    const RETAINED_NAT: &str = "-A LITEK8S-SERVICES -d 10.43.0.99/32 -p tcp -m tcp --dport 80 -j DNAT --to-destination 10.42.1.9:8080";
+    const RETAINED_FILTER: &str = "-A LITEK8S-SERVICES -d 10.43.0.98/32 -p udp -m udp --dport 53 -j REJECT";
+    const RETAINED_PEER: &str = "-A LITEK8S-PEER-NODEPORTS -i litek8s0 -s 10.42.1.0/24 -d 192.0.2.11/32 -p tcp -m tcp --dport 32099 -j TPROXY --tproxy-mark 0x40000000/0x40000000 --on-port 32099";
+    const LEGACY_PORT: u16 = 32020;
 
-        proxy.replace_peers(&[test_peer("remote", "10.42.1.0/24", &[], None)], None);
-        tokio::time::sleep(Duration::from_millis(220)).await;
-        assert_eq!(*rt.service_rules.lock().unwrap(), [preexisting.clone()]);
-        proxy.welcome(Some(LoadBalancerOwner::Bundled));
-        let service = |ip| json!({"spec": {"clusterIP": ip, "ports": [{"port": 80}]}});
-        proxy.update("ns".into(), "web".into(), Some(service("10.43.0.20")), None);
-        tokio::time::sleep(Duration::from_millis(220)).await;
-        assert_eq!(*rt.service_rules.lock().unwrap(), [preexisting]);
-        proxy.sync_done();
-        wait_for_rules(&rt, 2).await;
-        let installed = rt.service_rules.lock().unwrap()[1].clone();
-        assert!(installed.contains("-d 10.43.0.20/32"));
+    fn assert_retained_kernel_rules(rt: &FakeRuntime) {
+        let kernel = rt.service_rules.lock().unwrap();
+        assert!(kernel.save().contains(RETAINED_NAT), "{}", kernel.save());
+        assert!(kernel.save().contains(RETAINED_FILTER), "{}", kernel.save());
+        let kernel = rt.peer_rules.lock().unwrap();
+        assert!(kernel.save().contains(RETAINED_PEER), "{}", kernel.save());
+    }
 
-        // An interrupted reconnect cannot publish or leak its staged entries
-        // into the next snapshot. A confirmed empty list still clears rules.
-        proxy.welcome(Some(LoadBalancerOwner::External));
-        proxy.update("ns".into(), "other".into(), Some(service("10.43.0.99")), None);
-        proxy.welcome(Some(LoadBalancerOwner::External));
-        proxy.begin_sync();
-        proxy.replace_peers(&[], None);
-        tokio::time::sleep(Duration::from_millis(220)).await;
-        assert_eq!(rt.service_rules.lock().unwrap().len(), 2);
-        assert_eq!(proxy.rules(None), installed);
-        proxy.sync_done();
-        wait_for_rules(&rt, 3).await;
-        task.abort();
-        let rules = &rt.service_rules.lock().unwrap()[2];
-        assert_eq!(rules, &proxy.rules(None));
-        assert!(!rules.contains("--dport"), "{rules}");
+    fn test_cluster_ip(proxy: &Proxy, name: &str, ip: &str) {
+        proxy.update("ns".into(), name.into(), Some(json!({"spec": {"clusterIP": ip, "ports": [{"port": 80}]}})), None);
     }
 
     #[tokio::test]
-    async fn legacy_service_updates_work_after_empty_pod_sync_and_across_reconnects() {
-        for owner in [None, Some(LoadBalancerOwner::Bundled)] {
-            let proxy = Arc::new(Proxy::default());
-            let rt = Arc::new(FakeRuntime::default());
-            let preexisting = "preexisting ClusterIP rules".to_string();
-            rt.service_rules.lock().unwrap().push(preexisting.clone());
+    async fn cold_legacy_service_sync_keeps_unrelated_kernel_rules_until_a_complete_snapshot() {
+        for (owner, ip) in [(None, "10.43.0.20"), (Some(LoadBalancerOwner::Bundled), "None")] {
+            let proxy = Arc::new(Proxy::new("local".into(), "192.0.2.10", None));
+            let rt = Arc::new(FakeRuntime::with_bundled_pods("10.42.1.0/24"));
+            rt.service_rules.lock().unwrap().restore(&format!(
+                "*nat\n:{CHAIN} - [0:0]\n{RETAINED_NAT}\nCOMMIT\n*filter\n:{CHAIN} - [0:0]\n{RETAINED_FILTER}\nCOMMIT\n"
+            ));
+            rt.peer_rules.lock().unwrap().restore(&format!("*mangle\n:{} - [0:0]\n{RETAINED_PEER}\nCOMMIT\n", transparent::CHAIN));
             let task = tokio::spawn(run(proxy.clone(), rt.clone()));
-            let update = |name: &str, ip| {
-                let service = json!({"spec": {"clusterIP": ip, "ports": [{"port": 80}]}});
-                proxy.update("ns".into(), name.into(), Some(service), None);
-            };
-
-            // A no-owner server streams Services after Pod sync. A pre-marker
-            // owner-aware server can also have no Services at SyncDone.
             proxy.welcome(owner);
-            proxy.sync_done();
-            proxy.update("ns".into(), "gone".into(), None, None);
-            proxy.replace_peers(&[test_peer("remote", "10.42.1.0/24", &[], None)], None);
-            assert!(!proxy.ready());
+            proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[[192, 0, 2, 11].into()], None)], None);
+            // Older servers sent their initial Service updates on either side
+            // of Pod SyncDone. Even a nonempty pre-SyncDone list is unmarked.
+            if owner.is_none() {
+                proxy.sync_done();
+            }
+            test_cluster_ip(&proxy, "first", ip);
+            if owner.is_some() {
+                proxy.sync_done();
+            }
+            wait_for_rules(&rt.service_rules, 2).await;
+            wait_for_rules(&rt.peer_rules, 2).await;
+            assert_eq!(proxy.namespace_services("ns").len(), 1);
+            let installed = rt.service_rules.lock().unwrap().save();
+            assert_eq!(installed.contains("-d 10.43.0.20/32"), ip != "None", "{installed}");
+            assert_retained_kernel_rules(&rt);
+
+            // The stream stalls after one Service. EOF and an interrupted
+            // marked resync must both leave the installed rules in place.
             tokio::time::sleep(Duration::from_millis(220)).await;
-            assert_eq!(*rt.service_rules.lock().unwrap(), [preexisting]);
-            update("web", "10.43.0.20");
-            wait_for_rules(&rt, 2).await;
-            assert!(rt.service_rules.lock().unwrap()[1].contains("-d 10.43.0.20/32"));
-
-            // Keep a complete installed ruleset during the next legacy
-            // bootstrap and merge the partial list without losing web.
-            proxy.welcome(Some(LoadBalancerOwner::Bundled));
-            proxy.begin_sync();
-            update("web", "10.43.0.20");
-            update("db", "10.43.0.21");
-            proxy.sync_done();
-            wait_for_rules(&rt, 3).await;
+            proxy.disconnect();
+            assert_retained_kernel_rules(&rt);
             proxy.welcome(owner);
-            proxy.sync_done();
-            assert!(!proxy.ready());
-            assert_eq!(proxy.rules(None), rt.service_rules.lock().unwrap()[2]);
-            update("db", "10.43.0.22");
-            wait_for_rules(&rt, 4).await;
-            let rules = rt.service_rules.lock().unwrap()[3].clone();
-            assert!(rules.contains("-d 10.43.0.20/32") && rules.contains("-d 10.43.0.22/32"), "{rules}");
-            assert!(!rules.contains("-d 10.43.0.21/32"), "{rules}");
+            proxy.begin_sync();
+            test_cluster_ip(&proxy, "abandoned", "10.43.0.21");
+            proxy.replace_peers(&[], None);
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            proxy.disconnect();
+            assert_retained_kernel_rules(&rt);
+            assert_eq!(rt.service_rules.lock().unwrap().save(), installed);
+            assert_eq!(rt.peer_rules.lock().unwrap().applications, 2);
 
-            proxy.update("ns".into(), "db".into(), None, None);
-            wait_for_rules(&rt, 5).await;
-            let rules = rt.service_rules.lock().unwrap()[4].clone();
-            assert!(rules.contains("-d 10.43.0.20/32"), "{rules}");
-            assert!(!rules.contains("-d 10.43.0.22/32"), "{rules}");
-
+            proxy.welcome(owner);
             proxy.begin_sync();
             proxy.sync_done();
-            wait_for_rules(&rt, 6).await;
+            wait_for_rules(&rt.service_rules, 3).await;
+            wait_for_rules(&rt.peer_rules, 3).await;
+            assert!(proxy.namespace_services("ns").is_empty());
+            assert!(!rt.service_rules.lock().unwrap().save().contains("--dport"));
+            assert!(!rt.peer_rules.lock().unwrap().save().contains("--dport"));
             task.abort();
-            assert!(!rt.service_rules.lock().unwrap()[5].contains("--dport"));
         }
+    }
+
+    #[tokio::test]
+    async fn fresh_legacy_kernel_accepts_cluster_ip_and_peer_node_port_changes() {
+        let proxy = Arc::new(Proxy::new("local".into(), "192.0.2.10", None));
+        let rt = Arc::new(FakeRuntime::with_bundled_pods("10.42.1.0/24"));
+        proxy.welcome(None);
+        proxy.sync_done();
+        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[[192, 0, 2, 11].into()], None)], None);
+        // Stand in for a bound transparent listener so this exercises the
+        // real peer reconciliation without a privileged Linux socket.
+        proxy.node_ports.lock().unwrap().insert(LEGACY_PORT, PortListener {
+            kind: PortKind::NodePort, task: tokio::spawn(std::future::pending()), transparent: true,
+        });
+        let service = |ip| json!({"spec": {"type": "NodePort", "clusterIP": ip, "externalTrafficPolicy": "Local",
+            "ports": [{"port": 80, "nodePort": LEGACY_PORT}]}});
+        proxy.update("ns".into(), "web".into(), Some(service("10.43.0.20")), None);
+        let task = tokio::spawn(run(proxy.clone(), rt.clone()));
+        wait_for_rules(&rt.service_rules, 1).await;
+        wait_for_rules(&rt.peer_rules, 1).await;
+        assert!(rt.service_rules.lock().unwrap().save().contains("-d 10.43.0.20/32"));
+        assert!(rt.peer_rules.lock().unwrap().save().contains("--on-port 32020"));
+
+        let endpoints = json!({"subsets": [{"addresses": [{"ip": "10.42.1.8", "nodeName": "local"}], "ports": [{"port": 8080}]}]});
+        proxy.update("ns".into(), "web".into(), Some(service("10.43.0.20")), Some(endpoints));
+        wait_for_rules(&rt.service_rules, 2).await;
+        let installed = rt.service_rules.lock().unwrap().save();
+        assert!(installed.contains("-d 10.43.0.20/32") && installed.contains("DNAT --to-destination 10.42.1.8:8080"), "{installed}");
+        assert!(!installed.contains("-j REJECT"), "{installed}");
+
+        proxy.update("ns".into(), "web".into(), None, None);
+        wait_for_rules(&rt.service_rules, 3).await;
+        wait_for_rules(&rt.peer_rules, 2).await;
+        assert!(!rt.service_rules.lock().unwrap().save().contains("--dport"));
+        assert!(!rt.peer_rules.lock().unwrap().save().contains("--dport"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_reconnect_merges_into_the_last_authoritative_snapshot() {
+        let proxy = Arc::new(Proxy::default());
+        let rt = Arc::new(FakeRuntime::default());
+        let task = tokio::spawn(run(proxy.clone(), rt.clone()));
+        proxy.welcome(Some(LoadBalancerOwner::Bundled));
+        proxy.begin_sync();
+        test_cluster_ip(&proxy, "web", "10.43.0.20");
+        test_cluster_ip(&proxy, "db", "10.43.0.21");
+        proxy.sync_done();
+        wait_for_rules(&rt.service_rules, 1).await;
+        let installed = rt.service_rules.lock().unwrap().save();
+
+        proxy.welcome(Some(LoadBalancerOwner::Bundled));
+        test_cluster_ip(&proxy, "db", "10.43.0.22");
+        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[], None)], None);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert_eq!(rt.service_rules.lock().unwrap().save(), installed);
+        proxy.sync_done();
+        wait_for_rules(&rt.service_rules, 2).await;
+        let installed = rt.service_rules.lock().unwrap().save();
+        assert!(installed.contains("-d 10.43.0.20/32") && installed.contains("-d 10.43.0.22/32"), "{installed}");
+        assert!(!installed.contains("-d 10.43.0.21/32"), "{installed}");
+
+        proxy.welcome(None);
+        proxy.sync_done();
+        proxy.update("ns".into(), "db".into(), None, None);
+        wait_for_rules(&rt.service_rules, 3).await;
+        let installed = rt.service_rules.lock().unwrap().save();
+        assert!(installed.contains("-d 10.43.0.20/32") && !installed.contains("-d 10.43.0.22/32"), "{installed}");
+        task.abort();
     }
 
     #[test]
@@ -1091,12 +1166,14 @@ mod tests {
 
         proxy.welcome(Some(LoadBalancerOwner::External));
         assert_eq!(proxy.wanted_ports(true), all_ports);
+        proxy.begin_sync();
         proxy.update("ns".into(), "b".into(), Some(external.clone()), None);
         proxy.sync_done();
         assert_eq!(proxy.namespace_services("ns"), [external]);
         assert_eq!(proxy.wanted_ports(true), node_ports);
 
         proxy.welcome(Some(LoadBalancerOwner::Bundled));
+        proxy.begin_sync();
         proxy.update("ns".into(), "a".into(), Some(bundled.clone()), None);
         proxy.sync_done();
         assert_eq!(proxy.wanted_ports(true), BTreeMap::from([(443, LoadBalancer)]));
@@ -1202,6 +1279,7 @@ mod tests {
     fn bundled_bridge_redirects_only_pod_traffic_to_current_local_policy_node_ports() {
         let proxy = Proxy::new("local".into(), "192.168.77.81", None);
         let cidr = "10.42.1.0/24";
+        let peer_rules = |ports: &BTreeSet<u16>| proxy.peer_node_port_rules(&proxy.services.lock().unwrap(), cidr, ports);
         let internal = Ipv4Addr::new(192, 168, 77, 90);
         let external = Ipv4Addr::new(203, 0, 113, 9);
         proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[internal, external], None)], None);
@@ -1210,9 +1288,9 @@ mod tests {
             "healthCheckNodePort":32001, "ports":[{"port":80, "nodePort":32000, "protocol":"TCP"},
             {"port":53, "nodePort":32002, "protocol":"UDP"}]}});
         proxy.update("ns".into(), "front".into(), Some(service.clone()), None);
-        assert!(!proxy.peer_node_port_rules(cidr, &BTreeSet::new()).contains(" -j TPROXY "));
+        assert!(!peer_rules(&BTreeSet::new()).contains(" -j TPROXY "));
         let bound = BTreeSet::from([32000, 32001, 32002]);
-        let rules = proxy.peer_node_port_rules(cidr, &bound);
+        let rules = peer_rules(&bound);
         for ip in [internal, external] {
             assert!(rules.contains(&format!(
                 "-i litek8s0 -s 10.42.1.0/24 -d {ip}/32 -p tcp -m tcp --dport 32000 -j TPROXY --tproxy-mark 0x40000000/0x40000000 --on-port 32000"
@@ -1221,11 +1299,11 @@ mod tests {
         assert!(!rules.contains("32001") && !rules.contains("32002"), "{rules}");
         assert!(!proxy.rules(None).contains("32000"));
         proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[external], None)], None);
-        let rules = proxy.peer_node_port_rules(cidr, &bound);
+        let rules = peer_rules(&bound);
         assert!(!rules.contains(&internal.to_string()) && rules.contains(&external.to_string()), "{rules}");
         service["spec"]["externalTrafficPolicy"] = json!("Cluster");
         proxy.update("ns".into(), "front".into(), Some(service), None);
-        assert!(!proxy.peer_node_port_rules(cidr, &bound).contains("32000"));
+        assert!(!peer_rules(&bound).contains("32000"));
     }
 
     #[tokio::test]

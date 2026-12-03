@@ -355,6 +355,7 @@ struct SessionGuard<'a, R: PodRuntime> {
 
 impl<R: PodRuntime> Drop for SessionGuard<'_, R> {
     fn drop(&mut self) {
+        self.agent.proxy.disconnect();
         self.agent.clear_overlay_update();
         for task in &self.tasks {
             task.abort();

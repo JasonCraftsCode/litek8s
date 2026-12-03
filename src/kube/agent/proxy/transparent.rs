@@ -8,8 +8,9 @@ use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
 use super::super::crun::net::BRIDGE;
+use super::kernel::RuleUpdate;
 
-const CHAIN: &str = "LITEK8S-PEER-NODEPORTS";
+pub(super) const CHAIN: &str = "LITEK8S-PEER-NODEPORTS";
 const MARK: &str = "0x40000000/0x40000000";
 #[cfg(target_os = "linux")]
 const TABLE: &str = "19531";
@@ -44,15 +45,16 @@ pub(super) fn enable(socket: &socket2::Socket) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) async fn apply(rules: &str) -> anyhow::Result<()> {
+pub(in crate::kube::agent) async fn apply(update: RuleUpdate<'_>) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use tokio::process::Command;
 
-    let routed = rules.contains(" -j TPROXY ");
+    let routed = update.rules.contains(" -j TPROXY ");
     let inspect = Command::new("iptables-save").args(["-t", "mangle"]).output().await?;
     ensure!(inspect.status.success(), "failed to inspect the mangle table");
-    let installed = String::from_utf8_lossy(&inspect.stdout).lines().any(|line| line.starts_with(&format!(":{CHAIN} ")));
-    if !routed && !installed {
+    let installed = String::from_utf8_lossy(&inspect.stdout);
+    let chain_present = installed.lines().any(|line| line.starts_with(&format!(":{CHAIN} ")));
+    if !routed && !chain_present {
         return Ok(());
     }
     if routed {
@@ -90,11 +92,11 @@ pub(super) async fn apply(rules: &str) -> anyhow::Result<()> {
         let status = Command::new("sh").arg("-c").arg(setup).status().await?;
         ensure!(status.success(), "failed to set up the peer NodePort chain");
     }
-    super::super::runtime::restore_rules(rules).await
+    super::super::runtime::restore_rules(&update.restore_input(&installed)).await
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) async fn apply(_rules: &str) -> anyhow::Result<()> {
+pub(in crate::kube::agent) async fn apply(_update: RuleUpdate<'_>) -> anyhow::Result<()> {
     anyhow::bail!("transparent peer NodePorts require Linux")
 }
 
