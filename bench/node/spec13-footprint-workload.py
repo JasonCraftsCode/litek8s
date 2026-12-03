@@ -2,6 +2,7 @@
 """Measure a bundled single-node cluster from inside its disposable guest."""
 
 import argparse
+import base64
 import hashlib
 import http.client
 import json
@@ -9,8 +10,10 @@ import math
 import os
 from pathlib import Path
 import socket
+import ssl
 import statistics
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -117,8 +120,25 @@ class Sampler:
             raise self.error
 
 
-def api_get(path, timeout=REQUEST_SECS):
-    client = http.client.HTTPConnection("127.0.0.1", 6443, timeout=timeout)
+def load_api_context():
+    config = json.loads(kubectl("config", "view", "--raw", "--minify", "-o", "json"))
+    cluster = config["clusters"][0]["cluster"]
+    user = config["users"][0]["user"]
+    context = ssl.create_default_context(cadata=base64.b64decode(cluster["certificate-authority-data"]).decode("ascii"))
+    with tempfile.TemporaryDirectory(prefix="spec13-client-") as directory:
+        cert = Path(directory) / "cert.pem"
+        key = Path(directory) / "key.pem"
+        cert.write_bytes(base64.b64decode(user["client-certificate-data"]))
+        key.write_bytes(base64.b64decode(user["client-key-data"]))
+        context.load_cert_chain(cert, key)
+    return context
+
+
+def api_get(path, timeout=REQUEST_SECS, context=None):
+    if context is None:
+        client = http.client.HTTPConnection("127.0.0.1", 6443, timeout=timeout)
+    else:
+        client = http.client.HTTPSConnection("127.0.0.1", 6443, timeout=timeout, context=context)
     try:
         client.request("GET", path)
         response = client.getresponse()
@@ -156,6 +176,7 @@ def resources():
 class Workload:
     def __init__(self):
         self.uid = None
+        self.api_context = None
         self.api_latencies = []
         self.service_latencies = []
         self.startups = []
@@ -166,11 +187,10 @@ class Workload:
         require(status == 200, f"{path} returned HTTP {status}")
         return json.loads(body)
 
-    @staticmethod
-    def probe_api(path, stage):
+    def probe_api(self, path, stage):
         start = timestamp()
         try:
-            status, body = api_get(path)
+            status, body = api_get(path, context=self.api_context)
         except (OSError, http.client.HTTPException) as error:
             record("probes.jsonl", {"probe": "api", "path": path, "stage": stage,
                                     "ms": (timestamp() - start) / 1000, "error": str(error)})
@@ -224,6 +244,8 @@ class Workload:
                 if status == 200:
                     if api_ready is None:
                         api_ready = timestamp()
+                    if self.api_context is None:
+                        self.api_context = load_api_context()
                     status, body = self.probe_api(NODE_PATH, action)
                     require(status in (200, 404), f"Node GET returned HTTP {status} during {action}")
                     if status == 200:
@@ -265,7 +287,7 @@ class Workload:
         query = urllib.parse.urlencode({"watch": "true", "fieldSelector": f"metadata.name={NODE}",
                                         "resourceVersion": rv, "timeoutSeconds": seconds})
         start = timestamp()
-        status, events = api_get(f"/api/v1/nodes?{query}", timeout=seconds + REQUEST_SECS)
+        status, events = api_get(f"/api/v1/nodes?{query}", timeout=seconds + REQUEST_SECS, context=self.api_context)
         elapsed = (timestamp() - start) / 1000
         record("readiness.jsonl", {"stage": stage, "status": status, "ms": elapsed,
                                    "from_resource_version": rv})

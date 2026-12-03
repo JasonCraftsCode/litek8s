@@ -172,6 +172,7 @@ class GuestTests(unittest.TestCase):
     def test_restart_requires_same_ready_node_and_reads_named_systemd_properties(self):
         workload = guest.Workload()
         workload.uid = "old"
+        workload.api_context = object()
         node = {"metadata": {"uid": "old", "resourceVersion": "42"},
                 "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
         with patch.object(guest, "command", side_effect=["12", "", "ExecMainStartTimestampMonotonic=8\nMainPID=15\n"]), \
