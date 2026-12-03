@@ -13,6 +13,8 @@ the checkout. For example, the ARM64 Linux path is
 automatically. A clean CI checkout needs the profile in its `pgo/` directory
 before it builds. An explicit profile generation or usage flag takes
 precedence. The `stock` command follows the same release build defaults.
+`bench/pgo-build.sh merge "$out"` writes the merged five-role profile
+from `"$out/raw"` for use by the release workflow.
 
 For resource tracking, save the PGO binary from each revision and use the
 same checkout of the benchmark harness for both runs. The standard guest

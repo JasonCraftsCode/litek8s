@@ -2,7 +2,7 @@
 # Build stock, training, or PGO litek8s on Linux from the same checkout/toolchain.
 set -euo pipefail
 
-[[ $# -eq 2 ]] || { echo "usage: $0 stock|train|optimize|optimize-core|optimize-shim OUTPUT_DIR" >&2; exit 2; }
+[[ $# -eq 2 ]] || { echo "usage: $0 stock|train|merge|optimize|optimize-core|optimize-shim OUTPUT_DIR" >&2; exit 2; }
 [[ $(uname -s) == Linux ]] || { echo "Build and train on the Linux release target under test." >&2; exit 2; }
 mode=$1
 mkdir -p "$2"
@@ -22,7 +22,7 @@ case "$mode" in
         mkdir -p "$out/raw"
         flags+=" --cfg litek8s_pgo_training -Cprofile-generate=$out/raw"
         ;;
-    optimize|optimize-core|optimize-shim)
+    merge|optimize|optimize-core|optimize-shim)
         profdata="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata"
         [[ -x "$profdata" ]] || { echo "Install the matching llvm-tools-preview component." >&2; exit 2; }
         workloads=(shim worker follower single leader)
@@ -64,6 +64,7 @@ PY
             inputs+=("--weighted-input=${weights[$i]},$out/$workload.profdata")
         done
         "$profdata" merge -o "$out/$profile" "${inputs[@]}"
+        if [[ "$mode" == merge ]]; then exit 0; fi
         flags+=" -Cprofile-use=$out/$profile"
         ;;
     *) echo "unknown build mode: $mode" >&2; exit 2 ;;
