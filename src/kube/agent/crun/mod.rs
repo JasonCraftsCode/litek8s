@@ -47,7 +47,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::cni;
 use super::runtime::{
-    ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_POD_UID, LABEL_TMPFS, LogOptions, MachineInfo, MountSource, PodRuntime, RuntimeContainer, RuntimeContainerState,
+    ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_HASH, LABEL_POD_UID, LABEL_TMPFS, LogOptions, MachineInfo, MountSource, PodRuntime, RuntimeContainer, RuntimeContainerState,
     SandboxInfo, SandboxSpec,
 };
 
@@ -67,6 +67,12 @@ struct ContainerMeta {
     cgroup: String,
     /// The process spec, reused for exec.
     process: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pod_resources: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restarting_for_resize: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resource_update_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -851,6 +857,9 @@ impl CrunPods {
             image_id: image.id,
             cgroup,
             process: config["process"].clone(),
+            pod_resources: spec.pod_resources.clone(),
+            restarting_for_resize: false,
+            resource_update_fields: Vec::new(),
         })
     }
 
@@ -872,6 +881,63 @@ impl CrunPods {
         );
         Ok(self.cgroup_dir(&meta.cgroup))
     }
+}
+
+fn resize_settings(actual: &Value, desired: &Value, interrupted: &[String]) -> Value {
+    use crate::kube::resize;
+    let settings = |resources| {
+        spec::workload_resources(resize::memory_limit(resources), resize::cpu_limit(resources), resize::cpu_request(resources))
+    };
+    let old = settings(actual);
+    let new = settings(desired);
+    let mut result = json!({});
+    let retry_cpu = interrupted.iter().any(|field| field == "cpu");
+    if old["cpu"] != new["cpu"] || retry_cpu {
+        let mut cpu = new["cpu"].as_object().cloned().unwrap_or_default();
+        if !cpu.contains_key("quota") && (retry_cpu || old["cpu"].get("quota").is_some()) {
+            cpu.insert("quota".into(), json!(-1));
+            cpu.insert("period".into(), json!(100_000));
+        }
+        result["cpu"] = Value::Object(cpu);
+    }
+    if old["memory"] != new["memory"] || interrupted.iter().any(|field| field == "memory") {
+        result["memory"] = if new["memory"].is_null() { json!({"limit": -1, "swap": -1}) } else { new["memory"].clone() };
+    }
+    result
+}
+
+fn check_memory_resize(cgroup: &Path, limit: i64) -> Result<()> {
+    let current_max = std::fs::read_to_string(cgroup.join("memory.max")).context("read container memory.max")?;
+    if current_max.trim() == "max" || current_max.trim().parse::<i64>()? > limit {
+        let usage: i64 = std::fs::read_to_string(cgroup.join("memory.current"))
+            .context("read container memory.current")?.trim().parse()?;
+        anyhow::ensure!(usage < limit, "memory limit ({limit}) below current usage ({usage})");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn pod_resize_cgroup_settings_handle_equivalence_and_memory_usage() -> Result<()> {
+    let cpu = |req, limit| json!({"requests":{"cpu":req}, "limits":{"cpu":limit}});
+    // Both configurations hit the minimum effective quota.
+    assert_eq!(resize_settings(&cpu("2m", "10m"), &cpu("1m", "5m"), &[]), json!({}));
+    let desired = json!({"requests":{"cpu":"250m"}, "limits":{"cpu":"500m", "memory":"32Mi"}});
+    let settings = resize_settings(&json!({}), &desired, &[]);
+    assert_eq!(settings, json!({
+        "cpu": {"period": 100_000, "quota": 50_000, "shares": 256},
+        "memory": {"limit": 33_554_432, "swap": 33_554_432},
+    }));
+    assert_eq!(resize_settings(&desired, &desired, &["memory".into()]),
+        json!({"memory": {"limit": 33_554_432, "swap": 33_554_432}}));
+    let work = tempfile::tempdir()?;
+    std::fs::write(work.path().join("memory.max"), "max\n")?;
+    std::fs::write(work.path().join("memory.current"), "33554432\n")?;
+    assert!(check_memory_resize(work.path(), 33_554_432).is_err());
+    assert!(check_memory_resize(work.path(), 64 * 1024 * 1024).is_ok());
+    std::fs::write(work.path().join("memory.max"), "33554432\n")?;
+    assert!(check_memory_resize(work.path(), 33_554_432).is_ok(), "a committed kernel limit is idempotent");
+    Ok(())
 }
 
 fn kill_cgroup(dir: &Path) -> std::io::Result<()> {
@@ -1307,6 +1373,9 @@ impl PodRuntime for CrunPods {
                 state: if running { RuntimeContainerState::Running } else { RuntimeContainerState::Exited },
                 started_at,
                 image_id: meta.image_id,
+                pod_resources: meta.pod_resources,
+                restarting_for_resize: meta.restarting_for_resize,
+                resource_update_pending: !meta.resource_update_fields.is_empty(),
                 ..Default::default()
             };
             match exit {
@@ -1327,6 +1396,47 @@ impl PodRuntime for CrunPods {
             state: if Self::sandbox_running(&s) { RuntimeContainerState::Running } else { RuntimeContainerState::Exited },
             ..Default::default()
         }))
+    }
+
+    fn supports_resize(&self) -> bool {
+        true
+    }
+
+    async fn update_resources(&self, id: &str, actual: &Value, desired: &Value, spec_hash: &str) -> Result<()> {
+        let Some(mut meta) = self.read_container_meta_strict(id)? else { bail!("container {id} not found") };
+        anyhow::ensure!(self.container_running(&meta)?, "container {id} exited before resize");
+        let limits = resize_settings(actual, desired, &meta.resource_update_fields);
+        let meta_path = self.container_dir(id).join("meta.json");
+
+        if let Some(limit) = limits.pointer("/memory/limit").and_then(Value::as_i64).filter(|n| *n > 0) {
+            let cgroup = self.workload_cgroup(&meta)?;
+            check_memory_resize(&cgroup, limit)?;
+        }
+        if let Some(fields) = limits.as_object().filter(|map| !map.is_empty()) {
+            // crun can apply some fields before an error. Keep the affected
+            // cgroups dirty until the whole update succeeds, even on rollback.
+            meta.resource_update_fields = fields.keys().cloned().collect();
+            write_json(&meta_path, &meta)?;
+            let mut file = tempfile::NamedTempFile::new_in(self.container_dir(id))?;
+            serde_json::to_writer(file.as_file_mut(), &limits)?;
+            self.crun(&["update", "--resources", file.path().to_str().context("container path is not UTF-8")?, id]).await?;
+        }
+
+        // If the agent stops before this commit, the same resource update
+        // can be issued again. Container identity and logs survive it.
+        meta.pod_resources = Some(desired.clone());
+        meta.labels.insert(LABEL_HASH.into(), spec_hash.into());
+        meta.resource_update_fields.clear();
+        write_json(&meta_path, &meta)
+    }
+
+    fn mark_resize_restart(&self, id: &str) -> Result<()> {
+        let Some(mut meta) = self.read_container_meta_strict(id)? else { bail!("container {id} not found") };
+        if !meta.restarting_for_resize {
+            meta.restarting_for_resize = true;
+            write_json(&self.container_dir(id).join("meta.json"), &meta)?;
+        }
+        Ok(())
     }
 
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
@@ -1707,6 +1817,9 @@ mod device_plugin_teardown_tests {
         write_json(&file, &ContainerMeta {
             id: id.into(), name: "app".into(), labels: HashMap::from([(LABEL_POD_UID.into(), "holding".into())]),
             sandbox: "sandbox".into(), image_id: "image".into(), cgroup: "/litek8s/podholding/live".into(), process: Value::Null,
+            pod_resources: None,
+            restarting_for_resize: false,
+            resource_update_fields: Vec::new(),
         })?;
 
         let saved = std::fs::read(&file)?;
@@ -1809,6 +1922,9 @@ mod device_plugin_teardown_tests {
         write_json(&bundle.join("meta.json"), &ContainerMeta {
             id: id.into(), name: "app".into(), labels: HashMap::from([(LABEL_POD_UID.into(), "holding".into())]),
             sandbox: "sandbox".into(), image_id: "image".into(), cgroup: "/litek8s/podholding/shim-dead".into(), process: Value::Null,
+            pod_resources: None,
+            restarting_for_resize: false,
+            resource_update_fields: Vec::new(),
         })?;
         let mut exits = runtime.inner.exits_rx.lock().unwrap().take().unwrap();
         // The pid is already gone. The populated cgroup still owns the device.
@@ -1898,6 +2014,62 @@ mod tests {
                 cni_delete_failures: Mutex::new(0),
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn pod_resize_crun_update_recovers_a_failed_command_on_rollback() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let mut pods = open(root.path());
+        let command = root.path().join("crun");
+        std::fs::write(&command, r#"#!/bin/sh
+test "$3" = update && test "$4" = --resources || exit 42
+cp "$5" "$0.last-update" || exit 43
+test ! -f "$0.fail"
+"#)?;
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700))?;
+        let inner = Arc::get_mut(&mut pods.inner).unwrap();
+        inner.crun = command;
+
+        let id = "workload";
+        let original = json!({"requests":{"cpu":"100m"}, "limits":{"cpu":"200m","memory":"32Mi"}});
+        let desired = json!({"requests":{"cpu":"150m"}, "limits":{"cpu":"300m","memory":"16Mi"}});
+        let meta = ContainerMeta {
+            id: id.into(), name: "app".into(), labels: HashMap::new(), sandbox: "sandbox".into(),
+            image_id: "image".into(), cgroup: "/litek8s/podsandbox/workload".into(), process: Value::Null,
+            pod_resources: Some(original.clone()), restarting_for_resize: false, resource_update_fields: Vec::new(),
+        };
+        let bundle = pods.container_dir(id);
+        let cgroup = pods.workload_cgroup(&meta)?;
+        std::fs::create_dir_all(&bundle)?;
+        std::fs::create_dir_all(&cgroup)?;
+        std::fs::write(cgroup.join("cgroup.events"), "populated 1\n")?;
+        std::fs::write(cgroup.join("memory.current"), "8388608\n")?;
+        std::fs::write(cgroup.join("memory.max"), "33554432\n")?;
+        write_json(&bundle.join("meta.json"), &meta)?;
+
+        let fault = root.path().join("crun.fail");
+        std::fs::write(&fault, "")?;
+        assert!(pods.update_resources(id, &original, &desired, "resize:compatible").await.is_err());
+        let interrupted = pods.inspect(id).await?.unwrap();
+        assert!(interrupted.resource_update_pending);
+        assert_eq!(interrupted.pod_resources.as_ref(), Some(&original));
+        let sent: Value = read_json(&root.path().join("crun.last-update")).context("missing update payload")?;
+        assert_eq!(sent["cpu"]["quota"], 30_000);
+        assert_eq!(sent["memory"]["limit"], 16_777_216);
+
+        std::fs::remove_file(fault)?;
+        pods.update_resources(id, &original, &original, "resize:compatible").await?;
+        let sent: Value = read_json(&root.path().join("crun.last-update")).context("missing rollback payload")?;
+        assert_eq!(sent["cpu"]["quota"], 20_000);
+        assert_eq!(sent["memory"]["limit"], 33_554_432);
+        let restored = pods.inspect(id).await?.unwrap();
+        assert!(!restored.resource_update_pending);
+        assert_eq!(restored.pod_resources, Some(original));
+        assert_eq!(restored.state, RuntimeContainerState::Running);
+        assert_eq!(pods.container_meta(id).unwrap().labels[LABEL_HASH], "resize:compatible");
+        Ok(())
     }
 
     #[tokio::test]
@@ -2009,6 +2181,9 @@ mod tests {
                 image_id: "img".into(),
                 cgroup: "/litek8s/podsb_existing/ctr-existing".into(),
                 process: Value::Null,
+                pod_resources: None,
+                restarting_for_resize: false,
+                resource_update_fields: Vec::new(),
             },
         )
         .unwrap();
@@ -2032,6 +2207,9 @@ mod tests {
             image_id: "img".into(),
             cgroup: "/litek8s/podsb_existing/ctr-legacy".into(),
             process: Value::Null,
+            pod_resources: None,
+            restarting_for_resize: false,
+            resource_update_fields: Vec::new(),
         }).unwrap();
 
         let prelaunch_ctr = pods.container_dir("ctr-prelaunch");
@@ -2051,6 +2229,9 @@ mod tests {
                 image_id: "img".into(),
                 cgroup: "/litek8s/podsb_existing/ctr-prelaunch-meta".into(),
                 process: Value::Null,
+                pod_resources: None,
+                restarting_for_resize: false,
+                resource_update_fields: Vec::new(),
             },
         )
         .unwrap();
@@ -2102,6 +2283,9 @@ mod tests {
             image_id: "img".into(),
             cgroup: format!("/litek8s/podsb_1/{id}"),
             process: Value::Null,
+            pod_resources: None,
+            restarting_for_resize: false,
+            resource_update_fields: Vec::new(),
         };
         write_json(&dir.join("meta.json"), &meta).unwrap();
         let cgroup = pods.workload_cgroup(&meta).unwrap();
@@ -2185,6 +2369,9 @@ mod tests {
                 image_id: "img".into(),
                 cgroup: rel_cgroup,
                 process: Value::Null,
+                pod_resources: None,
+                restarting_for_resize: false,
+                resource_update_fields: Vec::new(),
             },
         )
         .unwrap();

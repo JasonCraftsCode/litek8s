@@ -3280,7 +3280,7 @@ async fn resource_request(
         }
         (&Method::DELETE, None, None) => state.delete_collection(rt, ns, req).await,
         (&Method::GET, Some(name), None | Some("status")) => state.get(rt, ns, name, req).await,
-        (&Method::GET, Some(name), Some("ephemeralcontainers")) if is_pods(rt) => state.get(rt, ns, name, req).await,
+        (&Method::GET, Some(name), Some("ephemeralcontainers" | "resize")) if is_pods(rt) => state.get(rt, ns, name, req).await,
         (&Method::PUT, Some(name), None | Some("status")) => {
             state.update(rt, ns, name, target.sub.as_deref(), req).await
         }
@@ -3294,13 +3294,13 @@ async fn resource_request(
         (&Method::PATCH, Some(name), Some("approval")) if rt.plural == "certificatesigningrequests" => {
             state.patch(rt, ns, name, Some("status"), req).await
         }
-        (&Method::PUT, Some(name), Some("ephemeralcontainers")) if is_pods(rt) => {
+        (&Method::PUT, Some(name), Some("ephemeralcontainers" | "resize")) if is_pods(rt) => {
             state.update(rt, ns, name, target.sub.as_deref(), req).await
         }
         (&Method::PATCH, Some(name), None | Some("status")) => {
             state.patch(rt, ns, name, target.sub.as_deref(), req).await
         }
-        (&Method::PATCH, Some(name), Some("ephemeralcontainers")) if is_pods(rt) => {
+        (&Method::PATCH, Some(name), Some("ephemeralcontainers" | "resize")) if is_pods(rt) => {
             state.patch(rt, ns, name, target.sub.as_deref(), req).await
         }
         (&Method::DELETE, Some(name), None) => state.delete(rt, ns, name, req).await,
@@ -4687,6 +4687,13 @@ impl ApiState {
             if json_patch.is_none() {
                 quantity_json::normalize_resource(rt, sub, &mut target);
             }
+            if is_pods(rt) && sub == Some("resize") {
+                let uid = meta(&target).get("uid").and_then(Value::as_str).filter(|uid| !uid.is_empty());
+                if uid.is_some_and(|uid| meta(&old).get("uid").and_then(Value::as_str) != Some(uid)) {
+                    return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+                }
+                pod_subresource_version(rt, sub, name, &old, resource_version(&target))?;
+            }
             let prior = if sub == Some("status") && is_persistent_volume_claim(rt) { &old } else { &claimed };
             let incoming = target.pointer("/metadata/managedFields").cloned().filter(|m| Some(m) != prior.pointer("/metadata/managedFields"));
             let mut allocation = self.service_allocation(req.dry_run());
@@ -5931,6 +5938,16 @@ impl ApiState {
                 "the name of the object ({body_name}) does not match the name on the URL ({url_name})"
             )));
         }
+        if is_pods(rt) && sub == Some("resize") {
+            if let Some(namespace) = meta(&new).get("namespace").and_then(Value::as_str).filter(|ns| !ns.is_empty())
+                && meta(old).get("namespace").and_then(Value::as_str) != Some(namespace)
+            {
+                return Err(ApiError::bad_request("the namespace of the object does not match the namespace on the URL"));
+            }
+            let object = super::resize::prepare(old, &new)
+                .map_err(|err| ApiError::invalid_fields(rt, url_name, &[err]))?;
+            return Ok(PreparedUpdate { object, peer: None });
+        }
         if sub == Some("ephemeralcontainers") {
             // Only spec.ephemeralContainers changes through this subresource.
             let mut result = old.clone();
@@ -6509,7 +6526,8 @@ impl ApiState {
             }
             config
         });
-        let config = scoped_config.as_ref().unwrap_or(config);
+        let resize_config = (is_pods(rt) && sub == Some("resize")).then(|| super::resize::apply_config(config));
+        let config = resize_config.as_ref().or(scoped_config.as_ref()).unwrap_or(config);
         let force = req.q("force") == Some("true");
         let mut result = super::managed::apply(live.as_ref(), config, base.clone(), &request, force, ty);
         // Moving from client-side to server-side apply: conflicts only with
@@ -8336,7 +8354,7 @@ struct InternalAdmission<'a> {
 }
 
 fn is_pod_spec_preserving_subresource(rt: &ResourceType, sub: Option<&str>) -> bool {
-    is_pods(rt) && matches!(sub, Some("status" | "ephemeralcontainers"))
+    is_pods(rt) && matches!(sub, Some("status" | "ephemeralcontainers" | "resize"))
 }
 
 fn pod_subresource_version(
@@ -8372,6 +8390,11 @@ fn enforce_effective_pod_affinity(attrs: &admission::Attributes<'_>, obj: &mut V
             }
         }
     }
+    if attrs.sub == Some("resize") && let Some(old) = attrs.old {
+        *obj = super::resize::prepare(old, obj)
+            .map_err(|err| ApiError::invalid_fields(attrs.rt, attrs.name, &[err]))?;
+        return Ok(());
+    }
     if let Some(sub) = attrs.sub {
         if matches!(sub, "status" | "ephemeralcontainers") && let Some(old) = attrs.old {
             let ephemeral = (sub == "ephemeralcontainers")
@@ -8388,6 +8411,11 @@ fn enforce_effective_pod_affinity(attrs: &admission::Attributes<'_>, obj: &mut V
             }
         }
         return Ok(());
+    }
+    // Keep the pre-binding resource edits supported by earlier litek8s
+    // releases. A bound Pod needs the resize strategy and node admission.
+    if attrs.old.is_some_and(|old| pod_node_assignment(old).is_some() && super::resize::resources_changed(old, obj)) {
+        return Err(ApiError::invalid_fields(attrs.rt, attrs.name, &["spec: Forbidden: pod container resources can only be changed through pods/resize".into()]));
     }
     defaults::normalize_pod_affinity_values(obj);
     if attrs.operation == "CREATE" {
@@ -8619,6 +8647,17 @@ impl ApiState {
             let errors = super::validation::storage_version_migration_status(obj, old);
             if !errors.is_empty() {
                 return Err(ApiError::invalid_fields(attrs.rt, attrs.name, &errors));
+            }
+        }
+        if is_pods(attrs.rt) && attrs.sub == Some("resize") && let Some(old) = attrs.old {
+            let (ranges, _) = self.store.list("", "limitranges", Some(attrs.namespace));
+            let mut candidate = obj.clone();
+            let errors = super::validation::apply_limit_ranges(&mut candidate, &ranges);
+            if !errors.is_empty() {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", super::validation::join(&errors)));
+            }
+            if let Some(message) = super::quota::resize_exceeded(&self.store, attrs.namespace, old, obj) {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", message));
             }
         }
         if matches!(attrs.operation, "CREATE" | "UPDATE") {

@@ -27,6 +27,9 @@ type ImageVolumeRequest = (String, String, String, ImagePullPolicy, Option<(Stri
 #[derive(Default)]
 pub(super) struct FakeRuntime {
     pub(super) cri: bool,
+    resize: bool,
+    pub(super) resize_failures: Mutex<usize>,
+    resize_restarts: Mutex<Vec<String>>,
     pub(super) prepared_volume_roots: Mutex<Vec<(String, String)>>,
     pub(super) containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
@@ -89,6 +92,10 @@ impl FakeRuntime {
 impl FakeRuntime {
     pub(super) fn with_bundled_pods(cidr: &str) -> Self {
         Self { pod_cidr: Some(cidr.into()), ..Self::default() }
+    }
+
+    pub(super) fn with_resize() -> Self {
+        Self { resize: true, split_start: true.into(), ..Self::default() }
     }
 }
 
@@ -157,7 +164,7 @@ impl FakeIptables {
 
 impl PodRuntime for FakeRuntime {
     fn scheme(&self) -> &'static str {
-        if self.cri { "containerd" } else { "docker" }
+        if self.cri { "containerd" } else if self.resize { "crun" } else { "docker" }
     }
     async fn machine(&self) -> Result<MachineInfo> {
         Ok(MachineInfo { cpus: 2, memory: 4 << 30, arch: "amd64".into(), os: "linux".into(), ..Default::default() })
@@ -283,8 +290,12 @@ impl PodRuntime for FakeRuntime {
                 _ => None,
             })
             .collect();
+        let restarting_for_resize = self.resize_restarts.lock().unwrap().iter().any(|attempt| attempt == id);
         Ok(Some(ContainerInfo {
             state,
+            pod_resources: self.containers.lock().unwrap().get(id).and_then(|spec| spec.pod_resources.clone()),
+            restarting_for_resize,
+            exit_code: (state == RuntimeContainerState::Exited && restarting_for_resize).then_some(0),
             unstarted_service_env_hash: labels.get(LABEL_SERVICE_ENV_HASH).cloned().filter(|_| unstarted),
             volume_sources_hash: labels.get(LABEL_VOLUME_SOURCES_HASH).cloned(),
             configured_mounts,
@@ -300,6 +311,28 @@ impl PodRuntime for FakeRuntime {
         }
         Err(std::io::ErrorKind::ConnectionRefused.into())
     }
+    fn supports_resize(&self) -> bool {
+        self.resize
+    }
+
+    async fn update_resources(&self, id: &str, _: &Value, desired: &Value, spec_hash: &str) -> Result<()> {
+        let mut failures = self.resize_failures.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            bail!("memory limit (16777216) below current usage (25000000)");
+        }
+        self.containers.lock().unwrap().get_mut(id).expect("running attempt").pod_resources = Some(desired.clone());
+        if let Some(container) = self.listed.lock().unwrap().iter_mut().find(|c| c.id == id) {
+            container.labels.insert(LABEL_HASH.into(), spec_hash.into());
+        }
+        Ok(())
+    }
+
+    fn mark_resize_restart(&self, id: &str) -> Result<()> {
+        self.resize_restarts.lock().unwrap().push(id.into());
+        Ok(())
+    }
+
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
         self.stops.lock().unwrap().push((id.to_string(), grace));
         self.stop_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

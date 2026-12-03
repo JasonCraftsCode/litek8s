@@ -1372,6 +1372,14 @@ async fn handle_message(
                 eprintln!("apiserver: local volume reclaim of {name} on {node}: {error}");
             }
         }
+        Message::Get { id, resource, namespace, name } if resource == crate::kube::resize::RESOURCE => {
+            let fresh = match api.ha() {
+                Some(cluster) => cluster.read_barrier().await.is_ok(),
+                None => true,
+            };
+            let object = if fresh { crate::kube::resize::allocate(api, node, &namespace, &name) } else { None };
+            let _ = tx.send(Frame::Control(Message::GetResult { id, object })).await;
+        }
         Message::Get { id, resource, namespace, name } => {
             let mut object = lookup(api, node, &resource, &namespace, &name);
             // An agent needs current Node labels for mount affinity. A reclaim
@@ -1614,12 +1622,13 @@ fn waiting_events(pod: &Value, status: &Value) -> Vec<(&'static str, &'static st
 
 /// Store a pod status reported by its node, keeping conditions owned by the
 /// control plane (PodScheduled, DisruptionTarget).
-fn apply_pod_status(api: &ApiState, ns: &str, name: &str, uid: &str, mut status: Value) {
+fn apply_pod_status(api: &ApiState, ns: &str, name: &str, uid: &str, reported: Value) {
     for _ in 0..8 {
         let Some(pod) = api.get_object("", "pods", ns, name) else { return };
         if util::uid(&pod) != uid {
             return;
         }
+        let mut status = reported.clone();
         let observed = status.get("observedGeneration").and_then(Value::as_i64).filter(|&generation| generation > 0);
         let previous = pod.pointer("/status/observedGeneration").and_then(Value::as_i64).unwrap_or(0);
         if observed.is_some_and(|generation| generation < previous) {
@@ -1648,6 +1657,7 @@ fn apply_pod_status(api: &ApiState, ns: &str, name: &str, uid: &str, mut status:
         if let Some(claims) = pod.pointer("/status/resourceClaimStatuses") {
             status["resourceClaimStatuses"] = claims.clone();
         }
+        crate::kube::resize::preserve_allocations(&pod, &mut status);
         let started = newly_started(&pod, &status);
         let waiting = waiting_events(&pod, &status);
         match util::write_status(api, "", "pods", &pod, status.clone()) {

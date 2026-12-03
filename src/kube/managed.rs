@@ -997,6 +997,18 @@ pub struct Scope<'a> {
 fn reset(set: &mut Set, scope: Scope) {
     match scope.subresource {
         "status" => set.remove_subtree(&Pe::Field("spec".into())),
+        "resize" => {
+            let mut scoped = Set::default();
+            for path in set.paths() {
+                if matches!(path.as_slice(), [Pe::Field(spec), Pe::Field(list), Pe::Key(_), Pe::Field(field), ..]
+                    if spec == "spec" && matches!(list.as_str(), "containers" | "initContainers")
+                        && matches!(field.as_str(), "resources" | "resizePolicy"))
+                {
+                    scoped.insert(&path);
+                }
+            }
+            *set = scoped;
+        }
         "" if scope.has_status => set.remove_subtree(&Pe::Field("status".into())),
         _ => {}
     }
@@ -1138,9 +1150,13 @@ pub fn update(old: &Value, new: &Value, base: Vec<Entry>, req: &Request, ty: Ty)
     let mut changed = cmp.added.union(&cmp.modified);
     strip(&mut changed);
     reset(&mut changed, req.scope);
+    let mut removed = cmp.removed;
+    if req.scope.subresource == "resize" {
+        reset(&mut removed, req.scope);
+    }
     let mut entries = base;
     for e in entries.iter_mut() {
-        e.set = e.set.difference(&changed).difference(&cmp.removed);
+        e.set = e.set.difference(&changed).difference(&removed);
     }
     if !changed.is_empty() {
         let me = Entry {

@@ -38,6 +38,7 @@ mod proxy;
 pub mod quota;
 pub mod quantity;
 mod quantity_json;
+mod resize;
 pub mod rbac;
 pub mod registry;
 pub mod sa_token;

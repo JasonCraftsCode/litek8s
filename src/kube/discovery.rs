@@ -108,6 +108,7 @@ fn subresources(rt: &ResourceType) -> Vec<&'static str> {
             "log",
             "portforward",
             "proxy",
+            "resize",
         ]),
         ("", "services") => subs.push("proxy"),
         ("", "namespaces") => subs.push("finalize"),

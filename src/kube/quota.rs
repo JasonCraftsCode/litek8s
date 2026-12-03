@@ -208,6 +208,14 @@ pub fn used(store: &Store, quota: &Value) -> Map<String, Value> {
 
 /// Admission: the message when creating `obj` would exceed a quota.
 pub fn exceeded(store: &Store, group: &str, plural: &str, ns: &str, obj: &Value) -> Option<String> {
+    exceeded_by(store, group, plural, ns, obj, None)
+}
+
+pub(super) fn resize_exceeded(store: &Store, ns: &str, old: &Value, obj: &Value) -> Option<String> {
+    exceeded_by(store, "", "pods", ns, obj, Some(old))
+}
+
+fn exceeded_by(store: &Store, group: &str, plural: &str, ns: &str, obj: &Value, old: Option<&Value>) -> Option<String> {
     let (quotas, _) = store.list("", "resourcequotas", Some(ns));
     for quota in &quotas {
         let used_now = used(store, quota);
@@ -215,8 +223,9 @@ pub fn exceeded(store: &Store, group: &str, plural: &str, ns: &str, obj: &Value)
         let mut used_list = Vec::new();
         let mut limited = Vec::new();
         for (resource, hard) in quota.pointer("/spec/hard").and_then(Value::as_object).into_iter().flatten() {
-            let delta = usage_of(quota, group, plural, obj, resource);
-            if delta == 0 {
+            let previous = old.map_or(0, |old| usage_of(quota, group, plural, old, resource));
+            let delta = usage_of(quota, group, plural, obj, resource) - previous;
+            if delta <= 0 {
                 continue;
             }
             let cur = used_now.get(resource).and_then(quantity::milli_of).unwrap_or(0);

@@ -510,29 +510,36 @@ fn seccomp(strict: bool) -> Value {
     json!({"defaultAction": "SCMP_ACT_ALLOW", "syscalls": syscalls})
 }
 
-/// cgroup v2 limits: memory (no swap), CPU quota per 100 ms period from the
-/// limit and weight from the request (as `cpu.shares`, which crun converts).
-fn resources(spec: &ContainerSpec) -> Value {
-    let mut r = json!({"devices": devices(spec.privileged)});
-    if let Some(limit) = spec.memory_limit.filter(|m| *m > 0) {
-        r["memory"] = json!({"limit": limit, "swap": limit});
+/// Memory uses no swap when limited. CPU limits use a 100 ms period,
+/// with a 1 ms minimum quota and shares converted to weight by crun.
+pub(super) fn workload_resources(memory: Option<i64>, nano_cpus: Option<i64>, cpu_request: Option<i64>) -> Value {
+    let mut resources = json!({});
+    if let Some(limit) = memory.filter(|m| *m > 0) {
+        resources["memory"] = json!({"limit": limit, "swap": limit});
     }
     let mut cpu = serde_json::Map::new();
-    if let Some(nano) = spec.nano_cpus.filter(|n| *n > 0) {
+    if let Some(nano) = nano_cpus.filter(|n| *n > 0) {
         let period: i64 = 100_000;
         cpu.insert("period".into(), json!(period));
-        cpu.insert("quota".into(), json!((nano * period / 1_000_000_000).max(1000)));
+        cpu.insert("quota".into(), json!((nano / (1_000_000_000 / period)).max(1000)));
     }
-    if let Some(milli) = spec.cpu_request_milli.filter(|m| *m > 0) {
-        cpu.insert("shares".into(), json!((milli * 1024 / 1000).max(2)));
+    if let Some(milli) = cpu_request {
+        let shares = (i128::from(milli) * 1024 / 1000).clamp(2, 262_144);
+        cpu.insert("shares".into(), json!(shares as u64));
     }
     if !cpu.is_empty() {
-        r["cpu"] = Value::Object(cpu);
+        resources["cpu"] = Value::Object(cpu);
     }
+    resources
+}
+
+fn resources(spec: &ContainerSpec) -> Value {
+    let mut resources = workload_resources(spec.memory_limit, spec.nano_cpus, spec.cpu_request_milli);
+    resources["devices"] = devices(spec.privileged);
     if let Some(limit) = spec.pids_limit.filter(|n| *n > 0) {
-        r["pids"] = json!({"limit": limit});
+        resources["pids"] = json!({"limit": limit});
     }
-    r
+    resources
 }
 
 /// Mount entries: the standard Linux set, the pod's files, then the

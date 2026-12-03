@@ -225,6 +225,8 @@ pub struct ContainerSpec {
     pub nano_cpus: Option<i64>,
     /// The CPU request, for the container's CPU weight.
     pub cpu_request_milli: Option<i64>,
+    /// Pod resource requirements recorded with a bundled runtime attempt.
+    pub pod_resources: Option<serde_json::Value>,
     pub sysctls: HashMap<String, String>,
     /// `allowPrivilegeEscalation: false`.
     pub no_new_privileges: bool,
@@ -333,6 +335,10 @@ pub struct ContainerInfo {
     pub volume_sources_hash: Option<String>,
     /// CRI container path and host source pairs as configured at creation.
     pub configured_mounts: Vec<(String, String)>,
+    /// Requirements last applied to this attempt, independent of Pod spec.
+    pub pod_resources: Option<serde_json::Value>,
+    pub restarting_for_resize: bool,
+    pub resource_update_pending: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -409,6 +415,19 @@ pub trait PodRuntime: Send + Sync + 'static {
     /// Start an attempt already registered for exit delivery and observed as Created.
     fn start_created(&self, _id: &str) -> impl Future<Output = Result<()>> + Send {
         async { bail!("runtime cannot resume a created container") }
+    }
+    fn supports_resize(&self) -> bool {
+        false
+    }
+    fn update_resources(
+        &self, _id: &str, _actual: &serde_json::Value, _desired: &serde_json::Value, _spec_hash: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { bail!("runtime does not support container resize") }
+    }
+    /// Persist the intent before stopping, so a clean exit can be
+    /// distinguished from a planned restart after agent recovery.
+    fn mark_resize_restart(&self, _id: &str) -> Result<()> {
+        bail!("runtime does not support container resize")
     }
     fn stop(&self, id: &str, grace: Duration) -> impl Future<Output = Result<()>> + Send;
     /// Release a terminal Pod sandbox after its workload containers stop.

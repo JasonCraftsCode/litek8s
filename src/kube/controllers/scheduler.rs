@@ -112,27 +112,60 @@ fn extended_resource_used<'a>(pods: impl Iterator<Item = &'a Value>, resource: &
         .sum()
 }
 
-/// Requested (milli-cpu, memory bytes) of a pod: the sum over containers,
-/// or the largest init container if that is bigger.
+/// Requested (milli-cpu, memory bytes), with restartable init containers
+/// continuing to use resources after the next init container starts.
 pub(crate) fn pod_requests(spec: &Value) -> (i128, i128) {
-    let req = |c: &Value, res: &str| {
-        c.pointer(&format!("/resources/requests/{res}"))
-            .or_else(|| c.pointer(&format!("/resources/limits/{res}")))
-            .and_then(quantity::milli_of)
-            .unwrap_or(0)
+    pod_requests_with(spec, |_, container, res| spec_request(container, res))
+}
+
+fn spec_request(container: &Value, res: &str) -> i128 {
+    let resources = &container["resources"];
+    resources["requests"].get(res).or_else(|| resources["limits"].get(res))
+        .and_then(quantity::milli_of).unwrap_or(0)
+}
+
+fn pod_requests_with(spec: &Value, req: impl Fn(&str, &Value, &str) -> i128) -> (i128, i128) {
+    let peak = |res| {
+        let mut sidecars = 0;
+        let mut init_peak = 0;
+        for c in spec["initContainers"].as_array().into_iter().flatten() {
+            let amount = req("initContainerStatuses", c, res);
+            init_peak = init_peak.max(sidecars + amount);
+            if c["restartPolicy"] == "Always" {
+                sidecars += amount;
+            }
+        }
+        let apps: i128 = spec["containers"].as_array().into_iter().flatten()
+            .map(|c| req("containerStatuses", c, res)).sum();
+        init_peak.max(apps + sidecars) + spec["overhead"].get(res).and_then(quantity::milli_of).unwrap_or(0)
     };
-    let sum = |field: &str, res: &str| -> i128 {
-        spec.get(field).and_then(Value::as_array).map(|cs| cs.iter().map(|c| req(c, res)).sum()).unwrap_or(0)
-    };
-    let max_init = |res: &str| -> i128 {
-        spec.get("initContainers")
-            .and_then(Value::as_array)
-            .map(|cs| cs.iter().map(|c| req(c, res)).max().unwrap_or(0))
-            .unwrap_or(0)
-    };
-    let cpu = sum("containers", "cpu").max(max_init("cpu"));
-    let mem = sum("containers", "memory").max(max_init("memory")) / 1000;
-    (cpu, mem)
+    (peak("cpu"), (peak("memory") + 999).div_euclid(1000))
+}
+
+/// The scheduler reserves the greatest of desired, granted and actuated
+/// requests per container. The resize allocator compares against other Pods'
+/// grants and cgroups so two pending increases don't block each other forever.
+fn accounted_pod_requests(pod: &Value, include_desired: bool) -> (i128, i128) {
+    pod_requests_with(&pod["spec"], |statuses, c, res| {
+        let desired = spec_request(c, res);
+        let Some(status) = crate::kube::resize::status_for(pod, statuses, &c["name"]) else {
+            return desired;
+        };
+        let allocated = status.get("allocatedResources").map(|requests| {
+            requests.get(res).and_then(quantity::milli_of).unwrap_or(0)
+        }).unwrap_or(desired);
+        let actual = if status.pointer("/state/running").is_some() {
+            status["resources"]["requests"].get(res).and_then(quantity::milli_of).unwrap_or(0)
+        } else {
+            0
+        };
+        let held = allocated.max(actual);
+        if include_desired { held.max(desired) } else { held }
+    })
+}
+
+pub(crate) fn allocated_pod_requests(pod: &Value) -> (i128, i128) {
+    accounted_pod_requests(pod, false)
 }
 
 /// Whether toleration `t` tolerates `taint`.
@@ -573,7 +606,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             .filter(|p| util::is_active(p))
             .collect();
         let (used_cpu, used_mem) = on_node.iter()
-            .map(|p| pod_requests(p.get("spec").unwrap_or(&Value::Null)))
+            .map(|p| accounted_pod_requests(p, true))
             .fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
         let (reserved_cpu, reserved_mem, reserved_pods) = nominations()
             .map(|p| pod_requests(p.get("spec").unwrap_or(&Value::Null)))
@@ -795,7 +828,7 @@ fn preempt<'a>(
             .filter(|p| util::is_deleting(p) && !util::is_terminal(p));
         let fits = |on: &[&'a Value], victims: &[&Value]| {
             let active = || on.iter().copied().filter(|p| util::is_active(p)).chain(nominations());
-            let (cpu, mem, count) = active().map(|p| pod_requests(p.get("spec").unwrap_or(&Value::Null)))
+            let (cpu, mem, count) = active().map(|p| accounted_pod_requests(p, true))
                 .fold((0, 0, 0), |(a, b, n), (c, d)| (a + c, b + d, n + 1));
             alloc("pods").is_none_or(|m| (count + 1) * 1000 <= m)
                 && alloc("cpu").is_none_or(|c| cpu + want_cpu <= c)

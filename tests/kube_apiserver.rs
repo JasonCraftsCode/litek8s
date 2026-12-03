@@ -1628,7 +1628,9 @@ async fn start_with_token_auth(mode: litek8s::kube::rbac::Mode, config: &TokenAu
 async fn call_as(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> Result<(u16, Value)> {
     let mut stream = TcpStream::connect(addr).await?;
     let body = body.map(|b| b.to_string()).unwrap_or_default();
-    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n", body.len());
+    let accept = if headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) { "" } else { "Accept: application/json\r\n" };
+    let content_type = if method == "PATCH" { "application/strategic-merge-patch+json" } else { "application/json" };
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{accept}Content-Type: {content_type}\r\nContent-Length: {}\r\n", body.len());
     for (k, v) in headers {
         request.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -3365,5 +3367,138 @@ metadata: {name: ssa}";
     let (code, omitted) = call(&addr, "PATCH", &apply, media, omit).await?;
     assert_eq!(code, 200, "{omitted}");
     assert_eq!(omitted["spec"]["replicas"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pod_resize_discovery_and_authorization_use_the_subresource() -> Result<()> {
+    let (addr, admin, _) = start_authorized(litek8s::kube::rbac::Mode::Rbac).await?;
+    let token = sa_token(&addr, &admin, "default", "resize-client", &[]).await?;
+    let admin = bearer(&admin);
+    let client = bearer(&token);
+    let admin = [("Authorization", admin.as_str())];
+    let client = [("Authorization", client.as_str())];
+    let (code, discovery) = call_as(&addr, "GET", "/api/v1", &admin, None).await?;
+    assert_eq!(code, 200, "{discovery}");
+    let verbs = json!(["get", "patch", "update"]);
+    assert!(discovery["resources"].as_array().unwrap().iter().any(|r| {
+        r["name"] == "pods/resize" && r["kind"] == "Pod" && r["verbs"] == verbs && r["namespaced"] == true
+    }));
+    let aggregated = [admin[0], ("Accept", "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList")];
+    let (code, discovery) = call_as(&addr, "GET", "/api", &aggregated, None).await?;
+    assert_eq!(code, 200, "{discovery}");
+    assert!(discovery["items"].as_array().unwrap().iter()
+        .flat_map(|g| g["versions"].as_array().into_iter().flatten())
+        .flat_map(|v| v["resources"].as_array().into_iter().flatten())
+        .filter(|r| r["resource"] == "pods")
+        .flat_map(|r| r["subresources"].as_array().into_iter().flatten())
+        .any(|s| s["subresource"] == "resize" && s["verbs"] == verbs
+            && s["responseKind"] == json!({"group":"", "version":"v1", "kind":"Pod"})), "{discovery}");
+
+    let role_path = "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles";
+    let bindings_path = "/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings";
+    let role = |name, resource| json!({"metadata": {"name": name}, "rules": [
+        {"apiGroups": [""], "resources": [resource], "verbs": ["get", "patch", "update"]},
+    ]});
+    assert_eq!(call_as(&addr, "POST", role_path, &admin, Some(role("parent", "pods"))).await?.0, 201);
+    let bind = |name| json!({"metadata": {"name": name},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
+        "subjects": [{"kind": "ServiceAccount", "name": "resize-client", "namespace": "default"}]});
+    assert_eq!(call_as(&addr, "POST", bindings_path, &admin, Some(bind("parent"))).await?.0, 201);
+
+    let pods = "/api/v1/namespaces/default/pods";
+    let parent = "/api/v1/namespaces/default/pods/scale-app";
+    let resize = "/api/v1/namespaces/default/pods/scale-app/resize";
+    let spec = json!({"apiVersion":"v1", "kind":"Pod", "metadata":{"name":"scale-app"},
+        "spec":{"containers":[{"name":"main","image":"nginx","resources":{"requests":{"cpu":"20m","memory":"35Mi"}}}]}});
+    let (code, mut pod) = call_as(&addr, "POST", pods, &admin, Some(spec)).await?;
+    assert_eq!(code, 201, "{pod}");
+    assert_eq!(pod["metadata"]["generation"], 1);
+    assert_eq!(call_as(&addr, "GET", parent, &client, None).await?.0, 200);
+    for method in ["GET", "PATCH", "PUT"] {
+        let (code, denied) = call_as(&addr, method, resize, &client, None).await?;
+        assert_eq!(code, 403, "{method}: {denied}");
+        assert!(denied["message"].as_str().is_some_and(|msg| msg.contains("pods/resize")), "{denied}");
+    }
+
+    assert_eq!(call_as(&addr, "POST", role_path, &admin, Some(role("resize", "pods/resize"))).await?.0, 201);
+    assert_eq!(call_as(&addr, "POST", bindings_path, &admin, Some(bind("resize"))).await?.0, 201);
+    pod["spec"]["containers"][0]["resources"]["requests"] = json!({"cpu":"25m", "memory":"40Mi"});
+    pod["spec"]["containers"][0]["image"] = json!("different:test");
+    pod["metadata"]["labels"] = json!({"injected": "label"});
+    pod["status"] = json!({"phase": "Failed"});
+    let stale = pod.clone();
+    let (code, updated) = call_as(&addr, "PUT", resize, &client, Some(pod)).await?;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(updated["metadata"]["generation"], 2);
+    assert_eq!(updated["spec"]["containers"][0]["resources"]["requests"], json!({"cpu":"25m", "memory":"40Mi"}));
+    assert_eq!(updated["spec"]["containers"][0]["image"], "nginx");
+    assert_ne!(updated["status"]["phase"], "Failed");
+    assert!(updated["metadata"].get("labels").is_none());
+    assert_eq!(call_as(&addr, "GET", parent, &client, None).await?, call_as(&addr, "GET", resize, &client, None).await?);
+    assert_eq!(call_as(&addr, "PUT", resize, &client, Some(stale)).await?.0, 409);
+    let body = json!({"spec":{"containers":[{"name":"main","resources":{"requests":{"cpu":"0.03"}}}]}});
+    let (code, patched) = call_as(&addr, "PATCH", resize, &client, Some(body)).await?;
+    assert_eq!(code, 200, "{patched}");
+    assert_eq!(patched["metadata"]["generation"], 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pod_resize_strategic_patch_updates_only_container_cpu_and_memory() -> Result<()> {
+    let addr = start().await?;
+    let pods = "/api/v1/namespaces/default/pods";
+    let resize = "/api/v1/namespaces/default/pods/app/resize";
+    let parent = "/api/v1/namespaces/default/pods/app";
+    let strategic = "application/strategic-merge-patch+json";
+    let pod = json!({"metadata":{"name":"app","labels":{"keep":"true"}}, "spec":{"nodeName":"worker","containers":[
+        {"name":"c1","image":"nginx","resources":{"requests":{"cpu":"20m"}}},
+        {"name":"c2","image":"nginx","resources":{"requests":{"memory":"35Mi"}}},
+        {"name":"c3","image":"nginx","resources":{"requests":{"cpu":"20m","memory":"35Mi"}}},
+        {"name":"c4","image":"nginx","resources":{"requests":{"cpu":"20m"}}},
+        {"name":"c5","image":"nginx","resources":{"requests":{"memory":"35Mi"}}},
+        {"name":"tiny","image":"nginx","resources":{"requests":{"cpu":"2m"},"limits":{"cpu":"10m"}}},
+    ]}});
+    assert_eq!(post(&addr, pods, pod).await?.0, 201);
+    let body = json!({"spec":{"containers":[
+        {"name":"c1","resources":{"requests":{"cpu":"25m"},"limits":{"cpu":"35m"}}},
+        {"name":"c2","resources":{"requests":{"memory":"30Mi"},"limits":{"memory":"45Mi"}}},
+        {"name":"c3","resources":{"requests":{"memory":"30Mi"}}},
+        {"name":"c4","resources":{"requests":{"cpu":"15m","memory":"35Mi"}}},
+        {"name":"c5","resources":{"requests":{"cpu":"20m","memory":"40Mi"}}},
+        {"name":"tiny","resources":{"requests":{"cpu":"1m"},"limits":{"cpu":"5m"}}},
+    ]}});
+    let (code, resized) = call(&addr, "PATCH", resize, strategic, &body.to_string()).await?;
+    assert_eq!(code, 200, "{resized}");
+    assert_eq!(resized["metadata"]["generation"], 2);
+    assert_eq!(resized["spec"]["containers"][1]["resources"], json!({"requests":{"memory":"30Mi"},"limits":{"memory":"45Mi"}}));
+    assert_eq!(resized["spec"]["containers"][2]["resources"]["requests"], json!({"cpu":"20m","memory":"30Mi"}));
+    assert_eq!(resized["spec"]["containers"][5]["resources"]["requests"]["cpu"], "1m");
+    assert_eq!(resized["status"]["containerStatuses"][0]["allocatedResources"], json!({"cpu":"20m"}));
+
+    let same = json!({"spec":{"containers":[{"name":"tiny","resources":{"requests":{"cpu":"0.001"},"limits":{"cpu":"5e-3"}}}]}});
+    let (code, same) = call(&addr, "PATCH", resize, strategic, &same.to_string()).await?;
+    assert_eq!(code, 200, "{same}");
+    assert_eq!(same["metadata"]["generation"], 2);
+    assert_eq!(same["spec"]["containers"][5]["resources"], resized["spec"]["containers"][5]["resources"]);
+
+    for (change, want) in [
+        (json!({"resources":{"requests":{"cpu":"36m"}}}), "less than or equal to cpu limit"),
+        (json!({"resources":{"requests":{"cpu":"-1m"}}}), "non-negative resource quantity"),
+        (json!({"resources":{"limits":{"cpu":null}}}), "resource limits cannot be removed"),
+        (json!({"resources":{"requests":{"example.com/device":"1"}}}), "only cpu and memory resources are mutable"),
+        (json!({"resizePolicy":[{"resourceName":"cpu","restartPolicy":"RestartContainer"}]}), "resizePolicy is immutable"),
+        (json!({"$patch":"delete"}), "containers may not be added, removed, reordered, or renamed"),
+    ] {
+        let mut change = change;
+        change["name"] = json!("c1");
+        let body = json!({"spec":{"containers":[change]}});
+        let (code, invalid) = call(&addr, "PATCH", resize, strategic, &body.to_string()).await?;
+        assert_eq!(code, 422, "{invalid}");
+        assert!(invalid["message"].as_str().unwrap().contains(want), "{invalid}");
+    }
+    let body = json!({"spec":{"containers":[{"name":"c1","resources":{"requests":{"cpu":"30m"}}}]}});
+    assert_eq!(call(&addr, "PATCH", parent, strategic, &body.to_string()).await?.0, 422);
+    assert_eq!(get(&addr, parent).await?.1["spec"], resized["spec"]);
     Ok(())
 }
