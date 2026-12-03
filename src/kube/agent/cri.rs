@@ -20,8 +20,8 @@ use super::crun::{image, net::Subnet, sys};
 use super::runtime::{
     self, ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_ATTEMPT, LABEL_CONTAINER,
     LABEL_HASH, LABEL_NODE, LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LABEL_ROLE,
-    LABEL_SERVICE_ENV_HASH, LABEL_TMPFS, LogOptions, MachineInfo, MountSource, MountSpec, PodRuntime, Propagation,
-    RuntimeContainer, RuntimeContainerState, SandboxInfo, SandboxSpec,
+    LABEL_SERVICE_ENV_HASH, LABEL_TMPFS, LABEL_VOLUME_SOURCES_HASH, LogOptions, MachineInfo, MountSource,
+    MountSpec, PodRuntime, Propagation, RuntimeContainer, RuntimeContainerState, SandboxInfo, SandboxSpec,
 };
 use crate::kube::grpc::{GrpcClient, GrpcStatus};
 
@@ -362,7 +362,7 @@ impl CriPods {
             return None;
         }
         let hash = status.labels.get(LABEL_SERVICE_ENV_HASH)?;
-        let path = self.start_marker(&status.labels[LABEL_POD_UID], id).ok()?;
+        let path = self.start_marker(status.labels.get(LABEL_POD_UID)?, id).ok()?;
         let missing = matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
         (missing && path.parent().is_some_and(Path::is_dir)).then_some(hash.as_str())
     }
@@ -1174,13 +1174,19 @@ impl PodRuntime for CriPods {
                 ..Default::default()
             }));
         }
-        let Some(status) = self.container_status(id).await? else { return Ok(None) };
+        let Some(mut status) = self.container_status(id).await? else { return Ok(None) };
         let state = container_state(status.state);
         let unstarted_service_env_hash = self.unstarted_service_env_hash(id, &status).map(str::to_owned);
         if state == RuntimeContainerState::Created {
             self.remember(RuntimeContainer { id: id.into(), state, labels: status.labels.clone() });
         }
-        Ok(Some(ContainerInfo { unstarted_service_env_hash, ..container_info(status) }))
+        let mut info = ContainerInfo { unstarted_service_env_hash, ..Default::default() };
+        if state == RuntimeContainerState::Created {
+            info.configured_mounts = std::mem::take(&mut status.mounts).into_iter()
+                .map(|m| (m.container_path, m.host_path)).collect();
+            info.volume_sources_hash = status.labels.remove(LABEL_VOLUME_SOURCES_HASH);
+        }
+        Ok(Some(container_info(status, info)))
     }
 
     async fn start_created(&self, id: &str) -> Result<()> {
@@ -1712,7 +1718,7 @@ fn sandbox_state(state: api::PodSandboxState) -> RuntimeContainerState {
     }
 }
 
-fn container_info(status: api::ContainerStatus) -> ContainerInfo {
+fn container_info(status: api::ContainerStatus, info: ContainerInfo) -> ContainerInfo {
     ContainerInfo {
         state: container_state(status.state),
         exit_code: (status.state == api::ContainerState::ContainerExited as i32)
@@ -1726,7 +1732,7 @@ fn container_info(status: api::ContainerStatus) -> ContainerInfo {
             status.image_ref
         },
         error: (!status.message.is_empty()).then_some(status.message),
-        unstarted_service_env_hash: None,
+        ..info
     }
 }
 
@@ -2138,7 +2144,13 @@ mod observed_state_tests {
                             containers: vec![api::Container { id: "attempt".into(), state: state.0 as i32, labels, ..Default::default() }],
                         }.encode_to_vec(),
                         "ContainerStatus" => api::ContainerStatusResponse {
-                            status: Some(api::ContainerStatus { id: "attempt".into(), state: state.0 as i32, labels, ..Default::default() }),
+                            status: Some(api::ContainerStatus {
+                                id: "attempt".into(), state: state.0 as i32, labels,
+                                mounts: vec![api::Mount {
+                                    container_path: "/data".into(), host_path: "/volume-a".into(), ..Default::default()
+                                }],
+                                ..Default::default()
+                            }),
                             ..Default::default()
                         }.encode_to_vec(),
                         "StartContainer" => {
@@ -2175,6 +2187,7 @@ mod observed_state_tests {
         assert_eq!(created.exit_code, None);
         assert_eq!(created.started_at, None);
         assert_eq!(created.unstarted_service_env_hash.as_deref(), Some("old-service-environment"));
+        assert_eq!(created.configured_mounts, [("/data".into(), "/volume-a".into())]);
 
         let error = pods.start_created("attempt").await.unwrap_err();
         assert_eq!(error.downcast_ref::<GrpcStatus>().unwrap().code, 4);
@@ -2184,6 +2197,7 @@ mod observed_state_tests {
         let created = pods.inspect("attempt").await?.unwrap();
         assert_eq!(created.state, RuntimeContainerState::Created);
         assert_eq!(created.unstarted_service_env_hash, None);
+        assert_eq!(created.configured_mounts, [("/data".into(), "/volume-a".into())]);
         for state in [
             api::ContainerState::ContainerCreated,
             api::ContainerState::ContainerUnknown,

@@ -167,14 +167,22 @@ impl PodRuntime for FakeRuntime {
         if self.state_unknown.load(std::sync::atomic::Ordering::Relaxed) {
             state = RuntimeContainerState::Unknown;
         }
-        let unstarted_service_env_hash = listed.filter(|_| {
-            self.split_start.load(std::sync::atomic::Ordering::Relaxed)
-                && state == RuntimeContainerState::Created
-                && !self.start_calls.lock().unwrap().iter().any(|started| started == id)
-        }).and_then(|mut container| container.labels.remove(LABEL_SERVICE_ENV_HASH));
+        let labels = listed.map(|container| container.labels).unwrap_or_default();
+        let unstarted = self.split_start.load(std::sync::atomic::Ordering::Relaxed)
+            && state == RuntimeContainerState::Created
+            && !self.start_calls.lock().unwrap().iter().any(|started| started == id);
+        let configured_mounts = self.containers.lock().unwrap().get(id).into_iter()
+            .flat_map(|spec| &spec.mounts)
+            .filter_map(|mount| match &mount.source {
+                MountSource::Bind(path) => Some((mount.target.clone(), path.clone())),
+                _ => None,
+            })
+            .collect();
         Ok(Some(ContainerInfo {
             state,
-            unstarted_service_env_hash,
+            unstarted_service_env_hash: labels.get(LABEL_SERVICE_ENV_HASH).cloned().filter(|_| unstarted),
+            volume_sources_hash: labels.get(LABEL_VOLUME_SOURCES_HASH).cloned(),
+            configured_mounts,
             started_at: (state == RuntimeContainerState::Running).then(|| "2026-01-01T00:00:00Z".into()),
             ..Default::default()
         }))

@@ -40,6 +40,7 @@ pub const LABEL_CONTAINER: &str = "litek8s.container.name";
 pub const LABEL_ROLE: &str = "litek8s.role";
 pub const LABEL_ATTEMPT: &str = "litek8s.container.attempt";
 pub const LABEL_HASH: &str = "litek8s.container.hash";
+pub(super) const LABEL_VOLUME_SOURCES_HASH: &str = "litek8s.container.volume-sources-hash";
 pub(super) const LABEL_SERVICE_ENV_HASH: &str = "litek8s.container.service-env-hash";
 /// The node whose agent made a container or volume (several agents may
 /// share one runtime).
@@ -324,6 +325,9 @@ pub struct ContainerInfo {
     pub error: Option<String>,
     /// Service environment captured at creation, if Start has never been issued.
     pub unstarted_service_env_hash: Option<String>,
+    pub volume_sources_hash: Option<String>,
+    /// CRI container path and host source pairs as configured at creation.
+    pub configured_mounts: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1102,7 +1106,7 @@ impl PodRuntime for DockerPods {
             finished_at: clean(state.finished_at),
             image_id: details.image.unwrap_or_default(),
             error: state.error.filter(|e| !e.is_empty()),
-            unstarted_service_env_hash: None,
+            ..Default::default()
         }))
     }
 
