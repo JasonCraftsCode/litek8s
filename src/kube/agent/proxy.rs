@@ -56,6 +56,10 @@ pub(crate) struct Proxy {
     changed: Notify,
     node: String,
     node_ip: Option<IpAddr>,
+    /// Pod networks whose clients use cluster endpoints under Local policy
+    /// (kube-proxy's pod-source detector: this node's pod CIDR and the
+    /// cluster CIDR).
+    pod_networks: Mutex<Vec<(u32, u8)>>,
     pending_sync: Mutex<Option<Instant>>,
     node_ports: Listeners,
     /// Listeners on the dev host's loopback, see [`crate::dev::broker`].
@@ -72,6 +76,20 @@ pub(crate) struct Proxy {
 struct Backend {
     ip: String,
     port: u16,
+}
+
+fn ipv4_network(cidr: &str) -> Option<(u32, u8)> {
+    let (addr, prefix) = cidr.split_once('/')?;
+    let prefix: u8 = prefix.parse().ok().filter(|prefix| *prefix <= 32)?;
+    let ip = u32::from(addr.parse::<std::net::Ipv4Addr>().ok()?);
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    Some((ip & mask, prefix))
+}
+
+fn ipv4_network_contains(net: (u32, u8), ip: std::net::Ipv4Addr) -> bool {
+    let (addr, prefix) = net;
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    (u32::from(ip) & mask) == addr
 }
 
 fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
@@ -108,6 +126,29 @@ fn affinity_seconds(svc: &Value) -> Option<u64> {
 impl Proxy {
     pub(crate) fn new(node: String, node_ip: &str) -> Self {
         Self { node, node_ip: node_ip.parse().ok(), ..Self::default() }
+    }
+
+    /// Remember pod CIDRs. A source in one of them is a pod client.
+    pub(crate) fn recognize_pod_networks(&self, cidrs: impl IntoIterator<Item = impl AsRef<str>>) {
+        let mut nets = self.pod_networks.lock().unwrap();
+        for cidr in cidrs {
+            if let Some(net) = ipv4_network(cidr.as_ref()) {
+                if !nets.contains(&net) {
+                    nets.push(net);
+                }
+            }
+        }
+    }
+
+    /// Host traffic (loopback or this node's address) and pod clients keep
+    /// cluster-wide endpoints. Other sources are external.
+    fn local_traffic_source(&self, source: IpAddr) -> bool {
+        let source = source.to_canonical();
+        if source.is_loopback() || self.node_ip == Some(source) {
+            return true;
+        }
+        let IpAddr::V4(ip) = source else { return false };
+        self.pod_networks.lock().unwrap().iter().any(|net| ipv4_network_contains(*net, ip))
     }
 
     pub(crate) fn welcome(&self, owner: Option<LoadBalancerOwner>) {
@@ -227,10 +268,10 @@ impl Proxy {
     /// Resolve the current target at accept time so a listener can be reused
     /// when a different Service takes over the same port.
     fn port_target(&self, listen_port: u16, kind: PortKind, source: IpAddr) -> (Vec<Backend>, Option<u64>) {
-        // Host-originated connections use cluster endpoints even for a
-        // Service whose external traffic is restricted to local endpoints.
-        let source = source.to_canonical();
-        let local_source = source.is_loopback() || self.node_ip == Some(source);
+        // Host-originated and pod-originated connections use cluster
+        // endpoints even when external traffic is restricted to local
+        // endpoints. A LAN or other-node client does not.
+        let local_source = self.local_traffic_source(source);
         let services = self.services.lock().unwrap();
         for (svc, eps) in services.entries.values() {
             let field = match kind {
@@ -631,5 +672,25 @@ mod tests {
         assert!(stale.contains("\"serviceProxyHealthy\":false"), "{stale}");
         *proxy.pending_sync.lock().unwrap() = None;
         assert!(request().await.starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn local_node_ports_send_host_and_pod_clients_to_cluster_endpoints() {
+        let proxy = Proxy::new("local".into(), "192.168.77.81");
+        proxy.recognize_pod_networks(["10.42.1.0/24", "10.42.0.0/16", "not-a-cidr"]);
+        let svc = json!({"spec": {"type": "LoadBalancer", "loadBalancerClass": "example.net/front",
+            "externalTrafficPolicy": "Local", "healthCheckNodePort": 32001, "ports": [{"port": 80, "nodePort": 32000}]}});
+        let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.2.2", "nodeName": "remote"}], "ports": [{"port": 8080}]}]});
+        proxy.update("ns".into(), "front".into(), Some(svc), Some(eps));
+        let remote = [Backend { ip: "10.42.2.2".into(), port: 8080 }];
+        for source in [[127, 0, 0, 1], [192, 168, 77, 81], [10, 42, 1, 9], [10, 42, 8, 4]] {
+            assert_eq!(proxy.port_target(32000, PortKind::NodePort, source.into()).0, remote, "{source:?}");
+        }
+        // Another node's address and a LAN client stay on local endpoints.
+        for source in [[192, 168, 77, 90], [203, 0, 113, 5]] {
+            assert!(proxy.port_target(32000, PortKind::NodePort, source.into()).0.is_empty(), "{source:?}");
+        }
+        assert_eq!(proxy.health_check(32001).0, 0);
+        assert_eq!(proxy.wanted_ports(true), BTreeMap::from([(32000, PortKind::NodePort), (32001, PortKind::HealthCheck)]));
     }
 }

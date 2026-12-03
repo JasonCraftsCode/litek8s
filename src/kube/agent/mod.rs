@@ -1476,6 +1476,7 @@ pub async fn node_agent_with_integrations(
     }
     eprintln!("node-agent: running pods with {}", node.pointer("/status/nodeInfo/containerRuntimeVersion").and_then(Value::as_str).unwrap_or("?"));
     let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices: Arc::new(devices), enable_csi: options.enable_csi }, overlay);
+    agent.proxy.recognize_pod_networks([&network.pod_cidr, &network.cluster_cidr]);
     agent.proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);
     tokio::spawn(kubelet::serve(agent.clone(), kubelet::PORT));
     Ok(agent)

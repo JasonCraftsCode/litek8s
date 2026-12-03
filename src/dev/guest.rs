@@ -25,11 +25,69 @@ pub const GUEST_API_PORT: u16 = 6443;
 pub const DATA_DIR: &str = "/var/lib/litek8s";
 
 /// The vsock port the guest forwards from: the host connects, sends
-/// `tcp <port> [<cell>]\n` and is spliced to 127.0.0.1:<port> in the VM or
-/// in a cluster's cell (the API server, NodePorts, the Docker API). The API
-/// then needs neither the VM's address nor its network, and listens on
-/// loopback only. `stats\n` gets every cluster's memory and CPU time.
+/// `tcp <port> [<cell>] [src <ip>]\n` and is spliced to that port in the VM
+/// or in a cluster's cell (the API server, NodePorts, the Docker API).
+/// `src` is a remote peer. The guest dials the cell with that source so a
+/// Local NodePort can tell a LAN client from the Mac. Without it the dial
+/// is 127.0.0.1, which is host traffic. The API then needs neither the VM's
+/// address nor its network, and listens on loopback only. `stats\n` gets
+/// every cluster's memory and CPU time.
 pub const VSOCK_PORT: u32 = 1024;
+
+/// One `tcp` forward request from the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct VsockForward {
+    pub port: u16,
+    pub cell: Option<String>,
+    pub source: Option<std::net::IpAddr>,
+}
+
+/// `tcp <port> [<cell>] [src <ip>]`. A cell name is the same shape the
+/// netns files use. `src` carries a peer that is not the publishing host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_vsock_forward(line: &str) -> Option<VsockForward> {
+    let mut words = line.trim().strip_prefix("tcp ")?.split_whitespace();
+    let port = words.next()?.parse().ok()?;
+    let mut cell = None;
+    let mut source = None;
+    while let Some(word) = words.next() {
+        if word == "src" {
+            let ip = words.next()?.parse().ok()?;
+            if source.replace(ip).is_some() {
+                return None;
+            }
+        } else if cell.is_none() && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+            cell = Some(word.to_string());
+        } else {
+            return None;
+        }
+    }
+    Some(VsockForward { port, cell, source })
+}
+
+/// The line [`parse_vsock_forward`] reads. `source` is set only for a peer
+/// the host does not consider its own.
+pub(crate) fn vsock_forward_line(port: u16, cell: Option<&str>, source: Option<std::net::IpAddr>) -> String {
+    let mut line = match cell {
+        Some(cell) => format!("tcp {port} {cell}"),
+        None => format!("tcp {port}"),
+    };
+    if let Some(ip) = source {
+        line.push_str(&format!(" src {}", ip.to_canonical()));
+    }
+    line.push('\n');
+    line
+}
+
+/// Peer address to preserve across the vsock splice. Loopback, and a
+/// connection the host opened to its own published address, stay host
+/// traffic (no `src`). Any other peer is a LAN client.
+pub(crate) fn published_peer_source(peer: std::net::IpAddr, local: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    let peer = peer.to_canonical();
+    let local = local.to_canonical();
+    if peer.is_loopback() || peer == local { None } else { Some(peer) }
+}
 
 /// Written by init once DHCP has found the Mac's address on the VM network
 /// (see `LITEK8S_HOST_LOOPBACK`); outside /run, which every cell has its own of.
@@ -218,12 +276,170 @@ mod init {
         Ok(())
     }
 
+    static LOCAL_ROUTES: std::sync::Mutex<std::collections::HashMap<std::net::Ipv4Addr, usize>> = std::sync::Mutex::new(std::collections::HashMap::new());
+
+    /// A local route for one forwarded peer, shared by concurrent splices
+    /// of that address and removed when the last of them ends.
+    struct LocalRoute {
+        ip: std::net::Ipv4Addr,
+    }
+
+    impl LocalRoute {
+        fn install(ip: std::net::Ipv4Addr) -> std::io::Result<Self> {
+            let mut routes = LOCAL_ROUTES.lock().unwrap_or_else(|e| e.into_inner());
+            if routes.get(&ip).copied().unwrap_or(0) == 0 {
+                local_route(true, ip)?;
+            }
+            *routes.entry(ip).or_insert(0) += 1;
+            Ok(Self { ip })
+        }
+    }
+
+    impl Drop for LocalRoute {
+        fn drop(&mut self) {
+            let mut routes = LOCAL_ROUTES.lock().unwrap_or_else(|e| e.into_inner());
+            let left = routes.get(&self.ip).copied().unwrap_or(0).saturating_sub(1);
+            if left == 0 {
+                routes.remove(&self.ip);
+                let _ = local_route(false, self.ip);
+            } else {
+                routes.insert(self.ip, left);
+            }
+        }
+    }
+
+    /// `ip route` equivalent in this thread's netns: `local <ip>/32 dev lo`.
+    fn local_route(add: bool, ip: std::net::Ipv4Addr) -> std::io::Result<()> {
+        const NETLINK_ROUTE: i32 = 0;
+        const RTM_NEWROUTE: u16 = 24;
+        const RTM_DELROUTE: u16 = 25;
+        const NLM_F_REQUEST: u16 = 1;
+        const NLM_F_ACK: u16 = 4;
+        const NLM_F_CREATE: u16 = 0x400;
+        const NLM_F_REPLACE: u16 = 0x100;
+        const NLMSG_ERROR: u16 = 2;
+        let name = std::ffi::CString::new("lo").unwrap();
+        // SAFETY: if_nametoindex reads a C string we own.
+        let idx = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        let ifindex: i32 = if idx == 0 { 1 } else { idx as i32 };
+        let flags = if add { NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE } else { NLM_F_REQUEST | NLM_F_ACK };
+        let kind = if add { RTM_NEWROUTE } else { RTM_DELROUTE };
+        let mut msg = Vec::with_capacity(64);
+        msg.extend_from_slice(&0u32.to_ne_bytes());
+        msg.extend_from_slice(&kind.to_ne_bytes());
+        msg.extend_from_slice(&flags.to_ne_bytes());
+        msg.extend_from_slice(&1u32.to_ne_bytes());
+        msg.extend_from_slice(&0u32.to_ne_bytes());
+        msg.extend_from_slice(&[libc::AF_INET as u8, 32, 0, 0, 255, 3, 254, 2]);
+        msg.extend_from_slice(&0u32.to_ne_bytes());
+        msg.extend_from_slice(&8u16.to_ne_bytes());
+        msg.extend_from_slice(&1u16.to_ne_bytes());
+        msg.extend_from_slice(&u32::from(ip).to_be_bytes());
+        msg.extend_from_slice(&8u16.to_ne_bytes());
+        msg.extend_from_slice(&4u16.to_ne_bytes());
+        msg.extend_from_slice(&ifindex.to_ne_bytes());
+        let len = msg.len() as u32;
+        msg[..4].copy_from_slice(&len.to_ne_bytes());
+        // SAFETY: a route netlink socket bound in this thread's netns, used
+        // for one request and its ack.
+        unsafe {
+            let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, NETLINK_ROUTE);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let _socket = Netlink(fd);
+            let mut addr: libc::sockaddr_nl = std::mem::zeroed();
+            addr.nl_family = libc::AF_NETLINK as u16;
+            if libc::bind(fd, (&addr as *const libc::sockaddr_nl).cast(), std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let timeout = libc::timeval { tv_sec: 1, tv_usec: 0 };
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&timeout as *const libc::timeval).cast(), std::mem::size_of::<libc::timeval>() as libc::socklen_t);
+            if libc::send(fd, msg.as_ptr().cast(), msg.len(), 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut buf = [0u8; 512];
+            let n = libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0);
+            if n < 16 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let kind = u16::from_ne_bytes([buf[4], buf[5]]);
+            if kind != NLMSG_ERROR || n < 20 {
+                return Err(std::io::Error::other("route netlink ack missing"));
+            }
+            let code = i32::from_ne_bytes(buf[16..20].try_into().unwrap());
+            if code == 0 || (add && code == -libc::EEXIST) || (!add && code == -libc::ESRCH) {
+                return Ok(());
+            }
+            Err(std::io::Error::from_raw_os_error(-code))
+        }
+    }
+
+    struct Netlink(i32);
+
+    impl Drop for Netlink {
+        fn drop(&mut self) {
+            // SAFETY: we own the descriptor.
+            unsafe { libc::close(self.0) };
+        }
+    }
+
+    /// Dial `port` in the current netns. A remote peer is bound as the
+    /// source, via a temporary local route, so the NodePort sees that
+    /// address instead of 127.0.0.1. Host traffic keeps the loopback dial.
+    fn connect_forward(port: u16, source: Option<std::net::IpAddr>) -> std::io::Result<(std::net::TcpStream, Option<LocalRoute>)> {
+        let source = match source {
+            None => return Ok((std::net::TcpStream::connect(("127.0.0.1", port))?, None)),
+            Some(std::net::IpAddr::V4(ip)) if ip.is_loopback() || ip.is_unspecified() => {
+                return Ok((std::net::TcpStream::connect(("127.0.0.1", port))?, None));
+            }
+            Some(std::net::IpAddr::V4(ip)) => ip,
+            Some(_) => return Err(std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "forwarded peer is not ipv4")),
+        };
+        let route = LocalRoute::install(source)?;
+        let dest = node_ipv4().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no node address"))?;
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+        socket.set_nodelay(true)?;
+        let bind_at = socket2::SockAddr::from(std::net::SocketAddr::from(std::net::SocketAddrV4::new(source, 0)));
+        let peer = socket2::SockAddr::from(std::net::SocketAddr::from(std::net::SocketAddrV4::new(dest, port)));
+        socket.bind(&bind_at)?;
+        match socket.connect(&peer) {
+            Ok(()) => Ok((std::net::TcpStream::from(socket), Some(route))),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn node_ipv4() -> Option<std::net::Ipv4Addr> {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        // SAFETY: getifaddrs fills a list freed below; only AF_INET is read.
+        unsafe {
+            if libc::getifaddrs(&mut list) != 0 {
+                return None;
+            }
+            let mut cur = list;
+            let mut found = None;
+            while !cur.is_null() {
+                let addr = (*cur).ifa_addr;
+                if !addr.is_null() && (*addr).sa_family as i32 == libc::AF_INET {
+                    let ip = std::net::Ipv4Addr::from(u32::from_be((*(addr as *const libc::sockaddr_in)).sin_addr.s_addr));
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        found = Some(ip);
+                        break;
+                    }
+                }
+                cur = (*cur).ifa_next;
+            }
+            libc::freeifaddrs(list);
+            found
+        }
+    }
+
     fn splice_vsock(conn: std::os::unix::net::UnixStream) {
         // Read the request line byte by byte so nothing after it is lost.
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         let mut reader = &conn;
-        while line.len() < 64 {
+        while line.len() < 128 {
             match reader.read(&mut byte) {
                 Ok(1) if byte[0] == b'\n' => break,
                 Ok(1) => line.push(byte[0]),
@@ -236,13 +452,9 @@ mod init {
             let _ = (&conn).write_all(&serde_json::to_vec(&stats).unwrap_or_default());
             return;
         }
-        let mut words = text.strip_prefix("tcp ").unwrap_or_default().split_whitespace();
-        let Some(port) = words.next().and_then(|p| p.parse::<u16>().ok()) else { return };
+        let Some(forward) = super::parse_vsock_forward(&text) else { return };
         // In a cell: connect from its network namespace (this thread's only).
-        if let Some(cell) = words.next() {
-            if !cell.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
-                return;
-            }
+        if let Some(cell) = &forward.cell {
             let Ok(ns) = std::fs::File::open(format!("{}/{cell}.net", super::super::cells::NETNS_DIR)) else { return };
             use std::os::fd::AsRawFd;
             // SAFETY: setns on this thread with a namespace file we hold open.
@@ -250,7 +462,7 @@ mod init {
                 return;
             }
         }
-        let Ok(tcp) = std::net::TcpStream::connect(("127.0.0.1", port)) else { return };
+        let Ok((tcp, _route)) = connect_forward(forward.port, forward.source) else { return };
         let _ = tcp.set_nodelay(true);
         let (Ok(mut conn_r), Ok(mut tcp_w)) = (conn.try_clone(), tcp.try_clone()) else { return };
         let up = std::thread::spawn(move || {
@@ -765,6 +977,25 @@ mod tests {
         assert_eq!(ext4_bytes(&sb), Some((1u64 << 32 | 16 << 20) * 4096));
         assert!(should_grow(128 << 30, 64 << 30));
         assert!(!should_grow(64 << 30, 64 << 30) && !should_grow((64 << 30) + (64 << 20), 64 << 30));
+    }
+
+    #[test]
+    fn forwarded_peers_keep_lan_addresses_and_host_traffic_stays_local() {
+        let lan = "192.168.1.50".parse().unwrap();
+        let host = "192.168.1.20".parse().unwrap();
+        let loopback = "127.0.0.1".parse().unwrap();
+        assert_eq!(published_peer_source(loopback, loopback), None);
+        assert_eq!(published_peer_source(host, host), None);
+        assert_eq!(published_peer_source(lan, host), Some(lan));
+        let mapped = "192.0.2.8".parse::<std::net::Ipv4Addr>().unwrap().to_ipv6_mapped();
+        assert_eq!(published_peer_source(std::net::IpAddr::V6(mapped), host), Some("192.0.2.8".parse().unwrap()));
+        let line = vsock_forward_line(30080, Some("dev"), Some(lan));
+        assert_eq!(line, "tcp 30080 dev src 192.168.1.50\n");
+        assert_eq!(parse_vsock_forward(line.trim()), Some(VsockForward { port: 30080, cell: Some("dev".into()), source: Some(lan) }));
+        assert_eq!(parse_vsock_forward("tcp 6443 dev"), Some(VsockForward { port: 6443, cell: Some("dev".into()), source: None }));
+        assert_eq!(parse_vsock_forward("tcp 6443"), Some(VsockForward { port: 6443, cell: None, source: None }));
+        assert!(parse_vsock_forward("tcp 80 src not-an-ip").is_none());
+        assert!(parse_vsock_forward("stats").is_none());
     }
 
     #[test]

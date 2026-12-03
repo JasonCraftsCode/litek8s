@@ -582,6 +582,70 @@ async fn external_load_balancer_node_ports_and_health_checks_allocate_independen
     Ok(())
 }
 
+#[tokio::test]
+async fn named_node_ports_survive_replacement_and_mixed_protocols_share_one() -> Result<()> {
+    let addr = start().await?;
+    let base = "/api/v1/namespaces/default/services";
+    let web = format!("{base}/web");
+    let replace = |body: Value| {
+        let addr = addr.clone();
+        let web = web.clone();
+        async move { call(&addr, "PUT", &web, "application/json", &body.to_string()).await }
+    };
+    let created = json!({"metadata": {"name": "web"}, "spec": {"type": "NodePort", "ports": [
+        {"name": "http", "port": 80, "protocol": "TCP"}
+    ]}});
+    let (code, svc) = post(&addr, base, created).await?;
+    assert_eq!(code, 201, "{svc}");
+    let node_port = svc["spec"]["ports"][0]["nodePort"].as_i64().context("allocated nodePort")?;
+    let put = |port, protocol, name| json!({"metadata": {"name": "web"}, "spec": {"type": "NodePort", "ports": [
+        {"name": name, "port": port, "protocol": protocol}
+    ]}});
+    let (code, renamed_port) = replace(put(81, "TCP", "http")).await?;
+    assert_eq!(code, 200, "{renamed_port}");
+    assert_eq!(renamed_port["spec"]["ports"][0]["nodePort"], node_port);
+    let (code, renamed_protocol) = replace(put(81, "UDP", "http")).await?;
+    assert_eq!(code, 200, "{renamed_protocol}");
+    assert_eq!(renamed_protocol["spec"]["ports"][0]["nodePort"], node_port);
+    let (code, renamed) = replace(put(81, "UDP", "https")).await?;
+    assert_eq!(code, 200, "{renamed}");
+    assert_ne!(renamed["spec"]["ports"][0]["nodePort"], node_port);
+
+    let mixed = json!({"metadata": {"name": "dns"}, "spec": {"type": "NodePort", "ports": [
+        {"name": "dns-tcp", "port": 53, "protocol": "TCP"},
+        {"name": "dns-udp", "port": 53, "protocol": "UDP"}
+    ]}});
+    let (code, dns) = post(&addr, base, mixed).await?;
+    assert_eq!(code, 201, "{dns}");
+    let shared = dns["spec"]["ports"][0]["nodePort"].as_i64().context("tcp nodePort")?;
+    assert_eq!(dns["spec"]["ports"][1]["nodePort"], shared);
+    assert_ne!(shared, renamed["spec"]["ports"][0]["nodePort"]);
+    let moved = json!({"metadata": {"name": "dns"}, "spec": {"type": "NodePort", "ports": [
+        {"name": "dns-tcp", "port": 54, "protocol": "TCP"},
+        {"name": "dns-udp", "port": 53, "protocol": "UDP"}
+    ]}});
+    let (code, kept) = call(&addr, "PUT", &format!("{base}/dns"), "application/json", &moved.to_string()).await?;
+    assert_eq!(code, 200, "{kept}");
+    assert_eq!(kept["spec"]["ports"][0]["nodePort"], shared);
+    assert_eq!(kept["spec"]["ports"][1]["nodePort"], shared);
+    let hinted = json!({"metadata": {"name": "hinted"}, "spec": {"type": "NodePort", "ports": [
+        {"name": "dns-udp", "port": 53, "protocol": "UDP"},
+        {"name": "dns-tcp", "port": 53, "protocol": "TCP", "nodePort": 30153}
+    ]}});
+    let (code, hinted) = post(&addr, base, hinted).await?;
+    assert_eq!(code, 201, "{hinted}");
+    assert_eq!(hinted["spec"]["ports"][0]["nodePort"], 30153);
+    assert_eq!(hinted["spec"]["ports"][1]["nodePort"], 30153);
+    let split = json!({"metadata": {"name": "split"}, "spec": {"type": "NodePort", "ports": [
+        {"name": "http", "port": 80, "protocol": "TCP"},
+        {"name": "https", "port": 443, "protocol": "TCP"}
+    ]}});
+    let (code, split) = post(&addr, base, split).await?;
+    assert_eq!(code, 201, "{split}");
+    assert_ne!(split["spec"]["ports"][0]["nodePort"], split["spec"]["ports"][1]["nodePort"]);
+    Ok(())
+}
+
 /// An API server with the built-in observability store and the aggregator's
 /// availability loop, and the store to feed node samples into.
 async fn start_with_metrics() -> Result<(String, Arc<litek8s::obs::server::Obs>)> {

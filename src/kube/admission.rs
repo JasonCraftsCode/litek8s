@@ -185,6 +185,11 @@ async fn admit_inner(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Value, mu
     if a.rt.group == "admissionregistration.k8s.io" {
         return Ok(obj);
     }
+    // v1 Service defaulting precedes mutating webhooks. Allocation still
+    // follows them, so a webhook that changes the Service type is honored.
+    if a.rt.group.is_empty() && a.rt.plural == "services" && a.sub.is_none() && matches!(a.operation, "CREATE" | "UPDATE") {
+        ApiState::default_service_fields(a.rt, &mut obj)?;
+    }
     for (plural, mutating) in [("mutatingwebhookconfigurations", true), ("validatingwebhookconfigurations", false)] {
         let (mut configs, _) = api.store().list("admissionregistration.k8s.io", plural, None);
         configs.sort_by_key(util::name);
@@ -1065,6 +1070,35 @@ mod tests {
             assert_eq!(request.pointer("/request/object/spec"), Some(&object["spec"]));
         }
         assert_eq!(seen.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn mutating_webhooks_see_load_balancer_defaults_before_allocation() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|_: &str, body: &Value| review(body, json!({"allowed": true})))).await;
+        let rules = json!([{
+            "operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["services"],
+        }]);
+        webhook_config(&api, true, "mutate", json!([url_hook("mutate.example.com", &s, "/mutate", json!({"rules": rules}))]));
+        webhook_config(&api, false, "validate", json!([url_hook("validate.example.com", &s, "/validate", json!({"rules": rules}))]));
+        let rt = api.resource("", "services").unwrap();
+        let object = json!({
+            "metadata": {"name": "svc", "namespace": "default"},
+            "spec": {"type": "LoadBalancer", "ports": [{"port": 80}]},
+        });
+        let mut allocation = api.service_allocation(false);
+        let stored = admit_write(&api, &attrs(&rt, "CREATE"), object, &mut allocation).await.unwrap();
+        assert!(stored["spec"]["ports"][0]["nodePort"].is_number(), "{stored}");
+        assert_eq!(stored["spec"]["allocateLoadBalancerNodePorts"], true);
+        assert_eq!(stored["spec"]["externalTrafficPolicy"], "Cluster");
+        let seen = s.seen.lock().unwrap();
+        let mutate = seen.iter().find(|(path, _)| path.starts_with("/mutate")).unwrap();
+        let spec = &mutate.1["request"]["object"]["spec"];
+        assert_eq!(spec["allocateLoadBalancerNodePorts"], true);
+        assert_eq!(spec["externalTrafficPolicy"], "Cluster");
+        assert!(spec["ports"][0].get("nodePort").is_none(), "allocation follows mutation: {spec}");
+        let validate = seen.iter().find(|(path, _)| path.starts_with("/validate")).unwrap();
+        assert_eq!(validate.1["request"]["object"]["spec"], stored["spec"]);
     }
 
     #[tokio::test]

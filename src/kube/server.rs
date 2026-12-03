@@ -2109,6 +2109,40 @@ fn is_service(rt: &ResourceType) -> bool {
     rt.group.is_empty() && rt.plural == "services"
 }
 
+fn explicit_node_port(port: &Value) -> Option<i64> {
+    port.get("nodePort").and_then(Value::as_i64).filter(|port| *port != 0)
+}
+
+fn service_port_name(port: &Value) -> &str {
+    port.get("name").and_then(Value::as_str).unwrap_or("")
+}
+
+fn service_port_number(port: &Value) -> Option<i64> {
+    port.get("port").and_then(Value::as_i64)
+}
+
+/// NodePort and LoadBalancer Services allocate NodePorts unless a
+/// LoadBalancer opts out with `allocateLoadBalancerNodePorts: false`.
+fn allocates_node_ports(service: &Value) -> bool {
+    super::service::has_node_ports(service)
+        && (!super::service::is_load_balancer(service)
+            || service.pointer("/spec/allocateLoadBalancerNodePorts").and_then(Value::as_bool) != Some(false))
+}
+
+/// `allocateLoadBalancerNodePorts` and `externalTrafficPolicy`, the Service
+/// defaults a mutating webhook is documented to see.
+fn apply_documented_service_defaults(obj: &mut Value) {
+    let load_balancer = super::service::is_load_balancer(obj);
+    let external = super::service::externally_accessible(obj);
+    let Some(spec) = obj.get_mut("spec").and_then(Value::as_object_mut) else { return };
+    if load_balancer && spec.get("allocateLoadBalancerNodePorts").is_none_or(|v| v.is_null()) {
+        spec.insert("allocateLoadBalancerNodePorts".into(), json!(true));
+    }
+    if external && spec.get("externalTrafficPolicy").is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
+        spec.insert("externalTrafficPolicy".into(), json!("Cluster"));
+    }
+}
+
 fn versioned_builtin(rt: &ResourceType) -> bool {
     super::certificates::versioned(rt) || super::controllers::hpa::api::versioned(rt)
 }
@@ -4290,7 +4324,7 @@ impl ApiState {
         Ok(())
     }
 
-    fn default_service_fields(rt: &ResourceType, obj: &mut Value) -> Result<(), ApiError> {
+    pub(super) fn default_service_fields(rt: &ResourceType, obj: &mut Value) -> Result<(), ApiError> {
         let name = name_of(obj);
         let map = obj.as_object_mut().ok_or_else(|| ApiError::bad_request("expected a Service object"))?;
         let spec = map.entry("spec").or_insert_with(|| json!({}));
@@ -4314,6 +4348,9 @@ impl ApiState {
                 }
             }
         }
+        // SetDefaults_Service runs before mutating admission. Allocation
+        // stays later: a webhook can still change the type.
+        apply_documented_service_defaults(obj);
         Ok(())
     }
 
@@ -4452,15 +4489,63 @@ impl ApiState {
                 requested.insert(old_health);
             }
             if auto && let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
-                for port in ports {
-                    if port.get("nodePort").is_some_and(|p| !p.is_null() && p.as_i64() != Some(0)) {
-                        continue;
+                // patchAllocatedValues restores an omitted NodePort by port
+                // name (the last old port with that name, "" included). A
+                // value already requested on another port of both objects,
+                // or the health-check port, is left for a fresh allocation.
+                let old_allocates = old.is_some_and(allocates_node_ports);
+                let mut by_name: HashMap<String, i64> = HashMap::new();
+                if old_allocates {
+                    for old_port in old_ports.into_iter().flatten() {
+                        if let Some(np) = explicit_node_port(old_port) {
+                            by_name.insert(service_port_name(old_port).to_string(), np);
+                        }
                     }
-                    let reuse = old_ports.into_iter().flatten()
-                        .find(|p| p.get("port") == port.get("port") && p.get("protocol") == port.get("protocol"))
-                        .and_then(|p| p.get("nodePort"))
-                        .and_then(Value::as_i64).filter(|&p| p != 0 && requested.insert(p));
-                    port["nodePort"] = json!(match reuse { Some(np) => np, None => allocate()? });
+                }
+                let old_numbers: HashSet<i64> = by_name.values().copied().collect();
+                let mut blocked: HashSet<i64> = requested.intersection(&old_numbers).copied().collect();
+                if needs_health && old_health != 0 {
+                    blocked.insert(old_health);
+                }
+                if old.is_none() {
+                    // initNodePorts: one automatic NodePort covers every
+                    // entry with the same Service port, TCP and UDP included.
+                    // An explicit NodePort anywhere in the list is the one
+                    // the others share unless they name their own.
+                    let mut hinted: HashMap<i64, i64> = HashMap::new();
+                    for port in ports.iter() {
+                        if let (Some(number), Some(np)) = (service_port_number(port), explicit_node_port(port)) {
+                            hinted.entry(number).or_insert(np);
+                        }
+                    }
+                    let mut chosen: HashMap<i64, i64> = HashMap::new();
+                    for port in ports.iter_mut() {
+                        let Some(number) = service_port_number(port) else { continue };
+                        if let Some(np) = explicit_node_port(port) {
+                            chosen.entry(number).or_insert(np);
+                            continue;
+                        }
+                        if let Some(np) = chosen.get(&number).copied().or_else(|| hinted.get(&number).copied()) {
+                            port["nodePort"] = json!(np);
+                            chosen.insert(number, np);
+                            continue;
+                        }
+                        let np = allocate()?;
+                        port["nodePort"] = json!(np);
+                        chosen.insert(number, np);
+                    }
+                } else {
+                    for port in ports.iter_mut() {
+                        if explicit_node_port(port).is_some() {
+                            continue;
+                        }
+                        let restored = by_name.get(service_port_name(port)).copied().filter(|np| !blocked.contains(np));
+                        // A restored port is already in `used` via the stored
+                        // Service, so a sibling that needs a new port will
+                        // not be given it.
+                        let np = if let Some(np) = restored { np } else { allocate()? };
+                        port["nodePort"] = json!(np);
+                    }
                 }
             }
             if needs_health

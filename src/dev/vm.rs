@@ -29,6 +29,7 @@
 //! it, `dev up` runs an ad-hoc signed copy.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::io::{BufRead, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -557,16 +558,12 @@ impl VmHandle {
         Ok(tokio::net::UnixStream::from_std(std)?)
     }
 
-    /// A stream to 127.0.0.1:`tcp_port` inside the VM, or inside a
-    /// cluster's cell.
-    async fn dial(self, tcp_port: u16, cell: Option<&str>) -> Result<tokio::net::UnixStream> {
+    /// A stream to `tcp_port` inside the VM, or inside a cluster's cell.
+    /// `source` is a remote peer the guest should present to the listener.
+    async fn dial(self, tcp_port: u16, cell: Option<&str>, source: Option<IpAddr>) -> Result<tokio::net::UnixStream> {
         use tokio::io::AsyncWriteExt;
         let mut stream = self.stream().await?;
-        let line = match cell {
-            Some(c) => format!("tcp {tcp_port} {c}\n"),
-            None => format!("tcp {tcp_port}\n"),
-        };
-        stream.write_all(line.as_bytes()).await?;
+        stream.write_all(super::guest::vsock_forward_line(tcp_port, cell, source).as_bytes()).await?;
         Ok(stream)
     }
 
@@ -591,7 +588,7 @@ impl VmHandle {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
             let attempt = async {
-                let mut stream = self.dial(CELLS_PORT, None).await?;
+                let mut stream = self.dial(CELLS_PORT, None, None).await?;
                 let mut line = serde_json::to_vec(req)?;
                 line.push(b'\n');
                 stream.write_all(&line).await?;
@@ -712,7 +709,7 @@ impl Shared {
         let cell: Arc<str> = Arc::from(name);
         listener.set_nonblocking(true).ok();
         let tasks = vec![
-            tokio::spawn(forward_accepts(listener, vm, Some(cell.clone()), CELL_API_PORT)),
+            tokio::spawn(forward_accepts(listener, vm, Some(cell.clone()), CELL_API_PORT, false)),
             tokio::spawn(expose_services(vm, cell.clone(), port, self.publish, integrations.loadbalancer_owner)),
             tokio::spawn(serve_docker_socket(socket.clone(), vm, cell.clone())),
             tokio::spawn(expose_docker_ports(vm, cell.clone(), self.publish)),
@@ -1008,14 +1005,21 @@ fn dynamic_memory() -> bool {
 
 /// Relay connections on a localhost listener to `port` inside the VM or a
 /// cluster's cell.
-async fn forward_accepts(listener: std::net::TcpListener, vm: VmHandle, cell: Option<Arc<str>>, port: u16) {
+async fn forward_accepts(listener: std::net::TcpListener, vm: VmHandle, cell: Option<Arc<str>>, port: u16, preserve_peer: bool) {
     let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
     loop {
-        let Ok((mut client, _)) = listener.accept().await else { continue };
+        let Ok((mut client, peer)) = listener.accept().await else { continue };
         let cell = cell.clone();
+        // Service listeners keep a LAN peer. API and Docker forwards stay
+        // loopback dials: those protocols are not classified by source.
+        let source = if preserve_peer {
+            client.local_addr().ok().and_then(|local| super::guest::published_peer_source(peer.ip(), local.ip()))
+        } else {
+            None
+        };
         tokio::spawn(async move {
             let _ = client.set_nodelay(true);
-            match vm.dial(port, cell.as_deref()).await {
+            match vm.dial(port, cell.as_deref(), source).await {
                 Ok(mut upstream) => {
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                 }
@@ -1050,7 +1054,7 @@ async fn serve_docker_socket(path: PathBuf, vm: VmHandle, cell: Arc<str>) {
         let Ok((mut client, _)) = listener.accept().await else { continue };
         let cell = cell.clone();
         tokio::spawn(async move {
-            match vm.dial(crate::docker::GUEST_PORT, Some(&cell)).await {
+            match vm.dial(crate::docker::GUEST_PORT, Some(&cell), None).await {
                 Ok(mut upstream) => {
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                 }
@@ -1077,7 +1081,7 @@ async fn expose_docker_ports(vm: VmHandle, cell: Arc<str>, publish: super::confi
     let listeners: Arc<Mutex<HashMap<u16, Vec<Task>>>> = Arc::default();
     loop {
         let result = async {
-            let stream = vm.dial(crate::docker::GUEST_PORT, Some(&cell)).await?;
+            let stream = vm.dial(crate::docker::GUEST_PORT, Some(&cell), None).await?;
             let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
             tokio::spawn(async move {
                 let _ = conn.await;
@@ -1105,7 +1109,7 @@ async fn expose_docker_ports(vm: VmHandle, cell: Arc<str>, publish: super::confi
                             match std::net::TcpListener::bind(addr) {
                                 Ok(l) => {
                                     l.set_nonblocking(true).ok();
-                                    tasks.push(Task(tokio::spawn(forward_accepts(l, vm, Some(cell.clone()), port))));
+                                    tasks.push(Task(tokio::spawn(forward_accepts(l, vm, Some(cell.clone()), port, false))));
                                 }
                                 Err(e) if addr.is_ipv4() => eprintln!("dev-vm: localhost:{port} not exposed: {e}"),
                                 Err(_) => {}
@@ -1129,7 +1133,7 @@ async fn expose_docker_ports(vm: VmHandle, cell: Arc<str>, publish: super::confi
 
 /// One request to the Docker engine in the VM; the response body.
 async fn docker_request(vm: VmHandle, cell: &str, method: hyper::Method, path: &str, body: Vec<u8>) -> Result<hyper::Response<hyper::body::Incoming>> {
-    let stream = vm.dial(crate::docker::GUEST_PORT, Some(cell)).await?;
+    let stream = vm.dial(crate::docker::GUEST_PORT, Some(cell), None).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
     tokio::spawn(async move {
         let _ = conn.await;
@@ -1235,7 +1239,7 @@ async fn expose_services(
                 match std::net::TcpListener::bind((publish.ipv4(), host)) {
                     Ok(l) => {
                         l.set_nonblocking(true).ok();
-                        current.insert(host, Task(tokio::spawn(forward_accepts(l, vm, Some(cell.clone()), host))));
+                        current.insert(host, Task(tokio::spawn(forward_accepts(l, vm, Some(cell.clone()), host, true))));
                     }
                     Err(e) => eprintln!("dev-vm: localhost:{host} not exposed: {e}"),
                 }
