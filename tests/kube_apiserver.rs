@@ -1091,11 +1091,14 @@ async fn patch_service(addr: &str, name: &str, subresource: &str, patch: Value) 
 }
 
 #[tokio::test]
-async fn namespace_deletion_waits_for_ccm_service_cleanup() -> Result<()> {
+async fn namespace_deletion_waits_for_ccm_service_cleanup_and_cross_group_events() -> Result<()> {
     const NS: &str = "/api/v1/namespaces/cloud-cleanup";
     const SERVICE: &str = "/api/v1/namespaces/cloud-cleanup/services/front";
     const STATUS: &str = "/api/v1/namespaces/cloud-cleanup/services/front/status";
     const FINALIZER: &str = "service.kubernetes.io/load-balancer-cleanup";
+    const EVENTS: &str = "/apis/events.k8s.io/v1/namespaces/cloud-cleanup/events";
+    const CORE_EVENT: &str = "/api/v1/namespaces/cloud-cleanup/events/held";
+    const EVENT_FINALIZER: &str = "example.test/hold-event";
 
     let addr = start_with_controllers().await?;
     assert_eq!(post(&addr, "/api/v1/namespaces", json!({"metadata": {"name": "cloud-cleanup"}})).await?.0, 201);
@@ -1104,6 +1107,13 @@ async fn namespace_deletion_waits_for_ccm_service_cleanup() -> Result<()> {
         "spec": {"type": "LoadBalancer", "ports": [{"port": 80}]},
     })).await?;
     assert_eq!(code, 201, "{original}");
+    let (code, event) = post(&addr, EVENTS, json!({
+        "metadata": {"name": "held", "finalizers": [EVENT_FINALIZER]},
+        "regarding": {"kind": "Service", "namespace": "cloud-cleanup", "name": "front"},
+        "reason": "Provisioning", "note": "waiting for load balancer", "type": "Normal",
+    })).await?;
+    assert_eq!(code, 201, "{event}");
+    let alternate_event = format!("{EVENTS}/held");
     assert_eq!(post(&addr, &format!("{NS}/configmaps"), cm("ordinary", json!({}))).await?.0, 201);
 
     let (code, terminating) = call(&addr, "DELETE", NS, "application/json", "").await?;
@@ -1118,6 +1128,16 @@ async fn namespace_deletion_waits_for_ccm_service_cleanup() -> Result<()> {
     assert_eq!(held["metadata"]["uid"], original["metadata"]["uid"]);
     assert_eq!(held["metadata"]["finalizers"], json!([FINALIZER]));
     assert_eq!(held["spec"], original["spec"]);
+    let (code, core) = get(&addr, CORE_EVENT).await?;
+    assert_eq!(code, 200, "{core}");
+    let (code, alternate) = get(&addr, &alternate_event).await?;
+    assert_eq!(code, 200, "{alternate}");
+    for held in [&core, &alternate] {
+        assert_eq!(held["metadata"]["uid"], event["metadata"]["uid"]);
+        assert_eq!(held["metadata"]["finalizers"], json!([EVENT_FINALIZER]));
+        assert!(held["metadata"]["deletionTimestamp"].is_string(), "{held}");
+    }
+    assert_eq!(core["metadata"]["deletionTimestamp"], alternate["metadata"]["deletionTimestamp"]);
 
     let remove = json!({"metadata": {"$deleteFromPrimitiveList/finalizers": [FINALIZER]}}).to_string();
     let (code, preview) = call(&addr, "PATCH", &format!("{STATUS}?dryRun=All"), "application/strategic-merge-patch+json", &remove).await?;
@@ -1129,7 +1149,12 @@ async fn namespace_deletion_waits_for_ccm_service_cleanup() -> Result<()> {
     let (code, result) = call(&addr, "PATCH", STATUS, "application/strategic-merge-patch+json", &remove).await?;
     assert_eq!(code, 200, "{result}");
     assert_eq!(get(&addr, SERVICE).await?.0, 404);
-    eventually("namespace to finish after CCM cleanup", || async {
+    assert_eq!(get(&addr, NS).await?.0, 200);
+    let (code, result) = call(&addr, "PATCH", CORE_EVENT, "application/merge-patch+json", r#"{"metadata":{"finalizers":null}}"#).await?;
+    assert_eq!(code, 200, "{result}");
+    assert_eq!(get(&addr, CORE_EVENT).await?.0, 404);
+    assert_eq!(get(&addr, &alternate_event).await?.0, 404);
+    eventually("namespace to finish after Service and Event cleanup", || async {
         let (code, result) = get(&addr, NS).await?;
         Ok((code == 404).then_some(result))
     }).await?;
