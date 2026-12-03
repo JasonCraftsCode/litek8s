@@ -509,7 +509,7 @@ fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 fn client_ca_constraints(der: &[u8]) -> Option<()> {
     let (0x30, certificate, []) = tlv(der)? else { return None };
     let (0x30, tbs, _) = tlv(certificate)? else { return None };
-    let (0xa0, _, mut fields) = tlv(tbs)? else { return None };
+    let (0xa0, [0x02, 0x01, 0x02], mut fields) = tlv(tbs)? else { return None };
     for _ in 0..6 {
         fields = tlv(fields)?.2;
     }

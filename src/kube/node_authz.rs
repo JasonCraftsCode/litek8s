@@ -31,7 +31,7 @@ pub(super) fn decide(api: &ApiState, user: &UserInfo, attrs: &Attributes) -> Opt
         .is_some_and(|pod| s(&pod, "/spec/nodeName") == node);
     let allowed = match (group, resource, sub, verb) {
         ("", "nodes", "" | "status", "get") => exists && attrs.name == node,
-        ("", "nodes", "", "list" | "watch") => attrs.name == node,
+        ("", "nodes", "", "list" | "watch") => exists && attrs.name == node,
         ("", "nodes", "" | "status", "patch" | "update") => exists && attrs.name == node,
         ("", "pods", "" | "status", "get") => exists && owned_pod(),
         ("", "pods", "status", "update" | "patch") => exists && owned_pod(),

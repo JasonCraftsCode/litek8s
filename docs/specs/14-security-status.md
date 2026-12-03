@@ -17,7 +17,7 @@ and qualification gates.
 | 4. Security warnings | An authenticated status endpoint, startup logs, Kubernetes Warning Events and a TUI indication expose active settings. Embedded Raft members have status entries. | Check stock Headlamp, warning expiry and rediscovery after restart, disagreement between members, and external etcd frontend reporting. |
 | 5. Kubernetes-facing authentication and authorization | Node HTTP access covers assigned objects, its own Lease, delegated token and subject reviews, and guarded status writes. Structured JWT issuer configuration includes CEL mapping, audience checks and atomic reload. | Compare the broader Node and NodeRestriction behavior and list/watch cases against the pinned upstream reference. Rehearse aggregation during CA rotation. |
 | 6. Enrollment, peer and administrator credentials | Routine admin certificates last seven days. Local recovery lasts one hour. Fresh clusters use a separate human client CA. Operators can overlap external client CAs and revoke individual client certificates through a shared ConfigMap. Workers can enroll with a short-lived token scoped to their name and reconnect with a revocable per-node password. A migration flag removes the shared server token's general Kubernetes API access. | Implement scoped peer enrollment, automatic worker credential renewal, membership-bound Raft and forwarding mTLS, and managed client CA rotation. Exercise live cross-frontend revocation and the rolling migration. |
-| 7. Metrics and Docker socket access | Kubelet serving certificates and endpoint-specific RBAC protect metrics and pod reads. The explicit Docker socket is published with owner or trusted-group access. A distinct summary socket exposes read-only container and engine information. | Qualify stock Metrics Server and serving certificate renewal. |
+| 7. Metrics and Docker socket access | Kubelet serving certificates and endpoint-specific RBAC protect metrics and pod reads. The explicit Docker socket is published with owner or trusted-group access. A distinct summary socket exposes read-only container and engine information. | Qualify automatic serving certificate renewal over its full lifetime. |
 | 8. Audit defaults and encryption status | Fresh systemd installs use bounded metadata auditing. Security status exposes sink health and the effective Secret write policy. | Exercise failure reporting, retention and mixed Secret write policy on live WAL, Raft and etcd deployments. |
 | 9. macOS signing and notarization | Release workflow supports Developer ID signing, notarizing and stapling a signed installer, then hashing and attesting the final artifacts. | Provision release credentials. Verify Gatekeeper and run `dev up` from a notarized installer. |
 
@@ -65,6 +65,11 @@ and qualification gates.
   traffic across both nodes, restart, reboot and agent purge. The fixture
   used alternate ports and retained HTTPS when rewriting the local tunnel
   address. See `install-e2e.log` in the disposable fixture directory.
+- Stock Metrics Server v0.8.1 at `7da36fe4` scraped the bundled kubelet and
+  served `kubectl top nodes` through the aggregation layer. Its kubelet
+  scrape used the published serving CA. The APIService used a verified
+  separate CA for the Metrics Server Service. See `stock-metrics.log`
+  under `metrics-stock` in the disposable fixture directory.
 - The single-node PGO workload harness ran three plain-release pairs on its
   standard 2 GiB, two-vCPU Linux VM, comparing `48377ee3` with `1bcc8859`.
   Median idle PSS was 35.957 and 37.453 MiB. Idle CPU was 0.036% and

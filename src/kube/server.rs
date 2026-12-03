@@ -2066,9 +2066,10 @@ async fn handle_http(
         let probe = ["/healthz", "/livez"].iter().any(|prefix| {
             path == *prefix || path.strip_prefix(*prefix).is_some_and(|subpath| subpath.starts_with('/'))
         });
+        let public_path = path.trim_end_matches('/');
         let anonymous_probe = matches!(*method, Method::GET | Method::HEAD)
-            && (probe || matches!(path, "/version" | "/cacerts"))
-            && state.authz.tokens.anonymous_allowed(path)
+            && (probe || matches!(public_path, "/version" | "/cacerts"))
+            && (public_path == "/cacerts" || state.authz.tokens.anonymous_allowed(path))
             && !headers.contains_key(hyper::header::AUTHORIZATION) && !headers.contains_key("impersonate-user");
         let anonymous = super::authn::Conn { encrypted: conn.encrypted, ..Default::default() };
         let conn = if anonymous_probe { &anonymous } else { conn };
@@ -4540,6 +4541,7 @@ impl ApiState {
         let mut attempt = 0;
         loop {
             let name = name_of(&obj);
+            super::node_authz::restrict_lease(req.user.as_ref(), rt, "create", ns.unwrap_or_default(), &name)?;
             let key = key_for(rt, ns, &name);
             let committed = self.commit_http_create(key, obj.clone(), precondition.clone(), None).await;
             match committed {

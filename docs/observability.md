@@ -224,7 +224,11 @@ runs. To run metrics-server instead, install it as usual (its Helm chart
 or `components.yaml`): its APIService `v1beta1.metrics.k8s.io` points at
 its Service and takes the group over, every request under
 `/apis/metrics.k8s.io/v1beta1` goes to metrics-server from then on, and
-uninstalling it gives the group back to the store. (A Local APIService
+uninstalling it gives the group back to the store. Mount the kubelet serving
+CA ConfigMap and set `--kubelet-certificate-authority` to its `ca.crt`.
+For verified aggregation, configure a serving certificate for the Metrics
+Server Service DNS name and set `spec.caBundle` on the APIService to its
+issuing CA. (A Local APIService
 object, as kube-apiserver keeps for its own groups, would make `helm
 install metrics-server` fail: Helm does not adopt objects it did not
 create.)

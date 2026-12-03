@@ -365,7 +365,7 @@ pub(crate) async fn check(
             _ => None,
         },
     };
-    if user.is_none() && path != "/cacerts" && !state.authz.tokens.anonymous_allowed(path) {
+    if user.is_none() && path.trim_end_matches('/') != "/cacerts" && !state.authz.tokens.anonymous_allowed(path) {
         if let Some(audit) = audit {
             Box::pin(audit.begin(method.as_str(), path, query, None, Some("anonymous authentication is disabled for this path".into()))).await;
         }
