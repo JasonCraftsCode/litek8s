@@ -233,11 +233,14 @@ rules are current. A rule update that has been failing for 60 seconds or
 an empty local endpoint set returns 503. External connections to Local
 NodePorts use ready endpoints on the receiving node. Connections made
 from that node's host network can also reach ready endpoints on other
-nodes. On the bundled Linux Pod bridge, a Pod can also reach cluster-wide
+nodes. For runtime-owned Pod addresses, a host client using its own Local
+NodePort reaches the selected Service endpoint directly. Across WireGuard,
+the endpoint sees the originating node's advertised IP on direct and
+relayed routes. On the bundled Linux Pod bridge, a Pod can also reach cluster-wide
 endpoints through another node's Local TCP NodePort. The proxy uses
 `TPROXY` and policy routing on the bridge to preserve the destination
-seen by egress NetworkPolicy. The relay opens a new TCP connection to the backend, so the
-backend sees the relay's source address. A bundled status address can
+seen by egress NetworkPolicy. For those Pod clients, the backend sees the
+source address of the proxy's connection. A bundled status address can
 point at a node without a local
 endpoint. Use `Cluster` traffic policy for the bundled frontend if Pods
 may run on different nodes. With Local policy and an external frontend,

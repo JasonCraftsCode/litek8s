@@ -138,6 +138,9 @@ pub enum Message {
         peers: Vec<super::overlay::NodePeer>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         relay: bool,
+        /// The full Service list follows and is committed by SyncDone.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        service_sync: bool,
     },
     /// The server lost track of this node for a while (its pods were marked
     /// not ready): report every pod's status again.

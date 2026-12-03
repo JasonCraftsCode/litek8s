@@ -409,7 +409,9 @@ impl<R: PodRuntime> Agent<R> {
         let agent = Arc::new(Self {
             rt: Arc::new(rt),
             csi: config.enable_csi.then(|| csi::NodeVolumes::new(&config.root_dir)),
-            proxy: Arc::new(proxy::Proxy::new(config.node_name.clone(), &config.node_ip)),
+            proxy: Arc::new(proxy::Proxy::new(
+                config.node_name.clone(), &config.node_ip, overlay.as_ref().and_then(overlay::Overlay::service_source),
+            )),
             config,
             link,
             api: Mutex::new(None),
@@ -861,7 +863,10 @@ impl<R: PodRuntime> Agent<R> {
             Message::Resync => {
                 self.link.send_replace(Some(link.clone()));
             }
-            Message::Peers { peers, relay } => {
+            Message::Peers { peers, relay, service_sync } => {
+                if service_sync {
+                    self.proxy.begin_sync();
+                }
                 self.proxy.replace_peers(&peers);
                 if let Some(overlay) = self.overlay.clone() {
                     tokio::spawn(async move {
@@ -1461,6 +1466,9 @@ pub async fn node_agent_with_integrations(
         node["metadata"]["annotations"][overlay::ANNOTATION_PUBLIC_KEY] = json!(o.public_key());
         let host = network.external_ip.as_deref().unwrap_or(&node_ip);
         node["metadata"]["annotations"][overlay::ANNOTATION_ENDPOINT] = json!(format!("{host}:{}", o.port()));
+        if o.service_source().is_some() && node_ip.parse().is_ok_and(overlay::usable_node_ip) {
+            node["metadata"]["annotations"][overlay::ANNOTATION_HOST_SOURCE] = json!(node_ip);
+        }
     }
     if let Some(ip) = &network.external_ip {
         if let Some(addresses) = node.pointer_mut("/status/addresses").and_then(Value::as_array_mut) {

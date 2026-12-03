@@ -24,7 +24,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
 use super::netpol::{self, PodRules};
-use super::overlay::{ANNOTATION_ENDPOINT, ANNOTATION_PUBLIC_KEY, NodePeer};
+use super::overlay::{ANNOTATION_ENDPOINT, ANNOTATION_HOST_SOURCE, ANNOTATION_PUBLIC_KEY, NodePeer};
 use super::relay::{self, MeshNode, Route};
 use super::protocol::{Frame, Message, read_frame, write_frame};
 use crate::kube::certificates;
@@ -353,6 +353,12 @@ fn register_node(api: &ApiState, node: &Value) -> Result<()> {
                     }
                 }
             }
+            // The current agent announces this capability on every connection.
+            if node["metadata"]["annotations"].get(ANNOTATION_HOST_SOURCE).is_none()
+                && let Some(annotations) = updated["metadata"]["annotations"].as_object_mut()
+            {
+                annotations.remove(ANNOTATION_HOST_SOURCE);
+            }
             // A node's pod CIDR is the one it joined with.
             if util::s(&updated, "/spec/podCIDR").is_empty() {
                 if let Some(cidr) = node.pointer("/spec/podCIDR") {
@@ -495,11 +501,15 @@ fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
                 Some(Route::Via(r)) => Some(r.clone()),
                 _ => None,
             };
+            let node_ips = peer_node_ips(n);
+            let host_source = annotation(ANNOTATION_HOST_SOURCE).and_then(|ip| ip.parse().ok())
+                .filter(|ip| node_ips.contains(ip) && super::overlay::usable_node_ip(*ip));
             Some(NodePeer {
                 public_key: annotation(ANNOTATION_PUBLIC_KEY)?,
                 endpoint: annotation(ANNOTATION_ENDPOINT)?,
                 pod_cidr: util::s(n, "/spec/podCIDR").to_string(),
-                node_ips: peer_node_ips(n),
+                node_ips,
+                host_source,
                 endpoints: relay::observed_endpoints(&mesh, &name),
                 via,
                 server: mesh.iter().any(|m| m.name == name && m.server),
@@ -687,7 +697,7 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
         // Pods on this node per namespace, to forward only relevant changes.
         let mut namespaces: HashMap<String, usize> = HashMap::new();
         let mut peers = overlay_peers(&api, &node);
-        if tx.send(Frame::Control(Message::Peers { peers: peers.0.clone(), relay: peers.1 })).await.is_err() {
+        if tx.send(Frame::Control(Message::Peers { peers: peers.0.clone(), relay: peers.1, service_sync: true })).await.is_err() {
             return;
         }
         let mut policy = policies.map(|guards| PolicyFeed { guards, ..Default::default() });
@@ -716,7 +726,12 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
         let mut previous_services = std::mem::take(&mut service_names);
         for svc in &services {
             let (ns, name) = util::ns_name(svc);
-            let update = service_update(&api, &ns, &name);
+            let update = Message::ServiceUpdate {
+                namespace: ns.clone(),
+                name: name.clone(),
+                service: Some(svc.clone()),
+                endpoints: api.get_object("", "endpoints", &ns, &name),
+            };
             let key = (ns, name);
             previous_services.remove(&key);
             service_names.insert(key);
@@ -814,7 +829,7 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                         continue;
                     }
                     peers = now;
-                    Message::Peers { peers: peers.0.clone(), relay: peers.1 }
+                    Message::Peers { peers: peers.0.clone(), relay: peers.1, service_sync: false }
                 }
                 ("", resource @ ("configmaps" | "secrets")) if event.event != EventType::Deleted => {
                     let ns = &event.key.namespace;
@@ -1257,6 +1272,29 @@ mod tests {
                 if let Frame::Control(Message::PodDelete { uid: deleted }) = frame {
                     assert_eq!(deleted, uid);
                     return;
+                }
+            }
+            panic!("feed stopped during resync");
+        }).await.unwrap();
+        feed.abort();
+    }
+
+    #[tokio::test]
+    async fn an_empty_service_resync_is_bracketed_by_the_feed() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let (tx, mut rx) = mpsc::channel(32);
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            // Finish the first sync, then install a store snapshot without
+            // Services. The same connection sends a new full sync.
+            while !matches!(rx.recv().await.unwrap(), Frame::Control(Message::SyncDone)) {}
+            api.store().restore(Vec::new(), api.store().current_rv() + 1);
+            assert!(matches!(rx.recv().await.unwrap(), Frame::Control(Message::Peers { service_sync: true, .. })));
+            while let Some(frame) = rx.recv().await {
+                match frame {
+                    Frame::Control(Message::ServiceUpdate { service: Some(_), .. }) => panic!("nonempty Service snapshot"),
+                    Frame::Control(Message::SyncDone) => return,
+                    _ => {}
                 }
             }
             panic!("feed stopped during resync");

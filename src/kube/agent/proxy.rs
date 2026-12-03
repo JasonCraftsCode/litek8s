@@ -47,10 +47,21 @@ const PROXY_SYNC_DEADLINE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Services {
-    entries: BTreeMap<(String, String), (Value, Option<Value>)>,
+    entries: ServiceEntries,
     owner: LoadBalancerOwner,
-    /// Keys to remove if the initial sync on a new connection never mentions them.
-    stale: HashSet<(String, String)>,
+    staged: Option<ServiceSync>,
+    ready: bool,
+}
+
+type ServiceEntries = BTreeMap<(String, String), (Value, Option<Value>)>;
+
+#[derive(Default)]
+struct ServiceSync {
+    owner: LoadBalancerOwner,
+    entries: ServiceEntries,
+    /// A new server can explicitly confirm an empty list. An older
+    /// server may send SyncDone before it sends any ServiceUpdate.
+    confirmed: bool,
 }
 
 impl Services {
@@ -81,7 +92,7 @@ struct PodNetworks {
     local: Vec<(u32, u8)>,
     peers: Vec<(u32, u8)>,
     node_destinations: BTreeSet<Ipv4Addr>,
-    direct_peers: HashMap<String, Vec<Ipv4Addr>>,
+    source_preserving_peers: HashMap<String, (u32, u8)>,
 }
 
 #[derive(Default)]
@@ -90,6 +101,7 @@ pub(crate) struct Proxy {
     changed: Notify,
     node: String,
     node_ip: Option<IpAddr>,
+    overlay_source: Option<Ipv4Addr>,
     /// Pod networks whose clients use cluster endpoints under Local policy.
     /// `local` is this node's pod CIDR and the cluster CIDR. `peers` is the
     /// latest peer list and is replaced when that list changes. An overlay
@@ -192,8 +204,8 @@ fn dnat_backends(out: &mut String, chain: &str, matching: &str, target: (&str, u
 }
 
 impl Proxy {
-    pub(crate) fn new(node: String, node_ip: &str) -> Self {
-        Self { node, node_ip: node_ip.parse().ok(), ..Self::default() }
+    pub(crate) fn new(node: String, node_ip: &str, overlay_source: Option<Ipv4Addr>) -> Self {
+        Self { node, node_ip: node_ip.parse().ok(), overlay_source, ..Self::default() }
     }
 
     /// Remember this node's own pod networks. A source in one of them is a
@@ -209,35 +221,31 @@ impl Proxy {
         }
     }
 
-    /// Replace Pod source networks, peer NodePort destinations, and direct
-    /// peer node addresses at the same time as the peer list changes.
+    /// Refresh the Pod source networks and the destinations used by bridge TPROXY.
     pub(crate) fn replace_peers(&self, peer_list: &[super::overlay::NodePeer]) {
         let mut peers = Vec::new();
         let mut destinations = BTreeSet::new();
-        let mut direct_peers: HashMap<String, Vec<Ipv4Addr>> = HashMap::new();
-        let valid_ip = |ip: &Ipv4Addr| {
-            !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
-        };
+        let mut source_preserving_peers = HashMap::new();
         for peer in peer_list {
-            if let Some(net) = ipv4_network(&peer.pod_cidr) && !peers.contains(&net) {
-                peers.push(net);
+            if let Some(net) = ipv4_network(&peer.pod_cidr) {
+                if !peers.contains(&net) {
+                    peers.push(net);
+                }
+                if peer.host_source.is_some() && (8..=30).contains(&net.1) {
+                    source_preserving_peers.insert(peer.name.clone(), net);
+                }
             }
-            if peer.name == self.node {
-                continue;
-            }
-            let ips: Vec<Ipv4Addr> = peer.node_ips.iter().copied().filter(valid_ip).collect();
-            destinations.extend(ips.iter().copied());
-            if peer.via.is_none() && !ips.is_empty() {
-                direct_peers.insert(peer.name.clone(), ips);
+            if peer.name != self.node {
+                destinations.extend(peer.node_ips.iter().copied().filter(|ip| super::overlay::usable_node_ip(*ip)));
             }
         }
         let mut networks = self.pod_networks.lock().unwrap();
-        if networks.peers != peers || networks.node_destinations != destinations || networks.direct_peers != direct_peers {
+        if networks.peers != peers || networks.node_destinations != destinations {
             networks.peers = peers;
             networks.node_destinations = destinations;
-            networks.direct_peers = direct_peers;
             self.changed.notify_one();
         }
+        networks.source_preserving_peers = source_preserving_peers;
     }
 
     fn is_pod_network_ip(&self, ip: Ipv4Addr) -> bool {
@@ -274,65 +282,77 @@ impl Proxy {
             || self.local_host_source(source, arrived_on)
     }
 
-    /// The non-loopback, non-pod IPv4 address of this node to preserve as the
-    /// source for same-node host traffic.
-    fn preserved_host_source(&self, source: IpAddr) -> Option<Ipv4Addr> {
+    /// Choose the source for a same-node host request to a Local NodePort.
+    /// Remote runtime-owned endpoints receive the advertised node IP via
+    /// conntrack on the destination node, over either WireGuard route.
+    fn endpoint_source(&self, source: IpAddr, backend: &Backend, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+        let node = backend.node.as_deref()?;
         if !self.local_host_source(source, None) {
             return None;
         }
-        let usable = |ip: IpAddr| match ip.to_canonical() {
-            IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() && !self.is_pod_network_ip(v4) => Some(v4),
-            _ => None,
-        };
-        usable(source).or_else(|| self.node_ip.and_then(usable))
-    }
-
-    /// The WireGuard pod route expects a pod-network source. A host client
-    /// can instead use the selected peer's NodePort over the underlay. Its
-    /// Local-policy DNAT delivers the connection with the originating node IP.
-    fn peer_node_ports(&self, node: &str, port: u16, source: Ipv4Addr, arrived_on: Option<IpAddr>) -> Vec<SocketAddrV4> {
-        let Some(peer_ips) = self.pod_networks.lock().unwrap().direct_peers.get(node).cloned() else {
-            return Vec::new();
-        };
-        let local_ips = super::local_ipv4_addresses();
-        peer_ips
-            .into_iter()
-            .filter(|ip| {
-                let addr = IpAddr::V4(*ip);
-                *ip != source && Some(addr) != self.node_ip && Some(addr) != arrived_on
-                    && !local_ips.contains(ip) && !self.is_pod_network_ip(*ip)
-            })
-            .map(|ip| SocketAddrV4::new(ip, port))
-            .collect()
+        if node == self.node {
+            return [Some(source), self.node_ip].into_iter().flatten().find_map(|ip| match ip.to_canonical() {
+                IpAddr::V4(v4) if super::overlay::usable_node_ip(v4) && !self.is_pod_network_ip(v4) => Some(v4),
+                _ => None,
+            });
+        }
+        let overlay = self.overlay_source?;
+        let networks = self.pod_networks.lock().unwrap();
+        let &net = networks.source_preserving_peers.get(node)?;
+        let offset = u32::from(ip).wrapping_sub(net.0);
+        (ipv4_network_contains(net, ip) && offset >= 2 && offset < (1 << (32 - net.1)) - 1).then_some(overlay)
     }
 
     pub(crate) fn welcome(&self, owner: Option<LoadBalancerOwner>) {
         let mut services = self.services.lock().unwrap();
-        // Older servers send SyncDone before the Service snapshot.
-        services.stale = if owner.is_some() { services.entries.keys().cloned().collect() } else { HashSet::new() };
-        services.owner = owner.unwrap_or_default();
-        self.changed.notify_one();
+        services.staged = Some(ServiceSync {
+            owner: owner.unwrap_or_default(),
+            confirmed: owner.is_some(),
+            ..ServiceSync::default()
+        });
+    }
+
+    pub(crate) fn begin_sync(&self) {
+        let mut services = self.services.lock().unwrap();
+        let owner = services.staged.as_ref().map_or(services.owner, |stage| stage.owner);
+        services.staged = Some(ServiceSync { owner, confirmed: true, ..ServiceSync::default() });
     }
 
     pub(crate) fn sync_done(&self) {
         let mut services = self.services.lock().unwrap();
-        let stale = std::mem::take(&mut services.stale);
-        if !stale.is_empty() {
-            services.entries.retain(|key, _| !stale.contains(key));
+        let Some(stage) = services.staged.take() else { return };
+        services.owner = stage.owner;
+        if stage.confirmed {
+            services.entries = stage.entries;
+            services.ready = true;
             self.changed.notify_one();
         }
     }
 
     pub(crate) fn update(&self, namespace: String, name: String, service: Option<Value>, endpoints: Option<Value>) {
         let mut services = self.services.lock().unwrap();
-        let key = (namespace, name);
-        services.stale.remove(&key);
-        match service {
-            Some(svc) => services.entries.insert(key, (svc, endpoints)),
-            None => services.entries.remove(&key),
+        let entries = match &mut services.staged {
+            Some(stage) => {
+                // This server sent Service data before SyncDone.
+                stage.confirmed = true;
+                &mut stage.entries
+            }
+            None => &mut services.entries,
         };
-        drop(services);
-        self.changed.notify_one();
+        let key = (namespace, name);
+        match service {
+            Some(svc) => entries.insert(key, (svc, endpoints)),
+            None => entries.remove(&key),
+        };
+        if services.staged.is_none() {
+            services.ready = true;
+            self.changed.notify_one();
+        }
+    }
+
+    fn ready(&self) -> bool {
+        let services = self.services.lock().unwrap();
+        services.ready && services.staged.is_none()
     }
 
     /// The Services of a namespace, for pods' service environment variables.
@@ -513,11 +533,15 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
                 _ = proxy.changed.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
-        } else if !applied.is_empty() {
+        } else {
             proxy.changed.notified().await;
         }
         // Debounce: a rollout changes many endpoints at once.
         tokio::time::sleep(Duration::from_millis(100)).await;
+        if !proxy.ready() {
+            retry = false;
+            continue;
+        }
         let dev = crate::dev::broker::installed();
         let publish = proxy.publish_lb.load(std::sync::atomic::Ordering::Relaxed);
         let listener_retry = sync_ports(&proxy, false, !dev && publish, cidr.is_some());
@@ -648,19 +672,10 @@ async fn serve_health_check(proxy: Arc<Proxy>, stream: TcpStream, port: u16) {
     let _ = tokio::time::timeout(Duration::from_secs(5), http.serve_connection(TokioIo::new(stream), responder)).await;
 }
 
-async fn connect_from(source: Ipv4Addr, destinations: &[SocketAddrV4]) -> Option<TcpStream> {
-    // Share the timeout across all addresses so an unreachable peer does
-    // not eat the client's entire connect budget before the overlay fallback.
-    tokio::time::timeout(Duration::from_secs(1), async {
-        for &dest in destinations {
-            let socket = tokio::net::TcpSocket::new_v4().ok()?;
-            socket.bind(SocketAddrV4::new(source, 0).into()).ok()?;
-            if let Ok(stream) = socket.connect(dest.into()).await {
-                return Some(stream);
-            }
-        }
-        None
-    }).await.ok().flatten()
+async fn connect_from(source: Ipv4Addr, destination: SocketAddrV4) -> std::io::Result<TcpStream> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind(SocketAddrV4::new(source, 0).into())?;
+    socket.connect(destination.into()).await
 }
 
 async fn serve_port(proxy: Arc<Proxy>, listener: TcpListener, port: u16, host: bool, bundled: bool) {
@@ -697,14 +712,9 @@ async fn serve_port(proxy: Arc<Proxy>, listener: TcpListener, port: u16, host: b
             sticky.insert(peer.ip(), (b.clone(), std::time::Instant::now()));
         }
         let direct = proxy.direct.load(std::sync::atomic::Ordering::Relaxed);
-        let host_route = if bundled && !host && kind == PortKind::NodePort && target.external_local {
-            proxy.preserved_host_source(peer.ip()).zip(b.node.as_deref()).map(|(source, node)| {
-                let destinations = if node == proxy.node {
-                    b.ip.parse::<Ipv4Addr>().ok().map(|ip| SocketAddrV4::new(ip, b.port)).into_iter().collect()
-                } else {
-                    proxy.peer_node_ports(node, port, source, arrived_on)
-                };
-                (source, destinations)
+        let source_bound = if bundled && !host && kind == PortKind::NodePort && target.external_local {
+            b.ip.parse::<Ipv4Addr>().ok().and_then(|ip| {
+                proxy.endpoint_source(peer.ip(), &b, ip).map(|source| (source, SocketAddrV4::new(ip, b.port)))
             })
         } else {
             None
@@ -712,12 +722,14 @@ async fn serve_port(proxy: Arc<Proxy>, listener: TcpListener, port: u16, host: b
         let in_pod = proxy.in_pod.get().cloned();
         tokio::spawn(async move {
             let _ = client.set_nodelay(true);
-            let connect = async {
-                if let Some((source, destinations)) = host_route
-                    && let Some(stream) = connect_from(source, &destinations).await
-                {
-                    return Ok(Ok(stream));
+            if let Some((source, destination)) = source_bound {
+                if let Ok(Ok(mut upstream)) = tokio::time::timeout(Duration::from_secs(10), connect_from(source, destination)).await {
+                    let _ = upstream.set_nodelay(true);
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                 }
+                return;
+            }
+            let connect = async {
                 if !direct && super::probe::is_unroutable(&b.ip) {
                     return Err(());
                 }
@@ -811,6 +823,7 @@ mod tests {
             endpoint: String::new(),
             pod_cidr: pod_cidr.into(),
             node_ips: node_ips.to_vec(),
+            host_source: None,
             endpoints: Vec::new(),
             via: via.map(str::to_string),
             server: false,
@@ -836,7 +849,7 @@ mod tests {
 
     #[test]
     fn local_external_nat_uses_bound_ports_and_ready_local_backends() {
-        let proxy = Proxy::new("local".into(), "192.0.2.10");
+        let proxy = Proxy::new("local".into(), "192.0.2.10", None);
         proxy.recognize_pod_networks(["10.42.0.0/16"]);
         proxy.replace_peers(&[test_peer("remote", "198.18.0.0/24", &[], None)]);
         let svc = json!({"spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "clusterIP": "10.43.0.4", "ports": [
@@ -864,16 +877,21 @@ mod tests {
         assert!(!cleared.contains(&format!("-A {LOCAL_EXTERNAL_CHAIN}")));
 
         proxy.welcome(Some(LoadBalancerOwner::External));
+        assert_eq!(proxy.rules(Some(&bound)), rules);
+        let (svc, endpoints) = proxy.services.lock().unwrap().entries[&("default".into(), "web".into())].clone();
+        proxy.update("default".into(), "web".into(), Some(svc), endpoints);
+        proxy.sync_done();
         let handoff = proxy.rules(Some(&bound));
         assert!(!handoff.lines().any(|line| line.starts_with("-A LITEK8S-LOCAL-EXTERNAL -p tcp -m tcp --dport 80 ")));
         assert!(handoff.contains("-A LITEK8S-LOCAL-EXTERNAL -p tcp -m tcp --dport 30080 -j DNAT --to-destination 10.42.1.8:8080"));
+        proxy.begin_sync();
         proxy.sync_done();
         assert!(!proxy.rules(Some(&bound)).contains(" -j DNAT "));
     }
 
     #[test]
     fn local_external_nat_agrees_with_the_listener_when_services_share_a_port() {
-        let proxy = Proxy::new("local".into(), "192.0.2.10");
+        let proxy = Proxy::new("local".into(), "192.0.2.10", None);
         let endpoints = json!({"subsets": [{
             "addresses": [{"ip": "10.42.1.8", "nodeName": "local"}],
             "ports": [{"port": 8080}]
@@ -891,20 +909,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_startup_reconciles_empty_rules_without_waiting_for_a_service_event() {
-        let proxy = Arc::new(Proxy::default());
-        let rt = Arc::new(super::super::podcert_e2e::FakeRuntime::default());
-        let task = tokio::spawn(run(proxy.clone(), rt.clone()));
-        let rules = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if let Some(rules) = rt.service_rules.lock().unwrap().first().cloned() {
-                    return rules;
+    async fn proxy_keeps_installed_cluster_ips_until_it_gets_a_complete_snapshot() {
+        use super::super::podcert_e2e::FakeRuntime;
+
+        async fn wait_for_rules(rt: &FakeRuntime, count: usize) {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while rt.service_rules.lock().unwrap().len() < count {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }).await;
+            }).await.unwrap();
+        }
+
+        let proxy = Arc::new(Proxy::default());
+        let rt = Arc::new(FakeRuntime::default());
+        let preexisting = "preexisting ClusterIP rules".to_string();
+        rt.service_rules.lock().unwrap().push(preexisting.clone());
+        let task = tokio::spawn(run(proxy.clone(), rt.clone()));
+
+        proxy.replace_peers(&[test_peer("remote", "10.42.1.0/24", &[], None)]);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert_eq!(*rt.service_rules.lock().unwrap(), [preexisting.clone()]);
+        proxy.welcome(Some(LoadBalancerOwner::Bundled));
+        let service = |ip| json!({"spec": {"clusterIP": ip, "ports": [{"port": 80}]}});
+        proxy.update("ns".into(), "web".into(), Some(service("10.43.0.20")), None);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert_eq!(*rt.service_rules.lock().unwrap(), [preexisting]);
+        proxy.sync_done();
+        wait_for_rules(&rt, 2).await;
+        let installed = rt.service_rules.lock().unwrap()[1].clone();
+        assert!(installed.contains("-d 10.43.0.20/32"));
+
+        // An interrupted reconnect cannot publish or leak its staged entries
+        // into the next snapshot. A confirmed empty list still clears rules.
+        proxy.welcome(Some(LoadBalancerOwner::External));
+        proxy.update("ns".into(), "other".into(), Some(service("10.43.0.99")), None);
+        proxy.welcome(Some(LoadBalancerOwner::External));
+        proxy.replace_peers(&[]);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert_eq!(rt.service_rules.lock().unwrap().len(), 2);
+        assert_eq!(proxy.rules(None), installed);
+        proxy.sync_done();
+        wait_for_rules(&rt, 3).await;
         task.abort();
-        assert_eq!(rules.unwrap(), proxy.rules(None));
+        let rules = &rt.service_rules.lock().unwrap()[2];
+        assert_eq!(rules, &proxy.rules(None));
+        assert!(!rules.contains("--dport"), "{rules}");
+    }
+
+    #[test]
+    fn legacy_sync_done_does_not_confirm_an_empty_service_list() {
+        let proxy = Proxy::default();
+        proxy.welcome(None);
+        proxy.sync_done();
+        assert!(!proxy.ready());
+        proxy.update("ns".into(), "web".into(), Some(json!({})), None);
+        assert!(proxy.ready());
     }
 
     #[test]
@@ -956,7 +1015,7 @@ mod tests {
         assert_eq!(proxy.wanted_ports(true), all_ports);
 
         proxy.welcome(Some(LoadBalancerOwner::External));
-        assert_eq!(proxy.wanted_ports(true), node_ports);
+        assert_eq!(proxy.wanted_ports(true), all_ports);
         proxy.update("ns".into(), "b".into(), Some(external.clone()), None);
         proxy.sync_done();
         assert_eq!(proxy.namespace_services("ns"), [external]);
@@ -976,7 +1035,7 @@ mod tests {
     async fn external_load_balancer_health_and_node_port_use_ready_local_endpoints() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let proxy = Arc::new(Proxy::new("local".into(), "192.168.77.81"));
+        let proxy = Arc::new(Proxy::new("local".into(), "192.168.77.81", None));
         let svc = json!({"spec": {"type": "LoadBalancer", "loadBalancerClass": "example.net/front",
             "externalTrafficPolicy": "Local", "healthCheckNodePort": 32001, "ports": [{"port": 80, "nodePort": 32000}]}});
         let eps = json!({"subsets": [{
@@ -1028,7 +1087,7 @@ mod tests {
 
     #[test]
     fn local_node_ports_send_host_and_pod_clients_to_cluster_endpoints() {
-        let proxy = Proxy::new("local".into(), "192.168.77.81");
+        let proxy = Proxy::new("local".into(), "192.168.77.81", None);
         proxy.recognize_pod_networks(["10.42.1.0/24", "10.42.0.0/16", "not-a-cidr"]);
         let svc = json!({"spec": {"type": "LoadBalancer", "loadBalancerClass": "example.net/front",
             "externalTrafficPolicy": "Local", "healthCheckNodePort": 32001, "ports": [{"port": 80, "nodePort": 32000}]}});
@@ -1066,7 +1125,7 @@ mod tests {
 
     #[test]
     fn bundled_bridge_redirects_only_pod_traffic_to_current_local_policy_node_ports() {
-        let proxy = Proxy::new("local".into(), "192.168.77.81");
+        let proxy = Proxy::new("local".into(), "192.168.77.81", None);
         let cidr = "10.42.1.0/24";
         let internal = Ipv4Addr::new(192, 168, 77, 90);
         let external = Ipv4Addr::new(203, 0, 113, 9);
@@ -1098,7 +1157,7 @@ mod tests {
     async fn node_port_bind_conflict_is_retried_without_claiming_the_port() {
         let occupied = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
         let port = occupied.local_addr().unwrap().port();
-        let proxy = Arc::new(Proxy::new("local".into(), "192.168.77.81"));
+        let proxy = Arc::new(Proxy::new("local".into(), "192.168.77.81", None));
         proxy.update("ns".into(), "front".into(), Some(json!({
             "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": port}]}
         })), None);
@@ -1110,47 +1169,31 @@ mod tests {
     }
 
     #[test]
-    fn same_node_host_traffic_can_use_only_a_direct_peers_node_port() {
-        let source = Ipv4Addr::new(192, 168, 77, 82);
-        let internal = Ipv4Addr::new(192, 168, 77, 81);
-        let external = Ipv4Addr::new(203, 0, 113, 81);
-        let proxy = Proxy::new("lk2".into(), &source.to_string());
+    fn host_source_selection_uses_the_same_pod_route_with_and_without_a_relay() {
+        let local = Ipv4Addr::new(192, 168, 77, 82);
+        let overlay = Ipv4Addr::new(10, 42, 1, 0);
+        let proxy = Proxy::new("lk2".into(), &local.to_string(), Some(overlay));
         proxy.recognize_pod_networks(["10.42.0.0/16"]);
-        proxy.replace_peers(&[
-            test_peer("lk1", "10.42.0.0/24", &[internal, external, source, Ipv4Addr::new(10, 42, 0, 1)], None),
-            test_peer("lk3", "10.42.2.0/24", &[Ipv4Addr::new(192, 168, 77, 83)], Some("lk1")),
-        ]);
+        let dest = Ipv4Addr::new(10, 42, 2, 11);
+        let endpoint = Backend { ip: dest.to_string(), port: 8080, node: Some("lk3".into()) };
 
-        assert_eq!(proxy.preserved_host_source(source.into()), Some(source));
-        assert_eq!(proxy.preserved_host_source(Ipv4Addr::LOCALHOST.into()), Some(source));
-        assert_eq!(proxy.preserved_host_source([10, 42, 1, 9].into()), None);
-        assert_eq!(proxy.preserved_host_source(internal.into()), None);
-        assert_eq!(proxy.peer_node_ports("lk1", 30000, source, Some(source.into())), [
-            SocketAddrV4::new(internal, 30000),
-            SocketAddrV4::new(external, 30000),
-        ]);
-        assert!(proxy.peer_node_ports("lk3", 30000, source, None).is_empty());
-        proxy.replace_peers(&[]);
-        assert!(proxy.peer_node_ports("lk1", 30000, source, None).is_empty());
+        for via in [None, Some("lk1")] {
+            let mut peer = test_peer("lk3", "10.42.2.0/24", &[], via);
+            peer.host_source = Some([192, 168, 77, 83].into());
+            proxy.replace_peers(&[peer]);
+            assert_eq!(proxy.endpoint_source(local.into(), &endpoint, dest), Some(overlay));
+            assert_eq!(proxy.endpoint_source(Ipv4Addr::LOCALHOST.into(), &endpoint, dest), Some(overlay));
+            assert_eq!(proxy.endpoint_source([192, 168, 77, 83].into(), &endpoint, dest), None);
+            assert_eq!(proxy.endpoint_source([10, 42, 1, 9].into(), &endpoint, dest), None);
+            assert_eq!(proxy.endpoint_source(local.into(), &endpoint, [10, 42, 2, 0].into()), None);
+            assert_eq!(proxy.endpoint_source(local.into(), &endpoint, [192, 168, 77, 83].into()), None);
+        }
+        proxy.replace_peers(&[test_peer("lk3", "10.42.2.0/24", &[], None)]);
+        assert_eq!(proxy.endpoint_source(local.into(), &endpoint, dest), None);
     }
 
-    #[tokio::test]
-    async fn source_bound_dial_delivers_the_configured_source_to_the_listener() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let std::net::SocketAddr::V4(dest) = listener.local_addr().unwrap() else { unreachable!() };
-
-        // A requested source that cannot be bound must not accidentally
-        // connect to the peer with the kernel's default source.
-        assert!(connect_from([192, 0, 2, 5].into(), &[dest]).await.is_none());
-        let source = Ipv4Addr::LOCALHOST;
-        let client = connect_from(source, &[dest]).await.unwrap();
-        let (_, observed) = listener.accept().await.unwrap();
-        assert_eq!(observed, client.local_addr().unwrap());
-        assert_eq!(observed.ip(), IpAddr::V4(source));
-    }
-
-    async fn connect_local_node_port(proxy: &Arc<Proxy>, backend_port: u16, backend_node: &str) -> (TcpStream, tokio::task::AbortHandle) {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    async fn connect_local_node_port(proxy: &Arc<Proxy>, addr: SocketAddrV4, backend: SocketAddrV4, backend_node: &str) -> (TcpStream, tokio::task::AbortHandle) {
+        let listener = TcpListener::bind(addr).await.unwrap();
         let addr = listener.local_addr().unwrap();
         proxy.update(
             "default".into(),
@@ -1161,8 +1204,8 @@ mod tests {
                 "ports": [{"port": 80, "nodePort": addr.port()}]
             }})),
             Some(json!({"subsets": [{
-                "addresses": [{"ip": "127.0.0.1", "nodeName": backend_node}],
-                "ports": [{"port": backend_port}]
+                "addresses": [{"ip": backend.ip().to_string(), "nodeName": backend_node}],
+                "ports": [{"port": backend.port()}]
             }]})),
         );
         let task = tokio::spawn(serve_port(proxy.clone(), listener, addr.port(), false, true));
@@ -1185,7 +1228,7 @@ mod tests {
         // A runnable fixture needs a second local address. Check that the
         // host permits connections from that address to the loopback socket.
         for candidate in super::super::local_ipv4_addresses() {
-            if let Some(probe) = connect_from(candidate, &[dest]).await {
+            if let Ok(probe) = connect_from(candidate, dest).await {
                 let (_, peer) = backend.accept().await.unwrap();
                 assert_eq!(peer, probe.local_addr().unwrap());
                 usable_source = Some(candidate);
@@ -1193,30 +1236,53 @@ mod tests {
             }
         }
         let Some(source) = usable_source else { return };
-        let proxy = Arc::new(Proxy::new("local".into(), &source.to_string()));
-        let (_client, task) = connect_local_node_port(&proxy, dest.port(), "local").await;
+        let proxy = Arc::new(Proxy::new("local".into(), &source.to_string(), None));
+        let (_client, task) = connect_local_node_port(&proxy, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), dest, "local").await;
         let (_, peer) = tokio::time::timeout(Duration::from_secs(3), backend.accept()).await.unwrap().unwrap();
         task.abort();
         assert_eq!(peer.ip(), IpAddr::V4(source));
     }
 
     #[tokio::test]
-    async fn serve_port_falls_back_to_overlay_when_peer_node_port_is_unreachable() {
+    async fn remote_service_dial_uses_the_selected_endpoint_and_binds_its_overlay_source() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let backend_port = backend.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let (mut stream, _) = backend.accept().await.unwrap();
-            stream.write_all(b"overlay-ok").await.unwrap();
-        });
-
-        let proxy = Arc::new(Proxy::new("lk2".into(), "192.0.2.5"));
-        proxy.replace_peers(&[test_peer("lk1", "10.42.0.0/24", &[Ipv4Addr::new(198, 51, 100, 1)], None)]);
-        let (mut client, task) = connect_local_node_port(&proxy, backend_port, "lk1").await;
-        let mut body = String::new();
-        tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut body)).await.unwrap().unwrap();
-        task.abort();
-        assert_eq!(body, "overlay-ok");
+        let mut fixture = None;
+        let source = Ipv4Addr::LOCALHOST;
+        for ip in super::super::local_ipv4_addresses() {
+            if !super::super::overlay::usable_node_ip(ip) || !(2..0x00ff_ffff).contains(&(u32::from(ip) & 0x00ff_ffff)) {
+                continue;
+            }
+            let backend = TcpListener::bind((ip, 0)).await.unwrap();
+            let std::net::SocketAddr::V4(dest) = backend.local_addr().unwrap() else { unreachable!() };
+            if let Ok(probe) = connect_from(source, dest).await {
+                let (_, observed) = backend.accept().await.unwrap();
+                assert_eq!(observed, probe.local_addr().unwrap());
+                fixture = Some((backend, dest));
+                break;
+            }
+        }
+        let Some((backend, dest)) = fixture else { return };
+        for via in [None, Some("relay")] {
+            // The two sockets represent the selected Pod target and a
+            // conflicting peer listener on the Service's NodePort.
+            let unrelated = TcpListener::bind((*dest.ip(), 0)).await.unwrap();
+            let node_port = unrelated.local_addr().unwrap().port();
+            let proxy = Arc::new(Proxy::new("origin".into(), "192.0.2.5", Some(source)));
+            let cidr = format!("{}.0.0.0/8", dest.ip().octets()[0]);
+            let mut peer = test_peer("remote", &cidr, &[*dest.ip()], via);
+            peer.host_source = Some([192, 0, 2, 6].into());
+            proxy.replace_peers(&[peer]);
+            let client_addr = SocketAddrV4::new(source, node_port);
+            let (mut client, task) = connect_local_node_port(&proxy, client_addr, dest, "remote").await;
+            client.write_all(b"request").await.unwrap();
+            let (mut upstream, observed) = tokio::time::timeout(Duration::from_secs(3), backend.accept()).await.unwrap().unwrap();
+            assert_eq!(observed.ip(), source);
+            let mut body = [0; 7];
+            upstream.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"request");
+            assert!(tokio::time::timeout(Duration::from_millis(25), unrelated.accept()).await.is_err());
+            task.abort();
+        }
     }
 }

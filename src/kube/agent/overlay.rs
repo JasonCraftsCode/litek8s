@@ -22,6 +22,8 @@
 //! changed in place, so a route change keeps the other sessions and the
 //! endpoints WireGuard learned from peers behind NAT.
 
+mod host_source;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
@@ -40,6 +42,7 @@ pub(crate) const IFACE: &str = "litek8s-wg";
 pub(crate) const MTU: u32 = 1420;
 pub const ANNOTATION_PUBLIC_KEY: &str = "litek8s.dev/wireguard-public-key";
 pub const ANNOTATION_ENDPOINT: &str = "litek8s.dev/wireguard-endpoint";
+pub(super) const ANNOTATION_HOST_SOURCE: &str = "litek8s.dev/wireguard-host-source";
 /// Keepalive towards peers, so NAT mappings of nodes behind a home router
 /// stay open and a peer that roamed (a laptop on another network) is found.
 /// (Only one side of a pair ends up sending them: any packet received also
@@ -77,6 +80,9 @@ pub struct NodePeer {
     /// Node addresses usable as NodePort destinations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub node_ips: Vec<Ipv4Addr>,
+    /// The node IP to present to a Pod when its proxy connects over the mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_source: Option<Ipv4Addr>,
     /// More endpoints to try (where other nodes see this one, behind NAT).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<String>,
@@ -170,6 +176,7 @@ struct State {
     peers: Vec<NodePeer>,
     /// Forwarding rules as loaded (`None`: not yet).
     relay: Option<bool>,
+    host_source_rules: Option<String>,
     applied: BTreeMap<String, Applied>,
     probes: HashMap<String, Probe>,
     server_host: Option<Ipv4Addr>,
@@ -183,6 +190,8 @@ pub struct Overlay {
     key: KeyPair,
     port: u16,
     pod_cidr: String,
+    address: Ipv4Addr,
+    preserves_host_source: bool,
     cluster_cidr: String,
     peers_file: PathBuf,
     state: tokio::sync::Mutex<State>,
@@ -195,6 +204,10 @@ fn parse_cidr(cidr: &str) -> Option<(Ipv4Addr, u8)> {
     let prefix: u8 = prefix.parse().ok().filter(|p| *p <= 32)?;
     let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
     Some((Ipv4Addr::from(u32::from(addr.parse::<Ipv4Addr>().ok()?) & mask), prefix))
+}
+
+pub(super) fn usable_node_ip(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
 }
 
 /// Endpoints to try for a peer, in order: the one it announces, those other
@@ -355,7 +368,7 @@ impl Overlay {
     /// Bring up the interface with the last known peers.
     pub async fn start(node_dir: &Path, port: u16, pod_cidr: &str, cluster_cidr: &str) -> Result<Self> {
         let key = crate::vpn::load_or_generate_keypair_at(&node_dir.join("wireguard.key"))?;
-        let (net, _) = parse_cidr(pod_cidr).with_context(|| format!("invalid pod CIDR {pod_cidr}"))?;
+        let (net, pod_prefix) = parse_cidr(pod_cidr).with_context(|| format!("invalid pod CIDR {pod_cidr}"))?;
         let (cluster, prefix) = parse_cidr(cluster_cidr).with_context(|| format!("invalid cluster CIDR {cluster_cidr}"))?;
         // Replies from sockets bound to the wildcard address (cluster DNS
         // on UDP) leave from the route's preferred source: the pod gateway,
@@ -375,17 +388,30 @@ impl Overlay {
                 None
             }
         };
+        let saved_path = node_dir.join("wireguard-peers.json");
+        let saved: Vec<NodePeer> = std::fs::read(&saved_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let known_peers = saved.len();
+        let pod_cidr = format!("{net}/{pod_prefix}");
+        let rules = host_source::rules(net, &pod_cidr, &saved);
+        let host_source_rules = match host_source::apply(&rules).await {
+            Ok(()) => Some(rules),
+            Err(e) => {
+                eprintln!("node-agent: overlay host source preservation unavailable: {e:#}");
+                None
+            }
+        };
         let overlay = Self {
             key,
             port,
-            pod_cidr: pod_cidr.to_string(),
+            pod_cidr,
+            address: net,
+            preserves_host_source: host_source_rules.is_some(),
             cluster_cidr: format!("{cluster}/{prefix}"),
-            peers_file: node_dir.join("wireguard-peers.json"),
+            peers_file: saved_path,
             state: tokio::sync::Mutex::default(),
             snapshot: std::sync::Mutex::default(),
             echo,
         };
-        let saved: Vec<NodePeer> = std::fs::read(&overlay.peers_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         // The whole list once (peers of an earlier run go), then in place.
         let wanted = to_peers(&saved, |p| candidates(p, None).first().copied());
         let (k, list) = (overlay.key.clone(), wanted.values().cloned().collect::<Vec<_>>());
@@ -393,11 +419,16 @@ impl Overlay {
         {
             let mut state = overlay.state.lock().await;
             state.applied = wanted.into_iter().map(|(k, p)| (k, Applied { allowed: p.allowed_ips, endpoint: p.endpoint })).collect();
-            state.peers = saved.clone();
+            state.host_source_rules = host_source_rules;
+            state.peers = saved;
         }
         overlay.set_relay(false).await;
-        eprintln!("node-agent: WireGuard overlay up on {IFACE} (:{port}, pods {pod_cidr} of {cluster_cidr}, {} known peers)", saved.len());
+        eprintln!("node-agent: WireGuard overlay up on {IFACE} (:{port}, pods {} of {cluster_cidr}, {known_peers} known peers)", overlay.pod_cidr);
         Ok(overlay)
+    }
+
+    pub(super) fn service_source(&self) -> Option<Ipv4Addr> {
+        self.preserves_host_source.then_some(self.address)
     }
 
     pub fn public_key(&self) -> String {
@@ -463,6 +494,14 @@ impl Overlay {
     }
 
     async fn sync(&self, state: &mut State) -> Result<()> {
+        if self.preserves_host_source {
+            let rules = host_source::rules(self.address, &self.pod_cidr, &state.peers);
+            if state.host_source_rules.as_ref() != Some(&rules) {
+                // Install the source guards before enabling new peer CIDRs.
+                host_source::apply(&rules).await?;
+                state.host_source_rules = Some(rules);
+            }
+        }
         let server_host = state.server_host;
         let wanted = to_peers(&state.peers, |p| {
             let c = candidates(p, server_host);
@@ -629,6 +668,7 @@ mod tests {
             endpoint: format!("192.168.77.{}:51820", cidr.split('.').nth(2).unwrap()),
             pod_cidr: cidr.into(),
             node_ips: Vec::new(),
+            host_source: None,
             endpoints: Vec::new(),
             via: via.map(str::to_string),
             server: false,
@@ -641,6 +681,25 @@ mod tests {
 
     fn first(p: &NodePeer) -> Option<SocketAddrV4> {
         candidates(p, None).first().copied()
+    }
+
+    #[test]
+    fn host_source_rules_pair_wireguard_ingress_with_the_pod_bridge() {
+        let key = KeyPair::generate().public();
+        let mut origin = peer("origin", key.as_str(), "10.42.1.0/24", None);
+        origin.host_source = Some([192, 168, 77, 82].into());
+        let legacy = peer("legacy", key.as_str(), "10.42.2.0/24", None);
+        let own = [10, 42, 0, 0].into();
+        let direct = host_source::rules(own, "10.42.0.0/24", &[origin.clone(), legacy.clone()]);
+        origin.via = Some("relay".into());
+        assert_eq!(direct, host_source::rules(own, "10.42.0.0/24", &[origin, legacy]));
+        for addr in ["10.42.0.0", "10.42.1.0", "10.42.2.0"] {
+            assert!(direct.contains(&format!("! -i {IFACE} -o {IFACE} -s {addr}/32 -j DROP")));
+        }
+        assert!(direct.contains(&format!("-i {IFACE} -o litek8s0 -s 10.42.1.0/32 -d 10.42.0.0/24 -j MARK --set-xmark 0x20000000/0x20000000")));
+        assert!(direct.contains("-o litek8s0 -s 10.42.1.0/32 -d 10.42.0.0/24 -m mark --mark 0x20000000/0x20000000 -j SNAT --to-source 192.168.77.82"));
+        assert_eq!(direct.matches("-j SNAT").count(), 1);
+        assert!(!host_source::rules(own, "10.42.0.0/24", &[]).contains("-j SNAT"));
     }
 
     #[test]

@@ -10,8 +10,8 @@
 #   1. relay:   the homes cannot reach each other (Linux NATs remap the port
 #               of a flow that meets an unanswered packet from the other
 #               side, so neither can punch through): lkn2 <-> lkn3 go through
-#               lkn1; pod-to-pod and Services both ways, relayed bytes in the
-#               metrics and `litek8s tree`
+#               lkn1; pod-to-pod and Services both ways, Local NodePort source
+#               addresses, relayed bytes in the metrics and `litek8s tree`
 #   2. direct:  lkn3's router forwards UDP 51820 (the endpoint lkn1 saw it
 #               at): the homes go direct, nothing is relayed
 #   3. block:   that path breaks: back through lkn1, traffic recovers
@@ -261,7 +261,16 @@ spec:
   containers:
   - name: httpd
     image: busybox:1.36
-    command: [sh, -c, 'mkdir -p /www && hostname > /www/index.html && exec httpd -f -p 8080 -h /www']
+    command:
+    - sh
+    - -ec
+    - |
+      mkdir -p /www/cgi-bin
+      hostname > /www/index.html
+      printf '%s\n' '#!/bin/sh' 'echo Content-Type: text/plain' 'echo' 'echo "\$REMOTE_ADDR"' > /www/cgi-bin/clientip
+      chmod +x /www/cgi-bin/clientip
+      exec httpd -f -p 0.0.0.0:8080 -h /www
+    readinessProbe: {httpGet: {port: 8080, path: /}}
 ---
 apiVersion: v1
 kind: Service
@@ -269,9 +278,29 @@ metadata: {name: svc-$n}
 spec:
   selector: {at: $n}
   ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: local-$n}
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector: {at: $n}
+  ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: host-$n}
+spec:
+  hostNetwork: true
+  nodeSelector: {kubernetes.io/hostname: $n}
+  containers:
+  - name: client
+    image: busybox:1.36
+    command: [sleep, "3600"]
 EOF
   done
-  k -n nat wait --for=condition=Ready pod/on-lkn2 pod/on-lkn3 --timeout=240s >/dev/null || fail "workload pods not Ready"
+  k -n nat wait --for=condition=Ready pod/on-lkn2 pod/on-lkn3 pod/host-lkn2 pod/host-lkn3 --timeout=240s >/dev/null || fail "workload pods not Ready"
 }
 
 # Both ways, by pod IP, Service name (DNS) and ClusterIP.
@@ -282,6 +311,19 @@ traffic() {
     ip=$(k -n nat get pod "on-$to" -o jsonpath='{.status.podIP}')
     [[ "$(k -n nat exec "on-$from" -- wget -qO- -T 3 "http://$ip:8080/")" == "on-$to" ]] || return 1
     [[ "$(k -n nat exec "on-$from" -- wget -qO- -T 3 "http://svc-$to/")" == "on-$to" ]] || return 1
+  done
+}
+
+# Each home dials its own NodePort with the only endpoint on the other
+# home. Check the backend identity and the peer address it actually sees.
+local_node_port_traffic() {
+  local from to port url
+  for from in "${HOMES[@]}"; do
+    to=$([[ "$from" == lkn2 ]] && echo lkn3 || echo lkn2)
+    port=$(k -n nat get svc "local-$to" -o jsonpath='{.spec.ports[0].nodePort}')
+    url="http://$HOME_IP:$port"
+    [[ "$(k -n nat exec "host-$from" -- wget -qO- -T 3 "$url/")" == "on-$to" ]] || return 1
+    [[ "$(k -n nat exec "host-$from" -- wget -qO- -T 3 "$url/cgi-bin/clientip")" == "$HOME_IP" ]] || return 1
   done
 }
 
@@ -307,6 +349,7 @@ phase_relay() {
   for _ in 1 2 3; do traffic || fail "traffic between the homes (relayed)"; done
   after=$(relayed_bytes)
   ((after > before)) || fail "nothing relayed by $SERVER ($before -> $after bytes)"
+  wait_until 30 "Local NodePort preserves the host source over the relay" local_node_port_traffic
   log "   pod IP + Service both ways; relayed through $SERVER: $before -> $after bytes"
   # The metrics API sees it too, and `litek8s tree` shows the route.
   wait_until 90 "relayed bytes in the metrics" bash -c "kubectl --kubeconfig '$KCFG' get --raw '/prometheus/api/v1/query?query=litek8s_overlay_relayed_bytes_total' | grep -q '\"$SERVER\"'"
@@ -325,6 +368,7 @@ phase_direct() {
   traffic || fail "traffic between the homes (direct)"
   before=$(relayed_bytes)
   for _ in 1 2 3; do traffic || fail "traffic between the homes (direct)"; done
+  local_node_port_traffic || fail "Local NodePort did not preserve the host source over the direct route"
   after=$(relayed_bytes)
   ((after == before)) || fail "still relaying with a direct path ($before -> $after bytes)"
   log "   traffic ok, nothing relayed"
@@ -351,6 +395,7 @@ phase_unblock() {
   echo "unblock_direct_secs=$((SECONDS - t))" >>"$STATE/results"
   before=$(relayed_bytes)
   for _ in 1 2 3; do traffic || fail "traffic between the homes (direct again)"; done
+  local_node_port_traffic || fail "Local NodePort did not preserve the host source over the direct route"
   after=$(relayed_bytes)
   ((after == before)) || fail "still relaying after the direct path came back ($before -> $after bytes)"
 }
