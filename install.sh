@@ -118,7 +118,7 @@ case "$os/$arch" in
     fi ;;
   Linux/x86_64 | Linux/amd64) target="linux-x86_64" ;;
   Linux/aarch64 | Linux/arm64) target="linux-aarch64" ;;
-  *) die "no release for $os/$arch; build from source: cargo install --git https://github.com/$REPO" ;;
+  *) die "no release for $os/$arch; see https://github.com/$REPO/blob/main/CONTRIBUTING.md#build" ;;
 esac
 
 if [ -n "${LITEK8S_VERSION:-}" ]; then

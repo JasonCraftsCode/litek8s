@@ -6,8 +6,9 @@ release. Both run the same workloads on disposable Linux VMs on one host.
 ## Repeat the experiment
 
 Use one revision and Rust toolchain for all builds, with the matching
-`llvm-tools-preview` component and Python 3. On Linux, the host can build the
-binaries directly. On macOS, use a Linux build VM on the same machine with
+`llvm-tools-preview` component and Python 3. With the
+[Linux musl build prerequisites](../CONTRIBUTING.md#build), the host can build
+the binaries directly. On macOS, use a Linux build VM on the same machine with
 the same architecture as the workload guests. Copy `stock` and `train` to
 the host's output directory, copy `raw/` back into the build VM for the
 optimize step, then copy `optimize` back. Finish compiling before starting
@@ -32,7 +33,7 @@ The VM runner uses [vm.sh](vm.sh), three disposable Ubuntu Linux guests
 (2 vCPUs / 2 GiB each), a private LAN, and a pinned version of kubectl. Use a
 dedicated scratch directory. Outputs and raw profiles stay there after
 `down`. Each case needs a new tag. Start with a fresh output directory after
-a code, target, toolchain, or flag change. `PGO_TARGET` can select a Linux
+a code, target, toolchain, or flag change. `PGO_TARGET` can select a Linux musl
 target matching the guests. For release decisions, use the same target and
 linker settings as the shipped build, for example the native Alpine musl
 toolchain used by [release.yml](../.github/workflows/release.yml).

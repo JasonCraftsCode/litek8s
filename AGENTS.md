@@ -9,20 +9,20 @@ A lightweight Kubernetes in one Rust binary, aimed at local development, home la
 ## Build & Test Commands
 
 ```bash
-cargo build                    # build
-cargo test                     # unit + in-process API tests (no Docker needed)
-cargo nextest run              # the same as CI runs them (.config/nextest.toml; CI also runs compat L0/L1 and examples/github-actions, docs/ci.md)
-cargo run -- apiserver --kubeconfig /tmp/litek8s.kubeconfig   # API server + controllers + a local node
+dev/cargo build                # build (static musl on Linux, native on macOS)
+dev/cargo test                 # unit + in-process API tests (no Docker needed)
+dev/cargo nextest run          # the same as CI runs them (.config/nextest.toml; CI also runs compat L0/L1 and examples/github-actions, docs/ci.md)
+dev/cargo run -- apiserver --kubeconfig /tmp/litek8s.kubeconfig   # API server + controllers + a local node
 KUBECONFIG=/tmp/litek8s.kubeconfig kubectl create deployment web --image=nginx
 ```
 
-Product vs development on one machine: the released litek8s (Homebrew) uses the default paths; `dev/lk <args>` runs this checkout's `target/release/litek8s` (rebuilt when stale) with `LITEK8S_HOME=~/.litek8s-dev` (own VM, clusters, sockets, kubeconfig, `lkdev-` contexts; `dev/lk build-vm` builds the VM guest from the checkout, `eval "$(dev/lk env)"` for DOCKER_HOST/KUBECONFIG). Never run a checkout build without LITEK8S_HOME against the user's own clusters. Non-release builds print `DEV <commit>` in `--version` and the UI header (build.rs; `LITEK8S_RELEASE=1` for releases).
+Product vs development on one machine: the released litek8s (Homebrew) uses the default paths; `dev/lk <args>` runs this checkout's release build (rebuilt when stale) with `LITEK8S_HOME=~/.litek8s-dev` (own VM, clusters, sockets, kubeconfig, `lkdev-` contexts; `dev/lk build-vm` builds the VM guest from the checkout, `eval "$(dev/lk env)"` for DOCKER_HOST/KUBECONFIG). Never run a checkout build without LITEK8S_HOME against the user's own clusters. Non-release builds print `DEV <commit>` in `--version` and the UI header (build.rs; `LITEK8S_RELEASE=1` for releases). Linux build prerequisites are in [CONTRIBUTING.md](CONTRIBUTING.md#build).
 
 Unit tests live next to the code (`#[cfg(test)]`). `tests/kube_apiserver.rs` exercises the API server over HTTP, `tests/ha.rs` a 3-server Raft control plane, `tests/obs_api.rs` the observability API, `tests/mcp.rs` drives `litek8s mcp` over stdio against an in-process API server; none needs Docker. Container execution on crun is only tested on Linux (bench/vm.sh); things that need a Docker API (the dev VM's guest build, bench/build-linux.sh, k3d baselines) can use litek8s's own (`eval "$(dev/lk env)"` or `eval "$(dev/stable.sh env)"`, see docs/develop-without-docker.md).
 
 Kubernetes compatibility corpus (needs kubectl, perl, python3; L4 needs helm):
 ```bash
-cargo run --release -- apiserver --kubeconfig /tmp/litek8s.kubeconfig &
+dev/dev/cargo run --release -- apiserver --kubeconfig /tmp/litek8s.kubeconfig &
 KUBECONFIG=/tmp/litek8s.kubeconfig compat/run.sh --tiers L0,L1
 compat/baseline-k3d.sh          # reference score on real k3s; every case must pass there
 ```
@@ -34,7 +34,7 @@ KUBECONFIG=/tmp/litek8s.kubeconfig compat/conformance.sh --target litek8s
 
 To run a single test:
 ```bash
-cargo test discovery_and_default_objects
+dev/cargo test discovery_and_default_objects
 ```
 
 ## Architecture

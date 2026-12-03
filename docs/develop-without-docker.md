@@ -22,7 +22,7 @@ Up to three litek8s can live on one Mac without sharing anything:
 | | what | binary | `LITEK8S_HOME` | contexts |
 |---|---|---|---|---|
 | **using** it | the release | `brew install jairoFernandez/tap/litek8s` (or install.sh) | unset: `~/.litek8s`, the data directory, `~/.kube/config` | `litek8s-<cluster>` |
-| **developing** it | this checkout | `dev/lk` (builds `target/release/litek8s` when stale) | `~/.litek8s-dev` | `lkdev-<cluster>` |
+| **developing** it | this checkout | `dev/lk` (rebuilds when stale) | `~/.litek8s-dev` | `lkdev-<cluster>` |
 | **testing with** it | a pinned revision | `dev/stable.sh` (= `dev/lk stable`) | `~/.litek8s/stable` | `lkstable-<cluster>` |
 
 `LITEK8S_HOME=<dir>` moves every per-user path under `<dir>`: the Docker
@@ -39,7 +39,7 @@ binaries say which one they are: a build from a checkout prints
 by the release workflow) print the plain version.
 
 ```bash
-dev/lk --version                    # builds target/release/litek8s first if a source is newer
+dev/lk --version                    # rebuilds if a source is newer
 dev/lk build-vm                     # the VM's guest from this checkout, into ~/.litek8s-dev/data/vm
 dev/lk dev up --cpus 4 --memory 4096
 dev/lk ui
@@ -130,13 +130,14 @@ same command.
 ```bash
 eval "$(dev/stable.sh env)"
 CARGO_BUILD_JOBS=4 dev/vm/build-guest-binary.sh          # static musl arm64, the VM's /init
-CARGO_BUILD_JOBS=4 bench/build-linux.sh arm64            # glibc, what `node add --install` runs
+CARGO_BUILD_JOBS=4 bench/build-linux.sh arm64            # static musl arm64 for the benchmarks
 ```
 
 Both bind-mount the checkout (virtiofs into the VM). With
 `LITEK8S_BUILD_VOLUME=<volume>` cargo's target dir and registry stay in a
 Docker volume on the VM's disk instead, and only the binary is copied out.
 
+The historical timings below include an earlier glibc benchmark build.
 Cold build = empty target dir and cargo registry, `rust:*` image already
 pulled; incremental = `touch src/lib.rs` after it. Same machine and
 conditions as above, `CARGO_BUILD_JOBS=4`:
@@ -145,7 +146,7 @@ conditions as above, `CARGO_BUILD_JOBS=4`:
 |---|---|---|---|
 | `dev/vm/build-guest-binary.sh` (musl), cold | 293 s | 254 s | 300 s |
 | same, incremental | 193 s | 199 s | 238 s |
-| `bench/build-linux.sh arm64` (glibc), cold | 130 s | 124 s | 215 s |
+| `bench/build-linux.sh arm64` (old glibc build), cold | 130 s | 124 s | 215 s |
 
 virtiofs is not the bottleneck: the volume saves 13 % on a cold musl build
 and nothing on an incremental one, so the scripts keep the bind mount by

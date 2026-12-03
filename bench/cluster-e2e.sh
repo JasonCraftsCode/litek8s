@@ -11,7 +11,7 @@
 #   bench/cluster-e2e.sh down     stop the VMs, the HTTP server and the tunnel
 #
 # Env: LITEK8S_BIN (a linux binary for the VMs; default: bench/build-linux.sh),
-# LITEK8S_LOCAL (the litek8s that runs here; default: target/debug/litek8s),
+# LITEK8S_LOCAL (the litek8s that runs here; defaults to the dev/cargo debug build),
 # E2E_KEEP=1 keeps the VMs after a pass, E2E_HTTP_PORT (18481), E2E_KUBE_PORT
 # (16481). Everything uses this script's own kubeconfig (KUBECONFIG).
 set -euo pipefail
@@ -28,7 +28,8 @@ NAMES=(lkc1 lkc2 lkc3)
 PORTS=(2471 2472 2473)
 IPS=(192.168.77.61 192.168.77.62 192.168.77.63)
 VERSION=v0.0.0-e2e
-LOCAL="${LITEK8S_LOCAL:-$ROOT/target/debug/litek8s}"
+TRIPLE="$("$ROOT/dev/cargo" --print-target)"
+LOCAL="${LITEK8S_LOCAL:-${CARGO_TARGET_DIR:-$ROOT/target}/${TRIPLE:+$TRIPLE/}debug/litek8s}"
 export KUBECONFIG="$STATE/kubeconfig"
 unset LITEK8S_HOME
 mkdir -p "$STATE"
@@ -132,7 +133,7 @@ gone() { ! k get node "$1" >/dev/null 2>&1; }
 
 cmd_run() {
   command -v kubectl >/dev/null || fail "needs kubectl"
-  [[ -x "$LOCAL" ]] || fail "no $LOCAL (cargo build)"
+  [[ -x "$LOCAL" ]] || fail "no $LOCAL (dev/cargo build)"
   BIN="${LITEK8S_BIN:-$("$HERE/build-linux.sh" "$(arch)")}"
   rm -f "$KUBECONFIG"
   log "packaging $BIN as release $VERSION"

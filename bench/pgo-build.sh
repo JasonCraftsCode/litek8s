@@ -9,7 +9,8 @@ mkdir -p "$2"
 out=$(cd "$2" && pwd)
 cd "$(dirname "$0")/.."
 host=$(rustc -vV | awk '/^host:/ {print $2}')
-target=${PGO_TARGET:-$host}
+export CARGO_BUILD_TARGET=${PGO_TARGET:-${CARGO_BUILD_TARGET:-}}
+target=$(dev/cargo --print-target)
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$out/target"}
 export LITEK8S_RELEASE=1
 [[ -z ${CARGO_ENCODED_RUSTFLAGS:-} ]] || { echo "Use RUSTFLAGS consistently across the three builds." >&2; exit 2; }
@@ -67,5 +68,5 @@ PY
         ;;
     *) echo "unknown build mode: $mode" >&2; exit 2 ;;
 esac
-RUSTFLAGS="$flags" cargo build --release --locked --bin litek8s --target "$target"
+RUSTFLAGS="$flags" dev/cargo build --release --locked --bin litek8s
 install -m 0755 "$CARGO_TARGET_DIR/$target/release/litek8s" "$out/$mode"

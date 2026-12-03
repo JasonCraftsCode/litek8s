@@ -74,6 +74,11 @@ jobs:
 
       - if: env.RUST_CHANGED == 'true'
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'Linux' && 'x86_64-unknown-linux-musl' || '' }}
+
+      - if: env.RUST_CHANGED == 'true' && runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
 
       # Saved from main only: branches and pull requests start from main's
       # cache, and their own would only push main's out of the 10 GB.
@@ -92,7 +97,7 @@ jobs:
       # keeps the HA tests one at a time. There are no doctests.
       - name: cargo nextest
         if: env.RUST_CHANGED == 'true'
-        run: cargo nextest run --profile ci
+        run: dev/cargo nextest run --profile ci
 
   # The commit's litek8s binary for the jobs below.
   # Skipped for web/-only changes, and with it the jobs that need it.
@@ -104,17 +109,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Dependencies optimized (image pulls hash and decompress in them),
       # the crate itself not: a fraction of a release build's time.
       - name: cargo build
-        run: cargo build --bin litek8s --config 'profile.dev.package."*".opt-level=2'
+        run: |
+          dev/cargo build --bin litek8s --config 'profile.dev.package."*".opt-level=2'
+          file target/x86_64-unknown-linux-musl/debug/litek8s | grep -E 'static(ally|-pie) linked'
       - uses: actions/upload-artifact@v4
         with:
           name: litek8s-linux
-          path: target/debug/litek8s
+          path: target/x86_64-unknown-linux-musl/debug/litek8s
           retention-days: 3
 
   # The compatibility corpus's API tiers (L0 discovery, L1 objects and CRDs:

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Use a static musl target for Linux builds and the native target on macOS.
+set -euo pipefail
+
+if [[ $(uname -s) == Linux ]]; then
+  native_target="$(uname -m)-unknown-linux-musl"
+  export CARGO_BUILD_TARGET="${CARGO_BUILD_TARGET:-$native_target}"
+  case "$CARGO_BUILD_TARGET" in
+    x86_64-unknown-linux-musl|aarch64-unknown-linux-musl) ;;
+    *) echo "Expected a Linux musl target, got $CARGO_BUILD_TARGET" >&2; exit 2 ;;
+  esac
+  # Debug API request futures can overflow the default test thread stack.
+  case "${1:-}" in
+    test|nextest|run) export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}" ;;
+  esac
+fi
+
+if [[ ${1:-} == --print-target ]]; then
+  printf '%s\n' "${CARGO_BUILD_TARGET:-}"
+  exit 0
+fi
+
+# On GNU Linux, compile native dependencies against the same libc as Rust.
+# A musl host already provides a suitable cc. Cross builds supply their own
+# target-specific compiler and linker.
+if [[ -n ${native_target:-} && $CARGO_BUILD_TARGET == "$native_target" ]]; then
+  host=$("${RUSTC:-rustc}" -vV | awk '/^host:/ {print $2}')
+  if [[ $host != "$native_target" ]]; then
+    cc_var="CC_${native_target//-/_}"
+    linker_var="CARGO_TARGET_$(printf '%s' "${native_target//-/_}" | tr '[:lower:]' '[:upper:]')_LINKER"
+    export "$cc_var=${!cc_var:-musl-gcc}"
+    export "$linker_var=${!linker_var:-${!cc_var}}"
+  fi
+fi
+
+exec cargo "$@"
