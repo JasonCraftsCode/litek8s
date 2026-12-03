@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise baseline guards without launching a VM or compiling the benchmark."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -18,6 +19,7 @@ from unittest.mock import patch
 
 BENCH = Path(__file__).resolve().parent
 COMPAT = BENCH.parent / "compat"
+UPSTREAM = BENCH / "node/spec12-upstream"
 sys.path.insert(0, str(COMPAT))
 HARNESSES = {"bundled": "spec12-cluster.sh", "reference": "spec12-upstream.sh"}
 
@@ -40,7 +42,8 @@ class FixtureOwnership(unittest.TestCase):
         self.trace = self.root / "vm-called"
         self.kubeconfig = self.work / "spec12.kubeconfig"
         self.env = {
-            **{key: value for key, value in os.environ.items() if not key.startswith("BENCH_HOST_")},
+            **{key: value for key, value in os.environ.items()
+               if not key.startswith(("BENCH_HOST_", "SPEC12_"))},
             "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}",
             "BENCH_WORK": str(self.work),
             "LITEK8S_BIN": sys.executable,
@@ -83,6 +86,103 @@ class FixtureOwnership(unittest.TestCase):
                 self.assertEqual(self.call(profile, "down").returncode, 0)
                 self.assertEqual(marker.read_text(), other)
                 self.assertFalse(self.trace.exists())
+
+    def test_versioned_reference_uses_separate_ownership(self):
+        marker = self.work / "spec12-profile"
+        marker.write_text("reference-v1.37.3")
+        self.assertEqual(self.call("reference", "down").returncode, 0)
+        self.env["SPEC12_UPSTREAM_PROFILE"] = "v1.37.3"
+        marker.write_text("reference")
+        self.assertEqual(self.call("reference", "down").returncode, 0)
+        self.assertNotEqual(self.call("reference", "up").returncode, 0)
+        self.assertEqual(marker.read_text(), "reference")
+        self.assertFalse(self.trace.exists())
+
+    def mock_reference_downloads(self):
+        # A runnable stand-in for kubectl that also serves as the checksum input
+        # for the other downloads. The VM stub stops setup before any guest work.
+        payload = b"#!/usr/bin/env bash\ntest \"$1\" = kustomize\n"
+        (self.root / "payload").write_bytes(payload)
+        fixtures = self.root / "node/spec12-upstream"
+        shutil.copytree(UPSTREAM, fixtures)
+        lock = fixtures / "v1.37.3/downloads.tsv"
+        entries = [line.split() for line in lock.read_text().splitlines() if not line.startswith("#")]
+        checksum = hashlib.sha256(payload).hexdigest()
+        lock.write_text("".join(f"{target}\t{path}\t{checksum}\t{url}\n"
+                                for target, path, _, url in entries))
+        self.env.update(SPEC12_UPSTREAM_PROFILE="v1.37.3", FETCH_TRACE=str(self.root / "fetched"))
+        for name, script in (
+            ("curl", '''while [[ "$1" != -o ]]; do url=$1; shift; done
+printf '%s\\n' "$url" >> "$FETCH_TRACE"
+cp "$(dirname "$0")/payload" "$2"
+if [[ "$url" == "${CORRUPT_URL:-}" ]]; then echo corrupt >> "$2"; fi'''),
+            ("uname", '''case "$1" in
+    -s) echo "$FIXTURE_HOST_OS" ;;
+    -m) echo "$FIXTURE_HOST_ARCH" ;;
+esac'''),
+            ("vm.sh", '''printf '%s\\n' "$*" >> "$VM_TRACE"
+case "$1" in
+    up|down|lanhub-stop) exit 0 ;;
+    *) exit 91 ;;
+esac'''),
+        ):
+            path = self.root / name
+            path.write_text(f"#!/usr/bin/env bash\n{script}\n")
+            path.chmod(0o755)
+        return entries
+
+    def test_versioned_reference_selects_guest_and_host_artifacts_independently(self):
+        entries = self.mock_reference_downloads()
+        for guest, host_os, host_arch, client in (
+            ("amd64", "Darwin", "arm64", "darwin-arm64"),
+            ("arm64", "Linux", "aarch64", "linux-arm64"),
+        ):
+            with self.subTest(guest=guest, client=client):
+                self.env.update(BENCH_VM_ARCH=guest, FIXTURE_HOST_OS=host_os, FIXTURE_HOST_ARCH=host_arch,
+                                SPEC12_VM_MEM="4096", SPEC12_VM_CPUS="4")
+                result = self.call("reference", "up")
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                fetched = Path(self.env["FETCH_TRACE"])
+                self.assertEqual(fetched.read_text().splitlines(), [
+                    url for target, _, _, url in entries if target in ("all", f"client-{client}", f"node-{guest}")
+                ])
+                self.assertEqual([line for line in self.trace.read_text().splitlines() if line.startswith("up ")], [
+                    f"up lk{i} {2900 + i} 4096 4 192.168.77.{10 + i}" for i in (1, 2, 3)
+                ])
+                self.assertFalse((self.work / "spec12-profile").exists())
+                self.trace.unlink()
+                fetched.unlink()
+
+    def test_versioned_reference_rejects_bad_checksum_before_vm_boot(self):
+        entries = self.mock_reference_downloads()
+        self.env.update(BENCH_VM_ARCH="arm64", FIXTURE_HOST_OS="Darwin", FIXTURE_HOST_ARCH="arm64",
+                        CORRUPT_URL=entries[0][3])
+        result = self.call("reference", "up")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("calico.yaml: FAILED", result.stderr)
+        self.assertNotIn("up ", self.trace.read_text())
+        self.assertFalse((self.work / "spec12-profile").exists())
+
+    def test_default_reference_keeps_spec12_manifests_and_vm_shape(self):
+        self.mock_reference_downloads()
+        del self.env["SPEC12_UPSTREAM_PROFILE"]
+        self.env.update(SPEC12_VM_MEM="8192", SPEC12_VM_CPUS="8")
+        checksum = self.root / "shasum"
+        checksum.write_text("#!/usr/bin/env bash\ncat >/dev/null\n")
+        checksum.chmod(0o755)
+        result = self.call("reference", "up")
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        fetched = Path(self.env["FETCH_TRACE"]).read_text().splitlines()
+        self.assertEqual([url.split("/")[-2:] for url in fetched], [
+            ["manifests", "calico-vxlan.yaml"], ["v0.8.1", "components.yaml"],
+            ["deploy", "local-path-storage.yaml"],
+        ])
+        self.assertIn("/v3.30.7/", fetched[0])
+        self.assertIn("/v0.0.32/", fetched[2])
+        self.assertEqual([line for line in self.trace.read_text().splitlines() if line.startswith("up ")], [
+            "up lk1 2901 4096 2 192.168.77.11", "up lk2 2902 3072 2 192.168.77.12",
+            "up lk3 2903 3072 2 192.168.77.13",
+        ])
 
     def test_restart_checks_api_identity_in_the_selected_config(self):
         (self.work / "spec12-cluster.uid").write_text("provisioned")

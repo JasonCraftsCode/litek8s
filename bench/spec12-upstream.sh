@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Upstream Kubernetes reference cluster for Spec 12, on three local Ubuntu VMs.
+# Upstream Kubernetes reference cluster on three local Ubuntu VMs.
 #
 #   bench/spec12-upstream.sh up           boot, provision, and print kubeconfig path
 #   bench/spec12-upstream.sh agent lk2    restart kubelet on lk1, lk2, or lk3
 #   bench/spec12-upstream.sh server       replace the API server's static container
 #   bench/spec12-upstream.sh down         shut down the cluster and SSH tunnel
 #
-# BENCH_WORK must be dedicated to this cluster (default: bench/.work/spec12-upstream).
+# SPEC12_UPSTREAM_PROFILE selects v1.33.13 (default) or v1.37.3.
+# BENCH_WORK must be dedicated to this cluster (default: bench/.work/spec12-upstream,
+# with a -v1.37.3 suffix for that profile). See node/spec12-upstream/v1.37.3/README.md.
 # SPEC12_SSH_BASE (2900): VM SSH ports are base+1 through base+3.
 # SPEC12_API_PORT (17443): loopback port of the authenticated Kubernetes API.
 # BENCH_LAN_PORT (47800): private LAN switch; VM NICs use switch port+11..13.
@@ -18,7 +20,21 @@ VM="$HERE/vm.sh"
 # shellcheck source=spec12-vm-state.sh
 source "$HERE/spec12-vm-state.sh"
 FIXTURES="$HERE/node/spec12-upstream"
-export BENCH_WORK="${BENCH_WORK:-$HERE/.work/spec12-upstream}"
+KUBE_VERSION="${SPEC12_UPSTREAM_PROFILE:-v1.33.13}"
+DEFAULT_WORK="$HERE/.work/spec12-upstream"
+OWNER=reference
+PAUSE_IMAGE=registry.k8s.io/pause:3.10
+case "$KUBE_VERSION" in
+  v1.33.13) ;;
+  v1.37.3)
+    PROFILE_DIR="$FIXTURES/$KUBE_VERSION"
+    DEFAULT_WORK="$DEFAULT_WORK-$KUBE_VERSION"
+    OWNER="reference-$KUBE_VERSION"
+    PAUSE_IMAGE=registry.k8s.io/pause:3.10.2
+    ;;
+  *) printf 'Unknown SPEC12_UPSTREAM_PROFILE: %s\n' "$KUBE_VERSION" >&2; exit 2 ;;
+esac
+export BENCH_WORK="${BENCH_WORK:-$DEFAULT_WORK}"
 if [[ "$BENCH_WORK" != /* ]]; then BENCH_WORK="$PWD/$BENCH_WORK"; fi
 export BENCH_LAN_PORT="${BENCH_LAN_PORT:-47800}"
 SSH_BASE="${SPEC12_SSH_BASE:-2900}"
@@ -26,7 +42,6 @@ API_PORT="${SPEC12_API_PORT:-17443}"
 STATE="$BENCH_WORK/spec12-upstream"
 KUBECONFIG_OUT="$BENCH_WORK/spec12.kubeconfig"
 SMOKE_NS=spec12-upstream-smoke
-KUBE_VERSION=v1.33.13
 CONTAINERD_VERSION='2.2.1-0ubuntu1~24.04.4' # Ubuntu Noble updates, amd64 and arm64
 POD_CIDR=10.244.0.0/16 # Also set in kustomization.yaml; VM LAN is 192.168.77.0/24.
 CLUSTER_NAME=spec12-upstream
@@ -57,8 +72,8 @@ wait_all() {
   return "$failed"
 }
 
-fetch_manifest() {
-  local file="$STATE/addons/$1" url="$2" sha256="$3"
+fetch_file() {
+  local file="$STATE/$1" url="$2" sha256="$3"
   curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$url" -o "$file"
   printf '%s  %s\n' "$sha256" "$file" | shasum -a 256 -c - >&2
 }
@@ -66,35 +81,88 @@ fetch_manifest() {
 prepare_addons() {
   mkdir "$STATE/addons"
   cp "$FIXTURES/kustomization.yaml" "$STATE/addons/"
-  fetch_manifest calico.yaml \
+  fetch_file addons/calico.yaml \
     https://raw.githubusercontent.com/projectcalico/calico/v3.30.7/manifests/calico-vxlan.yaml \
     f54d9437d0596895d217db6ad4966d861e5c052cd0f900888e9c5dc2f8b0e606
-  fetch_manifest metrics-server.yaml \
+  fetch_file addons/metrics-server.yaml \
     https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.8.1/components.yaml \
     4a672c4891902573a3ff753cece5de1bf1f55dd053403dfec39df9d1636b7ff1
-  fetch_manifest local-path.yaml \
+  fetch_file addons/local-path.yaml \
     https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.32/deploy/local-path-storage.yaml \
     1389a68e17a3035b7be0fdada9a9ecc7063cc2e5fee88fcbf9bfd87c0e30a38c
 }
 
+host_platform() {
+  local os arch
+  case "$(uname -s)" in
+    Linux) os=linux ;;
+    Darwin) os=darwin ;;
+    *) return 1 ;;
+  esac
+  case "$(uname -m)" in
+    x86_64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) return 1 ;;
+  esac
+  printf '%s-%s\n' "$os" "$arch"
+}
+
+prepare_release() {
+  local client_platform="$1" guest_arch="$2" target file sha256 url
+  mkdir "$STATE/bin" "$STATE/node" "$STATE/addons"
+  while read -r target file sha256 url; do
+    case "$target" in
+      all|"client-$client_platform"|"node-$guest_arch") fetch_file "$file" "$url" "$sha256" ;;
+    esac
+  done <"$PROFILE_DIR/downloads.tsv"
+  chmod 0755 "$STATE/bin/kubectl"
+  cp "$PROFILE_DIR/kubeadm-images.tsv" "$STATE/node/"
+  cp "$FIXTURES/kustomization.yaml" "$STATE/addons/"
+  cp "$PROFILE_DIR/kustomization.yaml" "$STATE/"
+  tar -cf "$STATE/node.tar" -C "$STATE/node" .
+  # Keep the verified release client first for setup and the shared UID guard.
+  export PATH="$STATE/bin:$PATH"
+  KUBECONFIG="$KUBECONFIG_OUT" kubectl kustomize "$STATE" >"$STATE/addons.yaml"
+}
+
 prepare_node() {
   log "Installing Kubernetes and containerd on $1"
-  "$VM" ssh "$1" "sudo bash -s -- ${KUBE_VERSION#v}-1.1 $CONTAINERD_VERSION" <<'GUEST'
+  if [[ "$KUBE_VERSION" == v1.37.3 ]]; then
+    "$VM" scp "$1" "$STATE/node.tar" /tmp/spec12-node.tar
+  fi
+  "$VM" ssh "$1" "sudo bash -s -- $KUBE_VERSION $CONTAINERD_VERSION $PAUSE_IMAGE $1" <<'GUEST'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 kube_version="$1"
 containerd_version="$2"
-apt-get -q update
-apt-get -qy install ca-certificates curl gpg
-install -d -m 0755 /etc/apt/keyrings
-repo=https://pkgs.k8s.io/core:/stable:/v1.33/deb
-curl -fsSL --retry 3 "$repo/Release.key" | gpg --dearmor -o /etc/apt/keyrings/spec12-kubernetes.gpg
-chmod 0644 /etc/apt/keyrings/spec12-kubernetes.gpg
-printf 'deb [signed-by=/etc/apt/keyrings/spec12-kubernetes.gpg] %s/ /\n' "$repo" \
-  >/etc/apt/sources.list.d/spec12-kubernetes.list
-apt-get -q update
-apt-get -qy install "containerd=$containerd_version" "kubeadm=$kube_version" \
-  "kubelet=$kube_version" "kubectl=$kube_version" cri-tools=1.33.0-1.1 kubernetes-cni=1.6.0-1.1
+pause_image="$3"
+node="$4"
+if [[ "$kube_version" == v1.33.13 ]]; then
+  kube_package_version="${kube_version#v}-1.1"
+  apt-get -q update
+  apt-get -qy install ca-certificates curl gpg
+  install -d -m 0755 /etc/apt/keyrings
+  repo=https://pkgs.k8s.io/core:/stable:/v1.33/deb
+  curl -fsSL --retry 3 "$repo/Release.key" | gpg --dearmor -o /etc/apt/keyrings/spec12-kubernetes.gpg
+  chmod 0644 /etc/apt/keyrings/spec12-kubernetes.gpg
+  printf 'deb [signed-by=/etc/apt/keyrings/spec12-kubernetes.gpg] %s/ /\n' "$repo" \
+    >/etc/apt/sources.list.d/spec12-kubernetes.list
+  apt-get -q update
+  apt-get -qy install "containerd=$containerd_version" "kubeadm=$kube_package_version" \
+    "kubelet=$kube_package_version" "kubectl=$kube_package_version" cri-tools=1.33.0-1.1 kubernetes-cni=1.6.0-1.1
+else
+  bundle=$(mktemp -d)
+  trap 'rm -rf "$bundle" /tmp/spec12-node.tar' EXIT
+  tar --no-same-owner -xf /tmp/spec12-node.tar -C "$bundle"
+  chmod 0755 "$bundle"
+  chmod 0644 "$bundle"/*.deb
+  apt-get -q update
+  apt-get -qy install ca-certificates conntrack iptables "$bundle"/*.deb
+  tar --no-same-owner -xzf "$bundle/containerd.tar.gz" -C /usr/local
+  install -m 0755 "$bundle/runc" /usr/local/bin/runc
+  install -m 0644 "$bundle/containerd.service" /etc/systemd/system/containerd.service
+  systemctl daemon-reload
+fi
 
 swapoff -a
 for module in overlay br_netfilter vxlan; do modprobe "$module"; done
@@ -106,10 +174,10 @@ EOF
 sysctl -p /etc/sysctl.d/99-spec12-kubernetes.conf
 
 mkdir -p /etc/containerd
-cat >/etc/containerd/config.toml <<'EOF'
+cat >/etc/containerd/config.toml <<EOF
 version = 3
 [plugins.'io.containerd.cri.v1.images'.pinned_images]
-  sandbox = 'registry.k8s.io/pause:3.10'
+  sandbox = '$pause_image'
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc]
   runtime_type = 'io.containerd.runc.v2'
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
@@ -123,6 +191,26 @@ EOF
 systemctl enable containerd kubelet
 systemctl restart containerd
 crictl info >/dev/null
+if [[ "$kube_version" == v1.37.3 ]]; then
+  lock="$bundle/kubeadm-images.tsv"
+  if [[ "$node" == lk1 ]]; then
+    kubeadm config images list --kubernetes-version "$kube_version" >"$bundle/kubeadm-images"
+    awk '{print $2}' "$lock" | diff -u - "$bundle/kubeadm-images"
+  fi
+  # Kubeadm uses release tags with IfNotPresent. Assign those tags only to
+  # images fetched by digest, including the sandbox image used by containerd.
+  while read -r target image digest; do
+    if [[ "$target" == control-plane && "$node" != lk1 ]]; then continue; fi
+    ref="${image%:*}@$digest"
+    timeout 300s crictl pull "$ref"
+    ctr --namespace k8s.io images tag "$ref" "$image"
+    for _ in $(seq 1 10); do
+      if crictl inspecti "$image" >/dev/null 2>&1; then break; fi
+      sleep 1
+    done
+    crictl inspecti "$image" >/dev/null
+  done <"$lock"
+fi
 GUEST
 }
 
@@ -272,7 +360,7 @@ smoke_test() {
 
 cmd_down() {
   # An unowned BENCH_WORK may belong to another VM harness invocation.
-  spec12_owns "$BENCH_WORK" reference || return 0
+  spec12_owns "$BENCH_WORK" "$OWNER" || return 0
   local node failed=0
   spec12_stop_tunnel "$STATE/tunnel-dir" || failed=1
   for node in "${NODES[@]}"; do "$VM" down "$node" || failed=1; done
@@ -300,26 +388,74 @@ rollback_up() {
   return "$status"
 }
 
+record_release() {
+  k version -o json >"$STATE/versions.json"
+  k get nodes -o json >"$STATE/nodes.json"
+  python3 - "$STATE" "$KUBE_VERSION" "$1" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+state, version, arch = sys.argv[1:]
+commit = "f81a9c5f95912fd97b7c8aa4966301aeae84a253"
+versions = json.loads((Path(state) / "versions.json").read_text())
+for key in ("clientVersion", "serverVersion"):
+    info = versions[key]
+    if (info["gitVersion"], info["gitCommit"]) != (version, commit):
+        sys.exit(f"Unexpected {key}: {info['gitVersion']} ({info['gitCommit']})")
+
+schedulable = []
+nodes = json.loads((Path(state) / "nodes.json").read_text())["items"]
+for node in nodes:
+    name = node["metadata"]["name"]
+    info = node["status"]["nodeInfo"]
+    if (info["operatingSystem"], info["architecture"], info["kubeletVersion"]) != ("linux", arch, version):
+        sys.exit(f"Unexpected node platform or kubelet version on {name}: {info}")
+    ready = any(c["type"] == "Ready" and c["status"] == "True" for c in node["status"]["conditions"])
+    if ready and not (node["spec"].get("unschedulable") or node["spec"].get("taints")):
+        schedulable.append(name)
+if len(schedulable) < 2:
+    sys.exit(f"Expected at least two schedulable, untainted Linux nodes, got {schedulable}")
+PY
+}
+
 cmd_up() {
-  local i node memory token ca_hash version
+  local i node memory cpus=2 token ca_hash version client_platform guest_arch
   local pids=()
   valid_port "$SSH_BASE" 65532 || die 'Invalid SPEC12_SSH_BASE'
   valid_port "$API_PORT" 65535 || die 'Invalid SPEC12_API_PORT'
   valid_port "$BENCH_LAN_PORT" 65522 || die 'Invalid BENCH_LAN_PORT'
   ((API_PORT <= SSH_BASE || API_PORT > SSH_BASE + 3)) || die 'API port overlaps the VM SSH ports'
-  command -v kubectl >/dev/null || die 'kubectl is required'
   command -v python3 >/dev/null || die 'python3 is required'
-  spec12_claim "$BENCH_WORK" reference
+  if [[ "$KUBE_VERSION" == v1.37.3 ]]; then
+    [[ "${SPEC12_ENABLE_DRA:-0}" != 1 ]] || die 'Unset SPEC12_ENABLE_DRA to use the v1.37.3 profile with upstream feature defaults'
+    client_platform="$(host_platform)" || die 'Unsupported kubectl host platform'
+    guest_arch="${BENCH_VM_ARCH:-${client_platform##*-}}"
+    [[ "$guest_arch" == amd64 || "$guest_arch" == arm64 ]] || die 'BENCH_VM_ARCH must be amd64 or arm64'
+    memory="${SPEC12_VM_MEM:-3072}"
+    cpus="${SPEC12_VM_CPUS:-2}"
+    [[ "$memory" =~ ^[1-9][0-9]*$ && "$cpus" =~ ^[1-9][0-9]*$ ]] ||
+      die 'SPEC12_VM_MEM and SPEC12_VM_CPUS must be positive integers'
+  else
+    command -v kubectl >/dev/null || die 'kubectl is required'
+  fi
+  spec12_claim "$BENCH_WORK" "$OWNER"
   trap rollback_up EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   mkdir "$STATE"
-  prepare_addons
+  if [[ "$KUBE_VERSION" == v1.37.3 ]]; then
+    prepare_release "$client_platform" "$guest_arch"
+  else
+    prepare_addons
+  fi
   for i in 1 2 3; do
-    memory=3072
-    if ((i == 1)); then memory=4096; fi
+    if [[ "$KUBE_VERSION" == v1.33.13 ]]; then
+      memory=3072
+      if ((i == 1)); then memory=4096; fi
+    fi
     # vm.sh shares the base image, key and LAN switch across these VMs.
-    "$VM" up "lk$i" "$((SSH_BASE + i))" "$memory" 2 "$(lan_ip "$i")" >&2
+    "$VM" up "lk$i" "$((SSH_BASE + i))" "$memory" "$cpus" "$(lan_ip "$i")" >&2
   done
   for node in "${NODES[@]}"; do
     prepare_node "$node" >&2 &
@@ -344,13 +480,24 @@ cmd_up() {
   [[ "$version" == "$KUBE_VERSION" ]] || die "Expected $KUBE_VERSION; got $version"
 
   log 'Installing Calico, Metrics Server, and Local Path Provisioner'
-  k apply --server-side -k "$STATE/addons" >&2
+  if [[ "$KUBE_VERSION" == v1.37.3 ]]; then
+    k apply --server-side -f "$STATE/addons.yaml" >&2
+  else
+    k apply --server-side -k "$STATE/addons" >&2
+  fi
   k --request-timeout=310s wait --for=condition=Ready --timeout=300s node/lk1 node/lk2 node/lk3 >&2
   k --request-timeout=310s -n kube-system rollout status --timeout=5m daemonset/calico-node >&2
+  if [[ "$KUBE_VERSION" == v1.37.3 ]]; then
+    k --request-timeout=310s -n kube-system rollout status --timeout=5m daemonset/kube-proxy >&2
+    k --request-timeout=310s -n kube-system rollout status --timeout=5m deployment/calico-kube-controllers >&2
+  fi
   k --request-timeout=310s -n kube-system rollout status --timeout=5m deployment/coredns >&2
   k --request-timeout=310s -n kube-system rollout status --timeout=5m deployment/metrics-server >&2
   k --request-timeout=310s -n local-path-storage rollout status --timeout=5m deployment/local-path-provisioner >&2
   smoke_test
+  if [[ "$KUBE_VERSION" == v1.37.3 ]]; then
+    record_release "$guest_arch"
+  fi
   spec12_save_uid "$BENCH_WORK" "$KUBECONFIG_OUT"
   k get nodes -o wide >&2
   trap - EXIT INT TERM
@@ -400,8 +547,12 @@ cmd_server() {
 }
 
 require_active_cluster() {
-  spec12_owns "$BENCH_WORK" reference && [[ -d "$STATE" && -f "$KUBECONFIG_OUT" ]] ||
+  spec12_owns "$BENCH_WORK" "$OWNER" && [[ -d "$STATE" && -f "$KUBECONFIG_OUT" ]] ||
     die 'Run up first'
+  if [[ "$KUBE_VERSION" == v1.37.3 ]]; then
+    [[ -x "$STATE/bin/kubectl" ]] || die 'The profile kubectl is missing'
+    export PATH="$STATE/bin:$PATH"
+  fi
   local active_config="${KUBECONFIG:-$KUBECONFIG_OUT}"
   if [[ ! -f "$active_config" ]] || ! spec12_check_uid "$BENCH_WORK" "$active_config"; then
     die 'The active Kubernetes API does not match the provisioned reference cluster'
@@ -429,5 +580,5 @@ case "${1:-}" in
     require_active_cluster
     cmd_server
     ;;
-  *) sed -n '2,12p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,14p' "$0" >&2; exit 2 ;;
 esac
