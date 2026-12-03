@@ -29,6 +29,8 @@ pub(crate) mod subpath;
 pub(crate) mod sys;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -197,9 +199,14 @@ fn runtime_records<T: serde::de::DeserializeOwned>(root: &Path) -> Result<Vec<T>
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(value)?)?;
-    std::fs::rename(&tmp, path)?;
+    let parent = path.parent().context("runtime JSON path must have a parent directory")?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
+    // An atomic rename prevents partial reads. Sync data before publishing the
+    // name so a hard worker reboot cannot leave an empty metadata record.
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    File::open(parent)?.sync_all()?;
     Ok(())
 }
 
