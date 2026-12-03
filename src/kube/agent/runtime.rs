@@ -13,7 +13,6 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use std::path::{Path, PathBuf};
 use bollard::Docker;
 use sha2::{Digest, Sha256};
 use bollard::container::{
@@ -405,8 +404,6 @@ pub struct DockerPods {
     docker: Docker,
     /// Round-robin pod address allocation in the pod network (see `next_ip`).
     ips: Arc<std::sync::Mutex<Option<IpRing>>>,
-    /// Pinned hostPath subPath staging directories, by container name and id.
-    subpath_stages: Arc<std::sync::Mutex<HashMap<String, PathBuf>>>,
 }
 
 /// Named volumes standing in for an image's VOLUMEs (see `run_container`).
@@ -425,7 +422,7 @@ const POD_SUBNET: &str = "10.42.0.0/16";
 
 impl DockerPods {
     pub fn new(docker: Docker) -> Self {
-        Self { docker, ips: Arc::default(), subpath_stages: Arc::default() }
+        Self { docker, ips: Arc::default() }
     }
 
     /// The next pod address, round robin over the subnet like CNI's
@@ -550,13 +547,6 @@ impl DockerPods {
     async fn image_present(&self, image: &str) -> bool {
         self.docker.inspect_image(image).await.is_ok()
     }
-
-    fn forget_stage(&self, key: &str) {
-        if let Some(dir) = self.subpath_stages.lock().unwrap().remove(key) {
-            let _ = super::crun::subpath::cleanup_stage(&dir);
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
 }
 
 /// Whether service rules can go straight into this host's NAT table: a
@@ -648,50 +638,8 @@ async fn local_shell(script: &str, stdin: Option<&str>) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// A remote daemon resolves a path on its own filesystem. Passing the checked
-/// path would mount a different object, so the volume is left unchanged.
-pub(crate) const REMOTE_SUBPATH_LIMIT: &str = "hostPath subPath is unsupported for a remote container daemon: the agent cannot pin the source object on the mount host, so existing volume data is left unchanged";
-
-pub(crate) const UNSTAGED_SUBPATH_LIMIT: &str = "hostPath subPath must be pinned on the mount host before the runtime handoff; refusing to pass an unresolved daemon path";
-
-/// Linux root beside a local Unix Docker socket shares the daemon's mount namespace.
-pub(crate) fn docker_can_pin_host_subpath() -> bool {
-    use std::os::unix::fs::MetadataExt;
-    cfg!(target_os = "linux")
-        && std::fs::metadata("/proc/self").is_ok_and(|metadata| metadata.uid() == 0)
-        && std::env::var("DOCKER_HOST").map_or(true, |host| host.starts_with("unix://"))
-}
-
-pub(crate) fn cri_can_pin_host_subpath() -> bool {
-    cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0
-}
-
-/// Stage existing hostPath subpaths into `stage_root` and replace those mounts
-/// with the pinned path. A remote daemon gets no path and the mounts stay as they were.
-pub(crate) fn prepare_pinned_subpaths(mounts: &mut [MountSpec], can_pin: bool, stage_root: &Path) -> Result<()> {
-    let needed = mounts.iter().any(|mount| matches!(mount.source, MountSource::HostPath { subpath: Some(_), .. }));
-    if !needed {
-        return Ok(());
-    }
-    if !can_pin {
-        bail!(REMOTE_SUBPATH_LIMIT);
-    }
-    let mut staged = Vec::new();
-    for (index, mount) in mounts.iter().enumerate() {
-        let MountSource::HostPath { path, subpath: Some(subpath), .. } = &mount.source else { continue };
-        let target = stage_root.join(index.to_string());
-        if let Err(error) = super::crun::subpath::stage_existing(Path::new(path), Path::new(subpath), &target) {
-            let _ = super::crun::subpath::cleanup_stage(stage_root);
-            let _ = std::fs::remove_dir_all(stage_root);
-            return Err(error);
-        }
-        staged.push((index, target));
-    }
-    for (index, target) in staged {
-        mounts[index].source = MountSource::Bind(target.to_string_lossy().into_owned());
-    }
-    Ok(())
-}
+pub(crate) const DAEMON_HOST_SUBPATH_LIMIT: &str =
+    "hostPath subPath requires the bundled crun runtime to pin the source on the mount host";
 
 fn docker_mount(m: &MountSpec) -> Result<Mount> {
     let mut bind_options = None;
@@ -705,23 +653,20 @@ fn docker_mount(m: &MountSpec) -> Result<Mount> {
             (MountTypeEnum::BIND, Some(path.clone()), None)
         }
         MountSource::HostPath { path, subpath, create_dir } => {
-            let source = match subpath {
-                Some(_) => bail!(UNSTAGED_SUBPATH_LIMIT),
-                None => path.clone(),
-            };
+            if subpath.is_some() {
+                bail!(DAEMON_HOST_SUBPATH_LIMIT);
+            }
             let propagation = match m.propagation {
                 Propagation::Private => None,
                 Propagation::HostToContainer => Some(MountBindOptionsPropagationEnum::RSLAVE),
                 Propagation::Bidirectional => Some(MountBindOptionsPropagationEnum::RSHARED),
             };
-            // The selected file or directory already exists. Creating a mountpoint
-            // would turn a file subPath into a directory.
             bind_options = Some(MountBindOptions {
-                create_mountpoint: Some(*create_dir && subpath.is_none()),
+                create_mountpoint: Some(*create_dir),
                 propagation,
                 ..Default::default()
             });
-            (MountTypeEnum::BIND, Some(source), None)
+            (MountTypeEnum::BIND, Some(path.clone()), None)
         }
         MountSource::Volume { name, subpath } => (
             MountTypeEnum::VOLUME,
@@ -954,21 +899,7 @@ impl PodRuntime for DockerPods {
             bail!("CDI devices ({}) need the crun runtime", spec.cdi_devices.join(", "));
         }
         let ns = format!("container:{sandbox}");
-        let mut prepared = spec.mounts.clone();
-        let needs_subpath = prepared.iter().any(|mount| matches!(mount.source, MountSource::HostPath { subpath: Some(_), .. }));
-        if needs_subpath && !docker_can_pin_host_subpath() {
-            bail!(REMOTE_SUBPATH_LIMIT);
-        }
-        let stage_root = std::env::temp_dir().join("litek8s-hostpath-subpaths").join(&spec.name);
-        if needs_subpath {
-            self.forget_stage(&spec.name);
-            if let Err(error) = prepare_pinned_subpaths(&mut prepared, true, &stage_root) {
-                let _ = super::crun::subpath::cleanup_stage(&stage_root);
-                let _ = std::fs::remove_dir_all(&stage_root);
-                return Err(error);
-            }
-        }
-        let mut mounts = prepared.iter().map(docker_mount).collect::<Result<Vec<_>>>()?;
+        let mut mounts = spec.mounts.iter().map(docker_mount).collect::<Result<Vec<_>>>()?;
         // The image's VOLUMEs: Docker would make anonymous volumes, named by
         // 64 hex digits, which some apps (vaultwarden) take for "no persistent
         // volume" and refuse to start. Kubernetes runtimes never do that; give
@@ -1049,19 +980,10 @@ impl PodRuntime for DockerPods {
             ..Default::default()
         };
         let _ = self.remove(&spec.name).await;
-        if needs_subpath {
-            self.subpath_stages.lock().unwrap().insert(spec.name.clone(), stage_root.clone());
-        }
-        let created = match self.docker.create_container(Some(CreateContainerOptions { name: spec.name.clone(), platform: None }), config).await {
-            Ok(created) => created,
-            Err(error) => {
-                self.forget_stage(&spec.name);
-                bail!("failed to create container: {error}");
-            }
-        };
-        if needs_subpath {
-            self.subpath_stages.lock().unwrap().insert(created.id.clone(), stage_root);
-        }
+        let created = self.docker.create_container(
+            Some(CreateContainerOptions { name: spec.name.clone(), platform: None }),
+            config,
+        ).await.context("failed to create container")?;
         if let Err(error) = self.docker.start_container(&created.id, None::<StartContainerOptions<String>>).await {
             let _ = self.remove(&created.id).await;
             bail!("failed to start container: {error}");
@@ -1105,18 +1027,12 @@ impl PodRuntime for DockerPods {
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
-        let mut keys = vec![id.to_string()];
         let image_volumes: Vec<String> = match self.docker.inspect_container(id, None).await {
-            Ok(container) => {
-                if let Some(name) = container.name {
-                    keys.push(name.trim_start_matches('/').to_string());
-                }
-                container.mounts.unwrap_or_default().into_iter().filter_map(|mount| mount.name).filter(|name| name.starts_with(IMAGE_VOLUME_PREFIX)).collect()
-            }
+            Ok(container) => container.mounts.unwrap_or_default().into_iter().filter_map(|mount| mount.name).filter(|name| name.starts_with(IMAGE_VOLUME_PREFIX)).collect(),
             Err(_) => Vec::new(),
         };
         let removed = self.docker.remove_container(id, Some(RemoveContainerOptions { force: true, v: true, ..Default::default() })).await;
-        let result = match removed {
+        match removed {
             Ok(()) => {
                 for name in image_volumes {
                     let _ = self.docker.remove_volume(&name, None).await;
@@ -1126,13 +1042,7 @@ impl PodRuntime for DockerPods {
             Err(e) if not_found(&e) => Ok(()),
             Err(BollardError::DockerResponseServerError { status_code: 409, .. }) => Ok(()),
             Err(e) => Err(e).with_context(|| format!("failed to remove container {id}")),
-        };
-        if result.is_ok() {
-            for key in keys {
-                self.forget_stage(&key);
-            }
         }
-        result
     }
 
     async fn list(&self) -> Result<Vec<RuntimeContainer>> {
@@ -1536,28 +1446,10 @@ mod tests {
             subpath: Some("nested".into()),
             create_dir: true,
         };
-        let remote = prepare_pinned_subpaths(std::slice::from_mut(&mut mount), false, dir.path());
-        assert!(remote.unwrap_err().to_string().contains("remote container daemon"));
-        assert!(matches!(mount.source, MountSource::HostPath { subpath: Some(_), .. }));
-        assert_eq!(std::fs::read(&file).unwrap(), b"kept");
         let refused = docker_mount(&mount).unwrap_err().to_string();
-        assert!(refused.contains("unresolved daemon path"));
+        assert_eq!(refused, DAEMON_HOST_SUBPATH_LIMIT);
         assert!(!refused.contains(&volume_path));
-
-        let stage = dir.path().join("stage");
-        match prepare_pinned_subpaths(std::slice::from_mut(&mut mount), true, &stage) {
-            Ok(()) => {
-                let MountSource::Bind(path) = &mount.source else { panic!("pinned subPath must be the staging path") };
-                assert!(std::path::Path::new(path).starts_with(&stage));
-                assert!(!std::path::Path::new(path).starts_with(&volume));
-                let _ = crate::kube::agent::crun::subpath::cleanup_stage(&stage);
-                let _ = std::fs::remove_dir_all(&stage);
-            }
-            Err(_) => {
-                assert!(matches!(mount.source, MountSource::HostPath { subpath: Some(_), .. }));
-                assert_eq!(std::fs::read(&file).unwrap(), b"kept");
-            }
-        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept");
     }
 
     #[test]

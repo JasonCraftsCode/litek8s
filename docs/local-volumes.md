@@ -36,15 +36,14 @@ sets the claim phase to `Lost` and keeps its `spec.volumeName`.
 Static path mounts use a single source with an absolute path below the
 host root, no `..` components, and `Filesystem` volume mode. A static
 `hostPath` source can select an existing ordinary file or directory with
-`subPath` when the runtime pins that object on the mount host before the
-handoff. crun does this with a descriptor bind. A local Linux Docker or
-containerd daemon can mount that same pinned directory. A remote daemon
-does not share the mount namespace: `subPath` is unsupported there, no
-daemon path is written, and the volume data is left unchanged. crun also
-creates a missing directory `subPath` and keeps a filesystem already
-mounted inside the selected directory. A static `local` source
-(`spec.local.path`) does not accept `subPath`. Static mount options,
-filesystem formatting, and block devices are unsupported. Use `Retain`
+`subPath` on bundled crun. The runtime pins the selected object in its own
+mount namespace. Docker and CRI daemons resolve bind paths in their own
+mount environment, so these runtimes reject static `hostPath` `subPath`
+before submitting a mount. crun also creates a missing directory
+`subPath` and preserves filesystems already mounted inside the selection.
+A static `local` source (`spec.local.path`) does not accept `subPath`.
+Static mount options, filesystem formatting, and block devices are
+unsupported. Use `Retain`
 for static backing. litek8s manages cleanup of bundled runtime volumes.
 
 ### Upgrading existing static local PVs
@@ -89,9 +88,15 @@ before resuming writers. Keep the legacy data until the migration is verified.
   A Lost claim that never recorded a PV UID does not identify a replacement
   that reused the name. Reclaim waits until an active claim is gone or the
   controller records the same PV UID. A scheduled Pod that still names the
-  claim also waits. A reclaim request already stored by an older leader is
-  checked again against those holders before its data is removed, including
-  when a follower delivers it after a leader change.
+  claim also waits, including when a foreign `claimRef` has marked that
+  legacy claim Lost. The Lost claim itself does not hold a replacement.
+  A reclaim request already stored by an older leader is checked again
+  against those holders before its data is removed, including when a
+  follower delivers it after a leader change. An older agent that reads the
+  PV by name after that dispatch receives it only while those holders are
+  still gone. A name-only volume delete from an older server is not
+  authorization: the agent leaves the backing in place. An older server
+  that cannot answer the UID and holder check leaves reclaim pending.
 
 A terminating bundled PV can still switch from `Delete` to `Retain` while
 `kubernetes.io/pv-protection` is present. Once the controller removes that

@@ -906,16 +906,7 @@ impl<R: PodRuntime> Agent<R> {
                 });
             }
             Message::VolumeDelete { name } => {
-                let rt = self.rt.clone();
-                tokio::spawn(async move {
-                    // The pod using it may still be stopping; retry briefly.
-                    for _ in 0..30 {
-                        if rt.remove_volume(&volumes::pv_volume_name(&name)).await.is_ok() {
-                            return;
-                        }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                });
+                eprintln!("node-agent: ignoring legacy volume delete for {name} without a PV UID");
             }
             Message::ServiceUpdate { namespace, name, service, endpoints } => {
                 self.proxy.update(namespace, name, service, endpoints);

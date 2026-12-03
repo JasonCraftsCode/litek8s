@@ -48,25 +48,10 @@ pub(super) fn cleanup(_: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Pin an existing file or directory on this mount host. Nothing is created
-/// inside the volume. Callers that cannot bind here must not pass a path to
-/// the runtime instead.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn stage_existing(_: &Path, _: &Path, _: &Path) -> Result<()> {
-    anyhow::bail!("hostPath subPath staging requires a Linux mount host")
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn cleanup_stage(_: &Path) -> Result<()> {
-    Ok(())
-}
-
 #[cfg(target_os = "linux")]
 use linux::bind;
 #[cfg(target_os = "linux")]
 pub(super) use linux::cleanup;
-#[cfg(target_os = "linux")]
-pub(crate) use linux::{cleanup_stage, stage_existing};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -145,56 +130,6 @@ mod linux {
             target,
             super::subpath_bind_flags(metadata.is_dir()),
         )
-    }
-
-    /// Bind an existing file or directory. Missing components are not created,
-    /// so a failed open leaves the volume unchanged.
-    pub(crate) fn stage_existing(path: &Path, relative: &Path, target: &Path) -> Result<()> {
-        let source =
-            open_existing(path, relative).context("resolve hostPath subPath within volume")?;
-        let metadata = source.metadata()?;
-        ensure!(
-            metadata.is_dir() || metadata.is_file(),
-            "hostPath subPath must be a directory or regular file"
-        );
-        fs::create_dir_all(
-            target
-                .parent()
-                .context("missing subPath staging directory")?,
-        )?;
-        if metadata.is_dir() {
-            fs::create_dir(target)?;
-        } else {
-            File::create_new(target)?;
-        }
-        if let Err(error) = super::super::sys::bind_flags(
-            &fd_path(&source),
-            target,
-            super::subpath_bind_flags(metadata.is_dir()),
-        ) {
-            if metadata.is_dir() {
-                let _ = fs::remove_dir(target);
-            } else {
-                let _ = fs::remove_file(target);
-            }
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn cleanup_stage(dir: &Path) -> Result<()> {
-        cleanup_dir(dir)
-    }
-
-    fn open_existing(path: &Path, relative: &Path) -> Result<File> {
-        let (base, relative) = open_base(path, relative)?;
-        open_beneath(&base, &relative, 0).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                anyhow::anyhow!("hostPath subPath must be an existing file or directory")
-            } else {
-                anyhow::Error::from(error)
-            }
-        })
     }
 
     fn open_subpath(path: &Path, relative: &Path) -> Result<File> {

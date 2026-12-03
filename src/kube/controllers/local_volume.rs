@@ -473,8 +473,8 @@ fn legacy_completed_claim(api: &ApiState, pv: &Value) -> bool {
             .any(|claim| legacy_active_holder(claim, name))
 }
 
-/// Scheduled Pods still reference the reserved claim. An empty claimRef has
-/// no name, so claims that still point at this volume are checked too.
+/// A scheduled Pod can still hold a volume after its claim is marked Lost
+/// because the PV was reserved to someone else.
 fn pod_still_mounted(
     api: &ApiState,
     pv: &Value,
@@ -482,20 +482,20 @@ fn pod_still_mounted(
     claim_name: &str,
     current_claim: Option<&Value>,
 ) -> bool {
-    if !claim_name.is_empty() {
-        let lost = current_claim.is_some_and(claim_is_lost);
-        return (current_claim.is_none() || lost) && claim_in_use(api, ns, claim_name);
+    if !claim_name.is_empty()
+        && current_claim.is_none_or(claim_is_lost)
+        && claim_in_use(api, ns, claim_name)
+    {
+        return true;
     }
     let name = s(pv, "/metadata/name");
-    let uid = s(pv, "/metadata/uid");
     api.store()
         .list("", "persistentvolumeclaims", None)
         .0
         .iter()
         .any(|claim| {
-            let recorded = recorded_volume_uid(claim);
             s(claim, "/spec/volumeName") == name
-                && (recorded.is_empty() || recorded == uid)
+                && same_volume(pv, claim)
                 && claim_in_use(
                     api,
                     s(claim, "/metadata/namespace"),
@@ -1640,5 +1640,30 @@ mod tests {
             util::uid(&authorized_reclaim(&api, "worker", "original").unwrap()),
             uid
         );
+    }
+
+    #[test]
+    fn mounted_legacy_claim_marked_lost_still_holds_its_pv() {
+        let api = open(None);
+        let mut pv = volume(&api, "original", "Delete");
+        legacy_bound_claim(&api);
+        consumer(&api, "Running");
+        pv["spec"]["claimRef"] = json!({"namespace": "default", "name": "other", "uid": "foreign"});
+        api.update_object("", "persistentvolumes", pv).unwrap();
+        reconcile_claim(&api, "default", "data").unwrap();
+        let lost = get_claim(&api);
+        assert!(claim_is_lost(&lost));
+        assert!(recorded_volume_uid(&lost).is_empty());
+
+        api.delete_named("", "persistentvolumes", "", "original").unwrap();
+        clear_protection(&api, "original");
+        let deleting = get_pv(&api, "original");
+        let uid = util::uid(&deleting);
+        assert!(reclaim_requested(&deleting, "worker"));
+        assert_eq!(reclaim_action(&api, "worker", Some(&deleting), &uid), ReclaimAction::Wait);
+        assert!(authorized_reclaim(&api, "worker", "original").is_none());
+
+        api.delete_named("", "pods", "default", "consumer").unwrap();
+        assert!(authorized_reclaim(&api, "worker", "original").is_some());
     }
 }

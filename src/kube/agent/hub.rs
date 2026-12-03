@@ -984,10 +984,13 @@ async fn handle_message(
                     Err(_) => None,
                 };
             }
-            // Agents from before the backing choice used different defaults.
-            if resource == "persistentvolumes" && !local_backing && object.as_ref().is_some_and(|pv| {
-                local_volume::is_local(pv) && pv.pointer("/spec/local").is_some_and(Value::is_object)
-                    && local_volume::managed_node(pv).is_none()
+            if resource == "persistentvolumes" && object.as_ref().is_some_and(|pv| {
+                // Older agents use this lookup as their final reclaim check.
+                (local_volume::reclaim_requested(pv, node) && local_volume::reclaim_blocked(api, pv))
+                    // Agents from before the backing choice used different defaults.
+                    || (!local_backing && local_volume::is_local(pv)
+                        && pv.pointer("/spec/local").is_some_and(Value::is_object)
+                        && local_volume::managed_node(pv).is_none())
             }) {
                 object = None;
             }
@@ -1261,6 +1264,48 @@ mod tests {
         assert_eq!(advertised["metadata"]["labels"]["storage.example.com/disk"], Value::Null);
         assert!(lookup(&api, "worker", "nodes", "", "other").is_none());
         assert!(lookup(&api, "worker", "nodes", "default", "worker").is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_reclaim_lookup_waits_for_a_live_holder() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let pv_key = ObjectKey::new("", "persistentvolumes", "", "disk");
+        let pod_key = ObjectKey::new("", "pods", "default", "mounting");
+        api.store().create(pv_key, json!({
+            "metadata": {
+                "name": "disk", "uid": "disk-uid", "deletionTimestamp": "2026-12-01T00:00:00Z",
+                "finalizers": [local_volume::RECLAIM_FINALIZER],
+            },
+            "spec": {
+                "local": {"path": "/var/lib/litek8s/volumes/disk"},
+                "persistentVolumeReclaimPolicy": "Delete",
+                "claimRef": {"namespace": "default", "name": "claim"},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                    {"key": "kubernetes.io/hostname", "operator": "In", "values": ["worker"]},
+                ]}]}},
+            },
+        })).unwrap();
+        api.store().create(pod_key.clone(), json!({
+            "metadata": {"name": "mounting", "namespace": "default"},
+            "spec": {
+                "nodeName": "worker",
+                "volumes": [{"name": "disk", "persistentVolumeClaim": {"claimName": "claim"}}],
+            },
+        })).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let streams = Arc::new(Mutex::new(HashMap::new()));
+        for expect_visible in [false, true] {
+            handle_message(&api, "worker", &tx, &streams, true, Message::Get {
+                id: 1, resource: "persistentvolumes".into(), namespace: String::new(), name: "disk".into(),
+            }).await;
+            let Some(Frame::Control(Message::GetResult { object, .. })) = rx.recv().await else {
+                panic!("missing volume lookup response");
+            };
+            assert_eq!(object.is_some(), expect_visible);
+            if !expect_visible {
+                api.store().delete(&pod_key, None).unwrap();
+            }
+        }
     }
 
     #[test]
