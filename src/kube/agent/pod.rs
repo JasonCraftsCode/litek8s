@@ -3963,7 +3963,7 @@ mod tests {
             wait_for_pod_status(&mut frames, "the Created attempt to wait during sync", |status| {
                 s(status, "/containerStatuses/0/containerID") == format!("docker://{stale}")
             }).await;
-            assert_eq!(*runtime.start_calls.lock().unwrap(), [first.clone()]);
+            assert_eq!(*runtime.start_calls.lock().unwrap(), std::slice::from_ref(&first));
             assert!(runtime.removed.lock().unwrap().is_empty());
 
             publish(new_ip, false, overridden).await;
@@ -4044,7 +4044,7 @@ mod tests {
         let status = wait_for_pod_status(&mut frames, "Never pod to record its real exit", |status| status["phase"] == "Failed").await;
         assert_eq!(status["containerStatuses"][0]["state"]["terminated"]["exitCode"], 9);
         assert_eq!(status["containerStatuses"][0]["restartCount"], 0);
-        assert_eq!(*runtime.create_calls.lock().unwrap(), [id.clone()]);
+        assert_eq!(*runtime.create_calls.lock().unwrap(), std::slice::from_ref(&id));
         assert_eq!(*runtime.start_calls.lock().unwrap(), [id.clone(), id.clone()]);
         assert!(runtime.removed.lock().unwrap().is_empty());
         assert_eq!(agent.container_id("pod-1", "app", false), Ok(id));
@@ -4347,7 +4347,7 @@ mod tests {
                 } else {
                     assert_ne!(started, id);
                     assert_eq!(*runtime.removed.lock().unwrap(), [id]);
-                    assert_eq!(*runtime.create_calls.lock().unwrap(), [started.clone()]);
+                    assert_eq!(*runtime.create_calls.lock().unwrap(), std::slice::from_ref(&started));
                     assert!(runtime.containers.lock().unwrap()[&started].mounts.iter().any(|mount| {
                         mount.target == "/data" && matches!(&mount.source, MountSource::Volume { name, subpath }
                             if name == &volumes::pv_volume_name(new_pv) && subpath.as_deref() == Some("nested/work"))
