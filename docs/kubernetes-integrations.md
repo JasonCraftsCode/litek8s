@@ -181,19 +181,15 @@ bench/spec12-upstream.sh down
 
 ## External etcd
 
-Use etcd 3.6 with verified mutual TLS and a dedicated key prefix. This
-profile supports one litek8s API server. etcd owns revisions and consensus,
-and a lease-backed writer key fences the API server's writes. The API
-server keeps an in-memory indexed view fed by the prefix watch.
+Use etcd 3.6 with verified mutual TLS and a dedicated key prefix. etcd
+owns revisions and consensus, and a lease-backed writer key fences the
+API server's writes. Each API server keeps an in-memory indexed view fed
+by a prefix watch.
 `/readyz` waits for a linearizable revision and for that view to catch up.
 Clients relist after a watch cursor expires. An indeterminate write
 response calls for reading the object before retrying the change.
 Continued lists read the first page's etcd revision. If compaction has
 removed that revision, the server returns HTTP 410 so the client can relist.
-
-Multi-server etcd mode is follow-up work for shared API identity,
-writer fencing, allocation and server-side read consistency. etcd's
-own quorum and the litek8s API server's availability are separate.
 
 Enable etcd authentication and give the client certificate's identity
 read-write access to the dedicated prefix including its trailing slash.
@@ -213,12 +209,73 @@ litek8s apiserver --data-dir /srv/litek8s/lab \
   --etcd-cert-file=/etc/litek8s/etcd-client.pem --etcd-key-file=/etc/litek8s/etcd-client.key
 ```
 
-Protect the client key with mode `0600`. Keep the data directory for
+This command runs a single API server. Protect the client key with mode `0600`. Keep the data directory for
 the local API certificate authority, signer and join identity. Back it up
 separately from etcd using the same protection as the server's private
 keys. The identity files include `tls.json`, `sa.key` and
 `join-token`. Use a separate operator identity for etcd member health,
 compaction, snapshots and maintenance. [etcd authentication and authorization](https://etcd.io/docs/v3.6/op-guide/authentication/rbac/)
+
+### Redundant API frontends
+
+Place two or more frontends behind a stable TCP load balancer that passes
+TLS and HTTP upgrades through. Give each frontend its own data directory
+and an API address reachable from the others. Use the same etcd endpoints
+and dedicated prefix, the same load balancer IPv4 address and port, and
+matching cluster settings and authentication configuration. For example,
+on the first frontend add these flags to the etcd command above:
+
+```text
+--no-node --listen=0.0.0.0:6443 --in-cluster-port=0
+--advertise-address=api1.example:6443 --etcd-api-endpoint=192.0.2.40:6443
+```
+
+Run node agents separately and join them through the load balancer. The
+writer owns their live connections and publishes the load balancer as the
+`default/kubernetes` Service's endpoint. For built-in cluster DNS, configure
+a routable `--cluster-dns` listener on each frontend or forward TCP and UDP
+port 53 through the load balancer when binding DNS to a wildcard address. Point
+client kubeconfigs at the load balancer and use
+`tls-server-name: kubernetes.default.svc`. Probe `/readyz` and use
+`--authorization-mode=RBAC` with the same authentication settings on each
+frontend. Keep at least one compatible writer and standby during upgrades.
+A standby using a different internal readiness protocol from its writer
+reports unready until both run the same protocol.
+
+The first frontend persists the serving certificate and CA, service-account
+signing key, and join secret under the dedicated etcd prefix. Every frontend
+derives the same client CA from the signing key. A replacement with an empty
+data directory loads the same identity and accepts existing credentials.
+Treat etcd snapshots and prefix access as access to cluster private keys
+and Kubernetes Secrets.
+
+To convert an existing single-server etcd prefix, stop that server and
+start the first multi-server frontend using its data directory and
+identity files. Start other frontends with empty directories after the
+first initializes the prefix. Upgrade all API server binaries before
+enabling this mode. For an offline migration, stop every frontend before
+export and use the original connection flags. Import into an empty
+prefix before enabling multi-server mode. After restoring a multi-server
+snapshot to a new etcd cluster, start the frontends with fresh local
+directories and the saved prefix and cluster settings.
+
+Reads use a linearizable etcd revision on any frontend. The lease holder
+handles writes, Service and Pod CIDR allocation, and controller
+reconciliation. During election a frontend can still serve current reads
+while writes can return 503. After a crash, the successor must wait for
+the 20-second writer lease to expire if the old server cannot revoke it.
+After the lease changes, an earlier request cannot commit on the old
+writer. Read the object before retrying an indeterminate write.
+Connections such as agent sessions, exec, and port forwards reconnect
+through the load balancer. Observability history remains local to each
+frontend. A watch can resume from its resource version
+on a warm frontend that still has that history. An expired cursor,
+including one older than a freshly started frontend's snapshot, requires
+a relist. External etcd quorum is required independently of the frontend
+count. [etcd API guarantees](https://etcd.io/docs/v3.6/learning/api_guarantees/)
+
+The disposable etcd 3.6.5 multi-frontend fixture runs with
+`bench/etcd-integration-e2e.sh /path/to/litek8s --multi-server-only`.
 
 ### Offline cutover
 

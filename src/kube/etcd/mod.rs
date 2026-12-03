@@ -3,6 +3,7 @@
 //! plus watch progress establishes that current reads see committed state.
 
 pub(crate) mod migration;
+pub(crate) mod multi;
 mod wire;
 
 use std::path::Path;
@@ -142,6 +143,8 @@ struct Keys {
     receipt: Vec<u8>,
     revision_base: Vec<u8>,
     importing: Vec<u8>,
+    identity: Vec<u8>,
+    allocations: Vec<u8>,
 }
 
 impl Keys {
@@ -152,6 +155,8 @@ impl Keys {
             receipt: format!("{prefix}/v1/receipt").into_bytes(),
             revision_base: format!("{prefix}/v1/revision-base").into_bytes(),
             importing: format!("{prefix}/v1/importing").into_bytes(),
+            identity: format!("{prefix}/v1/identity").into_bytes(),
+            allocations: format!("{prefix}/v1/allocations").into_bytes(),
         }
     }
 
@@ -201,6 +206,8 @@ pub(crate) struct Backend {
     cluster_id: u64,
     revision_base: u64,
     token: Vec<u8>,
+    multi: Option<multi::Multi>,
+    allow_shared_identity: bool,
     lease: AtomicI64,
     owns_lease: AtomicBool,
     watch_ready: AtomicBool,
@@ -211,20 +218,28 @@ pub(crate) struct Backend {
     runtime: tokio::runtime::Handle,
 }
 
+enum Mode {
+    Single,
+    Multi(multi::Options),
+    Import,
+    Export,
+}
+
 impl Backend {
     pub async fn open(
         config: &ServerIntegrations,
         store: &Arc<Store>,
         dir: &Path,
+        multi: Option<multi::Options>,
     ) -> Result<Arc<Self>> {
-        Self::open_inner(config, store, dir, false).await
+        Self::open_inner(config, store, dir, multi.map_or(Mode::Single, Mode::Multi)).await
     }
 
     async fn open_inner(
         config: &ServerIntegrations,
         store: &Arc<Store>,
         dir: &Path,
-        import: bool,
+        mode: Mode,
     ) -> Result<Arc<Self>> {
         let client = Client::new(config)?;
         let prefix = config
@@ -253,6 +268,8 @@ impl Backend {
             cluster_id,
             revision_base: 0,
             token: uuid().into_bytes(),
+            multi: None,
+            allow_shared_identity: matches!(mode, Mode::Export),
             lease: AtomicI64::new(0),
             owns_lease: AtomicBool::new(false),
             watch_ready: AtomicBool::new(false),
@@ -262,7 +279,9 @@ impl Backend {
             write_lock: tokio::sync::Mutex::new(()),
             runtime: tokio::runtime::Handle::current(),
         };
-        backend.acquire().await?;
+        if !matches!(mode, Mode::Multi(_)) {
+            backend.acquire().await?;
+        }
         let result = async {
             // An offline importer can set the revision base and finish
             // between the initial connection and writer acquisition.
@@ -273,12 +292,16 @@ impl Backend {
                     .parse::<u64>()
                     .context("invalid etcd revision base")?;
             }
-            if !import {
+            if !matches!(mode, Mode::Import) {
                 let importing = backend.client.range(point(&backend.keys.importing)).await?;
                 backend.revision(importing.header)?;
                 ensure!(importing.kvs.is_empty(), "etcd import is incomplete; finish the offline import before starting the API server");
             }
             backend.snapshot().await?;
+            if let Mode::Multi(options) = mode {
+                let base_revision = base.kvs.first().map_or(0, |kv| kv.mod_revision);
+                backend.multi = Some(multi::Multi::open(&backend, store, dir, options, config.enable_csi, base_revision).await?);
+            }
             let mut stream = backend.open_watch().await?;
             backend.confirm_watch(&mut stream).await?;
             std::fs::create_dir_all(dir)?;
@@ -305,12 +328,18 @@ impl Backend {
             ..backend
         });
         store.set_replicator(backend.clone());
-        tokio::spawn(maintain_lease(Arc::downgrade(&backend)));
+        if backend.multi.is_none() {
+            tokio::spawn(maintain_lease(Arc::downgrade(&backend)));
+        }
         tokio::spawn(watch(Arc::downgrade(&backend), stream));
         Ok(backend)
     }
 
-    async fn acquire(&self) -> Result<()> {
+    pub(crate) fn start_election(self: &Arc<Self>) {
+        tokio::spawn(multi::elect(Arc::downgrade(self)));
+    }
+
+    async fn grant(&self) -> Result<i64> {
         let grant: wire::LeaseGrantResponse = self
             .client
             .rpc(
@@ -323,26 +352,55 @@ impl Backend {
             grant.id != 0 && grant.ttl > 0 && grant.error.is_empty(),
             "etcd refused the writer lease"
         );
+        Ok(grant.id)
+    }
+
+    async fn acquire(&self) -> Result<()> {
+        let mut compare = vec![version(&self.keys.writer, 0)];
+        if !self.allow_shared_identity {
+            compare.push(version(&self.keys.identity, 0));
+        }
+        let id = self.grant().await?;
         let result = self
             .client
             .txn(
-                vec![version(&self.keys.writer, 0)],
-                vec![put(&self.keys.writer, self.token.clone(), grant.id)],
+                compare,
+                vec![put(&self.keys.writer, self.token.clone(), id)],
             )
-            .await?;
+            .await;
+        let result = match result {
+            Ok(result) if result.succeeded => result,
+            other => {
+                self.revoke_lease(id).await;
+                self.revision(other?.header)?;
+                if !self.allow_shared_identity {
+                    let identity = self.client.range(point(&self.keys.identity)).await?;
+                    self.revision(identity.header)?;
+                    ensure!(
+                        identity.kvs.is_empty(),
+                        "this etcd prefix uses multi-server mode; set --etcd-api-endpoint"
+                    );
+                }
+                bail!("another litek8s API server owns the etcd prefix writer lease");
+            }
+        };
         self.revision(result.header)?;
-        ensure!(
-            result.succeeded,
-            "another litek8s API server owns the etcd prefix writer lease"
-        );
-        self.lease.store(grant.id, Ordering::Release);
+        self.lease.store(id, Ordering::Release);
         self.owns_lease.store(true, Ordering::Release);
         Ok(())
     }
 
     pub(crate) async fn revoke(&self) {
+        if let Some(multi) = &self.multi {
+            multi.stop(self).await;
+            return;
+        }
         self.owns_lease.store(false, Ordering::Release);
-        let id = self.lease.swap(0, Ordering::AcqRel);
+        self.revoke_lease(self.lease.swap(0, Ordering::AcqRel))
+            .await;
+    }
+
+    async fn revoke_lease(&self, id: i64) {
         if id != 0 {
             let _: Result<wire::Empty> = self
                 .client
@@ -352,7 +410,12 @@ impl Backend {
     }
 
     pub fn ready(&self) -> bool {
-        self.owns_lease.load(Ordering::Acquire) && self.watch_ready.load(Ordering::Acquire)
+        (self.multi.is_some() || self.owns_lease.load(Ordering::Acquire))
+            && self.watch_ready.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn multi(&self) -> Option<&multi::Multi> {
+        self.multi.as_ref()
     }
 
     fn revision(&self, h: Option<wire::Header>) -> Result<i64> {
@@ -377,17 +440,32 @@ impl Backend {
             .try_into()?)
     }
 
-    pub async fn barrier(&self, minimum: Option<u64>) -> Result<()> {
+    pub async fn barrier(&self, minimum: Option<u64>) -> Result<Option<multi::Writer>> {
         ensure!(
             self.ready(),
             "external etcd is unavailable or its read view is catching up"
         );
         let result = self.client.range(point(&self.keys.writer)).await?;
         let rv = self.kubernetes_rv(self.revision(result.header)?)?;
-        ensure!(
-            result.kvs.first().is_some_and(|kv| kv.value == self.token),
-            "this API server has lost its etcd writer lease"
-        );
+        let writer = if self.multi.is_some() {
+            result
+                .kvs
+                .into_iter()
+                .next()
+                .map(multi::Writer::decode)
+                .transpose()?
+        } else {
+            ensure!(
+                result.kvs.first().is_some_and(|kv| kv.value == self.token),
+                "this API server has lost its etcd writer lease"
+            );
+            None
+        };
+        self.wait_view(rv, minimum).await?;
+        Ok(writer)
+    }
+
+    async fn wait_view(&self, rv: u64, minimum: Option<u64>) -> Result<()> {
         let store = self.store.upgrade().context("etcd read view is closed")?;
         let target = rv.max(minimum.unwrap_or(0));
         if store.current_rv() < target {
@@ -524,6 +602,14 @@ impl Backend {
     }
 
     pub(crate) async fn write(&self, mutation: Mutation) -> Result<Value, StoreError> {
+        self.write_in_term(mutation, multi::current_term()).await
+    }
+
+    async fn write_in_term(
+        &self,
+        mutation: Mutation,
+        term: Option<i64>,
+    ) -> Result<Value, StoreError> {
         let unavailable = |e: anyhow::Error| StoreError::Unavailable(e.to_string());
         let _permit = tokio::time::timeout(DEADLINE, self.write_lock.lock())
             .await
@@ -533,12 +619,22 @@ impl Backend {
                 "external etcd is unavailable or its read view is catching up".into(),
             ));
         }
+        let mut compare = if let Some(multi) = &self.multi {
+            let term = term
+                .filter(|term| multi.term() == Some(*term))
+                .ok_or(StoreError::Fenced)?;
+            vec![
+                modification(&self.keys.writer, term),
+                value(&self.keys.writer, multi.record.clone()),
+            ]
+        } else {
+            vec![value(&self.keys.writer, self.token.clone())]
+        };
         let store = self
             .store
             .upgrade()
             .ok_or_else(|| StoreError::Unavailable("etcd read view is closed".into()))?;
         let key = self.keys.object(&mutation.key);
-        let fence = value(&self.keys.writer, self.token.clone());
         let before = store.current_rv();
         let current = store.get(&mutation.key);
         let (precondition, op, mut object) = match mutation.kind {
@@ -556,8 +652,8 @@ impl Backend {
                 )
             }
             MutationKind::Update | MutationKind::Delete => {
-                let old = current.ok_or(StoreError::NotFound)?;
-                let rv = super::store::resource_version(&old).ok_or(StoreError::Conflict)?;
+                let old = current.as_ref().ok_or(StoreError::NotFound)?;
+                let rv = super::store::resource_version(old).ok_or(StoreError::Conflict)?;
                 if mutation.expected_rv.is_some_and(|expected| rv != expected) {
                     return Err(StoreError::Conflict);
                 }
@@ -575,22 +671,82 @@ impl Backend {
                     let op = wire::Op {
                         request: Some(wire::op::Request::Delete(wire::Delete { key: key.clone() })),
                     };
-                    (precondition, op, old)
+                    (precondition, op, old.clone())
                 }
             }
         };
         let nonce = uuid().into_bytes();
         let mut ops = vec![op];
+        let mut claims = Vec::new();
+        let service = mutation.key.group.is_empty() && mutation.key.resource == "services";
+        if service && mutation.kind != MutationKind::Delete
+            && let Some(error) =
+                super::store::introduced_service_port_conflict(&object, current.as_ref())
+        {
+            return Err(error);
+        }
+        if mutation.kind != MutationKind::Delete
+            && (service || (self.multi.is_some() && allocation_resource(&mutation.key)))
+        {
+            claims = current_allocations(&object, &mutation.key);
+            if let Some(old) = &current {
+                let existing = current_allocations(old, &mutation.key);
+                let changed_ports = if service {
+                    super::store::changed_service_port_numbers(&object, Some(old))
+                } else {
+                    Default::default()
+                };
+                // Keep a numeric claim in the transaction when an update
+                // introduces a new protocol or moves it to a health check.
+                claims.retain(|claim| {
+                    !existing.contains(claim) || claim.strip_prefix("port:")
+                        .and_then(|port| port.parse().ok())
+                        .is_some_and(|port| changed_ports.contains(&port))
+                });
+            }
+        }
+        if !claims.is_empty() {
+            // Serialize allocation commits even if a previous request lost
+            // its response and its transaction is still in flight.
+            let result = self
+                .client
+                .range(point(&self.keys.allocations))
+                .await
+                .map_err(unavailable)?;
+            let rv = self
+                .kubernetes_rv(self.revision(result.header).map_err(unavailable)?)
+                .map_err(unavailable)?;
+            self.wait_view(rv, None).await.map_err(unavailable)?;
+            check_allocations(&store, &mutation.key, &object, &claims, current.as_ref())?;
+            compare.push(modification(
+                &self.keys.allocations,
+                result.kvs.first().map_or(0, |kv| kv.mod_revision),
+            ));
+            ops.push(put(&self.keys.allocations, Vec::new(), 0));
+        }
+        compare.push(precondition);
         // A delete-only transaction can free space during a NOSPACE alarm.
         if mutation.kind != MutationKind::Delete {
             ops.push(put(&self.keys.receipt, nonce.clone(), 0));
         }
-        let committed = match self.client.txn(vec![fence, precondition], ops).await {
+        let committed = match self.client.txn(compare, ops).await {
             Ok(result) => {
                 let revision = self.revision(result.header).map_err(unavailable)?;
                 if !result.succeeded {
-                    self.barrier(None).await.map_err(unavailable)?;
-                    return Err(if mutation.kind == MutationKind::Create {
+                    let through = self.kubernetes_rv(revision).map_err(unavailable)?;
+                    self.wait_view(through, None).await.map_err(unavailable)?;
+                    let writer = self.barrier(None).await.map_err(unavailable)?;
+                    if self.multi.is_some() && writer.map(|writer| writer.term) != term {
+                        return Err(StoreError::Fenced);
+                    }
+                    if let Err(error @ StoreError::ServicePortInUse(_, _)) =
+                        check_allocations(&store, &mutation.key, &object, &claims, current.as_ref())
+                    {
+                        return Err(error);
+                    }
+                    let exists = mutation.kind == MutationKind::Create
+                        && (claims.is_empty() || store.get(&mutation.key).is_some());
+                    return Err(if exists {
                         StoreError::AlreadyExists
                     } else {
                         StoreError::Conflict
@@ -604,6 +760,11 @@ impl Backend {
                     .is_some_and(|status| matches!(status.code, 3 | 7 | 9 | 16)) =>
             {
                 return Err(unavailable(error));
+            }
+            Err(_) if mutation.kind == MutationKind::Delete && self.multi.is_some() => {
+                // The successor might delete the same object. Its watch
+                // event cannot confirm that this writer's delete committed.
+                return Err(indeterminate());
             }
             Err(_) if mutation.kind == MutationKind::Delete => {
                 let response = self
@@ -667,9 +828,10 @@ impl Replicator for Backend {
             .me
             .upgrade()
             .ok_or_else(|| StoreError::Unavailable("etcd is shutting down".into()))?;
+        let term = multi::current_term();
         let task = self
             .runtime
-            .spawn(async move { backend.write(mutation).await });
+            .spawn(async move { backend.write_in_term(mutation, term).await });
         let result = if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::block_in_place(|| self.runtime.block_on(task))
         } else {
@@ -896,6 +1058,7 @@ fn version(key: &[u8], version: i64) -> wire::Compare {
         target: 0,
         key: key.to_vec(),
         value: Some(wire::compare::Value::Version(version)),
+        ..Default::default()
     }
 }
 
@@ -904,6 +1067,7 @@ fn modification(key: &[u8], revision: i64) -> wire::Compare {
         target: 2,
         key: key.to_vec(),
         value: Some(wire::compare::Value::Modification(revision)),
+        ..Default::default()
     }
 }
 
@@ -912,6 +1076,7 @@ fn value(key: &[u8], bytes: Vec<u8>) -> wire::Compare {
         target: 3,
         key: key.to_vec(),
         value: Some(wire::compare::Value::Bytes(bytes)),
+        ..Default::default()
     }
 }
 
@@ -919,8 +1084,198 @@ fn uuid() -> String {
     super::server::random_uid()
 }
 
+fn allocation_resource(key: &ObjectKey) -> bool {
+    key.group.is_empty() && matches!(key.resource.as_str(), "services" | "nodes")
+}
+
+fn current_allocations(object: &Value, key: &ObjectKey) -> Vec<String> {
+    if key.resource == "nodes" {
+        return object
+            .pointer("/spec/podCIDR")
+            .and_then(Value::as_str)
+            .filter(|cidr| !cidr.is_empty())
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+    }
+    let ips = object
+        .pointer("/spec/clusterIP")
+        .and_then(Value::as_str)
+        .filter(|ip| !ip.is_empty() && *ip != "None")
+        .map(str::to_owned);
+    let mut claims: Vec<String> = ips.into_iter().collect();
+    if key.resource == "services" {
+        let mut ports: Vec<String> = super::store::service_port_uses(object)
+            .into_iter()
+            .map(|use_| super::store::service_port_claim(use_.port))
+            .collect();
+        ports.sort();
+        ports.dedup();
+        claims.extend(ports);
+    }
+    claims
+}
+
+fn check_allocations(
+    store: &Store,
+    key: &ObjectKey,
+    object: &Value,
+    requested: &[String],
+    previous: Option<&Value>,
+) -> Result<(), StoreError> {
+    if key.group.is_empty()
+        && key.resource == "services"
+        && let Some(error) = super::store::introduced_service_port_conflict(object, previous)
+    {
+        return Err(error);
+    }
+    for existing in store.list("", &key.resource, None).0 {
+        let name = existing.pointer("/metadata/name").and_then(Value::as_str);
+        let ns = existing
+            .pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if name == Some(&key.name) && ns == key.namespace {
+            continue;
+        }
+        let held = current_allocations(&existing, key);
+        let Some(claim) = requested
+            .iter()
+            .find(|claim| held.iter().any(|have| have == *claim))
+        else {
+            continue;
+        };
+        return Err(service_port_conflict(key, object, claim).unwrap_or(StoreError::Conflict));
+    }
+    Ok(())
+}
+
+fn service_port_conflict(key: &ObjectKey, object: &Value, claim: &str) -> Option<StoreError> {
+    if !key.group.is_empty() || key.resource != "services" {
+        return None;
+    }
+    let port = claim.strip_prefix("port:")?.parse().ok()?;
+    let use_ = super::store::service_port_uses(object)
+        .into_iter()
+        .find(|use_| use_.port == port)?;
+    Some(StoreError::ServicePortInUse(port, use_.index))
+}
+
 fn indeterminate() -> StoreError {
     StoreError::Unavailable(
         "etcd mutation outcome is indeterminate; read the object before retrying".into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn service_port_conflicts_name_the_requested_field() {
+        let store = Store::open(None).unwrap();
+        store
+            .create(ObjectKey::new("", "services", "default", "taken"), json!({
+                "metadata": {"name": "taken", "namespace": "default"},
+                "spec": {"clusterIP": "10.43.0.2", "healthCheckNodePort": 30050, "ports": [{"port": 80, "nodePort": 30080}]}
+            }))
+            .unwrap();
+        let key = ObjectKey::new("", "services", "default", "other");
+        let incoming = json!({"spec": {"clusterIP": "10.43.0.9", "ports": [{"port": 80, "nodePort": 30050}], "healthCheckNodePort": 30081}});
+        let error = check_allocations(
+            &store,
+            &key,
+            &incoming,
+            &current_allocations(&incoming, &key),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error, StoreError::ServicePortInUse(30050, Some(0)));
+        let health = json!({"spec": {"clusterIP": "10.43.0.10", "ports": [{"port": 81, "nodePort": 30082}], "healthCheckNodePort": 30080}});
+        let error = check_allocations(
+            &store,
+            &key,
+            &health,
+            &current_allocations(&health, &key),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error, StoreError::ServicePortInUse(30080, None));
+        let address =
+            json!({"spec": {"clusterIP": "10.43.0.2", "ports": [{"port": 82, "nodePort": 30083}]}});
+        let error = check_allocations(
+            &store,
+            &key,
+            &address,
+            &current_allocations(&address, &key),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error, StoreError::Conflict);
+        let udp = json!({"spec": {"clusterIP": "10.43.0.11", "ports": [{"port": 83, "protocol": "UDP", "nodePort": 30080}]}});
+        let error = check_allocations(&store, &key, &udp, &current_allocations(&udp, &key), None)
+            .unwrap_err();
+        assert_eq!(error, StoreError::ServicePortInUse(30080, Some(0)));
+        let matched = json!({"spec": {"clusterIP": "10.43.0.12", "ports": [{"port": 84, "nodePort": 30090}], "healthCheckNodePort": 30090}});
+        let error = check_allocations(
+            &store,
+            &key,
+            &matched,
+            &current_allocations(&matched, &key),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error, StoreError::ServicePortInUse(30090, None));
+        let shared = json!({"spec": {"clusterIP": "10.43.0.13", "ports": [
+            {"port": 53, "protocol": "TCP", "nodePort": 30110},
+            {"port": 53, "protocol": "UDP", "nodePort": 30110}
+        ]}});
+        assert!(
+            check_allocations(
+                &store,
+                &key,
+                &shared,
+                &current_allocations(&shared, &key),
+                None
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            current_allocations(&shared, &key)
+                .into_iter()
+                .filter(|claim| claim.starts_with("port:"))
+                .collect::<Vec<_>>(),
+            vec!["port:30110".to_string()]
+        );
+        let legacy_key = ObjectKey::new("", "services", "default", "legacy");
+        let legacy = json!({
+            "metadata": {"name": "legacy", "namespace": "default"},
+            "spec": {"clusterIP": "10.43.0.14", "ports": [{"port": 85, "nodePort": 30060}], "healthCheckNodePort": 30060}
+        });
+        store
+            .apply(
+                &Mutation::new(
+                    MutationKind::Create,
+                    legacy_key.clone(),
+                    Some(legacy.clone()),
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut status = legacy.clone();
+        status["status"] = json!({"loadBalancer": {}});
+        assert!(check_allocations(&store, &legacy_key, &status, &[], Some(&legacy)).is_ok());
+        let moved = json!({"spec": {"clusterIP": "10.43.0.14", "ports": [{"port": 85, "nodePort": 30080}], "healthCheckNodePort": 30061}});
+        let error = check_allocations(
+            &store,
+            &legacy_key,
+            &moved,
+            &current_allocations(&moved, &legacy_key),
+            Some(&legacy),
+        )
+        .unwrap_err();
+        assert_eq!(error, StoreError::ServicePortInUse(30080, Some(0)));
+    }
 }

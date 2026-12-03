@@ -96,6 +96,21 @@ impl ServerTls {
                 fresh
             }
         };
+        Self::from_stored(stored, data_dir, client_ca_seed)
+    }
+
+    pub(super) fn generate_identity() -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&generate()?)?)
+    }
+
+    pub(super) fn from_identity(identity: &[u8], client_ca_seed: [u8; 32]) -> Result<Self> {
+        let stored: Stored = serde_json::from_slice(identity)?;
+        let cert = base64::engine::general_purpose::STANDARD.decode(&stored.cert_der)?;
+        anyhow::ensure!(has_authority_key_identifier(&cert), "the existing serving certificate needs upgrading before enabling multi-server etcd");
+        Self::from_stored(stored, None, client_ca_seed)
+    }
+
+    fn from_stored(stored: Stored, data_dir: Option<&Path>, client_ca_seed: [u8; 32]) -> Result<Self> {
         let b64 = base64::engine::general_purpose::STANDARD;
         let cert = CertificateDer::from(b64.decode(&stored.cert_der)?);
         let ca = CertificateDer::from(b64.decode(&stored.ca_der)?);

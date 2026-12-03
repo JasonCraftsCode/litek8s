@@ -55,6 +55,7 @@ pub struct Conn {
     pub has_client_cert: bool,
     /// A presented certificate whose UID attribute is not a single non-empty string.
     pub cert_error: Option<String>,
+    pub encrypted: bool,
 }
 
 impl Conn {
@@ -87,7 +88,7 @@ impl Conn {
             },
             None => (None, None),
         };
-        Self { cert_user, has_client_cert: leaf.is_some(), cert_error }
+        Self { cert_user, has_client_cert: leaf.is_some(), cert_error, encrypted: true }
     }
 }
 
@@ -130,7 +131,7 @@ pub(crate) fn is_agent_rpc(method: &Method, path: &str) -> bool {
     )
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -142,9 +143,11 @@ fn unauthorized() -> ApiError {
 /// `Err` with invalid ones.
 pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) -> Result<Option<UserInfo>, String> {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    if let Some(cluster) = state.ha() {
-        let presented = header(FORWARDED_AUTH_HEADER);
-        if !presented.is_empty() && constant_time_eq(presented.as_bytes(), cluster.peers.secret().as_bytes()) {
+    let presented = header(FORWARDED_AUTH_HEADER);
+    if !presented.is_empty() {
+        let trusted = state.ha().is_some_and(|cluster| constant_time_eq(presented.as_bytes(), cluster.peers.secret().as_bytes()))
+            || state.trusts_etcd_peer(presented, conn);
+        if trusted {
             let user = base64::engine::general_purpose::STANDARD
                 .decode(header(FORWARDED_USER_HEADER))
                 .ok()
@@ -573,7 +576,7 @@ mod tests {
             authentication_attempt(
                 &HeaderMap::new(),
                 &HashMap::new(),
-                &Conn { cert_user: None, has_client_cert: true, cert_error: None },
+                &Conn { cert_user: None, has_client_cert: true, cert_error: None, encrypted: true },
             ),
             "Authentication failed, attempted: x509"
         );
@@ -624,6 +627,7 @@ mod tests {
         let broken = Conn {
             cert_user: None,
             has_client_cert: true,
+            encrypted: true,
             cert_error: Some("UID cannot be an empty string".into()),
         };
         let bearer = |value: &str| {
@@ -642,6 +646,7 @@ mod tests {
         let certificate = Conn {
             cert_user: Some(UserInfo { username: "jane".into(), ..Default::default() }.authenticated()),
             has_client_cert: true,
+            encrypted: true,
             cert_error: None,
         };
         let user = authenticate(&state, &bearer("Bearer static-1"), &certificate).await.unwrap().unwrap();

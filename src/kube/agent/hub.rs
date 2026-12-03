@@ -183,9 +183,20 @@ impl AgentHub {
         IO: AsyncRead + AsyncWrite + Send + 'static,
     {
         let hub = api.hub.clone();
+        let term = api.etcd_multi().zip(crate::kube::etcd::multi::current_term());
+        let lost_writer = || async {
+            match term {
+                Some((multi, term)) => multi.lost(term).await,
+                None => std::future::pending().await,
+            }
+        };
         let (reader, writer) = tokio::io::split(io);
         let mut reader = BufReader::new(reader);
-        let node = match tokio::time::timeout(AGENT_SILENCE, read_frame(&mut reader)).await {
+        let hello = tokio::select! {
+            hello = tokio::time::timeout(AGENT_SILENCE, read_frame(&mut reader)) => hello,
+            _ = lost_writer() => bail!("etcd writer changed before the agent connected"),
+        };
+        let node = match hello {
             Ok(Ok(Some(Frame::Control(Message::Hello { node, features })))) => (node, features),
             _ => bail!("agent did not say hello"),
         };
@@ -274,7 +285,7 @@ impl AgentHub {
         let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
         // This connection's metric series ids → the store's.
         let mut metric_ids: HashMap<u32, Option<u32>> = HashMap::new();
-        let result = async {
+        let messages = async {
             loop {
                 let frame = match tokio::time::timeout(AGENT_SILENCE, read_frame(&mut reader)).await {
                     Ok(frame) => frame?,
@@ -323,8 +334,11 @@ impl AgentHub {
                 }
             }
             Ok::<_, anyhow::Error>(())
-        }
-        .await;
+        };
+        let result = tokio::select! {
+            result = messages => result,
+            _ = lost_writer() => Ok(()),
+        };
 
         feed_task.abort();
         writer_task.abort();
