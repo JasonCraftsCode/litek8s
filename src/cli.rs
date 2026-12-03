@@ -794,7 +794,7 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
                 node_ip,
                 advertise_address,
                 crun: crun(runtime),
-                wireguard: !no_wireguard && node_integrations.pod_network == PodNetworkMode::Builtin,
+                wireguard: !no_wireguard && integrations.pod_routes_owner.is_bundled() && node_integrations.pod_network == PodNetworkMode::Builtin,
                 node_runtime: (!no_node).then_some((runtime, node_integrations)),
                 join: None,
             }
@@ -1075,7 +1075,7 @@ pub async fn run() -> Result<()> {
             // Without a saved join the node cannot set up its pod network:
             // wait for the server.
             let joined = loop {
-                match client.join_with_network(&node_integrations, node_ip_v6.is_some()).await {
+                match client.join_with_network(&node_integrations, node_ip, node_ip_v6).await {
                     Ok(j) => break j,
                     Err(e) if format!("{e:#}").contains("refused (") => return Err(e),
                     Err(e) => {
@@ -1092,7 +1092,9 @@ pub async fn run() -> Result<()> {
                 cluster_cidr_v6: joined.cluster_cidr_v6,
                 service_cidr_v6: joined.service_cidr_v6,
                 node_ip_v6,
+                pod_routes_owner: joined.pod_routes_owner,
                 node_ip: node_ip.map(|ip| ip.to_string()).unwrap_or_else(crate::kube::agent::local_ip),
+                provided_node_ip: node_ip,
                 wireguard_port: (!no_wireguard && node_integrations.pod_network == crate::kube::agent::PodNetworkMode::Builtin).then_some(wireguard_port),
                 external_ip: node_external_ip.map(|ip| ip.to_string()),
                 loadbalancer_ports: !disable_loadbalancer_ports,

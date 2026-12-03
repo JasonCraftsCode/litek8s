@@ -290,8 +290,9 @@ fn check_node_password(api: &ApiState, node: &str, password: &str) -> Result<(),
 }
 
 /// Allocate both node blocks together, preserving the original primary CIDR.
-pub(crate) fn allocate_pod_cidr(api: &ApiState, node: &str, requested: Option<&str>) -> Result<String, ApiError> {
-    allocate_pod_cidrs(api, node, requested, None).map(|mut cidrs| cidrs.remove(0))
+pub(crate) fn allocate_pod_cidr(api: &ApiState, node: &str, requested: Option<&str>, provided_node_ip: Option<std::net::IpAddr>) -> Result<String, ApiError> {
+    let annotation = provided_node_ip_annotation(provided_node_ip, None);
+    allocate_pod_cidrs(api, node, requested, None, annotation.as_deref()).map(|mut cidrs| cidrs.remove(0))
 }
 
 pub(crate) fn allocate_pod_cidrs(
@@ -299,10 +300,12 @@ pub(crate) fn allocate_pod_cidrs(
     node: &str,
     requested: Option<&str>,
     requested_v6: Option<&str>,
+    provided_node_ip: Option<&str>,
 ) -> Result<Vec<String>, ApiError> {
     let _guard = api.join_lock().lock().unwrap();
     let net = api.cluster_network();
     let existing = api.get_object("", "nodes", "", node);
+    let external_cloud = api.integrations().cloud_provider == crate::integrations::CloudProvider::External;
     let (nodes, _) = api.store().list("", "nodes", None);
     let cidrs_of = |n: &Value| -> Vec<Cidr> {
         n.pointer("/spec/podCIDRs").and_then(Value::as_array).into_iter().flatten()
@@ -338,9 +341,14 @@ pub(crate) fn allocate_pod_cidrs(
     let pod_cidrs = json!(cidrs);
     match existing {
         Some(mut obj) => {
-            if obj["spec"]["podCIDRs"] != pod_cidrs || obj["spec"]["podCIDR"] != cidrs[0] {
+            let cidrs_changed = obj["spec"]["podCIDRs"] != pod_cidrs || obj["spec"]["podCIDR"] != cidrs[0];
+            if cidrs_changed {
                 obj["spec"]["podCIDR"] = json!(cidrs[0]);
                 obj["spec"]["podCIDRs"] = pod_cidrs;
+            }
+            let provided_changed = external_cloud && cloud_uninitialized(&obj)
+                && advertise_provided_node_ip(&mut obj, provided_node_ip);
+            if cidrs_changed || provided_changed {
                 api.update_object("", "nodes", obj)?;
             }
         }
@@ -351,10 +359,66 @@ pub(crate) fn allocate_pod_cidrs(
                 "metadata": {"name": node, "labels": {"kubernetes.io/hostname": node}},
                 "spec": {"podCIDR": cidrs[0], "podCIDRs": pod_cidrs},
             });
-            api.create_object("", "nodes", None, obj)?;
+            create_agent_node(api, obj, provided_node_ip)?;
         }
     }
     Ok(cidrs)
+}
+
+const CLOUD_UNINITIALIZED: &str = "node.cloudprovider.kubernetes.io/uninitialized";
+pub(crate) const PROVIDED_NODE_IP: &str = "alpha.kubernetes.io/provided-node-ip";
+
+pub(crate) fn cloud_uninitialized(node: &Value) -> bool {
+    node["spec"]["taints"].as_array().is_some_and(|taints| {
+        taints.iter().any(|taint| taint["key"] == CLOUD_UNINITIALIZED && taint["effect"] == "NoSchedule")
+    })
+}
+
+/// Kubernetes v1.33's CCM accepts one explicit address or a comma-separated
+/// pair of concrete addresses in different families, primary address first.
+pub(crate) fn provided_node_ip_annotation(primary: Option<std::net::IpAddr>, ipv6: Option<std::net::Ipv6Addr>) -> Option<String> {
+    let primary = primary.map(|ip| ip.to_canonical()).filter(|ip| !ip.is_unspecified());
+    let ipv6 = ipv6.filter(|ip| !ip.is_unspecified() && ip.to_ipv4_mapped().is_none());
+    match (primary, ipv6) {
+        (Some(std::net::IpAddr::V4(ipv4)), Some(ipv6)) => Some(format!("{ipv4},{ipv6}")),
+        (Some(ip), _) => Some(ip.to_string()),
+        (None, ipv6) => ipv6.map(|ip| ip.to_string()),
+    }
+}
+
+/// Check a hint from Hello before letting it through to a newly registered Node.
+pub(crate) fn valid_provided_node_ip_annotation(annotation: &str) -> bool {
+    let parse = |ip: &str| ip.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical()).filter(|ip| !ip.is_unspecified());
+    if let Some((first, second)) = annotation.split_once(',') {
+        parse(first).zip(parse(second)).is_some_and(|(first, second)| first.is_ipv4() != second.is_ipv4())
+    } else {
+        parse(annotation).is_some()
+    }
+}
+
+pub(crate) fn advertise_provided_node_ip(node: &mut Value, address: Option<&str>) -> bool {
+    let Some(address) = address else { return false };
+    if node["metadata"]["annotations"][PROVIDED_NODE_IP] == address {
+        return false;
+    }
+    node["metadata"]["annotations"][PROVIDED_NODE_IP] = json!(address);
+    true
+}
+
+/// Apply external cloud bootstrap metadata on first registration.
+pub(crate) fn create_agent_node(api: &ApiState, mut node: Value, ip: Option<&str>) -> Result<Value, ApiError> {
+    if api.integrations().cloud_provider == crate::integrations::CloudProvider::External {
+        if !cloud_uninitialized(&node) {
+            if !node["spec"]["taints"].is_array() {
+                node["spec"]["taints"] = json!([]);
+            }
+            node["spec"]["taints"].as_array_mut().unwrap().push(json!({
+                "key": CLOUD_UNINITIALIZED, "value": "true", "effect": "NoSchedule",
+            }));
+        }
+        advertise_provided_node_ip(&mut node, ip);
+    }
+    api.create_object("", "nodes", None, node)
 }
 
 /// Label the API server's own node as the control plane (as k3s does), so
@@ -402,6 +466,8 @@ pub struct JoinResponse {
     pub network_profile: Option<String>,
     #[serde(default, skip_serializing_if = "super::agent::ServiceDataplane::is_builtin")]
     pub service_dataplane: super::agent::ServiceDataplane,
+    #[serde(default, skip_serializing_if = "crate::integrations::PodRoutesOwner::is_bundled")]
+    pub pod_routes_owner: crate::integrations::PodRoutesOwner,
 }
 
 /// Header of the agent connection's answer listing the API servers.
@@ -426,6 +492,10 @@ struct JoinRequest {
     network_profile: Option<String>,
     #[serde(default)]
     service_dataplane: super::agent::ServiceDataplane,
+    #[serde(rename = "providedNodeIP", default)]
+    provided_node_ip: Option<std::net::IpAddr>,
+    #[serde(rename = "providedNodeIPv6", default)]
+    provided_node_ip_v6: Option<std::net::Ipv6Addr>,
 }
 
 /// `POST /apis/agent.litek8s.dev/v1/join`.
@@ -445,7 +515,8 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     if request.service_dataplane != service_dataplane {
         return Err(ApiError::bad_request(format!("agent Service dataplane {} does not match cluster dataplane {}", request.service_dataplane.name(), service_dataplane.name())));
     }
-    let cidrs = allocate_pod_cidrs(api, &request.node, request.pod_cidr.as_deref(), request.pod_cidr_v6.as_deref())?;
+    let provided_node_ip = provided_node_ip_annotation(request.provided_node_ip, request.provided_node_ip_v6);
+    let cidrs = allocate_pod_cidrs(api, &request.node, request.pod_cidr.as_deref(), request.pod_cidr_v6.as_deref(), provided_node_ip.as_deref())?;
     eprintln!("apiserver: node {} joined (Pod CIDRs {})", request.node, cidrs.join(", "));
     let response = JoinResponse {
         pod_cidr: cidrs[0].clone(),
@@ -457,6 +528,7 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
         servers: server_list(api),
         network_profile: (network_profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(network_profile),
         service_dataplane,
+        pod_routes_owner: api.integrations().pod_routes_owner,
     };
     Ok(serde_json::to_value(response).unwrap_or_default())
 }
@@ -743,10 +815,11 @@ impl Client {
     /// result of an earlier join when the server is unreachable, so a node
     /// restarts without its control plane.
     pub async fn join(&mut self) -> Result<JoinResponse> {
-        self.join_with_network(&super::agent::NodeIntegrationOptions::default(), false).await
+        self.join_with_network(&super::agent::NodeIntegrationOptions::default(), None, None).await
     }
 
-    pub async fn join_with_network(&mut self, options: &super::agent::NodeIntegrationOptions, dual_stack: bool) -> Result<JoinResponse> {
+    pub async fn join_with_network(&mut self, options: &super::agent::NodeIntegrationOptions, provided_node_ip: Option<std::net::IpAddr>, provided_node_ip_v6: Option<std::net::Ipv6Addr>) -> Result<JoinResponse> {
+        let dual_stack = provided_node_ip_v6.is_some();
         let saved_path = self.dir.join("join.json");
         let saved: Option<JoinResponse> = std::fs::read(&saved_path).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let profile = options.network_profile();
@@ -756,6 +829,8 @@ impl Client {
             let body = json!({"node": self.node, "podCidr": saved.as_ref().map(|s| s.pod_cidr.clone()),
                 "podCidrV6": saved.as_ref().and_then(|s| s.pod_cidr_v6.as_deref()),
                 "dualStack": dual_stack,
+                "providedNodeIP": provided_node_ip,
+                "providedNodeIPv6": provided_node_ip_v6,
                 "networkProfile": (profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(profile.as_str()),
                 "serviceDataplane": options.service_dataplane});
             let headers = self.credentials();
@@ -926,27 +1001,27 @@ mod tests {
     #[test]
     fn allocates_distinct_node_cidrs_and_keeps_them() {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
-        let a = allocate_pod_cidr(&api, "a", None).unwrap();
-        let b = allocate_pod_cidr(&api, "b", Some("10.42.7.0/24")).unwrap();
-        let c = allocate_pod_cidr(&api, "c", Some("10.42.7.0/24")).unwrap();
-        let outside = allocate_pod_cidr(&api, "d", Some("192.168.0.0/24")).unwrap();
+        let a = allocate_pod_cidr(&api, "a", None, None).unwrap();
+        let b = allocate_pod_cidr(&api, "b", Some("10.42.7.0/24"), None).unwrap();
+        let c = allocate_pod_cidr(&api, "c", Some("10.42.7.0/24"), None).unwrap();
+        let outside = allocate_pod_cidr(&api, "d", Some("192.168.0.0/24"), None).unwrap();
         assert_eq!((a.as_str(), b.as_str(), c.as_str(), outside.as_str()), ("10.42.0.0/24", "10.42.7.0/24", "10.42.1.0/24", "10.42.2.0/24"));
-        assert_eq!(allocate_pod_cidr(&api, "a", Some("10.42.9.0/24")).unwrap(), a);
+        assert_eq!(allocate_pod_cidr(&api, "a", Some("10.42.9.0/24"), None).unwrap(), a);
     }
 
     #[test]
     fn dual_stack_node_allocations_are_stable_and_commit_both_or_neither() {
         let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
         api.network.cluster_cidr_v6 = Some("fd42:42:42::/63".into());
-        let a = allocate_pod_cidrs(&api, "a", None, Some("fd42:42:42:1::/64")).unwrap();
-        let b = allocate_pod_cidrs(&api, "b", None, Some("fd42:42:42:1::/64")).unwrap();
+        let a = allocate_pod_cidrs(&api, "a", None, Some("fd42:42:42:1::/64"), None).unwrap();
+        let b = allocate_pod_cidrs(&api, "b", None, Some("fd42:42:42:1::/64"), None).unwrap();
         assert_eq!(a, ["10.42.0.0/24", "fd42:42:42:1::/64"]);
         assert_eq!(b, ["10.42.1.0/24", "fd42:42:42::/64"]);
         let node = api.get_object("", "nodes", "", "a").unwrap();
         assert_eq!(node["spec"]["podCIDRs"], json!(a));
         assert_eq!(node["spec"]["podCIDR"], a[0]);
-        assert_eq!(allocate_pod_cidrs(&api, "a", None, None).unwrap(), a);
-        assert!(allocate_pod_cidrs(&api, "c", None, None).is_err());
+        assert_eq!(allocate_pod_cidrs(&api, "a", None, None, None).unwrap(), a);
+        assert!(allocate_pod_cidrs(&api, "c", None, None, None).is_err());
         assert!(api.get_object("", "nodes", "", "c").is_none());
     }
 
@@ -956,7 +1031,7 @@ mod tests {
         let auth = format!("Bearer {}", api.join_secret());
         assert!(authorize(&api, "Bearer wrong", "n1", "0123456789abcdef0123").is_err());
         authorize(&api, &auth, "n1", "0123456789abcdef0123").unwrap();
-        allocate_pod_cidr(&api, "n1", None).unwrap();
+        allocate_pod_cidr(&api, "n1", None, None).unwrap();
         authorize(&api, &auth, "n1", "0123456789abcdef0123").unwrap();
         let taken = authorize(&api, &auth, "n1", "another-password-0000").unwrap_err();
         assert_eq!(taken.code, hyper::StatusCode::FORBIDDEN);

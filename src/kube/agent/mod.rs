@@ -1231,7 +1231,7 @@ impl<R: PodRuntime> Agent<R> {
                 self.link.send_replace(Some(link.clone()));
                 self.reconcile_mounted_expansions();
             }
-            Message::Peers { peers, relay, service_sync } => {
+            Message::Peers { peers, relay, node_port_ips, service_sync } => {
                 if service_sync && let Some(proxy) = &self.proxy {
                     proxy.begin_sync();
                     self.services.hold_for_legacy();
@@ -1239,12 +1239,12 @@ impl<R: PodRuntime> Agent<R> {
                 if self.overlay.is_some() {
                     self.overlay_updates.send_modify(|update| {
                         if let Some(proxy) = &self.proxy {
-                            proxy.replace_peers(&peers, None);
+                            proxy.replace_peers(&peers, &[], None);
                         }
                         *update = Some(Arc::new(OverlayUpdate { peers, relay, link: link.clone() }));
                     });
                 } else if let Some(proxy) = &self.proxy {
-                    proxy.replace_peers(&peers, None);
+                    proxy.replace_peers(&peers, &node_port_ips, None);
                 }
             }
             Message::NetPolicy { pods, full } => {
@@ -1466,7 +1466,7 @@ async fn marked_bundled_service_sync_replaces_pod_links_at_sync_done() {
         }
     };
     agent.handle(&link, update("old", "10.43.1.2")).await;
-    agent.handle(&link, Message::Peers { peers: Vec::new(), relay: false, service_sync: true }).await;
+    agent.handle(&link, Message::Peers { peers: Vec::new(), relay: false, node_port_ips: Vec::new(), service_sync: true }).await;
     agent.handle(&link, update("new", "10.43.1.3")).await;
     assert_eq!(agent.namespace_services("app"), [service_link("old", "10.43.1.2").service]);
     assert!(!agent.service_links_ready());
@@ -1474,7 +1474,7 @@ async fn marked_bundled_service_sync_replaces_pod_links_at_sync_done() {
     assert_eq!(agent.namespace_services("app"), [service_link("new", "10.43.1.3").service]);
     assert!(agent.service_links_ready());
 
-    agent.handle(&link, Message::Peers { peers: Vec::new(), relay: false, service_sync: true }).await;
+    agent.handle(&link, Message::Peers { peers: Vec::new(), relay: false, node_port_ips: Vec::new(), service_sync: true }).await;
     assert!(!agent.service_links_ready());
     agent.handle(&link, Message::SyncDone).await;
     assert!(agent.service_environment("app").unwrap().1.is_empty());
@@ -1497,7 +1497,7 @@ async fn legacy_welcome_discards_an_interrupted_marked_service_sync() {
     let (tx, _rx) = mpsc::channel(4);
     let current = Arc::new(Link::new(tx));
     let welcome = service_welcome(ServiceDataplane::Builtin, false, Some(LoadBalancerOwner::Bundled));
-    let marker = Message::Peers { peers: Vec::new(), relay: false, service_sync: true };
+    let marker = Message::Peers { peers: Vec::new(), relay: false, node_port_ips: Vec::new(), service_sync: true };
     let update = |name, ip| {
         let service = service_link(name, ip);
         Message::ServiceUpdate {
@@ -1898,7 +1898,7 @@ pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, network: &Nod
     let addresses: Vec<_> = node_ips.map(|ip| json!({"type": "InternalIP", "address": ip}))
         .chain([json!({"type": "Hostname", "address": node_name})]).collect();
     let pod_cidrs: Vec<_> = std::iter::once(&network.pod_cidr).chain(network.pod_cidr_v6.as_ref()).collect();
-    Ok(json!({
+    let mut node = json!({
         "apiVersion": "v1",
         "kind": "Node",
         "metadata": {
@@ -1938,7 +1938,39 @@ pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, network: &Nod
                 "architecture": arch,
             },
         },
-    }))
+    });
+    let annotation = crate::kube::join::provided_node_ip_annotation(network.provided_node_ip, network.node_ip_v6);
+    crate::kube::join::advertise_provided_node_ip(&mut node, annotation.as_deref());
+    Ok(node)
+}
+
+#[tokio::test]
+async fn node_hello_advertises_explicit_dual_stack_addresses() -> Result<()> {
+    use crate::kube::join::PROVIDED_NODE_IP;
+
+    let runtime = podcert_e2e::FakeRuntime::default();
+    let mut network = NodeNetwork {
+        pod_cidr: "10.42.1.0/24".into(),
+        pod_cidr_v6: Some("fd42:42:42:1::/64".into()),
+        cluster_cidr: "10.42.0.0/16".into(),
+        cluster_cidr_v6: Some("fd42:42:42::/56".into()),
+        service_cidr_v6: Some("fd42:43:43::/112".into()),
+        node_ip: "192.0.2.4".into(),
+        node_ip_v6: Some("2001:db8::4".parse()?),
+        pod_routes_owner: crate::integrations::PodRoutesOwner::Bundled,
+        provided_node_ip: Some("192.0.2.4".parse()?),
+        wireguard_port: None,
+        external_ip: None,
+        loadbalancer_ports: true,
+    };
+    let node = describe_node(&runtime, "worker", &network).await?;
+    assert_eq!(node["metadata"]["annotations"][PROVIDED_NODE_IP], "192.0.2.4,2001:db8::4");
+    assert_eq!(node["spec"]["podCIDRs"], json!(["10.42.1.0/24", "fd42:42:42:1::/64"]));
+
+    network.provided_node_ip = None;
+    let node = describe_node(&runtime, "worker", &network).await?;
+    assert_eq!(node["metadata"]["annotations"][PROVIDED_NODE_IP], "2001:db8::4");
+    Ok(())
 }
 
 /// The address other machines reach this one at (the source address of the
@@ -1993,8 +2025,11 @@ pub struct NodeNetwork {
     pub cluster_cidr_v6: Option<String>,
     pub service_cidr_v6: Option<String>,
     pub node_ip_v6: Option<std::net::Ipv6Addr>,
+    pub pod_routes_owner: crate::integrations::PodRoutesOwner,
     /// The node's address (`InternalIP`, the WireGuard endpoint).
     pub node_ip: String,
+    /// The primary node IP, when supplied explicitly by the operator.
+    pub provided_node_ip: Option<std::net::IpAddr>,
     /// UDP port of the WireGuard overlay; `None` runs without one.
     pub wireguard_port: Option<u16>,
     /// This node's public address (behind 1:1 NAT, e.g. a cloud VM): the
@@ -2092,7 +2127,17 @@ pub async fn node_agent_with_integrations(
     }
     // Only crun puts pods on a routed bridge the overlay can carry; Docker
     // pods stay on the node (single-node development, macOS).
-    let wireguard = network.wireguard_port.filter(|_| use_crun && options.pod_network == PodNetworkMode::Builtin);
+    let wireguard = network.wireguard_port.filter(|_| {
+        network.pod_routes_owner.is_bundled() && use_crun && options.pod_network == PodNetworkMode::Builtin
+    });
+    #[cfg(target_os = "linux")]
+    if !network.pod_routes_owner.is_bundled() {
+        anyhow::ensure!(
+            !std::path::Path::new("/sys/class/net").join(overlay::IFACE).exists(),
+            "external Pod routes require removing the existing {} interface before starting the agent",
+            overlay::IFACE
+        );
+    }
     let rt = if choice == RuntimeChoice::Cri {
         let endpoint = cri_socket_path(options.cri_endpoint.as_deref().context("CRI endpoint is required")?)?;
         let streaming = options.cri_stream_address.unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 10010)));
@@ -2170,6 +2215,7 @@ pub async fn node_agent_with_integrations(
         servers: Vec::new(),
         network_profile: (profile != DEFAULT_NETWORK_PROFILE).then_some(profile),
         service_dataplane: options.service_dataplane,
+        pod_routes_owner: network.pod_routes_owner,
     };
     let _ = std::fs::write(root_dir.join("join.json"), serde_json::to_vec(&saved)?);
     if !profile_path.exists() {
@@ -2242,7 +2288,7 @@ async fn apply_overlay_updates(
             continue;
         }
         if !retry && let Some(proxy) = &proxy {
-            proxy.replace_peers(&update.peers, update.link.host_source_session);
+            proxy.replace_peers(&update.peers, &[], update.link.host_source_session);
         }
         if let Some(report) = report {
             report.send(Frame::Control(Message::HostSourcesApplied { sources }));

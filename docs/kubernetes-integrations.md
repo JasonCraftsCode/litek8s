@@ -18,6 +18,8 @@ Each option below selects a specific external dependency or controller.
 | `--hpa-controller=disabled\|builtin` | apiserver | disabled |
 | `--scheduler=builtin\|external` | apiserver | builtin |
 | `--loadbalancer-owner=bundled\|external` | apiserver | bundled |
+| `--cloud-provider=none\|external` | apiserver | none |
+| `--pod-routes-owner=bundled\|external` | apiserver | bundled |
 | `--enable-rollout-policy` | apiserver | off |
 
 Use the service flags with `litek8s install server|agent`. In cluster
@@ -44,6 +46,11 @@ profiles. Keep the node runtime and networking mode through restarts.
 To change them, drain the node, finish Pod and network teardown, then
 replace its node data directory and rejoin. The API server and all
 joining nodes must agree on the Pod-network and policy profile.
+
+See [LoadBalancer Services](networking.md#loadbalancer-services-on-servers-and-nodes)
+for mixed ownership and changing the owner of classless Services.
+See [External cloud controller manager](cloud-controller-manager.md) for node
+initialization, Pod route ownership and the disposable Hetzner Cloud profile.
 
 ## External scheduler
 

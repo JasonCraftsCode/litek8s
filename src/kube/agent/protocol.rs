@@ -163,6 +163,9 @@ pub enum Message {
         peers: Vec<super::overlay::NodePeer>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         relay: bool,
+        /// Peer NodePort destinations when Pod routes are external.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        node_port_ips: Vec<std::net::Ipv4Addr>,
         /// The full Service list follows and is committed by SyncDone.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         service_sync: bool,
@@ -399,6 +402,26 @@ mod tests {
         assert!(!service_snapshot);
         assert!(service_dataplane.is_builtin());
         assert!(!csi_enabled);
+    }
+
+    #[test]
+    fn node_port_peer_addresses_are_backward_compatible() {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum LegacyMessage {
+            Peers { peers: Vec<super::super::overlay::NodePeer>, service_sync: bool },
+        }
+
+        let legacy = r#"{"type":"peers","peers":[],"service_sync":true}"#;
+        let msg: Message = serde_json::from_str(legacy).unwrap();
+        assert!(matches!(&msg, Message::Peers { node_port_ips, service_sync: true, .. } if node_port_ips.is_empty()));
+        assert_eq!(serde_json::to_value(msg).unwrap(), serde_json::from_str::<Value>(legacy).unwrap());
+
+        let msg = Message::Peers {
+            peers: vec![], relay: false, node_port_ips: vec!["192.0.2.11".parse().unwrap()], service_sync: true,
+        };
+        let LegacyMessage::Peers { peers, service_sync } = serde_json::from_value(serde_json::to_value(msg).unwrap()).unwrap();
+        assert!(peers.is_empty() && service_sync);
     }
 
     #[test]
