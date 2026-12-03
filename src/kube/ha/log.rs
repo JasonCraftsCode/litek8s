@@ -22,11 +22,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
-use openraft::{Entry, ErrorSubject, ErrorVerb, LogId, StorageError, StorageIOError, Vote};
+use openraft::{ErrorSubject, ErrorVerb, LogId, StorageError, StorageIOError, Vote};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::types::TypeConfig;
+use super::types::{Entry, TypeConfig};
 
 /// Start a new segment once the current one is this large.
 const SEGMENT_BYTES: u64 = 16 << 20;
@@ -233,7 +233,7 @@ impl LogStore {
                 if crc32(payload) != crc {
                     break;
                 }
-                let Ok(entry) = serde_json::from_slice::<Entry<TypeConfig>>(payload) else { break };
+                let Ok(entry) = serde_json::from_slice::<Entry>(payload) else { break };
                 index.insert(entry.log_id.index, Loc { segment: first, offset: pos as u64, len: len as u32, log_id: entry.log_id, generation: super::types::entry_generation(&entry) });
                 pos += HEADER + len;
             }
@@ -276,7 +276,7 @@ impl LogStore {
     }
 
     /// Lay out `entries` in the log (in memory) and queue their write.
-    fn queue_entries(&self, entries: impl IntoIterator<Item = Entry<TypeConfig>>, done: Done) -> Result<(), StorageError<NodeId>> {
+    fn queue_entries(&self, entries: impl IntoIterator<Item = Entry>, done: Done) -> Result<(), StorageError<NodeId>> {
         let mut records = Vec::new();
         {
             let mut inner = self.inner.lock().unwrap();
@@ -489,7 +489,7 @@ impl Inner {
     }
 }
 
-fn read_entries(sources: Vec<Source>) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+fn read_entries(sources: Vec<Source>) -> Result<Vec<Entry>, StorageError<NodeId>> {
     let mut out = Vec::with_capacity(sources.len());
     for source in sources {
         let (bytes, log_id): (std::borrow::Cow<'_, [u8]>, _) = match source {
@@ -513,7 +513,7 @@ fn bounds<RB: RangeBounds<u64>>(range: &RB) -> (Bound<u64>, Bound<u64>) {
 }
 
 impl RaftLogReader<TypeConfig> for LogReader {
-    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(&mut self, range: RB) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(&mut self, range: RB) -> Result<Vec<Entry>, StorageError<NodeId>> {
         let (s, e) = bounds(&range);
         let sources = self.inner.lock().unwrap().read_range(s, e);
         read_entries(sources)
@@ -521,7 +521,7 @@ impl RaftLogReader<TypeConfig> for LogReader {
 }
 
 impl RaftLogReader<TypeConfig> for LogStore {
-    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(&mut self, range: RB) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(&mut self, range: RB) -> Result<Vec<Entry>, StorageError<NodeId>> {
         let (s, e) = bounds(&range);
         let sources = self.inner.lock().unwrap().read_range(s, e);
         read_entries(sources)
@@ -609,7 +609,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 
     async fn append<I>(&mut self, entries: I, callback: LogFlushed<TypeConfig>) -> Result<(), StorageError<NodeId>>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + Send,
+        I: IntoIterator<Item = Entry> + Send,
         I::IntoIter: Send,
     {
         self.queue_entries(entries, Done::Raft(callback))
@@ -657,11 +657,11 @@ mod tests {
     use super::*;
     use openraft::{CommittedLeaderId, EntryPayload};
 
-    fn entry(term: u64, index: u64) -> Entry<TypeConfig> {
+    fn entry(term: u64, index: u64) -> Entry {
         Entry { log_id: LogId::new(CommittedLeaderId::new(term, 1), index), payload: EntryPayload::Blank }
     }
 
-    async fn append(log: &mut LogStore, entries: Vec<Entry<TypeConfig>>) {
+    async fn append(log: &mut LogStore, entries: Vec<Entry>) {
         let (tx, rx) = mpsc::channel();
         log.queue_entries(entries, Done::Test(tx)).unwrap();
         rx.recv().unwrap().unwrap();

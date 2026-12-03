@@ -1353,7 +1353,7 @@ async fn serve_listener_filtered(state: Arc<ApiState>, listener: TcpListener, lo
 }
 
 /// Accept other servers' Raft connections (on the Raft runtime).
-async fn serve_raft_listener(state: Arc<ApiState>, listener: std::net::TcpListener) {
+pub(super) async fn serve_raft_listener(state: Arc<ApiState>, listener: std::net::TcpListener) {
     let Ok(listener) = TcpListener::from_std(listener) else { return };
     loop {
         let Ok((stream, _)) = listener.accept().await else { continue };

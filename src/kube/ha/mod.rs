@@ -54,7 +54,7 @@ use tokio::sync::oneshot;
 use tokio::sync::{OwnedMutexGuard, watch};
 
 use self::net::{Network, PREFIX, Peers};
-use self::types::{Command, EVENT_GUARD_GENERATION, ServerNode, TypeConfig};
+use self::types::{Command, EVENT_GUARD_GENERATION, Proposal, ServerNode, TypeConfig};
 use crate::kube::server::{ApiState, Body, full};
 use crate::kube::store::{Mutation, MutationKind, Replicator, Store, StoreError};
 
@@ -645,10 +645,9 @@ impl Cluster {
         }
         let store = self.store.upgrade().ok_or_else(|| unavailable("this server is shutting down"))?;
         let revision_pinned = mutation.kind == MutationKind::Update && mutation.expected_rv.is_some();
-        if store.check_service_ports(&mutation.key, &object)? || !revision_pinned {
-            // A create or unconditional update can acquire a port even if
-            // the Service we checked held it. Fence the allocation at apply
-            // time in case leadership changes between the gate and submission.
+        if store.check_service_write_ports(&mutation, &object)? || !revision_pinned {
+            // Fence new allocations and unconditional updates. An update
+            // that retains its ports can instead rely on its revision check.
             mutation.term.get_or_insert(term);
         }
         self.propose_in_term(mutation, true, Some((term, guard))).await
@@ -719,7 +718,7 @@ impl Cluster {
                         .await.map_err(|_| StoreError::Unavailable("timed out waiting for the write to commit".into()))??
                         .result;
                 }
-                match tokio::time::timeout(remaining, self.raft.client_write(cmd.clone())).await {
+                match tokio::time::timeout(remaining, self.raft.client_write(cmd.clone().into())).await {
                     Err(_) => return Err(StoreError::Unavailable("timed out waiting for the write to commit".into())),
                     Ok(Ok(resp)) => return resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into()))),
                     Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => {
@@ -806,8 +805,10 @@ impl Cluster {
                     let _ = resume.await;
                 }
             }
-            let response = cluster.raft.client_write(cmd).await.map_err(|e| StoreError::Unavailable(e.to_string()))?;
-            let result = response.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into())));
+            let proposal = Proposal { command: cmd, proposing_term: Some(term) };
+            let response = cluster.raft.client_write(proposal).await.map_err(|e| StoreError::Unavailable(e.to_string()))?;
+            // A blank response means Raft accepted the proposal in a later term.
+            let result = response.data.0.unwrap_or(Err(StoreError::Conflict));
             Ok(ProposeAnswer { result, index: response.log_id.index })
         }).await.map_err(|e| StoreError::Unavailable(e.to_string()))?
     }
@@ -1467,7 +1468,7 @@ pub async fn serve(state: &Arc<ApiState>, mut req: Request<Incoming>) -> Respons
                     .unwrap_or_else(|error| ProposeAnswer { result: Err(error), index: 0 });
                 return json_reply(StatusCode::OK, &answer);
             }
-            match cluster.raft.client_write(cmd).await {
+            match cluster.raft.client_write(cmd.into()).await {
                 Ok(resp) => {
                     let result = resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into())));
                     json_reply(StatusCode::OK, &ProposeAnswer { result, index: resp.log_id.index })
@@ -1719,65 +1720,162 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn service_node_port_acquisition_conflicts_if_submitted_after_leadership_returns() -> Result<()> {
-        use crate::kube::store::ObjectKey;
-        use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Vote, raft::AppendEntriesRequest};
-
-        let (_dir, store, cluster) = test_cluster(true).await?;
-        store.set_replicator(cluster.clone());
-        let key = |name| ObjectKey::new("", "services", "default", name);
-        let service = |name, port| json!({
+    fn node_port_service(name: &str, port: u16) -> (crate::kube::store::ObjectKey, Value) {
+        let key = crate::kube::store::ObjectKey::new("", "services", "default", name);
+        let object = json!({
             "metadata": {"name": name, "namespace": "default"},
             "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": port}]}
         });
+        (key, object)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_node_port_proposal_stays_compatible_after_a_legacy_learner_joins() -> Result<()> {
+        async fn peer(dir: &Path, name: &str, identity: &[u8], init: bool) -> Result<(Arc<Cluster>, Arc<ApiState>, std::net::TcpListener)> {
+            std::fs::write(dir.join("tls.json"), identity)?;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            listener.set_nonblocking(true)?;
+            let address = listener.local_addr()?.to_string();
+            let api = Arc::new(ApiState::open_with(Arc::new(Store::open(None)?), Some(dir), address.clone(), false)?);
+            let cluster = Cluster::start(&Options {
+                data_dir: dir.into(), name: name.into(), advertise: address.clone(), advertise_raft: address,
+                cluster_init: init, join: None,
+            }, api.store_arc(), api.tls().unwrap().ca_pem(), "test").await?;
+            cluster.set_elections(false);
+            api.attach_ha(cluster.clone());
+            Ok((cluster, api, listener))
+        }
+
+        fn member(cluster: &Cluster, mutation: u32) -> MemberRequest {
+            MemberRequest {
+                id: cluster.id, name: cluster.name.clone(), addr: cluster.addr.clone(), raft: cluster.raft_addr.clone(),
+                mutation, enforces_precondition: true,
+            }
+        }
+
+        async fn elect(candidate: &Cluster, incumbent: &Cluster) -> Result<()> {
+            incumbent.raft.runtime_config().heartbeat(false);
+            let lease = Duration::from_millis(incumbent.raft.config().election_timeout_max);
+            let (previous_term, last_vote) = incumbent.raft.with_raft_state(|state| {
+                (state.vote_ref().leader_id.term, state.vote_last_modified())
+            }).await?;
+            // The incumbent must be able to grant its vote in this two-voter cluster.
+            tokio::time::sleep_until(last_vote.unwrap() + lease + Duration::from_millis(10)).await;
+            candidate.raft.trigger().elect().await?;
+            candidate.raft.wait(Some(READ_TIMEOUT)).metrics(
+                |m| m.state == ServerState::Leader && m.current_leader == Some(candidate.id) && m.current_term > previous_term,
+                "the candidate becomes leader in a newer term",
+            ).await?;
+            Ok(())
+        }
+
+        use crate::kube::server::serve_raft_listener;
+        let identity = crate::kube::tls::ServerTls::generate_identity()?;
+        let leader_dir = tempfile::tempdir()?;
+        let other_dir = tempfile::tempdir()?;
+        let learner_dir = tempfile::tempdir()?;
+        let (cluster, api, listener) = peer(leader_dir.path(), "first", &identity, true).await?;
+        let store = api.store_arc();
+        let first_server = tokio::spawn(serve_raft_listener(api, listener));
+        let (other, api, listener) = peer(other_dir.path(), "second", &identity, false).await?;
+        let other_server = tokio::spawn(serve_raft_listener(api, listener));
+        cluster.add_member(member(&other, types::MULTI_MUTATION_GUARD)).await?;
+        assert!(other.wait_applied(cluster.last_applied(), READ_TIMEOUT).await);
+
         let (checked, check_finished) = oneshot::channel();
         let (resume, paused) = oneshot::channel();
         *cluster.before_guarded_write.lock().unwrap() = Some((checked, paused));
+        let (stale, object) = node_port_service("stale", 32080);
         let mut pending = tokio::task::spawn_blocking({
-            let store = store.clone();
-            move || store.create(key("stale"), service("stale", 32080))
+            let (store, key) = (store.clone(), stale.clone());
+            move || store.create(key, object)
         });
         tokio::select! {
             checked = tokio::time::timeout(READ_TIMEOUT, check_finished) => checked??,
             result = &mut pending => panic!("acquisition bypassed the guarded Raft submission: {result:?}"),
         }
 
-        // Install a competing acquisition while the checked write is paused
-        // between the Raft state check and submission to the Raft core.
-        let before = cluster.raft.metrics().borrow().clone();
-        let previous = before.last_applied.unwrap();
-        let other_term = before.current_term + 1;
-        let other_leader = cluster.id.wrapping_add(1);
-        let competing = LogId::new(CommittedLeaderId::new(other_term, other_leader), previous.index + 1);
-        let mut mutation = Mutation::new(MutationKind::Create, key("winner"), Some(service("winner", 32080)), None).unwrap();
-        mutation.term = Some(other_term);
-        cluster.set_elections(false);
-        let applied = cluster.raft.append_entries(AppendEntriesRequest {
-            vote: Vote::new_committed(other_term, other_leader),
-            prev_log_id: Some(previous),
-            entries: vec![Entry { log_id: competing, payload: EntryPayload::Normal(Command {
-                session: cluster.session.wrapping_add(1), seq: 1, acked: 1, mutation,
-            }) }],
-            leader_commit: Some(competing),
-        }).await?;
-        assert!(applied.is_success());
-        assert!(cluster.wait_applied(competing.index, READ_TIMEOUT).await);
-        assert!(store.get(&key("winner")).is_some());
-        let wait = cluster.raft.wait(Some(READ_TIMEOUT));
-        wait.metrics(|m| m.current_leader != Some(cluster.id) && m.current_term == other_term, "the competing leader takes over").await?;
-        cluster.set_elections(true);
-        cluster.raft.trigger().elect().await?;
-        wait.metrics(|m| m.current_leader == Some(cluster.id) && m.current_term > other_term, "the original leader returns").await?;
+        elect(&other, &cluster).await?;
+        let (winner, object) = node_port_service("winner", 32080);
+        // Model an allocation in the other leader's legacy-compatible history.
+        let mutation = Mutation::new(MutationKind::Create, winner.clone(), Some(object), None).unwrap();
+        other.propose(mutation, true).await.unwrap();
+        let (learner, learner_api, listener) = peer(learner_dir.path(), "legacy", &identity, false).await?;
+        let learner_store = learner_api.store_arc();
+        let join = tokio::spawn({
+            let other = other.clone();
+            let request = member(&learner, types::SINGLE_MUTATION_GUARD);
+            async move { other.add_member(request).await }
+        });
+        let admitted = other.raft.wait(Some(READ_TIMEOUT)).metrics(
+            |m| m.membership_config.membership().learner_ids().any(|id| id == learner.id),
+            "the second leader registers the older learner",
+        ).await?;
+        let registration = admitted.membership_config.log_id().unwrap().index;
+        assert!(cluster.wait_applied(registration, READ_TIMEOUT).await);
+        elect(&cluster, &other).await?;
+        assert!(join.await?.is_err(), "the other leader must stop before promoting the learner");
+        assert!(cluster.raft.metrics().borrow().membership_config.membership().learner_ids().any(|id| id == learner.id));
+        let learner_server = tokio::spawn(serve_raft_listener(learner_api, listener));
+        assert!(learner.wait_applied(registration, READ_TIMEOUT).await);
 
-        resume.send(()).expect("the Service proposal is still paused");
-        let result = tokio::time::timeout(READ_TIMEOUT, pending).await??;
-        assert_eq!(result.unwrap_err(), StoreError::Conflict);
-        assert!(store.get(&key("stale")).is_none());
-        assert!(cluster.log.last_incompatible(types::SINGLE_MUTATION_GUARD).is_some_and(|index| index > competing.index));
-        assert!(matches!(store.create(key("fresh"), service("fresh", 32080)), Err(StoreError::ServicePortInUse(32080, _))));
-        store.delete(&key("winner"), None).unwrap();
-        assert_eq!(store.create(key("fresh"), service("fresh", 32080)).unwrap()["spec"]["ports"][0]["nodePort"], 32080);
+        resume.send(()).expect("the old proposal is still paused");
+        assert_eq!(tokio::time::timeout(READ_TIMEOUT, pending).await??, Err(StoreError::Conflict));
+        assert!(cluster.log.last_incompatible(types::SINGLE_MUTATION_GUARD).is_none());
+        assert!(learner.wait_applied(cluster.last_applied(), READ_TIMEOUT).await);
+        assert_eq!(learner_store.get(&winner), store.get(&winner));
+        assert!(store.get(&winner).is_some());
+        assert!(store.get(&stale).is_none());
+        assert!(learner_store.get(&stale).is_none());
+        let (fresh, object) = node_port_service("fresh", 32080);
+        assert!(matches!(store.create(fresh, object), Err(StoreError::ServicePortInUse(32080, _))));
+        learner_server.abort();
+        other_server.abort();
+        first_server.abort();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_service_create_cannot_reuse_a_deleted_duplicate_port_owner() -> Result<()> {
+        let (_dir, store, cluster) = test_cluster(true).await?;
+        let (first, object) = node_port_service("first", 32080);
+        let (second, duplicate) = node_port_service("second", 32080);
+        // Replay the two allocations as they could have existed before
+        // numeric NodePort ownership was enforced.
+        for (i, (key, object)) in [(first.clone(), object.clone()), (second.clone(), duplicate)].into_iter().enumerate() {
+            let mutation = Mutation::new(MutationKind::Create, key, Some(object), None).unwrap();
+            cluster.raft.client_write(Command {
+                session: cluster.session.wrapping_add(1), seq: i as u64 + 1, acked: 1, mutation,
+            }.into()).await?.data.0.unwrap().unwrap();
+        }
+        store.set_replicator(cluster.clone());
+        let originally_stored = store.get(&first).unwrap();
+        let (checked, check_finished) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        *cluster.before_guarded_write.lock().unwrap() = Some((checked, paused));
+        let mut pending = tokio::task::spawn_blocking({
+            let (store, key, object) = (store.clone(), first.clone(), object.clone());
+            move || store.create(key, object)
+        });
+        let result = tokio::time::timeout(READ_TIMEOUT, async {
+            tokio::select! {
+                checked = check_finished => {
+                    checked?;
+                    store.delete(&first, None).unwrap();
+                    resume.send(()).expect("the direct create is still paused");
+                    Ok::<_, anyhow::Error>(pending.await?)
+                }
+                result = &mut pending => Ok(result?),
+            }
+        }).await??;
+        assert_eq!(result, Err(StoreError::AlreadyExists));
+        assert_eq!(store.get(&first), Some(originally_stored));
+        assert!(store.get(&second).is_some());
+        cluster.before_guarded_write.lock().unwrap().take();
+
+        store.delete(&first, None).unwrap();
+        assert_eq!(store.create(first.clone(), object), Err(StoreError::ServicePortInUse(32080, Some(0))));
+        assert!(store.get(&first).is_none());
         Ok(())
     }
 
