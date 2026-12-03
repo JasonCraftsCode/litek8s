@@ -32,6 +32,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+pub(crate) mod client_ca_rotation;
+
 /// Names the serving certificate is valid for.
 const SERVER_NAMES: &[&str] = &[
     "localhost",
@@ -59,6 +61,7 @@ pub struct ServerTls {
     config: Arc<rustls::ServerConfig>,
     /// Signs client certificates (the admin kubeconfig's).
     client_ca: ClientCa,
+    client_ca_overlap: Option<Vec<u8>>,
     metrics_proxy_ca: String,
     legacy_proxy_ca: String,
     metrics_proxy_cert: CertificateDer<'static>,
@@ -122,7 +125,11 @@ impl ServerTls {
                 fresh
             }
         };
-        Self::from_stored(stored, data_dir, signer)
+        let tls = Self::from_stored(stored, data_dir, signer)?;
+        if let Some(dir) = data_dir {
+            tls.client_ca.write_files(dir)?;
+        }
+        Ok(tls)
     }
 
     pub(super) fn generate_identity() -> Result<Vec<u8>> {
@@ -162,13 +169,9 @@ impl ServerTls {
         let cert = CertificateDer::from(b64.decode(&stored.cert_der)?);
         let ca = CertificateDer::from(b64.decode(&stored.ca_der)?);
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(b64.decode(&stored.key_der)?));
-        // The optional seed keeps pre-existing client certificates valid on mixed-version upgrades.
-        let client_ca_seed = match stored.client_ca_seed {
-            Some(seed) => b64.decode(seed)?.try_into()
-                .map_err(|_| anyhow::anyhow!("invalid client CA seed in the serving identity"))?,
-            None => signer.seed("client-ca"),
-        };
-        let client_ca = ClientCa::derive(client_ca_seed)?;
+        let human = client_ca_rotation::State::load(data_dir, &stored, signer)?;
+        let client_ca = human.active()?;
+        let client_ca_overlap = human.overlap_certificate()?;
         let proxy_ca = ClientCa::derive_named(
             signer.seed("aggregation-front-proxy-ca"),
             "litek8s-aggregation-proxy-ca",
@@ -183,11 +186,11 @@ impl ServerTls {
             "litek8s-metrics-proxy-ca",
         )?.cert_pem();
         let (proxy_cert, proxy_key) = proxy_ca.issue(METRICS_PROXY_USER, None)?;
-        if let Some(dir) = data_dir {
-            client_ca.write_files(dir)?;
-        }
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(client_ca.cert_der.clone()))?;
+        if let Some(cert) = &client_ca_overlap {
+            roots.add(CertificateDer::from(cert.clone()))?;
+        }
         let roots = Arc::new(roots);
         let build = |provider: rustls::crypto::CryptoProvider| -> Result<Arc<rustls::ServerConfig>> {
             let provider = Arc::new(provider);
@@ -209,6 +212,7 @@ impl ServerTls {
         Ok(Self {
             config,
             client_ca,
+            client_ca_overlap,
             metrics_proxy_ca: proxy_ca.cert_pem(),
             legacy_proxy_ca,
             metrics_proxy_cert: CertificateDer::from_pem_slice(proxy_cert.as_bytes())?,
@@ -305,6 +309,9 @@ impl ServerTls {
     /// The Raft listener keeps its own verifier and the built-in local recovery CA stays trusted.
     pub(super) fn add_client_trust(&mut self, mut roots: rustls::RootCertStore) -> Result<()> {
         roots.add(CertificateDer::from(self.client_ca.cert_der.clone()))?;
+        if let Some(cert) = &self.client_ca_overlap {
+            roots.add(CertificateDer::from(cert.clone()))?;
+        }
         let roots = Arc::new(roots);
         for prior in [&mut self.config, &mut self.x25519] {
             let provider = prior.crypto_provider().clone();
@@ -353,7 +360,7 @@ pub(crate) fn renew_kubeconfig(data: &Path, output: &Path, server: &str, recover
         && uri.query().is_none(), "use a verified HTTPS server URL");
     let stored: Stored = serde_json::from_slice(&super::server::read_private(&data.join("tls.json"))?)?;
     let signer = super::sa_token::TokenSigner::from_key(&super::server::read_private(&data.join("sa.key"))?)?;
-    let tls = ServerTls::from_stored(stored, None, &signer)?;
+    let tls = ServerTls::from_stored(stored, Some(data), &signer)?;
     if let Some(parent) = output.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -918,6 +925,19 @@ fn hostname() -> Result<String> {
 mod tests {
     use super::*;
 
+    async fn accepted(server: &ServerTls, ca: &ClientCa) -> Result<bool> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(server.ca_pem().as_bytes())?)?;
+        let (cert, key) = ca.issue("jane", Some("devs"))?;
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?.with_root_certificates(roots)
+            .with_client_auth_cert(vec![CertificateDer::from_pem_slice(cert.as_bytes())?], PrivateKeyDer::from_pem_slice(key.as_bytes())?)?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (client, server) = tokio::join!(connector.connect("kubernetes.default.svc".try_into()?, client_io), server.accept(server_io));
+        Ok(client.is_ok() && server.is_ok_and(|tls| tls.get_ref().1.peer_certificates().is_some()))
+    }
+
     #[tokio::test]
     async fn trusts_both_client_cas_during_rotation() -> Result<()> {
         let signer = crate::kube::sa_token::TokenSigner::load_or_create(None)?;
@@ -928,18 +948,6 @@ mod tests {
         std::fs::write(bundle.path(), format!("{}{}", old.cert_pem(), next.cert_pem()))?;
         server.add_client_trust(ServerTls::read_client_trust(bundle.path())?)?;
 
-        async fn accepted(server: &ServerTls, ca: &ClientCa) -> Result<bool> {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.add(CertificateDer::from_pem_slice(server.ca_pem().as_bytes())?)?;
-            let (cert, key) = ca.issue("jane", Some("devs"))?;
-            let client = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()?.with_root_certificates(roots)
-                .with_client_auth_cert(vec![CertificateDer::from_pem_slice(cert.as_bytes())?], PrivateKeyDer::from_pem_slice(key.as_bytes())?)?;
-            let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
-            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-            let (client, server) = tokio::join!(connector.connect("kubernetes.default.svc".try_into()?, client_io), server.accept(server_io));
-            Ok(client.is_ok() && server.is_ok_and(|tls| tls.get_ref().1.peer_certificates().is_some()))
-        }
 
         assert!(accepted(&server, &old).await?);
         assert!(accepted(&server, &next).await?);
@@ -957,6 +965,61 @@ mod tests {
         cert.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         std::fs::write(bundle.path(), cert.self_signed(&key)?.pem())?;
         assert!(ServerTls::read_client_trust(bundle.path()).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rotates_the_built_in_client_ca_without_rotating_cluster_keys() -> Result<()> {
+        use client_ca_rotation::{Action, install_bootstrap, read_record, rotate};
+
+        let directory = tempfile::tempdir()?;
+        let data = directory.path();
+        let bundle = data.join("rotation.json");
+        let signer = crate::kube::sa_token::TokenSigner::load_or_create(Some(data))?;
+        let token = signer.sign(&serde_json::json!({"sub": "system:serviceaccount:default:default"}));
+        let initial = ServerTls::load_or_create(Some(data), &signer)?;
+        let serving = std::fs::read(data.join("tls.json"))?;
+        let original = initial.client_ca();
+        rotate(data, Action::Generate(&bundle))?;
+        assert!(rotate(data, Action::Activate(&bundle)).is_err());
+        assert!(rotate(data, Action::Retire(&bundle)).is_err());
+
+        rotate(data, Action::Stage(&bundle))?;
+        let staged = ServerTls::load_or_create(Some(data), &signer)?;
+        assert_eq!(staged.client_ca().cert_pem(), original.cert_pem());
+        let other = tempfile::tempdir()?;
+        for name in ["tls.json", "sa.key"] {
+            std::fs::copy(data.join(name), other.path().join(name))?;
+        }
+        install_bootstrap(other.path(), read_record(data)?.as_deref())?;
+        let mut second = ServerTls::load_or_create(Some(other.path()), &signer)?;
+        let external = ClientCa::derive([31; 32])?;
+        let external_bundle = data.join("external.pem");
+        std::fs::write(&external_bundle, external.cert_pem())?;
+        second.add_client_trust(ServerTls::read_client_trust(&external_bundle)?)?;
+
+        rotate(data, Action::Activate(&bundle))?;
+        let activated = ServerTls::load_or_create(Some(data), &signer)?;
+        let next = activated.client_ca();
+        assert_ne!(next.cert_pem(), original.cert_pem());
+        for server in [&staged, &activated, &second] {
+            assert!(accepted(server, original).await?);
+            assert!(accepted(server, next).await?);
+            assert_eq!(server.ca_pem(), initial.ca_pem());
+            assert_eq!(server.metrics_proxy_ca(), initial.metrics_proxy_ca());
+        }
+        assert!(accepted(&second, &external).await?);
+        assert!(install_bootstrap(other.path(), read_record(data)?.as_deref()).is_err());
+
+        rotate(data, Action::Retire(&bundle))?;
+        rotate(data, Action::Retire(&bundle))?;
+        assert!(rotate(data, Action::Stage(&bundle)).is_err());
+        let retired = ServerTls::load_or_create(Some(data), &signer)?;
+        assert!(!accepted(&retired, original).await?);
+        assert!(accepted(&retired, next).await?);
+        assert_eq!(serving, std::fs::read(data.join("tls.json"))?);
+        let after = crate::kube::sa_token::TokenSigner::load_or_create(Some(data))?;
+        assert_eq!(after.verify(&token, false).unwrap()["sub"], "system:serviceaccount:default:default");
         Ok(())
     }
 

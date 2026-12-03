@@ -126,6 +126,38 @@ atomically and is readable only by the owner. Refresh any copies or merged
 contexts used on other machines before expiry. Already-issued legacy
 credentials continue to follow their original lifetimes and trust.
 
+### Rotate the built-in client CA
+
+Generate one owner-only bundle on a current frontend. It contains the next
+CA's private key. Transfer it to each frontend over a protected channel and
+restrict access to the people who manage cluster credentials.
+
+```bash
+sudo litek8s server client-ca --data-dir /var/lib/litek8s/apiserver generate   --output /root/client-ca-rotation.json
+```
+
+1. On every frontend, run `server client-ca --data-dir DIR stage --bundle FILE`
+   and restart the API servers one at a time. Check API access after each
+   restart. All frontends should trust both issuers before activation.
+2. Run `server client-ca --data-dir DIR activate --bundle FILE` and roll the
+   restarts again. Renew routine operator kubeconfigs and issue any new
+   recovery credentials using `server credentials`. Check that old and new
+   credentials work on every frontend during the overlap.
+3. When clients have switched, run `server client-ca --data-dir DIR retire
+   --bundle FILE` and restart each API server. Verify that the old
+   certificates no longer authenticate, then remove copies of the private
+   rotation bundle from staging locations.
+
+Run the rotation on frontends that support all three phases. A new embedded
+Raft frontend receives the managed CA state through scoped peer enrollment.
+Seed a new external-etcd frontend with the same private
+`client-ca-state.json` as the existing frontends before starting it. Keep
+this file with the private identity backup for each frontend. The API
+serving CA, service account signer, kubelet serving CA and aggregation proxy
+CA stay in service across this rotation.
+
+### Rotate an external client CA
+
 To rotate an external client CA, set `--additional-client-ca-file FILE` on
 each API frontend. During a rolling restart, supply a PEM bundle containing
 both issuers. Distribute credentials from the new CA, then restart each
@@ -307,5 +339,4 @@ identity and presenting the client certificate both require verified backend TLS
 
 Node authorization and NodeRestriction implement a subset of upstream
 rules. In particular, broad kubelet list and watch access and full delegated
-review parity still need qualification. Rotation of the built-in client CA
-remains open. See [limitations.md](limitations.md).
+review parity still need qualification. See [limitations.md](limitations.md).

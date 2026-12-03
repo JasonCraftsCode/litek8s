@@ -16,7 +16,7 @@ and qualification gates.
 | 3. Untrusted workloads and Pod Security | Scheduler and agent require the built-in IPv4 crun guard. Pod Security supports warn, audit and version labels. Default baseline is opt-in. | Qualify enforcement loss, DNS, private traffic and NodePort behavior. Complete upstream policy parity and the external runtime, CNI and dual-stack matrix. |
 | 4. Security warnings | An authenticated status endpoint, startup logs, Kubernetes Warning Events and a TUI indication expose active settings. Embedded Raft members have status entries. | Check stock Headlamp, warning expiry and rediscovery after restart, disagreement between members, and external etcd frontend reporting. |
 | 5. Kubernetes-facing authentication and authorization | Node HTTP access covers assigned objects, its own Lease, delegated token and subject reviews, and guarded status writes. Structured JWT issuer configuration includes CEL mapping, audience checks and atomic reload. | Compare the broader Node and NodeRestriction behavior and list/watch cases against the pinned upstream reference. Rehearse aggregation during CA rotation. |
-| 6. Enrollment, peer and administrator credentials | Routine admin certificates last seven days. Local recovery lasts one hour. Fresh clusters use a separate human client CA. Operators can overlap external client CAs and revoke individual client certificates through a shared ConfigMap. Workers can enroll with a short-lived token scoped to their name and reconnect with a revocable per-node password. A migration flag removes the shared server token's general Kubernetes API access. | Implement scoped peer enrollment, automatic worker credential renewal, membership-bound Raft and forwarding mTLS, and managed client CA rotation. Exercise live cross-frontend revocation and the rolling migration. |
+| 6. Enrollment, peer and administrator credentials | Routine admin certificates last seven days. Local recovery lasts one hour. Fresh clusters use a separate human client CA. Operators can overlap external client CAs and revoke individual client certificates through a shared ConfigMap. Workers can enroll with a short-lived token scoped to their name and reconnect with a revocable per-node password. Embedded Raft has staged mTLS, scoped certificate-bound server invitations, and authenticated membership removal. Built-in administrator CA rotation stages overlapping trust before switching issuers. | Implement automatic worker credential renewal. Exercise live cross-frontend revocation and client CA rotation, including external-etcd frontends. |
 | 7. Metrics and Docker socket access | Kubelet serving certificates and endpoint-specific RBAC protect metrics and pod reads. The explicit Docker socket is published with owner or trusted-group access. A distinct summary socket exposes read-only container and engine information. | Qualify automatic serving certificate renewal over its full lifetime. |
 | 8. Audit defaults and encryption status | Fresh systemd installs use bounded metadata auditing. Security status exposes sink health and the effective Secret write policy. | Exercise failure reporting, retention and mixed Secret write policy on live WAL, Raft and etcd deployments. |
 | 9. macOS signing and notarization | Release workflow supports Developer ID signing, notarizing and stapling a signed installer, then hashing and attesting the final artifacts. | Provision release credentials. Verify Gatekeeper and run `dev up` from a notarized installer. |
@@ -93,6 +93,13 @@ and qualification gates.
   three pairs. Median PATCH p99 was 5.057 and 4.231 ms, and write-to-watch
   p99 was 0.420 and 0.280 ms. The host reported high load. See
   `/private/tmp/litek8s-spec14-api-perf-reviewed.log`.
+
+- The embedded Raft peer rollout at `72270a19` exercised three RBAC
+  frontends with verified HTTPS. It passed follower writes in each
+  migration phase, rejection of the shared token on the Kubernetes API,
+  leader failover, authenticated removal, replacement enrollment and
+  rejection of enrollment for a retired peer. See
+  `/tmp/litek8s-spec14-peer-rbac.log`.
 
 ## Release gates
 

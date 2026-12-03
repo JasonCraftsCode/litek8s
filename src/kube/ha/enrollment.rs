@@ -86,3 +86,34 @@ pub(super) fn permits(record: &Value, peer: &Identity) -> bool {
 pub(super) fn revoked(record: &Value) -> bool {
     record["revoked"].as_bool() == Some(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{CertificateParams, DnType, KeyPair};
+
+    #[test]
+    fn invitation_expires_and_is_bound_to_the_enrolled_certificate() -> Result<()> {
+        let signer = TokenSigner::load_or_create(None)?;
+        let identity = || {
+            let key = KeyPair::generate()?;
+            let mut cert = CertificateParams::new(Vec::<String>::new())?;
+            cert.distinguished_name.push(DnType::CommonName, "system:litek8s:peer:server-2");
+            Identity::from_verified_chain(&[cert.self_signed(&key)?.der().clone()])
+        };
+        let peer = identity()?;
+        let now = chrono::Utc::now().timestamp();
+        let mut invitation = Invitation { id: 5, name: peer.name.clone(), fingerprint: peer.fingerprint(), expires: now + 60 };
+        let token = |invite: &Invitation| -> Result<String> {
+            let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(invite)?);
+            let key = hmac::Key::new(hmac::HMAC_SHA256, &signer.seed(PREFIX));
+            let signature = URL_SAFE_NO_PAD.encode(hmac::sign(&key, payload.as_bytes()));
+            Ok(format!("{PREFIX}.{payload}.{signature}"))
+        };
+        assert!(Invitation::verify(&signer, &token(&invitation)?, &peer).is_ok());
+        assert!(Invitation::verify(&signer, &token(&invitation)?, &identity()?).is_err());
+        invitation.expires = now - 1;
+        assert!(Invitation::verify(&signer, &token(&invitation)?, &peer).is_err());
+        Ok(())
+    }
+}

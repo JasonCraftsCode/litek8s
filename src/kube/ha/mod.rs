@@ -139,6 +139,8 @@ struct BootstrapData {
     token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer: Option<PeerBootstrap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_ca_state: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -269,8 +271,12 @@ pub(crate) async fn fetch_bootstrap(data_dir: &Path, server: &str, token: &str, 
         let returned = crate::kube::join::Token::parse(&data.token)?;
         anyhow::ensure!(returned.ca_hash == token.ca_hash, "the returned join token does not pin the API CA");
     }
+    let client_ca_state = data.client_ca_state
+        .map(|record| base64::engine::general_purpose::STANDARD.decode(record)).transpose()?;
+    anyhow::ensure!(peers.uses_mtls() || client_ca_state.is_none(), "rotated client CA state requires secure peer enrollment");
     std::fs::create_dir_all(data_dir)?;
     if peers.uses_mtls() && let Some(peer) = &data.peer {
+        crate::kube::tls::client_ca_rotation::install_bootstrap(data_dir, client_ca_state.as_deref())?;
         crate::kube::server::write_private(&data_file(data_dir, "peer-bootstrap.json"), &serde_json::to_vec(peer)?)?;
     }
     crate::kube::server::write_private(&data_file(data_dir, "tls.json"), data.tls.as_bytes())?;
@@ -1765,11 +1771,17 @@ pub(crate) async fn serve_peer(
                 None
             };
             let dir = cluster.data_dir();
+            let client_ca_state = match crate::kube::tls::client_ca_rotation::read_record(dir) {
+                Ok(None) => None,
+                Ok(Some(record)) if peer.is_some() => Some(base64::engine::general_purpose::STANDARD.encode(record)),
+                Ok(Some(_)) => return error(StatusCode::FORBIDDEN, "rotated client CA state requires secure peer enrollment"),
+                Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "cannot read the human client CA state"),
+            };
             match (crate::kube::server::read_private(&dir.join("tls.json")).and_then(|bytes| String::from_utf8(bytes)
                 .map_err(std::io::Error::other)), crate::kube::server::read_private(&dir.join("sa.key"))) {
                 (Ok(tls), Ok(sa_key)) => {
                     let sa_key = base64::engine::general_purpose::STANDARD.encode(sa_key);
-                    json_reply(StatusCode::OK, &BootstrapData { tls, sa_key, token: state.join_token(), peer: bootstrap })
+                    json_reply(StatusCode::OK, &BootstrapData { tls, sa_key, token: state.join_token(), peer: bootstrap, client_ca_state })
                 }
                 _ => error(StatusCode::INTERNAL_SERVER_ERROR, "this server has no TLS or service account keys to share"),
             }

@@ -873,6 +873,13 @@ enum ServerCommand {
         #[arg(long, help = "Issue a one-hour local recovery credential in system:masters")]
         recovery: bool,
     },
+    #[command(about = "Stage, activate or retire built-in human client CA trust")]
+    ClientCa {
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        #[command(subcommand)]
+        command: ClientCaCommand,
+    },
     #[command(about = "Write a short-lived enrollment token for one named worker")]
     WorkerEnrollment {
         #[arg(long, value_name = "DIR")]
@@ -907,6 +914,31 @@ enum ServerCommand {
         token: Option<String>,
         #[arg(long, help = "Use this kubeconfig context for verified server administration")]
         context: Option<String>,
+    },
+}
+
+
+#[derive(Debug, Subcommand)]
+enum ClientCaCommand {
+    #[command(about = "Generate an owner-only rotation bundle for the current cluster")]
+    Generate {
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+    },
+    #[command(about = "Add the next issuer to the trust loaded on restart")]
+    Stage {
+        #[arg(long, value_name = "FILE")]
+        bundle: PathBuf,
+    },
+    #[command(about = "Issue credentials from the staged CA while keeping the previous issuer trusted")]
+    Activate {
+        #[arg(long, value_name = "FILE")]
+        bundle: PathBuf,
+    },
+    #[command(about = "Remove the previous issuer from the trust loaded on restart")]
+    Retire {
+        #[arg(long, value_name = "FILE")]
+        bundle: PathBuf,
     },
 }
 
@@ -1120,6 +1152,16 @@ pub async fn run() -> Result<()> {
             }
             ServerCommand::Credentials { data_dir, output, server, recovery } => {
                 crate::kube::tls::renew_kubeconfig(&data_dir, &output, &server, recovery)
+            }
+            ServerCommand::ClientCa { data_dir, command } => {
+                use crate::kube::tls::client_ca_rotation::{Action, rotate};
+                let action = match &command {
+                    ClientCaCommand::Generate { output } => Action::Generate(output),
+                    ClientCaCommand::Stage { bundle } => Action::Stage(bundle),
+                    ClientCaCommand::Activate { bundle } => Action::Activate(bundle),
+                    ClientCaCommand::Retire { bundle } => Action::Retire(bundle),
+                };
+                rotate(&data_dir, action)
             }
             ServerCommand::WorkerEnrollment { data_dir, node, expires_in, output } => {
                 crate::kube::join::write_worker_enrollment(&data_dir, &node, expires_in, &output)

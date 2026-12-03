@@ -356,6 +356,22 @@ async fn rolls_peer_mtls_then_enrolls_a_replacement() -> anyhow::Result<()> {
         matches!(peer_test_api(&all[old_leader], Method::GET, &format!("{maps}/peer-failover"), None, true, None).await, Ok((200, _)))
     }).await;
 
+    let (name, state, port, raft_port) = (
+        all[old_leader].name.clone(), all[old_leader].dir.clone(), all[old_leader].port(), all[old_leader].raft_port,
+    );
+    all[old_leader].kill();
+    configure(&state, "prefer")?;
+    let mut downgraded = Server::start_with(&name, &state, port, raft_port, false, None);
+    eventually("a required peer refuses to restart in compatibility mode", T, || async {
+        downgraded.thread.as_ref().unwrap().is_finished()
+    }).await;
+    downgraded.kill();
+    configure(&state, "required")?;
+    all[old_leader] = Server::start_with(&name, &state, port, raft_port, false, None);
+    eventually("the restored peer catches up", ELECTION, || async {
+        matches!(peer_test_api(&all[old_leader], Method::GET, maps, None, true, None).await, Ok((200, _)))
+    }).await;
+
     let cli = env!("CARGO_BIN_EXE_litek8s");
     let (_, status) = peer_test_api(&all[survivor], Method::GET, membership, None, false, None).await?;
     let leader = status["servers"].as_array().unwrap().iter().find(|peer| peer["leader"] == true).unwrap()["name"].as_str().unwrap();
