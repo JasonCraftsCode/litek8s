@@ -1439,6 +1439,7 @@ async fn reconnect_with_service_updates(snapshots: bool) {
     agent.handle(&link, update(service_link("web", "10.43.9.9"))).await;
     assert_eq!(agent.namespace_services("app").len(), 2);
     assert!(agent.namespace_services("app").iter().any(|svc| svc.pointer("/spec/clusterIP") == Some(&json!("10.43.1.2"))));
+    runtime.remove(&first[0].0).await.unwrap();
     exit_tx.send(first[0].0.clone()).unwrap();
     for _ in 0..30 {
         tokio::task::yield_now().await;
