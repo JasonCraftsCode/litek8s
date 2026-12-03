@@ -67,13 +67,20 @@ start_node() {
             r "$name" "sudo sh -c 'umask 077; cat > $guest/join.env'"
         env_file="EnvironmentFile=$guest/join.env"
     fi
-    cat <<UNIT | r "$name" "sudo tee /etc/systemd/system/$unit.service >/dev/null && sudo systemctl daemon-reload && sudo systemctl start --no-block '$unit'"
+    cat <<UNIT | r "$name" "sudo tee /etc/systemd/system/$unit.service >/dev/null && sudo systemctl daemon-reload && sudo systemctl enable --now --no-block '$unit'"
+[Unit]
+Wants=network-online.target
+After=network-online.target
+
 [Service]
 Environment=LITEK8S_HOME=$guest/home
 $env_file
 ExecStart=$guest/kube $args
 Delegate=yes
 KillMode=process
+
+[Install]
+WantedBy=multi-user.target
 UNIT
     if [[ "$i" == 1 ]]; then
         for _ in $(seq 1 120); do
