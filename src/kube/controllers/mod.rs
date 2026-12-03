@@ -23,7 +23,7 @@ mod misc;
 mod node_lifecycle;
 mod replicaset;
 pub(crate) mod rollout;
-mod scheduler;
+pub(crate) mod scheduler;
 mod statefulset;
 pub(crate) mod util;
 
@@ -140,6 +140,8 @@ pub(crate) struct Manager {
     affinity_blocked: BTreeSet<(String, String)>,
     /// When each node's Lease was last seen changing.
     health: HashMap<String, node_lifecycle::Health>,
+    /// Last observed Node labels for CSI attachment topology checks.
+    csi_node_labels: HashMap<String, Value>,
     /// The pending timer of each key: one at a time, the earliest (the
     /// reconcile it runs asks for the next), so periodic reconciles started
     /// by many events do not multiply.
@@ -243,6 +245,7 @@ impl Manager {
             topology_blocked: BTreeSet::new(),
             affinity_blocked: BTreeSet::new(),
             health: HashMap::new(),
+            csi_node_labels: HashMap::new(),
             pending: HashMap::new(),
             bound_claims: BoundClaims::default(),
             gc_scan: None,
@@ -344,6 +347,10 @@ impl Manager {
             }
         }
         self.enqueue(Kind::EventTtl, "", "");
+        if api.integrations().enable_csi {
+            self.csi_node_labels = store.list("", "nodes", None).0.into_iter()
+                .map(|node| (util::name(&node), node["metadata"]["labels"].clone())).collect();
+        }
         // Heartbeat clocks start now: a restart must not expire anyone.
         for key in store.keys_of_resource("", "nodes") {
             if !self.health.contains_key(&key.name) {
@@ -528,6 +535,9 @@ impl Manager {
                 for svc in self.api.store().keys_of_resource("", "services") {
                     self.enqueue(Kind::Service, &svc.namespace, &svc.name);
                 }
+                if self.api.integrations().enable_csi {
+                    self.observe_csi_node_topology(name, obj, event.event);
+                }
             }
             ("", "services") => self.enqueue(Kind::Service, ns, name),
             // Hand-written Endpoints of selector-less Services are mirrored.
@@ -572,6 +582,7 @@ impl Manager {
                 self.retry_unschedulable();
             }
             ("", "persistentvolumes") => {
+                let csi_enabled = self.api.integrations().enable_csi;
                 if event.event != EventType::Deleted {
                     self.enqueue(Kind::LocalVolume, "", name);
                 }
@@ -582,8 +593,11 @@ impl Manager {
                 // The PV can vanish or its reservation can be cleared or moved.
                 if let Some(claims) = self.bound_claims.claims_by_volume.get(name) {
                     self.queue.extend(claims.iter().cloned());
+                    if csi_enabled {
+                        self.queue.extend(claims.iter().cloned().map(|claim| WorkKey { kind: Kind::CsiClaim, ..claim }));
+                    }
                 }
-                if self.api.integrations().enable_csi {
+                if csi_enabled {
                     self.enqueue(Kind::CsiVolume, "", name);
                     let claim = util::s(obj, "/spec/claimRef/name");
                     if claim.is_empty() && !csi::driver(obj).is_empty() {
@@ -696,7 +710,9 @@ impl Manager {
 
     fn enqueue_csi_claim(&mut self, ns: &str, name: &str) {
         self.enqueue(Kind::CsiClaim, ns, name);
-        if let Some(claim) = self.api.get_object("", "persistentvolumeclaims", ns, name) {
+        if self.api.integrations().enable_csi
+            && let Some(claim) = self.api.get_object("", "persistentvolumeclaims", ns, name)
+        {
             let volume = util::s(&claim, "/spec/volumeName");
             if !volume.is_empty() {
                 self.enqueue(Kind::CsiVolume, "", volume);
@@ -707,6 +723,26 @@ impl Manager {
     fn enqueue_csi_volumes(&mut self) {
         for key in self.api.store().keys_of_resource("", "persistentvolumes") {
             self.enqueue(Kind::CsiVolume, "", &key.name);
+        }
+    }
+
+    fn observe_csi_node_topology(&mut self, name: &str, node: &Value, event: EventType) {
+        if event == EventType::Deleted {
+            self.csi_node_labels.remove(name);
+        } else {
+            let labels = &node["metadata"]["labels"];
+            if self.csi_node_labels.get(name) == Some(labels) {
+                return;
+            }
+            self.csi_node_labels.insert(name.to_owned(), labels.clone());
+        }
+        for pod in self.api.store().list("", "pods", None).0 {
+            if util::s(&pod, "/spec/nodeName") == name {
+                let namespace = util::s(&pod, "/metadata/namespace");
+                for claim in csi::claims(&pod) {
+                    self.enqueue_csi_claim(namespace, claim);
+                }
+            }
         }
     }
 
@@ -790,7 +826,7 @@ impl Manager {
             Kind::Namespace => misc::reconcile_namespace(&api, name),
             Kind::LocalClaim => local_volume::reconcile_claim(&api, ns, name),
             Kind::LocalVolume => local_volume::reconcile_volume(&api, name),
-            Kind::CsiClaim => csi::reconcile_claim(&api, ns, name),
+            Kind::CsiClaim => csi::reconcile_claim(&api, ns, name, true),
             Kind::CsiVolume => csi::reconcile_volume(&api, name),
             Kind::Node => node_lifecycle::reconcile(&api, name, self.health.get(name)),
             Kind::EventTtl => misc::expire_events(&api),

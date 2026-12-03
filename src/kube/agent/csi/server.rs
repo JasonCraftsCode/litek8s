@@ -142,8 +142,18 @@ pub(in crate::kube::agent) fn volume_context(
         return Some(json!({"error": "CSI claim is not bound"}));
     }
     let pv = api.get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName"))?;
-    if s(&pv, "/spec/claimRef/uid") != util::uid(&claim) {
+    if !util::claim_bound_to_volume(&claim, &pv) {
         return None;
+    }
+    if s(&query, "/claimUid") != util::uid(&claim)
+        || s(&query, "/volumeUid") != util::uid(&pv)
+        || s(&query, "/driver") != csi::driver(&pv)
+        || s(&query, "/volumeHandle") != s(&pv, "/spec/csi/volumeHandle")
+    {
+        return Some(json!({"error": "CSI volume identity has changed or the node agent needs an upgrade"}));
+    }
+    if !csi::publication_authorizes(&pv, &pod, &claim, node) {
+        return Some(json!({"error": "waiting for CSI volume publication ownership"}));
     }
     let exclusive = csi::read_write_once_pod(&claim) || csi::read_write_once_pod(&pv);
     if exclusive && csi::exclusive_consumer(&pv) != util::uid(&pod) {
@@ -156,18 +166,23 @@ pub(in crate::kube::agent) fn volume_context(
         "readWriteOncePod": exclusive,
     });
     if csi::attach_required(api, name) {
-        let attachment = api.get_object(
-            csi::GROUP,
-            "volumeattachments",
-            "",
-            &csi::attachment_name(&util::name(&pv), name, node),
-        );
-        let Some(attachment) = attachment.filter(|a| {
-            a.pointer("/status/attached").and_then(Value::as_bool) == Some(true)
-                && !util::is_deleting(a)
-                && s(a, "/spec/nodeName") == node
-                && s(a, "/spec/attacher") == name
-                && s(a, "/spec/source/persistentVolumeName") == util::name(&pv)
+        // Name, driver, and node are not the volume. The attachment has to
+        // carry this PV UID and this claim UID. A same-name replacement keeps
+        // the previous object until its holder unpublishes; that metadata is
+        // not served. An attachment without those annotations was written by
+        // an older leader and is not served either: there is no proof it
+        // belongs to this volume.
+        let Some(attachment) = api.store().list(csi::GROUP, "volumeattachments", None).0.into_iter().find(|a| {
+            s(a, "/spec/source/persistentVolumeName") == s(&pv, "/metadata/name")
+                && csi::publish_authorized(
+                    a,
+                    s(&pv, "/metadata/uid"),
+                    namespace,
+                    s(&claim, "/metadata/name"),
+                    s(&claim, "/metadata/uid"),
+                    node,
+                    name,
+                )
         }) else {
             return Some(json!({"error": "waiting for CSI volume attachment"}));
         };
@@ -212,4 +227,47 @@ fn secret(api: &ApiState, reference: &Value) -> Option<Map<String, Value>> {
             Some((k.clone(), json!(String::from_utf8(bytes).ok()?)))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_context_is_for_the_claim_and_volume_selected_by_the_agent() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.create_object(csi::GROUP, "csidrivers", None, json!({
+            "metadata": {"name": "test.csi"}, "spec": {"attachRequired": false},
+        }))?;
+        let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata": {"name": "data"},
+            "spec": {"storageClassName": "", "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}}},
+        }))?;
+        let pv = api.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name": "disk"},
+            "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
+                "csi": {"driver": "test.csi", "volumeHandle": "handle"}},
+        }))?;
+        csi::bind(&api, &claim, pv.clone())?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "consumer"},
+            "spec": {"nodeName": "work", "containers": [{"name": "app", "image": "busybox"}],
+                "volumes": [{"name": "disk", "persistentVolumeClaim": {"claimName": "data"}}]},
+        }))?;
+        csi::reconcile_volume(&api, "disk")?;
+        let context = |query: &Value| volume_context(&api, "work", "default", &query.to_string()).unwrap();
+        let selected = json!({
+            "pod": "consumer", "uid": util::uid(&pod), "claim": "data",
+            "claimUid": util::uid(&claim), "volumeUid": util::uid(&pv),
+            "driver": "test.csi", "volumeHandle": "handle",
+        });
+        assert!(context(&selected).get("error").is_none());
+        for field in ["claimUid", "volumeUid", "driver", "volumeHandle"] {
+            let mut stale = selected.clone();
+            stale[field] = json!("old-generation");
+            assert!(context(&stale)["error"].as_str().unwrap().contains("identity has changed"));
+        }
+        Ok(())
+    }
 }

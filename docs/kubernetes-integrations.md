@@ -296,14 +296,121 @@ Drain a node and finish CSI cleanup before disabling CSI on it. Clear
 the cluster's CSI finalizers and attachments before disabling CSI on the
 server. Keep the node's CSI journal through restarts.
 
-To move the default StorageClass, set the new class's
-`storageclass.kubernetes.io/is-default-class` annotation to `"true"` and
-the local class's to `"false"`. An explicit class name on a claim wins.
-You can use `--local-provisioner=disabled` for new local provisioning
-while continuing to mount existing bound local claims. Keep the old
-StorageClass for those claims. CSI filesystem PVs are the initial
-profile. Raw block, expansion, snapshots, ephemeral CSI and CSI
-`subPath` mounts are follow-up work.
+### Move the default to CSI
+
+1. Create the CSI StorageClass with the driver's provisioner name. Test it
+   with a PVC that names the class and a Pod that writes and reads the
+   volume. For a `WaitForFirstConsumer` class, let the scheduler place
+   the test Pod using selectors or affinity.
+2. Promote the CSI class, then demote the local class. Pause creation of
+   claims that rely on defaulting across these two commands if the cutover
+   must be exact. When both classes are marked default, new claims that
+   omit the class use the newer class by creation time, with ties resolved
+   by class name in ascending order.
+
+   ```sh
+   kubectl annotate storageclass my-csi storageclass.kubernetes.io/is-default-class=true --overwrite
+   kubectl annotate storageclass local-path --overwrite \
+     storageclass.kubernetes.io/is-default-class=false \
+     storageclass.beta.kubernetes.io/is-default-class=false
+   kubectl get storageclass
+   ```
+
+3. If you also want to stop creating local volumes, restart the litek8s
+   API server with `--local-provisioner=disabled`. Keep CSI enabled, and
+   retain the server and node data directories. Confirm the running
+   settings with `kubectl get --raw /litek8s/v1/integrations`. On an HA
+   cluster, set the flag on every server so it follows leadership.
+4. Recreate a consumer of an existing local claim and verify its data.
+   Then make a claim with `storageClassName` omitted and verify that its
+   bound PV has the expected `spec.csi.driver`. While local provisioning is
+   disabled, the built-in controller leaves new `local-path` claims pending.
+   A claim that names a compatible local or hostPath PV can bind with
+   CSI disabled. The controller repairs interrupted bindings and checks
+   the claim UID before a Pod can use the volume. Upgrade the API servers
+   before the agents so mount checks can read the current Node labels.
+   For clusters already running CSI, coordinate both upgrades in one
+   maintenance window. Keep existing volume consumers in place and pause
+   new volume mounts until the server and its node agent are upgraded.
+   New CSI publication requires the PVC and PV UIDs and the driver's volume
+   handle, which the older agents do not send.
+   A completed claim becomes `Lost` if its named PV is missing or no longer
+   has this claim's reservation. Restoring the original claim UID to the
+   intended PV lets reconciliation recover the binding.
+   An explicit `storageClassName: ""` requests a classless PV.
+
+Keep the old StorageClass, PVs, PVCs and node data. The switch affects
+default selection for claims created after the annotation change.
+Claims already assigned to a class keep it. To move a workload's data,
+provision a separate CSI claim, quiesce writers, copy or restore the data,
+verify it, and switch the workload to the new claim. Keep the source and
+its backup through validation. To roll back the default, promote
+`local-path` and demote the CSI class. Restart the server with
+`--local-provisioner=enabled` to resume local provisioning. Keep the
+CSI driver and sidecars running for claims already on CSI.
+
+CSI filesystem PVs are the initial profile. Raw block, expansion,
+snapshots, ephemeral CSI and CSI `subPath` mounts are follow-up work.
+
+### CSI ownership and restart gate
+
+Use an isolated privileged Linux cluster with kubeconfig, `kubectl` v1.33.13,
+`jq`, and a worker whose agent can stop independently of the API server.
+Start with CSI enabled on the server and worker and the bundled local
+provisioner enabled. Install the existing pinned hostpath fixture on the
+worker, then run the handoff with an executable hook for that cluster.
+
+```sh
+CSI_DRIVER_NODE=worker bench/csi-integration-e2e.sh "$KUBECONFIG" --setup-only
+bench/csi-storage-handoff-e2e.sh "$KUBECONFIG" /path/to/cluster-hook
+```
+
+For the disposable Spec 12 VM fixture, start the bundled cluster with
+`SPEC12_BUNDLED_OPTIONS=--enable-csi` and
+`SPEC12_BUNDLED_AGENT_OPTIONS=--enable-csi`. Use `lk2` for
+`CSI_DRIVER_NODE` and pass `bench/spec12-csi-hook.sh` as the hook. The
+same hook also supports the reference fixture's kubelet stop and start.
+
+The hook receives `local disabled` or `local enabled` to restart the API
+server with the corresponding `--local-provisioner` value and wait for
+its API to serve. It receives `agent stop NODE` or `agent start NODE` to
+stop or start the worker agent process. Preserve running containers and
+mounts, including the driver and both controller sidecars, while the
+agent is stopped. For installed systemd agents these actions are
+`systemctl stop litek8s-agent` and `systemctl start litek8s-agent` on the
+selected worker, with `KillMode=process`.
+
+The gate verifies each provisioner's PV source and owner, retention of
+the original local checksum, and pending claims for disabled local
+provisioning and explicit classless storage. It deletes a mounted CSI
+consumer with the worker agent stopped and checks that the attachment
+stays in place. After the agent returns it waits for detach, verifies
+the checksum after reattachment, and checks Delete reclaim. The pinned
+driver enforces unpublish and unstage before detach, and detach before
+volume deletion. The gate restores the defaults and local provisioning
+and removes its workloads. The driver and classes stay installed for
+the combined integration fixture.
+
+To run the same gate on the Kubernetes v1.33.13 reference with the
+baseline Rancher local-path-provisioner, use `--reference-setup-only`
+with the setup command and `--reference` with the gate. The gate scales
+the reference local provisioner to zero and restores it. The hook stops
+and starts the reference worker's kubelet.
+
+The v1.33.13 PV controller binds existing PVs independently of dynamic
+provisioning and delegates new external volumes using the claim's
+provisioner annotation. Upstream also assigns a default retroactively
+to eligible pending claims created while there was no default. In
+litek8s, default selection occurs at claim creation. On the reference
+cluster the attach/detach controller normally waits for the kubelet to
+report that the volume is no longer in use and has forced-detach paths.
+litek8s waits for the agent to confirm mount cleanup through the Pod
+finalizer. The external-attacher owns the driver's controller attach and
+detach calls in both profiles.
+[Kubernetes PV controller v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/controller/volume/persistentvolume/pv_controller.go)
+· [Kubernetes attach/detach reconciler v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/controller/volume/attachdetach/reconciler/reconciler.go)
+· [CSI external-attacher v4.8.0](https://github.com/kubernetes-csi/external-attacher/blob/v4.8.0/pkg/controller/csi_handler.go)
+· [Hostpath CSI controller v1.15.0](https://github.com/kubernetes-csi/csi-driver-host-path/blob/v1.15.0/pkg/hostpath/controllerserver.go)
 
 ## Workload controllers
 

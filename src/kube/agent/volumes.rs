@@ -21,6 +21,7 @@ use serde_json::Value;
 use super::Agent;
 use super::runtime::{LABEL_POD_UID, PodRuntime};
 use crate::kube::controllers::local_volume::{self, Backing};
+use crate::kube::controllers::{csi, scheduler, util};
 use crate::kube::quantity;
 
 #[derive(Debug, Clone)]
@@ -322,16 +323,25 @@ impl<R: PodRuntime> Agent<R> {
                 let pv = s(&pvc, "/spec/volumeName");
                 let capacity = pv_obj.pointer("/spec/capacity/storage").and_then(Value::as_str).and_then(crate::kube::quantity::parse_units);
                 let read_only = volume.pointer("/persistentVolumeClaim/readOnly").and_then(Value::as_bool) == Some(true);
-                if pv_obj.pointer("/spec/csi").is_some_and(|source| !source.is_null()) {
-                    let claim_ref = &pv_obj["spec"]["claimRef"];
-                    let matching = [("/uid", s(&pvc, "/metadata/uid")), ("/namespace", ns), ("/name", claim)]
-                        .into_iter().all(|(field, expected)| s(claim_ref, field) == expected);
-                    if !matching || s(&pvc, "/status/phase") != "Bound" {
+                if csi::has_csi_source(&pv_obj) {
+                    if !util::claim_bound_to_volume(&pvc, &pv_obj) {
                         return Err(format!("persistentvolume {pv:?} is not bound to claim {ns}/{claim}"));
+                    }
+                    if scheduler::volume_node_selector(&pv_obj).is_some()
+                        && !scheduler::volume_fits_node(&pv_obj, &self.current_volume_node().await?)
+                    {
+                        let node_name = &self.config().node_name;
+                        return Err(format!("persistentvolume {pv:?} node affinity conflicts with node {node_name:?}"));
                     }
                     let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
                     let read_only = read_only || pv_obj.pointer("/spec/csi/readOnly").and_then(Value::as_bool) == Some(true);
-                    let request = serde_json::json!({"pod": s(pod, "/metadata/name"), "uid": uid, "claim": claim});
+                    let request = serde_json::json!({
+                        "pod": s(pod, "/metadata/name"), "uid": uid,
+                        "claim": claim, "claimUid": util::uid(&pvc),
+                        "volumeUid": util::uid(&pv_obj),
+                        "driver": s(&pv_obj, "/spec/csi/driver"),
+                        "volumeHandle": s(&pv_obj, "/spec/csi/volumeHandle"),
+                    });
                     let inputs = self.lookup("csi-volume-context", ns, &request.to_string()).await?.ok_or("CSI volume is unavailable for this pod")?;
                     let path = csi.publish(pod, &pv_obj, &inputs, read_only).await.map_err(|e| e.to_string())?;
                     self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(), path: path.clone(), capacity: capacity.map(|c| c as u64) });
@@ -753,6 +763,60 @@ mod tests {
         assert!(!dir.path().join("untouched").exists());
     }
     use serde_json::json;
+
+    #[tokio::test]
+    async fn directly_assigned_pod_requires_bound_claim_identity_and_live_node_affinity() -> anyhow::Result<()> {
+        use super::super::{AgentConfig, podcert_e2e::FakeRuntime, run_local};
+        use crate::kube::ApiState;
+        use std::{sync::Arc, time::Duration};
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let root = tempfile::tempdir()?;
+        let agent = Agent::new(FakeRuntime::default(), AgentConfig {
+            node_name: "worker".into(), root_dir: root.path().to_owned(),
+            node: json!({"metadata": {"name": "worker"}}), node_ip: "10.0.0.1".into(),
+            devices: Default::default(), enable_csi: false,
+            service_dataplane: Default::default(),
+        });
+        let session = tokio::spawn(run_local(api.clone(), agent.clone(), 6443));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while agent.link().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+
+        let pod = json!({"metadata": {"namespace": "default", "name": "consumer", "uid": "pod-id"},
+            "spec": {"nodeName": "worker", "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]}});
+        let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata": {"name": "data", "annotations": {"pv.kubernetes.io/bind-completed": "yes"}},
+            "spec": {"volumeName": "disk", "storageClassName": "", "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}}}
+        }))?;
+        let mut pv = api.create_object("", "persistentvolumes", None, json!({"metadata": {"name": "disk"}, "spec": {
+            "hostPath": {"path": "/volume"}, "claimRef": {"namespace": "default", "name": "data", "uid": util::uid(&claim)},
+            "nodeAffinity": {"required": {"nodeSelectorTerms": [
+                {"matchExpressions": [{"key": "zone", "operator": "In", "values": ["west"]}]}
+            ]}}
+        }}))?;
+        let prepare = || agent.prepare_volumes(&pod, root.path(), &agent.config().node);
+        assert!(prepare().await.unwrap_err().contains("does not match the bound claim"));
+
+        pv["spec"]["claimRef"].as_object_mut().unwrap().remove("uid");
+        let mut pv = api.update_object("", "persistentvolumes", pv)?;
+        util::write_status(&api, "", "persistentvolumeclaims", &claim, json!({"phase": "Bound"}))?;
+        assert!(prepare().await.unwrap_err().contains("does not match the bound claim"));
+
+        pv["spec"]["claimRef"]["uid"] = json!(util::uid(&claim));
+        api.update_object("", "persistentvolumes", pv)?;
+        assert!(prepare().await.unwrap_err().contains("cannot be mounted on this node"));
+        let mut node = api.get_object("", "nodes", "", "worker").unwrap();
+        node["metadata"]["labels"]["zone"] = json!("west");
+        api.update_object("", "nodes", node)?;
+        let volumes = prepare().await.map_err(anyhow::Error::msg)?;
+        assert!(matches!(&volumes["data"], Prepared::Static { path, .. } if path == "/volume"));
+        session.abort();
+        Ok(())
+    }
 
     #[test]
     fn publishes_like_the_kubelet_atomic_writer() {

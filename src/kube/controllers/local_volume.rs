@@ -711,7 +711,7 @@ fn claim_lost(api: &ApiState, claim: &Value, reason: &str, message: &str) -> Res
     Ok(())
 }
 
-pub(super) fn reconcile_claim(
+pub(crate) fn reconcile_claim(
     api: &ApiState,
     ns: &str,
     name: &str,
@@ -723,20 +723,12 @@ pub(super) fn reconcile_claim(
         if !has_finalizer(&claim, CLAIM_PROTECTION) {
             return Ok(None);
         }
-        // A protected pending claim may have lost its StorageClass. Its
-        // finalizer follows Pod usage even when provisioning ownership is
-        // unknown. CSI keeps its separate unpublish rules.
-        let in_use =
-            if api.integrations().enable_csi && super::csi::claim_uses_csi(api.store(), &claim) {
-                api.store()
-                    .list("", "pods", Some(ns))
-                    .0
-                    .iter()
-                    .any(|pod| super::csi::uses_volume(pod, name))
-            } else {
-                claim_in_use(api, ns, name)
-            };
-        if !in_use {
+        // The claim stays protected while a scheduled Pod references it.
+        // CSI separately keeps each publication until unpublish is confirmed.
+        if !claim_in_use(api, ns, name) {
+            if super::csi::has_pending_assignment(&claim) {
+                return Ok(Some(std::time::Duration::from_secs(2)));
+            }
             protect(
                 api,
                 "persistentvolumeclaims",
