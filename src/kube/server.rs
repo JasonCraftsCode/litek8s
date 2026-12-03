@@ -2129,9 +2129,13 @@ fn allocates_node_ports(service: &Value) -> bool {
             || service.pointer("/spec/allocateLoadBalancerNodePorts").and_then(Value::as_bool) != Some(false))
 }
 
-/// `sessionAffinity`, `allocateLoadBalancerNodePorts` and
-/// `externalTrafficPolicy`, the Service defaults each mutating webhook
-/// sees. Allocation is not part of this pass.
+/// ClientIP affinity with no timeout, as `DefaultClientIPServiceAffinitySeconds`.
+const CLIENT_IP_AFFINITY_SECONDS: i64 = 10800;
+
+/// `sessionAffinity` (and its ClientIP timeout), `allocateLoadBalancerNodePorts`
+/// and `externalTrafficPolicy`, the Service defaults each mutating webhook
+/// sees. Allocation is not part of this pass. An empty port protocol is TCP,
+/// filled with the other port defaults before this runs.
 fn apply_documented_service_defaults(obj: &mut Value) {
     let load_balancer = super::service::is_load_balancer(obj);
     let external = super::service::externally_accessible(obj);
@@ -2139,11 +2143,33 @@ fn apply_documented_service_defaults(obj: &mut Value) {
     if spec.get("sessionAffinity").is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
         spec.insert("sessionAffinity".into(), json!("None"));
     }
+    default_client_ip_timeout(spec);
     if load_balancer && spec.get("allocateLoadBalancerNodePorts").is_none_or(|v| v.is_null()) {
         spec.insert("allocateLoadBalancerNodePorts".into(), json!(true));
     }
     if external && spec.get("externalTrafficPolicy").is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
         spec.insert("externalTrafficPolicy".into(), json!("Cluster"));
+    }
+}
+
+/// Fill a missing ClientIP timeout. An explicit timeout, including one a
+/// webhook just wrote, stays as it is.
+fn default_client_ip_timeout(spec: &mut serde_json::Map<String, Value>) {
+    if spec.get("sessionAffinity").and_then(Value::as_str) != Some("ClientIP") {
+        return;
+    }
+    let config = spec.entry("sessionAffinityConfig").or_insert_with(|| json!({}));
+    if config.is_null() {
+        *config = json!({});
+    }
+    let Some(config) = config.as_object_mut() else { return };
+    let client = config.entry("clientIP").or_insert_with(|| json!({}));
+    if client.is_null() {
+        *client = json!({});
+    }
+    let Some(client) = client.as_object_mut() else { return };
+    if client.get("timeoutSeconds").is_none_or(|value| value.is_null()) {
+        client.insert("timeoutSeconds".into(), json!(CLIENT_IP_AFFINITY_SECONDS));
     }
 }
 
@@ -4343,7 +4369,7 @@ impl ApiState {
                 if !port.is_object() {
                     return Err(ApiError::invalid_fields(rt, &name, &["spec.ports: Invalid value: entries must be objects".into()]));
                 }
-                if port.get("protocol").is_none() {
+                if port.get("protocol").is_none_or(|value| value.is_null() || value.as_str() == Some("")) {
                     port["protocol"] = json!("TCP");
                 }
                 // Unset, 0 or "" (protobuf clients always send one) means the port.
@@ -5664,5 +5690,57 @@ mod tests {
         assert!(api.get_object("", "events", "default", "old").is_none());
         assert!(api.get_object("events.k8s.io", "events", "default", "old").is_none());
         assert!(api.get_object("", "events", "default", "new").is_some());
+    }
+
+    #[test]
+    fn service_defaults_fill_client_ip_timeout_and_empty_protocol_before_allocation() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let rt = api.resource("", "services").unwrap();
+        let mut plain = json!({
+            "metadata": {"name": "plain", "namespace": "default"},
+            "spec": {"ports": [{"name": "http", "port": 80, "protocol": ""}]},
+        });
+        ApiState::default_service_fields(&rt, &mut plain).unwrap();
+        assert_eq!(plain["spec"]["sessionAffinity"], "None");
+        assert!(plain["spec"].get("sessionAffinityConfig").is_none(), "{}", plain["spec"]);
+        assert_eq!(plain["spec"]["ports"][0]["protocol"], "TCP");
+        assert!(plain["spec"].get("externalTrafficPolicy").is_none(), "{}", plain["spec"]);
+        assert!(plain["spec"]["ports"][0].get("nodePort").is_none(), "{}", plain["spec"]);
+
+        let mut obj = json!({
+            "metadata": {"name": "svc", "namespace": "default"},
+            "spec": {
+                "type": "LoadBalancer",
+                "sessionAffinity": "ClientIP",
+                "sessionAffinityConfig": {"clientIP": {"timeoutSeconds": null}},
+                "ports": [
+                    {"name": "http", "port": 80, "protocol": ""},
+                    {"name": "dns", "port": 53, "protocol": "UDP"}
+                ]
+            }
+        });
+        ApiState::default_service_fields(&rt, &mut obj).unwrap();
+        assert_eq!(obj["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"], 10800);
+        assert_eq!(obj["spec"]["ports"][0]["protocol"], "TCP");
+        assert_eq!(obj["spec"]["ports"][1]["protocol"], "UDP");
+        assert_eq!(obj["spec"]["externalTrafficPolicy"], "Cluster");
+        assert_eq!(obj["spec"]["allocateLoadBalancerNodePorts"], true);
+        assert!(obj["spec"]["ports"][0].get("nodePort").is_none(), "allocation stays later: {}", obj["spec"]);
+
+        obj["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"] = json!(30);
+        obj["spec"]["ports"][0]["protocol"] = json!("");
+        ApiState::default_service_fields(&rt, &mut obj).unwrap();
+        assert_eq!(obj["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"], 30);
+        assert_eq!(obj["spec"]["ports"][0]["protocol"], "TCP");
+
+        let mut allocation = api.service_allocation(false);
+        api.finish_service_write(&rt, None, Some("default"), None, &mut obj, &mut allocation).unwrap();
+        let node_port = obj["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+        let dns_port = obj["spec"]["ports"][1]["nodePort"].as_i64().unwrap();
+        assert!((30000..=32767).contains(&node_port) && (30000..=32767).contains(&dns_port) && node_port != dns_port);
+        assert_eq!(obj["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"], 30);
+        assert_eq!(obj["spec"]["ports"][0]["protocol"], "TCP");
+        assert_eq!(obj["spec"]["ports"][1]["protocol"], "UDP");
+        assert!(obj["spec"]["clusterIP"].as_str().unwrap().starts_with("10.43."));
     }
 }

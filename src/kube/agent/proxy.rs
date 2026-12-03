@@ -51,19 +51,23 @@ struct Services {
 type Listeners = Mutex<HashMap<u16, (PortKind, JoinHandle<()>)>>;
 
 #[derive(Default)]
+struct PodNetworks {
+    local: Vec<(u32, u8)>,
+    peers: Vec<(u32, u8)>,
+}
+
+#[derive(Default)]
 pub(crate) struct Proxy {
     services: Mutex<Services>,
     changed: Notify,
     node: String,
     node_ip: Option<IpAddr>,
-    /// Pod networks whose clients use cluster endpoints under Local policy
-    /// (this node's pod CIDR, the cluster CIDR, and peer pod CIDRs). An
-    /// overlay source stays inside those networks.
-    pod_networks: Mutex<Vec<(u32, u8)>>,
-    /// Addresses of this host and of other nodes. Installed crun masquerades
-    /// a pod that dials another node's NodePort, so the receiver sees the
-    /// sending node's address rather than the pod's.
-    node_addresses: Mutex<HashSet<IpAddr>>,
+    /// Pod networks whose clients use cluster endpoints under Local policy.
+    /// `local` is this node's pod CIDR and the cluster CIDR. `peers` is the
+    /// latest peer list and is replaced when that list changes. An overlay
+    /// source stays inside those networks. A remote host is not a pod, even
+    /// when it uses an address installed crun used to masquerade as.
+    pod_networks: Mutex<PodNetworks>,
     pending_sync: Mutex<Option<Instant>>,
     node_ports: Listeners,
     /// Listeners on the dev host's loopback, see [`crate::dev::broker`].
@@ -94,19 +98,6 @@ fn ipv4_network_contains(net: (u32, u8), ip: std::net::Ipv4Addr) -> bool {
     let (addr, prefix) = net;
     let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
     (u32::from(ip) & mask) == addr
-}
-
-/// A node address, or the host of a `host:port` endpoint. Loopback and
-/// unspecified addresses are not node identities.
-fn node_address(text: &str) -> Option<IpAddr> {
-    let text = text.trim();
-    let parsed = text.parse::<IpAddr>().ok().or_else(|| {
-        let (host, port) = text.rsplit_once(':')?;
-        port.parse::<u16>().ok()?;
-        host.parse().ok()
-    })?;
-    let ip = parsed.to_canonical();
-    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
 }
 
 fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
@@ -145,30 +136,35 @@ impl Proxy {
         Self { node, node_ip: node_ip.parse().ok(), ..Self::default() }
     }
 
-    /// Remember pod CIDRs. A source in one of them is a pod client.
+    /// Remember this node's own pod networks. A source in one of them is a
+    /// pod client. Peer networks are replaced separately.
     pub(crate) fn recognize_pod_networks(&self, cidrs: impl IntoIterator<Item = impl AsRef<str>>) {
         let mut nets = self.pod_networks.lock().unwrap();
         for cidr in cidrs {
             if let Some(net) = ipv4_network(cidr.as_ref()) {
-                if !nets.contains(&net) {
-                    nets.push(net);
+                if !nets.local.contains(&net) {
+                    nets.local.push(net);
                 }
             }
         }
     }
 
-    /// Remember node and host addresses (`192.0.2.10` or `192.0.2.10:51820`).
-    pub(crate) fn recognize_node_addresses(&self, addrs: impl IntoIterator<Item = impl AsRef<str>>) {
-        let mut known = self.node_addresses.lock().unwrap();
-        for addr in addrs {
-            if let Some(ip) = node_address(addr.as_ref()) {
-                known.insert(ip);
+    /// Replace peer pod networks with the current list. A peer that left,
+    /// and a CIDR that was only observed for it, stops counting.
+    pub(crate) fn set_peer_pod_networks(&self, cidrs: impl IntoIterator<Item = impl AsRef<str>>) {
+        let mut peers = Vec::new();
+        for cidr in cidrs {
+            if let Some(net) = ipv4_network(cidr.as_ref()) {
+                if !peers.contains(&net) {
+                    peers.push(net);
+                }
             }
         }
+        self.pod_networks.lock().unwrap().peers = peers;
     }
 
     /// Host traffic and pod clients keep cluster-wide endpoints. A LAN
-    /// client that is not a known node does not.
+    /// client, and a remote host, do not.
     ///
     /// `arrived_on` is the address the accepted socket was reached on. With
     /// `--publish all`, a Linux dev host dialing its own LAN address is
@@ -185,11 +181,9 @@ impl Proxy {
         }) {
             return true;
         }
-        if self.node_addresses.lock().unwrap().contains(&source) {
-            return true;
-        }
         let IpAddr::V4(ip) = source else { return false };
-        self.pod_networks.lock().unwrap().iter().any(|net| ipv4_network_contains(*net, ip))
+        let nets = self.pod_networks.lock().unwrap();
+        nets.local.iter().chain(nets.peers.iter()).any(|net| ipv4_network_contains(*net, ip))
     }
 
     pub(crate) fn welcome(&self, owner: Option<LoadBalancerOwner>) {
@@ -728,23 +722,27 @@ mod tests {
         for source in [[127, 0, 0, 1], [192, 168, 77, 81], [10, 42, 1, 9], [10, 42, 8, 4]] {
             assert_eq!(proxy.port_target(32000, PortKind::NodePort, source.into(), None).0, remote, "{source:?}");
         }
-        // An address this proxy has not been told is a node stays external,
-        // as does a LAN client, including one that reached a published address.
+        // A remote host stays external, including one reached on a published
+        // address. So does a LAN client.
         let published = IpAddr::from([192, 168, 1, 20]);
         let lan = IpAddr::from([203, 0, 113, 5]);
-        for source in [IpAddr::from([192, 168, 77, 90]), lan] {
+        let remote_host = IpAddr::from([192, 168, 77, 90]);
+        for source in [remote_host, lan] {
             assert!(proxy.port_target(32000, PortKind::NodePort, source, Some(published)).0.is_empty(), "{source}");
         }
         // The dev host dialing its own published LAN address is host traffic
         // even though that address is not the cell's node IP.
         assert_eq!(proxy.port_target(32000, PortKind::NodePort, published, Some(published)).0, remote);
-        // Installed crun presents a masqueraded pod as the sending node's
-        // endpoint. A peer pod CIDR covers an overlay source the cluster
-        // CIDR was not given.
-        proxy.recognize_node_addresses(["192.168.77.90:51820", "not-an-ip", "0.0.0.0", "127.0.0.1"]);
-        proxy.recognize_pod_networks(["198.18.0.0/15"]);
-        assert_eq!(proxy.port_target(32000, PortKind::NodePort, [192, 168, 77, 90].into(), Some(published)).0, remote);
+        // A peer pod CIDR covers an overlay source the cluster CIDR was not
+        // given. The next peer list drops it. The remote host address is
+        // never treated as a pod.
+        proxy.set_peer_pod_networks(["198.18.0.0/15", "not-a-cidr"]);
         assert_eq!(proxy.port_target(32000, PortKind::NodePort, [198, 18, 1, 9].into(), None).0, remote);
+        assert!(proxy.port_target(32000, PortKind::NodePort, remote_host, Some(published)).0.is_empty());
+        proxy.set_peer_pod_networks(["198.51.100.0/24"]);
+        assert!(proxy.port_target(32000, PortKind::NodePort, [198, 18, 1, 9].into(), None).0.is_empty());
+        assert_eq!(proxy.port_target(32000, PortKind::NodePort, [198, 51, 100, 9].into(), None).0, remote);
+        assert_eq!(proxy.port_target(32000, PortKind::NodePort, [10, 42, 1, 9].into(), None).0, remote);
         assert!(proxy.port_target(32000, PortKind::NodePort, lan, Some(published)).0.is_empty());
         assert_eq!(proxy.health_check(32001).0, 0);
         assert_eq!(proxy.wanted_ports(true), BTreeMap::from([(32000, PortKind::NodePort), (32001, PortKind::HealthCheck)]));

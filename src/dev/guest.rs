@@ -223,10 +223,20 @@ pub fn parse_dhcp_reply(buf: &[u8], xid: u32) -> Option<(u8, Lease)> {
 /// One process splices into several cells. A count keyed only by address
 /// would skip the route in the second cell and, depending on which splice
 /// closed first, delete it from the wrong namespace.
+/// One forwarded address in one network namespace. `created` is set only
+/// when the first splice installed the kernel route. A route that was
+/// already there is shared and left in place.
+#[derive(Debug)]
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+struct RouteSlot {
+    users: usize,
+    created: bool,
+}
+
 #[derive(Debug)]
 #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
 struct RouteRegistry {
-    counts: std::collections::BTreeMap<(u64, std::net::Ipv4Addr), usize>,
+    counts: std::collections::BTreeMap<(u64, std::net::Ipv4Addr), RouteSlot>,
 }
 
 #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
@@ -236,20 +246,26 @@ impl RouteRegistry {
     }
 
     fn needs_install(&self, netns: u64, ip: std::net::Ipv4Addr) -> bool {
-        self.counts.get(&(netns, ip)).copied().unwrap_or(0) == 0
+        !self.counts.contains_key(&(netns, ip))
     }
 
-    fn retain(&mut self, netns: u64, ip: std::net::Ipv4Addr) {
-        *self.counts.entry((netns, ip)).or_insert(0) += 1;
+    /// `created` matters for the first user: later splices share that route.
+    fn retain(&mut self, netns: u64, ip: std::net::Ipv4Addr, created: bool) {
+        let slot = self.counts.entry((netns, ip)).or_insert(RouteSlot { users: 0, created });
+        if slot.users == 0 {
+            slot.created = created;
+        }
+        slot.users += 1;
     }
 
-    /// `true` when this namespace's last splice released `ip`.
+    /// `true` when the last splice released a route this registry created.
     fn release(&mut self, netns: u64, ip: std::net::Ipv4Addr) -> bool {
-        let Some(count) = self.counts.get_mut(&(netns, ip)) else { return false };
-        *count = count.saturating_sub(1);
-        if *count == 0 {
+        let Some(slot) = self.counts.get_mut(&(netns, ip)) else { return false };
+        slot.users = slot.users.saturating_sub(1);
+        if slot.users == 0 {
+            let created = slot.created;
             self.counts.remove(&(netns, ip));
-            true
+            created
         } else {
             false
         }
@@ -338,10 +354,11 @@ mod init {
         fn install(ip: std::net::Ipv4Addr) -> std::io::Result<Self> {
             let netns = current_netns();
             let mut routes = super::LOCAL_ROUTES.lock().unwrap_or_else(|e| e.into_inner());
-            if routes.needs_install(netns, ip) {
-                local_route(true, ip)?;
-            }
-            routes.retain(netns, ip);
+            // The lock stays for the netlink exchange: two splices must not
+            // both decide they created the route. The call itself does not
+            // await.
+            let created = if routes.needs_install(netns, ip) { local_route(true, ip)? } else { false };
+            routes.retain(netns, ip, created);
             Ok(Self { netns, ip })
         }
     }
@@ -358,20 +375,23 @@ mod init {
     }
 
     /// `ip route` equivalent in this thread's netns: `local <ip>/32 dev lo`.
-    fn local_route(add: bool, ip: std::net::Ipv4Addr) -> std::io::Result<()> {
+    /// Adding asks to create the route and fails with `EEXIST` when one is
+    /// already there, so a pre-existing route is not replaced. `Ok(true)`
+    /// means this call created it.
+    fn local_route(add: bool, ip: std::net::Ipv4Addr) -> std::io::Result<bool> {
         const NETLINK_ROUTE: i32 = 0;
         const RTM_NEWROUTE: u16 = 24;
         const RTM_DELROUTE: u16 = 25;
         const NLM_F_REQUEST: u16 = 1;
         const NLM_F_ACK: u16 = 4;
         const NLM_F_CREATE: u16 = 0x400;
-        const NLM_F_REPLACE: u16 = 0x100;
+        const NLM_F_EXCL: u16 = 0x200;
         const NLMSG_ERROR: u16 = 2;
         let name = std::ffi::CString::new("lo").unwrap();
         // SAFETY: if_nametoindex reads a C string we own.
         let idx = unsafe { libc::if_nametoindex(name.as_ptr()) };
         let ifindex: i32 = if idx == 0 { 1 } else { idx as i32 };
-        let flags = if add { NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE } else { NLM_F_REQUEST | NLM_F_ACK };
+        let flags = if add { NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL } else { NLM_F_REQUEST | NLM_F_ACK };
         let kind = if add { RTM_NEWROUTE } else { RTM_DELROUTE };
         let mut msg = Vec::with_capacity(64);
         msg.extend_from_slice(&0u32.to_ne_bytes());
@@ -417,8 +437,12 @@ mod init {
                 return Err(std::io::Error::other("route netlink ack missing"));
             }
             let code = i32::from_ne_bytes(buf[16..20].try_into().unwrap());
-            if code == 0 || (add && code == -libc::EEXIST) || (!add && code == -libc::ESRCH) {
-                return Ok(());
+            if code == 0 {
+                return Ok(add);
+            }
+            // Someone else's route, or a delete of a route already gone.
+            if (add && code == -libc::EEXIST) || (!add && code == -libc::ESRCH) {
+                return Ok(false);
             }
             Err(std::io::Error::from_raw_os_error(-code))
         }
@@ -448,7 +472,7 @@ mod init {
         let route = LocalRoute::install(source)?;
         let dest = node_ipv4().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no node address"))?;
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
-        socket.set_nodelay(true)?;
+        socket.set_tcp_nodelay(true)?;
         let bind_at = socket2::SockAddr::from(std::net::SocketAddr::from(std::net::SocketAddrV4::new(source, 0)));
         let peer = socket2::SockAddr::from(std::net::SocketAddr::from(std::net::SocketAddrV4::new(dest, port)));
         socket.bind(&bind_at)?;
@@ -1053,12 +1077,12 @@ mod tests {
         let ip = "192.0.2.8".parse().unwrap();
         let (cell_a, cell_b) = (11, 22);
         assert!(routes.needs_install(cell_a, ip));
-        routes.retain(cell_a, ip);
+        routes.retain(cell_a, ip, true);
         // The same LAN client in another cell still needs a route there.
         assert!(routes.needs_install(cell_b, ip));
-        routes.retain(cell_b, ip);
-        routes.retain(cell_a, ip);
-        // Closing one cell removes only that cell's route.
+        routes.retain(cell_b, ip, true);
+        routes.retain(cell_a, ip, false);
+        // Closing one cell removes only the route that cell created.
         assert!(routes.release(cell_b, ip));
         assert!(routes.needs_install(cell_b, ip));
         assert!(!routes.needs_install(cell_a, ip));
@@ -1067,6 +1091,13 @@ mod tests {
         assert!(routes.release(cell_a, ip));
         assert!(routes.needs_install(cell_a, ip));
         assert!(!routes.release(cell_a, ip));
+        // A route that was already in the kernel is shared and never deleted,
+        // even when a later splice asks to claim it.
+        routes.retain(cell_a, ip, false);
+        routes.retain(cell_a, ip, true);
+        assert!(!routes.release(cell_a, ip));
+        assert!(!routes.release(cell_a, ip));
+        assert!(routes.needs_install(cell_a, ip));
     }
 
     #[test]
