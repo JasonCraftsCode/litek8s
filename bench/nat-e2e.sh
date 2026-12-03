@@ -32,7 +32,8 @@
 # Env: LITEK8S_BIN (a linux binary; default: bench/build-linux.sh),
 # E2E_KEEP=1 keeps the VMs after a pass, E2E_PHASES (default "1 2 3 4 5 6"),
 # E2E_SYMMETRIC=1 makes lkn3's NAT symmetric (random ports),
-# E2E_KUBE_PORT (16472), BENCH_LAN_PORT (47750).
+# E2E_REGISTRY_MIRROR (optional public image mirror), E2E_KUBE_PORT (16472),
+# BENCH_LAN_PORT (47750).
 # On an x86_64 Linux host (omarchy) use BENCH_LAN_MCAST=1.
 set -euo pipefail
 
@@ -44,6 +45,7 @@ STATE="$WORK/nat-e2e"
 KPORT="${E2E_KUBE_PORT:-16472}"
 export BENCH_LAN_PORT="${BENCH_LAN_PORT:-47750}"
 KCFG="$STATE/kubeconfig"
+SERVER_KCFG=/var/lib/litek8s/apiserver/nat-admin.kubeconfig
 HOMES=(lkn2 lkn3)
 SERVER=lkn1
 HOME_IP=10.99.0.2
@@ -76,6 +78,11 @@ install_node() { # name binary
   r "$1" 'command -v crun >/dev/null || { sudo apt-get update -qq >/dev/null; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables conntrack >/dev/null; }'
   "$VM" scp "$1" "$2" /tmp/litek8s
   r "$1" 'sudo install -m 0755 /tmp/litek8s /usr/local/bin/litek8s && rm /tmp/litek8s'
+  if [[ -n ${E2E_REGISTRY_MIRROR:-} ]]; then
+    printf 'mirrors:\n  docker.io:\n    endpoint: ["%s"]\n' "$E2E_REGISTRY_MIRROR" |
+      r "$1" 'sudo install -d -m 0755 /etc/litek8s &&
+        sudo tee /etc/litek8s/registries.yaml >/dev/null'
+  fi
 }
 
 # A home: the agent's network namespace behind a NAT on the VM, set up at
@@ -113,7 +120,8 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-ExecStart=/usr/local/bin/litek8s apiserver --listen 0.0.0.0:6443 --data-dir /var/lib/litek8s/apiserver --node-ip $(lan_ip "$name") --runtime crun --node-monitor-grace-period 40s
+Environment=LITEK8S_HOME=/var/lib/litek8s/home
+ExecStart=/usr/local/bin/litek8s apiserver --listen 0.0.0.0:6443 --data-dir /var/lib/litek8s/apiserver --kubeconfig $SERVER_KCFG --node-ip $(lan_ip "$name") --runtime crun --node-monitor-grace-period 40s
 Restart=always
 RestartSec=2
 KillMode=process
@@ -131,6 +139,7 @@ Requires=lk-home-net.service
 StartLimitIntervalSec=0
 
 [Service]
+Environment=LITEK8S_HOME=/var/lib/litek8s/home
 EnvironmentFile=/etc/litek8s/agent.env
 # ip netns exec also mounts the namespace's own /sys (crun looks up links
 # there; systemd's NetworkNamespacePath= would leave the host's), without
@@ -169,7 +178,7 @@ start_server() {
   units "$SERVER" | r "$SERVER" 'sudo tee /etc/systemd/system/litek8s-apiserver.service >/dev/null'
   r "$SERVER" 'sudo systemctl daemon-reload && sudo systemctl enable --now litek8s-apiserver >/dev/null 2>&1; sudo systemctl restart litek8s-apiserver'
   for _ in $(seq 1 60); do
-    r "$SERVER" 'test -s /var/lib/litek8s/apiserver/join-token' 2>/dev/null && break
+    r "$SERVER" "sudo test -s /var/lib/litek8s/apiserver/join-token && sudo test -s '$SERVER_KCFG'" 2>/dev/null && break
     sleep 1
   done
   r "$SERVER" 'sudo cat /var/lib/litek8s/apiserver/join-token' >"$STATE/token"
@@ -187,7 +196,7 @@ start_home() { # name
 }
 
 tunnel() {
-  local pidfile="$STATE/tunnel.pid" key
+  local pidfile="$STATE/tunnel.pid" key cluster
   [[ -f "$pidfile" ]] && kill "$(cat "$pidfile")" 2>/dev/null || true
   key="$("$VM" key)"
   (
@@ -199,21 +208,13 @@ tunnel() {
     done
   ) >/dev/null 2>&1 &
   echo $! >"$pidfile"
-  cat >"$KCFG" <<EOF
-apiVersion: v1
-kind: Config
-clusters:
-- name: nat-e2e
-  cluster: {server: "http://127.0.0.1:$KPORT"}
-contexts:
-- name: nat-e2e
-  context: {cluster: nat-e2e, user: nat-e2e}
-current-context: nat-e2e
-users:
-- name: nat-e2e
-  user: {}
-EOF
-  wait_until 60 "the API server through the tunnel" k get --raw /healthz
+  (umask 077; r "$SERVER" "sudo cat '$SERVER_KCFG'" > "$KCFG.tmp")
+  cluster=$(kubectl --kubeconfig "$KCFG.tmp" config view --minify -o jsonpath='{.contexts[0].context.cluster}')
+  test -n "$cluster"
+  kubectl --kubeconfig "$KCFG.tmp" config set-cluster "$cluster" \
+    --server="https://127.0.0.1:$KPORT" --tls-server-name=kubernetes.default.svc >/dev/null
+  mv "$KCFG.tmp" "$KCFG"
+  wait_until 60 "the authenticated API server through the tunnel" k get nodes
 }
 
 # Cut (or restore) the path between two nodes: on each home, drop what its
@@ -362,7 +363,8 @@ phase_relay() {
   # The metrics API sees it too, and `litek8s tree` shows the route.
   wait_until 90 "relayed bytes in the metrics" bash -c "kubectl --kubeconfig '$KCFG' get --raw '/prometheus/api/v1/query?query=litek8s_overlay_relayed_bytes_total' | grep -q '\"$SERVER\"'"
   wait_until 90 "peer metrics show lkn3 relayed" bash -c "kubectl --kubeconfig '$KCFG' get --raw '/prometheus/api/v1/query?query=litek8s_overlay_peer_relayed%3D%3D1' | grep -q '\"lkn3\"'"
-  KUBECONFIG="$KCFG" "$BIN" tree --context nat-e2e --once | tee "$STATE/tree.txt" >&2
+  r "$SERVER" "sudo env KUBECONFIG='$SERVER_KCFG' /usr/local/bin/litek8s tree --once" |
+    tee "$STATE/tree.txt" >&2
   grep -q "Node lkn2 .*overlay: lkn3 via $SERVER" "$STATE/tree.txt" || fail "litek8s tree does not show lkn2's route to lkn3"
 }
 
