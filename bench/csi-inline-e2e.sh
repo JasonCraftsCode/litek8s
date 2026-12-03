@@ -160,8 +160,12 @@ spec:
     hostPath: {path: /var/lib/litek8s-spec12-csi-inline-data, type: DirectoryOrCreate}
 YAML
 ready driver
-k wait "csinode/$node" --for=create --timeout=90s
-k wait "csinode/$node" --for="jsonpath={.spec.drivers[?(@.name==\"$driver\")].name}=$driver" --timeout=90s
+registration_deadline=$((SECONDS + 90))
+until k --request-timeout=5s get "csinode/$node" -o json 2>/dev/null |
+    jq -e --arg driver "$driver" 'any((.spec.drivers // [])[]; .name == $driver)' >/dev/null; do
+    ((SECONDS < registration_deadline)) || die "CSI driver $driver did not register on $node"
+    sleep 2
+done
 
 echo "Checking a registered driver that only supports Persistent volumes"
 consumer refused
