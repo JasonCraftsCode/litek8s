@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -27,7 +27,7 @@ use super::runtime::{
     LABEL_SERVICE_ENV_HASH, LABEL_VOLUME_SOURCES_HASH, MountSource, MountSpec, PodRuntime, Propagation, RuntimeContainer, RuntimeContainerState, SandboxInfo, SandboxSpec,
 };
 use super::volumes::{self, Prepared};
-use super::{Agent, ImageError, ImagePull, ImagePullPolicy, PodView};
+use super::{Agent, ImageError, ImagePull, ImagePullPolicy, Link, PodView};
 use crate::kube::controllers::util::hash_of;
 use crate::kube::quantity;
 
@@ -189,7 +189,7 @@ struct Worker<R: PodRuntime> {
     blocked: Option<(String, String)>,
     start_time: String,
     condition_times: HashMap<String, (String, String)>,
-    last_sent: Option<Value>,
+    last_sent: Option<(Weak<Link>, Value)>,
     wake_at: Option<Instant>,
     /// An answer to a pending PodCertificateRequest arrived.
     certs_due_now: bool,
@@ -296,7 +296,7 @@ pub(crate) async fn run<R: PodRuntime>(
                 w.on_exit(&id).await;
             }
         }
-        if adopted && !finished {
+        let report_link = if adopted && !finished {
             if !w.terminal {
                 let had_volumes = w.volumes.is_some();
                 w.step().await;
@@ -314,15 +314,18 @@ pub(crate) async fn run<R: PodRuntime>(
                 }
             }
             w.publish_view();
-            w.report().await;
-        }
+            w.report().await
+        } else {
+            // The API already records the terminal status for adopted Pods.
+            agent.link()
+        };
         if adopted && w.terminal {
             // Also finish release for Pods whose terminal phase survived an
             // agent restart. Their recorded status is already authoritative.
             w.release_terminal_sandbox().await;
             if w.sandbox_stopped {
                 if w.release_devices(false).await {
-                    w.release_completed_resources().await;
+                    w.release_completed_resources(report_link.as_deref()).await;
                 } else {
                     w.wake_in(CLEANUP_RETRY);
                 }
@@ -529,8 +532,8 @@ impl<R: PodRuntime> Worker<R> {
             if report_due && report_pending {
                 reports.reset();
                 let csi_released = csi_done && csi_protected && self.csi_cleanup_confirmed();
-                if csi_released || dra_released {
-                    self.try_report_stopped(csi_released, dra_released);
+                if (csi_released || dra_released) && let Some(link) = self.agent.link() {
+                    self.try_report_stopped(&link, csi_released, dra_released);
                 }
             }
 
@@ -638,15 +641,13 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
-    fn try_report_stopped(&self, csi_released: bool, dra_released: bool) {
+    fn try_report_stopped(&self, link: &Link, csi_released: bool, dra_released: bool) {
         // A full or disconnected session leaves protection in place. The
         // worker retries while polling both drivers independently.
-        if let Some(link) = self.agent.link() {
-            let _ = link.tx.try_send(Frame::Control(self.stopped_notice(csi_released, dra_released)));
-        }
+        let _ = link.tx.try_send(Frame::Control(self.stopped_notice(csi_released, dra_released)));
     }
 
-    async fn release_completed_resources(&mut self) {
+    async fn release_completed_resources(&mut self, report_link: Option<&Link>) {
         use crate::kube::controllers::{csi, dra};
 
         let csi_protected = csi::pod_protected(&self.pod);
@@ -669,13 +670,13 @@ impl<R: PodRuntime> Worker<R> {
                     eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid);
                     return;
                 }
-                if self.csi_cleanup_confirmed() {
-                    self.try_report_stopped(true, false);
+                if self.csi_cleanup_confirmed() && let Some(link) = report_link {
+                    self.try_report_stopped(link, true, false);
                 }
             },
             async {
-                if release_dra && self.release_dra().await && dra_protected {
-                    self.try_report_stopped(false, true);
+                if release_dra && self.release_dra().await && dra_protected && let Some(link) = report_link {
+                    self.try_report_stopped(link, false, true);
                 }
             },
         );
@@ -2837,12 +2838,15 @@ impl<R: PodRuntime> Worker<R> {
         status
     }
 
-    async fn report(&mut self) {
+    // Release notices use the same link as the terminal status so the API
+    // observes the phase change before it acts on cleanup.
+    async fn report(&mut self) -> Option<Arc<Link>> {
         let status = self.status();
-        if self.last_sent.as_ref() == Some(&status) {
-            return;
+        let link = self.agent.link()?;
+        let session = Arc::downgrade(&link);
+        if self.last_sent.as_ref().is_some_and(|(last_link, last_status)| last_link.ptr_eq(&session) && *last_status == status) {
+            return Some(link);
         }
-        let Some(link) = self.agent.link() else { return };
         let msg = Message::PodStatus { namespace: self.ns.clone(), name: self.name.clone(), uid: self.uid.clone(), status: status.clone() };
         let sent = if self.terminal {
             // Terminal cleanup must continue while the session queue is full.
@@ -2851,10 +2855,13 @@ impl<R: PodRuntime> Worker<R> {
             link.send(msg).await
         };
         if sent {
-            self.last_sent = Some(status);
-        } else if self.terminal {
+            self.last_sent = Some((session, status));
+            return Some(link);
+        }
+        if self.terminal {
             self.wake_in(CLEANUP_RETRY);
         }
+        None
     }
 
     fn publish_view(&self) {

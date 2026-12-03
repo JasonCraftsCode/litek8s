@@ -541,6 +541,11 @@ mod tests {
         assert_terminal_pod_releases_dra(CleanupCase::TerminalFullQueue).await;
     }
 
+    #[tokio::test]
+    async fn terminal_status_precedes_release_when_the_queue_drains_during_cleanup() {
+        assert_terminal_pod_releases_dra(CleanupCase::TerminalQueueDrains).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum CleanupCase {
         Terminal,
@@ -549,6 +554,7 @@ mod tests {
         FinalizerRemoved,
         DeletingFullQueue,
         TerminalFullQueue,
+        TerminalQueueDrains,
     }
 
     async fn assert_terminal_pod_releases_dra(case: CleanupCase) {
@@ -561,11 +567,12 @@ mod tests {
         use crate::kube::{server::ApiState, store::ObjectKey};
         use tokio::sync::{mpsc, oneshot};
 
-        let deleting = !matches!(case, CleanupCase::Terminal | CleanupCase::TerminalFullQueue);
+        let queue_drains = case == CleanupCase::TerminalQueueDrains;
+        let running = case == CleanupCase::TerminalFullQueue || queue_drains;
+        let deleting = case != CleanupCase::Terminal && !running;
         let reconnect = case == CleanupCase::Reconnect;
         let remove_finalizer = case == CleanupCase::FinalizerRemoved;
-        let full_queue = matches!(case, CleanupCase::DeletingFullQueue | CleanupCase::TerminalFullQueue);
-        let running = case == CleanupCase::TerminalFullQueue;
+        let full_queue = case == CleanupCase::DeletingFullQueue || running;
         let root = tempfile::tempdir().unwrap();
         let pod_uid = "test-terminal-csi-dra";
         let app = json!({"name": "app", "image": "cached:test"});
@@ -681,7 +688,7 @@ mod tests {
         let (unprepare_started, started) = oneshot::channel();
         let (resume, unprepare_resume) = oneshot::channel();
         let pause = Arc::new(Mutex::new(
-            (reconnect || remove_finalizer).then_some((unprepare_started, unprepare_resume)),
+            (reconnect || remove_finalizer || queue_drains).then_some((unprepare_started, unprepare_resume)),
         ));
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
@@ -844,12 +851,19 @@ mod tests {
                 rt.force_exited.store(true, Ordering::Relaxed);
                 agent.tell(pod_uid, PodMsg::Died("app".into()));
             }
-            // Free no capacity until the other driver has finished locally.
+            if queue_drains {
+                tokio::time::timeout(timeout, started).await.unwrap().unwrap();
+                assert!(matches!(messages.try_recv(), Ok(Frame::Control(Message::Heartbeat))));
+                resume.send(()).unwrap();
+            }
             wait_for_unprepare().await;
             if running {
                 assert!(rt.stopped.lock().unwrap().iter().any(|id| id == "sandbox"));
             }
-            assert!(matches!(messages.try_recv(), Ok(Frame::Control(Message::Heartbeat))));
+            if !queue_drains {
+                // Keep the queue full until local cleanup completes.
+                assert!(matches!(messages.try_recv(), Ok(Frame::Control(Message::Heartbeat))));
+            }
             if running {
                 agent.tell(pod_uid, PodMsg::Wake);
             }
@@ -864,6 +878,7 @@ mod tests {
                             agent.tell(pod_uid, PodMsg::Wake);
                         }
                         Frame::Control(Message::PodTerminated { uid, csi_released, dra_released, .. }) => {
+                            assert!(terminal_reported, "cleanup report overtook the terminal status");
                             assert_eq!(uid, pod_uid);
                             csi_reported |= csi_released;
                             dra_reported |= dra_released;
