@@ -69,6 +69,8 @@ pub enum Message {
     Get { id: u64, resource: String, namespace: String, name: String },
     /// The registered CSI drivers and their topology on this node.
     CsiNode { drivers: Vec<super::csi::DriverReport> },
+    /// The complete set of extended resources supplied by device plugins.
+    DevicePluginResources { resources: super::device_plugin::Resources },
     /// Sent every few seconds: renews the node's Lease. The server answers
     /// each with `HeartbeatAck`, so both ends notice a dead connection.
     Heartbeat,
@@ -140,6 +142,8 @@ pub enum Message {
         /// Absent on older servers: the agent keeps the incremental [`Message::ServiceUpdate`] flow.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         service_snapshot: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device_plugin_reports: bool,
     },
     HeartbeatAck,
     /// The other nodes of the pod overlay (all of them, each time), with

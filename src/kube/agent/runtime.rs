@@ -86,6 +86,8 @@ pub enum MountSource {
     Bind(String),
     /// The declared path of a bound hostPath PV.
     HostPath { path: String, subpath: Option<String>, create_dir: bool },
+    /// A bind source provided by a device plugin, which must already exist.
+    ExistingBind(String),
     /// A named runtime volume (emptyDir, persistent volumes).
     Volume { name: String, subpath: Option<String> },
     Tmpfs,
@@ -184,6 +186,13 @@ pub struct SandboxInfo {
     pub ip: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DeviceMapping {
+    pub host_path: String,
+    pub container_path: String,
+    pub permissions: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ContainerSpec {
     pub name: String,
@@ -231,9 +240,10 @@ pub struct ContainerSpec {
     pub share_process_namespace: bool,
     /// `spec.hostPID`: use the node's PID namespace.
     pub host_pid: bool,
-    /// CDI devices for the container, fully qualified (`nvidia.com/gpu=0`);
-    /// crun only.
+    /// CDI devices for the container, fully qualified (`nvidia.com/gpu=0`).
     pub cdi_devices: Vec<String>,
+    pub devices: Vec<DeviceMapping>,
+    pub annotations: HashMap<String, String>,
 }
 
 /// Why a container with `runAsNonRoot` may not start as `user` (the pod's
@@ -286,6 +296,8 @@ pub(crate) fn linux_machine_info(runtime_version: String) -> MachineInfo {
 #[derive(Debug, Clone, Default)]
 pub struct ContainerInfo {
     pub running: bool,
+    /// The runtime still has the container, but could not prove it had stopped.
+    pub state_unknown: bool,
     pub exit_code: Option<i64>,
     pub oom_killed: bool,
     pub started_at: Option<String>,
@@ -299,6 +311,9 @@ pub struct RuntimeContainer {
     pub id: String,
     pub labels: HashMap<String, String>,
     pub running: bool,
+    /// The runtime could not say whether the workload had stopped.
+    /// Teardown must not treat that as an exit.
+    pub state_unknown: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -710,6 +725,7 @@ fn docker_mount(m: &MountSpec) -> Result<Mount> {
             });
             (MountTypeEnum::BIND, Some(path.clone()), None)
         }
+        MountSource::ExistingBind(path) => (MountTypeEnum::BIND, Some(path.clone()), None),
         MountSource::Volume { name, subpath } => (
             MountTypeEnum::VOLUME,
             Some(name.clone()),
@@ -1046,6 +1062,7 @@ impl PodRuntime for DockerPods {
         let clean = |t: Option<String>| t.filter(|t| !t.starts_with("0001-"));
         Ok(Some(ContainerInfo {
             running: state.running.unwrap_or(false),
+            state_unknown: false,
             exit_code: state.exit_code,
             oom_killed: state.oom_killed.unwrap_or(false),
             started_at: clean(state.started_at),
@@ -1102,6 +1119,7 @@ impl PodRuntime for DockerPods {
                 id: c.id.unwrap_or_default(),
                 labels: c.labels.unwrap_or_default(),
                 running: c.state.as_deref() == Some("running"),
+                state_unknown: false,
             })
             .collect())
     }

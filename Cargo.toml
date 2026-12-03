@@ -44,6 +44,9 @@ clap_complete = "4.5"
 directories = "5.0.1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures-util = "0.3.31"
+# Device plugin registration normalizes the legacy Go Unix-socket authority
+# before Hyper validates the URI. Pin the low-level codec API it uses.
+h2 = { version = "=0.4.21", features = ["unstable"] }
 hex = "0.4.3"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }

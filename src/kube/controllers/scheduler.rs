@@ -54,21 +54,50 @@ fn is_daemon_pod(pod: &Value) -> bool {
 /// Requests of extended resources (anything but cpu, memory, storage and
 /// hugepages), in milli-units: (name, amount).
 pub(crate) fn extended_requests(spec: &Value) -> Vec<(String, i128)> {
+    fn requests(container: &Value) -> impl Iterator<Item = (&str, i128)> {
+        let requests = container.pointer("/resources/requests").and_then(Value::as_object);
+        let limits = container.pointer("/resources/limits").and_then(Value::as_object);
+        requests.into_iter().flatten()
+            .chain(limits.into_iter().flatten().filter(move |(name, _)| requests.is_none_or(|r| !r.contains_key(*name))))
+            .filter(|(name, _)| !matches!(name.as_str(), "cpu" | "memory" | "ephemeral-storage") && !name.starts_with("hugepages-"))
+            .map(|(name, value)| (name.as_str(), quantity::milli_of(value).unwrap_or(0)))
+            .filter(|(_, amount)| *amount > 0)
+    }
+
     let mut out: Vec<(String, i128)> = Vec::new();
     for c in spec.get("containers").and_then(Value::as_array).into_iter().flatten() {
-        let reqs = c.pointer("/resources/requests").or_else(|| c.pointer("/resources/limits")).and_then(Value::as_object);
-        for (k, v) in reqs.into_iter().flatten() {
-            if matches!(k.as_str(), "cpu" | "memory" | "ephemeral-storage") || k.starts_with("hugepages-") {
-                continue;
-            }
-            let q = quantity::milli_of(v).unwrap_or(0);
+        for (k, q) in requests(c) {
             match out.iter_mut().find(|(n, _)| n == k) {
                 Some((_, total)) => *total += q,
-                None => out.push((k.clone(), q)),
+                None => out.push((k.to_string(), q)),
             }
         }
     }
+    let mut init = std::collections::BTreeMap::<&str, (i128, i128)>::new();
+    for c in spec.get("initContainers").and_then(Value::as_array).into_iter().flatten() {
+        let sidecar = c["restartPolicy"] == "Always";
+        for (name, amount) in requests(c) {
+            let (ongoing, peak) = init.entry(name).or_default();
+            *peak = (*peak).max(*ongoing + amount);
+            if sidecar {
+                *ongoing += amount;
+            }
+        }
+    }
+    for (name, (ongoing, peak)) in init {
+        match out.iter_mut().find(|(n, _)| n == name) {
+            Some((_, app)) => *app = (*app + ongoing).max(peak),
+            None => out.push((name.to_string(), peak)),
+        }
+    }
     out
+}
+
+fn extended_resource_used<'a>(pods: impl Iterator<Item = &'a Value>, resource: &str) -> i128 {
+    pods.flat_map(|p| extended_requests(p.get("spec").unwrap_or(&Value::Null)))
+        .filter(|(name, _)| name == resource)
+        .map(|(_, amount)| amount)
+        .sum()
 }
 
 /// Requested (milli-cpu, memory bytes) of a pod: the sum over containers,
@@ -518,9 +547,13 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             continue;
         }
         // Extended resources (device plugins, fake test resources): what the
-        // node advertises, absent meaning none.
+        // node advertises, absent meaning none. A terminating container can
+        // keep its devices until the agent acknowledges teardown.
         let short = want_ext.iter().find(|(res, want)| {
-            let used: i128 = on_node.iter().flat_map(|p| extended_requests(p.get("spec").unwrap_or(&Value::Null))).filter(|(n, _)| n == res).map(|(_, q)| q).sum();
+            let used = extended_resource_used(
+                assigned.get(node_name).into_iter().flatten().copied().filter(|p| !util::is_terminal(p)),
+                res,
+            );
             used + want > alloc(res).unwrap_or(0)
         });
         if let Some((res, _)) = short {
@@ -680,6 +713,9 @@ fn preempt<'a>(
         let mut on_node: Vec<&Value> = assigned.get(node_name.as_str()).into_iter().flatten().copied()
             .filter(|p| !util::is_terminal(p) && (check_affinity || !util::is_deleting(p)))
             .collect();
+        // Terminating Pods keep exclusive extended resources while the runtime drains.
+        let draining = assigned.get(node_name.as_str()).into_iter().flatten().copied()
+            .filter(|p| util::is_deleting(p) && !util::is_terminal(p));
         let fits = |on: &[&Value], victims: &[&Value]| {
             let active = || on.iter().filter(|p| util::is_active(p));
             let (cpu, mem, count) = active().map(|p| pod_requests(p.get("spec").unwrap_or(&Value::Null)))
@@ -688,7 +724,7 @@ fn preempt<'a>(
                 && alloc("cpu").is_none_or(|c| cpu + want_cpu <= c)
                 && alloc("memory").is_none_or(|m| (mem + want_mem) * 1000 <= m)
                 && want_ext.iter().all(|(res, want)| {
-                    let used: i128 = active().flat_map(|p| extended_requests(p.get("spec").unwrap_or(&Value::Null))).filter(|(n, _)| n == res).map(|(_, q)| q).sum();
+                    let used = extended_resource_used(active().copied(), res) + extended_resource_used(draining.clone(), res);
                     used + want <= alloc(res).unwrap_or(0)
                 })
                 && spread.is_none_or(|spread| spread.filter(node, victims).is_ok())
@@ -1167,6 +1203,25 @@ mod tests {
     }
 
     #[test]
+    fn device_plugin_requests_account_for_init_containers_and_sidecars() {
+        let spec = json!({
+            "initContainers": [
+                {"resources": {"limits": {"example.com/gpu": "4", "example.com/init-only": "1"}}},
+                {"restartPolicy": "Always", "resources": {"limits": {"example.com/gpu": "2"}}},
+                {"resources": {"limits": {"example.com/gpu": "3"}}},
+                {"restartPolicy": "Always", "resources": {"limits": {"example.com/gpu": "1"}}}
+            ],
+            "containers": [
+                {"resources": {"requests": {"cpu": "1"}, "limits": {"example.com/gpu": "3"}}}
+            ]
+        });
+        assert_eq!(extended_requests(&spec), vec![("example.com/gpu".into(), 6000), ("example.com/init-only".into(), 1000)]);
+        let mut init_peak = spec;
+        init_peak["initContainers"][2]["resources"]["limits"]["example.com/gpu"] = json!("5");
+        assert_eq!(extended_requests(&init_peak)[0].1, 7000);
+    }
+
+    #[test]
     fn toleration_matches_by_operator_key_value_and_effect() {
         let taint = json!({"key": "k", "value": "v", "effect": "NoSchedule"});
         assert!(toleration_matches(&json!({"operator": "Exists"}), &taint));
@@ -1365,6 +1420,37 @@ mod tests {
         assert_eq!(evs.len(), 1);
         assert_eq!(s(&evs[0], "/type"), "Warning");
         assert_eq!(node_of(&api, "big"), "");
+    }
+
+    #[test]
+    fn terminating_pods_hold_extended_resources_until_teardown_acknowledgment() {
+        let api = new_api();
+        let mut n = node("a");
+        n["status"]["allocatable"]["example.com/gpu"] = json!("1");
+        add_node(&api, n);
+        add_pod(&api, "holder", json!({"nodeName": "a", "containers": [
+            {"name": "app", "image": "x", "resources": {"limits": {"example.com/gpu": "1"}}},
+        ]}));
+        let holder = api.delete_named("", "pods", "default", "holder").unwrap();
+        assert!(util::is_deleting(&holder));
+        add_pod(&api, "waiting", json!({"priority": 10, "containers": [
+            {"name": "app", "image": "x", "resources": {"limits": {"example.com/gpu": "1"}}},
+        ]}));
+        assert!(matches!(schedule(&api, "default", "waiting").unwrap(), Outcome::Unschedulable));
+        assert!(scheduled_message(&api, "waiting").contains("Insufficient example.com/gpu"));
+        assert!(events(&api, "Preempted").is_empty());
+
+        // A Pod that explicitly requests zero devices can still fit.
+        add_pod(&api, "zero", json!({"containers": [
+            {"name": "app", "image": "x", "resources": {"limits": {"example.com/gpu": "0"}}},
+        ]}));
+        schedule(&api, "default", "zero").unwrap();
+        assert_eq!(node_of(&api, "zero"), "a");
+
+        api.finish_pod_deletion("a", "default", "holder", &util::uid(&holder), false);
+        assert!(get_pod(&api, "holder").is_none());
+        schedule(&api, "default", "waiting").unwrap();
+        assert_eq!(node_of(&api, "waiting"), "a");
     }
 
     #[test]

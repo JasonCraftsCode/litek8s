@@ -21,6 +21,11 @@ kubectl sends for built-in types.
 Go-specific protobuf import and generation options are omitted. `build.rs`
 generates separate Rust bindings for the opt-in containerd client.
 
+`device-plugin/api.proto` is the kubelet v1beta1 device plugin schema from
+Kubernetes v1.33.13 with the Go-specific imports, options and custom field
+names omitted. The protobuf package, RPC names and wire tags are unchanged.
+[Upstream device plugin schema](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1/api.proto)
+
 To update, re-download the same paths at a new tag:
 
 ```bash

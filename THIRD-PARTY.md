@@ -19,6 +19,8 @@ cargo license --avoid-build-deps
 
 - `proto/k8s.io/`: Kubernetes `generated.proto` files, Apache-2.0,
   Copyright The Kubernetes Authors ([proto/README.md](proto/README.md)).
+- `proto/device-plugin/`: Kubernetes kubelet device plugin schema, Apache-2.0,
+  Copyright The Kubernetes Authors ([proto/README.md](proto/README.md)).
 - `src/kube/cel/cost.rs`: ported from cel-go's `checker/cost.go`,
   Apache-2.0, Copyright Google LLC, with the Kubernetes CEL library costs,
   Apache-2.0, Copyright The Kubernetes Authors.
