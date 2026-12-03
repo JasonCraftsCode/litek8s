@@ -99,6 +99,33 @@ pub struct MountSpec {
     pub propagation: Propagation,
 }
 
+/// A CSI block device published for one of the container's volumeDevices.
+#[derive(Debug, Clone)]
+pub struct BlockDeviceSpec {
+    pub source: std::path::PathBuf,
+    pub target: String,
+    pub read_only: bool,
+}
+
+impl BlockDeviceSpec {
+    pub fn permissions(&self) -> &'static str {
+        if self.read_only { "r" } else { "rwm" }
+    }
+}
+
+pub(super) fn block_device_metadata(path: &std::path::Path) -> Result<std::fs::Metadata> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("stat CSI block publish path {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.file_type().is_block_device(),
+        "CSI publish path {} is not a block device",
+        path.display()
+    );
+    Ok(metadata)
+}
+
 /// A volume mount's `mountPropagation`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Propagation {
@@ -170,6 +197,7 @@ pub struct ContainerSpec {
     pub run_as_group: Option<i64>,
     pub labels: HashMap<String, String>,
     pub mounts: Vec<MountSpec>,
+    pub block_devices: Vec<BlockDeviceSpec>,
     pub tty: bool,
     pub stdin: bool,
     pub stdin_once: bool,
@@ -909,6 +937,9 @@ impl PodRuntime for DockerPods {
     }
 
     async fn run_container(&self, sandbox: &str, spec: &ContainerSpec) -> Result<String> {
+        if !spec.block_devices.is_empty() {
+            bail!("CSI block devices require the crun or CRI runtime");
+        }
         if !spec.cdi_devices.is_empty() {
             bail!("CDI devices ({}) need the crun runtime", spec.cdi_devices.join(", "));
         }
