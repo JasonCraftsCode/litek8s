@@ -80,10 +80,14 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The ARM64 build uses the qualified source revision.
+          fetch-depth: 0
 
       # In an Alpine container on the native runner: a static musl binary
       # without cross toolchains (ring and zstd build C code).
-      - name: Build (static, musl)
+      - if: matrix.arch == 'x86_64'
+        name: Build (static, musl)
         run: |
           docker run --rm -v "$PWD:/work" -w /work \
             -e CARGO_TARGET_DIR=/work/target/musl \
@@ -92,6 +96,10 @@ jobs:
             "$RUST_MUSL_IMAGE" \
             sh -c 'apk add -q musl-dev gcc g++ make perl >/dev/null && cargo build --release --locked'
           sudo chown -R "$(id -u):$(id -g)" target
+
+      - if: matrix.arch == 'aarch64'
+        name: Build qualified PGO binary (static, musl)
+        run: dev/release/build-aarch64-pgo.sh target/musl/release/litek8s
 
       - name: Check the binary
         run: |
