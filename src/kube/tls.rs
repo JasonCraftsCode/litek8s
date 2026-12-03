@@ -242,10 +242,13 @@ impl ServerTls {
     }
 
     pub(super) fn read_client_trust(path: &Path) -> Result<rustls::RootCertStore> {
-        let mut roots = rustls::RootCertStore::empty();
         let read = || -> Result<rustls::RootCertStore> {
+            let mut roots = rustls::RootCertStore::empty();
             for certificate in CertificateDer::pem_file_iter(path)? {
-                roots.add(certificate?)?;
+                let certificate = certificate?;
+                anyhow::ensure!(client_ca_constraints(&certificate).is_some(),
+                    "every certificate needs CA basic constraints and must permit certificate signing if it specifies key usage");
+                roots.add(certificate)?;
             }
             anyhow::ensure!(!roots.is_empty(), "expected at least one PEM CA certificate");
             Ok(roots)
@@ -480,27 +483,70 @@ struct SubjectAttributes {
     uids: Vec<Result<String, ()>>,
 }
 
-fn read_subject(der: &[u8]) -> Option<SubjectAttributes> {
-    // (tag, content, rest)
-    fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-        let tag = *b.first()?;
-        let first = *b.get(1)? as usize;
-        let (len, head) = if first < 0x80 {
-            (first, 2)
-        } else {
-            let n = first & 0x7f;
-            if n == 0 || n > 4 {
-                return None;
-            }
-            let mut len = 0usize;
-            for i in 0..n {
-                len = (len << 8) | *b.get(2 + i)? as usize;
-            }
-            (len, 2 + n)
-        };
-        let end = head.checked_add(len)?;
-        Some((tag, b.get(head..end)?, b.get(end..)?))
+// (tag, content, rest)
+fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let tag = *b.first()?;
+    let first = *b.get(1)? as usize;
+    let (len, head) = if first < 0x80 {
+        (first, 2)
+    } else {
+        let n = first & 0x7f;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | *b.get(2 + i)? as usize;
+        }
+        (len, 2 + n)
+    };
+    let end = head.checked_add(len)?;
+    Some((tag, b.get(head..end)?, b.get(end..)?))
+}
+
+/// TLS trust anchors bypass normal issuer certificate checks. Enforce the
+/// CA extensions so a client leaf pasted into a PEM bundle gains no trust.
+fn client_ca_constraints(der: &[u8]) -> Option<()> {
+    let (0x30, certificate, []) = tlv(der)? else { return None };
+    let (0x30, tbs, _) = tlv(certificate)? else { return None };
+    let (0xa0, _, mut fields) = tlv(tbs)? else { return None };
+    for _ in 0..6 {
+        fields = tlv(fields)?.2;
     }
+    while matches!(fields.first(), Some(0x81 | 0x82)) {
+        fields = tlv(fields)?.2;
+    }
+    let (0xa3, extensions, []) = tlv(fields)? else { return None };
+    let (0x30, mut extensions, []) = tlv(extensions)? else { return None };
+    let mut signed_ca = false;
+    let mut key_usage = false;
+    while !extensions.is_empty() {
+        let (0x30, extension, rest) = tlv(extensions)? else { return None };
+        extensions = rest;
+        let (0x06, oid, mut value) = tlv(extension)? else { return None };
+        if value.first() == Some(&0x01) {
+            value = tlv(value)?.2;
+        }
+        let (0x04, value, []) = tlv(value)? else { return None };
+        match oid {
+            [0x55, 0x1d, 0x13] if !signed_ca => {
+                let (0x30, constraints, []) = tlv(value)? else { return None };
+                let (0x01, [0xff], _) = tlv(constraints)? else { return None };
+                signed_ca = true;
+            }
+            [0x55, 0x1d, 0x0f] if !key_usage => {
+                let (0x03, [0..=7, first, ..], []) = tlv(value)? else { return None };
+                if first & 0x04 == 0 { return None; }
+                key_usage = true;
+            }
+            [0x55, 0x1d, 0x13 | 0x0f] => return None,
+            _ => {}
+        }
+    }
+    signed_ca.then_some(())
+}
+
+fn read_subject(der: &[u8]) -> Option<SubjectAttributes> {
     let (_, cert, _) = tlv(der)?;
     let (_, mut tbs, _) = tlv(cert)?;
     // [0] version (optional), serial, signature algorithm, issuer, validity, subject
@@ -827,6 +873,9 @@ mod tests {
         server.add_client_trust(ServerTls::read_client_trust(bundle.path())?)?;
         assert!(!accepted(&server, &old).await?);
         assert!(accepted(&server, &next).await?);
+        let (leaf, _) = next.issue("jane", Some("devs"))?;
+        std::fs::write(bundle.path(), format!("{leaf}{}", next.cert_pem()))?;
+        assert!(ServerTls::read_client_trust(bundle.path()).is_err());
         Ok(())
     }
 

@@ -2059,6 +2059,13 @@ async fn handle_http(
     };
     let mut etcd_writer = None;
     let access = async {
+        // Liveness can be answered anonymously during a storage outage.
+        // An incidental client certificate need not trigger its revocation check.
+        let liveness = (matches!(*method, Method::GET | Method::HEAD) && matches!(path, "/healthz" | "/livez"))
+            && state.authz.tokens.anonymous_allowed(path)
+            && !headers.contains_key(hyper::header::AUTHORIZATION) && !headers.contains_key("impersonate-user");
+        let anonymous = super::authn::Conn { encrypted: conn.encrypted, ..Default::default() };
+        let conn = if liveness { &anonymous } else { conn };
         // Authentication and authorization look up persisted RBAC objects,
         // so they need the same current view as the ensuing handler.
         if let Some(backend) = &state.etcd
