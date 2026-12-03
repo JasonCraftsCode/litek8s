@@ -655,10 +655,11 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openraft::{CommittedLeaderId, EntryPayload};
+    use super::super::types::EntryPayload;
+    use openraft::CommittedLeaderId;
 
     fn entry(term: u64, index: u64) -> Entry {
-        Entry { log_id: LogId::new(CommittedLeaderId::new(term, 1), index), payload: EntryPayload::Blank }
+        Entry::new(LogId::new(CommittedLeaderId::new(term, 1), index), EntryPayload::Blank)
     }
 
     async fn append(log: &mut LogStore, entries: Vec<Entry>) {
