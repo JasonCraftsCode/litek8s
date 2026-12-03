@@ -1,4 +1,4 @@
-//! Filesystem CSI and kubelet plugin registration messages (CSI v1.11).
+//! CSI and kubelet plugin registration messages (CSI v1.11).
 use std::collections::BTreeMap;
 type Strings = BTreeMap<String, String>;
 
@@ -67,10 +67,18 @@ pub(super) struct Capability {
 
 #[derive(Clone, prost::Message)]
 pub(super) struct VolumeCapability {
-    #[prost(message, optional, tag = "2")]
-    pub mount: Option<Mount>,
+    #[prost(oneof = "AccessType", tags = "1, 2")]
+    pub access_type: Option<AccessType>,
     #[prost(message, optional, tag = "3")]
     pub access: Option<Capability>,
+}
+
+#[derive(Clone, prost::Oneof)]
+pub(super) enum AccessType {
+    #[prost(message, tag = "1")]
+    Block(Empty),
+    #[prost(message, tag = "2")]
+    Mount(Mount),
 }
 
 #[derive(Clone, prost::Message)]

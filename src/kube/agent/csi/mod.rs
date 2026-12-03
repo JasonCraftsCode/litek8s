@@ -1,10 +1,13 @@
-//! Register CSI drivers and journal filesystem mounts before driver calls,
+//! Register CSI drivers and journal publications before driver calls,
 //! so cleanup can repeat idempotent operations after a restart.
 
+mod block;
 pub(super) mod expansion;
 pub(super) mod server;
 #[cfg(target_os = "linux")]
 mod subpath;
+#[cfg(test)]
+mod block_tests;
 mod wire;
 
 use std::collections::{BTreeMap, HashSet};
@@ -53,6 +56,8 @@ struct Mount {
     staging: String,
     target: String,
     unpublished: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block_pv: Option<String>,
 }
 
 pub(super) fn ensure_unmounted_tree(path: &Path) -> Result<()> {
@@ -213,10 +218,7 @@ impl NodeVolumes {
             "CSI is disabled on the API server"
         );
         ensure!(s(inputs, "/error").is_empty(), "{}", s(inputs, "/error"));
-        ensure!(
-            s(pv, "/spec/volumeMode") != "Block",
-            "CSI raw block volumes are unsupported"
-        );
+        let block = crate::kube::controllers::csi::volume_mode(pv) == "Block";
         let uid = s(pod, "/metadata/uid");
         let pv_name = s(pv, "/metadata/name");
         let driver_name = s(pv, "/spec/csi/driver");
@@ -237,20 +239,25 @@ impl NodeVolumes {
             .context("CSI driver is not registered on this node")?;
         let _operation = self.operations.lock().await;
 
-        let target = self
-            .kubelet
-            .join("pods")
-            .join(uid)
-            .join("volumes/kubernetes.io~csi")
-            .join(pv_name)
-            .join("mount");
-        let staging = self
-            .kubelet
-            .join("plugins/kubernetes.io/csi")
-            .join(driver_name)
-            .join(hex::encode(Sha256::digest(id.as_bytes())))
-            .join("globalmount");
-        checked_dir(&self.kubelet, &target)?;
+        let (target, staging) = if block {
+            self.block_paths(uid, pv_name, driver_name, &id)
+        } else {
+            let target = self
+                .kubelet
+                .join("pods")
+                .join(uid)
+                .join("volumes/kubernetes.io~csi")
+                .join(pv_name)
+                .join("mount");
+            let staging = self
+                .kubelet
+                .join("plugins/kubernetes.io/csi")
+                .join(driver_name)
+                .join(hex::encode(Sha256::digest(id.as_bytes())))
+                .join("globalmount");
+            checked_dir(&self.kubelet, &target)?;
+            (target, staging)
+        };
         if driver.stage {
             checked_dir(&self.kubelet, &staging)?;
         }
@@ -265,11 +272,15 @@ impl NodeVolumes {
             },
             target: path_str(&target)?.into(),
             unpublished: false,
+            block_pv: block.then(|| pv_name.to_owned()),
         };
         let mut journal = self.load()?;
         if let Some(old) = journal.iter_mut().find(|m| m.target == intent.target) {
             ensure!(
-                old.driver == intent.driver && old.id == intent.id && old.staging == intent.staging,
+                old.driver == intent.driver
+                    && old.id == intent.id
+                    && old.staging == intent.staging
+                    && old.block_pv == intent.block_pv,
                 "CSI mount path belongs to a different volume"
             );
             old.unpublished = false;
@@ -278,6 +289,9 @@ impl NodeVolumes {
         }
         self.save(&journal)?;
 
+        if block {
+            self.check_block_target(&target)?;
+        }
         let capability = driver.volume_capability(pv, inputs["readWriteOncePod"] == true);
         let mut context = string_map(pv.pointer("/spec/csi/volumeAttributes"));
         let publish_context = string_map(inputs.pointer("/publishContext"));
@@ -328,11 +342,41 @@ impl NodeVolumes {
             },
         )
         .await?;
-        // The calling thread's mount namespace, not the process leader's.
-        // The opened directory's mount id has to be the mount at this path.
-        #[cfg(target_os = "linux")]
-        subpath::ensure_published(&target)?;
+        if block {
+            super::runtime::block_device_metadata(&target)?;
+            block::pin(&target).await?;
+        } else {
+            // Verify the opened root in the calling thread's mount namespace.
+            #[cfg(target_os = "linux")]
+            subpath::ensure_published(&target)?;
+        }
         Ok(target)
+    }
+
+    fn block_paths(&self, uid: &str, pv: &str, driver: &str, id: &str) -> (PathBuf, PathBuf) {
+        let root = self.kubelet.join("plugins/kubernetes.io/csi/volumeDevices");
+        let target = root.join("publish").join(pv).join(uid);
+        let staging = root
+            .join("staging")
+            .join(driver)
+            .join(hex::encode(Sha256::digest(id.as_bytes())));
+        (target, staging)
+    }
+
+    fn check_block_target(&self, target: &Path) -> Result<()> {
+        checked_dir(
+            &self.kubelet,
+            target.parent().context("missing CSI publish directory")?,
+        )?;
+        match std::fs::symlink_metadata(target) {
+            Ok(meta) => ensure!(
+                meta.is_file() || meta.file_type().is_block_device(),
+                "CSI block publish path must be a file or block device"
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
+        }
+        Ok(())
     }
 
     pub async fn cleanup_pod(&self, uid: &str) -> Result<()> {
@@ -410,11 +454,33 @@ impl NodeVolumes {
                 .get(&mount.driver)
                 .cloned()
                 .context("CSI driver is not registered for cleanup")?;
-            ensure!(
-                Path::new(&mount.target).starts_with(self.kubelet.join("pods").join(uid)),
-                "unexpected CSI publish path in journal"
-            );
+            let block = if let Some(pv) = &mount.block_pv {
+                ensure!(
+                    [uid, pv, &mount.driver].into_iter().all(safe_component),
+                    "invalid CSI block identity in journal"
+                );
+                let (target, staging) = self.block_paths(uid, pv, &mount.driver, &mount.id);
+                ensure!(
+                    target.as_os_str() == mount.target.as_str()
+                        && (mount.staging.is_empty()
+                            || staging.as_os_str() == mount.staging.as_str()),
+                    "unexpected CSI block path in journal"
+                );
+                true
+            } else {
+                ensure!(
+                    safe_component(uid)
+                        && Path::new(&mount.target)
+                            .starts_with(self.kubelet.join("pods").join(uid)),
+                    "unexpected CSI publish path in journal"
+                );
+                false
+            };
             if !mount.unpublished {
+                if block {
+                    self.check_block_target(Path::new(&mount.target))?;
+                    block::unpin(Path::new(&mount.target)).await?;
+                }
                 let _: wire::Empty = rpc(
                     &driver.client,
                     "/csi.v1.Node/NodeUnpublishVolume",
@@ -425,25 +491,35 @@ impl NodeVolumes {
                 )
                 .await?;
                 ensure_unmounted_tree(Path::new(&mount.target))?;
+                if block {
+                    remove_block_path(Path::new(&mount.target), std::fs::remove_file)?;
+                }
                 journal[index].unpublished = true;
                 self.save(&journal)?;
                 self.clear_expansion_block(&mount, &journal);
-                let _ = std::fs::remove_dir(&mount.target);
+                if !block {
+                    let _ = std::fs::remove_dir(&mount.target);
+                }
             } else {
                 ensure_unmounted_tree(Path::new(&mount.target))?;
             }
-            let shared = journal.iter().enumerate().any(|(i, other)| {
-                i != index && other.driver == mount.driver && other.id == mount.id
-            });
+            let shared = journal
+                .iter()
+                .enumerate()
+                .any(|(i, other)| i != index && other.staging == mount.staging);
             if !mount.staging.is_empty() && !shared {
-                ensure!(
-                    Path::new(&mount.staging).starts_with(
-                        self.kubelet
-                            .join("plugins/kubernetes.io/csi")
-                            .join(&mount.driver)
-                    ),
-                    "unexpected CSI stage path in journal"
-                );
+                if block {
+                    checked_dir(&self.kubelet, Path::new(&mount.staging))?;
+                } else {
+                    ensure!(
+                        Path::new(&mount.staging).starts_with(
+                            self.kubelet
+                                .join("plugins/kubernetes.io/csi")
+                                .join(&mount.driver)
+                        ),
+                        "unexpected CSI stage path in journal"
+                    );
+                }
                 let _: wire::Empty = rpc(
                     &driver.client,
                     "/csi.v1.Node/NodeUnstageVolume",
@@ -454,7 +530,11 @@ impl NodeVolumes {
                 )
                 .await?;
                 ensure_unmounted_tree(Path::new(&mount.staging))?;
-                let _ = std::fs::remove_dir(&mount.staging);
+                if block {
+                    remove_block_path(Path::new(&mount.staging), std::fs::remove_dir)?;
+                } else {
+                    let _ = std::fs::remove_dir(&mount.staging);
+                }
             }
             journal.remove(index);
             self.save(&journal)?;
@@ -538,11 +618,16 @@ impl Driver {
         } else {
             1
         };
-        wire::VolumeCapability {
-            mount: Some(wire::Mount {
+        let access_type = if crate::kube::controllers::csi::volume_mode(pv) == "Block" {
+            wire::AccessType::Block(wire::Empty {})
+        } else {
+            wire::AccessType::Mount(wire::Mount {
                 fs_type: s(pv, "/spec/csi/fsType").into(),
                 flags: strings(pv.pointer("/spec/mountOptions")),
-            }),
+            })
+        };
+        wire::VolumeCapability {
+            access_type: Some(access_type),
             access: Some(wire::Capability { kind: mode }),
         }
     }
@@ -644,6 +729,22 @@ fn path_str(path: &Path) -> Result<&str> {
     path.to_str().context("CSI paths must be UTF-8")
 }
 
+fn remove_block_path<'a>(
+    path: &'a Path,
+    remove: impl FnOnce(&'a Path) -> std::io::Result<()>,
+) -> Result<()> {
+    match remove(path) {
+        Ok(()) => (),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+        Err(err) => return Err(err).with_context(|| format!("remove CSI path {}", path.display())),
+    }
+    if let Some(parent) = path.parent() {
+        // Peer publications can still use this directory.
+        let _ = std::fs::remove_dir(parent);
+    }
+    Ok(())
+}
+
 fn s<'a>(value: &'a Value, pointer: &str) -> &'a str {
     value
         .pointer(pointer)
@@ -689,6 +790,7 @@ mod tests {
                 staging: String::new(),
                 target: "/var/lib/kubelet/pods/pod-1/volumes/kubernetes.io~csi/data/mount".into(),
                 unpublished: false,
+                block_pv: None,
             }])
             .unwrap();
         assert_eq!(

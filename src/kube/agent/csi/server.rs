@@ -135,9 +135,6 @@ pub(in crate::kube::agent) fn volume_context(
         return Some(json!({"error": "waiting for CSI pod mount protection"}));
     }
     let claim = api.get_object("", "persistentvolumeclaims", namespace, claim)?;
-    if s(&claim, "/spec/volumeMode") == "Block" {
-        return Some(json!({"error": "CSI raw block volumes are unsupported"}));
-    }
     if s(&claim, "/status/phase") != "Bound" {
         return Some(json!({"error": "CSI claim is not bound"}));
     }
@@ -154,6 +151,9 @@ pub(in crate::kube::agent) fn volume_context(
     }
     if !csi::publication_authorizes(&pv, &pod, &claim, node) {
         return Some(json!({"error": "waiting for CSI volume publication ownership"}));
+    }
+    if csi::volume_mode(&claim) != csi::volume_mode(&pv) {
+        return Some(json!({"error": "CSI claim and volume have different volume modes"}));
     }
     let exclusive = csi::read_write_once_pod(&claim) || csi::read_write_once_pod(&pv);
     if exclusive && csi::exclusive_consumer(&pv) != util::uid(&pod) {

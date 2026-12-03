@@ -8,7 +8,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::super::runtime::ContainerSpec;
+use super::super::runtime::{ContainerSpec, block_device_metadata};
 
 /// What the image's config says about how to run it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -412,11 +412,26 @@ fn devices(privileged: bool) -> Value {
 /// Device nodes crun creates in every container itself.
 const DEFAULT_DEVICE_NODES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty", "console", "ptmx"];
 
+fn device_node(path: &str, kind: &str, meta: &std::fs::Metadata) -> Value {
+    use std::os::unix::fs::MetadataExt;
+
+    let rdev = meta.rdev();
+    json!({
+        "path": path,
+        "type": kind,
+        "major": (rdev >> 8) & 0xfff | (rdev >> 32) & !0xfff,
+        "minor": rdev & 0xff | (rdev >> 12) & !0xff,
+        "fileMode": meta.mode() & 0o7777,
+        "uid": meta.uid(),
+        "gid": meta.gid(),
+    })
+}
+
 /// The character and block devices under `dev` as OCI `linux.devices`
 /// entries (path, type, numbers, mode, owner), skipping the nodes crun makes
 /// anyway and the directories every container mounts its own of.
 pub fn host_devices(dev: &std::path::Path) -> Vec<Value> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::fs::FileTypeExt;
     let mut out = Vec::new();
     let mut dirs = vec![dev.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -442,20 +457,26 @@ pub fn host_devices(dev: &std::path::Path) -> Vec<Value> {
             if DEFAULT_DEVICE_NODES.contains(&rel.as_str()) {
                 continue;
             }
-            let rdev = meta.rdev();
-            out.push(json!({
-                "path": format!("/dev/{rel}"),
-                "type": kind,
-                "major": (rdev >> 8) & 0xfff | (rdev >> 32) & !0xfff,
-                "minor": rdev & 0xff | (rdev >> 12) & !0xff,
-                "fileMode": meta.mode() & 0o7777,
-                "uid": meta.uid(),
-                "gid": meta.gid(),
-            }));
+            out.push(device_node(&format!("/dev/{rel}"), kind, &meta));
         }
     }
     out.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
     out
+}
+
+fn add_block_device(linux: &mut Value, node: Value, access: &str, privileged: bool) {
+    if !privileged {
+        linux["resources"]["devices"].as_array_mut().unwrap().push(json!({
+            "allow": true, "type": "b", "major": node["major"], "minor": node["minor"], "access": access,
+        }));
+    }
+    if linux["devices"].is_null() {
+        linux["devices"] = json!([]);
+    }
+    let nodes = linux["devices"].as_array_mut().unwrap();
+    // An explicit mapping wins if its path also exists on a privileged node.
+    nodes.retain(|existing| existing["path"] != node["path"]);
+    nodes.push(node);
 }
 
 /// What the strict filter refuses on top: tracing and reading other
@@ -654,6 +675,11 @@ pub(crate) fn config(p: &BundleParams) -> Result<Value> {
             linux["seccomp"] = seccomp(spec.seccomp_strict);
         }
     }
+    for device in &spec.block_devices {
+        let meta = block_device_metadata(&device.source)?;
+        let node = device_node(&device.target, "b", &meta);
+        add_block_device(&mut linux, node, device.permissions(), spec.privileged);
+    }
     let mut config = json!({
         "ociVersion": "1.0.2",
         "process": process,
@@ -670,6 +696,21 @@ pub(crate) fn config(p: &BundleParams) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csi_block_device_grants_read_access_to_its_device_numbers() {
+        let mut linux = json!({"resources": resources(&ContainerSpec::default())});
+        let node = json!({"path": "/dev/volume", "type": "b", "major": 7, "minor": 42});
+        let count = linux["resources"]["devices"].as_array().unwrap().len();
+        add_block_device(&mut linux, node.clone(), "r", false);
+        assert_eq!(linux["devices"], json!([node]));
+        let rules = linux["resources"]["devices"].as_array().unwrap();
+        assert_eq!(rules.len(), count + 1);
+        assert_eq!(
+            rules[count],
+            json!({"allow": true, "type": "b", "major": 7, "minor": 42, "access": "r"})
+        );
+    }
 
     fn params<'a>(spec: &'a ContainerSpec, image: &'a ImageConfig) -> BundleParams<'a> {
         BundleParams {

@@ -357,11 +357,11 @@ enum Attempt {
 }
 
 impl NodeVolumes {
-    fn expansion_suppressed(&self, mount: &super::Mount) -> bool {
+    pub(super) fn expansion_suppressed(&self, mount: &super::Mount) -> bool {
         self.expansion_blocked.lock().unwrap().get(&mount.driver).is_some_and(|ids| ids.contains(&mount.id))
     }
 
-    fn block_expansion(&self, mount: &super::Mount) {
+    pub(super) fn block_expansion(&self, mount: &super::Mount) {
         self.expansion_blocked.lock().unwrap().entry(mount.driver.clone()).or_default().insert(mount.id.clone());
     }
 
@@ -848,6 +848,7 @@ mod tests {
             staging: String::new(),
             target: "/var/lib/kubelet/pods/pod/volumes/kubernetes.io~csi/disk/mount".into(),
             unpublished: false,
+            block_pv: None,
         };
         let mut other = super::super::Mount { pod: "other".into(),
             target: "/var/lib/kubelet/pods/other/volumes/kubernetes.io~csi/disk/mount".into(),

@@ -343,9 +343,6 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         if api.integrations().enable_csi {
             let external = pv.as_ref().is_some_and(|pv| !super::csi::driver(pv).is_empty())
                 || class.as_ref().is_some_and(super::csi::external_class);
-            if external && s(&pvc, "/spec/volumeMode") == "Block" {
-                return unschedulable(api, &pod, "CSI raw block volumes are unsupported");
-            }
             if external && (super::csi::read_write_once_pod(&pvc) || pv.as_ref().is_some_and(super::csi::read_write_once_pod))
                 && api.store().list("", "pods", Some(ns)).0.iter().any(|other| {
                     super::csi::uses_volume(other, claim) && util::uid(other) != util::uid(&pod)
@@ -354,7 +351,10 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                 return unschedulable(api, &pod, "ReadWriteOncePod persistentvolumeclaim is in use");
             }
             if let Some(pv) = pv.as_ref().filter(|p| !super::csi::driver(p).is_empty()) {
-                if !util::claim_bound_to_volume(&pvc, pv) || s(pv, "/status/phase") != "Bound" {
+                if !util::claim_bound_to_volume(&pvc, pv)
+                    || super::csi::volume_mode(&pvc) != super::csi::volume_mode(pv)
+                    || s(pv, "/status/phase") != "Bound"
+                {
                     return unschedulable(api, &pod, "pod has an unbound CSI persistentvolumeclaim");
                 }
                 external_bound.push(pv.clone());
@@ -370,6 +370,9 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         }
         if !local_volume::binding_completed(&pvc) && crate::kube::defaults::snapshot_source(&pvc).is_some() {
             return unschedulable(api, &pod, "snapshot restore requires a CSI provisioner");
+        }
+        if super::csi::volume_mode(&pvc) == "Block" {
+            return unschedulable(api, &pod, "raw block volumes require a CSI driver");
         }
         if pv.is_none() && let Some(reserved) = local_volume::reserved_volume(api, &pvc) {
             let name = util::name(&reserved);

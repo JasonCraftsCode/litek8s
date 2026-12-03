@@ -350,8 +350,7 @@ its backup through validation. To roll back the default, promote
 CSI driver and sidecars running for claims already on CSI.
 
 CSI filesystem PVs support whole-volume mounts, `subPath` and
-`subPathExpr` on crun and containerd. Raw block and inline ephemeral
-CSI are follow-up work.
+`subPathExpr` on crun and containerd. Inline ephemeral CSI is follow-up work.
 
 CSI subpath preparation requires Linux `openat2` (Linux 5.6 or newer).
 Automatic creation copies the volume root's permissions and publishes each
@@ -403,6 +402,41 @@ the bind on the opened inode. Kubernetes v1.33.13 likewise passes a bind
 of the opened subpath to the runtime. Its resolver permits absolute
 symlinks that resolve inside the volume and can cross nested mounts.
 [Kubernetes Linux subpath implementation](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/volume/util/subpath/subpath_linux.go)
+
+CSI supports filesystem and raw-block PVs. For raw block, use
+`volumeMode: Block` on the claim and specify the device path in each
+consuming container's `volumeDevices`. This requires a CSI driver with
+block support and a privileged Linux node using crun or CRI. The
+runtime grants the mapped device to the requesting container. Use
+`persistentVolumeClaim.readOnly: true` for read-only device access in
+an unprivileged container.
+
+### CSI raw-block gate
+
+Use the same disposable worker, executable restart hook and pinned CSI
+setup as the ownership gate below. On the bundled profile run:
+
+```sh
+CSI_DRIVER_NODE=lk2 bench/csi-integration-e2e.sh "$KUBECONFIG" --setup-only
+bench/csi-block-e2e.sh "$KUBECONFIG" bench/spec12-csi-hook.sh
+```
+
+Point `BENCH_WORK` and `KUBECONFIG` at the stock Kubernetes v1.33.13
+profile to run the reference case:
+
+```sh
+CSI_DRIVER_NODE=lk2 bench/csi-integration-e2e.sh "$KUBECONFIG" --reference-setup-only
+bench/csi-block-e2e.sh "$KUBECONFIG" bench/spec12-csi-hook.sh --reference
+```
+
+The gate exercises a block PVC from a `WaitForFirstConsumer` class. It
+checks byte integrity after agent and container restart, per-container
+device visibility, read-only I/O, two consumers sharing one staged
+volume, detach and reattach, and cleanup of publish paths and the
+driver's loop device. The worker needs `losetup` from util-linux,
+`/dev/loop-control` and Linux loop devices. litek8s uses a read-only
+loop device to pin each publication across agent restarts and releases it
+before unpublishing.
 
 ### CSI ownership and restart gate
 
