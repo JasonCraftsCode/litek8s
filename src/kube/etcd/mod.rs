@@ -691,9 +691,18 @@ impl Backend {
             claims = current_allocations(&object, &mutation.key);
             if let Some(old) = &current {
                 let existing = current_allocations(old, &mutation.key);
-                // An update keeping an existing claim compares the object's
-                // revision. It does not need the cluster allocation guard.
-                claims.retain(|claim| !existing.contains(claim));
+                let changed_ports = if service {
+                    super::store::changed_service_port_numbers(&object, Some(old))
+                } else {
+                    Default::default()
+                };
+                // Keep a numeric claim in the transaction when an update
+                // introduces a new protocol or moves it to a health check.
+                claims.retain(|claim| {
+                    !existing.contains(claim) || claim.strip_prefix("port:")
+                        .and_then(|port| port.parse().ok())
+                        .is_some_and(|port| changed_ports.contains(&port))
+                });
             }
         }
         if !claims.is_empty() {

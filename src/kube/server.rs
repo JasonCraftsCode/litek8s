@@ -1659,7 +1659,7 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
     // describes the contacted host. Other names and `*` follow the writer.
     let forward_machine =
         machine && machine_report_follows_writer(req.q("node"), &super::agent::default_node_name());
-    if forward_machine || live_logs {
+    if forward_machine || live_logs || (machine && forwarded_term.is_some()) {
         if let Some(multi) = state.etcd_multi() {
             match forward_live_logs(&state, multi, etcd_writer.as_ref(), forwarded_term, &req).await {
                 Ok(None) => {}
@@ -2122,7 +2122,16 @@ async fn forward_live_logs(
 /// Tentative Service allocations belong to one request. Dry-run inspects the
 /// pool without inserting, and dropping the guard releases every reservation
 /// whether the write commits or the request fails.
-struct ServiceAllocation<'a> {
+struct InternalAdmission<'a> {
+    rt: &'a ResourceType,
+    operation: &'static str,
+    namespace: &'a str,
+    name: &'a str,
+    sub: Option<&'a str>,
+    old: Option<&'a Value>,
+}
+
+pub(super) struct ServiceAllocation<'a> {
     pool: &'a std::sync::Mutex<HashSet<String>>,
     reserved: Vec<String>,
     dry_run: bool,
@@ -3155,7 +3164,7 @@ impl ApiState {
             dry_run: req.dry_run(),
             user: req.user.as_ref(),
         };
-        let mut obj = admission::admit(self, &attrs, obj).await?;
+        let mut obj = admission::admit_allocated(self, &attrs, obj, &mut allocation).await?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         if is_pods(rt) {
             // Mutating webhooks may add containers: default them too.
@@ -3238,7 +3247,7 @@ impl ApiState {
             dry_run: req.dry_run(),
             user: req.user.as_ref(),
         };
-        let mut new = admission::admit(self, &attrs, new).await?;
+        let mut new = admission::admit_allocated(self, &attrs, new, &mut allocation).await?;
         self.check_rbac_escalation(rt, ns, &new, req)?;
         self.track_fields(rt, Some(&old), &mut new, incoming, req, sub);
         if req.dry_run() {
@@ -3297,7 +3306,7 @@ impl ApiState {
                         dry_run: req.dry_run(),
                         user: req.user.as_ref(),
                     };
-                    let mut obj = admission::admit(self, &attrs, obj).await?;
+                    let mut obj = admission::admit_allocated(self, &attrs, obj, &mut allocation).await?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
                     set_managed_fields(&mut obj, entries);
                     if req.dry_run() {
@@ -3361,7 +3370,7 @@ impl ApiState {
                 dry_run: req.dry_run(),
                 user: req.user.as_ref(),
             };
-            let mut new = admission::admit(self, &attrs, new).await?;
+            let mut new = admission::admit_allocated(self, &attrs, new, &mut allocation).await?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
             match applied {
                 Some(entries) => set_managed_fields(&mut new, entries),
@@ -3798,7 +3807,10 @@ impl ApiState {
         let current = scale_of(old);
         let mut desired = current.clone();
         desired["spec"]["replicas"] = json!(replicas);
-        let desired = self.admit_internal(&rt, "UPDATE", ns, &name, Some("scale"), Some(&current), desired)?;
+        let desired = self.admit_internal(
+            &InternalAdmission { rt: &rt, operation: "UPDATE", namespace: ns, name: &name, sub: Some("scale"), old: Some(&current) },
+            desired, None,
+        )?;
         if desired.pointer("/spec/replicas").and_then(Value::as_i64) != Some(replicas) {
             return Err(ApiError::bad_request("admission changed the autoscaler's replica decision"));
         }
@@ -4842,7 +4854,10 @@ impl ApiState {
     }
 
     pub(super) fn finalize_service_admission(
-        &self, attrs: &admission::Attributes<'_>, object: &mut Value,
+        &self,
+        attrs: &admission::Attributes<'_>,
+        object: &mut Value,
+        allocation: Option<&mut ServiceAllocation<'_>>,
     ) -> Result<(), ApiError> {
         if !attrs.rt.group.is_empty() || attrs.rt.plural != "services" || attrs.operation == "DELETE" {
             return Ok(());
@@ -4850,11 +4865,30 @@ impl ApiState {
         if attrs.sub == Some("status") && let Some(old) = attrs.old {
             object["spec"] = old["spec"].clone();
         }
-        if attrs.dry_run {
-            let key = key_for(attrs.rt, Some(attrs.namespace), attrs.name);
-            self.store.check_service_ports(&key, object).map_err(|error| ApiError::from_store(error, attrs.rt, attrs.name))?;
+        if let Some(allocation) = allocation && attrs.sub.is_none() {
+            let current = super::store::service_port_uses(object);
+            let old = attrs.old.map(super::store::service_port_numbers).unwrap_or_default();
+            let mut held = allocation.pool.lock().unwrap();
+            for requested in current {
+                if old.contains(&requested.port) {
+                    continue;
+                }
+                let claim = super::store::service_port_claim(requested.port);
+                if allocation.reserved.contains(&claim) {
+                    continue;
+                }
+                if held.contains(&claim) {
+                    return Err(occupied_service_port(attrs.rt, attrs.name, requested.index, requested.port));
+                }
+                if !allocation.dry_run {
+                    held.insert(claim.clone());
+                    allocation.reserved.push(claim);
+                }
+            }
         }
-        Ok(())
+        let key = key_for(attrs.rt, Some(attrs.namespace), attrs.name);
+        self.store.check_service_ports(&key, object)
+            .map_err(|error| ApiError::from_store(error, attrs.rt, attrs.name))
     }
 
     fn default_service(
@@ -4971,14 +5005,30 @@ impl ApiState {
                     *port,
                 );
             }
-            let requested_health = spec
-                .get("healthCheckNodePort")
-                .and_then(Value::as_i64)
-                .filter(|port| *port != 0);
+            let health_required = svc_type == "LoadBalancer"
+                && spec["externalTrafficPolicy"] == "Local";
             let old_health = old
                 .and_then(|old| old.pointer("/spec/healthCheckNodePort"))
                 .and_then(Value::as_i64)
                 .filter(|port| *port != 0);
+            let mut requested_health = spec
+                .get("healthCheckNodePort")
+                .and_then(Value::as_i64)
+                .filter(|port| *port != 0);
+            if requested_health.is_none() && health_required
+                && old.is_some_and(|old| old["spec"]["type"] == "LoadBalancer"
+                    && old["spec"]["externalTrafficPolicy"] == "Local")
+                && let Some(port) = old_health
+            {
+                spec["healthCheckNodePort"] = json!(port);
+                requested_health = Some(port);
+            }
+            if let Some(port) = requested_health {
+                if old_health != Some(port) && used.contains(&port) {
+                    return Err(occupied_service_port(rt, &name, None, port));
+                }
+                reserve_service_port(*dry_run, &old_numbers, &mut pool, reserved, &mut used, port);
+            }
             if old.is_none() {
                 let mut hinted: HashMap<i64, i64> = HashMap::new();
                 if let Some(ports) = spec.get("ports").and_then(Value::as_array) {
@@ -5063,27 +5113,10 @@ impl ApiState {
                     port["nodePort"] = json!(np);
                 }
             }
-            if let Some(port) = spec
-                .get("healthCheckNodePort")
-                .and_then(Value::as_i64)
-                .filter(|port| *port != 0)
-            {
-                let node_ports: HashSet<i64> = spec
-                    .get("ports")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(explicit_node_port)
-                    .collect();
-                let kept = old
-                    .and_then(|old| old.pointer("/spec/healthCheckNodePort"))
-                    .and_then(Value::as_i64)
-                    == Some(port);
-                let historical = kept && old_numbers.contains(&port);
-                if (node_ports.contains(&port) && !historical) || (!kept && used.contains(&port)) {
-                    return Err(occupied_service_port(rt, &name, None, port));
-                }
-                reserve_service_port(*dry_run, &old_numbers, &mut pool, reserved, &mut used, port);
+            if health_required && requested_health.is_none() {
+                spec["healthCheckNodePort"] = json!(allocate_service_port(
+                    offset, *dry_run, &old_numbers, &mut pool, reserved, &mut used,
+                )?);
             }
         }
         if let Some(error) = super::store::introduced_service_port_conflict(obj, old) {
@@ -5700,10 +5733,14 @@ impl ApiState {
     /// the API: the ValidatingAdmissionPolicies and webhooks that match.
     /// Webhooks are awaited on this thread (`block_in_place`), so a
     /// controller waits for them as it would for an API call.
-    #[allow(clippy::too_many_arguments)]
-    fn admit_internal(&self, rt: &ResourceType, operation: &'static str, ns: &str, name: &str, sub: Option<&str>, old: Option<&Value>, obj: Value) -> Result<Value, ApiError> {
+    fn admit_internal(
+        &self, write: &InternalAdmission<'_>, obj: Value, allocation: Option<&mut ServiceAllocation<'_>>,
+    ) -> Result<Value, ApiError> {
         let user = super::rbac::UserInfo { username: INTERNAL_USER.into(), ..Default::default() }.authenticated();
-        let attrs = admission::Attributes { rt, operation, namespace: ns, name, sub, old, dry_run: false, user: Some(&user) };
+        let attrs = admission::Attributes {
+            rt: write.rt, operation: write.operation, namespace: write.namespace, name: write.name,
+            sub: write.sub, old: write.old, dry_run: false, user: Some(&user),
+        };
         if !admission::webhooks_configured(self) {
             admission::validating_policies(self, &attrs, &obj)?;
             return Ok(obj);
@@ -5715,7 +5752,12 @@ impl ApiState {
             admission::validating_policies(self, &attrs, &obj)?;
             return Ok(obj);
         };
-        tokio::task::block_in_place(|| handle.block_on(admission::admit(&me, &attrs, obj)))
+        tokio::task::block_in_place(|| handle.block_on(async {
+            match allocation {
+                Some(allocation) => admission::admit_allocated(&me, &attrs, obj, allocation).await,
+                None => admission::admit(&me, &attrs, obj).await,
+            }
+        }))
     }
 
     fn internal_rt(&self, group: &str, plural: &str) -> Result<ResourceType, ApiError> {
@@ -5733,7 +5775,10 @@ impl ApiState {
         let mut allocation = self.service_allocation(false);
         self.prepare_create(&rt, ns, &mut obj, true, &mut allocation)?;
         let name = name_of(&obj);
-        let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
+        let mut obj = self.admit_internal(
+            &InternalAdmission { rt: &rt, operation: "CREATE", namespace: ns.unwrap_or_default(), name: &name, sub: None, old: None },
+            obj, Some(&mut allocation),
+        )?;
         if is_pods(&rt) {
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
@@ -5784,13 +5829,8 @@ impl ApiState {
         let mut allocation = self.service_allocation(false);
         let new = self.prepare_update(&rt, &old, obj, sub, &name, &mut allocation)?;
         let mut new = self.admit_internal(
-            &rt,
-            "UPDATE",
-            ns.as_deref().unwrap_or_default(),
-            &name,
-            sub,
-            Some(&old),
-            new,
+            &InternalAdmission { rt: &rt, operation: "UPDATE", namespace: ns.as_deref().unwrap_or_default(), name: &name, sub, old: Some(&old) },
+            new, Some(&mut allocation),
         )?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
         self.commit_update(&rt, key, new, expected)
@@ -5806,7 +5846,10 @@ impl ApiState {
             .store
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, name))?;
-        self.admit_internal(&rt, "DELETE", ns, name, None, Some(&old), old.clone())?;
+        self.admit_internal(
+            &InternalAdmission { rt: &rt, operation: "DELETE", namespace: ns, name, sub: None, old: Some(&old) },
+            old.clone(), None,
+        )?;
         self.delete_object(&rt, &key, old, None)
             .map_err(|e| ApiError::from_store(e, &rt, name))
     }
@@ -6252,6 +6295,47 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(shared["spec"]["ports"][0]["nodePort"], shared["spec"]["ports"][1]["nodePort"]);
+    }
+
+    #[test]
+    fn explicit_service_health_port_precedes_automatic_allocation_and_survives_omission() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let mut service = api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "health"},
+            "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local",
+                "healthCheckNodePort": 30000, "ports": [{"port": 80}]}
+        })).unwrap();
+        assert_eq!(service["spec"]["healthCheckNodePort"], 30000);
+        assert_ne!(service["spec"]["ports"][0]["nodePort"], 30000);
+        service["spec"].as_object_mut().unwrap().remove("healthCheckNodePort");
+        let replaced = api.update_object("", "services", service).unwrap();
+        assert_eq!(replaced["spec"]["healthCheckNodePort"], 30000);
+    }
+
+    #[test]
+    fn service_port_written_by_admission_cannot_take_another_requests_reservation() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let rt = api.builtin("", "services");
+        let mut first = json!({
+            "metadata": {"name": "first"}, "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 30080}]}
+        });
+        let mut held = api.service_allocation(false);
+        api.default_service(&rt, &mut first, None, &mut held).unwrap();
+        let mut second = json!({
+            "metadata": {"name": "second"}, "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 30081}]}
+        });
+        let mut incoming = api.service_allocation(false);
+        api.default_service(&rt, &mut second, None, &mut incoming).unwrap();
+        second["spec"]["ports"][0]["nodePort"] = json!(30080);
+        let attrs = admission::Attributes {
+            rt: &rt, operation: "CREATE", namespace: "default", name: "second",
+            sub: None, old: None, dry_run: false, user: None,
+        };
+        let conflict = api.finalize_service_admission(&attrs, &mut second, Some(&mut incoming)).unwrap_err();
+        assert_eq!(conflict.code, StatusCode::UNPROCESSABLE_ENTITY);
+        drop(held);
+        api.finalize_service_admission(&attrs, &mut second, Some(&mut incoming)).unwrap();
+        assert!(incoming.reserved.iter().any(|claim| claim == "port:30080"));
     }
 
     #[test]

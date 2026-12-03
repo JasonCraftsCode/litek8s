@@ -971,6 +971,18 @@ pub(crate) fn service_port_numbers(service: &Value) -> HashSet<i64> {
         .collect()
 }
 
+/// Historical sharing is retained only for the same protocol and role.
+pub(crate) fn changed_service_port_numbers(object: &Value, previous: Option<&Value>) -> HashSet<i64> {
+    let old = previous.map(service_port_uses).unwrap_or_default();
+    service_port_uses(object).into_iter()
+        .filter(|use_| !old.iter().any(|prior| {
+            use_.port == prior.port && use_.protocol == prior.protocol
+                && use_.index.is_none() == prior.index.is_none()
+        }))
+        .map(|use_| use_.port)
+        .collect()
+}
+
 /// A repeated protocol or a health check cannot share a NodePort. On create,
 /// sharing also requires the same Service port number. An update can keep
 /// a historical conflict while rejecting a newly introduced one.
@@ -1010,11 +1022,7 @@ fn check_service_ports(
     if let Some(error) = introduced_service_port_conflict(object, old.as_ref()) {
         return Err(error);
     }
-    let old_numbers = old.as_ref().map(service_port_numbers).unwrap_or_default();
-    let fresh: Vec<i64> = service_port_numbers(object)
-        .into_iter()
-        .filter(|port| !old_numbers.contains(port))
-        .collect();
+    let fresh = changed_service_port_numbers(object, old.as_ref());
     if fresh.is_empty() {
         return Ok(());
     }
@@ -1404,6 +1412,13 @@ mod tests {
         assert_eq!(
             store.get(&service_key("legacy")).unwrap()["spec"]["healthCheckNodePort"],
             30070
+        );
+        let mut formerly_udp = store.get(&service_key("udp")).unwrap();
+        let rv = resource_version(&formerly_udp);
+        formerly_udp["spec"]["ports"][0]["protocol"] = json!("TCP");
+        assert_eq!(
+            store.update(service_key("udp"), formerly_udp, rv).unwrap_err(),
+            StoreError::ServicePortInUse(30080, Some(0))
         );
         let conflict = store
             .create(service_key("again"), service("again", "TCP", 30080, None))

@@ -172,14 +172,26 @@ fn webhook_matches(api: &ApiState, hook: &Value, a: &Attributes, obj: &Value) ->
 
 /// Run mutating then validating webhooks on `obj`; returns the (possibly
 /// patched) object.
-pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Value) -> Result<Value, ApiError> {
+pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, obj: Value) -> Result<Value, ApiError> {
+    admit_inner(api, a, obj, None).await
+}
+
+pub(super) async fn admit_allocated(
+    api: &Arc<ApiState>, a: &Attributes<'_>, obj: Value, allocation: &mut super::server::ServiceAllocation<'_>,
+) -> Result<Value, ApiError> {
+    admit_inner(api, a, obj, Some(allocation)).await
+}
+
+async fn admit_inner(
+    api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Value, mut allocation: Option<&mut super::server::ServiceAllocation<'_>>,
+) -> Result<Value, ApiError> {
     // Webhook configurations themselves are never subject to webhooks.
     if a.rt.group == "admissionregistration.k8s.io" {
         return Ok(obj);
     }
     for (plural, mutating) in [("mutatingwebhookconfigurations", true), ("validatingwebhookconfigurations", false)] {
         if !mutating {
-            api.finalize_service_admission(a, &mut obj)?;
+            api.finalize_service_admission(a, &mut obj, allocation.take())?;
         }
         let (mut configs, _) = api.store().list("admissionregistration.k8s.io", plural, None);
         if configs.is_empty() {
