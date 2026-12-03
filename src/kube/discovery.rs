@@ -12,8 +12,8 @@ use super::registry::{Registry, ResourceType};
 use super::server::ApiState;
 
 pub const KUBE_MAJOR: &str = "1";
-pub const KUBE_MINOR: &str = "33";
-pub const KUBE_GIT_VERSION: &str = "v1.33.0+litek8s";
+pub const KUBE_MINOR: &str = "37";
+pub const KUBE_GIT_VERSION: &str = "v1.37.3+litek8s";
 
 pub fn version() -> Value {
     json!({
