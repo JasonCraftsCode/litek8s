@@ -19,13 +19,14 @@ use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine, Snapshot, SnapshotMeta};
 use openraft::{EntryPayload, ErrorSubject, ErrorVerb, LogId, StorageError, StorageIOError, StoredMembership};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::types::{Applied, Command, ServerNode, TypeConfig};
+use super::types::{Applied, Command, EVENT_GUARD_GENERATION, ServerNode, TypeConfig, required_guard_generation};
 use crate::kube::store::{self, ObjectKey, Store, StoreError};
 
 type NodeId = u64;
@@ -54,6 +55,20 @@ struct Header {
     meta: SnapshotMeta<NodeId, ServerNode>,
     rv: u64,
     sessions: Sessions,
+    #[serde(default)]
+    guard_generation: Option<u32>,
+}
+
+impl Header {
+    fn required_guard_generation(&self) -> u32 {
+        // A snapshot from before this field was added can have compacted
+        // guarded entries. Without the log we cannot prove otherwise.
+        self.guard_generation.unwrap_or(if self.meta.last_log_id.is_some() {
+            EVENT_GUARD_GENERATION
+        } else {
+            0
+        })
+    }
 }
 
 fn snap_err(verb: ErrorVerb, e: impl std::error::Error + 'static) -> StorageError<NodeId> {
@@ -66,6 +81,7 @@ pub struct StateMachine {
     applied: Option<LogId<NodeId>>,
     membership: StoredMembership<NodeId, ServerNode>,
     sessions: Sessions,
+    guard_generation: Arc<AtomicU32>,
     /// The file the snapshot being received is written to.
     incoming: Option<PathBuf>,
 }
@@ -163,6 +179,7 @@ impl StateMachine {
             applied: None,
             membership: StoredMembership::default(),
             sessions: Sessions::default(),
+            guard_generation: Arc::default(),
             incoming: None,
         };
         if let Some(path) = newest_snapshot(dir) {
@@ -170,9 +187,14 @@ impl StateMachine {
             sm.store.restore(objects, header.rv);
             sm.applied = header.meta.last_log_id;
             sm.membership = header.meta.last_membership.clone();
+            sm.guard_generation.store(header.required_guard_generation(), Ordering::Release);
             sm.sessions = header.sessions;
         }
         Ok(sm)
+    }
+
+    pub(super) fn guard_generation(&self) -> Arc<AtomicU32> {
+        self.guard_generation.clone()
     }
 
     /// Seed a fresh state machine (a single server becoming the first
@@ -184,12 +206,16 @@ impl StateMachine {
             meta: SnapshotMeta { last_log_id: None, last_membership: membership, snapshot_id: "seed".into() },
             rv,
             sessions: Sessions::default(),
+            guard_generation: Some(0),
         };
         write_snapshot(dir, &header, &objects)?;
         Ok(())
     }
 
     fn apply_command(&mut self, index: u64, cmd: Command) -> Result<Value, StoreError> {
+        // Even an entry rejected by its guard is incompatible history:
+        // an older learner would apply it during log catch-up.
+        self.guard_generation.fetch_max(required_guard_generation(&cmd.mutation), Ordering::Release);
         let session = self.sessions.0.entry(cmd.session).or_default();
         session.last_index = index;
         // Answered and acknowledged: the proposer stopped waiting long ago.
@@ -233,6 +259,7 @@ impl RaftSnapshotBuilder<TypeConfig> for Builder {
             meta: self.header.meta.clone(),
             rv: self.header.rv,
             sessions: std::mem::take(&mut self.header.sessions),
+            guard_generation: self.header.guard_generation,
         };
         let objects = std::mem::take(&mut self.objects);
         let meta = header.meta.clone();
@@ -288,6 +315,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 meta: SnapshotMeta { last_log_id: self.applied, last_membership: self.membership.clone(), snapshot_id: id },
                 rv,
                 sessions: self.sessions.clone(),
+                guard_generation: Some(self.guard_generation.load(Ordering::Acquire)),
             },
             objects,
         }
@@ -321,6 +349,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         self.store.restore(objects, header.rv);
         self.applied = meta.last_log_id;
         self.membership = meta.last_membership.clone();
+        self.guard_generation.store(header.required_guard_generation(), Ordering::Release);
         self.sessions = header.sessions;
         // Keep it as the current snapshot: the received file as is, when
         // it is the one begin_receiving_snapshot made.
@@ -334,7 +363,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             prune(&self.dir, &name);
         } else {
             let (objects, rv) = self.store.export();
-            let header = Header { meta: meta.clone(), rv, sessions: self.sessions.clone() };
+            let header = Header { meta: meta.clone(), rv, sessions: self.sessions.clone(), guard_generation: header.guard_generation };
             write_snapshot(&self.dir, &header, &objects).map_err(|e| snap_err(ErrorVerb::Write, e))?;
         }
         Ok(())
@@ -388,6 +417,29 @@ mod tests {
                 object,
             },
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_guard_generation_survives_snapshot_install_and_restart() -> anyhow::Result<()> {
+        let leader_dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(None)?);
+        let mut leader = StateMachine::open(leader_dir.path(), store)?;
+        let mut create = cmd(1, 1, MutationKind::Create, "candidate", None, Some(1));
+        create.mutation.precondition = Some((ObjectKey::new("", "configmaps", "default", "absent"), 1));
+        let result = leader.apply(entries(vec![create], 1)).await?;
+        assert_eq!(result[0].0, Some(Err(StoreError::Conflict)));
+        let snapshot = leader.get_snapshot_builder().await.build_snapshot().await?;
+
+        let follower_dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(None)?);
+        let mut follower = StateMachine::open(follower_dir.path(), store.clone())?;
+        assert_eq!(follower.guard_generation().load(Ordering::Acquire), 0);
+        follower.install_snapshot(&snapshot.meta, snapshot.snapshot).await?;
+        assert_eq!(follower.guard_generation().load(Ordering::Acquire), EVENT_GUARD_GENERATION);
+        drop(follower);
+        let restarted = StateMachine::open(follower_dir.path(), store)?;
+        assert_eq!(restarted.guard_generation().load(Ordering::Acquire), EVENT_GUARD_GENERATION);
+        Ok(())
     }
 
     fn entries(cmds: Vec<Command>, from: u64) -> Vec<Entry<TypeConfig>> {

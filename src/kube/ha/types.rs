@@ -5,6 +5,10 @@ use serde_json::Value;
 
 use crate::kube::store::{Mutation, StoreError};
 
+/// Generation for `Mutation::precondition` and `Mutation::absent`. Other
+/// mutation formats must declare the generation their own apply logic needs.
+pub(super) const EVENT_GUARD_GENERATION: u32 = 1;
+
 /// A member of the control plane.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerNode {
@@ -50,6 +54,14 @@ pub struct Command {
     /// state machine forgets their outcomes.
     pub acked: u64,
     pub mutation: Mutation,
+}
+
+pub(super) fn required_guard_generation(mutation: &Mutation) -> u32 {
+    if mutation.precondition.is_some() || mutation.absent.is_some() {
+        EVENT_GUARD_GENERATION
+    } else {
+        0
+    }
 }
 
 /// What applying an entry gave: `None` for blank and membership entries.

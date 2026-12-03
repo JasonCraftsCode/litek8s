@@ -463,6 +463,41 @@ impl Store {
         json.map(|j| serde_json::from_slice(&j).unwrap_or(Value::Null))
     }
 
+    /// Read both Event keys at one store revision. The envelope revision
+    /// lets callers detect a legacy object with missing metadata.
+    pub(crate) fn event_pair(
+        &self,
+        key: &ObjectKey,
+        peer: &ObjectKey,
+    ) -> (Option<(u64, Value)>, Option<(u64, Value)>) {
+        let (own, other) = {
+            let inner = self.inner.lock().unwrap();
+            let entry = |key| inner.objects.get(key).map(|entry| (entry.rv, entry.json.clone()));
+            (entry(key), entry(peer))
+        };
+        let decode = |entry: Option<(u64, Arc<[u8]>)>| {
+            entry.map(|(rv, json)| (rv, serde_json::from_slice(&json).unwrap_or(Value::Null)))
+        };
+        (decode(own), decode(other))
+    }
+
+    pub(crate) fn list_events(&self, group: &str, namespace: Option<&str>) -> (Vec<Value>, u64) {
+        let (own, peer, rv) = {
+            let inner = self.inner.lock().unwrap();
+            let entries = |group: &str| {
+                inner.objects.range(range_start(group, "events", namespace)..)
+                    .take_while(|(k, _)| k.group == group && k.resource == "events" && namespace.is_none_or(|ns| k.namespace == ns))
+                    .map(|(_, entry)| entry.json.clone())
+                    .collect::<Vec<_>>()
+            };
+            let other = super::events::other_group(group, "events").unwrap();
+            (entries(group), entries(other), inner.rv)
+        };
+        let decode = |entries: Vec<Arc<[u8]>>| entries.into_iter()
+            .map(|json| serde_json::from_slice(&json).unwrap_or(Value::Null)).collect();
+        (super::events::list(group, decode(own), decode(peer)), rv)
+    }
+
     /// The version of `key` written at `rv`, while the object or the history
     /// still has it (a deduplicated retry's answer).
     pub fn lookup_version(&self, key: &ObjectKey, rv: u64) -> Option<Value> {
@@ -797,6 +832,11 @@ impl Store {
     }
 
     fn commit_at(&self, inner: &mut Inner, key: ObjectKey, object: Option<Value>, event: EventType, rv: u64) -> Result<Value, StoreError> {
+        let event_pair = super::events::peer(&key).map(|peer| {
+            let own = inner.objects.get(&key).map(Stored::value);
+            let other = inner.objects.get(&peer).map(Stored::value);
+            (own, other)
+        });
         let mut stored = match object {
             Some(obj) => obj,
             None => inner.objects.get(&key).map(Stored::value).unwrap_or(Value::Null),
@@ -840,28 +880,60 @@ impl Store {
             }
         }
 
-        let event = Arc::new(WatchEvent {
-            rv,
-            key,
-            event,
-            object: stored.clone(),
-        });
-        inner.history_bytes += json.len();
-        inner.history.push_back(HistoryEntry {
-            rv,
-            key: event.key.clone(),
-            event: event.event,
-            object: json,
-        });
+        Self::publish(inner, key.clone(), event, rv, &stored, json);
+        if let Some((own, peer)) = event_pair {
+            self.publish_logical_event(inner, &key, own.as_ref(), peer.as_ref(), event, rv, &stored);
+        }
         while inner.history.len() > HISTORY_CAPACITY || (inner.history_bytes > HISTORY_MAX_BYTES && inner.history.len() > 1) {
             let Some(old) = inner.history.pop_front() else { break };
             inner.history_bytes -= old.object.len();
             inner.history_floor = old.rv;
         }
-        // No receivers is fine; watchers come and go.
-        let _ = inner.events.send(event);
         Ok(stored)
     }
+
+    fn publish(inner: &mut Inner, key: ObjectKey, event: EventType, rv: u64, object: &Value, json: Arc<[u8]>) {
+        inner.history_bytes += json.len();
+        inner.history.push_back(HistoryEntry { rv, key: key.clone(), event, object: json });
+        let _ = inner.events.send(Arc::new(WatchEvent { rv, key, event, object: object.clone() }));
+    }
+
+    fn publish_logical_event(
+        &self, inner: &mut Inner, key: &ObjectKey, own: Option<&Value>, peer: Option<&Value>,
+        event: EventType, rv: u64, stored: &Value,
+    ) {
+        use super::events;
+        let updated = (event != EventType::Deleted).then_some(stored);
+        for group in events::GROUPS {
+            let view = |own| if group == key.group {
+                events::logical(group, own, peer)
+            } else {
+                events::logical(group, peer, own)
+            };
+            let before = view(own);
+            let after = view(updated);
+            // The first physical deletion of a same-UID pair leaves the
+            // logical Event intact. The last deletion publishes its RV.
+            if before == after || (event == EventType::Deleted
+                && before.as_ref().zip(after.as_ref()).is_some_and(|(a, b)| events::same_identity(a, b)))
+            {
+                continue;
+            }
+            let (event, mut object) = match (before, after) {
+                // A no-finalizer deletion marker is for recovering the
+                // two physical deletes. Clients see the final DELETED.
+                (Some(_), Some(object)) if events::pending_delete(&object) => continue,
+                (Some(_), Some(object)) => (EventType::Modified, object),
+                (None, Some(object)) => (EventType::Added, object),
+                (Some(object), None) => (EventType::Deleted, object),
+                (None, None) => continue,
+            };
+            object["metadata"]["resourceVersion"] = Value::String(rv.to_string());
+            let json = serde_json::to_vec(&object).unwrap_or_default().into();
+            Self::publish(inner, events::watch_key(group, &key.namespace, &key.name), event, rv, &object, json);
+        }
+    }
+
 }
 
 fn range_start(group: &str, resource: &str, namespace: Option<&str>) -> ObjectKey {

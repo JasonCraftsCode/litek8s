@@ -104,6 +104,13 @@ compaction, snapshots and maintenance. [etcd authentication and authorization](h
 4. Start the API server in etcd mode. Relist client caches and verify
    the cluster's identity and workloads before reopening traffic.
 
+To repair Event ordering from a completed legacy etcd import, stop the API
+server and rerun `storage import-etcd` with `--repair-event-order`, the
+original archive, and the same prefix. The repair verifies the archive
+against the current contents and checks that each Event copy it would
+rewrite is still its original import record. If interrupted, repeat with
+the same flag and archive before restarting the server.
+
 To return to WAL, stop the etcd-backed API server and use
 `litek8s storage export-etcd --output /secure/latest.json --data-dir
 /srv/litek8s/lab` with its connection flags. Import that archive with

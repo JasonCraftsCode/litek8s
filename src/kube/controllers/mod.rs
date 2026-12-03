@@ -388,6 +388,9 @@ impl Manager {
     /// Map one change to the reconciles it calls for.
     fn observe(&mut self, event: &WatchEvent) {
         let key = &event.key;
+        if key.resource == super::events::WATCH_RESOURCE {
+            return;
+        }
         let obj = &event.object;
         let (ns, name) = (key.namespace.as_str(), key.name.as_str());
         if event.event == EventType::Deleted {

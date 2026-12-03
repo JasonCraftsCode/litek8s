@@ -12,7 +12,8 @@
 //! An older importer wrote every key alone, in key order, and may have
 //! stopped between the two copies. Resume repairs a pair whose stored
 //! revision order disagrees with the archive, including a tie, and refuses
-//! to clear the import marker until that order holds. WAL import is one
+//! to clear the import marker until that order holds. A completed legacy
+//! import can be repaired offline using the original archive. WAL import is one
 //! write into a new directory and does not split the pair.
 
 use std::collections::{BTreeMap, HashMap};
@@ -57,10 +58,13 @@ pub(crate) enum Command {
         #[arg(long)]
         data_dir: PathBuf,
     },
-    /// Import an archive into an empty, fenced etcd prefix.
+    /// Import an archive into a fenced etcd prefix, or repair Event ordering.
     ImportEtcd {
         #[arg(long)]
         input: PathBuf,
+        /// Verify the original archive against a completed import and repair Event order.
+        #[arg(long)]
+        repair_event_order: bool,
         #[arg(long)]
         data_dir: PathBuf,
         #[command(flatten)]
@@ -100,13 +104,14 @@ impl Command {
             }
             Self::ImportEtcd {
                 input,
+                repair_event_order,
                 data_dir,
                 mut etcd,
             } => {
                 let archive = Archive::read(&input)?;
                 etcd.storage_backend = StorageBackend::Etcd;
                 let (store, backend) = offline(&etcd, &data_dir, true).await?;
-                let result = import_etcd(&archive, &store, &backend).await;
+                let result = import_etcd(&archive, &store, &backend, repair_event_order).await;
                 backend.revoke().await;
                 result?;
                 println!("verified {} objects in etcd", archive.objects.len());
@@ -482,41 +487,58 @@ fn from_store(store: &Store) -> Result<Archive> {
     Archive::new(rv, decoded)
 }
 
-async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend) -> Result<()> {
+async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend, repair_event_order: bool) -> Result<()> {
     let keys = &backend.keys;
     let fence = || value(&keys.writer, backend.token.clone());
     let snapshot = from_store(store)?;
+    let import_id = if repair_event_order {
+        format!("repair-event-order:{}", archive.digest)
+    } else {
+        archive.digest.clone()
+    };
     let progress = backend.client.range(point(&keys.importing)).await?;
     backend.revision(progress.header)?;
     if let Some(marker) = progress.kvs.first() {
         ensure!(
-            marker.value == archive.digest.as_bytes(),
-            "the incomplete etcd import is for a different archive"
+            marker.value == import_id.as_bytes(),
+            "the incomplete etcd import or repair requires the same archive and mode"
         );
-        archive.compare(&snapshot, true)?;
+        archive.compare(&snapshot, !repair_event_order)?;
     } else {
-        ensure!(
-            snapshot.objects.is_empty() && backend.revision_base == 0,
-            "etcd prefix must be empty before importing"
-        );
-        let started = backend
-            .client
-            .txn(
-                vec![
-                    fence(),
-                    version(&keys.importing, 0),
-                    version(&keys.revision_base, 0),
-                ],
-                vec![
-                    put(&keys.importing, archive.digest.as_bytes().to_vec(), 0),
-                    put(
-                        &keys.revision_base,
-                        archive.revision.to_string().into_bytes(),
-                        0,
-                    ),
-                ],
-            )
-            .await?;
+        let mut compares = vec![fence(), version(&keys.importing, 0)];
+        let mut ops = vec![put(&keys.importing, import_id.as_bytes().to_vec(), 0)];
+        if repair_event_order {
+            ensure!(
+                backend.revision_base == archive.revision,
+                "the archive revision does not match the completed etcd import"
+            );
+            archive.compare(&snapshot, false)?;
+            let base = backend.client.range(point(&keys.revision_base)).await?;
+            backend.revision(base.header)?;
+            let base = base.kvs.first().context("this etcd prefix has no import revision base")?;
+            compares.push(modification(&keys.revision_base, base.mod_revision));
+            for (left, right) in event_pair_indexes(&archive.objects) {
+                let (left_key, left_object) = &archive.objects[left];
+                let (right_key, right_object) = &archive.objects[right];
+                let (left_rv, right_rv) = pair_revisions(store, left_key, right_key)?;
+                if !stored_pair_matches(
+                    resource_version(left_object).unwrap_or(0),
+                    resource_version(right_object).unwrap_or(0),
+                    left_rv,
+                    right_rv,
+                ) {
+                    verify_legacy_pair(backend, (left_key, left_object, left_rv), (right_key, right_object, right_rv)).await?;
+                }
+            }
+        } else {
+            ensure!(
+                snapshot.objects.is_empty() && backend.revision_base == 0,
+                "etcd prefix must be empty before importing"
+            );
+            compares.push(version(&keys.revision_base, 0));
+            ops.push(put(&keys.revision_base, archive.revision.to_string().into_bytes(), 0));
+        }
+        let started = backend.client.txn(compares, ops).await?;
         backend.revision(started.header)?;
         ensure!(started.succeeded, "failed to mark the import in progress");
     }
@@ -550,24 +572,14 @@ async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend) -> Res
         let (right_key, right_object) = &archive.objects[right];
         let source_left = resource_version(left_object).unwrap_or(0);
         let source_right = resource_version(right_object).unwrap_or(0);
-        let stored_left = store.resource_version_of(left_key);
-        let stored_right = store.resource_version_of(right_key);
-        let matched = match (stored_left, stored_right) {
-            (Some(stored_left), Some(stored_right)) => {
-                stored_pair_matches(source_left, source_right, stored_left, stored_right)
+        let (stored_left, stored_right) = pair_revisions(store, left_key, right_key)?;
+        if !stored_pair_matches(source_left, source_right, stored_left, stored_right) {
+            let left = (left_key, left_object, stored_left);
+            let right = (right_key, right_object, stored_right);
+            if repair_event_order {
+                verify_legacy_pair(backend, left, right).await?;
             }
-            _ => false,
-        };
-        if !matched {
-            rewrite_event_pair(
-                backend,
-                left_key,
-                left_object,
-                right_key,
-                right_object,
-                source_left == source_right,
-            )
-            .await?;
+            rewrite_event_pair(backend, left, right).await?;
             rewrote_event_pair = true;
         }
     }
@@ -595,6 +607,7 @@ async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend) -> Res
         .into_iter()
         .next()
         .context("import marker disappeared")?;
+    ensure!(marker.value == import_id.as_bytes(), "the import marker changed");
     let done = backend
         .client
         .txn(
@@ -611,72 +624,72 @@ async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend) -> Res
     Ok(())
 }
 
+fn pair_revisions(store: &Store, left: &ObjectKey, right: &ObjectKey) -> Result<(u64, u64)> {
+    Ok((
+        store.resource_version_of(left).context("imported core Event is missing")?,
+        store.resource_version_of(right).context("imported alternate Event is missing")?,
+    ))
+}
+
+fn legacy_import_record(kv: &wire::KeyValue, object: &Value, revision: Option<i64>) -> bool {
+    kv.version == 1
+        && revision == Some(kv.mod_revision)
+        && serde_json::from_slice::<Value>(&kv.value).is_ok_and(|stored| stored == *object)
+}
+
+async fn verify_legacy_pair(
+    backend: &Backend,
+    left: (&ObjectKey, &Value, u64),
+    right: (&ObjectKey, &Value, u64),
+) -> Result<()> {
+    for (key, object, rv) in [left, right] {
+        let row = backend.client.range(point(&backend.keys.object(key))).await?;
+        backend.revision(row.header)?;
+        ensure!(
+            row.kvs.first().is_some_and(|kv| legacy_import_record(kv, object, backend.etcd_rv(rv).ok())),
+            "Event {key:?} is no longer the original import record"
+        );
+    }
+    Ok(())
+}
+
 async fn rewrite_event_pair(
     backend: &Backend,
-    left_key: &ObjectKey,
-    left_object: &Value,
-    right_key: &ObjectKey,
-    right_object: &Value,
-    equal: bool,
+    left: (&ObjectKey, &Value, u64),
+    right: (&ObjectKey, &Value, u64),
 ) -> Result<()> {
-    let keys = &backend.keys;
-    let fence = || value(&keys.writer, backend.token.clone());
-    let left = keys.object(left_key);
-    let right = keys.object(right_key);
-    let (first_key, first_object, second_key, second_object) = if equal
-        || resource_version(left_object).unwrap_or(0) <= resource_version(right_object).unwrap_or(0)
-    {
-        (&left, left_object, &right, right_object)
-    } else {
-        (&right, right_object, &left, left_object)
-    };
-    // etcd rejects modifying the same key twice in one transaction, so update
-    // each key directly with Put. One transaction gives an equal pair the same
-    // mod_revision; two sequential transactions order an unequal pair without
-    // leaving either copy absent mid-repair.
-    if equal {
-        let response = backend
-            .client
-            .txn(
-                vec![fence()],
-                vec![
-                    put(left.as_slice(), serde_json::to_vec(left_object)?, 0),
-                    put(right.as_slice(), serde_json::to_vec(right_object)?, 0),
-                ],
-            )
-            .await?;
-        backend.revision(response.header)?;
-        ensure!(
-            response.succeeded,
-            "etcd import could not rewrite an equal-revision event pair"
-        );
-        return Ok(());
-    }
-    let first = backend
-        .client
-        .txn(
-            vec![fence()],
-            vec![put(first_key, serde_json::to_vec(first_object)?, 0)],
-        )
-        .await?;
-    backend.revision(first.header)?;
-    ensure!(
-        first.succeeded,
-        "etcd import could not rewrite the older event copy"
-    );
-    let second = backend
-        .client
-        .txn(
-            vec![fence()],
-            vec![put(second_key, serde_json::to_vec(second_object)?, 0)],
-        )
-        .await?;
-    backend.revision(second.header)?;
-    ensure!(
-        second.succeeded,
-        "etcd import could not rewrite the newer event copy"
-    );
+    let (left_key, left_object, left_rv) = left;
+    let (right_key, right_object, right_rv) = right;
+    let left_key = backend.keys.object(left_key);
+    let right_key = backend.keys.object(right_key);
+    let mut compares = vec![value(&backend.keys.writer, backend.token.clone())];
+    let (pair_compares, ops) = event_repair_transaction(
+        (&left_key, left_object, backend.etcd_rv(left_rv)?),
+        (&right_key, right_object, backend.etcd_rv(right_rv)?),
+    )?;
+    compares.extend(pair_compares);
+    let response = backend.client.txn(compares, ops).await?;
+    backend.revision(response.header)?;
+    ensure!(response.succeeded, "etcd import Event pair changed during repair");
     Ok(())
+}
+
+fn event_repair_transaction(
+    left: (&[u8], &Value, i64),
+    right: (&[u8], &Value, i64),
+) -> Result<([wire::Compare; 2], Vec<wire::Op>)> {
+    let (left_key, left_object, left_rv) = left;
+    let (right_key, right_object, right_rv) = right;
+    let left_put = || Ok::<_, serde_json::Error>(put(left_key, serde_json::to_vec(left_object)?, 0));
+    let right_put = || Ok::<_, serde_json::Error>(put(right_key, serde_json::to_vec(right_object)?, 0));
+    // Rewriting only the newer source copy is enough to restore a strict
+    // ordering. A source tie requires both keys in one transaction.
+    let ops = match resource_version(left_object).cmp(&resource_version(right_object)) {
+        std::cmp::Ordering::Greater => vec![left_put()?],
+        std::cmp::Ordering::Less => vec![right_put()?],
+        std::cmp::Ordering::Equal => vec![left_put()?, right_put()?],
+    };
+    Ok(([modification(left_key, left_rv), modification(right_key, right_rv)], ops))
 }
 
 fn write_new(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
@@ -762,6 +775,53 @@ mod tests {
             metadata["finalizers"] = serde_json::json!(finalizers);
         }
         serde_json::json!({"apiVersion": "v1", "kind": "Event", "metadata": metadata})
+    }
+
+    #[test]
+    fn completed_legacy_event_import_repair_requires_original_rows_and_fences_both() -> Result<()> {
+        let core_key = ObjectKey::new("", "events", "default", "notice");
+        let alternate_key = ObjectKey::new("events.k8s.io", "events", "default", "notice");
+        for source_rv in [9, 3] {
+            let core = event_object("same", source_rv, &["example.dev/hold"]);
+            let alternate = event_object("same", 3, &[]);
+            let mut row = wire::KeyValue { key: b"core".to_vec(), mod_revision: 11, version: 1, value: serde_json::to_vec(&core)? };
+            assert!(legacy_import_record(&row, &core, Some(11)));
+            assert!(!legacy_import_record(&row, &core, Some(10)));
+            row.version = 2;
+            assert!(!legacy_import_record(&row, &core, Some(11)));
+            row.version = 1;
+            let mut changed = core.clone();
+            changed["metadata"]["finalizers"] = serde_json::json!(["example.dev/later"]);
+            row.value = serde_json::to_vec(&changed)?;
+            assert!(!legacy_import_record(&row, &core, Some(11)));
+
+            let archive = Archive::new(9, vec![(core_key.clone(), core.clone()), (alternate_key.clone(), alternate.clone())])?;
+            let store = Store::open(None)?;
+            store.apply_external(vec![
+                (core_key.clone(), Some(core.clone()), 20),
+                (alternate_key.clone(), Some(alternate.clone()), 21),
+            ]);
+            archive.compare(&from_store(&store)?, false)?;
+            assert!(!stored_pair_matches(source_rv, 3, 20, 21));
+
+            let (compares, ops) = event_repair_transaction((b"core", &core, 11), (b"alternate", &alternate, 12))?;
+            for (compare, key, revision) in [(&compares[0], b"core".as_slice(), 11), (&compares[1], b"alternate".as_slice(), 12)] {
+                assert_eq!(compare.key, key);
+                assert!(matches!(compare.value, Some(wire::compare::Value::Modification(rv)) if rv == revision));
+            }
+            assert_eq!(ops.len(), if source_rv == 3 { 2 } else { 1 });
+            let changes = ops.into_iter().map(|operation| {
+                let Some(wire::op::Request::Put(put)) = operation.request else { panic!("expected a put") };
+                let key = if put.key == b"core" { core_key.clone() } else { alternate_key.clone() };
+                Ok((key, Some(serde_json::from_slice(&put.value)?), 22))
+            }).collect::<Result<Vec<_>>>()?;
+            store.apply_external(changes);
+            let (core_rv, alternate_rv) = pair_revisions(&store, &core_key, &alternate_key)?;
+            assert!(stored_pair_matches(source_rv, 3, core_rv, alternate_rv));
+            assert_eq!(store.get(&core_key).unwrap()["metadata"]["finalizers"], serde_json::json!(["example.dev/hold"]));
+            archive.compare(&from_store(&store)?, false)?;
+        }
+        Ok(())
     }
 
     #[test]

@@ -36,7 +36,7 @@ pub mod types;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -52,9 +52,11 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use self::net::{Network, PREFIX, Peers};
-use self::types::{Command, ServerNode, TypeConfig, members_enforce_mutation_guards};
+use self::types::{Command, EVENT_GUARD_GENERATION, ServerNode, TypeConfig, members_enforce_mutation_guards, required_guard_generation};
 use crate::kube::server::{ApiState, Body, full};
 use crate::kube::store::{Mutation, Replicator, Store, StoreError};
+
+type RaftWriteResult = Result<openraft::raft::ClientWriteResponse<TypeConfig>, RaftError<u64, ClientWriteError<u64, ServerNode>>>;
 
 /// How long a write waits for a leader and a commit before giving up (the
 /// client gets a 504 and may retry; the write may still have happened).
@@ -102,8 +104,9 @@ pub struct Cluster {
     inflight: Mutex<BTreeSet<u64>>,
     reads: ReadBatcher,
     leader: watch::Receiver<bool>,
-    /// One membership change at a time.
-    membership_lock: tokio::sync::Mutex<()>,
+    /// Serialize membership changes with the submission of guarded entries.
+    membership_lock: Arc<tokio::sync::Mutex<()>>,
+    guard_generation: Arc<AtomicU32>,
     /// When the leader last reached this server (ms since `started`).
     leader_contact: AtomicU64,
     started: std::time::Instant,
@@ -318,6 +321,7 @@ impl Cluster {
         let log = log::LogStore::open(&raft_dir.join("log"))?;
         let raft_slot = log.raft_slot();
         let state_machine = sm::StateMachine::open(&snap_dir, store.clone())?;
+        let guard_generation = state_machine.guard_generation();
         let peers = Arc::new(Peers::new(ca_pem, secret)?);
         // Raft runs on threads of its own: a burst of API work (a chart's
         // CRDs, admission) on a 2-core server must not delay heartbeats
@@ -407,6 +411,7 @@ impl Cluster {
             reads: ReadBatcher::default(),
             leader: leader_rx,
             membership_lock: Default::default(),
+            guard_generation,
             leader_contact: AtomicU64::new(0),
             started: std::time::Instant::now(),
             me: me.clone(),
@@ -619,22 +624,18 @@ impl Cluster {
             let remaining = deadline - now;
             let leader = self.leader_id();
             if leader == Some(self.id) {
-                if mutation_needs_guard(&cmd.mutation) && !self.members_enforce_mutation_guards() {
-                    let _ = self.note_precondition_support(self.id).await;
-                    if !self.members_enforce_mutation_guards() {
-                        return Err(mixed_cluster_guard_error());
-                    }
-                }
-                match tokio::time::timeout(remaining, self.raft.client_write(cmd.clone())).await {
-                    Err(_) => return Err(StoreError::Unavailable("timed out waiting for the write to commit".into())),
-                    Ok(Ok(resp)) => return resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into()))),
-                    Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => {
+                let result = tokio::time::timeout(remaining, self.submit_command(cmd.clone()))
+                    .await
+                    .map_err(|_| StoreError::Unavailable("timed out waiting for the write to commit".into()))??;
+                match result {
+                    Ok(resp) => return resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into()))),
+                    Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
                         if leader_only {
                             return Err(StoreError::Unavailable("this server is no longer the leader".into()));
                         }
                         last_error = "leadership changed".into();
                     }
-                    Ok(Err(e)) => last_error = e.to_string(),
+                    Err(error) => last_error = error.to_string(),
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
@@ -648,6 +649,11 @@ impl Cluster {
                 let _ = tokio::time::timeout(Duration::from_millis(200).min(remaining), m.changed()).await;
                 continue;
             };
+            // A baseline leader's RPC decoder can discard the guard before
+            // it sees the proposal. Only forward to a capable membership.
+            if required_guard_generation(&cmd.mutation) != 0 && !self.members_enforce_mutation_guards() {
+                return Err(mixed_cluster_guard_error());
+            }
             match self.peers.call_json_on::<ProposeAnswer>(net::Lane::Raft, &addr, Method::POST, "/propose", &cmd, remaining).await {
                 Ok(answer) => {
                     // Read-your-writes: answer once this server has it too.
@@ -663,6 +669,25 @@ impl Cluster {
                 }
             }
         }
+    }
+
+    async fn submit_command(&self, cmd: Command) -> Result<RaftWriteResult, StoreError> {
+        if required_guard_generation(&cmd.mutation) == 0 {
+            return Ok(self.raft.client_write(cmd).await);
+        }
+        let membership = self.membership_lock.clone().lock_owned().await;
+        if !self.members_enforce_mutation_guards() {
+            return Err(mixed_cluster_guard_error());
+        }
+        // The caller can time out after the Raft core accepts the proposal.
+        // Keep the membership lock with the inflight write.
+        let raft = self.raft.clone();
+        tokio::spawn(async move {
+            let _membership = membership;
+            raft.client_write(cmd).await
+        })
+        .await
+        .map_err(|error| StoreError::Unavailable(format!("guarded Raft write stopped: {error}")))
     }
 
     /// The linearizable read barrier: returns once this server's store
@@ -782,6 +807,16 @@ impl Cluster {
 
     async fn add_member(&self, req: MemberRequest) -> Result<()> {
         let _one_at_a_time = self.membership_lock.lock().await;
+        // A previous leader or a canceled proposal may have left guarded
+        // entries in our log. Apply the leader's log before admitting a
+        // learner, while holding the same lock used to submit guarded writes.
+        let index = tokio::time::timeout(READ_TIMEOUT, self.leader_read_index())
+            .await?
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(self.wait_applied(index, READ_TIMEOUT).await, "Raft did not catch up before admitting a learner");
+        let required = self.guard_generation.load(Ordering::Acquire);
+        let offered = if req.enforces_precondition { EVENT_GUARD_GENERATION } else { 0 };
+        anyhow::ensure!(offered >= required, "server {} supports mutation guard generation {offered}, but the Raft history requires {required}", req.name);
         let membership = self.raft.metrics().borrow().membership_config.membership().clone();
         if membership.voter_ids().any(|v| v == req.id) {
             if req.enforces_precondition
@@ -886,10 +921,20 @@ impl Cluster {
         let mut logged = false;
         let mut attempts = 0u32;
         while let Some(cluster) = weak.upgrade() {
-            if cluster.self_enforces_precondition()
-                || cluster.raft.metrics().borrow().running_state.is_err()
-            {
+            let mut metrics = cluster.raft.metrics();
+            metrics.borrow_and_update();
+            if metrics.borrow().running_state.is_err() {
                 return;
+            }
+            if cluster.self_enforces_precondition() {
+                delay = Duration::from_millis(200);
+                attempts = 0;
+                logged = false;
+                drop(cluster);
+                if metrics.changed().await.is_err() {
+                    return;
+                }
+                continue;
             }
             if cluster.is_leader() {
                 let _ = cluster.note_precondition_support(cluster.id).await;
@@ -900,13 +945,13 @@ impl Cluster {
                         &addr,
                         Method::POST,
                         "/members/capability",
-                        &json!({"id": cluster.id}),
+                        &CapabilityRequest { id: cluster.id },
                         Duration::from_secs(5),
                     )
                     .await;
             }
             if cluster.self_enforces_precondition() {
-                return;
+                continue;
             }
             attempts = attempts.saturating_add(1);
             if !logged && attempts >= 30 {
@@ -957,34 +1002,19 @@ impl Cluster {
 
 impl Replicator for Cluster {
     fn replicate(&self, mutation: Mutation) -> Result<Value, StoreError> {
-        let needs_guard = mutation_needs_guard(&mutation);
         let leader_only = LEADER_ONLY.try_with(|_| ()).is_ok();
         let shutting_down = || StoreError::Unavailable("this server is shutting down".into());
         let Some(me) = self.me.upgrade() else {
             return Err(shutting_down());
         };
-        wait_for(async move {
-            if needs_guard && !me.members_enforce_mutation_guards() {
-                if me.is_leader() {
-                    let _ = me.note_precondition_support(me.id).await;
-                }
-                if !me.members_enforce_mutation_guards() {
-                    return Err(mixed_cluster_guard_error());
-                }
-            }
-            me.propose(mutation, leader_only).await
-        })
-        .unwrap_or_else(|| Err(shutting_down()))
+        wait_for(async move { me.propose(mutation, leader_only).await })
+            .unwrap_or_else(|| Err(shutting_down()))
     }
-}
-
-fn mutation_needs_guard(mutation: &Mutation) -> bool {
-    mutation.precondition.is_some() || mutation.absent.is_some()
 }
 
 fn mixed_cluster_guard_error() -> StoreError {
     StoreError::Unavailable(
-        "refusing the write before proposing it: it uses a second-object revision check (Mutation precondition or absence) that baseline Raft voters at 9957e58 decode and ignore. Those voters would apply the entry and advance the store revision while a voter that understands the check rejects it. Every member must run this build and publish precondition support; restart each server so it can record that capability. No object was changed.".into(),
+        "refusing the write before proposing it: it uses a second-object revision check (Mutation precondition or absence) that baseline Raft voters at 9957e58 decode and ignore. Those voters would apply the entry and advance the store revision while a voter that understands the check rejects it. Every member must run a build that publishes precondition support.".into(),
     )
 }
 
@@ -1152,25 +1182,14 @@ pub async fn serve(state: &Arc<ApiState>, mut req: Request<Incoming>) -> Respons
             if !cluster.is_leader() {
                 return not_leader(&cluster);
             }
-            if mutation_needs_guard(&cmd.mutation) && !cluster.members_enforce_mutation_guards() {
-                let _ = cluster.note_precondition_support(cluster.id).await;
-                if !cluster.members_enforce_mutation_guards() {
-                    return json_reply(
-                        StatusCode::OK,
-                        &ProposeAnswer {
-                            result: Err(mixed_cluster_guard_error()),
-                            index: 0,
-                        },
-                    );
-                }
-            }
-            match cluster.raft.client_write(cmd).await {
-                Ok(resp) => {
+            match cluster.submit_command(cmd).await {
+                Ok(Ok(resp)) => {
                     let result = resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into())));
                     json_reply(StatusCode::OK, &ProposeAnswer { result, index: resp.log_id.index })
                 }
-                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => not_leader(&cluster),
-                Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+                Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => not_leader(&cluster),
+                Ok(Err(e)) => error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+                Err(error) => json_reply(StatusCode::OK, &ProposeAnswer { result: Err(error), index: 0 }),
             }
         }
         (Method::POST, "/readindex") => {
@@ -1476,9 +1495,35 @@ mod tests {
             assert_eq!(cluster.raft.metrics().borrow().last_log_index, log_before);
             assert!(store.get(&key_b).is_none());
 
-            // Once the remaining member publishes capability, guarded mutations succeed.
+            // Once the remaining member publishes capability, guarded mutations are applied.
             cluster.note_precondition_support(2).await?;
             assert!(cluster.members_enforce_mutation_guards());
+            let mut with_precond = Mutation::new(MutationKind::Create, key_b.clone(), Some(cm("b")), None).unwrap();
+            with_precond.precondition = Some((key_a.clone(), rv_a + 1));
+            assert_eq!(store.commit_mutation(with_precond), Err(StoreError::Conflict));
+            assert!(store.get(&key_b).is_none());
+
+            let log_before = cluster.raft.metrics().borrow().last_log_index;
+            let error = cluster.add_member(MemberRequest {
+                id: 3, name: "old-after-guard".into(),
+                addr: "127.0.0.1:5".into(), raft: "127.0.0.1:6".into(),
+                enforces_precondition: false,
+            }).await.unwrap_err();
+            assert!(error.to_string().contains("Raft history requires 1"));
+            assert_eq!(cluster.raft.metrics().borrow().last_log_index, log_before);
+            assert!(cluster.raft.metrics().borrow().membership_config.membership().get_node(&3).is_none());
+
+            // Simulate a membership entry written by a leader that omits
+            // capability fields. The publisher has already advertised once.
+            assert!(cluster.self_enforces_precondition());
+            let mut metrics = cluster.raft.metrics();
+            let mut node = metrics.borrow().membership_config.membership().get_node(&cluster.id).unwrap().clone();
+            node.enforces_precondition = false;
+            cluster.raft.change_membership(ChangeMembers::SetNodes(BTreeMap::from([(cluster.id, node)])), false).await?;
+            tokio::time::timeout(Duration::from_secs(5), metrics.wait_for(|m| {
+                m.membership_config.membership().get_node(&cluster.id).is_some_and(|node| node.enforces_precondition)
+            })).await??;
+
             let mut with_precond = Mutation::new(MutationKind::Create, key_b.clone(), Some(cm("b")), None).unwrap();
             with_precond.precondition = Some((key_a, rv_a));
             assert!(store.commit_mutation(with_precond).is_ok());

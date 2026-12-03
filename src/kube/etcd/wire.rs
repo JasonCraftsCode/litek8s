@@ -15,6 +15,8 @@ pub(super) struct KeyValue {
     pub key: Vec<u8>,
     #[prost(int64, tag = "3")]
     pub mod_revision: i64,
+    #[prost(int64, tag = "4")]
+    pub version: i64,
     #[prost(bytes, tag = "5")]
     pub value: Vec<u8>,
 }
