@@ -540,6 +540,18 @@ impl Store {
         self.mutate(MutationKind::Delete, key.clone(), None, expected_rv)
     }
 
+    /// Delete `key`, publishing `record` as the deletion the watchers see.
+    /// The record is not written to etcd. A NOSPACE alarm can reject the put
+    /// that would have stored it and still accept the delete-only transaction.
+    pub(crate) fn delete_with_record(
+        &self,
+        key: &ObjectKey,
+        expected_rv: Option<u64>,
+        record: Value,
+    ) -> Result<Value, StoreError> {
+        self.mutate(MutationKind::Delete, key.clone(), Some(record), expected_rv)
+    }
+
     fn mutate(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>) -> Result<Value, StoreError> {
         match self.replicator.get() {
             Some(replicator) => replicator.replicate(Mutation::new(kind, key, object, expected_rv)?),
@@ -577,7 +589,8 @@ impl Store {
                 if kind == MutationKind::Update {
                     self.commit(&mut inner, key, Some(object.unwrap_or(Value::Null)), EventType::Modified)
                 } else {
-                    self.commit(&mut inner, key, None, EventType::Deleted)
+                    let recorded = inner.objects.get(&key).and_then(|current| deletion_record(current, object));
+                    self.commit(&mut inner, key, recorded, EventType::Deleted)
                 }
             }
         };
@@ -689,6 +702,21 @@ impl Store {
         self.committed.notify_waiters();
     }
 
+    /// Publish a deletion that etcd already committed, using `body` when it
+    /// is the same object. Callers wait until `rv` is visible before they
+    /// report the write.
+    pub(crate) fn apply_recorded_deletion(&self, key: ObjectKey, body: Value, rv: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if rv <= inner.rv {
+            return;
+        }
+        let recorded = inner.objects.get(&key).and_then(|current| deletion_record(current, Some(body)));
+        inner.rv = rv;
+        self.commit_at(&mut inner, key, recorded, EventType::Deleted, rv);
+        drop(inner);
+        self.committed.notify_waiters();
+    }
+
     /// A watch progress response certifies that unseen revisions in this
     /// range did not modify the watched prefix.
     pub(crate) fn external_progress(&self, rv: u64) {
@@ -701,9 +729,11 @@ impl Store {
     }
 
     fn commit_at(&self, inner: &mut Inner, key: ObjectKey, object: Option<Value>, event: EventType, rv: u64) -> Value {
-        let mut stored = match object {
-            Some(obj) => obj,
-            None => inner.objects.remove(&key).map(|s| s.value()).unwrap_or(Value::Null),
+        let mut stored = if event == EventType::Deleted {
+            let current = inner.objects.remove(&key).map(|stored| stored.value());
+            object.unwrap_or_else(|| current.unwrap_or(Value::Null))
+        } else {
+            object.unwrap_or(Value::Null)
         };
         if let Some(meta) = stored.get_mut("metadata").and_then(Value::as_object_mut) {
             meta.insert("resourceVersion".into(), Value::String(rv.to_string()));
@@ -773,6 +803,26 @@ impl Store {
         // No receivers is fine; watchers come and go.
         let _ = inner.events.send(event);
         stored
+    }
+}
+
+/// The deletion body to publish. A record is kept only when it names the
+/// object currently stored, so a stale force-delete cannot attach to the
+/// next pod that reuses the name.
+fn deletion_record(current: &Stored, record: Option<Value>) -> Option<Value> {
+    let record = record?;
+    same_pod_uid(&current.json, &record).then_some(record)
+}
+
+fn same_pod_uid(current_json: &[u8], record: &Value) -> bool {
+    let record_uid = record.pointer("/metadata/uid").and_then(Value::as_str);
+    let current_uid = serde_json::from_slice::<Value>(current_json)
+        .ok()
+        .and_then(|value| value.pointer("/metadata/uid").and_then(Value::as_str).map(str::to_string));
+    match (current_uid.as_deref(), record_uid) {
+        (Some(current), Some(record)) => current == record,
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -946,6 +996,52 @@ mod tests {
         let st = store.stats();
         assert!(st.history_bytes <= HISTORY_MAX_BYTES, "{} bytes kept", st.history_bytes);
         assert!(st.history_entries < 40 && st.history_entries >= 15);
+    }
+
+    #[test]
+    fn recorded_deletion_publishes_force_intent_and_advances() {
+        let store = Store::open(None).unwrap();
+        let key = ObjectKey::new("", "pods", "shop", "web");
+        let created = store
+            .create(key.clone(), json!({
+                "metadata": {"name": "web", "namespace": "shop", "uid": "pod-1"},
+                "spec": {"terminationGracePeriodSeconds": 30}
+            }))
+            .unwrap();
+        let before = resource_version(&created).unwrap();
+        let mut marked = created.clone();
+        marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+        marked["metadata"]["deletionTimestamp"] = json!("2026-12-02T00:00:00Z");
+        store.apply_recorded_deletion(key.clone(), marked, before + 4);
+        assert!(store.get(&key).is_none());
+        assert_eq!(store.current_rv(), before + 4);
+        let event = &store.subscribe(Some(before)).unwrap().backlog[0];
+        assert_eq!(event.event, EventType::Deleted);
+        assert_eq!(event.rv, before + 4);
+        assert_eq!(event.object["metadata"]["deletionGracePeriodSeconds"], 0);
+        assert_eq!(event.object["metadata"]["uid"], "pod-1");
+    }
+
+    #[test]
+    fn recorded_deletion_keeps_the_stored_pod_when_the_uid_differs() {
+        let store = Store::open(None).unwrap();
+        let key = ObjectKey::new("", "pods", "shop", "web");
+        let created = store
+            .create(
+                key.clone(),
+                json!({"metadata": {"name": "web", "uid": "pod-1", "deletionGracePeriodSeconds": 30}}),
+            )
+            .unwrap();
+        let before = resource_version(&created).unwrap();
+        let mut other = created;
+        other["metadata"]["uid"] = json!("pod-2");
+        other["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+        store.apply_recorded_deletion(key.clone(), other, before + 2);
+        assert!(store.get(&key).is_none());
+        assert_eq!(store.current_rv(), before + 2);
+        let event = &store.subscribe(Some(before)).unwrap().backlog[0];
+        assert_eq!(event.object["metadata"]["uid"], "pod-1");
+        assert_eq!(event.object["metadata"]["deletionGracePeriodSeconds"], 30);
     }
 
     #[test]

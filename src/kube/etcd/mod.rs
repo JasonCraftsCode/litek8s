@@ -5,9 +5,10 @@
 pub(crate) mod migration;
 mod wire;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -209,6 +210,14 @@ pub(crate) struct Backend {
     watch_restart: Notify,
     write_lock: tokio::sync::Mutex<()>,
     runtime: tokio::runtime::Handle,
+    /// Force-delete bodies whose grace update etcd rejected. The watch
+    /// publishes one when it observes that object's delete-only commit.
+    pending_deletions: Mutex<HashMap<ObjectKey, PendingDeletion>>,
+}
+
+struct PendingDeletion {
+    expected_rv: Option<u64>,
+    body: Value,
 }
 
 impl Backend {
@@ -261,6 +270,7 @@ impl Backend {
             watch_restart: Notify::new(),
             write_lock: tokio::sync::Mutex::new(()),
             runtime: tokio::runtime::Handle::current(),
+            pending_deletions: Mutex::new(HashMap::new()),
         };
         backend.acquire().await?;
         let result = async {
@@ -353,6 +363,27 @@ impl Backend {
 
     pub fn ready(&self) -> bool {
         self.owns_lease.load(Ordering::Acquire) && self.watch_ready.load(Ordering::Acquire)
+    }
+
+    fn remember_deletion(&self, key: ObjectKey, expected_rv: Option<u64>, body: Value) {
+        self.pending_deletions
+            .lock()
+            .unwrap()
+            .insert(key, PendingDeletion { expected_rv, body });
+    }
+
+    fn forget_deletion(&self, key: &ObjectKey) {
+        self.pending_deletions.lock().unwrap().remove(key);
+    }
+
+    fn take_deletion(&self, key: &ObjectKey, uid: Option<&str>, rv: Option<u64>) -> Option<Value> {
+        let mut pending = self.pending_deletions.lock().unwrap();
+        let record = pending.get(key)?;
+        if pending_matches(record, uid, rv) {
+            return pending.remove(key).map(|record| record.body);
+        }
+        pending.remove(key);
+        None
     }
 
     fn revision(&self, h: Option<wire::Header>) -> Result<i64> {
@@ -575,20 +606,26 @@ impl Backend {
                     let op = wire::Op {
                         request: Some(wire::op::Request::Delete(wire::Delete { key: key.clone() })),
                     };
-                    (precondition, op, old)
+                    let recorded = mutation
+                        .object
+                        .as_ref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+                    if let Some(body) = &recorded {
+                        self.remember_deletion(mutation.key.clone(), mutation.expected_rv, body.clone());
+                    }
+                    (precondition, op, recorded.unwrap_or(old))
                 }
             }
         };
         let nonce = uuid().into_bytes();
-        let mut ops = vec![op];
-        // A delete-only transaction can free space during a NOSPACE alarm.
-        if mutation.kind != MutationKind::Delete {
-            ops.push(put(&self.keys.receipt, nonce.clone(), 0));
-        }
+        let ops = with_receipt(mutation.kind, op, &self.keys.receipt, &nonce);
         let committed = match self.client.txn(vec![fence, precondition], ops).await {
             Ok(result) => {
                 let revision = self.revision(result.header).map_err(unavailable)?;
                 if !result.succeeded {
+                    if mutation.kind == MutationKind::Delete {
+                        self.forget_deletion(&mutation.key);
+                    }
                     self.barrier(None).await.map_err(unavailable)?;
                     return Err(if mutation.kind == MutationKind::Create {
                         StoreError::AlreadyExists
@@ -603,9 +640,12 @@ impl Backend {
                     .downcast_ref::<GrpcStatus>()
                     .is_some_and(|status| matches!(status.code, 3 | 7 | 9 | 16)) =>
             {
+                if mutation.kind == MutationKind::Delete {
+                    self.forget_deletion(&mutation.key);
+                }
                 return Err(unavailable(error));
             }
-            Err(_) if mutation.kind == MutationKind::Delete => {
+            Err(error) if mutation.kind == MutationKind::Delete => {
                 let response = self
                     .client
                     .range(point(&key))
@@ -616,8 +656,16 @@ impl Backend {
                     .map_err(|_| indeterminate())?;
                 let through = self.kubernetes_rv(revision).map_err(|_| indeterminate())?;
                 if !response.kvs.is_empty() {
+                    self.forget_deletion(&mutation.key);
+                    if error_is_no_space(&error) {
+                        return Err(StoreError::Unavailable(
+                            "etcdserver: mvcc: database space exceeded".into(),
+                        ));
+                    }
                     return Err(indeterminate());
                 }
+                // The delete-only transaction was accepted. Keep the recorded
+                // body until the watch publishes it and the read view catches up.
                 self.progress.notify_one();
                 if !store.wait_for_rv(through, DEADLINE).await {
                     self.watch_restart.notify_one();
@@ -627,7 +675,7 @@ impl Backend {
                     .deletion_revision(&mutation.key, before, through)
                     .ok_or_else(indeterminate)?
             }
-            Err(_) => {
+            Err(error) => {
                 // The write might have committed. The receipt is written in
                 // the same transaction and the local writer is serialized.
                 // Never send the same mutation a second time.
@@ -637,12 +685,19 @@ impl Backend {
                     .await
                     .map_err(|_| indeterminate())?;
                 self.revision(receipt.header).map_err(|_| indeterminate())?;
-                let revision = receipt
+                let Some(revision) = receipt
                     .kvs
                     .first()
                     .filter(|kv| kv.value == nonce)
-                    .ok_or_else(indeterminate)?
-                    .mod_revision;
+                    .map(|kv| kv.mod_revision)
+                else {
+                    if error_is_no_space(&error) {
+                        return Err(StoreError::Unavailable(
+                            "etcdserver: mvcc: database space exceeded".into(),
+                        ));
+                    }
+                    return Err(indeterminate());
+                };
                 eprintln!(
                     "apiserver: etcd confirmed committed transaction after losing its response (revision {revision})"
                 );
@@ -806,12 +861,26 @@ fn apply_watch(backend: &Backend, response: wire::WatchResponse) -> Result<bool>
     for event in response.events {
         let kv = event.kv.context("etcd watch event has no object key")?;
         let key = backend.keys.object_key(&kv.key)?;
+        let revision = backend.kubernetes_rv(kv.mod_revision)?;
+        if event.kind == 1 {
+            let current = store.get(&key);
+            let uid = current
+                .as_ref()
+                .and_then(|object| object.pointer("/metadata/uid").and_then(Value::as_str))
+                .map(str::to_string);
+            let current_rv = current.as_ref().and_then(super::store::resource_version);
+            if let Some(body) = backend.take_deletion(&key, uid.as_deref(), current_rv) {
+                store.apply_recorded_deletion(key, body, revision);
+            } else {
+                store.apply_external(key, None, revision);
+            }
+            continue;
+        }
         let object = match event.kind {
             0 => Some(serde_json::from_slice(&kv.value)?),
-            1 => None,
             _ => bail!("unrecognized etcd watch event"),
         };
-        store.apply_external(key, object, backend.kubernetes_rv(kv.mod_revision)?);
+        store.apply_external(key, object, revision);
     }
     Ok(false)
 }
@@ -881,6 +950,32 @@ fn range_too_large(error: &anyhow::Error) -> bool {
         })
 }
 
+/// etcd 3.6 charges a transaction for the puts it might apply. A delete with
+/// no put has cost zero, so the NOSPACE applier still commits it. The
+/// lost-response receipt is a put and stays off that transaction.
+fn with_receipt(kind: MutationKind, op: wire::Op, receipt: &[u8], nonce: &[u8]) -> Vec<wire::Op> {
+    let mut ops = vec![op];
+    if kind != MutationKind::Delete {
+        ops.push(put(receipt, nonce.to_vec(), 0));
+    }
+    ops
+}
+
+pub(crate) fn no_space(message: &str) -> bool {
+    message.contains("etcdserver: mvcc: database space exceeded")
+}
+
+fn error_is_no_space(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| no_space(&cause.to_string()))
+}
+
+fn pending_matches(record: &PendingDeletion, uid: Option<&str>, rv: Option<u64>) -> bool {
+    let record_uid = record.body.pointer("/metadata/uid").and_then(Value::as_str);
+    let uid_ok = record_uid.is_some() && record_uid == uid;
+    let rv_ok = record.expected_rv.is_none() || record.expected_rv == rv;
+    uid.is_some() && uid_ok && rv_ok
+}
+
 fn put(key: &[u8], value: Vec<u8>, lease: i64) -> wire::Op {
     wire::Op {
         request: Some(wire::op::Request::Put(wire::Put {
@@ -923,4 +1018,50 @@ fn indeterminate() -> StoreError {
     StoreError::Unavailable(
         "etcd mutation outcome is indeterminate; read the object before retrying".into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        error_is_no_space, no_space, pending_matches, with_receipt, PendingDeletion, GrpcStatus,
+    };
+    use crate::kube::store::MutationKind;
+    use serde_json::json;
+
+    #[test]
+    fn delete_transaction_has_no_put_during_nospace() {
+        let delete = super::wire::Op {
+            request: Some(super::wire::op::Request::Delete(super::wire::Delete { key: b"pod".to_vec() })),
+        };
+        let ops = with_receipt(MutationKind::Delete, delete, b"receipt", b"nonce");
+        assert!(ops.iter().all(|op| matches!(op.request, Some(super::wire::op::Request::Delete(_)))));
+        let update = super::put(b"pod", b"{}".to_vec(), 0);
+        let ops = with_receipt(MutationKind::Update, update, b"receipt", b"nonce");
+        assert_eq!(ops.len(), 2);
+        assert!(matches!(ops[1].request, Some(super::wire::op::Request::Put(_))));
+    }
+
+    #[test]
+    fn no_space_matches_the_pinned_etcd_status_only() {
+        let status = GrpcStatus {
+            code: 8,
+            message: "etcdserver: mvcc: database space exceeded".into(),
+        };
+        assert!(error_is_no_space(&anyhow::Error::from(status)));
+        assert!(no_space("gRPC status 8: etcdserver: mvcc: database space exceeded"));
+        assert!(!no_space("gRPC response exceeds the message limit"));
+        assert!(!error_is_no_space(&anyhow::anyhow!("etcd mutation outcome is indeterminate")));
+    }
+
+    #[test]
+    fn pending_force_intent_matches_only_the_same_pod_revision() {
+        let record = PendingDeletion {
+            expected_rv: Some(7),
+            body: json!({"metadata": {"uid": "pod-1", "deletionGracePeriodSeconds": 0}}),
+        };
+        assert!(pending_matches(&record, Some("pod-1"), Some(7)));
+        assert!(!pending_matches(&record, Some("pod-2"), Some(7)));
+        assert!(!pending_matches(&record, Some("pod-1"), Some(8)));
+        assert!(!pending_matches(&record, None, Some(7)));
+    }
 }

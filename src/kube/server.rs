@@ -2919,6 +2919,7 @@ impl ApiState {
         grace: Option<i64>,
     ) -> Result<Value, StoreError> {
         let mut marked_force = false;
+        let mut recorded = None;
         if is_pods(rt) {
             let node = super::controllers::util::s(&old, "/spec/nodeName");
             let grace = if node.is_empty() || super::controllers::util::is_terminal(&old) {
@@ -2938,11 +2939,28 @@ impl ApiState {
             {
                 // Persist effective zero grace before removing the Pod. Agents
                 // see the same intent whether they process the update or the deletion.
-                old["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
-                old["metadata"]["deletionGracePeriodSeconds"] = json!(0);
-                old = self.store.update(key.clone(), old, expected)?;
-                expected = resource_version(&old);
-                marked_force = true;
+                let mut marked = old.clone();
+                marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+                match self.store.update(key.clone(), marked.clone(), expected) {
+                    Ok(stored) => {
+                        old = stored;
+                        expected = resource_version(&old);
+                        marked_force = true;
+                    }
+                    // etcd 3.6 rejects this put while NOSPACE is active and
+                    // still applies the delete-only transaction below. The
+                    // recorded pod is the force intent published when storage
+                    // progress reaches that deletion. A finalizer still needs
+                    // the object to remain.
+                    Err(StoreError::Unavailable(message))
+                        if super::etcd::no_space(&message) && !has_finalizers(&old) =>
+                    {
+                        marked_force = true;
+                        recorded = Some(marked);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         if rt.group.is_empty() && rt.plural == "namespaces" {
@@ -2957,8 +2975,12 @@ impl ApiState {
             marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
             return self.store.update(key.clone(), marked, expected);
         }
-        let gone = match self.store.delete(key, expected) {
-            Err(StoreError::NotFound) if marked_force => return Ok(old),
+        let gone = match &recorded {
+            Some(record) => self.store.delete_with_record(key, expected, record.clone()),
+            None => self.store.delete(key, expected),
+        };
+        let gone = match gone {
+            Err(StoreError::NotFound) if marked_force => return Ok(recorded.unwrap_or(old)),
             result => result?,
         };
         self.after_delete(rt, &gone);
@@ -5317,6 +5339,115 @@ mod tests {
             .expect("delete with normalized grace");
         assert_eq!(marked["metadata"]["deletionGracePeriodSeconds"], 1);
         assert!(api.store().get(&key).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn nospace_delete_recovers_force_intent_without_shortening_grace() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Weak;
+
+        use crate::kube::store::{EventType, Replicator};
+
+        struct SpaceAlarm {
+            store: Weak<Store>,
+            lost: AtomicBool,
+        }
+
+        impl Replicator for SpaceAlarm {
+            fn replicate(&self, mutation: Mutation) -> Result<Value, StoreError> {
+                let store = self
+                    .store
+                    .upgrade()
+                    .ok_or_else(|| StoreError::Unavailable("closed".into()))?;
+                if mutation.kind == MutationKind::Update {
+                    let message = if self.lost.load(Ordering::Relaxed) {
+                        "etcd mutation outcome is indeterminate; read the object before retrying"
+                    } else {
+                        "etcdserver: mvcc: database space exceeded"
+                    };
+                    return Err(StoreError::Unavailable(message.into()));
+                }
+                store.apply(&mutation)
+            }
+        }
+
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let node = api.create_object("", "nodes", None, json!({"metadata": {"name": "worker"}}))?;
+        super::super::controllers::util::write_status(
+            &api,
+            "",
+            "nodes",
+            &node,
+            json!({"conditions": [{"type": "Ready", "status": "True"}]}),
+        )?;
+        let pod = |name: &str| {
+            json!({
+                "metadata": {"name": name},
+                "spec": {
+                    "nodeName": "worker",
+                    "terminationGracePeriodSeconds": 30,
+                    "containers": [{"name": "app", "image": "busybox"}]
+                }
+            })
+        };
+        let forced = api.create_object("", "pods", Some("default"), pod("forced"))?;
+        let graceful = api.create_object("", "pods", Some("default"), pod("graceful"))?;
+        let mut held = pod("held");
+        held["metadata"]["finalizers"] = json!(["example.com/hold"]);
+        let held = api.create_object("", "pods", Some("default"), held)?;
+        let other = api.create_object("", "pods", Some("default"), pod("other"))?;
+        let alarm = Arc::new(SpaceAlarm {
+            store: Arc::downgrade(&api.store),
+            lost: AtomicBool::new(false),
+        });
+        api.store.set_replicator(alarm.clone());
+
+        let pods = api.builtin("", "pods");
+        let forced_key = ObjectKey::new("", "pods", "default", "forced");
+        let expected = resource_version(&forced);
+        let head = api.store.current_rv();
+        let gone = api
+            .delete_object_grace(&pods, &forced_key, forced, expected, Some(0))
+            .expect("delete-only transaction");
+        assert_eq!(gone["metadata"]["deletionGracePeriodSeconds"], 0);
+        assert_eq!(resource_version(&gone), Some(head + 1));
+        assert!(api.store.get(&forced_key).is_none());
+        let event = api
+            .store
+            .subscribe_for(Some(head), |key| key.resource == "pods")
+            .unwrap()
+            .backlog
+            .into_iter()
+            .find(|event| event.key.name == "forced")
+            .unwrap();
+        assert_eq!(event.event, EventType::Deleted);
+        assert_eq!(event.rv, head + 1);
+        assert_eq!(event.object["metadata"]["deletionGracePeriodSeconds"], 0);
+        assert_eq!(event.object["metadata"]["uid"], gone["metadata"]["uid"]);
+
+        let graceful_key = ObjectKey::new("", "pods", "default", "graceful");
+        let graceful_rv = resource_version(&graceful);
+        let error = api
+            .delete_object_grace(&pods, &graceful_key, graceful, graceful_rv, Some(30))
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Unavailable(message) if crate::kube::etcd::no_space(&message)));
+        let still = api.store.get(&graceful_key).unwrap();
+        assert!(still.pointer("/metadata/deletionTimestamp").is_none());
+        assert_eq!(resource_version(&still), graceful_rv);
+
+        let held_key = ObjectKey::new("", "pods", "default", "held");
+        let held_rv = resource_version(&held);
+        let error = api.delete_object_grace(&pods, &held_key, held, held_rv, Some(0)).unwrap_err();
+        assert!(matches!(error, StoreError::Unavailable(message) if crate::kube::etcd::no_space(&message)));
+        assert_eq!(api.store.get(&held_key).unwrap()["metadata"]["finalizers"][0], "example.com/hold");
+
+        alarm.lost.store(true, Ordering::Relaxed);
+        let other_key = ObjectKey::new("", "pods", "default", "other");
+        let other_rv = resource_version(&other);
+        let error = api.delete_object_grace(&pods, &other_key, other, other_rv, Some(0)).unwrap_err();
+        assert!(matches!(error, StoreError::Unavailable(message) if !crate::kube::etcd::no_space(&message)));
+        assert_eq!(resource_version(&api.store.get(&other_key).unwrap()), other_rv);
         Ok(())
     }
 
