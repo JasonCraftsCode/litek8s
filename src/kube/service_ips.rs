@@ -245,12 +245,11 @@ fn allocate(
             // Preserve the existing dynamic starting offset. Try the lower
             // addresses too when the dynamic portion of a small range fills.
             let bound = (used.len() + reserved.len()) as u128 + 10;
-            let ip = (10..=bound)
+            (10..=bound)
                 .map_while(|offset| range.at(offset))
                 .chain((1..10).map_while(|offset| range.at(offset)))
                 .find(|ip| usable(range, *ip) && !used.contains(ip) && !reserved.contains(ip))
-                .ok_or_else(|| format!("no free {family} Service IPs in {range}"))?;
-            ip
+                .ok_or_else(|| format!("no free {family} Service IPs in {range}"))?
         };
         if Some(ip) != previous {
             allocated.push(ip);
