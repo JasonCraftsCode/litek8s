@@ -210,10 +210,17 @@ Then bind `jane` (or the group `dev-team`) to a role, for example
 There is no revocation: to cut every certificate off, replace
 `<data-dir>/sa.key` (which also invalidates every service account token).
 
+## Aggregated APIs
+
+An APIService with verified backend TLS receives the authenticated user,
+groups, and extras over a dedicated front-proxy client certificate. Extension
+servers can read the proxy CA and header configuration in the
+`kube-system/extension-apiserver-authentication` ConfigMap. Backends with
+`insecureSkipTLSVerify` receive no forwarded identity or client certificate.
+
 ## Not there yet
 
 The structured authentication configuration (`--authentication-config`:
 several OIDC issuers, CEL claim mappings); the Node and ABAC authorizers;
-certificate revocation; front-proxy identity for aggregated API servers
-(metrics-server's own authorization sees anonymous requests). See
+and certificate revocation. See
 [limitations.md](limitations.md).

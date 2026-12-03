@@ -5,8 +5,8 @@
 //! in discovery; requests under `/apis/<group>/<version>/` are proxied to the
 //! Service over TLS.
 //!
-//! Verified custom and external metrics backends receive the authenticated
-//! user through the API server's metrics front-proxy certificate.
+//! Verified extension API servers receive the authenticated user through
+//! the API server's dedicated front-proxy certificate.
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -131,7 +131,7 @@ async fn connect(
         .map(|_| {
             state
                 .tls()
-                .context("metrics front-proxy identity is unavailable")
+                .context("API aggregation front-proxy identity is unavailable")
         })
         .transpose()?
         .map(|tls| tls.metrics_proxy_identity());
@@ -213,7 +213,7 @@ pub(crate) async fn proxy(state: &Arc<ApiState>, api: &Value, path: &str, req: &
         builder = builder.header(k, v);
     }
     let request = builder.body(Full::new(req.body().clone())).map_err(|e| unavailable(e.into()))?;
-    let user = metrics_proxy_user(state, api, req.user.as_ref());
+    let user = proxy_user(state, api, req.user.as_ref());
     let deadline = req.deadline();
     let connection_limit = Instant::now() + Duration::from_secs(30);
     let request_limit = deadline.filter(|limit| *limit <= connection_limit);
@@ -279,16 +279,12 @@ fn metered_response_body(mut body: Body, seat: Option<Seat>, deadline: Instant) 
     StreamBody::new(frames).boxed_unsync()
 }
 
-fn metrics_proxy_user<'a>(
+fn proxy_user<'a>(
     state: &ApiState,
     api: &Value,
     user: Option<&'a UserInfo>,
 ) -> Option<&'a UserInfo> {
-    let group = util::s(api, "/spec/group");
-    if is_metric_group(group)
-        && api["spec"]["insecureSkipTLSVerify"] != true
-        && state.tls().is_some()
-    {
+    if api["spec"]["insecureSkipTLSVerify"] != true && state.tls().is_some() {
         user
     } else {
         None
@@ -306,7 +302,7 @@ pub(crate) async fn adapter_metrics(
     if tokio::time::Instant::now() >= deadline {
         bail!("the metric adapter timed out");
     }
-    let user = metrics_proxy_user(state, api, Some(user))
+    let user = proxy_user(state, api, Some(user))
         .context("the metric adapter requires verified TLS for autoscaler authentication")?;
     let uri: hyper::Uri = path.parse()?;
     let query = super::server::parse_query(uri.query());
@@ -436,7 +432,7 @@ async fn discover(
         ..Default::default()
     }
     .authenticated();
-    let user = metrics_proxy_user(state, api, Some(&user));
+    let user = proxy_user(state, api, Some(&user));
     let (status, bytes) = tokio::time::timeout(Duration::from_secs(5), async {
         let response = send(state, api, request, user).await?;
         let status = response.status();
@@ -828,8 +824,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metric_proxy_uses_separate_client_ca_and_forwards_authenticated_identity() -> Result<()>
-    {
+    async fn metric_proxy_uses_separate_client_ca_and_forwards_authenticated_identity() -> Result<()> {
+        assert_proxy_identity(CUSTOM_METRICS, "pods/queue_depth", "pods/*/queue_depth").await
+    }
+
+    #[tokio::test]
+    async fn verified_extension_proxy_forwards_authenticated_identity() -> Result<()> {
+        assert_proxy_identity("wardle.example.com", "flunders", "flunders").await
+    }
+
+    async fn assert_proxy_identity(group: &str, resource: &str, target: &str) -> Result<()> {
         use hyper::server::conn::http1;
         use hyper::service::service_fn;
         use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
@@ -864,7 +868,7 @@ mod tests {
                 PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
             )?;
 
-        let path = "/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/pods/*/queue_depth";
+        let path = format!("/apis/{group}/v1beta2/namespaces/default/{target}");
         state.create_object(
             "",
             "services",
@@ -882,8 +886,8 @@ mod tests {
             PLURAL,
             None,
             json!({
-                "metadata": {"name": "v1beta2.custom.metrics.k8s.io"},
-                "spec": {"group": CUSTOM_METRICS, "version": "v1beta2",
+                "metadata": {"name": format!("v1beta2.{group}")},
+                "spec": {"group": group, "version": "v1beta2",
                     "groupPriorityMinimum": 100, "versionPriority": 100,
                     "service": {"name": "adapter", "namespace": "default", "port": 443},
                     "caBundle": base64::engine::general_purpose::STANDARD.encode(cert.cert.pem())}
@@ -891,21 +895,27 @@ mod tests {
         )?;
         api["status"]["conditions"] = json!([{"type": "Available", "status": "True"}]);
         state.update_status(GROUP, PLURAL, api)?;
-        let api_service = service_for(&state, CUSTOM_METRICS, "v1beta2").unwrap();
+        let api_service = service_for(&state, group, "v1beta2").unwrap();
         let state = Arc::new(state);
-        let denied = adapter_metrics(
-            &state,
-            &api_service,
-            path,
-            &UserInfo { username: "unbound-reader".into(), ..Default::default() }.authenticated(),
-            tokio::time::Instant::now() + Duration::from_millis(100),
-        ).await.unwrap_err();
-        assert_eq!(denied.downcast_ref::<ApiError>().unwrap().code, StatusCode::FORBIDDEN);
-        assert!(tokio::time::timeout(Duration::from_millis(20), backend.accept()).await.is_err());
+        let unbound = UserInfo { username: "unbound-reader".into(), ..Default::default() }.authenticated();
+        let mut insecure_service = api_service.clone();
+        insecure_service["spec"]["insecureSkipTLSVerify"] = json!(true);
+        assert!(proxy_user(&state, &insecure_service, Some(&unbound)).is_none());
+        if is_metric_group(group) {
+            let denied = adapter_metrics(
+                &state,
+                &api_service,
+                &path,
+                &unbound,
+                tokio::time::Instant::now() + Duration::from_millis(100),
+            ).await.unwrap_err();
+            assert_eq!(denied.downcast_ref::<ApiError>().unwrap().code, StatusCode::FORBIDDEN);
+            assert!(tokio::time::timeout(Duration::from_millis(20), backend.accept()).await.is_err());
+        }
 
         state.create_object("rbac.authorization.k8s.io", "roles", Some("default"), json!({
             "metadata": {"name":"metrics-reader"},
-            "rules":[{"apiGroups":[CUSTOM_METRICS], "resources":["pods/queue_depth"], "verbs":["get"]}]
+            "rules":[{"apiGroups":[group], "resources":[resource], "verbs":["get", "list"]}]
         }))?;
         state.create_object("rbac.authorization.k8s.io", "rolebindings", Some("default"), json!({
             "metadata": {"name":"metrics-reader"},
@@ -914,28 +924,31 @@ mod tests {
         }))?;
         let (token, _) = state.mint_token("default", "default", Vec::new(), 600, None)?;
 
+        let backend_path = path.clone();
         let extension = tokio::spawn(async move {
             let io = tokio_rustls::TlsAcceptor::from(Arc::new(config))
                 .accept(backend.accept().await?.0)
                 .await?;
-            let service = service_fn(move |request: Request<Incoming>| async move {
-                assert_eq!(request.uri().path(), path);
-                let headers = request.headers();
-                assert_eq!(
-                    headers["x-remote-user"],
-                    "system:serviceaccount:default:default"
-                );
-                assert!(
-                    headers
-                        .get_all("x-remote-group")
-                        .iter()
-                        .any(|group| group == "system:serviceaccounts:default")
-                );
-                assert!(!headers.contains_key("authorization"));
-                assert!(!headers.contains_key("x-remote-extra-spoofed"));
-                Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(
-                    b"{}",
-                ))))
+            let service = service_fn(move |request: Request<Incoming>| {
+                assert_eq!(request.uri().path(), backend_path);
+                async move {
+                    let headers = request.headers();
+                    assert_eq!(
+                        headers["x-remote-user"],
+                        "system:serviceaccount:default:default"
+                    );
+                    assert!(
+                        headers
+                            .get_all("x-remote-group")
+                            .iter()
+                            .any(|group| group == "system:serviceaccounts:default")
+                    );
+                    assert!(!headers.contains_key("authorization"));
+                    assert!(!headers.contains_key("x-remote-extra-spoofed"));
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(
+                        b"{}",
+                    ))))
+                }
             });
             http1::Builder::new()
                 .serve_connection(TokioIo::new(io), service)
