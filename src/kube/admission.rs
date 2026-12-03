@@ -15,6 +15,7 @@
 //! Docker in a VM), the connection is tunneled through the node agent that
 //! runs the pod, the way `kubectl port-forward` is.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,10 +57,32 @@ pub(crate) fn webhooks_configured(api: &ApiState) -> bool {
         .any(|plural| !api.store().keys_of_resource("admissionregistration.k8s.io", plural).is_empty())
 }
 
-/// Evaluate an expression that is already stored. Kubernetes compiles those
-/// with `StoredExpressions`: SemVer library version 1, no DRA `cel.bind`.
-fn eval_stored(src: &str, env: &cel::Env) -> Result<cel::Val, String> {
-    cel::compile_admission(src, cel::check::SemverLib::Normalize, cel::AdmissionResult::Any).and_then(|program| program.eval(env))
+fn compile_stored(src: &str, result: cel::AdmissionResult, declarations: cel::AdmissionEnv<'_>) -> Result<(cel::Program, cel::check::Ty), String> {
+    cel::compile_admission(src, cel::check::SemverLib::Normalize, result, declarations)
+}
+
+fn eval_stored(src: &str, result: cel::AdmissionResult, declarations: cel::AdmissionEnv<'_>, env: &mut cel::Env, remaining: &mut u64) -> Result<cel::Val, String> {
+    if *remaining == 0 {
+        return Err(cel::eval::COST_EXCEEDED.into());
+    }
+    compile_stored(src, result, declarations).and_then(|(program, _)| env.eval_budgeted(&program, remaining))
+}
+
+fn match_conditions(conditions: Option<&Value>, params: bool, env: &mut cel::Env) -> Result<bool, String> {
+    let mut failure = None;
+    let mut remaining = cel::eval::MATCH_BUDGET;
+    let declarations = cel::AdmissionEnv { params, variables: None };
+    for cond in conditions.and_then(Value::as_array).into_iter().flatten() {
+        let result = eval_stored(util::s(cond, "/expression"), cel::AdmissionResult::Bool, declarations, env, &mut remaining);
+        let error = match result {
+            Ok(cel::Val::Bool(false)) => return Ok(false),
+            Ok(cel::Val::Bool(true)) => continue,
+            Ok(other) => format!("expected bool, got {}", other.type_name()),
+            Err(error) => error,
+        };
+        failure.get_or_insert_with(|| format!("matchCondition '{}' resulted in error: {error}", util::s(cond, "/name")));
+    }
+    failure.map_or(Ok(true), Err)
 }
 
 fn strings(v: Option<&Value>) -> Vec<&str> {
@@ -106,11 +129,43 @@ fn user_info(a: &Attributes<'_>) -> Value {
     }
 }
 
+fn namespace_cel_value(namespace: Option<&Value>) -> cel::Val {
+    let Some(namespace) = namespace else { return cel::Val::Null };
+    let timestamp = |map: &mut BTreeMap<String, cel::Val>, field: &str| {
+        if let Some(cel::Val::Str(text)) = map.get(field)
+            && let Some(time) = cel::lib::parse_datetime(text)
+        {
+            map.insert(field.into(), cel::Val::Timestamp(time));
+        }
+    };
+    let mut value = cel::Val::from_json(namespace);
+    if let cel::Val::Map(fields) = &mut value {
+        if let Some(cel::Val::Map(metadata)) = fields.get_mut("metadata") {
+            if let Some(uid) = metadata.remove("uid") {
+                metadata.insert("UID".into(), uid);
+            }
+            timestamp(metadata, "creationTimestamp");
+            timestamp(metadata, "deletionTimestamp");
+        }
+        if let Some(cel::Val::Map(status)) = fields.get_mut("status")
+            && let Some(cel::Val::List(conditions)) = status.get_mut("conditions")
+        {
+            for condition in conditions {
+                if let cel::Val::Map(fields) = condition {
+                    timestamp(fields, "lastTransitionTime");
+                }
+            }
+        }
+    }
+    value
+}
+
 /// The CEL variables of an admission request.
-fn cel_env(a: &Attributes<'_>, obj: &Value) -> cel::Env {
+fn cel_env(a: &Attributes<'_>, obj: &Value, namespace: Option<&Value>) -> cel::Env {
     let mut env = cel::Env::default();
     env.vars.insert("object".into(), if a.operation == "DELETE" { cel::Val::Null } else { cel::Val::from_json(obj) });
     env.vars.insert("oldObject".into(), a.old.map(cel::Val::from_json).unwrap_or(cel::Val::Null));
+    env.vars.insert("namespaceObject".into(), namespace_cel_value(namespace));
     env.vars.insert(
         "request".into(),
         cel::Val::from_json(&json!({
@@ -119,6 +174,9 @@ fn cel_env(a: &Attributes<'_>, obj: &Value) -> cel::Env {
             "name": a.name,
             "kind": {"group": a.rt.group, "version": a.rt.version, "kind": a.rt.kind},
             "resource": {"group": a.rt.group, "version": a.rt.version, "resource": a.rt.plural},
+            "requestKind": {"group": a.rt.group, "version": a.rt.version, "kind": a.rt.kind},
+            "requestResource": {"group": a.rt.group, "version": a.rt.version, "resource": a.rt.plural},
+            "requestSubResource": a.sub.unwrap_or_default(),
             "subResource": a.sub.unwrap_or_default(),
             "userInfo": user_info(a),
             "dryRun": a.dry_run,
@@ -131,19 +189,6 @@ fn webhook_matches(api: &ApiState, hook: &Value, a: &Attributes, obj: &Value) ->
     let rules = hook.get("rules").and_then(Value::as_array).cloned().unwrap_or_default();
     if !rules.iter().any(|r| rule_matches(r, a)) {
         return false;
-    }
-    // matchConditions: every one must be true (an error still calls).
-    let conds = hook.get("matchConditions").and_then(Value::as_array).filter(|c| !c.is_empty());
-    if let Some(conds) = conds {
-        let env = cel_env(a, obj);
-        for c in conds {
-            // Stored match conditions run in the stored base environment.
-            // New expressions are rejected at admission, where SemVer is absent.
-            let r = eval_stored(util::s(c, "/expression"), &env);
-            if r == Ok(cel::Val::Bool(false)) {
-                return false;
-            }
-        }
     }
     if let Some(sel) = hook.get("objectSelector").filter(|s| !s.is_null()) {
         let selector = LabelSelector::from_object(Some(sel)).unwrap_or_default();
@@ -185,14 +230,10 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
     if a.rt.group == "admissionregistration.k8s.io" {
         return Ok(obj);
     }
+    let mut mutated = false;
     for (plural, mutating) in [("mutatingwebhookconfigurations", true), ("validatingwebhookconfigurations", false)] {
-        if !mutating
-            && super::server::is_dra_claim_status(a.rt, a.sub)
-            && let Some(old) = a.old
-        {
-            obj["spec"] = old["spec"].clone();
-            super::controllers::dra::validate_claim_status(&obj, old)
-                .map_err(|error| ApiError::invalid(a.rt, a.name, error))?;
+        if !mutating && mutated {
+            api.prepare_mutated_dra(a, &mut obj)?;
         }
         let (mut configs, _) = api.store().list("admissionregistration.k8s.io", plural, None);
         if configs.is_empty() {
@@ -206,6 +247,19 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
                 }
                 let hook_name = util::s(hook, "/name").to_string();
                 let fail_open = util::s(hook, "/failurePolicy") == "Ignore";
+                if let Some(conditions) = hook.get("matchConditions") {
+                    let namespace = a.rt.namespaced.then(|| api.get_object("", "namespaces", "", a.namespace)).flatten();
+                    let mut env = cel_env(a, &obj, namespace.as_ref());
+                    match match_conditions(Some(conditions), false, &mut env) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(_) if fail_open => continue,
+                        Err(error) => return Err(ApiError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR, "InternalError",
+                            format!("failed evaluating match conditions for webhook \"{hook_name}\": {error}"),
+                        )),
+                    }
+                }
                 match call(api, hook, a, &obj).await {
                     Ok(response) => {
                         if response.get("allowed").and_then(Value::as_bool) != Some(true) {
@@ -235,6 +289,7 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
                                     .and_then(|b| serde_json::from_slice(&b).ok())
                                     .unwrap_or(Value::Null);
                                 if ops.is_array() {
+                                    mutated = true;
                                     patch::json_patch(&mut obj, &ops).map_err(|e| {
                                         ApiError::new(
                                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -306,24 +361,8 @@ pub(crate) fn validating_policies(api: &ApiState, a: &Attributes<'_>, obj: &Valu
                 _ => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid", message),
             }
         };
-        let mut env = cel::Env::default();
-        let val = |v: Option<&Value>| v.map(cel::Val::from_json).unwrap_or(cel::Val::Null);
-        env.vars.insert("object".into(), if a.operation == "DELETE" { cel::Val::Null } else { cel::Val::from_json(obj) });
-        env.vars.insert("oldObject".into(), val(a.old));
-        env.vars.insert("namespaceObject".into(), val(ns_obj.as_ref()));
-        env.vars.insert(
-            "request".into(),
-            cel::Val::from_json(&json!({
-                "operation": a.operation,
-                "namespace": a.namespace,
-                "name": a.name,
-                "kind": {"group": a.rt.group, "version": a.rt.version, "kind": a.rt.kind},
-                "resource": {"group": a.rt.group, "version": a.rt.version, "resource": a.rt.plural},
-                "subResource": a.sub.unwrap_or_default(),
-                "userInfo": user_info(a),
-                "dryRun": a.dry_run,
-            })),
-        );
+        let mut env = cel_env(a, obj, ns_obj.as_ref());
+        let has_params = policy.pointer("/spec/paramKind").is_some_and(Value::is_object);
         // Parameters: the object `paramRef` names, of kind `paramKind`.
         let mut params = cel::Val::Null;
         if let Some(kind) = policy.pointer("/spec/paramKind").filter(|k| k.is_object()) {
@@ -348,66 +387,77 @@ pub(crate) fn validating_policies(api: &ApiState, a: &Attributes<'_>, obj: &Valu
                 }
             }
         }
-        env.vars.insert("params".into(), params);
-        let eval = |src: &str, env: &cel::Env| eval_stored(src, env);
-        let mut failure = None;
-        let mut variables = std::collections::BTreeMap::new();
+        if has_params {
+            env.vars.insert("params".into(), params);
+        }
+        match match_conditions(policy.pointer("/spec/matchConditions"), has_params, &mut env) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) if deny && !fail_open => return Err(reject(error, "Invalid")),
+            Err(_) => continue,
+        }
+        env.vars.insert("variables".into(), cel::Val::Variables);
+        let mut declared = BTreeMap::new();
         for var in policy.pointer("/spec/variables").and_then(Value::as_array).into_iter().flatten() {
-            env.vars.insert("variables".into(), cel::Val::Map(variables.clone()));
-            match eval(util::s(var, "/expression"), &env) {
-                Ok(v) => {
-                    variables.insert(util::s(var, "/name").to_string(), v);
-                }
-                Err(e) => {
-                    failure.get_or_insert(format!("variable '{}' resulted in error: {e}", util::s(var, "/name")));
-                }
-            }
+            let declarations = cel::AdmissionEnv { params: has_params, variables: Some(&declared) };
+            let name = util::s(var, "/name");
+            let program = compile_stored(util::s(var, "/expression"), cel::AdmissionResult::Any, declarations)
+                .map(|(program, ty)| {
+                    declared.insert(name.into(), ty);
+                    program
+                })
+                .map_err(|error| format!("variable '{name}' failed to compile: {error}"));
+            declared.entry(name.into()).or_insert(cel::check::Ty::Dyn);
+            env.variables.insert(name.into(), cel::eval::LazyVariable::new(program));
         }
-        env.vars.insert("variables".into(), cel::Val::Map(variables));
-        // matchConditions: all must be true for the policy to apply.
-        let mut applies = true;
-        for cond in policy.pointer("/spec/matchConditions").and_then(Value::as_array).into_iter().flatten() {
-            match eval(util::s(cond, "/expression"), &env) {
-                Ok(cel::Val::Bool(true)) => {}
-                Ok(_) => applies = false,
-                Err(e) => {
-                    failure.get_or_insert(format!("matchCondition '{}' resulted in error: {e}", util::s(cond, "/name")));
-                }
-            }
+        let declarations = cel::AdmissionEnv { params: has_params, variables: Some(&declared) };
+        let mut remaining = cel::eval::RUNTIME_BUDGET;
+        let validations = policy.pointer("/spec/validations").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let mut outcomes = Vec::with_capacity(validations.len());
+        for validation in validations {
+            let expr = util::s(validation, "/expression");
+            let result = eval_stored(expr, cel::AdmissionResult::Bool, declarations, &mut env, &mut remaining);
+            outcomes.push(result);
         }
-        if !applies {
+        env.reset_variables();
+        let messages = validations.iter().map(|validation| {
+            let text = util::s(validation, "/messageExpression");
+            (!text.is_empty()).then(|| eval_stored(text, cel::AdmissionResult::String, declarations, &mut env, &mut remaining))
+        }).collect::<Vec<_>>();
+        let exhausted = |result: &Result<cel::Val, String>| result.as_ref().is_err_and(|error| error == cel::eval::COST_EXCEEDED);
+        if remaining == 0 && (outcomes.iter().any(exhausted) || messages.iter().flatten().any(exhausted)) {
+            if deny && !fail_open {
+                return Err(reject(cel::eval::COST_EXCEEDED.into(), "Invalid"));
+            }
             continue;
         }
-        for v in policy.pointer("/spec/validations").and_then(Value::as_array).into_iter().flatten() {
-            let expr = util::s(v, "/expression");
-            let outcome = match eval(expr, &env) {
+        let mut failure = None;
+        for ((validation, result), message) in validations.iter().zip(outcomes).zip(messages) {
+            let expr = util::s(validation, "/expression");
+            let error = match result {
                 Ok(cel::Val::Bool(true)) => continue,
-                Ok(cel::Val::Bool(false)) => Ok(()),
-                Ok(other) => Err(format!("expression '{expr}' resulted in a {} instead of a bool", other)),
-                Err(e) => Err(format!("expression '{expr}' resulted in error: {e}")),
-            };
-            match outcome {
-                Ok(()) => {
-                    let message = match eval(util::s(v, "/messageExpression"), &env) {
-                        Ok(cel::Val::Str(m)) if !m.trim().is_empty() && !util::s(v, "/messageExpression").is_empty() => m,
-                        _ => match util::s(v, "/message") {
+                Ok(cel::Val::Bool(false)) => {
+                    let message = match message {
+                        Some(Ok(cel::Val::Str(m))) if !m.trim().is_empty() && !m.trim().contains(['\r', '\n']) && m.len() <= cel::eval::MAX_MESSAGE_BYTES => m.trim().to_string(),
+                        _ => match util::s(validation, "/message") {
                             "" => format!("failed expression: {expr}"),
                             m => m.to_string(),
                         },
                     };
                     if deny {
-                        return Err(reject(message, util::s(v, "/reason")));
+                        return Err(reject(message, util::s(validation, "/reason")));
                     }
+                    continue;
                 }
-                Err(e) => {
-                    failure.get_or_insert(e);
-                }
-            }
+                Ok(other) => format!("expression '{expr}' resulted in a {} instead of a bool", other.type_name()),
+                Err(error) => format!("expression '{expr}' resulted in error: {error}"),
+            };
+            failure.get_or_insert(error);
         }
-        if let Some(e) = failure {
-            if deny && !fail_open {
-                return Err(reject(e, "Invalid"));
-            }
+        if let Some(error) = failure
+            && deny && !fail_open
+        {
+            return Err(reject(error, "Invalid"));
         }
     }
     Ok(())
@@ -953,24 +1003,46 @@ mod tests {
     }
 
     #[test]
-    fn match_conditions_skip_a_webhook_only_when_one_is_false() {
+    fn match_conditions_distinguish_false_from_evaluation_errors() {
         let api = api();
         let pods = api.resource("", "pods").unwrap();
-        let hook = |exprs: &[&str]| {
-            let conds: Vec<Value> = exprs.iter().enumerate().map(|(i, e)| json!({"name": format!("c{i}"), "expression": e})).collect();
-            json!({"rules": serde_json::from_str::<Value>(ALL_PODS).unwrap(), "matchConditions": conds})
+        let evaluate = |a: &Attributes<'_>, exprs: &[&str]| {
+            let conds = json!(exprs.iter().enumerate().map(|(i, e)| json!({"name": format!("c{i}"), "expression": e})).collect::<Vec<_>>());
+            let namespace = api.get_object("", "namespaces", "", a.namespace);
+            match_conditions(Some(&conds), false, &mut cel_env(a, &pod(), namespace.as_ref()))
         };
         let a = attrs(&pods, "CREATE");
-        assert!(webhook_matches(&api, &hook(&["object.metadata.name == 'p'", "request.operation == 'CREATE'"]), &a, &pod()));
-        assert!(!webhook_matches(&api, &hook(&["object.metadata.name == 'p'", "request.namespace == 'other'"]), &a, &pod()));
-        // An error still calls the webhook.
-        assert!(webhook_matches(&api, &hook(&["object.metadata.nope.deeper == 1"]), &a, &pod()));
-        assert!(webhook_matches(&api, &json!({"rules": serde_json::from_str::<Value>(ALL_PODS).unwrap(), "matchConditions": []}), &a, &pod()));
+        assert!(evaluate(&a, &["object.metadata.name == 'p'", "request.operation == 'CREATE'"]).unwrap());
+        assert!(!evaluate(&a, &["object.metadata.nope.deeper == 1", "request.namespace == 'other'"]).unwrap());
+        assert!(evaluate(&a, &["object.metadata.nope.deeper == 1"]).is_err());
+        assert!(evaluate(&a, &[]).unwrap());
         let old = pod();
         let delete = Attributes { old: Some(&old), ..attrs(&pods, "DELETE") };
-        assert!(webhook_matches(&api, &hook(&["object == null && oldObject.metadata.name == 'p'"]), &delete, &pod()));
+        assert!(evaluate(&delete, &["object == null && oldObject.metadata.name == 'p'"]).unwrap());
         let dry = Attributes { dry_run: true, sub: Some("status"), ..attrs(&pods, "UPDATE") };
-        assert!(webhook_matches(&api, &hook(&["request.dryRun && request.subResource == 'status' && request.userInfo.username == 'system:admin'"]), &dry, &pod()));
+        assert!(evaluate(&dry, &["request.dryRun && request.subResource == 'status' && request.userInfo.username == 'system:admin'"]).unwrap());
+    }
+
+    #[tokio::test]
+    async fn webhook_match_errors_follow_failure_policy() {
+        let pods = api().resource("", "pods").unwrap();
+        let a = attrs(&pods, "CREATE");
+        let s = server(Duration::ZERO, Box::new(|_, body| review(body, json!({"allowed": true})))).await;
+        for policy in ["Fail", "Ignore"] {
+            let api = api();
+            let hook = url_hook("condition.example.com", &s, "/", json!({
+                "failurePolicy": policy,
+                "matchConditions": [{"name": "check", "expression": "object.metadata.missing == 'fixture'"}],
+            }));
+            webhook_config(&api, false, "condition", json!([hook]));
+            let result = admit(&api, &a, pod()).await;
+            if policy == "Fail" {
+                assert!(result.unwrap_err().message.contains("failed evaluating match conditions"));
+            } else {
+                assert_eq!(result.unwrap(), pod());
+            }
+        }
+        assert!(s.seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1030,6 +1102,54 @@ mod tests {
         assert_eq!(req["options"]["kind"], "CreateOptions");
         assert_eq!(req["userInfo"]["username"], "system:admin");
         assert!(req.get("subResource").is_none());
+    }
+
+    #[tokio::test]
+    async fn dra_ordinary_put_preserves_mutated_and_concurrent_status() {
+        const GROUP: &str = "resource.k8s.io";
+        const CLAIMS: &str = "resourceclaims";
+        let mut state = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        state.enable_dra_for_test();
+        let api = Arc::new(state);
+        let spec = json!({"devices": {"requests": [{"name": "gpu", "deviceClassName": "gpu.example.com"}]}});
+        let mut claim = api.create_object(GROUP, CLAIMS, Some("default"), json!({
+            "metadata": {"name": "claim"}, "spec": spec,
+        })).unwrap();
+        claim["status"]["allocation"] = json!({"devices": {"results": [
+            {"driver": "gpu.example.com", "pool": "pool", "device": "a", "request": "gpu"}
+        ]}});
+        api.update_status(GROUP, CLAIMS, claim).unwrap();
+
+        let concurrent = api.clone();
+        let updated = std::sync::atomic::AtomicBool::new(false);
+        let s = server(Duration::ZERO, Box::new(move |path, body| {
+            if path.starts_with("/validate") {
+                return review(body, json!({"allowed": body["request"]["object"]["status"] == body["request"]["oldObject"]["status"]}));
+            }
+            if !updated.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let mut claim = concurrent.get_object(GROUP, CLAIMS, "default", "claim").unwrap();
+                claim["status"]["reservedFor"] = json!([{"resource": "pods", "name": "consumer", "uid": "consumer-uid"}]);
+                concurrent.update_status(GROUP, CLAIMS, claim).unwrap();
+            }
+            let ops = json!([
+                {"op": "remove", "path": "/status"},
+                {"op": "add", "path": "/metadata/labels", "value": {"mutated": "yes"}}
+            ]);
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(ops)}))
+        })).await;
+        let rules = json!([{"operations": ["UPDATE"], "apiGroups": [GROUP], "apiVersions": ["v1beta1"], "resources": [CLAIMS]}]);
+        webhook_config(&api, true, "mutate", json!([url_hook("mutate.example.com", &s, "/mutate", json!({"rules": rules}))]));
+        webhook_config(&api, false, "validate", json!([url_hook("validate.example.com", &s, "/validate", json!({"rules": rules}))]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = crate::ui::client::Endpoint::parse_http(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        tokio::spawn(super::super::server::serve_listener(api, listener));
+        let object = endpoint.json(hyper::Method::PUT, "/apis/resource.k8s.io/v1beta1/namespaces/default/resourceclaims/claim", Some(&json!({
+            "apiVersion": "resource.k8s.io/v1beta1", "kind": "ResourceClaim",
+            "metadata": {"name": "claim"}, "spec": spec,
+        }))).await.unwrap();
+        assert_eq!(object["status"]["reservedFor"][0]["uid"], "consumer-uid");
+        assert_eq!(object["metadata"]["labels"]["mutated"], "yes");
+        assert_eq!(s.seen.lock().unwrap().len(), 4);
     }
 
     #[tokio::test]
@@ -1538,8 +1658,13 @@ mod tests {
         let api = self::api();
         policy(&api, "p", json!({"variables": [{"name": "bad", "expression": "object.nope.deeper"}], "validations": [{"expression": "true"}]}));
         binding(&api, "b", json!({"policyName": "p"}));
-        let message = denial(&api, &a, &pod()).unwrap().2;
-        assert!(message.contains("variable 'bad' resulted in error: "), "{message}");
+        assert_eq!(denial(&api, &a, &pod()), None);
+
+        let api = self::api();
+        policy(&api, "p", json!({"variables": [{"name": "bad", "expression": "object.nope.deeper"}], "validations": [{"expression": "variables.bad == 'fixture'"}]}));
+        binding(&api, "b", json!({"policyName": "p"}));
+        let error = denial(&api, &a, &pod()).unwrap().2;
+        assert!(error.contains("no such key: nope"), "{error}");
 
         let api = self::api();
         policy(&api, "p", json!({"matchConditions": [{"name": "boom", "expression": "object.nope.deeper"}], "validations": [{"expression": "true"}]}));

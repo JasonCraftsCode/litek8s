@@ -25,6 +25,7 @@ pub mod parse;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::rc::Rc;
 
 use serde_json::Value as Json;
 
@@ -51,6 +52,8 @@ pub enum Val {
     /// only keys that are really there. Used for DRA `device.attributes`
     /// and `device.capacity` domain maps.
     DefaultMap(BTreeMap<String, Val>, Box<Val>),
+    /// Lazily evaluated admission policy fields supplied by the environment.
+    Variables,
     /// Nanoseconds.
     Duration(i64),
     Timestamp(chrono::DateTime<chrono::Utc>),
@@ -100,6 +103,7 @@ impl Val {
             Val::Bytes(_) => "bytes".into(),
             Val::List(_) => "list".into(),
             Val::Map(_) | Val::DefaultMap(..) => "map".into(),
+            Val::Variables => "variables".into(),
             Val::Duration(_) => "google.protobuf.Duration".into(),
             Val::Timestamp(_) => "google.protobuf.Timestamp".into(),
             Val::Optional(_) => "optional_type".into(),
@@ -144,6 +148,7 @@ impl fmt::Display for Val {
                 }
                 write!(f, "}}")
             }
+            Val::Variables => write!(f, "variables"),
             Val::Duration(d) => write!(f, "{}", eval::duration_string(*d)),
             Val::Timestamp(t) => write!(f, "{}", eval::timestamp_string(t)),
             Val::Optional(None) => write!(f, "optional.none()"),
@@ -175,15 +180,86 @@ pub enum AdmissionResult {
     Any,
 }
 
-/// Type-check an admission expression against the Kubernetes 1.33.13 base
-/// environment. New expressions use [`check::SemverLib::Absent`] (compatibility
-/// 1.32). Stored expressions use [`check::SemverLib::Normalize`]. Objects are
-/// dynamic. `cel.bind` is not declared here; it belongs to DRA selectors.
-pub fn compile_admission(src: &str, semver: check::SemverLib, result: AdmissionResult) -> Result<Program, String> {
+/// Optional declarations vary by admission expression site.
+#[derive(Clone, Copy)]
+pub struct AdmissionEnv<'a> {
+    pub params: bool,
+    pub variables: Option<&'a BTreeMap<String, check::Ty>>,
+}
+
+fn admission_object(name: &str, fields: impl IntoIterator<Item = (String, check::Ty)>) -> check::Var {
+    use check::{Decl, DeclKind};
+    let fields = fields.into_iter().map(|(name, ty)| {
+        let decl = Rc::new(Decl {
+            name: ty.name(),
+            kind: DeclKind::Scalar(ty),
+            max_elements: check::MAX_REQUEST_SIZE_BYTES as u64,
+            min_size: 1,
+        });
+        (name, decl)
+    }).collect();
+    let decl = Rc::new(Decl { name: name.into(), kind: DeclKind::Object(fields), max_elements: 0, min_size: 1 });
+    check::Var { ty: decl.ty(), decl: Some(decl) }
+}
+
+fn admission_request() -> check::Var {
+    use check::Ty::*;
+    let object = |name, fields: &[(&str, check::Ty)]| {
+        admission_object(name, fields.iter().map(|(key, ty)| (key.to_string(), ty.clone())))
+    };
+    let kind = object("kubernetes.GroupVersionKind", &[("group", Str), ("version", Str), ("kind", Str)]).ty;
+    let resource = object("kubernetes.GroupVersionResource", &[("group", Str), ("version", Str), ("resource", Str)]).ty;
+    let user = object("kubernetes.UserInfo", &[
+        ("username", Str), ("uid", Str), ("groups", List(Box::new(Str))),
+        ("extra", Map(Box::new(Str), Box::new(List(Box::new(Str))))),
+    ]).ty;
+    object("kubernetes.AdmissionRequest", &[
+        ("kind", kind.clone()), ("requestKind", kind), ("resource", resource.clone()), ("requestResource", resource),
+        ("subResource", Str), ("requestSubResource", Str), ("name", Str), ("namespace", Str),
+        ("operation", Str), ("userInfo", user), ("dryRun", Bool), ("options", Dyn),
+    ])
+}
+
+fn admission_namespace() -> check::Var {
+    use check::Ty::*;
+    let object = |name, fields: &[(&str, check::Ty)]| {
+        admission_object(name, fields.iter().map(|(key, ty)| (key.to_string(), ty.clone())))
+    };
+    let strings = List(Box::new(Str));
+    let labels = Map(Box::new(Str), Box::new(Str));
+    let metadata = object("kubernetes.NamespaceMetadata", &[
+        ("name", Str), ("generateName", Str), ("namespace", Str),
+        ("labels", labels.clone()), ("annotations", labels), ("UID", Str),
+        ("creationTimestamp", Timestamp), ("deletionTimestamp", Timestamp),
+        ("deletionGracePeriodSeconds", Int), ("generation", Int), ("resourceVersion", Str),
+        ("finalizers", strings.clone()),
+    ]).ty;
+    let spec = object("kubernetes.NamespaceSpec", &[("finalizers", strings)]).ty;
+    let condition = object("kubernetes.NamespaceCondition", &[
+        ("status", Str), ("type", Str), ("lastTransitionTime", Timestamp), ("message", Str), ("reason", Str),
+    ]).ty;
+    let status = object("kubernetes.NamespaceStatus", &[("phase", Str), ("conditions", List(Box::new(condition)))]).ty;
+    object("kubernetes.Namespace", &[("metadata", metadata), ("spec", spec), ("status", status)])
+}
+
+pub fn compile_admission(src: &str, semver: check::SemverLib, result: AdmissionResult, env: AdmissionEnv<'_>) -> Result<(Program, check::Ty), String> {
+    use check::{Ty, Var};
+
     let program = parse::parse(src).map_err(|e| e.render(src))?;
     let mut vars = BTreeMap::new();
-    for name in ["object", "oldObject", "request", "namespaceObject", "params", "variables", "authorizer"] {
-        vars.insert(name.to_string(), check::Var { ty: check::Ty::Dyn, decl: None });
+    for name in ["object", "oldObject"] {
+        vars.insert(name.into(), Var { ty: Ty::Dyn, decl: None });
+    }
+    if !matches!(result, AdmissionResult::String) {
+        vars.insert("authorizer".into(), Var { ty: Ty::Dyn, decl: None });
+    }
+    if env.params {
+        vars.insert("params".into(), Var { ty: Ty::Dyn, decl: None });
+    }
+    vars.insert("request".into(), admission_request());
+    vars.insert("namespaceObject".into(), admission_namespace());
+    if let Some(fields) = env.variables {
+        vars.insert("variables".into(), admission_object("variables", fields.clone()));
     }
     let checked = check::check_with(&program, &vars, semver)?;
     let ok = match result {
@@ -199,7 +275,7 @@ pub fn compile_admission(src: &str, semver: check::SemverLib, result: AdmissionR
         };
         return Err(format!("must evaluate to {want} but got {}", checked.result.name()));
     }
-    Ok(program)
+    Ok((program, checked.result))
 }
 
 #[cfg(test)]

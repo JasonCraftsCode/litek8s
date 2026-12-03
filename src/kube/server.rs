@@ -2091,9 +2091,11 @@ fn is_pods(rt: &ResourceType) -> bool {
 }
 
 pub(super) fn is_dra_claim_status(rt: &ResourceType, sub: Option<&str>) -> bool {
-    sub == Some("status")
-        && rt.group == super::controllers::dra::GROUP
-        && rt.plural == super::controllers::dra::CLAIMS
+    sub == Some("status") && is_dra_claim(rt)
+}
+
+fn is_dra_claim(rt: &ResourceType) -> bool {
+    rt.group == super::controllers::dra::GROUP && rt.plural == super::controllers::dra::CLAIMS
 }
 
 fn versioned_builtin(rt: &ResourceType) -> bool {
@@ -2646,50 +2648,53 @@ impl ApiState {
         sub: Option<&str>,
         req: &Req,
     ) -> Result<Response<Body>, ApiError> {
-        let obj = parse_body(req)?;
+        let mut obj = parse_body(req)?;
         self.strict_fields(rt, req, &obj, false)?;
         let key = key_for(rt, ns, name);
-        let old = self
-            .store
-            .get(&key)
-            .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
-        let old = self.served_as(rt, vec![old]).await?.remove(0);
-        let expected = meta(&obj)
+        let explicit_rv = meta(&obj)
             .get("resourceVersion")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
-        let expected = if is_dra_claim_status(rt, sub) {
-            expected.or_else(|| resource_version(&old))
-        } else {
-            expected
-        };
-        let incoming = obj.pointer("/metadata/managedFields").cloned();
-        let new = self.prepare_update(rt, &old, obj, sub, name)?;
-        let attrs = admission::Attributes {
-            rt,
-            operation: "UPDATE",
-            namespace: ns.unwrap_or_default(),
-            name,
-            sub,
-            old: Some(&old),
-            dry_run: req.dry_run(),
-            user: req.user.as_ref(),
-        };
-        let mut new = admission::admit(self, &attrs, new).await?;
-        self.check_rbac_escalation(rt, ns, &new, req)?;
-        self.track_fields(rt, Some(&old), &mut new, incoming, req, sub);
-        if req.dry_run() {
-            return Ok(json_response(StatusCode::OK, &new));
+        let retry = is_dra_claim(rt) && sub.is_none() && explicit_rv.is_none();
+        let mut incoming = obj.pointer("/metadata/managedFields").cloned();
+        for _ in 0..8 {
+            let old = self.store.get(&key)
+                .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
+            let stored_rv = resource_version(&old);
+            let old = self.served_as(rt, vec![old]).await?.remove(0);
+            let expected = explicit_rv.or(stored_rv.filter(|_| is_dra_claim(rt)));
+            let target = if retry { obj.clone() } else { std::mem::take(&mut obj) };
+            let new = self.prepare_update(rt, &old, target, sub, name)?;
+            let attrs = admission::Attributes {
+                rt,
+                operation: "UPDATE",
+                namespace: ns.unwrap_or_default(),
+                name,
+                sub,
+                old: Some(&old),
+                dry_run: req.dry_run(),
+                user: req.user.as_ref(),
+            };
+            let mut new = admission::admit(self, &attrs, new).await?;
+            self.check_rbac_escalation(rt, ns, &new, req)?;
+            let fields = if retry { incoming.clone() } else { incoming.take() };
+            self.track_fields(rt, Some(&old), &mut new, fields, req, sub);
+            if req.dry_run() {
+                return Ok(json_response(StatusCode::OK, &new));
+            }
+            let new = self.to_storage(rt, new).await?;
+            match self.commit_http_update(rt, key.clone(), new, expected).await {
+                Ok(stored) => {
+                    let stored = self.served_as(rt, vec![stored]).await?.remove(0);
+                    return Ok(json_response(StatusCode::OK, &stored));
+                }
+                Err(StoreError::Conflict) if retry => continue,
+                Err(e) => return Err(ApiError::from_store(e, rt, name)),
+            }
         }
-        let new = self.to_storage(rt, new).await?;
-        let stored = self
-            .commit_http_update(rt, key, new, expected)
-            .await
-            .map_err(|e| ApiError::from_store(e, rt, name))?;
-        let stored = self.served_as(rt, vec![stored]).await?.remove(0);
-        Ok(json_response(StatusCode::OK, &stored))
+        Err(ApiError::from_store(StoreError::Conflict, rt, name))
     }
 
     async fn patch(
@@ -2737,7 +2742,7 @@ impl ApiState {
                     };
                     let mut obj = admission::admit(self, &attrs, obj).await?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
-                    set_managed_fields(&mut obj, entries);
+                    self.finish_apply(rt, None, &mut obj, entries, req, sub);
                     if req.dry_run() {
                         return Ok(json_response(StatusCode::CREATED, &obj));
                     }
@@ -2798,7 +2803,7 @@ impl ApiState {
             let mut new = admission::admit(self, &attrs, new).await?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
             match applied {
-                Some(entries) => set_managed_fields(&mut new, entries),
+                Some(entries) => self.finish_apply(rt, Some(&old), &mut new, entries, req, sub),
                 None => self.track_fields(rt, Some(&old), &mut new, incoming, req, sub),
             }
             if req.dry_run() {
@@ -3339,6 +3344,7 @@ impl ApiState {
             meta.insert("generation".into(), json!(1));
             map.remove("status");
         }
+        self.validate_dra_shape(rt, obj, None, None)?;
         self.default_by_kind(rt, obj, None)?;
         if is_pods(rt) {
             super::controllers::dra::validate_pod(obj, None, self.integrations.enable_dra)
@@ -3357,6 +3363,46 @@ impl ApiState {
                     format!("{} \"{}\" is forbidden: {msg}", qualified(rt), name_of(obj)),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    fn validate_dra_shape(&self, rt: &ResourceType, obj: &Value, old: Option<&Value>, sub: Option<&str>) -> Result<(), ApiError> {
+        if rt.group == super::controllers::dra::GROUP {
+            let field = if sub == Some("status") { "status" } else { "spec" };
+            let errors = super::protobuf::collection_errors(&rt.api_version(), &rt.kind, obj, old, field);
+            if !errors.is_empty() {
+                return Err(ApiError::invalid_fields(rt, &name_of(obj), &errors));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_mutated_dra(&self, a: &admission::Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
+        if a.rt.group != super::controllers::dra::GROUP || !matches!(a.operation, "CREATE" | "UPDATE") {
+            return Ok(());
+        }
+        let map = obj.as_object_mut().ok_or_else(|| ApiError::invalid(a.rt, a.name, "object must be an object"))?;
+        if is_dra_claim(a.rt) {
+            let field = if a.sub == Some("status") { "spec" } else { "status" };
+            match a.old.and_then(|old| old.get(field)) {
+                Some(value) => { map.insert(field.into(), value.clone()); }
+                None => { map.remove(field); }
+            }
+        }
+        self.validate_dra_shape(a.rt, obj, a.old, a.sub)?;
+        if is_dra_claim_status(a.rt, a.sub) && let Some(old) = a.old {
+            return super::controllers::dra::validate_claim_status(obj, old)
+                .map_err(|error| ApiError::invalid(a.rt, a.name, error));
+        }
+        if matches!(a.rt.kind.as_str(), "ResourceClaim" | "ResourceClaimTemplate")
+            && a.old.is_some_and(|old| obj.get("spec") != old.get("spec"))
+        {
+            return Err(ApiError::invalid(a.rt, a.name, "spec is immutable"));
+        }
+        let errors = super::controllers::dra::validate_expressions(&a.rt.kind, obj, a.old);
+        if !errors.is_empty() {
+            return Err(ApiError::invalid_fields(a.rt, a.name, &errors));
         }
         Ok(())
     }
@@ -3427,6 +3473,7 @@ impl ApiState {
             if super::controllers::hpa::api::versioned(rt) && rt.version == "v1" {
                 super::controllers::hpa::api::preserve_subresource_annotations(old, &mut result, true);
             }
+            self.validate_dra_shape(rt, &result, Some(old), sub)?;
             self.enforce_crd_schema(rt, &mut result, Some(old))?;
             if is_dra_claim_status(rt, sub) {
                 super::controllers::dra::validate_claim_status(&result, old)
@@ -3494,30 +3541,20 @@ impl ApiState {
         {
             return Err(ApiError::invalid(rt, url_name, "spec is immutable"));
         }
+        self.validate_dra_shape(rt, &new, Some(old), sub)?;
         self.enforce_crd_schema(rt, &mut new, Some(old))?;
         let mut errs = super::validation::validate(&rt.group, &rt.kind, &new, Some(old));
         if !errs.is_empty() {
             // Ratcheting: what the stored object already got wrong (stored
             // before a check existed) does not block its updates, its
             // controller's status writes among them.
-            let update_errs = errs.clone();
             let before = super::validation::validate(&rt.group, &rt.kind, old, None);
-            errs.retain(|e| !before.contains(e));
-            // A changed DeviceClass selector list is validated entirely as
-            // new expressions. The same stored-only expression can also fail
-            // when the old object is checked as a create, and string
-            // ratcheting would drop that error.
-            if rt.group == super::controllers::dra::GROUP
-                && rt.kind == "DeviceClass"
-                && new.pointer("/spec/selectors") != old.pointer("/spec/selectors")
-            {
-                for err in update_errs {
-                    let selector = err.contains("spec.selectors[") && err.contains(".cel.expression");
-                    if selector && !errs.iter().any(|kept| kept == &err) {
-                        errs.push(err);
-                    }
-                }
-            }
+            errs.retain(|e| {
+                // DRA selector validation already chooses the fresh or
+                // stored environment. Compilation and cost errors in
+                // either environment remain actionable.
+                (rt.group == super::controllers::dra::GROUP && e.contains(".cel.expression")) || !before.contains(e)
+            });
         }
         if !errs.is_empty() {
             return Err(ApiError::invalid_fields(rt, url_name, &errs));
@@ -3880,6 +3917,15 @@ impl ApiState {
         set_managed_fields(new, entries);
     }
 
+    fn finish_apply(&self, rt: &ResourceType, old: Option<&Value>, obj: &mut Value, entries: Vec<super::managed::Entry>, req: &Req, sub: Option<&str>) {
+        let entries = if rt.group == super::controllers::dra::GROUP {
+            super::managed::finish_apply(old, obj, entries, req.q("fieldManager").unwrap_or_default(), sub.unwrap_or_default(), super::managed::Ty::BuiltinRoot)
+        } else {
+            entries
+        };
+        set_managed_fields(obj, entries);
+    }
+
     /// Server-side apply: merge `config` into `live` (`None` creates) with
     /// field ownership; 409 on conflicts unless `?force=true`.
     fn apply_config(&self, rt: &ResourceType, live: Option<&Value>, config: &Value, req: &Req, sub: Option<&str>) -> Result<(Value, Vec<super::managed::Entry>), ApiError> {
@@ -3912,6 +3958,15 @@ impl ApiState {
         if let Some(m) = live.as_mut().and_then(|l| l.get_mut("metadata")).and_then(Value::as_object_mut) {
             m.remove("managedFields");
         }
+        let scoped_config = is_dra_claim(rt).then(|| {
+            let mut config = config.clone();
+            let field = if sub == Some("status") { "spec" } else { "status" };
+            if let Some(map) = config.as_object_mut() {
+                map.remove(field);
+            }
+            config
+        });
+        let config = scoped_config.as_ref().unwrap_or(config);
         let force = req.q("force") == Some("true");
         let mut result = super::managed::apply(live.as_ref(), config, base.clone(), &request, force, ty);
         // Moving from client-side to server-side apply: conflicts only with
@@ -5083,7 +5138,7 @@ impl ApiState {
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, &name))?;
         let old = if super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
         let expected = resource_version(&obj);
-        let expected = if is_dra_claim_status(&rt, sub) {
+        let expected = if is_dra_claim(&rt) {
             expected.or_else(|| resource_version(&old))
         } else {
             expected
@@ -5383,6 +5438,90 @@ mod tests {
         assert_eq!(gone["status"]["phase"], "Terminating");
         assert!(api.get_object("", "configmaps", "work", "inside").is_none());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn dra_claim_ordinary_writes_preserve_status_and_its_owner() {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.enable_dra_for_test();
+        let api = Arc::new(api);
+        let rt = api.resource("resource.k8s.io", "resourceclaims").unwrap();
+        let request = |method, content_type: &str, manager: &str, body: Value| Req {
+            method,
+            path: String::new(),
+            query: HashMap::from([("fieldManager".into(), manager.into())]),
+            raw_query: String::new(),
+            accept: String::new(),
+            content_type: content_type.into(),
+            body: Bytes::from(body.to_string()),
+            headers: hyper::HeaderMap::new(),
+            upgrade: std::sync::Mutex::new(None),
+            user: None,
+        };
+        let spec = json!({"devices": {"requests": [{"name": "gpu", "deviceClassName": "gpu.example.com"}]}});
+        let wanted = json!({"allocation": {"devices": {"results": [
+            {"driver": "gpu.example.com", "pool": "pool", "device": "a", "request": "gpu"}
+        ]}}});
+        let create = request(Method::POST, "application/json", "creator", json!({
+            "metadata": {"name": "claim"}, "spec": spec, "status": wanted
+        }));
+        api.create(&rt, Some("default"), &create).await.unwrap();
+        let read = || api.get_object("resource.k8s.io", "resourceclaims", "default", "claim").unwrap();
+        assert!(read().get("status").is_none());
+
+        let mut claim = read();
+        claim["status"] = wanted.clone();
+        api.update_status("resource.k8s.io", "resourceclaims", claim).unwrap();
+        let applied = request(Method::PATCH, "application/apply-patch+yaml", "owner", json!({
+            "apiVersion": "resource.k8s.io/v1beta1", "kind": "ResourceClaim",
+            "metadata": {"name": "claim", "labels": {"project": "fixture"}},
+            "status": {"allocation": null}
+        }));
+        api.patch(&rt, Some("default"), "claim", None, &applied).await.unwrap();
+        assert_eq!(read()["status"], wanted);
+
+        let replace = request(Method::PUT, "application/json", "editor", json!({
+            "metadata": {"name": "claim", "labels": {"project": "edited"}}, "spec": spec
+        }));
+        api.update(&rt, Some("default"), "claim", None, &replace).await.unwrap();
+        let merge = request(Method::PATCH, "application/merge-patch+json", "editor", json!({
+            "metadata": {"annotations": {"note": "ordinary patch"}}, "status": null
+        }));
+        api.patch(&rt, Some("default"), "claim", None, &merge).await.unwrap();
+        let claim = read();
+        assert_eq!(claim["status"], wanted);
+        let fields = claim["metadata"]["managedFields"].as_array().unwrap();
+        assert!(fields.iter().any(|entry| entry["subresource"] == "status" && entry["fieldsV1"].get("f:status").is_some()));
+        assert!(fields.iter().filter(|entry| entry["subresource"] != "status").all(|entry| entry["fieldsV1"].get("f:status").is_none()));
+    }
+
+    #[test]
+    fn dra_apply_ownership_uses_the_persisted_fields_and_values() {
+        use super::super::managed;
+        let owner = managed::Request {
+            manager: "owner",
+            api_version: "resource.k8s.io/v1beta1",
+            scope: managed::Scope { subresource: "", has_status: true },
+            now: "2026-01-01T00:00:00Z",
+        };
+        let editor = managed::Request { manager: "editor", ..owner };
+        let ty = managed::Ty::BuiltinRoot;
+        let config = json!({"metadata": {"labels": {"stable": "original"}}});
+        let (mut old, base) = managed::apply(None, &config, Vec::new(), &owner, false, ty).ok().unwrap();
+        set_managed_fields(&mut old, base.clone());
+        let patch = json!({"metadata": {"labels": {"kept": "yes", "discarded": "yes", "stable": "new"}}});
+        let (mut object, entries) = managed::apply(Some(&old), &patch, base, &editor, true, ty).ok().unwrap();
+        object["metadata"]["labels"].as_object_mut().unwrap().remove("discarded");
+        object["metadata"]["labels"]["stable"] = json!("original");
+        let fields = managed::finish_apply(Some(&old), &object, entries, "editor", "", ty);
+        set_managed_fields(&mut object, fields);
+        let fields = object["metadata"]["managedFields"].as_array().unwrap();
+        let labels = |manager: &str| {
+            &fields.iter().find(|entry| entry["manager"] == manager).unwrap()["fieldsV1"]["f:metadata"]["f:labels"]
+        };
+        assert!(labels("editor").get("f:kept").is_some());
+        assert!(labels("editor").get("f:discarded").is_none());
+        assert!(labels("owner").get("f:stable").is_some());
     }
 
     #[test]

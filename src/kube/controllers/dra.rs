@@ -1,5 +1,6 @@
 //! Scheduling and lifetime of node-local resource.k8s.io/v1beta1 devices.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
@@ -308,17 +309,24 @@ fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> BTreeMap<DeviceId<
     devices
 }
 
-fn selector_programs(selectors: &[Value]) -> Result<Vec<cel::Program>, String> {
-    selectors
-        .iter()
-        .map(|value| {
-            let source = s(value, "/cel/expression");
-            if source.is_empty() || source.len() > 10_240 {
-                return Err("unsupported DRA selector".into());
-            }
-            cel::parse::parse_bindings(source, true).map_err(|err| err.render(source))
+struct Selector {
+    source: String,
+    program: OnceCell<Result<cel::Program, String>>,
+}
+
+impl Selector {
+    fn from_list(selectors: &[Value]) -> impl Iterator<Item = Self> {
+        selectors.iter().map(|selector| Self {
+            source: s(selector, "/cel/expression").to_string(),
+            program: OnceCell::new(),
         })
-        .collect()
+    }
+
+    fn program(&self) -> Result<&cel::Program, AllocationError> {
+        self.program.get_or_init(|| compile_selector(&self.source, true, false))
+            .as_ref()
+            .map_err(|error| AllocationError::Failed(error.clone()))
+    }
 }
 
 fn qualified(
@@ -428,7 +436,7 @@ fn device_vars() -> BTreeMap<String, cel::check::Var> {
     )])
 }
 
-fn compile_selector(expression: &str, stored: bool) -> Result<(), String> {
+fn compile_selector(expression: &str, stored: bool, estimate: bool) -> Result<cel::Program, String> {
     if expression.len() > SELECTOR_MAX_LENGTH {
         return Err(format!("Too long: may not be more than {SELECTOR_MAX_LENGTH} bytes"));
     }
@@ -441,18 +449,17 @@ fn compile_selector(expression: &str, stored: bool) -> Result<(), String> {
     }
     // Kubernetes estimates cost for both new and stored selectors and rejects
     // a single expression above CELSelectorExpressionMaxCost.
-    let cost = cel::cost::estimate(&program, &checked).max;
-    if cost > SELECTOR_COST_LIMIT {
+    if estimate && cel::cost::estimate(&program, &checked).max > SELECTOR_COST_LIMIT {
         return Err("Forbidden: too complex, exceeds cost limit".into());
     }
-    Ok(())
+    Ok(program)
 }
 
 fn validate_selector_list(selectors: Option<&Value>, path: &str, stored: bool, errs: &mut Vec<String>) {
     for (i, selector) in selectors.and_then(Value::as_array).into_iter().flatten().enumerate() {
         let expression = selector.pointer("/cel/expression").and_then(Value::as_str).unwrap_or("");
         let at = format!("{path}[{i}].cel.expression");
-        if let Err(err) = compile_selector(expression, stored) {
+        if let Err(err) = compile_selector(expression, stored, true) {
             if err.starts_with("Too long:") || err.starts_with("Forbidden:") {
                 errs.push(format!("{at}: {err}"));
             } else {
@@ -533,7 +540,7 @@ pub(crate) fn validate_claim_status(obj: &Value, old: &Value) -> Result<(), Stri
 
 struct Request {
     name: String,
-    selectors: Vec<cel::Program>,
+    selectors: Vec<Selector>,
     count: Option<usize>,
 }
 
@@ -544,6 +551,7 @@ struct PendingClaim {
 }
 
 /// Why allocation for one node stopped.
+#[derive(Debug)]
 pub(crate) enum AllocationError {
     /// The node cannot satisfy the claims. Another node may.
     Unschedulable(String),
@@ -644,8 +652,9 @@ impl Claims {
                 let class = api
                     .get_object(GROUP, "deviceclasses", "", class_name)
                     .ok_or_else(|| format!("DeviceClass {class_name:?} not found"))?;
-                let mut selectors = selector_programs(list(&class, "/spec/selectors"))?;
-                selectors.extend(selector_programs(list(request, "/selectors"))?);
+                let selectors = Selector::from_list(list(&class, "/spec/selectors"))
+                    .chain(Selector::from_list(list(request, "/selectors")))
+                    .collect();
                 let count = match s(request, "/allocationMode") {
                     "" | "ExactCount" => Some(match request.get("count").unwrap_or(&Value::Null) {
                         Value::Null => 1,
@@ -742,7 +751,7 @@ impl Claims {
         if self.pending.is_empty() {
             return Ok(plan);
         }
-        let inventory = eligible_devices(&self.slices, node);
+        let inventory: Vec<_> = eligible_devices(&self.slices, node).into_iter().collect();
         let mut used: BTreeSet<_> = self
             .all_claims
             .iter()
@@ -754,57 +763,36 @@ impl Claims {
             .collect();
         let mut candidates = Vec::new();
         for claim in &self.pending {
-            let mut claim_results: usize = 0;
+            let mut claim_results = 0usize;
             for request in &claim.requests {
-                let mut matches = Vec::new();
-                for (&id, device) in &inventory {
-                    if request.count.is_some() && used.contains(&id) {
-                        continue;
-                    }
-                    // Versions are converted only once a selector is evaluated.
-                    // A selector-free claim ignores an unparseable version.
-                    if request.selectors.is_empty() {
-                        matches.push(id);
-                        continue;
-                    }
-                    let env = device_env(id, device).map_err(AllocationError::Failed)?;
-                    let mut selected = true;
-                    for program in &request.selectors {
-                        env.cost.set(0);
-                        match program.eval(&env) {
-                            Ok(Val::Bool(true)) => {}
-                            Ok(Val::Bool(false)) => {
-                                selected = false;
-                                break;
+                let (count, all) = match request.count {
+                    Some(count) => (count, None),
+                    None => {
+                        let mut all = Vec::new();
+                        for &(id, device) in &inventory {
+                            if matches_selectors(request, id, device)? {
+                                all.push(id);
+                                if claim_results + all.len() > MAX_CLAIM_RESULTS {
+                                    return reject(format!("a ResourceClaim may allocate at most {MAX_CLAIM_RESULTS} DRA devices"));
+                                }
                             }
-                            Ok(_) => {
-                                return Err(AllocationError::Failed(
-                                    "DRA selector did not return a boolean".into(),
-                                ))
-                            }
-                            Err(err) => return Err(AllocationError::Failed(err)),
                         }
+                        (all.len(), Some(all))
                     }
-                    if selected {
-                        matches.push(id);
-                    }
-                }
-                let count = request.count.unwrap_or(matches.len());
-                if count == 0 || matches.len() < count {
+                };
+                if count == 0 || inventory.len() < count {
                     return reject("insufficient Dynamic Resource Allocation devices".into());
                 }
-                claim_results = claim_results.saturating_add(count);
+                claim_results += count;
                 if claim_results > MAX_CLAIM_RESULTS {
-                    return reject(format!(
-                        "a ResourceClaim may allocate at most {MAX_CLAIM_RESULTS} DRA devices"
-                    ));
+                    return reject(format!("a ResourceClaim may allocate at most {MAX_CLAIM_RESULTS} DRA devices"));
                 }
-                candidates.push((matches, count));
+                candidates.push(Candidates { request, count, all, checked: BTreeMap::new() });
             }
         }
         let mut selected = vec![Vec::new(); candidates.len()];
         let mut remaining = MAX_SEARCH_STEPS;
-        if !choose(&candidates, &mut selected, &mut used, 0, 0, &mut remaining) {
+        if !choose(&inventory, &mut candidates, &mut selected, &mut used, 0, 0, &mut remaining)? {
             return reject("insufficient compatible Dynamic Resource Allocation devices".into());
         }
         let mut selected = selected.into_iter();
@@ -828,41 +816,85 @@ impl Claims {
     }
 }
 
-// Match the whole Pod together, including overlapping selectors across claims.
-// The bound keeps a fragmented inventory from monopolizing the controller.
+fn matches_selectors(request: &Request, id: DeviceId<'_>, device: &Value) -> Result<bool, AllocationError> {
+    if request.selectors.is_empty() {
+        return Ok(true);
+    }
+    let mut env = None;
+    for selector in &request.selectors {
+        let program = selector.program()?;
+        if env.is_none() {
+            env = Some(device_env(id, device).map_err(AllocationError::Failed)?);
+        }
+        let env = env.as_ref().unwrap();
+        env.cost.set(0);
+        match program.eval(env) {
+            Ok(Val::Bool(true)) => {}
+            Ok(Val::Bool(false)) => return Ok(false),
+            Ok(_) => return Err(AllocationError::Failed("DRA selector did not return a boolean".into())),
+            Err(err) => return Err(AllocationError::Failed(err)),
+        }
+    }
+    Ok(true)
+}
+
+struct Candidates<'a> {
+    request: &'a Request,
+    count: usize,
+    all: Option<Vec<DeviceId<'a>>>,
+    checked: BTreeMap<usize, bool>,
+}
+
+// Match the whole Pod, including overlapping selectors across claims.
+// Check exact-count candidates in search order and stop on success or exhaustion.
 fn choose<'a>(
-    candidates: &[(Vec<DeviceId<'a>>, usize)],
+    inventory: &[(DeviceId<'a>, &Value)],
+    candidates: &mut [Candidates<'a>],
     selected: &mut [Vec<DeviceId<'a>>],
     used: &mut BTreeSet<DeviceId<'a>>,
     request: usize,
     start: usize,
     remaining: &mut usize,
-) -> bool {
-    let Some((devices, count)) = candidates.get(request) else {
-        return true;
-    };
-    if *remaining == 0 {
-        return false;
-    }
-    *remaining -= 1;
-    let needed = count - selected[request].len();
+) -> Result<bool, AllocationError> {
+    let Some(current) = candidates.get(request) else { return Ok(true) };
+    let needed = current.count - selected[request].len();
     if needed == 0 {
-        return choose(candidates, selected, used, request + 1, 0, remaining);
+        return choose(inventory, candidates, selected, used, request + 1, 0, remaining);
     }
-    if devices.len() < needed {
-        return false;
+    let len = current.all.as_ref().map_or(inventory.len(), Vec::len);
+    if len < needed {
+        return Ok(false);
     }
-    for (index, &id) in devices.iter().enumerate().take(devices.len() - needed + 1).skip(start) {
-        if used.insert(id) {
-            selected[request].push(id);
-            if choose(candidates, selected, used, request, index + 1, remaining) {
-                return true;
-            }
-            selected[request].pop();
-            used.remove(&id);
+    for index in start..=len - needed {
+        if *remaining == 0 {
+            break;
         }
+        let current = &mut candidates[request];
+        let id = current.all.as_ref().map_or_else(|| inventory[index].0, |all| all[index]);
+        if used.contains(&id) {
+            continue;
+        }
+        if current.all.is_none() && !current.request.selectors.is_empty() {
+            let selectable = match current.checked.entry(index) {
+                std::collections::btree_map::Entry::Occupied(hit) => *hit.get(),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    *slot.insert(matches_selectors(current.request, id, inventory[index].1)?)
+                }
+            };
+            if !selectable {
+                continue;
+            }
+        }
+        *remaining -= 1;
+        used.insert(id);
+        selected[request].push(id);
+        if choose(inventory, candidates, selected, used, request, index + 1, remaining)? {
+            return Ok(true);
+        }
+        selected[request].pop();
+        used.remove(&id);
     }
-    false
+    Ok(false)
 }
 
 pub(super) fn reserve(api: &ApiState, pod: &Value, plan: Vec<Value>) -> Result<(), ApiError> {
@@ -1267,14 +1299,12 @@ mod tests {
         };
         let b = DeviceId { device: "b", ..a };
         let mut selected = vec![vec![], vec![]];
-        assert!(choose(
-            &[(vec![a, b], 1), (vec![a], 1)],
-            &mut selected,
-            &mut BTreeSet::new(),
-            0,
-            0,
-            &mut 10
-        ));
+        let request = Request { name: "fixture".into(), selectors: Vec::new(), count: Some(1) };
+        let mut candidates = [
+            Candidates { request: &request, count: 1, all: Some(vec![a, b]), checked: BTreeMap::new() },
+            Candidates { request: &request, count: 1, all: Some(vec![a]), checked: BTreeMap::new() },
+        ];
+        assert!(choose(&[], &mut candidates, &mut selected, &mut BTreeSet::new(), 0, 0, &mut 10).unwrap());
         assert_eq!(selected[0][0].device, "b");
         assert_eq!(selected[1][0].device, "a");
     }
@@ -1595,6 +1625,50 @@ mod tests {
         assert!(err.to_string().contains("parse semantic version"), "{err}");
         assert!(api.get_object("", "pods", "default", "consumer").unwrap()["spec"]["nodeName"].is_null());
         assert!(api.get_object(GROUP, CLAIMS, "default", "gpu").unwrap().pointer("/status/allocation").is_none());
+    }
+
+    #[test]
+    fn dra_exact_count_stops_after_a_complete_assignment() {
+        let api = api(None);
+        setup(&api);
+        create(&api, GROUP, "resourceslices", None, slice_with("gpus", vec![
+            device("a-good", json!({"capacity": {"memory": {"value": "80Gi"}}})),
+            device("z-later", json!({"attributes": {"driverVersion": {"version": "v1.2.0"}}})),
+        ]));
+        claim(&api, "gpu", claim_spec());
+        pod_for(&api, "consumer", &["gpu"]);
+        let bound = schedule(&api, "consumer");
+        assert_eq!(bound["spec"]["nodeName"], "node-b");
+        let claim = api.get_object(GROUP, CLAIMS, "default", "gpu").unwrap();
+        assert_eq!(claim["status"]["allocation"]["devices"]["results"][0]["device"], "a-good");
+    }
+
+    #[test]
+    fn dra_checks_stored_selector_types_before_evaluation() {
+        // The false branch would never execute during evaluation. The stored
+        // environment still checks the whole expression before using it.
+        let error = compile_selector("true || unknownVariable", true, false).unwrap_err();
+        assert!(error.contains("undeclared reference to 'unknownVariable'"), "{error}");
+    }
+
+    #[test]
+    fn dra_typed_collections_reject_wrong_shapes() {
+        let api = api(None);
+        setup(&api);
+        for (plural, namespace, spec, path) in [
+            ("deviceclasses", None, json!({"selectors": {}}), "spec.selectors"),
+            ("resourceslices", None, json!({"devices": [{"basic": {"capacity": []}}]}), "spec.devices[0].basic.capacity"),
+            (CLAIMS, Some("default"), json!({"devices": {"requests": [false]}}), "spec.devices.requests[0]"),
+            ("resourceclaimtemplates", Some("default"), json!({"spec": {"devices": {"requests": {}}}}), "spec.spec.devices.requests"),
+        ] {
+            let error = api.create_object(GROUP, plural, namespace, json!({"metadata": {"name": "wrong-shape"}, "spec": spec})).unwrap_err();
+            assert!(error.to_string().contains(path), "{error}");
+        }
+
+        let mut claim = claim(&api, "gpu", claim_spec());
+        claim["status"]["allocation"] = json!({"devices": {"results": {}}});
+        let error = api.update_status(GROUP, CLAIMS, claim).unwrap_err();
+        assert!(error.to_string().contains("status.allocation.devices.results"), "{error}");
     }
 
     #[test]

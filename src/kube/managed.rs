@@ -938,6 +938,42 @@ pub enum ApplyError {
     Invalid(String),
 }
 
+/// Reconcile the tentative apply ownership with the object after admission.
+pub fn finish_apply(
+    old: Option<&Value>,
+    new: &Value,
+    mut entries: Vec<Entry>,
+    manager: &str,
+    subresource: &str,
+    ty: Ty,
+) -> Vec<Entry> {
+    let Ok(fields) = to_set(new, ty) else { return entries };
+    for entry in &mut entries {
+        entry.set = entry.set.intersection(&fields);
+    }
+    if let Some(old) = old {
+        // Admission can restore the value of a field that the tentative
+        // apply changed. Its previous managers still own that value.
+        let cmp = compare(old, new, ty);
+        let unchanged = fields.difference(&cmp.added).difference(&cmp.modified);
+        for mut prior in decode(old) {
+            if prior.manager == manager && prior.operation == "Apply" && prior.subresource == subresource {
+                continue;
+            }
+            prior.set = prior.set.intersection(&unchanged);
+            if prior.set.is_empty() {
+                continue;
+            }
+            match entries.iter_mut().find(|entry| entry.same_identity(&prior)) {
+                Some(entry) => entry.set = entry.set.union(&prior.set),
+                None => entries.push(prior),
+            }
+        }
+    }
+    entries.retain(|entry| !entry.set.is_empty());
+    entries
+}
+
 /// Server-side apply of `config` onto `live` (`None` creates): the merged
 /// object and the new managedFields.
 pub fn apply(live: Option<&Value>, config: &Value, base: Vec<Entry>, req: &Request, force: bool, ty: Ty) -> Result<(Value, Vec<Entry>), ApplyError> {

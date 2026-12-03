@@ -33,6 +33,46 @@ fn expressions() {
 }
 
 #[test]
+fn bindings_are_lazy_memoized_and_lexically_scoped() {
+    let env = Env::default();
+    let eval = |source| parse::parse_bindings(source, true).unwrap().eval(&env);
+    assert_eq!(eval("cel.bind(unused, 1 / 0, true)"), Ok(Val::Bool(true)));
+    assert_eq!(eval("cel.bind(x, 3, cel.bind(y, x, cel.bind(x, 5, y)))"), Ok(Val::Int(3)));
+    assert_eq!(eval("cel.bind(x, 1 / 0, x == 0 || true)"), Ok(Val::Bool(true)));
+    env.cost.set(0);
+    assert_eq!(eval("cel.bind(x, 1 + 2, x == x)"), Ok(Val::Bool(true)));
+    assert_eq!(env.cost.get(), 4);
+}
+
+#[test]
+fn expression_budget_is_shared_and_cost_cancellation_is_terminal() {
+    let mut env = Env::default();
+    let mut remaining = 5;
+    let rule = compile("object == 3").unwrap();
+    env.vars.insert("object".into(), Val::Int(3));
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining), Ok(Val::Bool(true)));
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining), Ok(Val::Bool(true)));
+    let rule = compile("object + 1 == 4 || true").unwrap();
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining).unwrap_err(), eval::COST_EXCEEDED);
+    assert_eq!(remaining, 0);
+    assert_eq!(env.eval_budgeted(&compile("true").unwrap(), &mut remaining).unwrap_err(), eval::COST_EXCEEDED);
+}
+
+#[test]
+fn composed_variables_have_their_own_call_limit_and_share_the_total() {
+    let mut env = Env { cost_limit: 3, ..Default::default() };
+    env.vars.insert("variables".into(), Val::Variables);
+    env.variables.insert("count".into(), eval::LazyVariable::new(compile("1 + 1 + 1")));
+    let rule = compile("variables.count == 3").unwrap();
+    assert_eq!(rule.eval(&env), Ok(Val::Bool(true)));
+
+    env.reset_variables();
+    let mut remaining = 4;
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining).unwrap_err(), eval::COST_EXCEEDED);
+    assert_eq!(remaining, 0);
+}
+
+#[test]
 fn libraries() {
     let n = json!(null);
     let t = |src: &str| assert_eq!(run(src, n.clone()), Ok(Val::Bool(true)), "{src}");

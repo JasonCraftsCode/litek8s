@@ -225,6 +225,69 @@ pub fn unknown_fields(api_version: &str, kind: &str, obj: &Value) -> Option<Vec<
     Some(out)
 }
 
+/// Check the shape of typed messages, lists and maps. RawExtension and
+/// other types with special JSON encodings are left to their own validators.
+pub fn collection_errors(api_version: &str, kind: &str, obj: &Value, old: Option<&Value>, field: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    if let Some(desc) = message_for(api_version, kind)
+        && let Some(f) = desc.get_field_by_name(field)
+        && let prost_reflect::Kind::Message(desc) = f.kind()
+        && let Some(new) = obj.get(field).filter(|v| !v.is_null())
+    {
+        walk_collections(new, old.and_then(|o| o.get(field)), &desc, field, &mut errors);
+    }
+    errors
+}
+
+fn walk_collections(v: &Value, old: Option<&Value>, desc: &MessageDescriptor, path: &str, out: &mut Vec<String>) {
+    if old == Some(v) || opaque(desc) {
+        return;
+    }
+    let Some(map) = v.as_object() else {
+        out.push(format!("{path}: Invalid value: must be an object"));
+        return;
+    };
+    let mut fields = Vec::new();
+    json_fields(desc, &mut fields);
+    for (name, field) in fields {
+        let Some(child) = map.get(&name).filter(|v| !v.is_null()) else { continue };
+        let old_child = old.and_then(|o| o.get(&name));
+        if old_child == Some(child) {
+            continue;
+        }
+        let at = format!("{path}.{name}");
+        let message = match field.kind() {
+            prost_reflect::Kind::Message(desc) => Some(desc),
+            _ => None,
+        };
+        if field.is_map() {
+            let Some(entries) = child.as_object() else {
+                out.push(format!("{at}: Invalid value: must be an object"));
+                continue;
+            };
+            if let Some(message) = message
+                && let prost_reflect::Kind::Message(value) = message.map_entry_value_field().kind()
+            {
+                for (key, entry) in entries {
+                    walk_collections(entry, old_child.and_then(|o| o.get(key)), &value, &format!("{at}[{key}]"), out);
+                }
+            }
+        } else if field.is_list() {
+            let Some(items) = child.as_array() else {
+                out.push(format!("{at}: Invalid value: must be an array"));
+                continue;
+            };
+            if let Some(message) = message {
+                for (i, item) in items.iter().enumerate() {
+                    walk_collections(item, old_child.and_then(|o| o.get(i)), &message, &format!("{at}[{i}]"), out);
+                }
+            }
+        } else if let Some(message) = message {
+            walk_collections(child, old_child, &message, &at, out);
+        }
+    }
+}
+
 /// Types whose JSON form is not their message's fields.
 fn opaque(desc: &MessageDescriptor) -> bool {
     let name = desc.full_name();

@@ -3,6 +3,8 @@
 //! format of the real API server (`spec.x: Invalid value: "y": reason`) so
 //! clients matching on the message behave the same.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 
 use super::cel::lib::{is_dns1035_label, is_dns1123_label, is_dns1123_subdomain, is_label_value, is_qualified_name, mask_trailing_dash};
@@ -68,7 +70,7 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
             for (i, hook) in obj.get("webhooks").and_then(Value::as_array).into_iter().flatten().enumerate() {
                 for (j, cond) in hook.get("matchConditions").and_then(Value::as_array).into_iter().flatten().enumerate() {
                     let expr = cond.get("expression").and_then(Value::as_str).unwrap_or_default();
-                    if let Err(e) = admission_expression(expr, stored.iter().any(|old| *old == expr), super::cel::AdmissionResult::Bool) {
+                    if let Err(e) = admission_expression(expr, stored.iter().any(|old| *old == expr), super::cel::AdmissionResult::Bool, false, None) {
                         errs.push(format!("webhooks[{i}].matchConditions[{j}].expression: Invalid value: \"{expr}\": compilation failed: {e}"));
                     }
                 }
@@ -193,42 +195,47 @@ fn policy_strings<'a>(obj: &'a Value, pointer: &str, field: &str) -> Vec<&'a str
 /// New admission expressions use the 1.32 compatibility environment, which
 /// has no SemVer library. An expression whose text is already stored keeps
 /// SemVer version 1. Rule text and message text are separate identities.
-fn admission_expression(expr: &str, stored: bool, result: super::cel::AdmissionResult) -> Result<(), String> {
+fn admission_expression(expr: &str, stored: bool, result: super::cel::AdmissionResult, params: bool, variables: Option<&BTreeMap<String, super::cel::check::Ty>>) -> Result<super::cel::check::Ty, String> {
     let semver = if stored { super::cel::check::SemverLib::Normalize } else { super::cel::check::SemverLib::Absent };
-    super::cel::compile_admission(expr, semver, result).map(|_| ())
+    let env = super::cel::AdmissionEnv { params, variables };
+    super::cel::compile_admission(expr, semver, result, env).map(|(_, ty)| ty)
 }
 
 fn validate_admission_policy(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
+    use super::cel::AdmissionResult;
     let old = old.unwrap_or(&Value::Null);
     let validations = policy_strings(old, "/spec/validations", "expression");
     let messages = policy_strings(old, "/spec/validations", "messageExpression");
     let conditions = policy_strings(old, "/spec/matchConditions", "expression");
     let variables = policy_strings(old, "/spec/variables", "expression");
-    let check = |errs: &mut Vec<String>, path: String, expr: &str, stored: bool, result: super::cel::AdmissionResult| {
-        if let Err(e) = admission_expression(expr, stored, result) {
-            errs.push(format!("{path}: Invalid value: \"{expr}\": compilation failed: {e}"));
+    let params = obj.pointer("/spec/paramKind").is_some_and(Value::is_object);
+    let mut check = |path: String, expr: &str, stored: bool, result: AdmissionResult, vars: Option<&BTreeMap<String, super::cel::check::Ty>>| {
+        match admission_expression(expr, stored, result, params, vars) {
+            Ok(ty) => ty,
+            Err(e) => {
+                errs.push(format!("{path}: Invalid value: \"{expr}\": compilation failed: {e}"));
+                super::cel::check::Ty::Dyn
+            }
         }
     };
+    let mut declared = BTreeMap::new();
+    for (i, item) in obj.pointer("/spec/variables").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let expr = item.get("expression").and_then(Value::as_str).unwrap_or_default();
+        let ty = check(format!("spec.variables[{i}].expression"), expr, variables.contains(&expr), AdmissionResult::Any, Some(&declared));
+        if let Some(name) = item.get("name").and_then(Value::as_str) {
+            declared.insert(name.to_string(), ty);
+        }
+    }
     for (i, item) in obj.pointer("/spec/validations").and_then(Value::as_array).into_iter().flatten().enumerate() {
         let expr = item.get("expression").and_then(Value::as_str).unwrap_or_default();
-        check(errs, format!("spec.validations[{i}].expression"), expr, validations.contains(&expr), super::cel::AdmissionResult::Bool);
+        check(format!("spec.validations[{i}].expression"), expr, validations.contains(&expr), AdmissionResult::Bool, Some(&declared));
         if let Some(message) = item.get("messageExpression").and_then(Value::as_str).filter(|text| !text.is_empty()) {
-            check(
-                errs,
-                format!("spec.validations[{i}].messageExpression"),
-                message,
-                messages.contains(&message),
-                super::cel::AdmissionResult::String,
-            );
+            check(format!("spec.validations[{i}].messageExpression"), message, messages.contains(&message), AdmissionResult::String, Some(&declared));
         }
     }
     for (i, item) in obj.pointer("/spec/matchConditions").and_then(Value::as_array).into_iter().flatten().enumerate() {
         let expr = item.get("expression").and_then(Value::as_str).unwrap_or_default();
-        check(errs, format!("spec.matchConditions[{i}].expression"), expr, conditions.contains(&expr), super::cel::AdmissionResult::Bool);
-    }
-    for (i, item) in obj.pointer("/spec/variables").and_then(Value::as_array).into_iter().flatten().enumerate() {
-        let expr = item.get("expression").and_then(Value::as_str).unwrap_or_default();
-        check(errs, format!("spec.variables[{i}].expression"), expr, variables.contains(&expr), super::cel::AdmissionResult::Any);
+        check(format!("spec.matchConditions[{i}].expression"), expr, conditions.contains(&expr), AdmissionResult::Bool, None);
     }
 }
 
@@ -788,6 +795,30 @@ mod tests {
         let mut over = json!({"spec": {"containers": [{"name": "a", "resources": {"requests": {"cpu": "600m"}}}]}});
         assert!(apply_limit_ranges(&mut over, &[lr]).is_empty());
         assert!(!validate("", "Pod", &over, None).is_empty());
+    }
+
+    #[test]
+    fn policy_expressions_use_the_declarations_for_their_site() {
+        let policy = json!({
+            "metadata": {"name": "p"},
+            "spec": {
+                "variables": [
+                    {"name": "first", "expression": "variables.later"},
+                    {"name": "later", "expression": "object.metadata.name"}
+                ],
+                "matchConditions": [{"name": "condition", "expression": "variables.later == 'fixture'"}],
+                "validations": [{"expression": "params != null", "messageExpression": "string(authorizer)"}]
+            }
+        });
+        let errors = validate("admissionregistration.k8s.io", "ValidatingAdmissionPolicy", &policy, None);
+        for (path, problem) in [
+            ("variables[0].expression", "later"),
+            ("matchConditions[0].expression", "variables"),
+            ("validations[0].expression", "params"),
+            ("validations[0].messageExpression", "authorizer"),
+        ] {
+            assert!(errors.iter().any(|e| e.contains(path) && e.contains(problem)), "{errors:?}");
+        }
     }
 
     #[test]
