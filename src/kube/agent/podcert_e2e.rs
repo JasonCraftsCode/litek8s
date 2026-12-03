@@ -40,6 +40,7 @@ pub(super) struct FakeRuntime {
     pub(super) list_calls: Mutex<usize>,
     /// The next this many `stop` calls fail and leave the container running.
     pub(super) stop_errors: Mutex<usize>,
+    pub(super) remove_errors: Mutex<usize>,
     pub(super) volume_queries: Mutex<Vec<String>>,
     pub(super) inspect_results: Mutex<ScriptedInspections>,
     pub(super) refused_connections: Mutex<Vec<String>>,
@@ -133,13 +134,20 @@ impl PodRuntime for FakeRuntime {
         }
         self.stopped.lock().unwrap().push(id.to_string());
         for container in self.listed.lock().unwrap().iter_mut() {
-            if container.id == id {
+            if container.id == id && container.state != RuntimeContainerState::Created {
                 container.state = RuntimeContainerState::Exited;
             }
         }
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
+        {
+            let mut left = self.remove_errors.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                bail!("runtime remove unavailable");
+            }
+        }
         // CRI RemovePodSandbox removes the sandbox and every container that
         // was retained in it. RemoveContainer removes only that container.
         let mut gone = vec![id.to_string()];
