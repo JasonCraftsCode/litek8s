@@ -918,7 +918,7 @@ impl Store {
     }
 
     fn trim_history(inner: &mut Inner) {
-        while inner.history.len() > HISTORY_CAPACITY || (inner.history_bytes > HISTORY_MAX_BYTES && inner.history.len() > 1) {
+        while inner.history.len() > HISTORY_CAPACITY || inner.history_bytes > HISTORY_MAX_BYTES {
             let Some(old) = inner.history.pop_front() else { break };
             inner.history_bytes -= old.object.len();
             inner.history_floor = old.rv;
@@ -1408,6 +1408,26 @@ mod tests {
         }
         let (_, listed_rv) = store.list_events("", Some("default"));
         assert_eq!(listed_rv, revision);
+        assert!(store.subscribe(Some(listed_rv)).unwrap().backlog.is_empty());
+    }
+
+    #[test]
+    fn oversized_event_collision_expires_older_cursors_without_retaining_history() {
+        let store = Store::open(None).unwrap();
+        let key = ObjectKey::new("", "events", "default", "collision");
+        let start = store.current_rv() + 1;
+        let message = "x".repeat(9 << 20);
+        for rv in start..=start + 1 {
+            store.apply_external(vec![(key.clone(), Some(json!({
+                "apiVersion":"v1", "kind":"Event", "message":message,
+                "metadata":{"name":"collision", "namespace":"default", "uid":rv.to_string()}
+            })), rv)]);
+        }
+
+        assert_eq!(store.stats().history_bytes, 0);
+        assert!(matches!(store.subscribe(Some(start)), Err(StoreError::Gone)));
+        let (_, listed_rv) = store.list_events("", Some("default"));
+        assert_eq!(listed_rv, start + 1);
         assert!(store.subscribe(Some(listed_rv)).unwrap().backlog.is_empty());
     }
 
