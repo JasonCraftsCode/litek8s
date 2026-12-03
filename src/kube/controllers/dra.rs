@@ -1661,10 +1661,18 @@ mod tests {
             (CLAIMS, Some("default"), json!({"devices": {"requests": [false]}}), "spec.devices.requests[0]"),
             (CLAIMS, Some("default"), json!({"devices": {"config": [{"requests": [{"name": "gpu"}]}]}}), "spec.devices.config[0].requests[0]"),
             ("resourceclaimtemplates", Some("default"), json!({"spec": {"devices": {"requests": {}}}}), "spec.spec.devices.requests"),
+            ("resourceclaimtemplates", Some("default"), json!({
+                "metadata": {"annotations": {"example.com/note": 123}}, "spec": {}
+            }), "spec.metadata.annotations[example.com/note]"),
         ] {
             let error = api.create_object(GROUP, plural, namespace, json!({"metadata": {"name": "wrong-shape"}, "spec": spec})).unwrap_err();
             assert!(error.to_string().contains(path), "{error}");
         }
+        let template = api.create_object(GROUP, "resourceclaimtemplates", Some("default"), json!({
+            "metadata": {"name": "valid-map"},
+            "spec": {"metadata": {"annotations": {"example.com/note": "123"}}, "spec": {}}
+        })).unwrap();
+        assert_eq!(template["spec"]["metadata"]["annotations"]["example.com/note"], "123");
 
         let mut claim = claim(&api, "gpu", claim_spec());
         claim["status"]["allocation"] = json!({"devices": {"results": {}}});

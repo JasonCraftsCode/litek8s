@@ -1429,6 +1429,19 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+tokio::task_local! {
+    static REQUEST_WARNINGS: std::cell::RefCell<Vec<String>>;
+}
+
+pub(super) fn add_warning(warning: String) {
+    let _ = REQUEST_WARNINGS.try_with(|warnings| {
+        let mut warnings = warnings.borrow_mut();
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    });
+}
+
 async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::authn::Conn) -> Response<Body> {
     let started = Instant::now();
     if req.uri().path().starts_with(super::ha::net::PREFIX) {
@@ -1511,10 +1524,19 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
     if let Some(resp) = crate::obs::api::route(&state, &req.method, &path, &req.raw_query, &req.body, &req.content_type).await {
         return resp;
     }
-    let mut resp = match route(&state, &path, &req).await {
-        Ok(resp) => resp,
-        Err(error) => error.into_response(),
-    };
+    let mut resp = REQUEST_WARNINGS.scope(Default::default(), async {
+        let mut resp = match route(&state, &path, &req).await {
+            Ok(resp) => resp,
+            Err(error) => error.into_response(),
+        };
+        for warning in REQUEST_WARNINGS.with(|warnings| warnings.take()) {
+            let escaped = warning.replace('\\', "\\\\").replace('"', "\\\"").replace(['\n', '\r'], " ");
+            if let Ok(value) = HeaderValue::from_str(&format!("299 - \"{escaped}\"")) {
+                resp.headers_mut().append(hyper::header::WARNING, value);
+            }
+        }
+        resp
+    }).await;
     if let Some(cluster) = state.ha() {
         // A write another server forwarded: tell it how far to catch up.
         if parts.headers.contains_key(super::ha::net::FORWARDED_HEADER) {
@@ -2098,6 +2120,19 @@ fn is_dra_claim(rt: &ResourceType) -> bool {
     rt.group == super::controllers::dra::GROUP && rt.plural == super::controllers::dra::CLAIMS
 }
 
+const DRA_STATUS_RESET_METADATA: &[&str] = &[
+    "deletionTimestamp", "generation", "selfLink", "labels", "annotations", "finalizers", "ownerReferences",
+];
+
+fn copy_metadata_fields(source: &Value, target: &mut serde_json::Map<String, Value>, fields: &[&str]) {
+    for &field in fields {
+        match meta(source).get(field) {
+            Some(value) => { target.insert(field.into(), value.clone()); }
+            None => { target.remove(field); }
+        }
+    }
+}
+
 fn versioned_builtin(rt: &ResourceType) -> bool {
     super::certificates::versioned(rt) || super::controllers::hpa::api::versioned(rt)
 }
@@ -2662,7 +2697,7 @@ impl ApiState {
                 .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
                 .transpose()?
         };
-        let retry = claim && sub.is_none() && explicit_rv.is_none();
+        let retry = claim && explicit_rv.is_none();
         let mut incoming = obj.pointer("/metadata/managedFields").cloned();
         for _ in 0..8 {
             let old = self.store.get(&key)
@@ -3425,29 +3460,40 @@ impl ApiState {
         Ok(())
     }
 
-    pub(super) fn prepare_mutated_dra(&self, a: &admission::Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
+    pub(super) fn prepare_dra_after_mutation(&self, a: &admission::Attributes<'_>, obj: &mut Value, mutated: bool) -> Result<(), ApiError> {
         if a.rt.group != super::controllers::dra::GROUP || !matches!(a.operation, "CREATE" | "UPDATE") {
+            return Ok(());
+        }
+        let claim_status = is_dra_claim_status(a.rt, a.sub);
+        if is_dra_claim(a.rt) && let Some(old) = a.old {
+            // Admission can supply a resourceVersion even on an unconditional
+            // request. Check it against the same object used to prepare the write.
+            let requested = requested_resource_version(obj)?;
+            if requested.is_some() && requested != resource_version(old) {
+                return Err(ApiError::from_store(StoreError::Conflict, a.rt, a.name));
+            }
+            let metadata = obj.get_mut("metadata").and_then(Value::as_object_mut)
+                .ok_or_else(|| ApiError::invalid(a.rt, a.name, "metadata must be an object"))?;
+            if requested.is_none() {
+                copy_metadata_fields(old, metadata, &["resourceVersion"]);
+            }
+            if claim_status {
+                copy_metadata_fields(old, metadata, DRA_STATUS_RESET_METADATA);
+            }
+        }
+        if !mutated && !claim_status {
             return Ok(());
         }
         let map = obj.as_object_mut().ok_or_else(|| ApiError::invalid(a.rt, a.name, "object must be an object"))?;
         if is_dra_claim(a.rt) {
-            let field = if a.sub == Some("status") { "spec" } else { "status" };
+            let field = if claim_status { "spec" } else { "status" };
             match a.old.and_then(|old| old.get(field)) {
                 Some(value) => { map.insert(field.into(), value.clone()); }
                 None => { map.remove(field); }
             }
         }
         self.validate_dra_shape(a.rt, obj, a.old, a.sub)?;
-        if is_dra_claim_status(a.rt, a.sub) && let Some(old) = a.old {
-            let metadata = obj.get_mut("metadata").and_then(Value::as_object_mut)
-                .ok_or_else(|| ApiError::invalid(a.rt, a.name, "metadata must be an object"))?;
-            for field in ["deletionTimestamp", "generation", "selfLink", "labels", "annotations", "finalizers", "ownerReferences"] {
-                if let Some(value) = meta(old).get(field) {
-                    metadata.insert(field.into(), value.clone());
-                } else {
-                    metadata.remove(field);
-                }
-            }
+        if claim_status && let Some(old) = a.old {
             return super::controllers::dra::validate_claim_status(obj, old)
                 .map_err(|error| ApiError::invalid(a.rt, a.name, error));
         }
@@ -3507,17 +3553,6 @@ impl ApiState {
         }
         if sub == Some("status") {
             let mut result = old.clone();
-            let editable_metadata: &[&str] = if is_dra_claim(rt) { &[] } else { &["labels", "annotations"] };
-            for &field in editable_metadata {
-                match new.pointer(&format!("/metadata/{field}")) {
-                    Some(v) if !v.is_null() => result["metadata"][field] = v.clone(),
-                    _ => {
-                        if let Some(m) = result.get_mut("metadata").and_then(Value::as_object_mut) {
-                            m.remove(field);
-                        }
-                    }
-                }
-            }
             match new.get("status") {
                 Some(status) => result["status"] = status.clone(),
                 None => {
@@ -3526,15 +3561,24 @@ impl ApiState {
                     }
                 }
             }
+            let metadata = result["metadata"].as_object_mut().expect("stored object metadata");
+            if is_dra_claim(rt) {
+                // The status strategy resets these fields after mutating admission.
+                copy_metadata_fields(&new, metadata, DRA_STATUS_RESET_METADATA);
+                copy_metadata_fields(&new, metadata, &["resourceVersion"]);
+                return Ok(result);
+            }
+            for field in ["labels", "annotations"] {
+                match meta(&new).get(field).filter(|v| !v.is_null()) {
+                    Some(v) => { metadata.insert(field.into(), v.clone()); }
+                    None => { metadata.remove(field); }
+                }
+            }
             if super::controllers::hpa::api::versioned(rt) && rt.version == "v1" {
                 super::controllers::hpa::api::preserve_subresource_annotations(old, &mut result, true);
             }
             self.validate_dra_shape(rt, &result, Some(old), sub)?;
             self.enforce_crd_schema(rt, &mut result, Some(old))?;
-            if is_dra_claim_status(rt, sub) {
-                super::controllers::dra::validate_claim_status(&result, old)
-                    .map_err(|error| ApiError::invalid(rt, url_name, error))?;
-            }
             if rt.group == super::certificates::GROUP && rt.kind == "PodCertificateRequest" {
                 let errs = super::certificates::validate_pcr_status(&result, old, chrono::Utc::now().timestamp());
                 if !errs.is_empty() {
@@ -3558,11 +3602,7 @@ impl ApiState {
                     None => m.remove(preserved),
                 };
             }
-            if is_dra_claim(rt) {
-                if let Some(rv) = old_meta.get("resourceVersion") {
-                    m.insert("resourceVersion".into(), rv.clone());
-                }
-            } else {
+            if !is_dra_claim(rt) {
                 m.remove("resourceVersion");
             }
             m.remove("managedFields");
@@ -5106,10 +5146,11 @@ impl ApiState {
     /// Webhooks are awaited on this thread (`block_in_place`), so a
     /// controller waits for them as it would for an API call.
     #[allow(clippy::too_many_arguments)]
-    fn admit_internal(&self, rt: &ResourceType, operation: &'static str, ns: &str, name: &str, sub: Option<&str>, old: Option<&Value>, obj: Value) -> Result<Value, ApiError> {
+    fn admit_internal(&self, rt: &ResourceType, operation: &'static str, ns: &str, name: &str, sub: Option<&str>, old: Option<&Value>, mut obj: Value) -> Result<Value, ApiError> {
         let user = super::rbac::UserInfo { username: INTERNAL_USER.into(), ..Default::default() }.authenticated();
         let attrs = admission::Attributes { rt, operation, namespace: ns, name, sub, old, dry_run: false, user: Some(&user) };
         if !admission::webhooks_configured(self) {
+            self.prepare_dra_after_mutation(&attrs, &mut obj, false)?;
             admission::validating_policies(self, &attrs, &obj)?;
             return Ok(obj);
         }
@@ -5117,6 +5158,7 @@ impl ApiState {
         let handle = tokio::runtime::Handle::try_current().ok().filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
         let (Some(me), Some(handle)) = (me, handle) else {
             // Only tests run the server this way.
+            self.prepare_dra_after_mutation(&attrs, &mut obj, false)?;
             admission::validating_policies(self, &attrs, &obj)?;
             return Ok(obj);
         };
@@ -5635,6 +5677,51 @@ mod tests {
         assert_eq!(q["labelSelector"], "app=web,tier in (a)");
         assert_eq!(q["watch"], "true");
         assert_eq!(q["x"], "");
+    }
+
+    #[tokio::test]
+    async fn crd_ratcheted_message_cost_warns_and_stops_evaluation() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let mut crd = api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, json!({
+            "metadata": {"name": "widgets.example.dev"},
+            "spec": {
+                "group": "example.dev", "scope": "Namespaced",
+                "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+                "versions": [{"name": "v1", "served": true, "storage": true}]
+            }
+        })).unwrap();
+        let values = vec!["a".repeat(20); 725];
+        api.create_object("example.dev", "widgets", Some("default"), json!({
+            "metadata": {"name": "widget"}, "spec": {"values": values}
+        })).unwrap();
+        // Install stored rules directly so the runtime limit can be tested
+        // independently of CRD creation's static cost limit.
+        crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"] = json!({
+            "type": "object", "properties": {"spec": {"type": "object", "properties": {"values": {
+                "type": "array", "items": {"type": "string"},
+                "x-kubernetes-validations": [
+                    {"rule": "false", "messageExpression": "self.all(x, self.all(y, y == x)) ? 'expensive' : 'other'"},
+                    {"rule": "self != oldSelf", "message": "later transition must not run"}
+                ]
+            }}}}
+        });
+        let key = ObjectKey::new("apiextensions.k8s.io", "customresourcedefinitions", "", "widgets.example.dev");
+        api.store.update(key, crd.clone(), resource_version(&crd)).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = crate::ui::client::Endpoint::parse_http(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        tokio::spawn(serve_listener(api, listener));
+        let path = "/apis/example.dev/v1/namespaces/default/widgets/widget";
+        let response = endpoint.send(Method::PATCH, path, Some("application/merge-patch+json"),
+            br#"{"metadata":{"labels":{"edited":"true"}}}"#.to_vec()).await.unwrap();
+        let warning = response.headers()[hyper::header::WARNING].to_str().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(warning.starts_with("299 - \"spec.values: Invalid value:"), "{warning}");
+        assert!(warning.contains("no further validation rules will be run due to call cost exceeds limit for messageExpression"), "{warning}");
+
+        let changed = json!({"spec": {"values": vec!["b".repeat(20); 725]}});
+        let error = endpoint.json_typed(Method::PATCH, path, "application/merge-patch+json", Some(&changed)).await.unwrap_err();
+        assert!(error.to_string().contains("no further validation rules will be run due to call cost exceeds limit for messageExpression"), "{error}");
     }
 
     #[tokio::test]

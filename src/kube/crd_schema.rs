@@ -1009,7 +1009,12 @@ fn run_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_roo
                             } else {
                                 format!("no further validation rules will be run due to call cost exceeds limit for messageExpression: {}", go_quote(me))
                             };
-                            out.push(format!("{target}: Invalid value: {}: {detail}", go_quote(ty)));
+                            let error = format!("{target}: Invalid value: {}: {detail}", go_quote(ty));
+                            if ratchet {
+                                super::server::add_warning(error);
+                            } else {
+                                out.push(error);
+                            }
                             return;
                         }
                         _ => {}

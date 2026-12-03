@@ -249,9 +249,9 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
     let mut original_fields = if dra { obj.pointer("/metadata/managedFields").cloned() } else { None };
     let mut mutated = false;
     for (plural, mutating) in [("mutatingwebhookconfigurations", true), ("validatingwebhookconfigurations", false)] {
-        if !mutating && mutated {
-            api.prepare_mutated_dra(a, &mut obj)?;
-            if dra && !super::managed::valid_fields(obj.pointer("/metadata/managedFields"))
+        if !mutating {
+            api.prepare_dra_after_mutation(a, &mut obj, mutated)?;
+            if mutated && dra && !super::managed::valid_fields(obj.pointer("/metadata/managedFields"))
                 && let Some(metadata) = obj.get_mut("metadata").and_then(Value::as_object_mut)
             {
                 if let Some(fields) = original_fields.take() {
@@ -446,6 +446,11 @@ pub(crate) fn validating_policies(api: &ApiState, a: &Attributes<'_>, obj: &Valu
             outcomes.push(result);
         }
         env.reset_variables();
+        // Message expressions and their lazy variables use a fresh activation
+        // without the optional authorizer bindings.
+        env.vars.remove("authorizer");
+        env.vars.remove("authorizer.requestResource");
+        env.authorizer = None;
         let messages = validations.iter().map(|validation| {
             let text = util::s(validation, "/messageExpression");
             (!text.is_empty()).then(|| eval_stored(text, cel::AdmissionResult::String, declarations, &mut env, &mut remaining))
@@ -946,6 +951,142 @@ mod tests {
             hook[k] = v.clone();
         }
         hook
+    }
+
+    #[tokio::test]
+    async fn dra_claim_update_checks_resource_version_written_by_a_webhook() {
+        const GROUP: &str = "resource.k8s.io";
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.enable_dra_for_test();
+        let api = Arc::new(api);
+        let claim = api.create_object(GROUP, "resourceclaims", Some("default"), json!({
+            "metadata": {"name": "claim"}, "spec": {}
+        })).unwrap();
+        let status = json!({"allocation": {"devices": {"results": [
+            {"request": "gpu", "driver": "test.example.com", "pool": "pool", "device": "device"}
+        ]}}});
+        let s = server(Duration::ZERO, Box::new({
+            let api = api.clone();
+            let status = status.clone();
+            move |path, body| {
+                if path.starts_with("/validate") {
+                    return review(body, json!({"allowed": true}));
+                }
+                let old = &body["request"]["oldObject"];
+                let version = match util::s(body, "/request/object/metadata/labels/version") {
+                    "current" => old["metadata"]["resourceVersion"].clone(),
+                    "race" => {
+                        if old.get("status").is_none() {
+                            let mut concurrent = old.clone();
+                            concurrent["status"] = status.clone();
+                            let key = crate::kube::store::ObjectKey::new(GROUP, "resourceclaims", "default", "claim");
+                            api.store().update(key, concurrent, crate::kube::store::resource_version(old)).unwrap();
+                        }
+                        old["metadata"]["resourceVersion"].clone()
+                    }
+                    version => json!(version),
+                };
+                review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(json!([
+                    {"op": "add", "path": "/metadata/resourceVersion", "value": version}
+                ]))}))
+            }
+        })).await;
+        let rules = json!({"rules": [{
+            "operations": ["UPDATE"], "apiGroups": [GROUP], "apiVersions": ["v1beta1"], "resources": ["resourceclaims"]
+        }]});
+        webhook_config(&api, true, "mutate", json!([url_hook("mutate.example.com", &s, "/mutate", rules.clone())]));
+        webhook_config(&api, false, "validate", json!([url_hook("validate.example.com", &s, "/validate", rules)]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = crate::ui::client::Endpoint::parse_http(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        tokio::spawn(super::super::server::serve_listener(api.clone(), listener));
+        let path = "/apis/resource.k8s.io/v1beta1/namespaces/default/resourceclaims/claim";
+        for (method, content_type) in [(hyper::Method::PUT, "application/json"), (hyper::Method::PATCH, "application/merge-patch+json")] {
+            for dry_run in ["", "?dryRun=All"] {
+                for (version, expected) in [
+                    ("999999", StatusCode::CONFLICT),
+                    ("invalid", StatusCode::BAD_REQUEST),
+                    ("current", StatusCode::OK),
+                    ("", StatusCode::OK),
+                ] {
+                    let before = api.get_object(GROUP, "resourceclaims", "default", "claim").unwrap();
+                    let body = json!({"metadata": {"name": "claim", "labels": {"version": version}}, "spec": {}});
+                    s.seen.lock().unwrap().clear();
+                    let response = endpoint.send(method.clone(), &format!("{path}{dry_run}"), Some(content_type), body.to_string().into_bytes()).await.unwrap();
+                    assert_eq!(response.status(), expected, "{method} {dry_run} {version:?}");
+                    let seen = s.seen.lock().unwrap();
+                    assert_eq!(seen.len(), if expected == StatusCode::OK { 2 } else { 1 });
+                    if expected == StatusCode::OK {
+                        assert_eq!(seen[1].1["request"]["object"]["metadata"]["resourceVersion"], before["metadata"]["resourceVersion"]);
+                    }
+                    if expected != StatusCode::OK || !dry_run.is_empty() {
+                        assert_eq!(api.get_object(GROUP, "resourceclaims", "default", "claim").unwrap(), before);
+                    }
+                }
+            }
+        }
+        // The webhook loses the first update's storage race. An unconditional
+        // PUT runs admission again using the new revision and preserves status.
+        s.seen.lock().unwrap().clear();
+        let updated = endpoint.json(hyper::Method::PUT, path, Some(&json!({
+            "metadata": {"name": "claim", "labels": {"version": "race"}}, "spec": {}, "status": {"ignored": true}
+        }))).await.unwrap();
+        assert_eq!(updated["status"], status);
+        let seen = s.seen.lock().unwrap();
+        let attempts: Vec<_> = seen.iter().filter(|(path, _)| path.starts_with("/mutate")).collect();
+        assert_eq!(attempts.len(), 2);
+        assert_ne!(attempts[0].1["request"]["oldObject"]["metadata"]["resourceVersion"], attempts[1].1["request"]["oldObject"]["metadata"]["resourceVersion"]);
+        assert_ne!(updated["metadata"]["resourceVersion"], claim["metadata"]["resourceVersion"]);
+    }
+
+    #[tokio::test]
+    async fn dra_claim_status_admission_resets_metadata_after_mutation() {
+        const GROUP: &str = "resource.k8s.io";
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.enable_dra_for_test();
+        let api = Arc::new(api);
+        api.create_object(GROUP, "resourceclaims", Some("default"), json!({
+            "metadata": {"name": "claim", "labels": {"label": "stored"}, "annotations": {"note": "stored"}, "finalizers": ["example.com/keep"]},
+            "spec": {}
+        })).unwrap();
+        let s = server(Duration::ZERO, Box::new(|path, body| {
+            if path.starts_with("/validate") {
+                return review(body, json!({"allowed": true}));
+            }
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(json!([
+                {"op": "add", "path": "/metadata/labels", "value": {"label": "mutated"}},
+                {"op": "remove", "path": "/metadata/finalizers"},
+                {"op": "add", "path": "/status", "value": {"reservedFor": []}}
+            ]))}))
+        })).await;
+        let rules = json!({"rules": [{
+            "operations": ["UPDATE"], "apiGroups": [GROUP], "apiVersions": ["v1beta1"], "resources": ["resourceclaims/status"]
+        }]});
+        webhook_config(&api, true, "mutate", json!([url_hook("mutate.example.com", &s, "/mutate", rules.clone())]));
+        webhook_config(&api, false, "validate", json!([url_hook("validate.example.com", &s, "/validate", rules)]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = crate::ui::client::Endpoint::parse_http(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        tokio::spawn(super::super::server::serve_listener(api.clone(), listener));
+        let path = "/apis/resource.k8s.io/v1beta1/namespaces/default/resourceclaims/claim/status";
+        for (method, content_type) in [(hyper::Method::PUT, "application/json"), (hyper::Method::PATCH, "application/merge-patch+json")] {
+            s.seen.lock().unwrap().clear();
+            let updated = endpoint.json_typed(method, path, content_type, Some(&json!({
+                "metadata": {"name": "claim", "labels": {"label": "submitted"}, "annotations": {"note": "submitted"}, "finalizers": ["example.com/submitted"]},
+                "status": {}
+            }))).await.unwrap();
+            let seen = s.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            let candidate = &seen[0].1["request"]["object"]["metadata"];
+            assert_eq!(candidate["labels"]["label"], "submitted");
+            assert_eq!(candidate["annotations"]["note"], "submitted");
+            assert_eq!(candidate["finalizers"], json!(["example.com/submitted"]));
+            let stored = api.get_object(GROUP, "resourceclaims", "default", "claim").unwrap();
+            for obj in [&seen[1].1["request"]["object"], &updated, &stored] {
+                assert_eq!(obj["metadata"]["labels"]["label"], "stored");
+                assert_eq!(obj["metadata"]["annotations"]["note"], "stored");
+                assert_eq!(obj["metadata"]["finalizers"], json!(["example.com/keep"]));
+                assert_eq!(obj["status"], json!({"reservedFor": []}));
+            }
+        }
     }
 
     #[test]
@@ -1798,6 +1939,28 @@ mod tests {
         binding(&api, "b", json!({"policyName": "p"}));
         let message = denial(&api, &a, &pod()).unwrap().2;
         assert!(message.contains("matchCondition 'boom' resulted in error: "), "{message}");
+    }
+
+    #[test]
+    fn policy_message_variables_do_not_inherit_the_validation_authorizer() {
+        for (message, fallback, expected) in [
+            ("variables.cached", "fallback", "fallback"),
+            ("variables.requestResource", "", "failed expression: variables.cached == 'denied'"),
+            ("authorizer.requestResource.check('get').reason()", "direct fallback", "direct fallback"),
+        ] {
+            let api = api();
+            let pods = api.resource("", "pods").unwrap();
+            policy(&api, "p", json!({
+                "variables": [
+                    {"name": "cached", "expression": "authorizer.group('').resource('pods').check('get').allowed() ? 'authorized' : 'other'"},
+                    {"name": "requestResource", "expression": "authorizer.requestResource.check('get').allowed() ? 'authorized' : 'other'"}
+                ],
+                "validations": [{"expression": "variables.cached == 'denied'", "messageExpression": message, "message": fallback}]
+            }));
+            binding(&api, "b", json!({"policyName": "p"}));
+            let error = denial(&api, &attrs(&pods, "CREATE"), &pod()).unwrap().2;
+            assert_eq!(error, format!("ValidatingAdmissionPolicy 'p' with binding 'b' denied request: {expected}"));
+        }
     }
 
     #[tokio::test]

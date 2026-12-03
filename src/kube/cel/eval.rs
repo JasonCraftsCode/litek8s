@@ -121,6 +121,7 @@ fn actual_size(v: &Val) -> u64 {
         Val::Bytes(b) => b.len() as u64,
         Val::List(l) => l.len() as u64,
         Val::Map(m) | Val::DefaultMap(m, _) => m.len() as u64,
+        Val::Optional(Some(value)) => actual_size(value),
         _ => 1,
     }
 }

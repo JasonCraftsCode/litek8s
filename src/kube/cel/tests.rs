@@ -72,6 +72,22 @@ fn replace_runtime_cost_uses_the_input_rune_count() {
 }
 
 #[test]
+fn optional_comparison_charges_for_the_innermost_value() {
+    let mut env = Env::default();
+    let value = Val::Str("é".repeat(26));
+    let nested = Val::Optional(Some(Box::new(Val::Optional(Some(Box::new(value))))));
+    env.vars.insert("left".into(), nested.clone());
+    env.vars.insert("right".into(), nested);
+    let rule = compile("left == right").unwrap();
+    // Two identifier lookups and ceil(26 * 0.1) for the comparison.
+    let mut remaining = 5;
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining), Ok(Val::Bool(true)));
+    assert_eq!(remaining, 0);
+    let mut remaining = 4;
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining).unwrap_err(), eval::BUDGET_EXCEEDED);
+}
+
+#[test]
 fn composed_variables_have_their_own_call_limit_and_share_the_total() {
     let mut env = Env { cost_limit: 3, ..Default::default() };
     env.vars.insert("variables".into(), Val::Variables);

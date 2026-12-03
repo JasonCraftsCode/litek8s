@@ -265,11 +265,15 @@ fn walk_collections(v: &Value, old: Option<&Value>, desc: &MessageDescriptor, pa
                 out.push(format!("{at}: Invalid value: must be an object"));
                 continue;
             };
-            if let Some(message) = message
-                && let prost_reflect::Kind::Message(value) = message.map_entry_value_field().kind()
-            {
+            if let Some(message) = message {
+                let kind = message.map_entry_value_field().kind();
                 for (key, entry) in entries {
-                    walk_collections(entry, old_child.and_then(|o| o.get(key)), &value, &format!("{at}[{key}]"), out);
+                    let previous = old_child.and_then(|o| o.get(key));
+                    if let prost_reflect::Kind::Message(value) = &kind {
+                        walk_collections(entry, previous, value, &format!("{at}[{key}]"), out);
+                    } else if previous != Some(entry) && !scalar_matches(entry, kind.clone()) {
+                        out.push(format!("{at}[{key}]: Invalid value: must match the field's scalar type"));
+                    }
                 }
             }
         } else if field.is_list() {
