@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>crun shim memory with PGO</title>
+<style>
+body { margin:0;font:14px/1.35 system-ui,sans-serif;color:var(--foreground,CanvasText) }
+h1 { margin:0 0 3px;font-size:19px }
+h2 { margin:10px 0 2px;font-size:13px }
+p { margin:3px 0;color:var(--muted-foreground,GrayText);font-size:12px }
+.row { display:grid;grid-template-columns:110px minmax(0,1fr);align-items:center;font-size:12px }
+.plot { position:relative;height:24px;background:repeating-linear-gradient(to right,var(--border,#9994) 0 1px,transparent 1px 25%) }
+.plot i,.value { position:absolute }
+.range { top:11px;height:2px;background:var(--line) }
+.median { top:4px;width:2px;height:16px;transform:translateX(-50%);background:var(--line) }
+.mean { top:12px;width:7px;height:7px;border-radius:50%;background:var(--line);transform:translate(-50%,-50%);box-shadow:0 0 0 1px var(--background,Canvas) }
+.value { top:4px;margin-left:6px;font-variant-numeric:tabular-nums }
+.axis { display:flex;justify-content:space-between;margin:2px 0 0 110px;border-top:1px solid var(--border,#9994);font-size:10px;padding:2px 0 0 }
+</style></head><body><main><h1>crun shim memory with PGO</h1>
+<p>ARM64 Linux · PSS in MiB · Three trials per build</p>
+<p>— Min–max &nbsp; ● Mean &nbsp; │ Median (labeled)</p>
+<h2>One shim</h2>
+<div class="row"><span>Core PGO</span>
+<div class="plot" role="img" aria-label="Min 2.856, mean 2.876, median 2.884, max 2.887 MiB" title="Min 2.856, mean 2.876, median 2.884, max 2.887 MiB" style="--line:#4988bd">
+<i class="range" style="left:14.282227%;right:85.566406%"></i>
+<i class="median" style="left:14.418945%"></i>
+<i class="mean" style="left:14.378255%"></i>
+<span class="value" aria-hidden="true" style="left:14.433594%">2.88</span></div></div>
+<div class="row"><span>Core + shim PGO</span>
+<div class="plot" role="img" aria-label="Min 2.293, mean 2.294, median 2.294, max 2.294 MiB" title="Min 2.293, mean 2.294, median 2.294, max 2.294 MiB" style="--line:#2ca489">
+<i class="range" style="left:11.464844%;right:88.530273%"></i>
+<i class="median" style="left:11.469727%"></i>
+<i class="mean" style="left:11.468099%"></i>
+<span class="value" aria-hidden="true" style="left:11.469727%">2.29</span></div></div>
+<h2>Eight shims combined</h2>
+<div class="row"><span>Core PGO</span>
+<div class="plot" role="img" aria-label="Min 14.723, mean 14.732, median 14.734, max 14.738 MiB" title="Min 14.723, mean 14.732, median 14.734, max 14.738 MiB" style="--line:#4988bd">
+<i class="range" style="left:73.613281%;right:26.308594%"></i>
+<i class="median" style="left:73.671875%"></i>
+<i class="mean" style="left:73.658854%"></i>
+<span class="value" aria-hidden="true" style="left:73.691406%">14.73</span></div></div>
+<div class="row"><span>Core + shim PGO</span>
+<div class="plot" role="img" aria-label="Min 14.031, mean 14.034, median 14.035, max 14.035 MiB" title="Min 14.031, mean 14.034, median 14.035, max 14.035 MiB" style="--line:#2ca489">
+<i class="range" style="left:70.156250%;right:29.824219%"></i>
+<i class="median" style="left:70.175781%"></i>
+<i class="mean" style="left:70.169271%"></i>
+<span class="value" aria-hidden="true" style="left:70.175781%">14.04</span></div></div>
+<p class="axis" aria-hidden="true"><span>0</span><span>5</span><span>10</span><span>15</span><span>20</span></p>
+</main></body></html>

@@ -1,0 +1,20 @@
+{
+  "fixture_sha256": {
+    "workload.py": "bc6c35b7741b0c571d4f72b2412994204c59495a44b3f6def94e098625465081",
+    "sample.py": "49316d67eaef61ddf040f623a9650d03cf1cdd0b28ef936a631fdf986f8742e9",
+    "start-node.sh": "67bc3b04ef28cebe8700dca17740aacfd64725cd7bacf92f97e41ecb69289ce2",
+    "provision.sh": "3cbb70cc7e65d3e275e52107a76fcf00cd710ce7ad864912ef7755d121bcf8ba",
+    "environment.sh": "ec694bd423f0349dd81561bd28ee41dfb17ddda6122f1dc6f2467d8b75366b51"
+  },
+  "trials": {
+    "before-1": "dedicated-ha-pod-workload.6uAx8hvk/observations/before-1",
+    "after-1": "dedicated-ha-pod-workload.6uAx8hvk/observations/after-1",
+    "after-2": "dedicated-ha-pod-workload.6uAx8hvk/observations/after-2",
+    "before-2": "dedicated-ha-pod-workload.6uAx8hvk/observations/before-2",
+    "before-3": "dedicated-ha-pod-workload.6uAx8hvk/observations/before-3",
+    "after-3": "dedicated-ha-pod-workload.6uAx8hvk/observations/after-3",
+    "public-1": "dedicated-ha-with-public.WaXuHSsK/observations/public-1",
+    "public-2": "dedicated-ha-public-repeat.fTTwgVOV/observations/public-2",
+    "public-3": "dedicated-ha-public-repeat.fTTwgVOV/observations/public-3"
+  }
+}

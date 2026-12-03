@@ -1,0 +1,17 @@
+case,phase,anon_pss_kib,smaps_anon_kib,glibc_arena_rss_kib,stacks_rss_kib,exe_private_rss_kib,other_file_private_rss_kib,other_anon_rss_kib,allocator_in_use_kib,allocator_free_kib,allocator_mmap_kib,identified_stacks,trim_return,swapped_kib
+anon-leader-after,idle,12092,12092,8680,1820,1380,60,152,7260,1644,612,10,-1,0
+anon-leader-after,settled,16180,16180,11860,2548,1380,60,332,9243,3428,612,10,-1,0
+anon-leader-after,after-cleanup,16704,16704,12220,2548,1380,60,496,9350,3585,612,10,-1,0
+anon-leader-after,after-trim,15696,15696,11212,2548,1380,60,496,9350,3093,612,10,1,0
+anon-leader-before,idle,10288,10288,7956,884,1260,60,128,6653,1474,612,10,-1,0
+anon-leader-before,settled,13864,13864,10992,1236,1260,60,316,8333,3406,612,10,-1,0
+anon-leader-before,after-cleanup,14000,14000,11032,1252,1260,60,396,8314,3425,612,10,-1,0
+anon-leader-before,after-trim,12776,12776,9808,1252,1260,60,396,8314,3341,612,10,1,0
+anon-single-after,idle,9392,9392,6764,784,1380,60,404,5339,1552,452,6,-1,0
+anon-single-after,settled,12540,12540,9512,1172,1380,60,416,7255,2440,452,6,-1,0
+anon-single-after,after-cleanup,12552,12552,9524,1172,1380,60,416,6836,2859,452,6,-1,0
+anon-single-after,after-trim,11708,11708,8680,1172,1380,60,416,6836,2731,452,6,1,0
+anon-single-before,idle,8604,8604,6396,484,1260,60,404,5031,1476,452,6,-1,0
+anon-single-before,settled,11488,11488,9072,680,1260,60,416,6517,3178,452,6,-1,0
+anon-single-before,after-cleanup,11664,11664,9248,680,1260,60,416,6358,3601,452,6,-1,0
+anon-single-before,after-trim,11116,11116,8700,680,1260,60,416,6358,3389,452,6,1,0

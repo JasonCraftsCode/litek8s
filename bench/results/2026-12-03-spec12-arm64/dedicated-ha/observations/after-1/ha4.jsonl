@@ -1,0 +1,22 @@
+{"time": 152849688373, "cpu_us": 73264, "pss_kib": {"Pss": 17535, "Pss_Anon": 2456, "Pss_File": 15079}, "cgroup_bytes": 2940928, "phase": "idle", "cpu_pct": 0.12733378238083912}
+{"time": 152850827805, "cpu_us": 73264, "pss_kib": {"Pss": 17535, "Pss_Anon": 2456, "Pss_File": 15079}, "cgroup_bytes": 2940928, "phase": "workload"}
+{"time": 153351710154, "cpu_us": 73294, "pss_kib": {"Pss": 17535, "Pss_Anon": 2456, "Pss_File": 15079}, "cgroup_bytes": 2940928, "phase": "workload"}
+{"time": 153855512967, "cpu_us": 78011, "pss_kib": {"Pss": 18283, "Pss_Anon": 2892, "Pss_File": 15391}, "cgroup_bytes": 5398528, "phase": "workload"}
+{"time": 154364839343, "cpu_us": 78108, "pss_kib": {"Pss": 18283, "Pss_Anon": 2892, "Pss_File": 15391}, "cgroup_bytes": 5394432, "phase": "workload"}
+{"time": 154874532835, "cpu_us": 79019, "pss_kib": {"Pss": 18283, "Pss_Anon": 2892, "Pss_File": 15391}, "cgroup_bytes": 5394432, "phase": "workload"}
+{"time": 155376978659, "cpu_us": 79883, "pss_kib": {"Pss": 18283, "Pss_Anon": 2892, "Pss_File": 15391}, "cgroup_bytes": 5406720, "phase": "workload"}
+{"time": 155885727199, "cpu_us": 81034, "pss_kib": {"Pss": 18299, "Pss_Anon": 2908, "Pss_File": 15391}, "cgroup_bytes": 5410816, "phase": "workload"}
+{"time": 156395286552, "cpu_us": 81034, "pss_kib": {"Pss": 18299, "Pss_Anon": 2908, "Pss_File": 15391}, "cgroup_bytes": 5410816, "phase": "workload"}
+{"time": 156896427229, "cpu_us": 85477, "pss_kib": {"Pss": 17020, "Pss_Anon": 3072, "Pss_File": 13948}, "cgroup_bytes": 7774208, "phase": "workload"}
+{"time": 157398196331, "cpu_us": 99509, "pss_kib": {"Pss": 18381, "Pss_Anon": 3492, "Pss_File": 14889}, "cgroup_bytes": 12197888, "phase": "workload"}
+{"time": 157898997867, "cpu_us": 102060, "pss_kib": {"Pss": 18381, "Pss_Anon": 3492, "Pss_File": 14889}, "cgroup_bytes": 11931648, "phase": "workload"}
+{"time": 158400475373, "cpu_us": 105724, "pss_kib": {"Pss": 18381, "Pss_Anon": 3492, "Pss_File": 14889}, "cgroup_bytes": 11939840, "phase": "workload"}
+{"time": 158903553638, "cpu_us": 111576, "pss_kib": {"Pss": 18545, "Pss_Anon": 3656, "Pss_File": 14889}, "cgroup_bytes": 12414976, "phase": "workload"}
+{"time": 159404972408, "cpu_us": 127159, "pss_kib": {"Pss": 18406, "Pss_Anon": 3572, "Pss_File": 14834}, "cgroup_bytes": 8568832, "phase": "workload"}
+{"time": 159909494596, "cpu_us": 135040, "pss_kib": {"Pss": 18705, "Pss_Anon": 3592, "Pss_File": 15113}, "cgroup_bytes": 8237056, "phase": "workload"}
+{"time": 160411329997, "cpu_us": 137676, "pss_kib": {"Pss": 18705, "Pss_Anon": 3592, "Pss_File": 15113}, "cgroup_bytes": 8437760, "phase": "workload"}
+{"time": 160918355298, "cpu_us": 140560, "pss_kib": {"Pss": 18705, "Pss_Anon": 3592, "Pss_File": 15113}, "cgroup_bytes": 8175616, "phase": "workload"}
+{"time": 161426245195, "cpu_us": 144965, "pss_kib": {"Pss": 18705, "Pss_Anon": 3592, "Pss_File": 15113}, "cgroup_bytes": 8437760, "phase": "workload"}
+{"time": 161927481343, "cpu_us": 158856, "pss_kib": {"Pss": 19820, "Pss_Anon": 3596, "Pss_File": 16224}, "cgroup_bytes": 4337664, "phase": "workload"}
+{"time": 162427865490, "cpu_us": 158873, "pss_kib": {"Pss": 19817, "Pss_Anon": 3596, "Pss_File": 16221}, "cgroup_bytes": 4304896, "phase": "workload"}
+{"phase": "complete", "pid": 3268}

@@ -1,0 +1,1 @@
+{"tag": "confirmed-shim-stock", "stage": "stock", "topology": "shim", "nodes": ["pgo1"], "shims": {"one": {"count": 1, "Pss": 2621, "Pss_File": 1049, "Pss_Anon": 1572}, "eight": {"count": 8, "Pss": 14540, "Pss_File": 1976, "Pss_Anon": 12564}}}
