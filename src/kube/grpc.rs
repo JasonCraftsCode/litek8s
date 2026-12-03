@@ -571,7 +571,7 @@ mod settings_tests {
                 0,
                 0,
             ];
-            bytes.extend(std::iter::repeat(0).take(length as usize));
+            bytes.extend(std::iter::repeat_n(0, length as usize));
             bytes
         };
         let mut scan = SettingsScan::default();

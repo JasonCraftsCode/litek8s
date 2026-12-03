@@ -1392,7 +1392,7 @@ async fn device_plugin_inspect_error_does_not_restart_until_the_exit_is_proven()
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), 1, "inspect error restarted a live attempt");
     assert!(registration.manager.has_allocations("first-pod"));
-    assert!(prepare(&registration, "second-pod", "app", &[]).await.is_err());
+    assert!(prepare(registration, "second-pod", "app", &[]).await.is_err());
 
     runtime.inspect_fails.store(false, Ordering::Relaxed);
     runtime.force_exited.store(true, Ordering::Relaxed);
@@ -1404,7 +1404,7 @@ async fn device_plugin_inspect_error_does_not_restart_until_the_exit_is_proven()
     .await
     .context("restart after inspect recovered")?;
     assert!(registration.manager.has_allocations("first-pod"));
-    assert!(prepare(&registration, "second-pod", "app", &[]).await.is_err());
+    assert!(prepare(registration, "second-pod", "app", &[]).await.is_err());
     Ok(())
 }
 
@@ -1552,7 +1552,7 @@ async fn device_plugin_keeps_the_old_attempt_until_its_removal_is_proven() -> Re
     assert_eq!(runtime.containers.lock().unwrap().len(), 2);
     assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), earlier_starts, "a new attempt started beside the old one");
     assert!(registration.manager.has_allocations("first-pod"));
-    assert!(prepare(&registration, "second-pod", "app", &[]).await.is_err());
+    assert!(prepare(registration, "second-pod", "app", &[]).await.is_err());
 
     runtime.removal_is_unconfirmed.store(true, Ordering::Relaxed);
     runtime.removal_blocked.store(false, Ordering::Relaxed);
@@ -1576,11 +1576,12 @@ async fn device_plugin_keeps_the_old_attempt_until_its_removal_is_proven() -> Re
     })
     .await
     .context("fresh attempt after the old one was removed")?;
-    let containers = runtime.containers.lock().unwrap();
-    assert!(!containers.contains_key("old-attempt"));
-    assert!(containers.values().any(|spec| spec.env.iter().any(|entry| entry.starts_with("DEVICE_ID="))));
-    drop(containers);
+    {
+        let containers = runtime.containers.lock().unwrap();
+        assert!(!containers.contains_key("old-attempt"));
+        assert!(containers.values().any(|spec| spec.env.iter().any(|entry| entry.starts_with("DEVICE_ID="))));
+    }
     assert!(registration.manager.has_allocations("first-pod"));
-    assert!(prepare(&registration, "second-pod", "app", &[]).await.is_err());
+    assert!(prepare(registration, "second-pod", "app", &[]).await.is_err());
     Ok(())
 }
