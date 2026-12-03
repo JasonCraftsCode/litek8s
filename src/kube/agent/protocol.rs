@@ -149,7 +149,11 @@ pub enum Message {
     },
     /// A pod bound to this node was created or changed.
     PodUpsert { pod: Value },
-    PodDelete { uid: String },
+    PodDelete {
+        uid: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
+    },
     /// Every pod of this node has been sent; anything else running is stale.
     SyncDone,
     /// A PersistentVolume on this node was deleted: free its storage.

@@ -524,6 +524,7 @@ fn pod_fingerprint(pod: &Value) -> Value {
     json!({
         "spec": pod.get("spec"),
         "deletionTimestamp": pod.pointer("/metadata/deletionTimestamp"),
+        "deletionGracePeriodSeconds": pod.pointer("/metadata/deletionGracePeriodSeconds"),
         "labels": pod.pointer("/metadata/labels"),
         "annotations": pod.pointer("/metadata/annotations"),
         "csiProtected": crate::kube::controllers::csi::pod_protected(pod),
@@ -654,6 +655,7 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
     let mut sent: HashMap<String, Value> = HashMap::new();
     let track_services = api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
     let mut service_names = HashSet::new();
+    let mut observed_rv = api.store().current_rv();
     loop {
         let Ok(sub) = api.store().subscribe(None) else { return };
         let mut live = sub.live;
@@ -670,7 +672,7 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                 return;
             }
         }
-        let (pods, _) = api.store().list("", "pods", None);
+        let (pods, listed_rv) = api.store().list("", "pods", None);
         for pod in pods.iter().filter(|p| util::s(p, "/spec/nodeName") == node) {
             let uid = util::uid(pod);
             previous_pods.remove(&uid);
@@ -680,9 +682,25 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                 return;
             }
         }
-        // A snapshot replacement can skip the individual delete events.
-        for uid in previous_pods.into_keys() {
-            if tx.send(Frame::Control(Message::PodDelete { uid })).await.is_err() {
+        // Recover zero grace if both the update and the deletion fell out of
+        // the live feed. A replaced snapshot may also have dropped history.
+        let forced_deletions: HashSet<_> = if previous_pods.is_empty() {
+            HashSet::new()
+        } else {
+            api.store().subscribe_for(Some(observed_rv), |key| key.group.is_empty() && key.resource == "pods")
+                .into_iter()
+                .flat_map(|replay| replay.backlog)
+                .filter(|event| event.rv <= listed_rv
+                    && event.event == EventType::Deleted
+                    && util::s(&event.object, "/spec/nodeName") == node
+                    && event.object.pointer("/metadata/deletionGracePeriodSeconds").and_then(Value::as_i64) == Some(0))
+                .map(|event| util::uid(&event.object))
+                .collect()
+        };
+        observed_rv = listed_rv;
+        for (uid, pod) in previous_pods {
+            let force = pod["deletionGracePeriodSeconds"].as_i64() == Some(0) || forced_deletions.contains(&uid);
+            if tx.send(Frame::Control(Message::PodDelete { uid, force })).await.is_err() {
                 return;
             }
         }
@@ -729,6 +747,7 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                 Ok(e) => e,
                 Err(RecvError::Lagged(_) | RecvError::Closed) => break,
             };
+            observed_rv = observed_rv.max(event.rv);
             if let Some(p) = policy.as_mut() {
                 p.observe(&event.key.group, &event.key.resource, event.event, &event.object);
             }
@@ -742,7 +761,8 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                                 *n = n.saturating_sub(1);
                             }
                         }
-                        Message::PodDelete { uid }
+                        let force = event.object.pointer("/metadata/deletionGracePeriodSeconds").and_then(Value::as_i64) == Some(0);
+                        Message::PodDelete { uid, force }
                     } else {
                         let fp = pod_fingerprint(&event.object);
                         if sent.get(&uid) == Some(&fp) {
@@ -1230,7 +1250,7 @@ mod tests {
             }
             api.store().restore(Vec::new(), api.store().current_rv() + 1);
             while let Some(frame) = rx.recv().await {
-                if let Frame::Control(Message::PodDelete { uid: deleted }) = frame {
+                if let Frame::Control(Message::PodDelete { uid: deleted, .. }) = frame {
                     assert_eq!(deleted, uid);
                     return;
                 }
@@ -1238,6 +1258,99 @@ mod tests {
             panic!("feed stopped during resync");
         }).await.unwrap();
         feed.abort();
+    }
+
+    #[tokio::test]
+    async fn a_lagged_feed_recovers_explicit_zero_grace_from_history() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        api.create_object("", "namespaces", None, json!({"metadata": {"name": "shop"}})).unwrap();
+        let mut pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
+        let uid = util::uid(&pod);
+        let (tx, mut rx) = mpsc::channel(1);
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Frame::Control(Message::PodUpsert { .. }) = rx.recv().await.unwrap() {
+                    break;
+                }
+            }
+            let key = ObjectKey::new("", "pods", "shop", "web");
+            pod["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+            api.store().update(key.clone(), pod, None).unwrap();
+            api.store().delete(&key, None).unwrap();
+            // Overwrite the 256-slot live feed while the agent is still
+            // consuming its initial sync, within the store's replay window.
+            for n in 0..300 {
+                let name = format!("lag-{n}");
+                api.create_object("", "configmaps", Some("shop"), json!({"metadata": {"name": name}})).unwrap();
+            }
+            loop {
+                if let Frame::Control(Message::PodDelete { uid: removed, force }) = rx.recv().await.unwrap() {
+                    assert_eq!(removed, uid);
+                    assert!(force);
+                    break;
+                }
+            }
+        }).await.unwrap();
+        feed.abort();
+    }
+
+    #[tokio::test]
+    async fn api_distinguishes_namespace_cascade_from_zero_grace() -> anyhow::Result<()> {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let api = Arc::new(ApiState::open(None, address.to_string(), false)?);
+        api.create_object("", "namespaces", None, json!({"metadata": {"name": "shop"}}))?;
+        let forced = put_pod(&api, pod("forced", "n1", "web", "10.42.0.5"));
+        let mut zero = pod("zero", "n1", "web", "10.42.0.7");
+        zero["spec"]["terminationGracePeriodSeconds"] = json!(0);
+        let zero = put_pod(&api, zero);
+        let mut finished = pod("finished", "n1", "web", "10.42.0.8");
+        finished["status"]["phase"] = json!("Succeeded");
+        let finished = put_pod(&api, finished);
+        let cascaded = put_pod(&api, pod("cascaded", "n1", "web", "10.42.0.6"));
+        let (tx, mut rx) = mpsc::channel(32);
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None));
+        let server = tokio::spawn(crate::kube::serve_listener(api, listener));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = rx.recv().await {
+                if matches!(frame, Frame::Control(Message::SyncDone)) {
+                    break;
+                }
+            }
+            for (path, body, expected, expected_force) in [
+                ("/api/v1/namespaces/shop/pods/forced", r#"{"gracePeriodSeconds":0}"#, &forced, true),
+                ("/api/v1/namespaces/shop/pods/zero", "", &zero, true),
+                ("/api/v1/namespaces/shop/pods/finished", r#"{"gracePeriodSeconds":30}"#, &finished, true),
+                ("/api/v1/namespaces/shop", "", &cascaded, false),
+            ] {
+                let mut client = tokio::net::TcpStream::connect(address).await?;
+                let request = format!(
+                    "DELETE {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len(),
+                );
+                client.write_all(request.as_bytes()).await?;
+                let mut response = Vec::new();
+                client.read_to_end(&mut response).await?;
+                assert!(response.starts_with(b"HTTP/1.1 200 "));
+                loop {
+                    let frame = rx.recv().await.expect("pod feed closed");
+                    if let Frame::Control(Message::PodDelete { uid, force }) = frame {
+                        assert_eq!(uid, util::uid(expected));
+                        assert_eq!(force, expected_force);
+                        break;
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+        feed.abort();
+        server.abort();
+        Ok(())
     }
 
     fn set_ip(api: &ApiState, name: &str, ip: &str) {

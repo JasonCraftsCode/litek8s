@@ -3276,13 +3276,35 @@ impl ApiState {
         &self,
         rt: &ResourceType,
         key: &ObjectKey,
-        old: Value,
-        expected: Option<u64>,
+        mut old: Value,
+        mut expected: Option<u64>,
         grace: Option<i64>,
     ) -> Result<Value, StoreError> {
+        let mut marked_force = false;
         if is_pods(rt) {
-            if let Some(marked) = self.graceful_pod_delete(key, &old, expected, grace)? {
+            let node = super::controllers::util::s(&old, "/spec/nodeName");
+            let grace = if node.is_empty() || super::controllers::util::is_terminal(&old) {
+                0
+            } else {
+                match grace.or_else(|| old.pointer("/spec/terminationGracePeriodSeconds").and_then(Value::as_i64)) {
+                    Some(seconds) if seconds < 0 => 1,
+                    Some(seconds) => seconds,
+                    None => 30,
+                }
+            };
+            if let Some(marked) = self.graceful_pod_delete(key, &old, expected, node, grace)? {
                 return Ok(marked);
+            }
+            if grace == 0 && !node.is_empty()
+                && meta(&old).get("deletionGracePeriodSeconds").and_then(Value::as_i64) != Some(0)
+            {
+                // Persist effective zero grace before removing the Pod. Agents
+                // see the same intent whether they process the update or the deletion.
+                old["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                old["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+                old = self.store.update(key.clone(), old, expected)?;
+                expected = resource_version(&old);
+                marked_force = true;
             }
         }
         if rt.group.is_empty() && rt.plural == "namespaces" {
@@ -3297,7 +3319,10 @@ impl ApiState {
             marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
             return self.store.update(key.clone(), marked, expected);
         }
-        let gone = self.store.delete(key, expected)?;
+        let gone = match self.store.delete(key, expected) {
+            Err(StoreError::NotFound) if marked_force => return Ok(old),
+            result => result?,
+        };
         self.after_delete(rt, &gone);
         Ok(gone)
     }
@@ -3362,21 +3387,18 @@ impl ApiState {
         key: &ObjectKey,
         old: &Value,
         expected: Option<u64>,
-        grace: Option<i64>,
+        node: &str,
+        grace: i64,
     ) -> Result<Option<Value>, StoreError> {
-        let node = old.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
-        let phase = old.pointer("/status/phase").and_then(Value::as_str).unwrap_or_default();
-        let grace = grace
-            .or_else(|| old.pointer("/spec/terminationGracePeriodSeconds").and_then(Value::as_i64))
-            .unwrap_or(30)
-            .max(0);
-        let node_ready = !node.is_empty()
-            && self.store.get(&ObjectKey::new("", "nodes", "", node)).is_some_and(|n| {
-                n.pointer("/status/conditions")
-                    .and_then(Value::as_array)
-                    .is_some_and(|cs| cs.iter().any(|c| c["type"] == "Ready" && c["status"] == "True"))
-            });
-        if grace == 0 || !node_ready || matches!(phase, "Succeeded" | "Failed") {
+        if grace == 0 {
+            return Ok(None);
+        }
+        let node_ready = self.store.get(&ObjectKey::new("", "nodes", "", node)).is_some_and(|n| {
+            n.pointer("/status/conditions")
+                .and_then(Value::as_array)
+                .is_some_and(|cs| cs.iter().any(|c| c["type"] == "Ready" && c["status"] == "True"))
+        });
+        if !node_ready {
             return Ok(None);
         }
         let current = meta(old).get("deletionGracePeriodSeconds").and_then(Value::as_i64);
@@ -5777,6 +5799,56 @@ mod tests {
             assert_eq!(Arc::ptr_eq(&raw, &original), name == "alternate");
             api.store.delete(&key, None).unwrap();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn force_delete_preserves_pod_when_storage_cannot_record_grace() -> anyhow::Result<()> {
+        use crate::kube::store::Replicator;
+
+        struct UnavailableStorage;
+        impl Replicator for UnavailableStorage {
+            fn replicate(&self, mutation: Mutation) -> Result<Value, StoreError> {
+                assert_eq!(mutation.kind, MutationKind::Update);
+                Err(StoreError::Unavailable("etcdserver: mvcc: database space exceeded".into()))
+            }
+        }
+
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "assigned"},
+            "spec": {
+                "nodeName": "worker",
+                "terminationGracePeriodSeconds": 30,
+                "containers": [{"name": "app", "image": "busybox"}]
+            }
+        }))?;
+        let key = ObjectKey::new("", "pods", "default", "assigned");
+        let expected = resource_version(&pod);
+        api.store.set_replicator(Arc::new(UnavailableStorage));
+
+        let failure = api.delete_object_grace(&api.builtin("", "pods"), &key, pod.clone(), expected, Some(0));
+        assert!(matches!(failure, Err(StoreError::Unavailable(_))));
+        assert_eq!(api.store.get(&key), Some(pod));
+        Ok(())
+    }
+
+    #[test]
+    fn negative_delete_grace_is_one_second() -> anyhow::Result<()> {
+        use super::super::controllers::util;
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let node = api.create_object("", "nodes", None, json!({"metadata": {"name": "worker"}}))?;
+        util::write_status(&api, "", "nodes", &node, json!({"conditions": [{"type": "Ready", "status": "True"}]}))?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "example"},
+            "spec": {"nodeName": "worker", "containers": [{"name": "app", "image": "busybox"}]}
+        }))?;
+        let key = ObjectKey::new("", "pods", "default", "example");
+        let expected = resource_version(&pod);
+        let marked = api.delete_object_grace(&api.builtin("", "pods"), &key, pod, expected, Some(-1))
+            .expect("delete with normalized grace");
+        assert_eq!(marked["metadata"]["deletionGracePeriodSeconds"], 1);
+        assert!(api.store().get(&key).is_some());
         Ok(())
     }
 
