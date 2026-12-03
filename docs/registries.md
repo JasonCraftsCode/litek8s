@@ -72,6 +72,42 @@ registry; mirrors keep their own credentials. A missing Secret gives the
 pod a `FailedToRetrieveImagePullSecret` warning and the pull goes on
 without it. `docker push` is not supported by the Docker API yet.
 
+## Kubernetes image volumes
+
+On Linux nodes using the bundled crun runtime, set `volumes[].image` and
+mount the named volume in the container.
+
+```yaml
+volumes:
+  - name: assets
+    image:
+      reference: registry.example.com/team/assets:v1
+      pullPolicy: IfNotPresent
+# In a container:
+volumeMounts:
+  - name: assets
+    mountPath: /assets
+```
+
+Image volumes use the same registry configuration and pull Secrets as container
+images. `Always` resolves the reference at the registry on first setup.
+`IfNotPresent` uses the cached image when available, and `Never` requires it
+on disk. An untagged, undigested reference or a `:latest` tag defaults to
+`Always`. Other references default to `IfNotPresent`.
+
+crun mounts a layered image with read-only overlayfs and a single-layer image
+with a read-only bind. Mounts are private and disallow direct execution.
+`subPath` and `subPathExpr` can select existing files or directories. The
+selected image stays with the Pod through container and agent restarts, even
+if its tag moves or is forcibly removed from the image cache. The node
+releases the image after removing the Pod's containers and mounts.
+
+This feature supports container images on crun, including the Linux guest of
+a litek8s dev cluster. The Docker and external CRI backends, standalone OCI
+artifacts, and SELinux relabeling of image volumes are currently unsupported.
+The volume keeps its image ownership and permissions when the Pod sets
+`fsGroup`.
+
 ## Where it goes
 
 **A server or agent you run yourself**: `litek8s apiserver` and

@@ -8,6 +8,7 @@ use base64::Engine;
 use serde_json::Value;
 
 use super::crun::image::Reference;
+use super::{Agent, runtime::PodRuntime};
 
 /// Docker Hub under every name a config may give it.
 const DOCKER_HUB: [&str; 4] = ["docker.io", "index.docker.io", "registry-1.docker.io", "registry.hub.docker.com"];
@@ -74,6 +75,30 @@ pub(crate) fn names(pod: &Value) -> Vec<String> {
         .filter(|n| !n.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+impl<R: PodRuntime> Agent<R> {
+    pub(super) async fn read_pod_pull_secrets(&self, pod: &Value) -> Vec<Value> {
+        let field = |ptr| pod.pointer(ptr).and_then(Value::as_str).unwrap_or_default();
+        let namespace = field("/metadata/namespace");
+        let mut found = Vec::new();
+        let mut missing = Vec::new();
+        for name in names(pod) {
+            match self.lookup_object("secrets", namespace, &name).await {
+                Some(secret) => found.push(secret),
+                None => missing.push(name),
+            }
+        }
+        if !missing.is_empty() {
+            let message = format!(
+                "Unable to retrieve some image pull secrets ({}); attempting to pull the image may not succeed.",
+                missing.join(", ")
+            );
+            self.pod_event(namespace, field("/metadata/name"), field("/metadata/uid"),
+                "Warning", "FailedToRetrieveImagePullSecret", message).await;
+        }
+        found
+    }
 }
 
 #[cfg(test)]

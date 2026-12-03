@@ -15,19 +15,33 @@ use anyhow::{Result, bail};
 /// lower copy adds or removes, the upper copy adds or removes again on top
 /// of the layers in between.
 pub(crate) fn overlay_options(lowers: &[PathBuf], upper: &Path, work: &Path) -> Result<String> {
+    overlay_data(lowers.iter(), Some((upper, work)), false)
+}
+
+fn overlay_data<'a>(
+    layers: impl Iterator<Item = &'a PathBuf>,
+    writable: Option<(&Path, &Path)>,
+    userxattr: bool,
+) -> Result<String> {
+    let mut seen = std::collections::HashSet::new();
+    let lowers: Vec<&PathBuf> = layers.filter(|p| seen.insert(p.as_path())).collect();
     if lowers.is_empty() {
         bail!("an image needs at least one layer");
     }
-    let mut seen = std::collections::HashSet::new();
-    let lowers: Vec<PathBuf> = lowers.iter().filter(|p| seen.insert(p.as_path())).cloned().collect();
-    for p in lowers.iter().map(PathBuf::as_path).chain([upper, work]) {
+    for p in lowers.iter().map(|p| p.as_path()).chain(writable.into_iter().flat_map(|(u, w)| [u, w])) {
         let s = p.to_string_lossy();
         if s.contains(',') || s.contains(':') {
             bail!("path {s} cannot be used in an overlay mount");
         }
     }
     let lower = lowers.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(":");
-    let options = format!("lowerdir={lower},upperdir={},workdir={}", upper.display(), work.display());
+    let mut options = format!("lowerdir={lower}");
+    if let Some((upper, work)) = writable {
+        options.push_str(&format!(",upperdir={},workdir={}", upper.display(), work.display()));
+    }
+    if userxattr {
+        options.push_str(",userxattr");
+    }
     if options.len() >= 4096 {
         bail!("image has too many layers for an overlay mount ({} layers)", lowers.len());
     }
@@ -85,6 +99,70 @@ mod linux {
         // SAFETY: all pointers are valid NUL-terminated strings.
         let rc = unsafe { libc::mount(c"overlay".as_ptr(), t.as_ptr(), c"overlay".as_ptr(), 0, data.as_ptr().cast()) };
         check(rc, || format!("failed to mount the container root filesystem at {}", target.display()))
+    }
+
+    const IMAGE_FLAGS: libc::c_ulong = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+
+    pub(crate) fn mount_image_overlay(target: &Path, layers: &[PathBuf]) -> Result<()> {
+        let options = super::overlay_data(layers.iter().rev(), None, super::in_user_namespace())?;
+        let target_c = cstr(target)?;
+        let data = CString::new(options)?;
+        // SAFETY: valid strings, including the mount data.
+        let rc = unsafe {
+            libc::mount(c"overlay".as_ptr(), target_c.as_ptr(), c"overlay".as_ptr(), IMAGE_FLAGS, data.as_ptr().cast())
+        };
+        check(rc, || format!("mount read-only overlay at {}", target.display()))
+    }
+
+    pub(crate) fn mount_image_bind(source: &Path, target: &Path) -> Result<()> {
+        bind(source, target)?;
+        if let Err(error) = bind_flags(source, target, (libc::MS_BIND | libc::MS_REMOUNT | IMAGE_FLAGS) as u64) {
+            unmount_image_volume(target)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn image_volume_ready(target: &Path) -> Result<bool> {
+        Ok(image_mount_options(target)?.is_some_and(|opts| {
+            [b"ro".as_slice(), b"nosuid", b"nodev", b"noexec"].iter()
+                .all(|flag| opts.split(|b| *b == b',').any(|opt| opt == *flag))
+        }))
+    }
+
+    fn image_mount_options(target: &Path) -> Result<Option<Vec<u8>>> {
+        let Some(path) = target.canonicalize().map(Some).or_else(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound { Ok(None) } else { Err(error) }
+        })? else { return Ok(None) };
+        let mut escaped = Vec::new();
+        for &byte in path.as_os_str().as_encoded_bytes() {
+            match byte {
+                b' ' => escaped.extend_from_slice(br"\040"),
+                b'\t' => escaped.extend_from_slice(br"\011"),
+                b'\n' => escaped.extend_from_slice(br"\012"),
+                b'\\' => escaped.extend_from_slice(br"\134"),
+                _ => escaped.push(byte),
+            }
+        }
+        let mounts = std::fs::read("/proc/thread-self/mountinfo")?;
+        // An ordinary bind may have the same device number as its parent.
+        let mut matches = mounts.split(|b| *b == b'\n').filter_map(|line| {
+            let mut fields = line.split(|b| *b == b' ');
+            (fields.nth(4)? == escaped).then(|| fields.next()).flatten()
+        });
+        let options = matches.next();
+        anyhow::ensure!(matches.next().is_none(), "unexpected stacked mounts at {}", target.display());
+        Ok(options.map(<[u8]>::to_vec))
+    }
+
+    pub(crate) fn unmount_image_volume(target: &Path) -> Result<()> {
+        if image_mount_options(target)?.is_none() {
+            return Ok(());
+        }
+        let path = cstr(target)?;
+        // SAFETY: valid string. A busy mount remains in place for a retry.
+        let rc = unsafe { libc::umount2(path.as_ptr(), 0) };
+        check(rc, || format!("unmount image volume {}", target.display()))
     }
 
     pub(crate) fn mount_tmpfs(target: &Path, options: &str) -> Result<()> {
@@ -333,6 +411,18 @@ mod other {
     pub(crate) fn mount_overlay(_: &Path, _: &str) -> Result<()> {
         bail!("the crun runtime needs Linux")
     }
+    pub(crate) fn mount_image_overlay(_: &Path, _: &[PathBuf]) -> Result<()> {
+        bail!("image volumes need Linux")
+    }
+    pub(crate) fn mount_image_bind(_: &Path, _: &Path) -> Result<()> {
+        bail!("image volumes need Linux")
+    }
+    pub(crate) fn image_volume_ready(_: &Path) -> Result<bool> {
+        Ok(false)
+    }
+    pub(crate) fn unmount_image_volume(_: &Path) -> Result<()> {
+        Ok(())
+    }
     pub(crate) fn mount_tmpfs(_: &Path, _: &str) -> Result<()> {
         bail!("the crun runtime needs Linux")
     }
@@ -374,6 +464,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn image_volume_overlay_has_only_lowers_with_top_layer_first() {
+        let layers = [PathBuf::from("/layers/base"), PathBuf::from("/layers/top")];
+        assert_eq!(overlay_data(layers.iter().rev(), None, false).unwrap(),
+            "lowerdir=/layers/top:/layers/base");
+        assert_eq!(overlay_data(layers.iter().rev(), None, true).unwrap(),
+            "lowerdir=/layers/top:/layers/base,userxattr");
+    }
 
     #[test]
     fn overlay_options_put_the_top_layer_first() {

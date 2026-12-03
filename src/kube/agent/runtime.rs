@@ -92,6 +92,8 @@ pub enum MountSource {
     HostPath { path: String, subpath: Option<String>, create_dir: bool },
     /// A bind source provided by a device plugin, which must already exist.
     ExistingBind(String),
+    /// A mount of an immutable filesystem from the runtime's image store.
+    Image { path: std::path::PathBuf, subpath: Option<String> },
     /// A named runtime volume (emptyDir, persistent volumes).
     Volume { name: String, subpath: Option<String> },
     Tmpfs,
@@ -377,6 +379,14 @@ pub trait PodRuntime: Send + Sync + 'static {
     /// `auth`: (user, password) for the image's registry, from the pod's
     /// `imagePullSecrets`.
     fn pull_image(&self, image: &str, always: bool, auth: Option<(String, String)>) -> impl Future<Output = Result<()>> + Send;
+    fn prepare_image_volume(
+        &self, _uid: &str, _name: &str, _image: &str, _policy: super::ImagePullPolicy, _auth: Option<(String, String)>,
+    ) -> impl Future<Output = Result<std::path::PathBuf>> + Send {
+        async { bail!("image volumes require the crun runtime") }
+    }
+    fn remove_pod_image_volumes(&self, _uid: &str) -> Result<()> {
+        Ok(())
+    }
     fn ensure_volume(&self, name: &str, labels: HashMap<String, String>) -> impl Future<Output = Result<bool>> + Send;
     fn remove_volume(&self, name: &str) -> impl Future<Output = Result<()>> + Send;
     /// Volumes with a label: `key`, or `key=value`.
@@ -790,6 +800,7 @@ fn docker_mount(m: &MountSpec) -> Result<Mount> {
             (MountTypeEnum::BIND, Some(path.clone()), None)
         }
         MountSource::ExistingBind(path) => (MountTypeEnum::BIND, Some(path.clone()), None),
+        MountSource::Image { .. } => bail!("image volumes require the crun runtime"),
         MountSource::Volume { name, subpath } => (
             MountTypeEnum::VOLUME,
             Some(name.clone()),
@@ -1473,6 +1484,12 @@ impl PodRuntime for NodeRuntime {
     }
     async fn pull_image(&self, image: &str, always: bool, auth: Option<(String, String)>) -> Result<()> {
         each!(self, rt => rt.pull_image(image, always, auth).await)
+    }
+    async fn prepare_image_volume(&self, uid: &str, name: &str, image: &str, policy: super::ImagePullPolicy, auth: Option<(String, String)>) -> Result<std::path::PathBuf> {
+        each!(self, rt => rt.prepare_image_volume(uid, name, image, policy, auth).await)
+    }
+    fn remove_pod_image_volumes(&self, uid: &str) -> Result<()> {
+        each!(self, rt => rt.remove_pod_image_volumes(uid))
     }
     async fn ensure_volume(&self, name: &str, labels: HashMap<String, String>) -> Result<bool> {
         each!(self, rt => rt.ensure_volume(name, labels).await)

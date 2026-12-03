@@ -175,6 +175,9 @@ struct Worker<R: PodRuntime> {
     tx: mpsc::UnboundedSender<PodMsg>,
     dir: PathBuf,
     volumes: Option<HashMap<String, Prepared>>,
+    image_volumes: HashMap<String, Prepared>,
+    image_volume_setup: Option<tokio::task::JoinHandle<Result<HashMap<String, Prepared>, String>>>,
+    image_volume_retry: Option<(Instant, String)>,
     sandbox: Option<SandboxInfo>,
     sandbox_stopped: bool,
     terminal: bool,
@@ -249,6 +252,9 @@ pub(crate) async fn run<R: PodRuntime>(
         uid,
         tx,
         volumes: None,
+        image_volumes: HashMap::new(),
+        image_volume_setup: None,
+        image_volume_retry: None,
         sandbox: None,
         sandbox_stopped: false,
         terminal: finished,
@@ -305,6 +311,7 @@ pub(crate) async fn run<R: PodRuntime>(
                 }
                 if matches!(w.phase(), "Succeeded" | "Failed") {
                     w.terminal = true;
+                    w.cancel_image_volume_setup().await;
                     resize_at = None;
                     for c in w.main.iter_mut().chain(w.init.iter_mut()) {
                         c.stop_probes();
@@ -373,12 +380,27 @@ pub(crate) async fn run<R: PodRuntime>(
                         _ => namespace == w.ns && volumes::uses_object(&w.pod, &resource, &name),
                     };
                     if relevant && !w.terminal && w.volumes.is_some() {
-                        if let Ok(v) = w.agent.prepare_volumes(&w.pod, &w.dir, &w.node).await {
+                        if let Ok(v) = w.prepare_volumes().await {
                             w.volumes = Some(v);
                         }
                     }
                 }
             },
+            result = async { w.image_volume_setup.as_mut().unwrap().await }, if w.image_volume_setup.is_some() => {
+                w.image_volume_setup = None;
+                let result = result.unwrap_or_else(|error| Err(error.to_string()));
+                match result {
+                    Ok(prepared) => {
+                        w.image_volumes.extend(prepared);
+                        w.image_volume_retry = None;
+                    }
+                    Err(error) => {
+                        let message = format!("MountVolume.SetUp failed: {error}");
+                        w.agent.pod_event(&w.ns, &w.name, &w.uid, "Warning", "FailedMount", message.clone()).await;
+                        w.image_volume_retry = Some((Instant::now() + Duration::from_secs(10), message));
+                    }
+                }
+            }
             _ = sleep_until(wake) => {}
             _ = sleep_until(resize_at) => {
                 resize_at = None;
@@ -491,6 +513,10 @@ impl<R: PodRuntime> Worker<R> {
             }
         };
         let file_cleanup = async {
+            while let Err(error) = self.agent.runtime().remove_pod_image_volumes(&self.uid) {
+                eprintln!("node-agent: removing image volumes of Pod {}: {error:#}", self.uid);
+                tokio::time::sleep(CLEANUP_RETRY).await;
+            }
             for (_, prepared) in volumes.into_iter().flatten() {
                 if let Prepared::Named { volume, claim: None, .. } = prepared {
                     let _ = self.agent.runtime().remove_volume(&volume).await;
@@ -687,6 +713,49 @@ impl<R: PodRuntime> Worker<R> {
     fn volumes_cover_mounts(&self) -> bool {
         let Some(volumes) = &self.volumes else { return false };
         volumes::mounted_volume_names(&self.pod).iter().all(|name| volumes.contains_key(name))
+    }
+
+    async fn prepare_volumes(&self) -> Result<HashMap<String, Prepared>, String> {
+        let mut volumes = self.agent.prepare_volumes(&self.pod, &self.dir, &self.node).await?;
+        volumes.extend(self.image_volumes.clone());
+        Ok(volumes)
+    }
+
+    /// Keep registry traffic off the Pod worker. Deletion can cancel setup
+    /// before any mount is published, or clean up a completed mount by UID.
+    fn image_volumes_ready(&mut self) -> bool {
+        let images = volumes::image_volumes(&self.pod);
+        let missing: Vec<_> = images.filter(|(name, _)| !self.image_volumes.contains_key(*name)).collect();
+        if missing.is_empty() {
+            return true;
+        }
+        let mounted = volumes::mounted_volume_names(&self.pod);
+        let names: Vec<_> = missing.into_iter().map(|(name, _)| name)
+            .filter(|name| mounted.contains(*name)).map(str::to_owned).collect();
+        if names.is_empty() {
+            return true;
+        }
+        if let Some((due, message)) = &self.image_volume_retry
+            && *due > Instant::now()
+        {
+            self.blocked = Some(("ContainerCreating".into(), message.clone()));
+            self.wake_in(due.saturating_duration_since(Instant::now()));
+            return false;
+        }
+        if self.image_volume_setup.is_none() {
+            let agent = self.agent.clone();
+            let pod = self.pod.clone();
+            self.image_volume_setup = Some(tokio::spawn(async move { agent.prepare_image_volumes(&pod, &names).await }));
+        }
+        self.blocked = Some(("ContainerCreating".into(), "Preparing image volumes".into()));
+        false
+    }
+
+    async fn cancel_image_volume_setup(&mut self) {
+        if let Some(setup) = self.image_volume_setup.take() {
+            setup.abort();
+            let _ = setup.await;
+        }
     }
 
     /// Retire Pods in process order. A runtime can report a sandbox as
@@ -1123,7 +1192,7 @@ impl<R: PodRuntime> Worker<R> {
         self.pod = pod;
         // downwardAPI volumes show labels and annotations: refresh them.
         if metadata_changed && self.volumes.is_some() && self.pod.pointer("/spec/volumes").is_some_and(|v| v.to_string().contains("\"fieldRef\"")) {
-            if let Ok(v) = self.agent.prepare_volumes(&self.pod, &self.dir, &self.node).await {
+            if let Ok(v) = self.prepare_volumes().await {
                 self.volumes = Some(v);
             }
         }
@@ -1187,7 +1256,10 @@ impl<R: PodRuntime> Worker<R> {
             }
         }
         if !self.volumes_cover_mounts() {
-            match self.agent.prepare_volumes(&self.pod, &self.dir, &self.node).await {
+            if !self.image_volumes_ready() {
+                return;
+            }
+            match self.prepare_volumes().await {
                 Ok(v) => self.volumes = Some(v),
                 Err(e) => {
                     self.blocked = Some(("ContainerCreating".into(), format!("MountVolume.SetUp failed: {e}")));
@@ -1524,22 +1596,7 @@ impl<R: PodRuntime> Worker<R> {
     /// kubelet's warning.
     async fn pull_secrets(&mut self) -> &[Value] {
         if self.pull_secrets.is_none() {
-            let mut found = Vec::new();
-            let mut missing = Vec::new();
-            for name in super::pull_secrets::names(&self.pod) {
-                match self.agent.lookup_object("secrets", &self.ns, &name).await {
-                    Some(secret) => found.push(secret),
-                    None => missing.push(name),
-                }
-            }
-            if !missing.is_empty() {
-                let message = format!(
-                    "Unable to retrieve some image pull secrets ({}); attempting to pull the image may not succeed.",
-                    missing.join(", ")
-                );
-                self.agent.pod_event(&self.ns, &self.name, &self.uid, "Warning", "FailedToRetrieveImagePullSecret", message).await;
-            }
-            self.pull_secrets = Some(found);
+            self.pull_secrets = Some(self.agent.read_pod_pull_secrets(&self.pod).await);
         }
         self.pull_secrets.as_deref().unwrap_or_default()
     }
@@ -2403,7 +2460,7 @@ impl<R: PodRuntime> Worker<R> {
                 )
             };
             let from_expr = m.get("subPathExpr").and_then(Value::as_str).filter(|e| !e.is_empty());
-            let sub = if matches!(prepared, Prepared::Csi { .. }) {
+            let sub = if matches!(prepared, Prepared::Csi { .. } | Prepared::Image(_)) {
                 csi_subpath(m, &env_pairs).map_err(|e| subpath_error(&e))?
             } else {
                 let sub = match from_expr {
@@ -2421,6 +2478,10 @@ impl<R: PodRuntime> Worker<R> {
                 sub.trim_matches('/').to_string()
             };
             let source = match prepared {
+                Prepared::Image(path) => MountSource::Image {
+                    path: path.clone(),
+                    subpath: (!sub.is_empty()).then_some(sub),
+                },
                 Prepared::Dir(dir) => {
                     let path = if sub.is_empty() { dir.clone() } else { dir.join(&sub) };
                     if from_expr.is_some() {
@@ -2474,9 +2535,13 @@ impl<R: PodRuntime> Worker<R> {
                 }
             };
             let read_only = read_only || (matches!(prepared, Prepared::Dir(_)) && target == SA_MOUNT)
-                || matches!(prepared, Prepared::Csi { read_only: true, .. } | Prepared::Named { read_only: true, .. })
+                || matches!(prepared, Prepared::Image(_) | Prepared::Csi { read_only: true, .. } | Prepared::Named { read_only: true, .. })
                 || prepared.claim().is_some_and(|claim| claim.read_only);
-            let propagation = Propagation::parse(s(m, "/mountPropagation"));
+            let propagation = if matches!(prepared, Prepared::Image(_)) {
+                Propagation::Private
+            } else {
+                Propagation::parse(s(m, "/mountPropagation"))
+            };
             mounts.push(MountSpec { source, target, read_only, propagation });
         }
         // The termination message file, read back when the container exits.
@@ -2915,7 +2980,7 @@ impl<R: PodRuntime> Worker<R> {
         let now = chrono::Utc::now().timestamp();
         let Some(due) = podcert::next_due(&self.dir) else { return };
         if now >= due || std::mem::take(&mut self.certs_due_now) {
-            if let Ok(v) = self.agent.prepare_volumes(&self.pod, &self.dir, &self.node).await {
+            if let Ok(v) = self.prepare_volumes().await {
                 self.volumes = Some(v);
             }
         }
@@ -2957,6 +3022,7 @@ impl<R: PodRuntime> Worker<R> {
     }
 
     async fn teardown(&mut self, force: bool, mut removed: bool, messages: &mut mpsc::UnboundedReceiver<PodMsg>) {
+        self.cancel_image_volume_setup().await;
         let rt = self.agent.runtime().clone();
         let initial_deadline = teardown_deadline(&self.pod, force);
         let (shorten, deadline) = watch::channel(initial_deadline);
@@ -3242,6 +3308,81 @@ pub(crate) fn pod_dns(pod: &Value, ns: &str, host_network: bool, cluster: &Clust
 mod tests {
     use super::*;
     use crate::kube::agent::{AgentConfig, Link, podcert_e2e::FakeRuntime};
+
+    #[tokio::test]
+    async fn image_volume_uses_pull_secrets_and_cancels_inflight_setup() -> anyhow::Result<()> {
+        use base64::Engine as _;
+
+        let root = tempfile::tempdir()?;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut runtime = FakeRuntime::default();
+        runtime.image_volume_gate = Some(gate.clone());
+        let agent = Agent::new(runtime, AgentConfig {
+            node_name: "test".into(),
+            root_dir: root.path().into(),
+            node: json!({"metadata": {"name": "test"}}),
+            node_ip: "10.0.0.1".into(),
+            devices: Default::default(),
+            enable_csi: false,
+            enable_dra: false,
+            service_dataplane: Default::default(),
+        });
+        let mut outgoing = agent.install_test_link();
+        let link = agent.link().unwrap();
+        let replies = tokio::spawn(async move {
+            let auth = json!({"auths":{"ghcr.io":{"username":"test-user","password":"test-password"}}});
+            let auth = base64::engine::general_purpose::STANDARD.encode(auth.to_string());
+            let secret = json!({"type":"kubernetes.io/dockerconfigjson","data":{".dockerconfigjson":auth}});
+            while let Some(frame) = outgoing.recv().await {
+                if let Frame::Control(Message::Get { id, resource, namespace, name }) = frame {
+                    assert_eq!((resource.as_str(), namespace.as_str(), name.as_str()), ("secrets", "app", "registry"));
+                    if let Some(reply) = link.pending.lock().unwrap().remove(&id) {
+                        let _ = reply.send(Some(secret.clone()));
+                    }
+                }
+            }
+        });
+        let pod = |uid: &str| json!({
+            "metadata": {"uid": uid, "name": uid, "namespace": "app"},
+            "spec": {
+                "imagePullSecrets": [{"name": "registry"}],
+                "volumes": [
+                    {"name": "assets", "image": {"reference": "ghcr.io/team/assets", "pullPolicy": "Always"}},
+                    {"name": "unused", "image": {"reference": "absent", "pullPolicy": "Never"}}
+                ],
+                "containers": [{"name": "app", "image": "cached:test", "imagePullPolicy": "Never",
+                    "volumeMounts": [{"name": "assets", "mountPath": "/assets", "subPath": "data.json", "readOnly": false}]}]
+            }
+        });
+        let runtime = agent.runtime();
+        agent.upsert(pod("deleted"));
+        until("the deleted Pod to request an image volume", || runtime.image_volume_requests.lock().unwrap().len() == 1).await;
+        agent.tell("deleted", PodMsg::Delete { force: true });
+        until("the worker to delete the Pod during setup", || !agent.has_worker("deleted")).await;
+        assert!(runtime.containers.lock().unwrap().is_empty());
+        assert_eq!(*runtime.removed_image_volumes.lock().unwrap(), ["deleted"]);
+
+        agent.upsert(pod("mounted"));
+        until("the second Pod to request an image volume", || runtime.image_volume_requests.lock().unwrap().len() == 2).await;
+        gate.add_permits(1);
+        until("the container to start with the image mount", || !runtime.containers.lock().unwrap().is_empty()).await;
+        {
+            let requests = runtime.image_volume_requests.lock().unwrap();
+            assert_eq!(requests[1], ("mounted".into(), "assets".into(), "ghcr.io/team/assets".into(),
+                ImagePullPolicy::Always, Some(("test-user".into(), "test-password".into()))));
+            let specs = runtime.containers.lock().unwrap();
+            let mount = specs.values().next().unwrap().mounts.iter().find(|mount| mount.target == "/assets").unwrap();
+            assert!(mount.read_only);
+            assert_eq!(mount.propagation, Propagation::Private);
+            assert!(matches!(&mount.source, MountSource::Image { path, subpath }
+                if path.ends_with("mounted/assets") && subpath.as_deref() == Some("data.json")));
+        }
+        agent.tell("mounted", PodMsg::Delete { force: true });
+        until("the worker to remove the mounted Pod", || !agent.has_worker("mounted")).await;
+        assert_eq!(*runtime.removed_image_volumes.lock().unwrap(), ["deleted", "mounted"]);
+        replies.abort();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn teardown_stops_each_container_after_its_own_hook() {

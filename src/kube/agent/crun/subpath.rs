@@ -32,15 +32,17 @@ pub(super) fn prepare(bundle: &Path, mounts: &[MountSpec]) -> Result<()> {
             ..
         } = &mount.source
         {
-            bind(Path::new(path), Path::new(subpath), &target(bundle, index))?;
+            bind(Path::new(path), Path::new(subpath), &target(bundle, index), false)?;
+        } else if let MountSource::Image { path, subpath: Some(subpath) } = &mount.source {
+            bind(path, Path::new(subpath), &target(bundle, index), true)?;
         }
     }
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn bind(_: &Path, _: &Path, _: &Path) -> Result<()> {
-    anyhow::bail!("hostPath persistent volume subPath requires Linux")
+fn bind(_: &Path, _: &Path, _: &Path, _: bool) -> Result<()> {
+    anyhow::bail!("volume subPath requires Linux")
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -107,13 +109,17 @@ mod linux {
         }
     }
 
-    pub(super) fn bind(path: &Path, relative: &Path, target: &Path) -> Result<()> {
-        let source =
-            open_subpath(path, relative).context("resolve hostPath subPath within volume")?;
+    pub(super) fn bind(path: &Path, relative: &Path, target: &Path, image: bool) -> Result<()> {
+        let source = if image {
+            let (base, relative) = open_base(path, relative)?;
+            open_beneath(&base, &relative, 0).context("resolve existing subPath within image volume")?
+        } else {
+            open_subpath(path, relative).context("resolve hostPath subPath within volume")?
+        };
         let metadata = source.metadata()?;
         ensure!(
             metadata.is_dir() || metadata.is_file(),
-            "hostPath subPath must be a directory or regular file"
+            "volume subPath must be a directory or regular file"
         );
         fs::create_dir_all(
             target
@@ -124,6 +130,9 @@ mod linux {
             fs::create_dir(target)?;
         } else {
             File::create_new(target)?;
+        }
+        if image {
+            return super::super::sys::mount_image_bind(&fd_path(&source), target);
         }
         super::super::sys::bind_flags(
             &fd_path(&source),

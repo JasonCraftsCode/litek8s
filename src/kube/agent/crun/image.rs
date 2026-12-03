@@ -180,6 +180,8 @@ pub(crate) struct IndexEntry {
 pub(crate) struct PullOptions {
     /// Check the registry for a newer version of the tag.
     pub always: bool,
+    /// Image volumes with Always resolve even an imported or digest-pinned image.
+    pub check_registry: bool,
     /// `(architecture, variant)`; the host's by default.
     pub platform: Option<(String, Option<String>)>,
     /// Registry credentials (user, password), as `X-Registry-Auth` gives
@@ -231,6 +233,7 @@ pub(crate) struct Image {
     /// Layer directories, bottom first.
     pub layers: Vec<PathBuf>,
     pub config: ImageConfig,
+    pub(super) entry: IndexEntry,
 }
 
 pub(crate) struct ImageStore {
@@ -274,8 +277,17 @@ impl ImageStore {
 
     /// Mark work that adds blobs or layers before indexing them.
     pub fn busy(&self) -> Busy {
+        let _guard = self.index.lock().unwrap();
         self.busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Busy(self.busy.clone())
+    }
+
+    pub(super) fn volume_dir(&self) -> PathBuf {
+        self.root.join("volume-images")
+    }
+
+    pub(crate) fn volume_image_configs(&self) -> Result<HashSet<String>> {
+        Ok(super::image_volume::pins(&self.volume_dir())?.into_iter().map(|e| e.config).collect())
     }
 
     pub fn layer_dir(&self, diff_id: &str) -> PathBuf {
@@ -312,14 +324,18 @@ impl ImageStore {
         let _guard = self.index.lock().unwrap();
         let mut index = self.load_index();
         f(&mut index);
+        self.write_index(&index)
+    }
+
+    fn write_index(&self, index: &Index) -> Result<()> {
         let path = self.root.join("refs.json");
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&index)?)?;
+        std::fs::write(&tmp, serde_json::to_vec(index)?)?;
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
 
-    fn image_of(&self, reference: &Reference, entry: &IndexEntry) -> Option<Image> {
+    pub(super) fn image_of(&self, reference: &Reference, entry: &IndexEntry) -> Option<Image> {
         let layers: Vec<PathBuf> = entry.layers.iter().map(|d| self.layer_dir(d)).collect();
         if !layers.iter().all(|l| l.is_dir()) {
             return None;
@@ -329,6 +345,7 @@ impl ImageStore {
             id: format!("{}/{}@{}", reference.registry, reference.repository, entry.manifest),
             layers,
             config: ImageConfig::from_blob(&config),
+            entry: entry.clone(),
         })
     }
 
@@ -463,6 +480,34 @@ impl ImageStore {
         Some(found)
     }
 
+    /// An exact digest is also locally available if a tag of the same
+    /// repository resolved to that index or platform manifest.
+    pub(super) fn volume_image(&self, reference: &Reference) -> Option<Image> {
+        let entry_for_host = |entry: &IndexEntry| {
+            let config = self.config_blob(&entry.config)?;
+            let (arch, _) = host_platform();
+            if config["architecture"].as_str().is_some_and(|image_arch| image_arch != arch)
+                || config["os"].as_str().is_some_and(|os| os != "linux")
+            {
+                return None;
+            }
+            self.image_of(reference, entry)
+        };
+        let index = self.load_index();
+        index.images.get(&reference.canonical()).and_then(entry_for_host).or_else(|| {
+            let digest = reference.digest.as_deref()?;
+            index.images.iter().find_map(|(key, entry)| {
+                if entry.manifest != digest && entry.top != digest {
+                    return None;
+                }
+                let candidate = Reference::parse(key).ok()?;
+                (candidate.registry == reference.registry && candidate.repository == reference.repository)
+                    .then(|| entry_for_host(entry))
+                    .flatten()
+            })
+        })
+    }
+
     /// Pull `image` unless it is here (`always`: check the registry for a
     /// newer version of the tag, cheaply with a HEAD).
     #[cfg(test)]
@@ -490,7 +535,7 @@ impl ImageStore {
         };
         if let Some(entry) = &existing {
             if let Some(found) = self.image_of(&reference, entry).filter(|_| platform_matches(entry)) {
-                if !always || reference.digest.is_some() || entry.loaded {
+                if !always || (!opts.check_registry && (reference.digest.is_some() || entry.loaded)) {
                     if opts.pinned && !entry.pinned {
                         let _ = self.update_index(|i| {
                             if let Some(e) = i.images.get_mut(&key) {
@@ -728,18 +773,20 @@ impl ImageStore {
     pub fn gc(&self, in_use: &HashSet<String>) -> Result<()> {
         let mut removed = Vec::new();
         if disk_usage(&self.root).is_some_and(|u| u > 0.85) {
+            let volume_images = self.volume_image_configs()?;
             let index = self.load_index();
             let mut candidates: Vec<(&String, &IndexEntry)> = index
                 .images
                 .iter()
-                .filter(|(_, e)| !in_use.contains(&e.manifest) && !e.pinned)
+                .filter(|(_, e)| !in_use.contains(&e.manifest) && !volume_images.contains(&e.config) && !e.pinned)
                 .collect();
             candidates.sort_by_key(|(_, e)| e.last_used);
-            for (key, _) in candidates {
+            for (key, candidate) in candidates {
+                let deleted = self.update_gc_candidate(key, candidate, in_use)?;
+                if !deleted {
+                    continue;
+                }
                 removed.push(key.clone());
-                self.update_index(|i| {
-                    i.images.remove(key);
-                })?;
                 self.sweep()?;
                 if disk_usage(&self.root).is_none_or(|u| u < 0.80) {
                     break;
@@ -753,8 +800,30 @@ impl ImageStore {
         Ok(())
     }
 
+    fn update_gc_candidate(&self, key: &str, candidate: &IndexEntry, in_use: &HashSet<String>) -> Result<bool> {
+        let _guard = self.index.lock().unwrap();
+        if self.busy.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Ok(false);
+        }
+        let mut index = self.load_index();
+        let Some(entry) = index.images.get(key) else { return Ok(false) };
+        if entry.manifest != candidate.manifest || entry.last_used != candidate.last_used
+            || entry.pinned || in_use.contains(&entry.manifest) || self.volume_image_configs()?.contains(&entry.config)
+        {
+            return Ok(false);
+        }
+        index.images.remove(key);
+        self.write_index(&index)?;
+        Ok(true)
+    }
+
     /// Remove layers and blobs that no indexed image refers to.
     pub fn sweep(&self) -> Result<()> {
+        self.sweep_at(chrono::Utc::now().timestamp())
+    }
+
+    pub(super) fn sweep_at(&self, now: i64) -> Result<()> {
+        let _guard = self.index.lock().unwrap();
         if self.busy.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return Ok(());
         }
@@ -762,17 +831,21 @@ impl ImageStore {
         // minutes may belong to work another process has not indexed yet.
         let recent = |p: &Path| {
             use std::os::unix::fs::MetadataExt;
-            std::fs::symlink_metadata(p).is_ok_and(|m| chrono::Utc::now().timestamp() - m.ctime() < 600)
+            std::fs::symlink_metadata(p).is_ok_and(|m| now - m.ctime() < 600)
         };
         let index = self.load_index();
         let mut layers = HashSet::new();
         let mut blobs = HashSet::new();
-        for e in index.images.values() {
+        let volume_images = super::image_volume::pins(&self.volume_dir())?;
+        for e in index.images.values().chain(&volume_images) {
             for l in &e.layers {
                 layers.insert(self.layer_dir(l));
             }
             blobs.insert(self.blob_path(&e.manifest));
             blobs.insert(self.blob_path(&e.config));
+            if !e.top.is_empty() {
+                blobs.insert(self.blob_path(&e.top));
+            }
         }
         for entry in std::fs::read_dir(self.root.join("l"))?.flatten() {
             let path = entry.path();

@@ -53,6 +53,7 @@ pub(crate) struct User {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum MountKind {
     Bind,
+    Image,
     Tmpfs,
 }
 
@@ -578,6 +579,10 @@ fn mounts(p: &BundleParams) -> Vec<Value> {
                 }
                 json!({"destination": target, "type": "bind", "source": m.source, "options": options})
             }
+            MountKind::Image => {
+                json!({"destination": target, "type": "bind", "source": m.source,
+                    "options": ["bind", "private", "ro", "nodev", "nosuid", "noexec"]})
+            }
             MountKind::Tmpfs => {
                 let mut options = vec!["nosuid", "nodev", "mode=1777"];
                 if m.read_only {
@@ -833,6 +838,22 @@ mod tests {
         // mountPropagation: HostToContainer is a slave mount.
         let ate = mounts.iter().find(|m| m["destination"] == "/var/lib/ate").unwrap();
         assert_eq!(ate["options"], json!(["rbind", "rslave"]));
+    }
+
+    #[test]
+    fn image_volume_oci_mount_enforces_its_own_flags() {
+        let image = ImageConfig { cmd: Some(vec!["sh".into()]), ..Default::default() };
+        let spec = ContainerSpec::default();
+        let mut p = params(&spec, &image);
+        p.mounts.push(ResolvedMount {
+            source: "/host/images/assets".into(),
+            target: "/assets".into(),
+            kind: MountKind::Image,
+            read_only: false,
+            propagation: crate::kube::agent::runtime::Propagation::Bidirectional,
+        });
+        let mounts = mounts(&p);
+        assert_eq!(mounts.last().unwrap()["options"], json!(["bind", "private", "ro", "nodev", "nosuid", "noexec"]));
     }
 
     #[test]

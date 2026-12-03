@@ -10,6 +10,7 @@
 //!   `podcert.rs`) are files written under the agent's directory and
 //!   bind-mounted read-only.
 //! - `hostPath` and static local persistent volumes are bind mounts.
+//! - `image` mounts a read-only image filesystem prepared by the runtime.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use serde_json::Value;
 
-use super::Agent;
+use super::{Agent, ImagePullPolicy, pull_secrets};
 use super::runtime::{BlockDeviceSpec, LABEL_POD_UID, MountSpec, PodRuntime};
 use crate::kube::controllers::local_volume::{self, Backing};
 use crate::kube::controllers::{csi, scheduler, util};
@@ -28,6 +29,7 @@ use crate::kube::quantity;
 pub(crate) enum Prepared {
     /// Files on the node, bind-mounted.
     Dir(PathBuf),
+    Image(PathBuf),
     /// A runtime volume; `fresh` when just created (needs `chmod 0777`).
     /// `read_only` is the inline CSI source flag kept for a legacy scratch
     /// volume. The container mount honors it; the sandbox mount stays
@@ -133,6 +135,13 @@ pub(crate) fn mounted_volume_names(pod: &Value) -> BTreeSet<String> {
         }
     }
     names
+}
+
+pub(super) fn image_volumes(pod: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    pod.pointer("/spec/volumes").and_then(Value::as_array).into_iter().flatten().filter_map(|volume| {
+        let source = volume.get("image").filter(|source| !source.is_null())?;
+        Some((s(volume, "/name"), source))
+    })
 }
 
 fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
@@ -299,6 +308,35 @@ fn project(dir: &Path, data: &BTreeMap<String, Vec<u8>>, items: Option<&Value>, 
 }
 
 impl<R: PodRuntime> Agent<R> {
+    pub(super) async fn prepare_image_volumes(&self, pod: &Value, names: &[String]) -> Result<HashMap<String, Prepared>, String> {
+        let uid = s(pod, "/metadata/uid");
+        let mut secrets = None;
+        let mut prepared = HashMap::new();
+        for (name, source) in image_volumes(pod).filter(|(name, _)| names.iter().any(|n| n == name)) {
+            let image = s(source, "/reference");
+            let policy = match s(source, "/pullPolicy") {
+                "Always" => ImagePullPolicy::Always,
+                "Never" => ImagePullPolicy::Never,
+                "IfNotPresent" => ImagePullPolicy::IfNotPresent,
+                "" if crate::kube::defaults::image_volume_pull_policy(image) == "Always" => ImagePullPolicy::Always,
+                "" => ImagePullPolicy::IfNotPresent,
+                other => return Err(format!("image volume {name:?} has an invalid pull policy {other:?}")),
+            };
+            let auth = if policy == ImagePullPolicy::Never {
+                None
+            } else {
+                if secrets.is_none() {
+                    secrets = Some(self.read_pod_pull_secrets(pod).await);
+                }
+                pull_secrets::credentials_for(image, secrets.as_deref().unwrap_or_default())
+            };
+            let path = self.runtime().prepare_image_volume(uid, name, image, policy, auth).await
+                .map_err(|error| format!("image volume {name:?}: {error:#}"))?;
+            prepared.insert(name.to_owned(), Prepared::Image(path));
+        }
+        Ok(prepared)
+    }
+
     async fn lookup(&self, resource: &str, ns: &str, name: &str) -> Result<Option<Value>, String> {
         let link = self.link().ok_or("not connected to the API server")?;
         link.get(resource, ns, name).await.map_err(|e| format!("{e:#}"))
@@ -511,6 +549,10 @@ impl<R: PodRuntime> Agent<R> {
         let mut out = HashMap::new();
         for volume in defined {
             let name = s(volume, "/name").to_string();
+            // Registry I/O runs separately so Pod deletion can cancel setup.
+            if volume.get("image").is_some_and(|source| !source.is_null()) {
+                continue;
+            }
             // The kubelet does not publish a volume no container mounts, so an
             // unused inline volume cannot block the Pod on the driver.
             if volume.get("csi").is_some_and(|source| !source.is_null()) && !mounted.contains(&name) {

@@ -21,6 +21,7 @@
 
 mod apparmor;
 pub(crate) mod image;
+mod image_volume;
 pub(crate) mod logs;
 pub(crate) mod net;
 pub(crate) mod shim;
@@ -746,6 +747,14 @@ impl CrunPods {
                     std::fs::metadata(path).with_context(|| format!("device plugin bind source {path}"))?;
                     (path.clone(), spec::MountKind::Bind)
                 }
+                MountSource::Image { path, subpath } => {
+                    anyhow::ensure!(sys::image_volume_ready(path)?, "image volume mount is unavailable at {}", path.display());
+                    let source = match subpath {
+                        Some(_) => subpath::target(bundle, index),
+                        None => path.clone(),
+                    };
+                    (source.to_string_lossy().into_owned(), spec::MountKind::Image)
+                }
                 MountSource::Volume { name, subpath } => {
                     let mut dir = self.volume_dir(name);
                     if let Some(sub) = subpath.as_deref().filter(|s| !s.is_empty()) {
@@ -1026,6 +1035,20 @@ impl PodRuntime for CrunPods {
         let pods = self.clone();
         tokio::spawn(async move { pods.gc().await });
         result.map(|_| ())
+    }
+
+    async fn prepare_image_volume(&self, uid: &str, name: &str, image: &str, policy: super::ImagePullPolicy, auth: Option<(String, String)>) -> Result<PathBuf> {
+        image_volume::prepare(&self.inner.images, uid, name, image, policy, auth).await
+    }
+
+    fn remove_pod_image_volumes(&self, uid: &str) -> Result<()> {
+        image_volume::remove_pod(&self.inner.images.volume_dir(), uid)
+    }
+
+    fn prune_pod_files(&self, keep: impl Fn(&str) -> bool) {
+        if let Err(error) = image_volume::prune_pods(&self.inner.images.volume_dir(), keep) {
+            eprintln!("node-agent: scanning orphaned image volumes: {error:#}");
+        }
     }
 
     async fn ensure_volume(&self, name: &str, labels: HashMap<String, String>) -> Result<bool> {

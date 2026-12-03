@@ -345,7 +345,7 @@ async fn dispatch(engine: &Arc<Engine>, method: Method, s: &[&str], req: Request
         // Images
         (Method::GET, ["images", "json"]) => Ok(json_resp(200, &list_images(engine, &q))),
         (Method::POST, ["images", "create"]) => pull(engine, &q, &req),
-        (Method::POST, ["images", "prune"]) => Ok(json_resp(200, &prune_images(engine, &q))),
+        (Method::POST, ["images", "prune"]) => Ok(json_resp(200, &prune_images(engine, &q)?)),
         (Method::POST, ["images", "load"]) => load_images(engine, &q, req).await,
         (Method::GET, ["images", "search"]) => Ok(json_resp(200, &json!([]))),
         (Method::GET, ["images", "get"]) => {
@@ -1362,6 +1362,7 @@ fn tag_image(engine: &Engine, source: &str, repo: String, tag: Option<String>) -
 fn remove_image(engine: &Engine, name: &str, force: bool) -> ApiResult<Value> {
     let info = images::resolve(&engine.images, name).ok_or_else(|| ApiError::not_found(format!("No such image: {name}")))?;
     let users: Vec<String> = engine.list().iter().map(|c| c.record()).filter(|r| r.image_id == info.id).map(|r| r.id[..12].to_string()).collect();
+    let volume_held = engine.images.volume_image_configs()?.contains(&info.entry.config);
     let by_name = images::key_for(name).filter(|k| info.keys.contains(k));
     let mut out = Vec::new();
     let remove_keys: Vec<String> = match &by_name {
@@ -1380,6 +1381,9 @@ fn remove_image(engine: &Engine, name: &str, force: bool) -> ApiResult<Value> {
                     &info.id.trim_start_matches("sha256:")[..12]
                 )));
             }
+            if volume_held && !force {
+                return Err(ApiError::conflict(format!("conflict: image {name:?} is in use by a Kubernetes image volume")));
+            }
             info.keys.clone()
         }
     };
@@ -1392,10 +1396,10 @@ fn remove_image(engine: &Engine, name: &str, force: bool) -> ApiResult<Value> {
     }
     let remaining = images::by_id(&engine.images, &info.id);
     if remaining.is_none() {
-        if users.is_empty() {
+        if users.is_empty() && !volume_held {
             out.push(json!({"Deleted": info.id}));
             engine.emit("image", "delete", &info.id, BTreeMap::new());
-        } else {
+        } else if !users.is_empty() {
             // Containers still need the layers: keep it untagged.
             let mut e = info.entry.clone();
             e.pinned = true;
@@ -1409,14 +1413,15 @@ fn remove_image(engine: &Engine, name: &str, force: bool) -> ApiResult<Value> {
     Ok(Value::Array(out))
 }
 
-fn prune_images(engine: &Engine, q: &HashMap<String, String>) -> Value {
+fn prune_images(engine: &Engine, q: &HashMap<String, String>) -> ApiResult<Value> {
     let f = Filters::parse(q.get("filters").map(String::as_str));
     let all = f.bool("dangling") == Some(false);
     let users: Vec<String> = engine.list().iter().map(|c| c.record().image_id).collect();
+    let volume_images = engine.images.volume_image_configs()?;
     let mut deleted = Vec::new();
     let mut space = 0u64;
     for info in images::all(&engine.images) {
-        if users.contains(&info.id) || (!all && !info.tags().is_empty()) {
+        if users.contains(&info.id) || volume_images.contains(&info.entry.config) || (!all && !info.tags().is_empty()) {
             continue;
         }
         let config = engine.images.config_blob(&info.entry.config).unwrap_or(Value::Null);
@@ -1435,7 +1440,7 @@ fn prune_images(engine: &Engine, q: &HashMap<String, String>) -> Value {
     if !deleted.is_empty() {
         let _ = engine.images.sweep();
     }
-    json!({"ImagesDeleted": deleted, "SpaceReclaimed": space})
+    Ok(json!({"ImagesDeleted": deleted, "SpaceReclaimed": space}))
 }
 
 /// `docker save`: a docker-archive tar (manifest.json, configs, one

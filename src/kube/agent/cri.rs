@@ -485,6 +485,7 @@ impl CriPods {
             MountSource::HostPath {
                 subpath: Some(_), ..
             } => bail!(runtime::DAEMON_HOST_SUBPATH_LIMIT),
+            MountSource::Image { .. } => bail!("image volumes require the crun runtime"),
             MountSource::Volume { name, subpath } => {
                 let path = self.volume_dir(name)?;
                 let root = volumes::open_root(&path)?;

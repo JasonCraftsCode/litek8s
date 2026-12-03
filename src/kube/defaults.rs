@@ -35,6 +35,24 @@ pub(crate) fn default_scheduler(spec: &mut Map<String, Value>) {
     }
 }
 
+pub(crate) fn image_volume_pull_policy(reference: &str) -> &'static str {
+    match super::agent::crun::image::Reference::parse(reference) {
+        Ok(reference) if reference.tag.as_deref() == Some("latest") => "Always",
+        _ => "IfNotPresent",
+    }
+}
+
+fn image_volume_defaults(spec: &mut Map<String, Value>) {
+    for volume in spec.get_mut("volumes").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(source) = volume.get_mut("image").and_then(Value::as_object_mut)
+            && source.get("pullPolicy").is_none_or(|policy| policy.is_null() || policy == "")
+        {
+            let reference = source.get("reference").and_then(Value::as_str).unwrap_or_default();
+            source.insert("pullPolicy".into(), json!(image_volume_pull_policy(reference)));
+        }
+    }
+}
+
 /// Snapshot the Pod's labels in affinity selectors at creation, as in v1.33.
 pub(super) fn pod_affinity_selectors(pod: &mut Value) {
     let Some(labels) = pod.pointer("/metadata/labels").and_then(Value::as_object).cloned() else { return };
@@ -338,6 +356,7 @@ pub fn pod_on_create(pod: &mut Value, service_account: Option<&Value>, suffix: &
         }
     }
 
+    image_volume_defaults(spec);
     let automount = spec
         .get("automountServiceAccountToken")
         .and_then(Value::as_bool)
@@ -420,6 +439,7 @@ pub fn job_pod_template(obj: &mut Value, ptr: &str) {
     default_scheduler(spec);
     set_default(spec, "terminationGracePeriodSeconds", json!(30));
     set_default(spec, "securityContext", json!({}));
+    image_volume_defaults(spec);
     for field in ["initContainers", "containers"] {
         if let Some(containers) = spec.get_mut(field).and_then(Value::as_array_mut) {
             for c in containers {
@@ -764,6 +784,31 @@ pub fn event_to_core(v1: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_volume_defaults_follow_the_reference_without_overriding_policy() {
+        let digest = format!("registry.local:5000/repo/image@sha256:{}", "a".repeat(64));
+        let spec = json!({"automountServiceAccountToken": false, "volumes": [
+            {"name": "implicit", "image": {"reference": "registry.local:5000/repo/image"}},
+            {"name": "latest", "image": {"reference": "app:latest", "pullPolicy": ""}},
+            {"name": "tagged", "image": {"reference": "app:v1"}},
+            {"name": "digest", "image": {"reference": digest}},
+            {"name": "explicit", "image": {"reference": "app:latest", "pullPolicy": "Never"}},
+            {"name": "scratch", "emptyDir": {}},
+        ]});
+        let mut pod = json!({"spec": spec.clone()});
+        pod_on_create(&mut pod, None, "abcde", (300, 300));
+        let mut workload = json!({"spec": {"template": {"spec": spec}}});
+        pod_template(&mut workload, "/spec/template");
+        let policies = |volumes: &Value| volumes.as_array().unwrap().iter()
+            .map(|volume| volume.pointer("/image/pullPolicy").cloned())
+            .collect::<Vec<_>>();
+        let expected = [Some(json!("Always")), Some(json!("Always")), Some(json!("IfNotPresent")),
+            Some(json!("IfNotPresent")), Some(json!("Never")), None];
+        for volumes in [&pod["spec"]["volumes"], &workload["spec"]["template"]["spec"]["volumes"]] {
+            assert_eq!(policies(volumes), expected);
+        }
+    }
 
     #[test]
     fn pods_get_their_service_accounts_pull_secrets_unless_they_have_some() {

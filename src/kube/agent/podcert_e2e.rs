@@ -15,10 +15,11 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::runtime::*;
-use super::{Agent, AgentConfig};
+use super::{Agent, AgentConfig, ImagePullPolicy};
 use crate::kube::{ApiState, certificates, x509};
 
 type ScriptedInspections = HashMap<String, VecDeque<Result<Option<ContainerInfo>>>>;
+type ImageVolumeRequest = (String, String, String, ImagePullPolicy, Option<(String, String)>);
 
 /// Containers "run" forever; their specs are kept for the test to look at.
 #[derive(Default)]
@@ -27,6 +28,9 @@ pub(super) struct FakeRuntime {
     pub(super) prepared_volume_roots: Mutex<Vec<(String, String)>>,
     pub(super) containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
+    pub(super) image_volume_gate: Option<Arc<tokio::sync::Semaphore>>,
+    pub(super) image_volume_requests: Mutex<Vec<ImageVolumeRequest>>,
+    pub(super) removed_image_volumes: Mutex<Vec<String>>,
     pub(super) service_rules: Mutex<FakeIptables>,
     pub(super) peer_rules: Mutex<FakeIptables>,
     pod_cidr: Option<String>,
@@ -161,6 +165,20 @@ impl PodRuntime for FakeRuntime {
     }
     async fn pull_image(&self, _: &str, always: bool, _: Option<(String, String)>) -> Result<()> {
         self.image_pulls.lock().unwrap().push(always);
+        Ok(())
+    }
+    async fn prepare_image_volume(
+        &self, uid: &str, name: &str, image: &str, policy: ImagePullPolicy, auth: Option<(String, String)>,
+    ) -> Result<std::path::PathBuf> {
+        let gate = self.image_volume_gate.as_ref().ok_or_else(|| anyhow::anyhow!("image volumes require the crun runtime"))?;
+        self.image_volume_requests.lock().unwrap().push((uid.into(), name.into(), image.into(), policy, auth));
+        gate.acquire().await?.forget();
+        Ok(std::path::PathBuf::from("/test-image-volumes").join(uid).join(name))
+    }
+    fn remove_pod_image_volumes(&self, uid: &str) -> Result<()> {
+        if self.image_volume_gate.is_some() {
+            self.removed_image_volumes.lock().unwrap().push(uid.into());
+        }
         Ok(())
     }
     async fn ensure_volume(&self, name: &str, _: HashMap<String, String>) -> Result<bool> {

@@ -344,6 +344,17 @@ pub(crate) struct Link {
     host_source_ack: std::sync::atomic::AtomicBool,
 }
 
+struct PendingLookup<'a> {
+    link: &'a Link,
+    id: u64,
+}
+
+impl Drop for PendingLookup<'_> {
+    fn drop(&mut self) {
+        self.link.pending.lock().unwrap().remove(&self.id);
+    }
+}
+
 impl Link {
     fn new(tx: mpsc::Sender<Frame>) -> Self {
         Self {
@@ -359,16 +370,14 @@ impl Link {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
+        let _pending = PendingLookup { link: self, id };
         let msg = Message::Get { id, resource: resource.into(), namespace: namespace.into(), name: name.into() };
         if self.tx.send(Frame::Control(msg)).await.is_err() {
             bail!("disconnected from the API server");
         }
         match tokio::time::timeout(Duration::from_secs(15), rx).await {
             Ok(Ok(obj)) => Ok(obj),
-            _ => {
-                self.pending.lock().unwrap().remove(&id);
-                bail!("lookup of {resource} {namespace}/{name} timed out")
-            }
+            _ => bail!("lookup of {resource} {namespace}/{name} timed out"),
         }
     }
 
@@ -466,8 +475,8 @@ impl<R: PodRuntime> Drop for SessionGuard<'_, R> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum ImagePullPolicy {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImagePullPolicy {
     Always,
     IfNotPresent,
     Never,
