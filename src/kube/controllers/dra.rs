@@ -501,13 +501,26 @@ pub(crate) fn validate_expressions(kind: &str, obj: &Value, old: Option<&Value>)
     errs
 }
 
-/// A newly written allocation may not exceed the per-claim result cap.
-/// An allocation already stored with that status is left alone.
-pub(crate) fn validate_new_allocation(obj: &Value, old: &Value) -> Result<(), String> {
-    let new_alloc = obj.pointer("/status/allocation");
-    let old_alloc = old.pointer("/status/allocation");
-    if new_alloc.is_none() || new_alloc == old_alloc {
+/// Keep the allocation identity fixed for prepared consumers. A claim can
+/// deallocate after its last reservation is removed.
+pub(crate) fn validate_claim_status(obj: &Value, old: &Value) -> Result<(), String> {
+    if obj.get("status").is_some_and(|status| !status.is_object() && !status.is_null()) {
+        return Err("status must be an object".into());
+    }
+    let new_alloc = allocation(obj);
+    let old_alloc = allocation(old);
+    if new_alloc.is_none() {
+        if !list(obj, "/status/reservedFor").is_empty() {
+            return Err("status.reservedFor: Forbidden: requires an allocation".into());
+        }
         return Ok(());
+    }
+    if old_alloc.is_some() {
+        return if new_alloc == old_alloc {
+            Ok(())
+        } else {
+            Err("status.allocation: field is immutable".into())
+        };
     }
     let count = list(obj, "/status/allocation/devices/results").len();
     if count > MAX_CLAIM_RESULTS {
@@ -1732,7 +1745,20 @@ mod tests {
         let error = api.update_status(GROUP, CLAIMS, claim.clone()).unwrap_err();
         assert!(error.to_string().contains("at most 32"), "{error}");
         claim["status"]["allocation"] = json!({"devices": {"results": results(32)}});
-        api.update_status(GROUP, CLAIMS, claim).unwrap();
+        let allocated = api.update_status(GROUP, CLAIMS, claim).unwrap();
+        let mut changed = allocated.clone();
+        changed["status"]["allocation"]["devices"]["results"][0]["device"] = json!("replacement");
+        let error = api.update_status(GROUP, CLAIMS, changed).unwrap_err();
+        assert!(error.to_string().contains("field is immutable"), "{error}");
+
+        let mut reserved = allocated;
+        reserved["status"]["reservedFor"] = json!([{"resource": "pods", "name": "holder", "uid": "holder-uid"}]);
+        let mut released = api.update_status(GROUP, CLAIMS, reserved).unwrap();
+        released["status"]["allocation"] = Value::Null;
+        let error = api.update_status(GROUP, CLAIMS, released.clone()).unwrap_err();
+        assert!(error.to_string().contains("requires an allocation"), "{error}");
+        released["status"]["reservedFor"] = json!([]);
+        api.update_status(GROUP, CLAIMS, released).unwrap();
 
         api.store()
             .create(

@@ -186,6 +186,14 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
         return Ok(obj);
     }
     for (plural, mutating) in [("mutatingwebhookconfigurations", true), ("validatingwebhookconfigurations", false)] {
+        if !mutating
+            && super::server::is_dra_claim_status(a.rt, a.sub)
+            && let Some(old) = a.old
+        {
+            obj["spec"] = old["spec"].clone();
+            super::controllers::dra::validate_claim_status(&obj, old)
+                .map_err(|error| ApiError::invalid(a.rt, a.name, error))?;
+        }
         let (mut configs, _) = api.store().list("admissionregistration.k8s.io", plural, None);
         if configs.is_empty() {
             continue;

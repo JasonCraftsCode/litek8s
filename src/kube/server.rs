@@ -1237,7 +1237,7 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, "BadRequest", message)
     }
 
-    fn invalid(rt: &ResourceType, name: &str, message: impl Into<String>) -> Self {
+    pub(super) fn invalid(rt: &ResourceType, name: &str, message: impl Into<String>) -> Self {
         let mut e = Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Invalid",
@@ -2090,6 +2090,12 @@ fn is_pods(rt: &ResourceType) -> bool {
     rt.group.is_empty() && rt.plural == "pods"
 }
 
+pub(super) fn is_dra_claim_status(rt: &ResourceType, sub: Option<&str>) -> bool {
+    sub == Some("status")
+        && rt.group == super::controllers::dra::GROUP
+        && rt.plural == super::controllers::dra::CLAIMS
+}
+
 fn versioned_builtin(rt: &ResourceType) -> bool {
     super::certificates::versioned(rt) || super::controllers::hpa::api::versioned(rt)
 }
@@ -2654,6 +2660,11 @@ impl ApiState {
             .filter(|s| !s.is_empty())
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
+        let expected = if is_dra_claim_status(rt, sub) {
+            expected.or_else(|| resource_version(&old))
+        } else {
+            expected
+        };
         let incoming = obj.pointer("/metadata/managedFields").cloned();
         let new = self.prepare_update(rt, &old, obj, sub, name)?;
         let attrs = admission::Attributes {
@@ -3417,11 +3428,8 @@ impl ApiState {
                 super::controllers::hpa::api::preserve_subresource_annotations(old, &mut result, true);
             }
             self.enforce_crd_schema(rt, &mut result, Some(old))?;
-            if rt.group == super::controllers::dra::GROUP && rt.plural == super::controllers::dra::CLAIMS {
-                if result.get("status").is_some_and(|status| !status.is_object() && !status.is_null()) {
-                    return Err(ApiError::invalid(rt, url_name, "status must be an object"));
-                }
-                super::controllers::dra::validate_new_allocation(&result, old)
+            if is_dra_claim_status(rt, sub) {
+                super::controllers::dra::validate_claim_status(&result, old)
                     .map_err(|error| ApiError::invalid(rt, url_name, error))?;
             }
             if rt.group == super::certificates::GROUP && rt.kind == "PodCertificateRequest" {
@@ -5075,6 +5083,11 @@ impl ApiState {
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, &name))?;
         let old = if super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
         let expected = resource_version(&obj);
+        let expected = if is_dra_claim_status(&rt, sub) {
+            expected.or_else(|| resource_version(&old))
+        } else {
+            expected
+        };
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
         let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
