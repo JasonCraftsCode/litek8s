@@ -126,6 +126,25 @@ atomically and is readable only by the owner. Refresh any copies or merged
 contexts used on other machines before expiry. Already-issued legacy
 credentials continue to follow their original lifetimes and trust.
 
+## Scoped worker enrollment
+
+After all API frontends have been upgraded, issue an enrollment token for
+a named worker from a server with access to the local identity files.
+
+```bash
+sudo litek8s server worker-enrollment --data-dir /var/lib/litek8s/apiserver \
+  --node worker-a --expires-in 15m --output /etc/litek8s/worker-a.token
+```
+
+Provide the file's contents as the worker's join token. Set
+`--node-name worker-a` when starting or installing the agent. The token pins
+the cluster CA and authorizes enrollment for that name during its lifetime.
+After a successful enrollment, the worker uses its own password on verified
+TLS connections. Keep its node directory private and persistent. Deleting
+the Node or its password record invalidates the enrolled identity and
+closes existing sessions. To enroll a replacement, let the previous
+enrollment token expire and provision a fresh token and node directory.
+
 ## Structured JWT authentication
 
 Use `--authentication-config FILE` for a Kubernetes
@@ -135,8 +154,9 @@ certificate authorities, and CEL claim and identity rules. A valid change
 takes effect after the next reload. Invalid changes keep the last valid
 configuration active and surface a warning. Select the file or the legacy
 `--oidc-*` flags. Direct username and group claim mappings require an explicit
-prefix, which can be empty for the chosen issuer. With CEL identity mappings,
-tokens containing an email claim require `email_verified: true`.
+prefix, which can be empty for the chosen issuer. Identity mappings that
+can read an email claim require `email_verified: true` when the claim is
+present.
 
 ## Upgrading a cluster made with an earlier litek8s
 

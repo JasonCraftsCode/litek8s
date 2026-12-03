@@ -119,6 +119,7 @@ pub(super) struct JwtAuthenticator {
     extra: Vec<(String, Program)>,
     validate_claims: Validation,
     validate_user: Vec<Program>,
+    maps_email: bool,
 }
 
 pub(super) struct Active {
@@ -243,12 +244,44 @@ fn compile(expression: &str, variable: &str, types: &[Ty]) -> Result<Program> {
     Ok(program)
 }
 
+fn may_read_email(expr: &cel::Expr) -> bool {
+    use cel::Kind;
+    let is_claims = |expr: &cel::Expr| matches!(&expr.kind, Kind::Ident(name) if name == "claims");
+    // A bare map can flow through calls, comprehensions or aliases. Treat it
+    // and dynamic keys as potential email accesses.
+    match &expr.kind {
+        Kind::Ident(name) => name == "claims",
+        Kind::Lit(_) => false,
+        Kind::Select { operand, field, .. } if is_claims(operand) => field == "email",
+        Kind::Select { operand, .. } => may_read_email(operand),
+        Kind::Index { operand, index, .. } if is_claims(operand) => {
+            !matches!(&index.kind, Kind::Lit(Val::Str(key)) if key != "email")
+        }
+        Kind::Index { operand, index, .. } => may_read_email(operand) || may_read_email(index),
+        Kind::Call { target, args, .. } => target.as_deref().is_some_and(may_read_email) || args.iter().any(may_read_email),
+        Kind::List(values) => values.iter().any(may_read_email),
+        Kind::Map(entries) => entries.iter().any(|(key, value)| may_read_email(key) || may_read_email(value)),
+        Kind::Unary(_, value) => may_read_email(value),
+        Kind::Binary(_, left, right) => may_read_email(left) || may_read_email(right),
+        Kind::Cond(test, yes, no) => [test, yes, no].into_iter().any(|expr| may_read_email(expr)),
+        Kind::Comp(comp) => may_read_email(&comp.range) || comp.args.iter().any(may_read_email),
+        Kind::Bind { init, result, .. } => may_read_email(init) || may_read_email(result),
+    }
+}
+
 impl ValueMapping {
     fn compile(mapping: Mapping, types: &[Ty]) -> Result<Self> {
         match (mapping.claim, mapping.expression, mapping.prefix) {
             (Some(key), None, prefix) if !key.is_empty() => Ok(Self::Claim { key, prefix: prefix.unwrap_or_default() }),
             (None, Some(expression), None) => Ok(Self::Expression(compile(&expression, "claims", types)?)),
             _ => anyhow::bail!("an identity mapping needs exactly one claim or CEL expression"),
+        }
+    }
+
+    fn may_read_email(&self) -> bool {
+        match self {
+            Self::Claim { key, .. } => key == "email",
+            Self::Expression(program) => may_read_email(&program.root),
         }
     }
 
@@ -304,7 +337,7 @@ impl JwtAuthenticator {
             "JWT UID mappings do not support prefixes");
         let many = [Ty::Str, Ty::List(Box::new(Ty::Str)), Ty::List(Box::new(Ty::Dyn))];
         let mut keys = HashSet::new();
-        let extra = mappings.extra.into_iter().map(|extra| {
+        let extra: Vec<(String, Program)> = mappings.extra.into_iter().map(|extra| {
             let key = extra.key;
             ensure!(key.split_once('/').is_some_and(|(prefix, suffix)| !prefix.is_empty() && !suffix.is_empty()
                 && prefix != "kubernetes.io" && prefix != "k8s.io" && !prefix.ends_with(".kubernetes.io") && !prefix.ends_with(".k8s.io"))
@@ -314,11 +347,13 @@ impl JwtAuthenticator {
         let mut config = OidcConfig::new(&issuer.url, &issuer.audiences[0]);
         config.signing_algs = super::token_auth::SUPPORTED_ALGS.iter().map(|a| (*a).to_owned()).collect();
         let oidc = Oidc::structured(config, issuer.audiences, issuer.certificate_authority, issuer.discovery_url)?;
+        let username = ValueMapping::compile(mappings.username, &[Ty::Str])?;
+        let groups = mappings.groups.map(|mapping| ValueMapping::compile(mapping, &many)).transpose()?;
+        let uid = mappings.uid.map(|mapping| ValueMapping::compile(mapping, &[Ty::Str])).transpose()?;
+        let maps_email = [&username].into_iter().chain(groups.as_ref()).chain(uid.as_ref()).any(ValueMapping::may_read_email)
+            || extra.iter().any(|(_, program)| may_read_email(&program.root));
         Ok(Self {
-            oidc,
-            username: ValueMapping::compile(mappings.username, &[Ty::Str])?,
-            groups: mappings.groups.map(|mapping| ValueMapping::compile(mapping, &many)).transpose()?,
-            uid: mappings.uid.map(|mapping| ValueMapping::compile(mapping, &[Ty::Str])).transpose()?,
+            oidc, username, groups, uid, maps_email,
             extra,
             validate_claims: (required, claim_rules),
             validate_user: user_rules,
@@ -348,14 +383,9 @@ impl JwtAuthenticator {
                 return Err("JWT claim validation failed".into());
             }
         }
-        let maps_email = matches!(&self.username, ValueMapping::Claim { key, .. } if key == "email")
-            || (claims.get("email").is_some_and(|email| !email.is_null()) && (
-                matches!(&self.username, ValueMapping::Expression(_))
-                || matches!(&self.groups, Some(ValueMapping::Expression(_)))
-                || matches!(&self.uid, Some(ValueMapping::Expression(_)))
-                || !self.extra.is_empty()
-            ));
-        if maps_email && claims.get("email_verified") != Some(&Value::Bool(true)) {
+        if self.maps_email && claims.get("email").is_some_and(|email| !email.is_null())
+            && claims.get("email_verified") != Some(&Value::Bool(true))
+        {
             return Err("JWT email is not verified".into());
         }
         let mut resolve = |mapping: &ValueMapping| mapping.resolve(claims, &mut env, &mut budget);
@@ -423,13 +453,13 @@ jwt:
     audiences: [cli, extension]
     audienceMatchPolicy: MatchAny
   claimMappings:
-    username: {claim: sub, prefix: 'external:'}
+    username: {expression: '"external:" + claims.sub'}
     groups: {claim: groups, prefix: ''}
   userValidationRules:
   - expression: "user.uid == '' && size(user.extra) == 0"
 "#).unwrap();
         let issuer = active.issuer("https://issuer.example").unwrap();
-        let claims = json!({"sub": "alice", "groups": ["operators"], "aud": ["cli", "other"]});
+        let claims = json!({"sub": "alice", "groups": ["operators"], "aud": ["cli", "other"], "email": "ignored@example.test"});
         let user = issuer.map_identity(&claims).unwrap();
         assert_eq!(user.username, "external:alice");
         assert_eq!(issuer.oidc.matched_audiences(&claims, Some(&["other", "cli"])), ["cli"]);

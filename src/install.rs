@@ -684,18 +684,22 @@ async fn wait_server(svc: &ServiceArgs, timeout: Duration) -> Result<()> {
     loop {
         let remaining = timeout.saturating_sub(started.elapsed());
         let probe = async {
-            if let Some(path) = &svc.kubeconfig {
-                let contents = std::fs::read(path).with_context(|| format!("read readiness credentials at {}", path.display()))?;
-                let config: serde_yaml::Value = serde_yaml::from_slice(&contents)?;
-                let context = config["current-context"].as_str().context("the readiness kubeconfig has no context")?;
-                let endpoint = crate::ui::kube_endpoint_for(&config, context, path.parent().unwrap_or(Path::new(".")))?;
-                let response = endpoint.send(hyper::Method::GET, "/readyz", None, Vec::new()).await?;
-                return Ok::<_, anyhow::Error>(response.status().as_u16());
-            }
+            use crate::ui::client::{Endpoint, Transport};
             let ca = crate::kube::tls::stored_ca(dir)?;
-            let tls = crate::kube::join::pinned_client_config(&ca)?;
-            crate::kube::join::verified_get(&addr.to_string(), "/readyz", tls, crate::kube::join::SERVER_NAME)
-                .await.map(|(status, _)| status)
+            let Some(path) = &svc.kubeconfig else {
+                let tls = crate::kube::join::pinned_client_config(&ca)?;
+                return crate::kube::join::verified_get(&addr.to_string(), "/readyz", tls, crate::kube::join::SERVER_NAME)
+                    .await.map(|(status, _)| status);
+            };
+            let contents = std::fs::read_to_string(path).with_context(|| format!("read readiness credentials at {}", path.display()))?;
+            let (cert, key) = kubeconfig_client_cert(&contents).context("the readiness kubeconfig has no client identity")?;
+            let tls = crate::ui::kube_tls_config(Some(ca.into_bytes()), Some((cert.into_bytes(), key.into_bytes())), false)?;
+            let mut endpoint = Endpoint::parse_http(&format!("https://{addr}"), Some(tls))?;
+            if let Transport::Tls { server_name, .. } = &mut endpoint.transport {
+                *server_name = crate::kube::join::SERVER_NAME.into();
+            }
+            let response = endpoint.send(hyper::Method::GET, "/readyz", None, Vec::new()).await?;
+            Ok::<_, anyhow::Error>(response.status().as_u16())
         };
         if matches!(tokio::time::timeout(remaining.min(Duration::from_secs(5)), probe).await, Ok(Ok(200))) {
             return Ok(());

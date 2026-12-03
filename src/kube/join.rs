@@ -148,6 +148,50 @@ pub fn agent_secret(join_secret: &str) -> String {
     sha256_hex(&format!("litek8s agent token\n{join_secret}"))[..32].to_string()
 }
 
+const WORKER_ENROLLMENT: &str = "litek8s-worker-v1";
+const WORKER_PASSWORD: &str = "litek8s-worker-password-v1";
+
+#[derive(Serialize, Deserialize)]
+struct WorkerEnrollment {
+    node: String,
+    expires: i64,
+    nonce: String,
+}
+
+fn worker_mac(secret: &str) -> ring::hmac::Key {
+    let label = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes()), WORKER_ENROLLMENT.as_bytes());
+    ring::hmac::Key::new(ring::hmac::HMAC_SHA256, label.as_ref())
+}
+
+pub(crate) fn write_worker_enrollment(data: &Path, node: &str, lifetime: std::time::Duration, output: &Path) -> Result<()> {
+    anyhow::ensure!(valid_node_name(node), "invalid worker name");
+    anyhow::ensure!((30..=3600).contains(&lifetime.as_secs()), "worker enrollment lifetime must be between 30 seconds and one hour");
+    let secret = super::server::read_private(&data.join("join-token"))?;
+    let token = Token::parse(std::str::from_utf8(&secret)?)?;
+    let ca = super::tls::stored_ca(data)?;
+    let payload = WorkerEnrollment {
+        node: node.to_owned(), expires: chrono::Utc::now().timestamp() + lifetime.as_secs() as i64, nonce: random_hex(16),
+    };
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload)?);
+    let signature = ring::hmac::sign(&worker_mac(&token.secret), encoded.as_bytes());
+    let credential = format!("{WORKER_ENROLLMENT}.{encoded}.{}", hex::encode(signature.as_ref()));
+    super::server::write_private(output, Token::format(Some(&ca), &credential).as_bytes())
+}
+
+fn worker_enrollment_matches(api: &ApiState, presented: &str, node: &str) -> bool {
+    fn verify(secret: &str, presented: &str, node: &str) -> Option<()> {
+        if presented.len() > 1250 { return None }
+        let token = Token::parse(presented).ok()?;
+        let (payload, signature) = token.secret.strip_prefix(WORKER_ENROLLMENT)?.strip_prefix('.')?.split_once('.')?;
+        let signature = hex::decode(signature).ok()?;
+        ring::hmac::verify(&worker_mac(secret), payload.as_bytes(), &signature).ok()?;
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).ok()?;
+        let enrollment: WorkerEnrollment = serde_json::from_slice(&decoded).ok()?;
+        (enrollment.node == node && enrollment.expires > chrono::Utc::now().timestamp()).then_some(())
+    }
+    verify(api.join_secret(), presented, node).is_some()
+}
+
 /// Which of the cluster's secrets a presented token carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
@@ -155,6 +199,8 @@ pub enum TokenKind {
     Join,
     /// The agent token: joining nodes only.
     Agent,
+    /// A securely enrolled worker presents its private per-node password.
+    WorkerPassword,
 }
 
 /// What `presented` (a token, or its bare secret) is to `api`'s cluster.
@@ -162,6 +208,9 @@ pub(crate) fn token_kind(api: &ApiState, presented: &str) -> Option<TokenKind> {
     let secret = Token::parse(presented).map(|t| t.secret).unwrap_or_default();
     if secret.is_empty() {
         return None;
+    }
+    if secret == WORKER_PASSWORD {
+        return Some(TokenKind::WorkerPassword);
     }
     if constant_time_eq(secret.as_bytes(), api.join_secret().as_bytes()) {
         return Some(TokenKind::Join);
@@ -222,9 +271,17 @@ fn bearer(req_auth: &str) -> &str {
 }
 
 /// Check a join/connect request's credentials for `node`.
-pub(crate) fn authorize(api: &ApiState, authorization: &str, node: &str, password: &str) -> Result<(), ApiError> {
+pub(crate) fn authorize(api: &ApiState, authorization: &str, node: &str, password: &str) -> Result<bool, ApiError> {
     use hyper::StatusCode;
-    if token_kind(api, bearer(authorization)).is_none() {
+    let presented = bearer(authorization);
+    let kind = token_kind(api, presented);
+    if kind == Some(TokenKind::WorkerPassword) {
+        return if worker_password_matches(api, node, password) { Ok(true) } else {
+            Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "worker credential no longer matches its Node"))
+        };
+    }
+    let scoped = worker_enrollment_matches(api, presented, node);
+    if kind.is_none() && !scoped {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "invalid join token"));
     }
     if !valid_node_name(node) {
@@ -234,17 +291,38 @@ pub(crate) fn authorize(api: &ApiState, authorization: &str, node: &str, passwor
         return Err(ApiError::bad_request("missing node password"));
     }
     check_node_password(api, node, password)
-        .map_err(|message| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", message))
+        .map_err(|message| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", message))?;
+    Ok(scoped)
 }
 
 /// Connections use the credential of an enrolled Node and retain its UID.
-pub(crate) fn authorize_connection(api: &ApiState, authorization: &str, node: &str, password: &str) -> Result<String, ApiError> {
+pub(crate) fn authorize_connection(api: &ApiState, authorization: &str, node: &str, password: &str) -> Result<(String, u64), ApiError> {
     use hyper::StatusCode;
-    if token_kind(api, bearer(authorization)).is_none() {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "invalid join token"));
+    let kind = token_kind(api, bearer(authorization));
+    if kind.is_none() {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "invalid agent credential"));
     }
-    bind_node_password(api, node, password)
-        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "node must enroll before connecting"))
+    if kind == Some(TokenKind::WorkerPassword) && !worker_password_matches(api, node, password) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "worker credential no longer matches its Node"));
+    }
+    let unauthorized = || ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "node must enroll before connecting");
+    let uid = bind_node_password(api, node, password, false).ok_or_else(unauthorized)?;
+    let revision = api.store().current_rv();
+    let credential = api.store().get(&worker_credential_key(node)).filter(|secret| {
+        password_matches(secret, password, &uid)
+    }).ok_or_else(unauthorized)?;
+    let credential_revision = super::store::resource_version(&credential)
+        .filter(|_| api.store().current_rv() == revision).ok_or_else(unauthorized)?;
+    Ok((uid, credential_revision))
+}
+
+pub(crate) fn worker_credential_key(node: &str) -> super::store::ObjectKey {
+    super::store::ObjectKey::new("", "secrets", "kube-system", &format!("{node}{PASSWORD_SUFFIX}"))
+}
+
+pub(super) fn is_worker_enrollment(presented: &str) -> bool {
+    presented.starts_with(WORKER_ENROLLMENT) || presented.starts_with(TOKEN_PREFIX)
+        && Token::parse(presented).is_ok_and(|token| token.secret.starts_with(WORKER_ENROLLMENT))
 }
 
 fn valid_node_name(name: &str) -> bool {
@@ -256,6 +334,7 @@ fn valid_node_name(name: &str) -> bool {
 }
 
 const PASSWORD_NODE_UID: &str = "litek8s.dev/node-password-node-uid";
+const PASSWORD_AUTH: &str = "litek8s.dev/node-password-auth";
 
 fn password_hash(password: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(Sha256::digest(password.as_bytes()))
@@ -268,16 +347,27 @@ fn password_matches(secret: &Value, password: &str, uid: &str) -> bool {
 
 /// Whether the enrolled credential still belongs to the current Node.
 pub(crate) fn node_password_matches(api: &ApiState, node: &str, password: &str) -> bool {
+    credential_matches(api, node, password, false)
+}
+
+pub(crate) fn worker_password_matches(api: &ApiState, node: &str, password: &str) -> bool {
+    credential_matches(api, node, password, true)
+}
+
+fn credential_matches(api: &ApiState, node: &str, password: &str, scoped: bool) -> bool {
     valid_node_name(node) && password.len() >= 16
         && api.get_object("", "nodes", "", node).is_some_and(|current| {
+            let uid = util::uid(&current);
             !util::is_deleting(&current) && api.get_object("", "secrets", "kube-system", &format!("{node}{PASSWORD_SUFFIX}"))
-                .is_some_and(|secret| password_matches(&secret, password, &util::uid(&current)))
+                .is_some_and(|secret| password_matches(&secret, password, &uid) && (!scoped
+                    || secret["metadata"]["annotations"][PASSWORD_AUTH] == "true"
+                        && secret["metadata"]["annotations"][PASSWORD_NODE_UID] == uid))
         })
 }
 
 /// Record the Node incarnation on first enrollment or on the first
 /// reconnect with a pre-upgrade credential. Both reads fence the write.
-fn bind_node_password(api: &ApiState, node: &str, password: &str) -> Option<String> {
+fn bind_node_password(api: &ApiState, node: &str, password: &str, scoped: bool) -> Option<String> {
     use super::store::{ObjectKey, RevisionGuard, StoreError};
     if !valid_node_name(node) || password.len() < 16 {
         return None;
@@ -288,7 +378,9 @@ fn bind_node_password(api: &ApiState, node: &str, password: &str) -> Option<Stri
         let current = api.store().get(&node_key).filter(|node| !util::is_deleting(node))?;
         let uid = util::uid(&current);
         let mut secret = api.store().get(&credential).filter(|secret| password_matches(secret, password, &uid))?;
-        if secret["metadata"]["annotations"].get(PASSWORD_NODE_UID).is_some() {
+        if secret["metadata"]["annotations"].get(PASSWORD_NODE_UID).is_some()
+            && (!scoped || secret["metadata"]["annotations"][PASSWORD_AUTH] == "true")
+        {
             if api.store().get(&node_key).is_some_and(|latest| !util::is_deleting(&latest) && util::uid(&latest) == uid) {
                 return Some(uid);
             }
@@ -297,6 +389,9 @@ fn bind_node_password(api: &ApiState, node: &str, password: &str) -> Option<Stri
         let expected = util::s(&secret, "/metadata/resourceVersion").parse().ok()?;
         let rv = util::s(&current, "/metadata/resourceVersion").parse().ok()?;
         secret["metadata"]["annotations"][PASSWORD_NODE_UID] = json!(uid);
+        if scoped {
+            secret["metadata"]["annotations"][PASSWORD_AUTH] = json!("true");
+        }
         match api.store().update_guarded(credential.clone(), secret, Some(expected), RevisionGuard { key: node_key.clone(), rv }) {
             Ok(_) => return Some(uid),
             Err(StoreError::Conflict) => continue,
@@ -523,6 +618,8 @@ pub struct JoinResponse {
     pub service_dataplane: super::agent::ServiceDataplane,
     #[serde(default, skip_serializing_if = "crate::integrations::PodRoutesOwner::is_bundled")]
     pub pod_routes_owner: crate::integrations::PodRoutesOwner,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_password_auth: bool,
 }
 
 /// Header of the agent connection's answer listing the API servers.
@@ -560,7 +657,7 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     if request.dual_stack != dual_stack {
         return Err(ApiError::bad_request("agent and server disagree on dual-stack mode"));
     }
-    authorize(api, authorization, &request.node, password)?;
+    let scoped = authorize(api, authorization, &request.node, password)?;
     let network_profile = api.node_integrations.network_profile();
     let desired = request.network_profile.as_deref().unwrap_or(super::agent::DEFAULT_NETWORK_PROFILE);
     if desired != network_profile {
@@ -572,7 +669,7 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     }
     let provided_node_ip = provided_node_ip_annotation(request.provided_node_ip, request.provided_node_ip_v6);
     let cidrs = allocate_pod_cidrs(api, &request.node, request.pod_cidr.as_deref(), request.pod_cidr_v6.as_deref(), provided_node_ip.as_deref())?;
-    if bind_node_password(api, &request.node, password).is_none() {
+    if bind_node_password(api, &request.node, password, scoped).is_none() {
         return Err(ApiError::new(hyper::StatusCode::FORBIDDEN, "Forbidden", "unable to pin the enrolled Node identity"));
     }
     eprintln!("apiserver: node {} joined (Pod CIDRs {})", request.node, cidrs.join(", "));
@@ -587,6 +684,7 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
         network_profile: (network_profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(network_profile),
         service_dataplane,
         pod_routes_owner: api.integrations().pod_routes_owner,
+        worker_password_auth: scoped,
     };
     Ok(serde_json::to_value(response).unwrap_or_default())
 }
@@ -604,6 +702,7 @@ pub struct Client {
     token: Token,
     pub node: String,
     password: String,
+    worker_password_auth: bool,
     tls: Option<Arc<rustls::ClientConfig>>,
     dir: PathBuf,
 }
@@ -749,13 +848,17 @@ impl Client {
                 servers.push(s);
             }
         }
+        let token = Token::parse(token)?;
+        let worker_password_auth = token.secret.starts_with(WORKER_ENROLLMENT)
+            && std::fs::read_to_string(dir.join("worker-auth")).is_ok_and(|saved| saved == node);
         Ok(Self {
             https,
             authority,
             servers,
-            token: Token::parse(token)?,
+            token,
             node: node.to_string(),
             password: load_or_create(&dir.join("node-password"), 24)?,
+            worker_password_auth,
             tls: None,
             dir: dir.to_path_buf(),
         })
@@ -855,7 +958,8 @@ impl Client {
     }
 
     fn credentials(&self) -> Vec<(&'static str, String)> {
-        vec![("authorization", format!("Bearer {}", self.token.secret)), (PASSWORD_HEADER, self.password.clone()), (NODE_HEADER, self.node.clone())]
+        let bearer = if self.worker_password_auth { WORKER_PASSWORD } else { self.token.secret.as_str() };
+        vec![("authorization", format!("Bearer {bearer}")), (PASSWORD_HEADER, self.password.clone()), (NODE_HEADER, self.node.clone())]
     }
 
     /// Register with the server and learn the pod CIDR. Falls back to the
@@ -898,6 +1002,10 @@ impl Client {
                 }
                 if response.service_dataplane != options.service_dataplane {
                     bail!("join refused (Service dataplane): server does not support the selected Service dataplane");
+                }
+                if response.worker_password_auth {
+                    super::server::write_private(&self.dir.join("worker-auth"), self.node.as_bytes())?;
+                    self.worker_password_auth = true;
                 }
                 std::fs::write(&saved_path, serde_json::to_vec(&response)?)?;
                 self.set_servers(&response.servers);
@@ -1029,6 +1137,33 @@ async fn request(io: Box<dyn Io>, authority: &str, method: &str, path: &str, hea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_worker_enrolls_and_then_uses_its_revocable_password() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let api = ApiState::open(Some(root.path()), "127.0.0.1:0".into(), false)?;
+        let token_path = root.path().join("enrollment");
+        write_worker_enrollment(root.path(), "worker-a", std::time::Duration::from_secs(300), &token_path)?;
+        let token = std::fs::read_to_string(token_path)?;
+        assert!(Token::parse(&token)?.ca_hash.is_some());
+        assert_eq!(token_kind(&api, &token), None);
+        let auth = format!("Bearer {token}");
+        let password = "fixture-worker-password-unique";
+        let join = |auth: &str, node: &str| handle_join(
+            &api, auth, password, &serde_json::to_vec(&json!({"node": node})).unwrap(),
+        );
+        assert!(join(&auth, "worker-b").is_err());
+        assert!(authorize_connection(&api, &auth, "worker-a", password).is_err());
+        let response = join(&auth, "worker-a").map_err(|error| anyhow::anyhow!(error.message))?;
+        assert_eq!(response["workerPasswordAuth"], true);
+        let worker = format!("Bearer {WORKER_PASSWORD}");
+        assert!(authorize_connection(&api, &worker, "worker-a", password).is_ok());
+        assert!(join(&worker, "worker-b").is_err());
+        api.store().delete(&worker_credential_key("worker-a"), None)?;
+        assert!(authorize_connection(&api, &worker, "worker-a", password).is_err());
+        assert!(join(&worker, "worker-a").is_err());
+        Ok(())
+    }
 
     #[test]
     fn tokens_roundtrip() {

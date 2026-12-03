@@ -185,7 +185,7 @@ impl AgentHub {
     /// Serve one agent connection until it ends. `authenticated` is the
     /// node name and UID the connection's credentials are for (`None`: the in-process
     /// local node).
-    pub async fn serve_agent<IO>(api: Arc<ApiState>, io: IO, api_host: String, api_port: u16, authenticated: Option<(String, String, Option<std::net::IpAddr>)>) -> Result<()>
+    pub async fn serve_agent<IO>(api: Arc<ApiState>, io: IO, api_host: String, api_port: u16, authenticated: Option<(String, String, Option<std::net::IpAddr>, u64)>) -> Result<()>
     where
         IO: AsyncRead + AsyncWrite + Send + 'static,
     {
@@ -213,7 +213,7 @@ impl AgentHub {
         if node_name.is_empty() {
             bail!("agent sent a Node without a name");
         }
-        if let Some((name, uid, _)) = &authenticated {
+        if let Some((name, uid, _, _)) = &authenticated {
             if name != &node_name || current_node(&api, name, uid).is_none() {
                 api.audit_agent_denial(name, "registration-identity");
                 bail!("agent registration does not match its current Node");
@@ -244,7 +244,7 @@ impl AgentHub {
         if api.integrations().enable_csi && !features.iter().any(|feature| feature == super::csi::FEATURE)
             && api.get_object(crate::kube::controllers::csi::GROUP, "csinodes", "", &node_name).is_some()
         {
-            super::csi::server::update_node(&api, &node_name, authenticated.as_ref().map(|(_, uid, _)| uid.as_str()), &[])?;
+            super::csi::server::update_node(&api, &node_name, authenticated.as_ref().map(|(_, uid, _, _)| uid.as_str()), &[])?;
         }
         // A confirmation belongs to the connection that installed the rules.
         // Ignore any applied state supplied as part of a Node registration.
@@ -264,17 +264,23 @@ impl AgentHub {
         if expected == super::kube_router::PROFILE {
             let mut initial = node.clone();
             set_runtime_unready(&mut initial["status"]);
-            register_node(&api, &initial, authenticated.as_ref().map(|(_, uid, _)| uid.as_str()))?;
+            register_node(&api, &initial, authenticated.as_ref().map(|(_, uid, _, _)| uid.as_str()))?;
         } else {
-            register_node(&api, &node, authenticated.as_ref().map(|(_, uid, _)| uid.as_str()))?;
+            register_node(&api, &node, authenticated.as_ref().map(|(_, uid, _, _)| uid.as_str()))?;
         }
-        let trusted_ip = authenticated.as_ref().and_then(|(_, _, peer)| *peer).filter(|ip| !ip.is_loopback());
+        let trusted_ip = authenticated.as_ref().and_then(|(_, _, peer, _)| *peer).filter(|ip| !ip.is_loopback());
         let local = authenticated.is_none();
-        let node_uid = authenticated.map(|(_, uid, _)| uid).or_else(|| {
+        let credential_revision = authenticated.as_ref().map(|(_, _, _, revision)| *revision);
+        let credential_key = crate::kube::join::worker_credential_key(&node_name);
+        let node_uid = authenticated.map(|(_, uid, _, _)| uid).or_else(|| {
             api.get_object("", "nodes", "", &node_name).map(|node| util::uid(&node).to_owned())
         }).context("Node disappeared during agent registration")?;
         let mut changes = api.store().subscribe(None).map_err(|err| anyhow::anyhow!("Node change feed: {err:?}"))?.live;
-        anyhow::ensure!(current_node(&api, &node_name, &node_uid).is_some(), "Node disappeared during agent registration");
+        let authorized = || {
+            current_node(&api, &node_name, &node_uid).is_some()
+                && credential_revision.is_none_or(|revision| api.store().resource_version_of(&credential_key) == Some(revision))
+        };
+        anyhow::ensure!(authorized(), "Node credential changed during agent registration");
         renew_agent_lease(&api, &node_name, &node_uid);
 
         let (tx, mut rx) = mpsc::channel::<Frame>(1024);
@@ -352,7 +358,7 @@ impl AgentHub {
                     cluster.read_barrier().await.map_err(anyhow::Error::msg)?;
                 }
                 if !hub.nodes.lock().unwrap().get(&node_name).is_some_and(|connection| connection.id == conn_id)
-                    || current_node(&api, &node_name, &node_uid).is_none()
+                    || !authorized()
                 {
                     api.audit_agent_denial(&node_name, "stale-session");
                     bail!("agent Node identity has changed");
@@ -454,7 +460,7 @@ impl AgentHub {
                             eprintln!("apiserver: CSI registration on {node_name}: {error}");
                         }
                     }
-                    Frame::Control(msg) => handle_message(&api, &node_name, &tx, &streams, local_backing, msg).await,
+                    Frame::Control(msg) => handle_message(&api, &node_name, Some(&node_uid), &tx, &streams, local_backing, msg).await,
                     Frame::Data { stream, channel, bytes } => {
                         let sender = streams.lock().unwrap().get(&stream).cloned();
                         if let Some(sender) = sender {
@@ -472,9 +478,10 @@ impl AgentHub {
         let node_changed = async {
             loop {
                 match changes.recv().await {
-                    Ok(event) if event.key.group != "" || event.key.resource != "nodes" || event.key.name != node_name => continue,
+                    Ok(event) if event.key != credential_key
+                        && (event.key.group != "" || event.key.resource != "nodes" || event.key.name != node_name) => continue,
                     Ok(_) | Err(RecvError::Lagged(_)) => {
-                        if current_node(&api, &node_name, &node_uid).is_none() {
+                        if !authorized() {
                             break;
                         }
                     }
@@ -1517,6 +1524,7 @@ fn service_update(api: &ApiState, ns: &str, name: &str, bundled: bool) -> Messag
 async fn handle_message(
     api: &Arc<ApiState>,
     node: &str,
+    uid: Option<&str>,
     tx: &mpsc::Sender<Frame>,
     streams: &Arc<Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>>,
     local_backing: bool,
@@ -1543,7 +1551,7 @@ async fn handle_message(
             }
         }
         Message::Get { id, resource, namespace, name, pod } => {
-            let (mut object, denied) = lookup(api, node, &resource, &namespace, &name, pod.as_ref());
+            let (mut object, denied) = lookup_for_session(api, node, uid, &resource, &namespace, &name, pod.as_ref());
             if resource == "persistentvolumes" && object.as_ref().is_some_and(|pv| {
                 // Older agents use this lookup as their final reclaim check.
                 (local_volume::reclaim_requested(pv, node) && local_volume::reclaim_blocked(api, pv))
@@ -1577,6 +1585,28 @@ fn assigned_pod(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str) -> 
 
 pub(in crate::kube) fn referenced_object(api: &ApiState, node: &str, resource: &str, ns: &str, name: &str) -> bool {
     lookup(api, node, resource, ns, name, None).0.is_some()
+}
+
+fn lookup_for_session(
+    api: &ApiState, node: &str, uid: Option<&str>, resource: &str, namespace: &str, name: &str,
+    pod: Option<&PodIdentity>,
+) -> (Option<Value>, bool) {
+    for _ in 0..3 {
+        let revision = api.store().current_rv();
+        if uid.is_some_and(|uid| current_node(api, node, uid).is_none()) {
+            return (None, true);
+        }
+        let result = lookup(api, node, resource, namespace, name, pod);
+        // Mutating operations have their own object commit guards.
+        let mutates = resource == "podcertificaterequests/create"
+            || resource == super::csi::expansion::RESOURCE && super::csi::expansion::is_report(name);
+        if mutates || api.store().current_rv() == revision
+        {
+            return result;
+        }
+    }
+    // Contention is transient and carries no authorization verdict.
+    (None, false)
 }
 
 /// Objects an agent may read: only what pods need.
@@ -1837,7 +1867,10 @@ fn create_pcr(api: &ApiState, node: &str, ns: &str, request: &str, scoped: Optio
         },
         "spec": spec,
     });
-    api.create_object(certificates::GROUP, "podcertificaterequests", Some(ns), pcr).map_err(|e| e.message)
+    let pod_revision = crate::kube::store::resource_version(&pod).ok_or("Pod revision unavailable")?;
+    let pod_key = crate::kube::store::ObjectKey::new("", "pods", ns, pod_name);
+    api.create_object_with_precondition(certificates::GROUP, "podcertificaterequests", Some(ns), pcr,
+        Some((pod_key, pod_revision))).map_err(|error| error.message)
 }
 
 /// (name, image) of containers whose running instance is new in `status`.
@@ -2029,7 +2062,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let streams = Arc::new(Mutex::new(HashMap::new()));
         for expect_visible in [false, true] {
-            handle_message(&api, "worker", &tx, &streams, true, Message::Get {
+            handle_message(&api, "worker", None, &tx, &streams, true, Message::Get {
                 id: 1, resource: "persistentvolumes".into(), namespace: String::new(), name: "disk".into(), pod: None,
             }).await;
             let Some(Frame::Control(Message::GetResult { object, .. })) = rx.recv().await else {

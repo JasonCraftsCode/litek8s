@@ -158,6 +158,11 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
         }
     }
     let authorization = header("authorization");
+    if let Some(token) = bearer_token(authorization)
+        && !conn.encrypted && join::token_kind(state, token) == Some(TokenKind::WorkerPassword)
+    {
+        return Err("worker authentication requires verified TLS".into());
+    }
     let node_credentials = Some((header(join::NODE_HEADER), header(join::PASSWORD_HEADER)));
     if state.authz.tokens.kubernetes_authentication {
         // A parsed certificate wins. A UID parse error continues to bearer,
@@ -196,6 +201,9 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
 
 async fn authenticate_legacy_bearer(state: &ApiState, token: &str, node_credentials: Option<(&str, &str)>) -> Result<UserInfo, String> {
     let tokens = &state.authz.tokens;
+    if join::is_worker_enrollment(token) {
+        return Err("worker enrollment credentials are accepted only by the join endpoint".into());
+    }
     if let Some(user) = tokens.static_user(token) {
         return Ok(user);
     }
@@ -223,8 +231,11 @@ fn join_identity(state: &ApiState, kind: TokenKind, node_credentials: Option<(&s
     match kind {
         TokenKind::Join if state.authz.tokens.disable_join_token_auth => Err("server join credentials cannot authenticate to the Kubernetes API".into()),
         TokenKind::Join => Ok(UserInfo { username: CLUSTER_TOKEN_USER.into(), groups: vec![rbac::MASTERS.into(), NODES.into()], ..Default::default() }.authenticated()),
-        TokenKind::Agent => {
-            let (node, _) = node_credentials.filter(|(node, password)| join::node_password_matches(state, node, password))
+        TokenKind::Agent | TokenKind::WorkerPassword => {
+            let (node, _) = node_credentials.filter(|(node, password)| match kind {
+                TokenKind::WorkerPassword => join::worker_password_matches(state, node, password),
+                _ => join::node_password_matches(state, node, password),
+            })
                 .ok_or("the agent token authenticates only a joined node (its name and node password)")?;
             Ok(UserInfo { username: format!("system:node:{node}"), groups: vec![NODES.into()], ..Default::default() }.authenticated())
         }
@@ -247,6 +258,9 @@ pub(crate) async fn authenticate_bearer(
     node_credentials: Option<(&str, &str)>,
 ) -> Result<AuthenticatedToken, String> {
     let tokens = &state.authz.tokens;
+    if join::is_worker_enrollment(token) {
+        return Err("worker enrollment credentials are accepted only by the join endpoint".into());
+    }
     let wanted = audiences.unwrap_or(&super::sa_token::DEFAULT_AUDIENCES);
     let implicit = audience_intersection(&super::sa_token::DEFAULT_AUDIENCES, wanted);
     if !implicit.is_empty()

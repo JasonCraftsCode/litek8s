@@ -145,6 +145,10 @@ fn classify_node_expand(code: u32, recovery: bool) -> NodeExpandFailure {
     }
 }
 
+pub(in crate::kube::agent) fn is_report(query: &str) -> bool {
+    serde_json::from_str::<Request<'_>>(query).is_ok_and(|request| request.report.is_some())
+}
+
 /// Recheck binding, node assignment and the requested size on every status
 /// report. The claim resourceVersion also guards the final status write.
 pub(in crate::kube::agent) fn handle(
@@ -172,7 +176,7 @@ fn handle_request(
         Value::Null
     };
     let consumer = request.consumer;
-    let Some((claim, pv, exclusive)) = bound_filesystem(api, node, namespace, &consumer) else {
+    let Some((claim, pv, pod, exclusive)) = bound_filesystem(api, node, namespace, &consumer) else {
         return Ok(absent);
     };
     let Some(goal) = target(&claim, &pv) else {
@@ -208,8 +212,20 @@ fn handle_request(
             }
             _ => return Ok(absent),
         }
-        return match util::write_status(api, "", "persistentvolumeclaims", &claim, status) {
-            Ok(()) => Ok(json!(true)),
+        use crate::kube::store::{CommitFence, ObjectKey, RevisionGuard, resource_version};
+        let Some(pod_revision) = resource_version(&pod) else { return Ok(absent) };
+        let Some(pv_revision) = resource_version(&pv) else { return Ok(absent) };
+        let mut updated = claim;
+        updated["status"] = status;
+        let fence = CommitFence {
+            guards: vec![
+                RevisionGuard { key: ObjectKey::new("", "pods", namespace, consumer.pod), rv: pod_revision },
+                RevisionGuard { key: ObjectKey::new("", "persistentvolumes", "", &util::name(&pv)), rv: pv_revision },
+            ],
+            ..Default::default()
+        };
+        return match api.update_status_guarded("", "persistentvolumeclaims", updated, fence) {
+            Ok(_) => Ok(json!(true)),
             Err(error) if error.is_conflict() => Ok(absent),
             Err(error) => Err(error),
         };
@@ -236,7 +252,7 @@ fn bound_filesystem(
     node: &str,
     namespace: &str,
     consumer: &Consumer<'_>,
-) -> Option<(Value, Value, bool)> {
+) -> Option<(Value, Value, Value, bool)> {
     let pod = api.get_object("", "pods", namespace, consumer.pod)?;
     if util::uid(&pod) != consumer.uid
         || s(&pod, "/spec/nodeName") != node
@@ -271,7 +287,7 @@ fn bound_filesystem(
     if exclusive && csi::exclusive_consumer(&pv) != consumer.uid {
         return None;
     }
-    Some((claim, pv, exclusive))
+    Some((claim, pv, pod, exclusive))
 }
 
 fn finish(status: &mut Value, capacity: &Value) {

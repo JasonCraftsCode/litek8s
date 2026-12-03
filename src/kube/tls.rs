@@ -358,9 +358,12 @@ impl ClientCa {
 
     pub(super) fn issue_kubelet(&self, node: &str, ips: &[std::net::IpAddr]) -> Result<(String, String)> {
         let key = KeyPair::generate()?;
-        let mut names = vec![node.to_owned()];
-        names.extend(ips.iter().map(ToString::to_string));
-        let mut params = CertificateParams::new(names)?;
+        let mut params = CertificateParams::new(Vec::<String>::new())?;
+        params.subject_alt_names.extend(ips.iter().copied().map(rcgen::SanType::IpAddress));
+        if node.parse::<std::net::IpAddr>().is_err() {
+            params.subject_alt_names.push(rcgen::SanType::DnsName(node.try_into()?));
+        }
+        anyhow::ensure!(!params.subject_alt_names.is_empty(), "the kubelet has no verified serving name");
         params.distinguished_name.push(DnType::CommonName, node);
         params.use_authority_key_identifier_extension = true;
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];

@@ -780,6 +780,21 @@ pub fn bootstrap_objects() -> Vec<(&'static str, Value)> {
     objects
 }
 
+/// Update the early administrator binding while preserving operator-managed subjects.
+pub(super) fn migrate_admin_group(api: &ApiState) -> anyhow::Result<()> {
+    let Some(mut binding) = api.get_object(GROUP, "clusterrolebindings", "", "litek8s:administrators") else { return Ok(()) };
+    let legacy = json!([{"kind": "Group", "apiGroup": GROUP, "name": "litek8s:administrators"}]);
+    if binding["subjects"] == legacy
+        && binding.pointer("/roleRef/name").and_then(Value::as_str) == Some("cluster-admin")
+        && binding.pointer("/metadata/labels/kubernetes.io~1bootstrapping").and_then(Value::as_str) == Some("rbac-defaults")
+        && binding.pointer("/metadata/annotations/rbac.authorization.kubernetes.io~1autoupdate").and_then(Value::as_str) == Some("true")
+    {
+        binding["subjects"][0]["name"] = json!(super::tls::ADMIN_GROUP);
+        api.update_object(GROUP, "clusterrolebindings", binding).map_err(|err| anyhow::anyhow!(err.message))?;
+    }
+    Ok(())
+}
+
 /// Remove the former bootstrap-wide Node read grant without changing custom roles.
 pub(super) fn remove_legacy_node_grant(api: &ApiState) -> anyhow::Result<()> {
     let name = "system:litek8s:node";

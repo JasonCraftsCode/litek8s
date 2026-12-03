@@ -2335,6 +2335,7 @@ pub async fn node_agent_with_integrations(
         network_profile: (profile != DEFAULT_NETWORK_PROFILE).then_some(profile),
         service_dataplane: options.service_dataplane,
         pod_routes_owner: network.pod_routes_owner,
+        worker_password_auth: false,
     };
     let _ = std::fs::write(root_dir.join("join.json"), serde_json::to_vec(&saved)?);
     if !profile_path.exists() {

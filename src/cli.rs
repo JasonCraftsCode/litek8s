@@ -865,6 +865,17 @@ enum ServerCommand {
         #[arg(long, help = "Issue a one-hour local recovery credential in system:masters")]
         recovery: bool,
     },
+    #[command(about = "Write a short-lived enrollment token for one named worker")]
+    WorkerEnrollment {
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        #[arg(long, value_name = "NODE")]
+        node: String,
+        #[arg(long, default_value = "15m", value_parser = parse_duration)]
+        expires_in: Duration,
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+    },
     #[command(about = "Remove an API server from the cluster (then stop it)")]
     Remove {
         #[arg(help = "Its name, as `litek8s server list` shows it")]
@@ -1078,6 +1089,9 @@ pub async fn run() -> Result<()> {
             }
             ServerCommand::Credentials { data_dir, output, server, recovery } => {
                 crate::kube::tls::renew_kubeconfig(&data_dir, &output, &server, recovery)
+            }
+            ServerCommand::WorkerEnrollment { data_dir, node, expires_in, output } => {
+                crate::kube::join::write_worker_enrollment(&data_dir, &node, expires_in, &output)
             }
             ServerCommand::Remove { name, server, token } => crate::kube::ha::lb::remove(&server, &token, &name).await,
         },

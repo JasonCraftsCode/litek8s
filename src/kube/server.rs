@@ -483,6 +483,7 @@ impl ApiState {
         for (plural, obj) in super::rbac::bootstrap_objects() {
             self.ensure(&self.builtin(super::rbac::GROUP, plural), None, obj)?;
         }
+        super::rbac::migrate_admin_group(self)?;
         super::rbac::remove_legacy_node_grant(self)?;
         for (plural, ns, obj) in super::rbac::bootstrap_namespaced() {
             self.ensure(&self.builtin(super::rbac::GROUP, plural), Some(ns), obj)?;
@@ -1046,7 +1047,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         let advertise = config.advertise_address.clone().unwrap_or_else(|| node_ip.clone());
         format!("{advertise}:{}", addr.port())
     };
-    eprintln!("apiserver: join nodes with: litek8s agent --join https://{join_address} --token {}", state.agent_token());
+    if let Some(data_dir) = &config.data_dir {
+        eprintln!("apiserver: node enrollment endpoint https://{join_address}; credential file {}", data_dir.join("agent-token").display());
+    }
     if let (Some(agent), Some(settings)) = (&agent, config.docker.take()) {
         match agent.runtime().image_store() {
             Some(images) => match crate::docker::start(settings, images).await {
@@ -2073,10 +2076,10 @@ async fn handle_http(
                 return Err(error);
             }
         }
-        if let Some(cluster) = state.ha()
-            && state.authz.mode != super::rbac::Mode::AlwaysAllow
-            && (attrs.resource_request || path == super::security::PATH)
-        {
+        let uses_rbac = path == super::security::PATH || (state.authz.mode != super::rbac::Mode::AlwaysAllow
+            && !super::authn::is_agent_rpc(method, path)
+            && (!super::authn::is_public(method, path) || headers.contains_key("impersonate-user")));
+        if let Some(cluster) = state.ha() && uses_rbac {
             cluster.read_barrier().await.map_err(|error| ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", format!("cannot confirm authorization state: {error}"),
             ))?;
@@ -3618,7 +3621,7 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
         return Err(ApiError::bad_request(format!("expected Upgrade: {}", super::agent::protocol::PROTOCOL_VERSION)));
     }
     let node = req.q("node").unwrap_or_default().to_string();
-    let node_uid = join::authorize_connection(state, req.header("authorization"), &node, req.header(join::PASSWORD_HEADER))?;
+    let (node_uid, credential_revision) = join::authorize_connection(state, req.header("authorization"), &node, req.header(join::PASSWORD_HEADER))?;
     let on_upgrade = req.take_upgrade().ok_or_else(|| ApiError::bad_request("connection cannot be upgraded"))?;
     let host_header = req.header("host").to_string();
     let servers = join::server_list(state);
@@ -3632,7 +3635,7 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
         // looked like before its DNS was up.
         wait_agents_welcome(&state).await;
         let (api_host, api_port) = agent_api_endpoint(&state, &host_header);
-        let serve = AgentHub::serve_agent(state, TokioIo::new(upgraded), api_host, api_port, Some((node, node_uid, peer)));
+        let serve = AgentHub::serve_agent(state, TokioIo::new(upgraded), api_host, api_port, Some((node, node_uid, peer, credential_revision)));
         let result = match term {
             Some(term) => super::etcd::multi::in_term(term, serve).await,
             None => serve.await,
