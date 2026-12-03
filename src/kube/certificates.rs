@@ -53,14 +53,19 @@ pub fn versioned(rt: &ResourceType) -> bool {
     rt.group == GROUP && matches!(rt.plural.as_str(), "clustertrustbundles" | "podcertificaterequests")
 }
 
-/// The stored object as the requested version: its apiVersion, and v1
-/// PodCertificateRequests without the two fields only v1beta1 has.
+/// Serve the requested apiVersion, the typed PCR status, and the PCR spec
+/// fields supported in that version.
 pub fn serve_as(rt: &ResourceType, mut obj: Value) -> Value {
     if !versioned(rt) {
         return obj;
     }
     if let Some(m) = obj.as_object_mut() {
         m.insert("apiVersion".into(), json!(rt.api_version()));
+        if rt.plural == "podcertificaterequests" && m.get("status").is_none_or(Value::is_null) {
+            // The upstream status is a struct, so even a fresh request has
+            // a parent object for JSON Patch operations on status fields.
+            m.insert("status".into(), json!({}));
+        }
     }
     if rt.version == "v1" && rt.plural == "podcertificaterequests" {
         if let Some(spec) = obj.get_mut("spec").and_then(Value::as_object_mut) {
@@ -520,7 +525,12 @@ pub fn projection_errors(pod: &Value) -> Vec<String> {
                             errs.push(invalid(&format!("{p}.labelSelector"), "", "labelSelector must be unset if name is specified"));
                         }
                     }
-                    (None, Some(signer)) => errs.extend(signer_name_errors(&format!("{p}.signerName"), signer)),
+                    (None, Some(signer)) => {
+                        errs.extend(signer_name_errors(&format!("{p}.signerName"), signer));
+                        if let Some(selector) = ctb.get("labelSelector").filter(|value| !value.is_null()) {
+                            super::validation::validate_label_selector(selector, &format!("{p}.labelSelector"), &mut errs);
+                        }
+                    }
                     (None, None) => errs.push(format!("{p}: Required value: either name or signerName must be specified")),
                 }
                 let path = s(ctb, "/path");

@@ -718,7 +718,7 @@ fn validate_affinity_term(term: Option<&Value>, path: &str, errs: &mut Vec<Strin
     }
     for field in ["labelSelector", "namespaceSelector"] {
         if let Some(selector) = term.get(field).filter(|selector| !selector.is_null()) {
-            validate_affinity_selector(selector, &format!("{path}.{field}"), errs);
+            validate_label_selector(selector, &format!("{path}.{field}"), errs);
         }
     }
     validate_affinity_label_keys(term, path, errs);
@@ -760,7 +760,7 @@ fn validate_affinity_label_keys(term: &Value, path: &str, errs: &mut Vec<String>
     }
 }
 
-fn validate_affinity_selector(selector: &Value, path: &str, errs: &mut Vec<String>) {
+pub(super) fn validate_label_selector(selector: &Value, path: &str, errs: &mut Vec<String>) {
     if !selector.is_object() {
         errs.push(format!("{path}: Invalid value: must be an object"));
         return;

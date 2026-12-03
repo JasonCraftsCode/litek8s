@@ -1965,6 +1965,18 @@ async fn pod_certificates_and_cluster_trust_bundles() -> Result<()> {
     let (code, err) = post(&addr, "/api/v1/namespaces/default/pods", bad).await?;
     assert_eq!(code, 422, "{err}");
     assert!(err["message"].as_str().unwrap().contains("podCertificate.keyType: Unsupported value: \"DSA\""), "{err}");
+    for (expiration, error_bound) in [(3599, Some(">= 3600")), (3600, None), (7862400, None), (7862401, Some("<= 7862400"))] {
+        let mut candidate = pod.clone();
+        candidate["metadata"]["name"] = json!(format!("expiration-{expiration}"));
+        candidate["spec"]["volumes"][0]["projected"]["sources"][0]["podCertificate"]["maxExpirationSeconds"] = json!(expiration);
+        let (code, result) = post(&addr, "/api/v1/namespaces/default/pods", candidate).await?;
+        if let Some(bound) = error_bound {
+            assert_eq!(code, 422, "{result}");
+            assert!(result["message"].as_str().unwrap().contains(&format!("if provided, maxExpirationSeconds must be {bound}")), "{result}");
+        } else {
+            assert_eq!(code, 201, "{result}");
+        }
+    }
 
     // A ClusterTrustBundle through v1beta1, read back through v1.
     let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
@@ -1990,7 +2002,7 @@ async fn pod_certificates_and_cluster_trust_bundles() -> Result<()> {
     let mut csr = rcgen::CertificateParams::default();
     csr.distinguished_name = rcgen::DistinguishedName::new();
     let csr = csr.serialize_request(&key)?;
-    let pcr = json!({"apiVersion": "certificates.k8s.io/v1beta1", "kind": "PodCertificateRequest",
+    let mut pcr = json!({"apiVersion": "certificates.k8s.io/v1beta1", "kind": "PodCertificateRequest",
         "metadata": {"generateName": "worker-"},
         "spec": {"signerName": "podidentity.podcert.ate.dev/identity", "podName": "worker",
             "podUID": created["metadata"]["uid"], "serviceAccountName": "agent", "serviceAccountUID": sa["metadata"]["uid"],
@@ -2004,7 +2016,7 @@ async fn pod_certificates_and_cluster_trust_bundles() -> Result<()> {
     outside["spec"]["podUID"] = json!("not-a-pod");
     let (code, out) = post(&addr, base, outside).await?;
     assert_eq!(code, 201, "{out}");
-    let (code, req) = post(&addr, &format!("{base}?fieldValidation=Strict"), pcr).await?;
+    let (code, req) = post(&addr, &format!("{base}?fieldValidation=Strict"), pcr.clone()).await?;
     assert_eq!(code, 201, "{req}");
     assert_eq!(req["spec"]["maxExpirationSeconds"], json!(86400));
     let name = req["metadata"]["name"].as_str().unwrap().to_string();
@@ -2016,13 +2028,88 @@ async fn pod_certificates_and_cluster_trust_bundles() -> Result<()> {
     leaf.not_after = time::OffsetDateTime::from_unix_timestamp(now + 3 * 3600)?;
     let leaf = leaf.signed_by(&key, &ca, &ca_key)?;
     let ts = |t: i64| chrono::DateTime::from_timestamp(t, 0).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let v1_path = format!("/apis/certificates.k8s.io/v1/namespaces/default/podcertificaterequests/{name}");
+    let v1_base = "/apis/certificates.k8s.io/v1/namespaces/default/podcertificaterequests";
+    let v1_path = format!("{v1_base}/{name}");
+    let (code, discovery) = get(&addr, "/apis/certificates.k8s.io/v1").await?;
+    assert_eq!(code, 200);
+    for resource in ["podcertificaterequests", "podcertificaterequests/status"] {
+        assert!(discovery["resources"].as_array().unwrap().iter().any(|entry| entry["name"] == resource && entry["namespaced"] == true));
+    }
     let (_, mut current) = get(&addr, &v1_path).await?;
     assert_eq!(current["apiVersion"], json!("certificates.k8s.io/v1"));
+    current["metadata"]["labels"] = json!({"spec-test": "update"});
+    let (code, updated) = call(&addr, "PUT", &v1_path, "application/json", &current.to_string()).await?;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(updated["metadata"]["labels"]["spec-test"], "update");
+    for (content_type, query, patch) in [
+        ("application/merge-patch+json", "", json!({"metadata": {"labels": {"spec-test": "merge"}}})),
+        ("application/strategic-merge-patch+json", "", json!({"metadata": {"labels": {"spec-test": "strategic"}}})),
+        ("application/apply-patch+yaml", "?fieldManager=crud&force=true", json!({"apiVersion": "certificates.k8s.io/v1", "kind": "PodCertificateRequest", "metadata": {"name": name, "labels": {"spec-test": "apply"}}})),
+        ("application/json-patch+json", "", json!([{"op": "add", "path": "/metadata/labels/spec-test", "value": "json-patch"}])),
+    ] {
+        let (code, updated) = call(&addr, "PATCH", &format!("{v1_path}{query}"), content_type, &patch.to_string()).await?;
+        assert_eq!(code, 200, "{content_type}: {updated}");
+        assert_eq!(updated["spec"], req["spec"]);
+        current = updated;
+    }
     current["status"] = json!({
         "conditions": [{"type": "Issued", "status": "True", "reason": "Issued", "message": "", "lastTransitionTime": ts(now)}],
         "certificateChain": leaf.pem(), "notBefore": ts(now), "notAfter": ts(now + 3 * 3600), "beginRefreshAt": ts(now + 2 * 3600),
     });
+    let operations = current["status"].as_object().unwrap().iter().map(|(field, value)| {
+        json!({"op": "add", "path": format!("/status/{field}"), "value": value})
+    }).collect::<Vec<_>>();
+    pcr["apiVersion"] = json!("certificates.k8s.io/v1");
+    pcr["metadata"]["labels"] = json!({"status-test": "yes"});
+    let (code, dry_run) = post(&addr, &format!("{v1_base}?dryRun=All"), pcr.clone()).await?;
+    assert_eq!(code, 201, "{dry_run}");
+    assert_eq!(dry_run["status"], json!({}));
+    let status = json!({"status": current["status"]});
+    for (content_type, query, mut patch) in [
+        ("application/json-patch+json", "", json!(operations)),
+        ("application/merge-patch+json", "", status.clone()),
+        ("application/strategic-merge-patch+json", "", status.clone()),
+        ("application/apply-patch+yaml", "?fieldManager=crud&force=true", status),
+    ] {
+        let (code, fresh) = post(&addr, &format!("{v1_base}?fieldValidation=Strict"), pcr.clone()).await?;
+        assert_eq!(code, 201, "{fresh}");
+        assert_eq!(fresh["status"], json!({}));
+        let name = fresh["metadata"]["name"].as_str().unwrap();
+        if content_type == "application/apply-patch+yaml" {
+            patch["apiVersion"] = json!("certificates.k8s.io/v1");
+            patch["kind"] = json!("PodCertificateRequest");
+            patch["metadata"] = json!({"name": name});
+        }
+        let status_path = format!("{v1_base}/{name}/status");
+        let (code, patched) = call(&addr, "PATCH", &format!("{status_path}{query}"), content_type, &patch.to_string()).await?;
+        assert_eq!(code, 200, "{content_type}: {patched}");
+        let (code, read) = get(&addr, &status_path).await?;
+        assert_eq!(code, 200, "{read}");
+        assert_eq!(read["status"], current["status"]);
+    }
+    let selection = format!("{v1_base}?labelSelector=status-test%3Dyes");
+    let (code, list) = get(&addr, &selection).await?;
+    assert_eq!(code, 200, "{list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 4);
+    assert_eq!(call(&addr, "DELETE", &selection, "application/json", "{}").await?.0, 200);
+    assert_eq!(get(&addr, &selection).await?.1["items"], json!([]));
+
+    pcr["metadata"] = json!({"name": "apply-pruned"});
+    let apply_status_path = format!("{v1_base}/apply-pruned/status?fieldManager=crud");
+    let (code, applied) = call(&addr, "PATCH", &format!("{v1_base}/apply-pruned?fieldManager=crud"), "application/apply-patch+yaml", &pcr.to_string()).await?;
+    assert_eq!(code, 201, "{applied}");
+    assert_eq!(applied["status"], json!({}));
+    let mut apply = json!({"apiVersion": "certificates.k8s.io/v1", "kind": "PodCertificateRequest", "metadata": {"name": "apply-pruned"}, "status": {}});
+    for _ in 0..2 {
+        let (code, applied) = call(&addr, "PATCH", &apply_status_path, "application/apply-patch+yaml", &apply.to_string()).await?;
+        assert_eq!(code, 200, "{applied}");
+        assert_eq!(applied["status"], json!({}));
+        apply.as_object_mut().unwrap().remove("status");
+    }
+    let (code, patched) = call(&addr, "PATCH", &format!("{v1_base}/apply-pruned/status"), "application/json-patch+json", &json!(operations).to_string()).await?;
+    assert_eq!(code, 200, "{patched}");
+    assert_eq!(patched["status"], current["status"]);
+
     let (code, issued) = call(&addr, "PUT", &format!("{v1_path}/status"), "application/json", &current.to_string()).await?;
     assert_eq!(code, 200, "{issued}");
     assert_eq!(issued["status"]["conditions"][0]["type"], json!("Issued"));
@@ -2036,6 +2123,88 @@ async fn pod_certificates_and_cluster_trust_bundles() -> Result<()> {
     respec["spec"]["signerName"] = json!("example.com/other");
     let (code, err) = call(&addr, "PUT", &v1_path, "application/json", &respec.to_string()).await?;
     assert_eq!(code, 422, "{err}");
+    assert_eq!(call(&addr, "DELETE", &v1_path, "application/json", "{}").await?.0, 200);
+    assert_eq!(get(&addr, &v1_path).await?.0, 404);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cluster_trust_bundle_v1_crud() -> Result<()> {
+    let addr = start().await?;
+    let base = "/apis/certificates.k8s.io/v1/clustertrustbundles";
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    let make_pem = |name: &str| -> Result<String> {
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.distinguished_name.push(rcgen::DnType::CommonName, name);
+        // The upstream fixture uses Go's zero-valued certificate dates.
+        params.not_before = time::Date::from_calendar_date(1, time::Month::January, 1)?.midnight().assume_utc();
+        params.not_after = params.not_before;
+        Ok(params.self_signed(&key)?.pem())
+    };
+    let first = make_pem("initial")?;
+    let next = make_pem("updated")?;
+    let path = format!("{base}/crud-root");
+    let initial = json!({"apiVersion": "certificates.k8s.io/v1", "kind": "ClusterTrustBundle",
+        "metadata": {"name": "crud-root", "labels": {"crud": "yes"}}, "spec": {"trustBundle": first}});
+    let (code, created) = post(&addr, &format!("{base}?fieldValidation=Strict"), initial.clone()).await?;
+    assert_eq!(code, 201, "{created}");
+    let (code, mut current) = get(&addr, &path).await?;
+    assert_eq!(code, 200, "{current}");
+    assert_eq!(current["spec"]["trustBundle"], first);
+    current["spec"]["trustBundle"] = json!(next);
+    let (code, updated) = call(&addr, "PUT", &path, "application/json", &current.to_string()).await?;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(updated["spec"]["trustBundle"], next);
+    let patch = json!({"spec": {"trustBundle": next}});
+    for (content_type, query, body) in [
+        ("application/merge-patch+json", "", patch.clone()),
+        ("application/strategic-merge-patch+json", "", patch),
+        ("application/json-patch+json", "", json!([{"op": "replace", "path": "/spec/trustBundle", "value": next}])),
+        ("application/apply-patch+yaml", "?fieldManager=crud&force=true", json!({
+            "apiVersion": "certificates.k8s.io/v1", "kind": "ClusterTrustBundle",
+            "metadata": {"name": "crud-root"}, "spec": {"trustBundle": next},
+        })),
+    ] {
+        assert_eq!(call(&addr, "DELETE", &path, "application/json", "{}").await?.0, 200);
+        assert_eq!(get(&addr, &path).await?.0, 404);
+        let (code, created) = post(&addr, base, initial.clone()).await?;
+        assert_eq!(code, 201, "{created}");
+        let (code, patched) = call(&addr, "PATCH", &format!("{path}{query}"), content_type, &body.to_string()).await?;
+        assert_eq!(code, 200, "{content_type}: {patched}");
+        assert_eq!(patched["spec"]["trustBundle"], next);
+        assert_ne!(patched["metadata"]["resourceVersion"], created["metadata"]["resourceVersion"]);
+    }
+    let selection = format!("{base}?labelSelector=crud%3Dyes");
+    let (code, list) = get(&addr, &selection).await?;
+    assert_eq!(code, 200, "{list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["items"][0]["spec"]["trustBundle"], next);
+    assert_eq!(call(&addr, "DELETE", &selection, "application/json", "{}").await?.0, 200);
+    assert_eq!(get(&addr, &path).await?.0, 404);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_invalid_trust_bundle_projection_selector() -> Result<()> {
+    let addr = start().await?;
+    for (index, (selector, field)) in [
+        (json!({"matchLabels": {"invalid key": "yes"}}), "matchLabels"),
+        (json!({"matchLabels": {"valid-key": "invalid value"}}), "matchLabels"),
+        (json!({"matchExpressions": [{"key": "valid-key", "operator": "Equals", "values": ["yes"]}]}), "matchExpressions[0].operator"),
+        (json!({"matchExpressions": [{"key": "valid-key", "operator": "In"}]}), "matchExpressions[0].values"),
+        (json!({"matchExpressions": [{"key": "valid-key", "operator": "Exists", "values": ["yes"]}]}), "matchExpressions[0].values"),
+    ].into_iter().enumerate() {
+        let pod = json!({"metadata": {"name": format!("invalid-selector-{index}")}, "spec": {
+            "containers": [{"name": "c", "image": "busybox"}],
+            "volumes": [{"name": "trust", "projected": {"sources": [
+                {"clusterTrustBundle": {"signerName": "example.com/workload", "labelSelector": selector, "path": "ca.pem"}},
+            ]}}],
+        }});
+        let (code, err) = post(&addr, "/api/v1/namespaces/default/pods?fieldValidation=Strict", pod).await?;
+        assert_eq!(code, 422, "{err}");
+        assert!(err["message"].as_str().unwrap().contains(&format!("clusterTrustBundle.labelSelector.{field}")), "{err}");
+    }
     Ok(())
 }
 

@@ -3467,9 +3467,9 @@ fn project_claim(rt: &ResourceType, mut object: Value) -> Value {
     object
 }
 
-/// Match the committed response's projection for HPAs and legacy claim status.
+/// Use the committed response's projection for versioned built-ins and claim status.
 fn dry_run_object(rt: &ResourceType, sub: Option<&str>, object: Value) -> Value {
-    if super::controllers::hpa::api::versioned(rt) {
+    if versioned_builtin(rt) {
         serve_builtin(rt, object)
     } else if sub == Some("status") {
         project_claim(rt, object)

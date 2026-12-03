@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -479,15 +481,23 @@ fn sign_pending(api: &ApiState, signer: &str, ca: &rcgen::Certificate, ca_key: &
     let mut n = 0;
     for mut pcr in pcrs.into_iter().filter(|p| p.pointer("/spec/signerName") == Some(&json!(signer)) && p.get("status").is_none_or(|s| s.get("conditions").is_none())) {
         let now = chrono::Utc::now().timestamp();
+        let start = now - 120;
+        let lifetime = pcr["spec"]["maxExpirationSeconds"].as_i64().unwrap().min(86400);
+        let end = start + lifetime;
         let key = certificates::pcr_public_key(&pcr).unwrap();
-        let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        p.not_before = time::OffsetDateTime::from_unix_timestamp(now).unwrap();
-        p.not_after = time::OffsetDateTime::from_unix_timestamp(now + 6 * 3600).unwrap();
+        let default_path = format!("/ns/{}/sa/{}", pcr["metadata"]["namespace"].as_str().unwrap(), pcr["spec"]["serviceAccountName"].as_str().unwrap());
+        let path = pcr["spec"]["unverifiedUserAnnotations"]["spiffe/path-overriding"].as_str().unwrap_or(&default_path);
+        let mut p = rcgen::CertificateParams::new(vec!["server.default.svc".to_string()]).unwrap();
+        p.subject_alt_names.push(rcgen::SanType::URI(format!("spiffe://cluster.local{path}").try_into().unwrap()));
+        p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth, rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        p.not_before = time::OffsetDateTime::from_unix_timestamp(start).unwrap();
+        p.not_after = time::OffsetDateTime::from_unix_timestamp(end).unwrap();
         let leaf = p.signed_by(&Spki(key), ca, ca_key).unwrap();
         pcr["status"] = json!({
             "conditions": [{"type": "Issued", "status": "True", "reason": "Issued", "message": "test signer", "lastTransitionTime": ts(now)}],
             "certificateChain": leaf.pem(),
-            "notBefore": ts(now), "notAfter": ts(now + 6 * 3600), "beginRefreshAt": ts(now + 4 * 3600),
+            "notBefore": ts(start), "notAfter": ts(end), "beginRefreshAt": ts(end - 1800),
         });
         api.update_status(certificates::GROUP, "podcertificaterequests", pcr).unwrap();
         n += 1;
@@ -513,17 +523,22 @@ fn mounted(rt: &FakeRuntime, target: &str) -> Option<std::path::PathBuf> {
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pod_gets_its_certificate_and_trust_bundle() {
+async fn start_agent(root: &Path) -> (Arc<ApiState>, Arc<FakeRuntime>) {
     let api = Arc::new(ApiState::open(None, "127.0.0.1:6443".into(), false).unwrap());
-    let root = tempfile::tempdir().unwrap();
     let agent = Agent::new(
         FakeRuntime::default(),
-        AgentConfig { node_name: "n1".into(), root_dir: root.path().to_path_buf(), node: json!({"metadata": {"name": "n1"}}), node_ip: "10.0.0.5".into(), devices: Default::default(), enable_csi: false, enable_dra: false, service_dataplane: Default::default() },
+        AgentConfig { node_name: "n1".into(), root_dir: root.to_path_buf(), node: json!({"metadata": {"name": "n1"}}), node_ip: "10.0.0.5".into(), devices: Default::default(), enable_csi: false, enable_dra: false, service_dataplane: Default::default() },
     );
     let rt = agent.runtime().clone();
     tokio::spawn(super::run_local(api.clone(), agent, 6443));
     eventually("the node", || api.get_object("", "nodes", "", "n1")).await;
+    (api, rt)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pod_gets_its_certificate_and_trust_bundle() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, rt) = start_agent(root.path()).await;
 
     const SIGNER: &str = "podidentity.podcert.ate.dev/identity";
     let (ca1, ca1_key) = ca("ca-1");
@@ -581,7 +596,7 @@ async fn pod_gets_its_certificate_and_trust_bundle() {
     assert_eq!(leaf.public_key.spki, key.public_key_der(), "the certificate is for the pod's key");
     assert_eq!(read("key.pem") + &read("chain.pem"), bundle);
     assert_eq!(read("trust-bundle.pem"), x509::pem_encode("CERTIFICATE", ca1.der()));
-    assert!(!dir.join("egress.pem").exists(), "an optional bundle that does not exist writes nothing");
+    assert_eq!(std::fs::read(dir.join("egress.pem")).unwrap(), b"", "an optional missing bundle projects an empty file");
 
     // A second CA for the signer (rotation): the trust bundle follows.
     let (ca2, _) = ca("ca-2");
@@ -599,4 +614,184 @@ async fn pod_gets_its_certificate_and_trust_bundle() {
     // The certificate was not asked for again.
     let (pcrs, _) = api.store().list(certificates::GROUP, "podcertificaterequests", Some("default"));
     assert_eq!(pcrs.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn projected_pod_certificates_authenticate_both_tls_peers() {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SIGNER: &str = "example.com/spiffe";
+    const URI: &str = "spiffe://cluster.local/custom-workload";
+    let root = tempfile::tempdir().unwrap();
+    let (api, rt) = start_agent(root.path()).await;
+    let (ca, ca_key) = ca("spiffe-ca");
+    api.create_object(certificates::GROUP, "clustertrustbundles", None, json!({
+        "metadata": {"name": "example.com:spiffe:primary"},
+        "spec": {"signerName": SIGNER, "trustBundle": ca.pem()},
+    })).unwrap();
+    for name in ["server", "client"] {
+        let mut certificate = json!({"signerName": SIGNER, "keyType": "ECDSAP256", "credentialBundlePath": "creds.pem"});
+        if name == "client" {
+            certificate["maxExpirationSeconds"] = json!(3600);
+            certificate["userAnnotations"] = json!({"spiffe/path-overriding": "/custom-workload"});
+        }
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": name},
+            "spec": {"nodeName": "n1", "automountServiceAccountToken": false,
+                "containers": [{"name": name, "image": "busybox", "volumeMounts": [{"name": "identity", "mountPath": format!("/{name}")}]}],
+                "volumes": [{"name": "identity", "projected": {"sources": [
+                    {"podCertificate": certificate},
+                    {"clusterTrustBundle": {"signerName": SIGNER, "labelSelector": {}, "path": "trust.pem"}},
+                ]}}]},
+        })).unwrap();
+    }
+    let requests = eventually("both certificate requests", || {
+        let (requests, _) = api.store().list(certificates::GROUP, "podcertificaterequests", Some("default"));
+        (requests.len() == 2).then_some(requests)
+    }).await;
+    for request in requests {
+        let spec = &request["spec"];
+        if spec["podName"] == "client" {
+            assert_eq!(spec["unverifiedUserAnnotations"], json!({"spiffe/path-overriding": "/custom-workload"}));
+            assert_eq!(spec["maxExpirationSeconds"], 3600);
+        } else {
+            assert_eq!(spec["maxExpirationSeconds"], 86400);
+        }
+    }
+    assert_eq!(sign_pending(&api, SIGNER, &ca, &ca_key), 2);
+    let server = eventually("the server's certificate mount", || mounted(&rt, "/server")).await;
+    let client = eventually("the client's certificate mount", || mounted(&rt, "/client")).await;
+    let credentials = |dir: &Path, lifetime| {
+        let pem = std::fs::read(dir.join("creds.pem")).unwrap();
+        let chain = CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>().unwrap();
+        let leaf = x509::parse_certificate(chain[0].as_ref()).unwrap();
+        assert_eq!(leaf.not_after - leaf.not_before, lifetime);
+        let key = PrivateKeyDer::from_pem_slice(&pem).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        let pem = std::fs::read(dir.join("trust.pem")).unwrap();
+        roots.add(CertificateDer::from_pem_slice(&pem).unwrap()).unwrap();
+        (chain, key, roots)
+    };
+    let (server_chain, server_key, server_roots) = credentials(&server, 86400);
+    let (client_chain, client_key, client_roots) = credentials(&client, 3600);
+    let client_leaf = client_chain[0].clone();
+    // URI GeneralName (context-specific tag 6) in the encoded certificate.
+    let uri_san = [&[0x86, URI.len() as u8], URI.as_bytes()].concat();
+    assert!(client_leaf.as_ref().windows(uri_san.len()).any(|bytes| bytes == uri_san));
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(server_roots), provider.clone()).build().unwrap();
+    let server_tls = rustls::ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().unwrap()
+        .with_client_cert_verifier(verifier).with_single_cert(server_chain, server_key).unwrap();
+    let client_tls = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap()
+        .with_root_certificates(client_roots).with_client_auth_cert(client_chain, client_key).unwrap();
+    let (server_io, client_io) = tokio::io::duplex(8192);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls));
+        let (mut server, mut client) = tokio::try_join!(
+            acceptor.accept(server_io), connector.connect("server.default.svc".try_into().unwrap(), client_io),
+        ).unwrap();
+        assert_eq!(server.get_ref().1.peer_certificates().unwrap(), [client_leaf]);
+        server.write_all(b"authenticated").await.unwrap();
+        let mut message = [0; 13];
+        client.read_exact(&mut message).await.unwrap();
+        assert_eq!(&message, b"authenticated");
+    }).await.expect("mutual TLS must complete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn projects_many_trust_bundles_by_name_and_signer() {
+    const SIGNER: &str = "example.com/many";
+    let root = tempfile::tempdir().unwrap();
+    let (api, rt) = start_agent(root.path()).await;
+    let mut certs = Vec::new();
+    let mut sources = Vec::new();
+    let mut volumes = Vec::new();
+    let mut mounts = Vec::new();
+    for i in 0..150 {
+        let (cert, _) = ca(&format!("root-{i}"));
+        let name = format!("example.com:many:{i}");
+        api.create_object(certificates::GROUP, "clustertrustbundles", None, json!({
+            "metadata": {"name": name, "labels": {"selection": if i < 2 { "yes" } else { "no" }}},
+            "spec": {"signerName": SIGNER, "trustBundle": cert.pem()},
+        })).unwrap();
+        certs.push(x509::pem_encode("CERTIFICATE", cert.der()));
+        sources.push(json!({"clusterTrustBundle": {"name": name, "path": format!("{i}.pem")}}));
+        volumes.push(json!({"name": format!("root-{i}"), "projected": {"sources": [sources.last().unwrap()]}}));
+        mounts.push(json!({"name": format!("root-{i}"), "mountPath": format!("/trust-{i}")}));
+    }
+    // A duplicate anchor in another object and a matching label on another signer.
+    for (name, signer) in [("example.com:many:duplicate", SIGNER), ("example.com:other:foreign", "example.com/other")] {
+        let (foreign, _) = ca("foreign-root");
+        let pem = if signer == SIGNER { certs[0].clone() } else { foreign.pem() };
+        api.create_object(certificates::GROUP, "clustertrustbundles", None, json!({
+            "metadata": {"name": name, "labels": {"selection": "yes"}},
+            "spec": {"signerName": signer, "trustBundle": pem},
+        })).unwrap();
+    }
+    sources.extend([
+        json!({"clusterTrustBundle": {"signerName": SIGNER, "labelSelector": {}, "path": "all.pem"}}),
+        json!({"clusterTrustBundle": {"signerName": SIGNER, "labelSelector": {"matchLabels": {"selection": "yes"}}, "path": "selected.pem"}}),
+        json!({"clusterTrustBundle": {"signerName": SIGNER, "labelSelector": {"matchExpressions": [{"key": "selection", "operator": "In", "values": ["yes"]}]}, "path": "expression.pem"}}),
+        json!({"clusterTrustBundle": {"signerName": SIGNER, "optional": true, "path": "nil.pem"}}),
+        json!({"clusterTrustBundle": {"signerName": SIGNER, "labelSelector": {"matchLabels": {"selection": "missing"}}, "optional": true, "path": "unmatched.pem"}}),
+    ]);
+    volumes.push(json!({"name": "combined", "projected": {"sources": sources}}));
+    mounts.push(json!({"name": "combined", "mountPath": "/combined"}));
+    api.create_object("", "pods", Some("default"), json!({
+        "metadata": {"name": "all-trust"},
+        "spec": {"nodeName": "n1", "automountServiceAccountToken": false, "volumes": volumes,
+            "containers": [{"name": "mount-test", "image": "busybox", "volumeMounts": mounts}]},
+    })).unwrap();
+    let combined = eventually("the container with the trust bundles", || mounted(&rt, "/combined")).await;
+    for (i, pem) in certs.iter().enumerate() {
+        let file = format!("{i}.pem");
+        let single = mounted(&rt, &format!("/trust-{i}")).unwrap();
+        assert_eq!(&std::fs::read_to_string(single.join(&file)).unwrap(), pem);
+        assert_eq!(&std::fs::read_to_string(combined.join(file)).unwrap(), pem);
+    }
+    let projected = |name: &str| {
+        let content = std::fs::read_to_string(combined.join(name)).unwrap();
+        let mut pems: Vec<_> = x509::pem_blocks(&content).unwrap().into_iter()
+            .map(|block| x509::pem_encode("CERTIFICATE", &block.der)).collect();
+        pems.sort_unstable();
+        pems
+    };
+    let mut selected = certs[..2].to_vec();
+    selected.sort_unstable();
+    assert_eq!(projected("selected.pem"), selected);
+    assert_eq!(projected("expression.pem"), selected);
+    certs.sort_unstable();
+    assert_eq!(projected("all.pem"), certs);
+    for name in ["nil.pem", "unmatched.pem"] {
+        let file = combined.join(name);
+        assert_eq!(std::fs::read(&file).unwrap(), b"");
+        assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+
+    for (name, source) in [
+        ("required-name", json!({"name": "missing", "optional": false, "path": "ca.pem"})),
+        ("required-selector", json!({"signerName": SIGNER, "labelSelector": {"matchLabels": {"selection": "missing"}}, "optional": false, "path": "ca.pem"})),
+    ] {
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": name},
+            "spec": {"nodeName": "n1", "automountServiceAccountToken": false,
+                "volumes": [{"name": "trust", "projected": {"sources": [{"clusterTrustBundle": source}]}}],
+                "containers": [{"name": "mount-test", "image": "busybox", "volumeMounts": [{"name": "trust", "mountPath": "/required"}]}]},
+        })).unwrap();
+        let pending = eventually("a required trust bundle to block the Pod", || {
+            let pod = api.get_object("", "pods", "default", name)?;
+            let status = pod.get("status")?;
+            let message = status.pointer("/containerStatuses/0/state/waiting/message")?.as_str()?;
+            message.contains("MountVolume.SetUp failed").then(|| status.clone())
+        }).await;
+        assert_eq!(pending["phase"], "Pending");
+        let ready = pending["conditions"].as_array().unwrap().iter().find(|c| c["type"] == "Ready").unwrap();
+        assert_eq!(ready["status"], "False");
+        assert_eq!(ready["reason"], "ContainersNotReady");
+        assert_eq!(ready["message"], "containers with unready status: [mount-test]");
+        assert!(mounted(&rt, "/required").is_none());
+    }
 }

@@ -717,14 +717,13 @@ impl<R: PodRuntime> Agent<R> {
                     .ok_or("the API server does not serve ClusterTrustBundles to this node (upgrade litek8s)")?;
                 let bundles = reply.get("bundles").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
                 let pem = super::podcert::merge_bundles(bundles);
-                if !pem.is_empty() {
-                    write_file(&stage, s(ctb, "/path"), pem.as_bytes(), mode)?;
-                } else if !optional {
+                if pem.is_empty() && !optional {
                     return Err(match ctb.get("name").and_then(Value::as_str) {
                         Some(n) => format!("clustertrustbundle \"{n}\" not found"),
                         None => format!("no ClusterTrustBundle for signer \"{}\" matches the label selector", s(ctb, "/signerName")),
                     });
                 }
+                write_file(&stage, s(ctb, "/path"), pem.as_bytes(), mode)?;
             }
         }
         Ok(())
