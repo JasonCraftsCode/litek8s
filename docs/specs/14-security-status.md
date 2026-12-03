@@ -23,10 +23,10 @@ and qualification gates.
 
 ## Qualification evidence
 
-- The native ARM64 macOS test suite at `f8734b4a` passed all 1,382 library
+- The native ARM64 macOS test suite at `0fa0a2f5` passed all 1,382 library
   unit tests, 77 integration tests, and the binary unit test. Nine
   platform-specific or live tests were ignored. The log is
-  `/tmp/litek8s-spec14-test-final-reviewed.log` on the implementation host.
+  `/tmp/litek8s-spec14-test-current.log` on the implementation host.
 - On a disposable Ubuntu ARM64 VM with crun 1.14.1 and two rootless dev
   nodes, both dev profiles reached Ready. The secure profile used an
   owner-only host kubeconfig and a working Docker socket. Verified
@@ -54,7 +54,10 @@ and qualification gates.
 - The pinned v1.33.13 conformance run against `fd9bbb76` passed 418 of 419
   selected tests. Namespace deletion in a Downward API case returned a
   conflict during cleanup. `f8734b4a` removes cross-namespace lock contention
-  from deletion. See `/private/tmp/litek8s-spec14-conformance-release.log`.
+  from deletion. The focused rerun on `059c0efa` passed all 17 selected cases,
+  including the case that had failed. See
+  `/private/tmp/litek8s-spec14-conformance-release.log` and
+  `/private/tmp/litek8s-spec14-conformance-focused.log`.
 - The three-node Spec 12 bundled workflow at `1bcc8859` scored 92/100 and
   passed all required cases. The default bundled profile disables HPA and
   omitted those eight points. All 85 L0–L3 compatibility cases passed.
@@ -65,6 +68,11 @@ and qualification gates.
   traffic across both nodes, restart, reboot and agent purge. The fixture
   used alternate ports and retained HTTPS when rewriting the local tunnel
   address. See `install-e2e.log` in the disposable fixture directory.
+- A standalone WAL upgraded from `48377ee3` to `7da36fe4` while `--allow-http`
+  preserved the existing plaintext client and returned the HTTP Warning.
+  After removing the flag and restarting, verified HTTPS still read the
+  stored ConfigMap and the plaintext connection was rejected. See
+  `spec14-http-upgrade.log` in the disposable fixture directory.
 - Stock Metrics Server v0.8.1 at `7da36fe4` scraped the bundled kubelet and
   served `kubectl top nodes` through the aggregation layer. Its kubelet
   scrape used the published serving CA. The APIService used a verified
