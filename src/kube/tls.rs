@@ -531,12 +531,16 @@ fn client_ca_constraints(der: &[u8]) -> Option<()> {
         match oid {
             [0x55, 0x1d, 0x13] if !signed_ca => {
                 let (0x30, constraints, []) = tlv(value)? else { return None };
-                let (0x01, [0xff], _) = tlv(constraints)? else { return None };
+                let (0x01, [0xff], path_len) = tlv(constraints)? else { return None };
+                if !path_len.is_empty() {
+                    let (0x02, [first, ..], []) = tlv(path_len)? else { return None };
+                    if first & 0x80 != 0 { return None; }
+                }
                 signed_ca = true;
             }
             [0x55, 0x1d, 0x0f] if !key_usage => {
-                let (0x03, [0..=7, first, ..], []) = tlv(value)? else { return None };
-                if first & 0x04 == 0 { return None; }
+                let (0x03, [unused @ 0..=7, usage @ ..], []) = tlv(value)? else { return None };
+                if usage.first()? & 0x04 == 0 || usage.last()? & ((1u8 << unused) - 1) != 0 { return None; }
                 key_usage = true;
             }
             [0x55, 0x1d, 0x13 | 0x0f] => return None,
@@ -875,6 +879,12 @@ mod tests {
         assert!(accepted(&server, &next).await?);
         let (leaf, _) = next.issue("jane", Some("devs"))?;
         std::fs::write(bundle.path(), format!("{leaf}{}", next.cert_pem()))?;
+        assert!(ServerTls::read_client_trust(bundle.path()).is_err());
+        let key = KeyPair::generate()?;
+        let mut cert = CertificateParams::new(Vec::<String>::new())?;
+        cert.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        cert.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        std::fs::write(bundle.path(), cert.self_signed(&key)?.pem())?;
         assert!(ServerTls::read_client_trust(bundle.path()).is_err());
         Ok(())
     }

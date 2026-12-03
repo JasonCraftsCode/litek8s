@@ -1,7 +1,7 @@
 # Spec 14 implementation status
 
 **December 3, 2026.** Development branch `spec14/security-hardening`, based
-on `48377ee3`. The implementation candidate started at `0ccc42d0`.
+on `48377ee3` and updated with `main` through `04dbb394`.
 The main branch is awaiting completion of the remaining implementation
 and qualification gates.
 
@@ -23,10 +23,10 @@ and qualification gates.
 
 ## Qualification evidence
 
-- The native ARM64 macOS test suite at `675d2a66` passed all 1,380 library
+- The native ARM64 macOS test suite at `f8734b4a` passed all 1,382 library
   unit tests, 77 integration tests, and the binary unit test. Nine
   platform-specific or live tests were ignored. The log is
-  `/tmp/litek8s-spec14-test-rotation.log` on the implementation host.
+  `/tmp/litek8s-spec14-test-final-reviewed.log` on the implementation host.
 - On a disposable Ubuntu ARM64 VM with crun 1.14.1 and two rootless dev
   nodes, both dev profiles reached Ready. The secure profile used an
   owner-only host kubeconfig and a working Docker socket. Verified
@@ -51,10 +51,20 @@ and qualification gates.
   The Linux VM used 6 GiB RAM and six vCPUs. During rootless dev smoke
   tests, Ubuntu's AppArmor unprivileged user namespace restriction was
   temporarily disabled and restored afterward.
-- The pinned v1.33.13 parallel conformance run against `fd9bbb76` passed
-  389 of 390 selected tests. Namespace deletion in a Downward API case
-  returned a conflict during cleanup. The serial run is tracked in
-  `/private/tmp/litek8s-spec14-conformance-release.log`.
+- The pinned v1.33.13 conformance run against `fd9bbb76` passed 418 of 419
+  selected tests. Namespace deletion in a Downward API case returned a
+  conflict during cleanup. `f8734b4a` removes cross-namespace lock contention
+  from deletion. See `/private/tmp/litek8s-spec14-conformance-release.log`.
+- The three-node Spec 12 bundled workflow at `1bcc8859` scored 92/100 and
+  passed all required cases. The default bundled profile disables HPA and
+  omitted those eight points. All 85 L0–L3 compatibility cases passed.
+  See `/private/tmp/litek8s-spec14-spec12-workflow.log` and `coverage.md`
+  under `spec12-workflow/workflows` in the disposable fixture directory.
+- The two-node install harness at `7da36fe4` passed fresh systemd install,
+  verified readiness, worker reconnect after service reinstall, workload
+  traffic across both nodes, restart, reboot and agent purge. The fixture
+  used alternate ports and retained HTTPS when rewriting the local tunnel
+  address. See `install-e2e.log` in the disposable fixture directory.
 - The single-node PGO workload harness ran three plain-release pairs on its
   standard 2 GiB, two-vCPU Linux VM, comparing `48377ee3` with `1bcc8859`.
   Median idle PSS was 35.957 and 37.453 MiB. Idle CPU was 0.036% and
@@ -65,6 +75,11 @@ and qualification gates.
   PATCH p99 exceeded the regression threshold in all three pairs on a host
   where the harness reported high load. The median write-to-watch p99 was
   0.203 and 0.182 ms. See `/private/tmp/litek8s-spec14-api-perf.log`.
+- The paired API rerun compared `48377ee3` with `675d2a66`. The runner
+  found zero scenarios that exceeded the regression threshold in all
+  three pairs. Median PATCH p99 was 5.057 and 4.231 ms, and write-to-watch
+  p99 was 0.420 and 0.280 ms. The host reported high load. See
+  `/private/tmp/litek8s-spec14-api-perf-reviewed.log`.
 
 ## Release gates
 
