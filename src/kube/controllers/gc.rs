@@ -155,11 +155,16 @@ pub(crate) fn foreground(api: &ApiState, ns: &str, encoded: &str) -> Result<supe
     if blocking > 0 {
         return Ok(Some(std::time::Duration::from_millis(500)));
     }
-    let mut done = owner.clone();
-    if let Some(f) = done.pointer_mut("/metadata/finalizers").and_then(Value::as_array_mut) {
-        f.retain(|x| x.as_str() != Some(FOREGROUND));
-    }
-    match api.update_object(group, resource, done) {
+    let result = if crate::kube::events::other_group(group, resource).is_some() {
+        api.remove_event_finalizer(group, &owner, FOREGROUND)
+    } else {
+        let mut done = owner;
+        if let Some(f) = done.pointer_mut("/metadata/finalizers").and_then(Value::as_array_mut) {
+            f.retain(|x| x.as_str() != Some(FOREGROUND));
+        }
+        api.update_object(group, resource, done)
+    };
+    match result {
         Ok(_) => Ok(None),
         Err(e) if e.is_not_found() => Ok(None),
         Err(e) => Err(e),
@@ -176,4 +181,49 @@ fn owner_alive(api: &ApiState, ns: &str, r: &Value) -> bool {
     let name = r.get("name").and_then(Value::as_str).unwrap_or_default();
     api.get_object(&rt.group, &rt.plural, ons, name)
         .is_some_and(|o| util::uid(&o) == r.get("uid").and_then(Value::as_str).unwrap_or_default() && !util::is_deleting(&o))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn event_foreground_reconcile_preserves_equal_revision_core_authority() -> anyhow::Result<()> {
+        for core_has_foreground in [true, false] {
+            let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+            let core = ObjectKey::new("", "events", "default", "held");
+            let alternate = ObjectKey::new("events.k8s.io", "events", "default", "held");
+            let rv = api.store().current_rv() + 1;
+            let mut core_event = json!({
+                "apiVersion":"v1", "kind":"Event", "message":"authoritative",
+                "metadata":{"name":"held", "namespace":"default", "uid":"held-uid",
+                    "labels":{"payload":"core"}, "finalizers":["example.dev/hold"],
+                    "deletionTimestamp":"2026-01-01T00:00:00Z"}
+            });
+            if core_has_foreground {
+                core_event["metadata"]["finalizers"].as_array_mut().unwrap().push(json!(FOREGROUND));
+            }
+            let alternate_event = json!({
+                "apiVersion":"events.k8s.io/v1", "kind":"Event", "note":"stale",
+                "metadata":{"name":"held", "namespace":"default", "uid":"held-uid",
+                    "labels":{"payload":"alternate"}, "finalizers":[FOREGROUND],
+                    "deletionTimestamp":"2026-01-01T00:00:00Z"}
+            });
+            api.store().apply_external(vec![
+                (core.clone(), Some(core_event), rv),
+                (alternate.clone(), Some(alternate_event), rv),
+            ]);
+
+            assert_eq!(foreground(&api, "default", "events.k8s.io|events|held")?, None);
+            for (key, message) in [(&core, "message"), (&alternate, "note")] {
+                let held = api.store().get(key).unwrap();
+                assert_eq!(held[message], "authoritative");
+                assert_eq!(held["metadata"]["labels"], json!({"payload":"core"}));
+                assert_eq!(held["metadata"]["finalizers"], json!(["example.dev/hold"]));
+                assert!(util::is_deleting(&held));
+            }
+        }
+        Ok(())
+    }
 }

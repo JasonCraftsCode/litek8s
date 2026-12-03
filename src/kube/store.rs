@@ -67,6 +67,8 @@ pub enum EventType {
     Added,
     Modified,
     Deleted,
+    /// A logical Event identity changed without two usable watch cursors.
+    Invalidated,
 }
 
 impl EventType {
@@ -75,6 +77,7 @@ impl EventType {
             EventType::Added => "ADDED",
             EventType::Modified => "MODIFIED",
             EventType::Deleted => "DELETED",
+            EventType::Invalidated => "ERROR",
         }
     }
 }
@@ -799,7 +802,7 @@ impl Store {
         let stored = self.commit_at(inner, key.clone(), object, event, rv)?;
         if let Some((peer, before)) = event_before {
             let after = Self::event_rows(inner, &key, &peer);
-            Self::publish_logical_event(inner, &key, before, after, rv);
+            Self::publish_logical_events(inner, rv, Self::logical_event_changes(&key, before, after, rv));
         }
         Self::trim_history(inner);
         Ok(stored)
@@ -835,10 +838,15 @@ impl Store {
                 };
                 self.commit_at(&mut inner, key, object, event, rv).expect("external read view has no WAL");
             }
+            let mut logical = Vec::new();
             for ((core, alternate), before) in event_rows {
                 let after = Self::event_rows(&inner, &core, &alternate);
-                Self::publish_logical_event(&mut inner, &core, before, after, revision);
+                logical.extend(Self::logical_event_changes(&core, before, after, revision));
             }
+            // A client must receive the relist signal before any other Event
+            // in its watch can advertise this batch's revision.
+            logical.sort_by_key(|(_, event, _)| *event != EventType::Invalidated);
+            Self::publish_logical_events(&mut inner, revision, logical);
             Self::trim_history(&mut inner);
         }
         let advanced = inner.rv > before;
@@ -926,17 +934,16 @@ impl Store {
         (get(key), get(peer))
     }
 
-    fn publish_logical_event(
-        inner: &mut Inner,
+    fn logical_event_changes(
         key: &ObjectKey,
         before: (Option<Value>, Option<Value>),
         after: (Option<Value>, Option<Value>),
         rv: u64,
-    ) {
+    ) -> impl Iterator<Item = (ObjectKey, EventType, Value)> + '_ {
         use super::events;
         let only_removed = (before.0.is_some() && after.0.is_none() && before.1 == after.1)
             || (before.1.is_some() && after.1.is_none() && before.0 == after.0);
-        for group in events::GROUPS {
+        events::GROUPS.into_iter().filter_map(move |group| {
             let view = |(own, peer): &(Option<Value>, Option<Value>)| {
                 if group == key.group {
                     events::logical(group, own.as_ref(), peer.as_ref())
@@ -947,32 +954,34 @@ impl Store {
             let before = view(&before);
             let after = view(&after);
             if before == after {
-                continue;
+                return None;
             }
-            let watch_key = events::watch_key(group, &key.namespace, &key.name);
-            let mut publish = |event, mut object: Value| {
-                if event == EventType::Deleted {
-                    object["metadata"]["resourceVersion"] = Value::String(rv.to_string());
-                }
-                // A surviving collision row already has a revision clients can
-                // write against. The feed uses the commit revision for replay.
-                let json = serde_json::to_vec(&object).unwrap_or_default().into();
-                Self::publish(inner, watch_key.clone(), event, rv, &object, json);
-            };
-            match (before, after) {
+            let (event, mut object) = match (before, after) {
                 (Some(before), Some(after)) if !events::same_identity(&before, &after) => {
-                    publish(EventType::Deleted, before);
-                    publish(EventType::Added, after);
+                    // DELETED and ADDED would share the commit cursor, while
+                    // the survivor can still carry a pre-commit write RV.
+                    (EventType::Invalidated, Value::Null)
                 }
                 // Removing one copy leaves a same-UID Event intact. A
                 // no-finalizer marker is for recovery of the physical deletes.
                 (Some(_), Some(after)) if !only_removed && !events::pending_delete(&after) => {
-                    publish(EventType::Modified, after);
+                    (EventType::Modified, after)
                 }
-                (None, Some(object)) => publish(EventType::Added, object),
-                (Some(object), None) => publish(EventType::Deleted, object),
-                _ => {}
+                (None, Some(object)) => (EventType::Added, object),
+                (Some(object), None) => (EventType::Deleted, object),
+                _ => return None,
+            };
+            if event == EventType::Deleted {
+                object["metadata"]["resourceVersion"] = Value::String(rv.to_string());
             }
+            Some((events::watch_key(group, &key.namespace, &key.name), event, object))
+        })
+    }
+
+    fn publish_logical_events(inner: &mut Inner, rv: u64, changes: impl IntoIterator<Item = (ObjectKey, EventType, Value)>) {
+        for (key, event, object) in changes {
+            let json = serde_json::to_vec(&object).unwrap_or_default().into();
+            Self::publish(inner, key, event, rv, &object, json);
         }
     }
 

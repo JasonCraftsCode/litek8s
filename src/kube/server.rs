@@ -5129,13 +5129,22 @@ impl ApiState {
         Ok(Some(self.fence_from_view(&view)?))
     }
 
-    fn observe_api_object(&self, mut key: ObjectKey) -> Result<Option<(ObjectKey, Value, Option<EventPeerView>)>, StoreError> {
-        let Some(mut peer_key) = event_peer(&key) else {
+    fn observe_api_object(&self, key: ObjectKey) -> Result<Option<(ObjectKey, Value, Option<EventPeerView>)>, StoreError> {
+        let Some(peer_key) = event_peer(&key) else {
             return Ok(self.store.get(&key).map(|obj| (key, obj, None)));
         };
         let group = key.group.clone();
+        Ok(self.observe_event_storage(key, peer_key)?
+            .map(|(key, old, peer)| (key, events::convert(&group, old), Some(peer))))
+    }
+
+    fn observe_event_storage(
+        &self,
+        mut key: ObjectKey,
+        mut peer_key: ObjectKey,
+    ) -> Result<Option<(ObjectKey, Value, EventPeerView)>, StoreError> {
         let (mut own, mut peer) = self.store.event_pair(&key, &peer_key);
-        if events::use_peer(&group, own.as_ref().map(|(_, o)| o), peer.as_ref().map(|(_, o)| o)) {
+        if events::use_peer(&key.group, own.as_ref().map(|(_, o)| o), peer.as_ref().map(|(_, o)| o)) {
             std::mem::swap(&mut key, &mut peer_key);
             std::mem::swap(&mut own, &mut peer);
         }
@@ -5144,7 +5153,7 @@ impl ApiState {
             return Err(StoreError::Conflict);
         }
         let view = EventPeerView::from_entry(peer_key, &old, peer)?;
-        Ok(Some((key, events::convert(&group, old), Some(view))))
+        Ok(Some((key, old, view)))
     }
 
     fn event_storage_type(&self, rt: &ResourceType, key: &ObjectKey) -> ResourceType {
@@ -5469,12 +5478,8 @@ impl ApiState {
         // watcher and one that starts matching is ADDED: track which match.
         let resumed = since.is_some();
         let classify = {
-            let (group, plural, labels, fields, filter_ns) =
-                (rt.group.clone(), watch_resource.clone(), labels.clone(), fields.clone(), filter_ns.clone());
+            let (labels, fields) = (labels.clone(), fields.clone());
             move |e: &WatchEvent, seen: &mut std::collections::HashMap<String, bool>| -> Option<&'static str> {
-                if e.key.group != group || e.key.resource != plural || filter_ns.as_ref().is_some_and(|ns| &e.key.namespace != ns) {
-                    return None;
-                }
                 let now = labels.matches(&e.object) && fields.matches(&e.object);
                 if !selective {
                     return now.then(|| e.event.as_str());
@@ -5623,6 +5628,23 @@ impl ApiState {
                 line.push(b'\n');
                 Bytes::from(line)
             };
+            // Live delivery, replay and lag recovery all stop at the same
+            // identity transition and require a fresh list.
+            let send_change = async |e: &WatchEvent, seen: &mut std::collections::HashMap<String, bool>| {
+                if !wanted(&e.key) {
+                    return true;
+                }
+                if e.event == super::store::EventType::Invalidated {
+                    let status = watch_expired(format!("Event identity changed at resource version {}. Relist to resume.", e.rv));
+                    let _ = tx.send(encode(status)).await;
+                    return false;
+                }
+                if let Some(kind) = classify(e, seen) {
+                    let event = json!({"type": kind, "object": e.object});
+                    return tx.send(encode(event)).await.is_ok();
+                }
+                true
+            };
             for event in initial {
                 if tx.send(encode(event)).await.is_err() {
                     return;
@@ -5640,11 +5662,8 @@ impl ApiState {
                     } else {
                         e
                     };
-                    if let Some(kind) = classify(e, &mut seen) {
-                        let event = json!({"type": kind, "object": e.object});
-                        if tx.send(encode(event)).await.is_err() {
-                            return;
-                        }
+                    if !send_change(e, &mut seen).await {
+                        return;
                     }
                 }
             }
@@ -5718,11 +5737,8 @@ impl ApiState {
                             note_watch_revision(&mut seen_rv, &mut skip_through, e.rv);
                             note_watch_delivery(&mut delivery_rv, &mut delivered, e.rv, &e.key, e.event);
                             sent_rv = sent_rv.max(e.rv);
-                            if let Some(kind) = classify(e, &mut seen) {
-                                let event = json!({"type": kind, "object": e.object});
-                                if tx.send(encode(event)).await.is_err() {
-                                    return;
-                                }
+                            if !send_change(e, &mut seen).await {
+                                return;
                             }
                         }
                         // Fell behind the live feed (a burst of writes):
@@ -5751,11 +5767,8 @@ impl ApiState {
                                 note_watch_revision(&mut seen_rv, &mut skip_through, e.rv);
                                 note_watch_delivery(&mut delivery_rv, &mut delivered, e.rv, &e.key, e.event);
                                 sent_rv = sent_rv.max(e.rv);
-                                if let Some(kind) = classify(e, &mut seen) {
-                                    let event = json!({"type": kind, "object": e.object});
-                                    if tx.send(encode(event)).await.is_err() {
-                                        return;
-                                    }
+                                if !send_change(e, &mut seen).await {
+                                    return;
                                 }
                             }
                             match state.store.bookmark_progress(&live) {
@@ -5881,9 +5894,13 @@ fn close_watch_revision(seen_rv: &mut u64, closed_rv: &mut u64, through: u64) {
 
 /// The watch event that ends a watch whose resourceVersion is too old.
 fn expired_event(rv: u64, current: u64) -> Value {
+    watch_expired(format!("too old resource version: {rv} ({current})"))
+}
+
+fn watch_expired(message: String) -> Value {
     json!({"type": "ERROR", "object": {
         "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
-        "message": format!("too old resource version: {rv} ({current})"), "reason": "Expired", "code": 410,
+        "message": message, "reason": "Expired", "code": 410,
     }})
 }
 
@@ -6106,6 +6123,41 @@ impl ApiState {
         self.internal_update(group, plural, obj, None)
     }
 
+    /// Foreground GC can be queued by either physical Event row. Clear its
+    /// finalizer on the authoritative copy, fencing both observed rows.
+    pub(crate) fn remove_event_finalizer(&self, group: &str, owner: &Value, finalizer: &str) -> Result<Value, ApiError> {
+        let name = name_of(owner);
+        let ns = meta(owner).get("namespace").and_then(Value::as_str).unwrap_or_default();
+        let requested_key = ObjectKey::new(group, "events", ns, &name);
+        let rt = self.builtin(group, "events");
+        let error = |err| ApiError::from_store(err, &rt, &name);
+        let peer_key = event_peer(&requested_key).ok_or_else(|| error(StoreError::Conflict))?;
+        let (key, old, peer) = self.observe_event_storage(requested_key.clone(), peer_key)
+            .map_err(error)?
+            .ok_or_else(|| error(StoreError::NotFound))?;
+        let expected = resource_version(&old);
+        let queued_revision = if key == requested_key { expected } else { peer.revision };
+        if queued_revision != resource_version(owner) || !same_event_identity(owner, &old) {
+            return Err(error(StoreError::Conflict));
+        }
+
+        let storage_rt = self.event_storage_type(&rt, &key);
+        let old = self.event_api_version(&storage_rt, old);
+        let mut done = old.clone();
+        if let Some(finalizers) = done.pointer_mut("/metadata/finalizers").and_then(Value::as_array_mut) {
+            finalizers.retain(|entry| entry.as_str() != Some(finalizer));
+        }
+        let prepared = self.prepare_update_with_peer(&storage_rt, &old, done, None, &name, Some(peer))?;
+        let new = self.admit_internal_update(&storage_rt, ns, &name, &old, prepared.object, None)?;
+        let stored = self.commit_update(&storage_rt, key, new, expected, prepared.peer.as_ref()).map_err(error)?;
+        if resource_version(&stored) == expected && group != storage_rt.group {
+            // The finalizer was already absent on the source. Bring the
+            // queued copy into line using the same observation.
+            self.mirror_event(&storage_rt.group, &stored, prepared.peer.as_ref()).map_err(error)?;
+        }
+        Ok(stored)
+    }
+
     /// Replace an object's status, guarded by the resourceVersion `obj` carries.
     pub(crate) fn update_status(&self, group: &str, plural: &str, obj: Value) -> Result<Value, ApiError> {
         self.internal_update(group, plural, obj, Some("status"))
@@ -6131,18 +6183,17 @@ impl ApiState {
                 .flatten()
         });
         let prepared = self.prepare_update(&rt, &old, obj, sub, &name)?;
-        let mut new = self.admit_internal(
-            &rt,
-            "UPDATE",
-            ns.as_deref().unwrap_or_default(),
-            &name,
-            sub,
-            Some(&old),
-            prepared.object,
-        )?;
-        self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
+        let new = self.admit_internal_update(&rt, ns.as_deref().unwrap_or_default(), &name, &old, prepared.object, sub)?;
         self.commit_update(&rt, key, new, expected, prepared.peer.as_ref())
             .map_err(|e| ApiError::from_store(e, &rt, &name))
+    }
+
+    fn admit_internal_update(
+        &self, rt: &ResourceType, ns: &str, name: &str, old: &Value, obj: Value, sub: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        let mut new = self.admit_internal(rt, "UPDATE", ns, name, sub, Some(old), obj)?;
+        self.track_fields_as(rt, Some(old), &mut new, None, CONTROLLER_MANAGER, sub);
+        Ok(new)
     }
 
     /// Delete an object (background propagation: the garbage collector
@@ -6945,7 +6996,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn event_collision_watch_replaces_uid_with_a_writable_survivor() -> anyhow::Result<()> {
+    async fn event_collision_watch_requires_relist_and_keeps_survivor_writable() -> anyhow::Result<()> {
         use http_body_util::BodyExt;
 
         async fn body(response: Response<Body>) -> anyhow::Result<Value> {
@@ -6956,6 +7007,17 @@ mod tests {
             let frame = tokio::time::timeout(Duration::from_secs(2), response.body_mut().frame())
                 .await?.context("watch ended")??;
             Ok(serde_json::from_slice(&frame.into_data().unwrap())?)
+        }
+
+        async fn assert_expired(mut response: Response<Body>) -> anyhow::Result<()> {
+            assert_eq!(response.status(), StatusCode::OK);
+            let expired = next(&mut response).await?;
+            assert_eq!(expired["type"], "ERROR");
+            assert_eq!(expired["object"]["reason"], "Expired");
+            assert_eq!(expired["object"]["code"], 410);
+            assert!(expired.pointer("/object/metadata/resourceVersion").is_none());
+            assert!(tokio::time::timeout(Duration::from_secs(2), response.body_mut().frame()).await?.is_none());
+            Ok(())
         }
 
         for restart in [false, true] {
@@ -6971,29 +7033,31 @@ mod tests {
                 }));
                 api.store.create(key.clone(), object).unwrap();
             }
-            let since = api.store.current_rv().to_string();
             let ns = Some("default");
             let alternate = api.builtin(&alternate_key.group, "events");
+            let get = event_request(Method::GET, Value::Null);
+            let listed = body(api.list(&alternate, ns, &get).await?).await?;
+            let since = listed["metadata"]["resourceVersion"].as_str().unwrap();
+            assert_eq!(listed["items"][0]["metadata"]["uid"], "removed");
             let mut watch = event_request(Method::GET, Value::Null);
-            watch.query.insert("resourceVersion".into(), since);
+            watch.query.insert("resourceVersion".into(), since.into());
             watch.query.insert("fieldSelector".into(), "metadata.name=collision".into());
             watch.query.insert("timeoutSeconds".into(), "2".into());
-            let mut live = api.watch(&alternate, ns, &watch)?;
+            let live = api.watch(&alternate, ns, &watch)?;
 
             let delete = event_request(Method::DELETE, json!({"preconditions":{"uid":"removed"}}));
             let deleted = body(api.delete(&alternate, ns, "collision", &delete).await?).await?;
-            let gone = next(&mut live).await?;
-            let exposed = next(&mut live).await?;
-            assert_eq!(gone["type"], "DELETED");
-            assert_eq!(gone["object"]["metadata"]["uid"], "removed");
-            assert_eq!(gone["object"]["metadata"]["resourceVersion"], deleted["metadata"]["resourceVersion"]);
-            assert_eq!(exposed["type"], "ADDED");
-            assert_eq!(exposed["object"]["metadata"]["uid"], "survivor");
-
-            let mut resumed = api.watch(&alternate, ns, &watch)?;
-            assert_eq!(next(&mut resumed).await?, gone);
-            assert_eq!(next(&mut resumed).await?, exposed);
-            drop((live, resumed));
+            assert_eq!(deleted["metadata"]["uid"], "removed");
+            assert_expired(live).await?;
+            // Reconnecting at the last pre-collision list cursor also gets
+            // the relist signal. The error itself advertises no cursor.
+            assert_expired(api.watch(&alternate, ns, &watch)?).await?;
+            let relist = body(api.list(&alternate, ns, &get).await?).await?;
+            let survivor = &relist["items"][0];
+            assert_eq!(survivor["metadata"]["uid"], "survivor");
+            assert_eq!(survivor["note"], "survivor");
+            assert_eq!(relist["metadata"]["resourceVersion"], deleted["metadata"]["resourceVersion"]);
+            assert!(resource_version(survivor).unwrap() < resource_version(&relist).unwrap());
 
             let api = if restart {
                 let previous = Arc::downgrade(&api);
@@ -7007,21 +7071,50 @@ mod tests {
             } else {
                 api
             };
-            let get = event_request(Method::GET, Value::Null);
-            let surviving = &exposed["object"];
-            assert_eq!(body(api.get(&alternate, ns, "collision", &get).await?).await?, *surviving);
+            assert_expired(api.watch(&alternate, ns, &watch)?).await?;
+            watch.query.insert("resourceVersion".into(), survivor["metadata"]["resourceVersion"].as_str().unwrap().into());
+            assert_expired(api.watch(&alternate, ns, &watch)?).await?;
+            assert_eq!(body(api.get(&alternate, ns, "collision", &get).await?).await?, *survivor);
             let listed = body(api.list(&alternate, ns, &get).await?).await?;
-            assert_eq!(listed["items"], json!([surviving]));
+            assert_eq!(listed["items"], json!([survivor]));
+            watch.query.insert("resourceVersion".into(), listed["metadata"]["resourceVersion"].as_str().unwrap().into());
+            let mut resumed = api.watch(&alternate, ns, &watch)?;
 
             let mut patch = event_request(Method::PATCH, json!({
-                "metadata":{"resourceVersion":surviving["metadata"]["resourceVersion"]},
+                "metadata":{"resourceVersion":survivor["metadata"]["resourceVersion"]},
                 "note":"updated"
             }));
             patch.content_type = "application/merge-patch+json".into();
             let updated = body(api.patch(&alternate, ns, "collision", None, &patch).await?).await?;
             assert_eq!(updated["metadata"]["uid"], "survivor");
             assert_eq!(updated["note"], "updated");
+            assert_eq!(next(&mut resumed).await?, json!({"type":"MODIFIED", "object":updated}));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn event_external_collision_invalidates_before_a_sibling_at_the_same_revision() -> anyhow::Result<()> {
+        let store = Store::open(None)?;
+        let core = ObjectKey::new("", "events", "default", "collision");
+        let alternate = event_peer(&core).unwrap();
+        let sibling = ObjectKey::new("", "events", "default", "alphabetically-first");
+        let row = |name, uid| json!({
+            "apiVersion":"v1", "kind":"Event",
+            "metadata":{"name":name, "namespace":"default", "uid":uid}
+        });
+        store.apply_external(vec![
+            (core.clone(), Some(row("collision", "survivor")), 1),
+            (alternate.clone(), Some(events::convert(&alternate.group, row("collision", "removed"))), 2),
+        ]);
+        store.apply_external(vec![
+            (sibling, Some(row("alphabetically-first", "sibling")), 3),
+            (alternate.clone(), None, 3),
+        ]);
+        let sub = store.subscribe_for(Some(2), |key| key.group == alternate.group && key.resource == events::WATCH_RESOURCE).unwrap();
+        assert_eq!(sub.backlog.len(), 2);
+        assert_eq!(sub.backlog[0].event, super::super::store::EventType::Invalidated);
+        assert_eq!(sub.backlog[1].event, super::super::store::EventType::Added);
         Ok(())
     }
 
