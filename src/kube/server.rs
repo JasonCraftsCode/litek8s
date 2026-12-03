@@ -5309,7 +5309,7 @@ mod tests {
         impl Replicator for UnavailableStorage {
             fn replicate(&self, mutation: Mutation) -> Result<Value, StoreError> {
                 assert_eq!(mutation.kind, MutationKind::Update);
-                Err(StoreError::Unavailable("storage cannot record the Pod grace period".into()))
+                Err(StoreError::Unavailable("etcdserver: mvcc: database space exceeded".into()))
             }
         }
 
