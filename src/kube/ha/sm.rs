@@ -442,7 +442,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     out.push(Applied(None));
                 }
                 EntryPayload::Normal(command) => {
-                    let result = self.apply_command(entry.log_id.index, entry.log_id.leader_id.term, command);
+                    let result = self.apply_command(entry.log_id.index, entry.log_id.leader_id.term, *command);
                     out.push(Applied(Some(result)));
                 }
             }
@@ -628,7 +628,7 @@ mod tests {
     fn entries(cmds: Vec<Command>, from: u64) -> Vec<Entry> {
         cmds.into_iter()
             .enumerate()
-            .map(|(i, c)| Entry::new(LogId::new(CommittedLeaderId::new(1, 1), from + i as u64), EntryPayload::Normal(c)))
+            .map(|(i, c)| Entry::new(LogId::new(CommittedLeaderId::new(1, 1), from + i as u64), EntryPayload::Normal(Box::new(c))))
             .collect()
     }
 
@@ -941,11 +941,11 @@ mod tests {
         sm.apply(entries(vec![cmd(1, 1, MutationKind::Create, "a", None, Some(1))], 1)).await.unwrap();
         let mut same_term = cmd(1, 2, MutationKind::Update, "a", Some(1), Some(2));
         same_term.mutation.term = Some(1);
-        let ok = sm.apply(vec![Entry::new(LogId::new(CommittedLeaderId::new(1, 1), 2), EntryPayload::Normal(same_term))]).await.unwrap();
+        let ok = sm.apply(vec![Entry::new(LogId::new(CommittedLeaderId::new(1, 1), 2), EntryPayload::Normal(Box::new(same_term)))]).await.unwrap();
         assert!(ok[0].0.as_ref().unwrap().is_ok());
         let mut later = cmd(1, 3, MutationKind::Update, "a", None, Some(3));
         later.mutation.term = Some(1);
-        let conflict = sm.apply(vec![Entry::new(LogId::new(CommittedLeaderId::new(9, 9), 3), EntryPayload::Normal(later))]).await.unwrap();
+        let conflict = sm.apply(vec![Entry::new(LogId::new(CommittedLeaderId::new(9, 9), 3), EntryPayload::Normal(Box::new(later)))]).await.unwrap();
         assert!(matches!(conflict[0].0, Some(Err(StoreError::Conflict))));
         assert_eq!(store.get(&ObjectKey::new("", "configmaps", "default", "a")).unwrap()["data"]["v"], "2");
     }

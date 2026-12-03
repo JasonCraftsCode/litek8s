@@ -118,7 +118,7 @@ mod tests {
         let command = Command { session: 1, seq: 1, acked: 1, mutation };
         let log_id = LogId::new(CommittedLeaderId::new(4, 1), 2);
         let historical = json!({"log_id": log_id, "payload": {"Normal": command}});
-        let mut entry = Entry::checked(EntryPayload::Normal(command), 4);
+        let mut entry = Entry::checked(EntryPayload::Normal(Box::new(command)), 4);
         assert_eq!(serde_json::to_value(&entry)?, json!({"log_id": LogId::<u64>::default(), "payload": historical["payload"]}));
         entry.set_log_id(&log_id);
         assert_eq!(serde_json::to_value(&entry)?, historical);
@@ -209,7 +209,7 @@ pub struct Command {
 #[derive(Clone, Serialize, Deserialize)]
 pub enum EntryPayload {
     Blank,
-    Normal(Command),
+    Normal(Box<Command>),
     Membership(Membership<u64, ServerNode>),
 }
 
@@ -244,7 +244,7 @@ impl Entry {
 
 impl From<Command> for Entry {
     fn from(command: Command) -> Self {
-        Self::new(LogId::default(), EntryPayload::Normal(command))
+        Self::new(LogId::default(), EntryPayload::Normal(Box::new(command)))
     }
 }
 

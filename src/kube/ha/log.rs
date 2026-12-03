@@ -78,7 +78,7 @@ fn decode_entry(payload: &[u8], encryption: Option<&Encryption>) -> anyhow::Resu
             key == command.mutation.key && index == log_id.index,
             "encrypted Raft entry metadata does not match its command"
         );
-        return Ok(Entry::new(log_id, EntryPayload::Normal(command)));
+        return Ok(Entry::new(log_id, EntryPayload::Normal(Box::new(command))));
     }
     let entry: Entry = serde_json::from_slice(payload)?;
     if let (Some(encryption), EntryPayload::Normal(command)) = (encryption, &entry.payload) {
@@ -972,7 +972,7 @@ mod tests {
         let rotated = test_encryption(&[("new", 2), ("old", 1)], true);
         let cmd = |index, resource, marker| Entry::new(
             LogId::new(CommittedLeaderId::new(2, 1), index),
-            EntryPayload::Normal(Command {
+            EntryPayload::Normal(Box::new(Command {
                 session: 6,
                 seq: index,
                 acked: 1,
@@ -983,7 +983,7 @@ mod tests {
                     Some(11),
                 )
                 .unwrap(),
-            }),
+            })),
         );
         let mut expected: Vec<Entry> = vec![
             cmd(1, "secrets", "legacy-visible"),
@@ -1129,7 +1129,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn torn_tail_is_dropped() {
         let mut third = entry(1, 3);
-        third.payload = EntryPayload::Normal(Command {
+        third.payload = EntryPayload::Normal(Box::new(Command {
             session: 1,
             seq: 1,
             acked: 0,
@@ -1140,7 +1140,7 @@ mod tests {
                 None,
             )
             .unwrap(),
-        });
+        }));
         for policy in [None, Some(test_encryption(&[("local", 1)], false))] {
             let dir = tempfile::tempdir().unwrap();
             let open = || LogStore::open_with_encryption(dir.path(), policy.clone(), None);

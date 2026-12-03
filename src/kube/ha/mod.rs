@@ -825,7 +825,7 @@ impl Cluster {
                     let _ = resume.await;
                 }
             }
-            let proposal = Entry::checked(EntryPayload::Normal(cmd), term);
+            let proposal = Entry::checked(EntryPayload::Normal(Box::new(cmd)), term);
             let response = cluster.raft.client_write(proposal).await.map_err(|e| StoreError::Unavailable(e.to_string()))?;
             // A blank response means Raft accepted the proposal in a later term.
             let result = response.data.0.unwrap_or(Err(StoreError::Conflict));
