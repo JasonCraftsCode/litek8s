@@ -617,7 +617,7 @@ mod tests {
                     );
                     let bytes = request.into_body().collect().await.unwrap().to_bytes();
                     let claims = wire::Claims::decode(bytes.slice(5..)).unwrap();
-                    assert_eq!(claims.claims, [claim.clone()]);
+                    assert_eq!(claims.claims, std::slice::from_ref(&claim));
                     rpc_calls.fetch_add(1, Ordering::Relaxed);
                     let response = wire::UnprepareResponse {
                         claims: BTreeMap::from([(
