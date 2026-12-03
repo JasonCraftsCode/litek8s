@@ -6990,9 +6990,21 @@ impl ApiState {
             return Err(StoreError::Conflict);
         }
         events::mark_mirror(&mut mirrored, revision);
-        self.store
-            .mutate(MutationKind::Update, key, Some(mirrored), Some(peer_revision), precondition)
-            .map(|_| ())
+        let result = self.store.mutate(
+            MutationKind::Update, key.clone(), Some(mirrored), Some(peer_revision), precondition,
+        );
+        if matches!(result, Err(StoreError::Conflict)) {
+            // The deletion reconciler and the request can both try to mirror
+            // this exact committed write. A different primary or peer still
+            // needs to surface as a conflict without replaying the mutation.
+            let (source, peer) = self.store.event_pair(&source_key, &key);
+            if source.is_some_and(|(current, _)| current == revision)
+                && peer.is_some_and(|(_, current)| events::is_mirror(&current, stored))
+            {
+                return Ok(());
+            }
+        }
+        result.map(|_| ())
     }
 
     /// One observation of the Event's peer. `Ok(None)` is not an Event.
@@ -10243,6 +10255,31 @@ mod tests {
                 assert_eq!(current["metadata"]["finalizers"], json!(["foregroundDeletion"]));
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_delete_acknowledges_an_identical_mirror_written_during_reconciliation() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "held");
+        let alternate = event_peer(&core).unwrap();
+        api.create_object("", "events", Some("default"), json!({
+            "metadata": {"name":"held", "finalizers":["fixture.test/hold"]}
+        }))?;
+        let mut marked = api.store.get(&core).unwrap();
+        let old_revision = resource_version(&marked);
+        let peer = api.observe_event_peer(&core, &marked).unwrap().unwrap();
+        marked["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        let stored = api.store.update(core.clone(), marked, old_revision).unwrap();
+        api.reconcile_event_delete("default", "held")?;
+        assert!(events::is_mirror(&api.store.get(&alternate).unwrap(), &stored));
+        api.mirror_event("", &stored, Some(&peer)).unwrap();
+
+        let mut newer = api.store.get(&alternate).unwrap();
+        let revision = resource_version(&newer);
+        newer["metadata"]["finalizers"] = json!(["fixture.test/hold", "fixture.test/new"]);
+        api.store.update(alternate, newer, revision).unwrap();
+        assert_eq!(api.mirror_event("", &stored, Some(&peer)), Err(StoreError::Conflict));
         Ok(())
     }
 
