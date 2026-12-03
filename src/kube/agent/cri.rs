@@ -968,19 +968,18 @@ impl PodRuntime for CriPods {
             label_selector: selector,
             ..Default::default()
         };
-        let existing = self.containers(filter.clone()).await?;
-        let mut matching = None;
+        let mut existing = self.containers(filter.clone()).await?;
+        let matching = existing.iter().position(|container| {
+            container.labels.get(LABEL_HASH) == labels.get(LABEL_HASH)
+                && container.state() != api::ContainerState::ContainerExited
+        }).map(|index| existing.swap_remove(index));
+        let retained_log = matching.as_ref().and_then(|container| {
+            container.labels.get(LOG_PATH).or_else(|| labels.get(LOG_PATH)).map(String::as_str)
+        });
         let mut removed = HashSet::new();
         for container in existing {
-            if matching.is_none()
-                && container.labels.get(LABEL_HASH) == labels.get(LABEL_HASH)
-                && container.state() != api::ContainerState::ContainerExited
-            {
-                matching = Some(container);
-            } else {
-                self.remove(&container.id).await?;
-                removed.insert(container.id);
-            }
+            self.remove_with_retained_log(&container.id, retained_log).await?;
+            removed.insert(container.id);
         }
         if !removed.is_empty() {
             let current = self.containers(filter).await?;
@@ -1117,38 +1116,7 @@ impl PodRuntime for CriPods {
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
-        match self.owned_sandbox(id).await? {
-            Some(true) => self.remove_sandbox(id).await?,
-            Some(false) => {
-                let status = self.container_status(id).await?;
-                let _: api::RemoveContainerResponse = self
-                    .runtime(
-                        "RemoveContainer",
-                        api::RemoveContainerRequest {
-                            container_id: id.into(),
-                        },
-                        START_TIMEOUT,
-                    )
-                    .await?;
-                if let Some(status) = status
-                    && let Some(path) = status.labels.get(LOG_PATH).map(PathBuf::from)
-                    && path.starts_with(self.inner.root.join("logs"))
-                    && path.is_file()
-                {
-                    if let Err(error) = crate::obs::logs::archive(
-                        &self.inner.log_archive,
-                        &status.labels,
-                        std::slice::from_ref(&path),
-                    ) {
-                        eprintln!("node-agent: archiving CRI log for {id}: {error:#}");
-                    }
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            None => {}
-        }
-        self.inner.known.lock().unwrap().remove(id);
-        Ok(())
+        self.remove_with_retained_log(id, None).await
     }
 
     fn prune_pod_files(&self, keep: impl Fn(&str) -> bool) {
@@ -1437,6 +1405,43 @@ impl CriPods {
             }
             delay = (delay * 2).min(Duration::from_secs(30));
         }
+    }
+
+    async fn remove_with_retained_log(&self, id: &str, retained_log: Option<&str>) -> Result<()> {
+        match self.owned_sandbox(id).await? {
+            Some(true) => self.remove_sandbox(id).await?,
+            Some(false) => {
+                let status = self.container_status(id).await?;
+                let _: api::RemoveContainerResponse = self
+                    .runtime(
+                        "RemoveContainer",
+                        api::RemoveContainerRequest {
+                            container_id: id.into(),
+                        },
+                        START_TIMEOUT,
+                    )
+                    .await?;
+                if let Some(status) = status
+                    && let Some(path) = status.labels.get(LOG_PATH)
+                        .filter(|path| Some(path.as_str()) != retained_log)
+                        .map(PathBuf::from)
+                    && path.starts_with(self.inner.root.join("logs"))
+                    && path.is_file()
+                {
+                    if let Err(error) = crate::obs::logs::archive(
+                        &self.inner.log_archive,
+                        &status.labels,
+                        std::slice::from_ref(&path),
+                    ) {
+                        eprintln!("node-agent: archiving CRI log for {id}: {error:#}");
+                    }
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            None => {}
+        }
+        self.inner.known.lock().unwrap().remove(id);
+        Ok(())
     }
 
     async fn start_container(&self, id: &str, labels: HashMap<String, String>) -> Result<()> {

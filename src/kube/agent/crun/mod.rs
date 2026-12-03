@@ -183,6 +183,16 @@ fn read_runtime_meta<T: serde::de::DeserializeOwned>(directory: &Path) -> Result
     }
 }
 
+fn runtime_records<T: serde::de::DeserializeOwned>(root: &Path) -> Result<Vec<T>> {
+    let mut records = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        if let Some(record) = read_runtime_meta(&entry?.path())? {
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec(value)?)?;
@@ -267,12 +277,12 @@ impl CrunPods {
             }),
         };
         if let Some(ipam) = &pods.inner.ipam {
-            let live: HashSet<String> = pods.sandboxes().into_iter().map(|s| s.id).collect();
+            let live: HashSet<String> = pods.sandboxes()?.into_iter().map(|s| s.id).collect();
             ipam.lock().unwrap().release_unless(&live);
         }
         for meta in pods.containers()? {
             if let Some(pid) = pods.shim_pid(&meta.id) {
-                pods.watch_exit(meta.id.clone(), pid);
+                pods.watch_exit(meta.id.clone(), pid, pods.cgroup_dir(&meta.cgroup));
             } else if adopt_cgroup_watch(pods.container_running(&meta)) {
                 // The shim is gone. A populated cgroup still holds the workload,
                 // and a failed read is not proof it stopped. Install the watcher
@@ -341,27 +351,11 @@ impl CrunPods {
     }
 
     fn containers(&self) -> Result<Vec<ContainerMeta>> {
-        let mut containers = Vec::new();
-        for entry in std::fs::read_dir(self.inner.root.join("containers"))? {
-            let path = entry?.path().join("meta.json");
-            match std::fs::read(&path) {
-                Ok(bytes) => containers.push(serde_json::from_slice(&bytes)
-                    .with_context(|| format!("invalid container metadata in {}", path.display()))?),
-                // The metadata is installed atomically before launching the shim.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
-            }
-        }
-        Ok(containers)
+        runtime_records(&self.inner.root.join("containers"))
     }
 
-    fn sandboxes(&self) -> Vec<SandboxMeta> {
-        std::fs::read_dir(self.inner.root.join("sandboxes"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| read_json(&e.path().join("meta.json")))
-            .collect()
+    fn sandboxes(&self) -> Result<Vec<SandboxMeta>> {
+        runtime_records(&self.inner.root.join("sandboxes"))
     }
 
     /// The shim's pid while it (and so the container) is running.
@@ -425,9 +419,8 @@ impl CrunPods {
 
     /// Tell the agent when the shim is gone and its workload cgroup is empty.
     /// A dead shim with processes still in the cgroup is not an exit.
-    fn watch_exit(&self, id: String, pid: i32) {
+    fn watch_exit(&self, id: String, pid: i32, cgroup: PathBuf) {
         let tx = self.inner.exits_tx.clone();
-        let cgroup = self.container_meta(&id).map(|meta| self.cgroup_dir(&meta.cgroup));
         #[cfg(target_os = "linux")]
         {
             match sys::pidfd_open(pid) {
@@ -490,7 +483,7 @@ impl CrunPods {
     async fn sync_hostports(&self) -> Result<()> {
         let _held = self.inner.hostports.lock().await;
         let mut ports = Vec::new();
-        for s in self.sandboxes().iter().filter(|s| Self::sandbox_running(s)) {
+        for s in self.sandboxes()?.iter().filter(|s| Self::sandbox_running(s)) {
             if let Some(ip) = &s.ip {
                 for (i, (container_port, host_port, proto)) in s.host_ports.iter().enumerate() {
                     let host_ip = s.host_port_ips.get(i).cloned().unwrap_or_default();
@@ -734,8 +727,7 @@ impl CrunPods {
 }
 
 /// A missing cgroup is empty. A read error is not proof that it stopped.
-async fn wait_until_cgroup_clear(cgroup: Option<PathBuf>) {
-    let Some(cgroup) = cgroup else { return };
+async fn wait_until_cgroup_clear(cgroup: PathBuf) {
     loop {
         match cgroup_populated(&cgroup) {
             Ok(false) => return,
@@ -958,7 +950,7 @@ impl PodRuntime for CrunPods {
     }
 
     async fn run_sandbox(&self, spec: &SandboxSpec) -> Result<SandboxInfo> {
-        for old in self.sandboxes().into_iter().filter(|s| s.name == spec.name) {
+        for old in self.sandboxes()?.into_iter().filter(|s| s.name == spec.name) {
             let removed = self.remove(&old.id).await;
             if self.inner.cni.is_some() {
                 removed?;
@@ -967,7 +959,6 @@ impl PodRuntime for CrunPods {
         let id = image::random_hex(16);
         let short = &id[..12];
         let dir = self.sandbox_dir(&id);
-        std::fs::create_dir_all(dir.join("shm"))?;
         let mut meta = SandboxMeta {
             id: id.clone(),
             name: spec.name.clone(),
@@ -994,7 +985,13 @@ impl PodRuntime for CrunPods {
         if let (Some(network), Some(namespace)) = (&self.inner.cni, &meta.netns) {
             meta.cni = Some(network.attachment(&id, PathBuf::from(namespace), spec)?);
         }
-        write_json(&dir.join("meta.json"), &meta)?;
+        let prepared = std::fs::create_dir_all(dir.join("shm"))
+            .map_err(anyhow::Error::from)
+            .and_then(|()| write_json(&dir.join("meta.json"), &meta));
+        if let Err(error) = prepared {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(error);
+        }
         let result = async {
             sys::mount_tmpfs(&dir.join("shm"), "mode=1777,size=65536k")?;
             let mut ip = match &self.inner.ipam {
@@ -1074,15 +1071,18 @@ impl PodRuntime for CrunPods {
         let id = image::random_hex(16);
         let dir = self.container_dir(&id);
         std::fs::create_dir_all(&dir)?;
-        let meta = match self.create_container(&id, &dir, &sandbox, spec, pid) {
-            Ok(m) => m,
+        let prepared = self.create_container(&id, &dir, &sandbox, spec, pid).and_then(|meta| {
+            write_json(&dir.join("meta.json"), &meta)?;
+            Ok(meta)
+        });
+        let meta = match prepared {
+            Ok(meta) => meta,
             Err(e) => {
                 sys::unmount(&dir.join("rootfs"));
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(e);
             }
         };
-        write_json(&dir.join("meta.json"), &meta)?;
         let mut cmd = tokio::process::Command::new(if cfg!(target_os = "linux") { "/proc/self/exe" } else { "litek8s" });
         cmd.arg0("litek8s")
             .arg("crun-shim")
@@ -1109,7 +1109,7 @@ impl PodRuntime for CrunPods {
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
         }
         match std::fs::read_to_string(dir.join("shim.pid")).ok().and_then(|p| p.trim().parse().ok()) {
-            Some(pid) => self.watch_exit(id.clone(), pid),
+            Some(pid) => self.watch_exit(id.clone(), pid, self.cgroup_dir(&meta.cgroup)),
             None => self.watch_cgroup(id.clone(), self.cgroup_dir(&meta.cgroup)),
         }
         Ok(id)
@@ -1199,7 +1199,7 @@ impl PodRuntime for CrunPods {
 
     async fn list(&self) -> Result<Vec<RuntimeContainer>> {
         let mut out: Vec<RuntimeContainer> = self
-            .sandboxes()
+            .sandboxes()?
             .into_iter()
             .map(|s| RuntimeContainer { running: Self::sandbox_running(&s), state_unknown: false, id: s.id, labels: s.labels })
             .collect();
@@ -1464,6 +1464,7 @@ mod device_plugin_teardown_tests {
                 apparmor: false,
             }),
         };
+        std::fs::create_dir_all(root.path().join("sandboxes"))?;
         let id = "live";
         let bundle = runtime.container_dir(id);
         let cgroup = runtime.cgroup_dir("/litek8s/pod/live");
@@ -1483,7 +1484,13 @@ mod device_plugin_teardown_tests {
         assert!(runtime.remove(id).await.is_err());
         std::fs::remove_file(&file)?;
         assert!(runtime.inspect(id).await.unwrap_err().to_string().contains("cannot read"));
+        assert!(runtime.list().await.is_err());
         std::fs::write(&file, saved)?;
+        let invalid_sandbox = runtime.sandbox_dir("bad-sandbox");
+        std::fs::create_dir_all(&invalid_sandbox)?;
+        std::fs::write(invalid_sandbox.join("meta.json"), b"{")?;
+        assert!(runtime.list().await.is_err());
+        std::fs::remove_dir_all(invalid_sandbox)?;
 
         assert!(runtime.remove(id).await.unwrap_err().to_string().contains("still has live processes"));
         assert!(file.exists());
@@ -1570,8 +1577,11 @@ mod device_plugin_teardown_tests {
         })?;
         let mut exits = runtime.inner.exits_rx.lock().unwrap().take().unwrap();
         // The pid is already gone. The populated cgroup still owns the device.
-        runtime.watch_exit(id.into(), i32::MAX);
+        let metadata = std::fs::read(bundle.join("meta.json"))?;
+        std::fs::remove_file(bundle.join("meta.json"))?;
+        runtime.watch_exit(id.into(), i32::MAX, cgroup);
         assert!(tokio::time::timeout(Duration::from_millis(150), exits.recv()).await.is_err());
+        std::fs::write(bundle.join("meta.json"), metadata)?;
         assert!(runtime.container_running(&runtime.container_meta(id).unwrap())?);
         std::fs::write(&events, "populated 0\nfrozen 0\n")?;
         let exited = tokio::time::timeout(Duration::from_secs(2), exits.recv()).await?.context("shim exit after the cgroup cleared")?;
