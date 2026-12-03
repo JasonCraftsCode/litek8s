@@ -3311,11 +3311,11 @@ fn project_claim(rt: &ResourceType, mut object: Value) -> Value {
     object
 }
 
-/// Status dry-run never reaches the committed response, which is where a
-/// legacy claim gains its sibling snapshot field. Project it here so the
-/// dry-run body has the same spec shape as the write it previews.
+/// Match the committed response's projection for HPAs and legacy claim status.
 fn dry_run_object(rt: &ResourceType, sub: Option<&str>, object: Value) -> Value {
-    if sub == Some("status") {
+    if super::controllers::hpa::api::versioned(rt) {
+        serve_builtin(rt, object)
+    } else if sub == Some("status") {
         project_claim(rt, object)
     } else {
         object
@@ -4022,7 +4022,7 @@ impl ApiState {
         super::controllers::csi::restore_publication_annotations(keys, None, &mut obj);
         self.finish_volume_assignment(rt, ns.unwrap_or_default(), None, &mut obj, None, req.dry_run())?;
         if req.dry_run() {
-            return Ok(json_response(StatusCode::CREATED, &obj));
+            return Ok(json_response(StatusCode::CREATED, &dry_run_object(rt, None, obj)));
         }
         let mut obj = self.to_storage(rt, obj).await?;
         let _service_ips = self.lock_service_ips(rt, &obj, None).await?;
@@ -4219,7 +4219,7 @@ impl ApiState {
                     super::controllers::csi::restore_publication_annotations(keys, None, &mut obj);
                     self.finish_volume_assignment(rt, ns.unwrap_or_default(), None, &mut obj, None, req.dry_run())?;
                     if req.dry_run() {
-                        return Ok(json_response(StatusCode::CREATED, &obj));
+                        return Ok(json_response(StatusCode::CREATED, &dry_run_object(rt, None, obj)));
                     }
                     let obj = self.to_storage(rt, obj).await?;
                     let _service_ips = self.lock_service_ips(rt, &obj, None).await?;

@@ -48,6 +48,8 @@ pub(crate) fn defaults(obj: &mut Value) {
             }
             if scale_up && rule.get("stabilizationWindowSeconds").is_none_or(Value::is_null) {
                 rule.insert("stabilizationWindowSeconds".into(), json!(0));
+            } else if rule.get("stabilizationWindowSeconds") == Some(&Value::Null) {
+                rule.remove("stabilizationWindowSeconds");
             }
             if rule.get("policies").is_none_or(Value::is_null) {
                 let percent = json!({"type": "Percent", "value": 100, "periodSeconds": 15});

@@ -1830,6 +1830,40 @@ async fn hpa_versions_preserve_resource_metrics_and_behavior() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn hpa_behavior_defaults_match_dry_run_and_committed_versions() -> Result<()> {
+    let addr = start().await?;
+    let annotation = "autoscaling.alpha.kubernetes.io/behavior";
+    for version in ["v1", "v2"] {
+        let collection = format!("/apis/autoscaling/{version}/namespaces/default/horizontalpodautoscalers");
+        let mut object = json!({
+            "metadata": {"name": format!("behavior-{version}")},
+            "spec": {"maxReplicas": 5, "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}}
+        });
+        if version == "v1" {
+            object["metadata"]["annotations"][annotation] = json!(r#"{"ScaleDown":{"StabilizationWindowSeconds":null}}"#);
+        } else {
+            object["spec"]["behavior"] = json!({"scaleDown": {"stabilizationWindowSeconds": null}});
+        }
+        let (code, dry) = call(&addr, "POST", &format!("{collection}?dryRun=All"), "application/json", &object.to_string()).await?;
+        assert_eq!(code, 201, "{dry}");
+        let (code, live) = post(&addr, &collection, object).await?;
+        assert_eq!(code, 201, "{live}");
+        if version == "v1" {
+            let behavior: Value = serde_json::from_str(live["metadata"]["annotations"][annotation].as_str().context("v1 behavior")?)?;
+            assert_eq!(behavior["ScaleUp"]["StabilizationWindowSeconds"], 0);
+            assert!(behavior["ScaleDown"].get("StabilizationWindowSeconds").is_none());
+            assert_eq!(dry["metadata"]["annotations"][annotation], live["metadata"]["annotations"][annotation]);
+        } else {
+            let behavior = &live["spec"]["behavior"];
+            assert_eq!(behavior["scaleUp"]["stabilizationWindowSeconds"], 0);
+            assert!(behavior["scaleDown"].get("stabilizationWindowSeconds").is_none());
+            assert_eq!(dry["spec"]["behavior"], *behavior);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?.to_string();
