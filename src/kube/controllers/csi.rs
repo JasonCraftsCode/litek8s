@@ -61,10 +61,16 @@ pub(crate) fn protected_children(
     api: &ApiState,
     namespace: &str,
 ) -> Vec<crate::kube::store::ObjectKey> {
+    let snapshots = api.integrations().enable_csi;
     api.store()
         .objects_in_namespace(namespace)
         .into_iter()
-        .filter_map(|(key, object)| protected_child(&key, &object).then_some(key))
+        .filter(|(key, object)| {
+            // CSI-disabled cleanup, including a namespace held for a bundled
+            // local claim, has no snapshot controller to clear finalizers.
+            (snapshots || key.group != "snapshot.storage.k8s.io" || key.resource != "volumesnapshots") && protected_child(key, object)
+        })
+        .map(|(key, _)| key)
         .collect()
 }
 
@@ -82,6 +88,37 @@ pub(crate) fn protected_child(key: &crate::kube::store::ObjectKey, object: &Valu
     }
 }
 
+/// Pending claims that restore a snapshot this namespace is still waiting on.
+///
+/// They have no PVC protection finalizer when nothing can bind them, but
+/// snapshot-controller v8.2.0 still treats `spec.dataSource` as a restore in
+/// progress and keeps the snapshot finalizer until the claim is gone.
+fn pending_restore_claims(api: &ApiState, namespace: &str, snapshots: &BTreeSet<String>) -> Vec<crate::kube::store::ObjectKey> {
+    if snapshots.is_empty() {
+        return Vec::new();
+    }
+    api.store().list("", "persistentvolumeclaims", Some(namespace)).0.into_iter().filter_map(|claim| {
+        let source = crate::kube::defaults::snapshot_source(&claim)?;
+        let name = source.get("name").and_then(Value::as_str)?;
+        if !snapshots.contains(name) {
+            return None;
+        }
+        let source_namespace = source.get("namespace").and_then(Value::as_str).unwrap_or("");
+        if !source_namespace.is_empty() && source_namespace != namespace {
+            return None;
+        }
+        let phase = s(&claim, "/status/phase");
+        if phase != "Pending" && !phase.is_empty() {
+            return None;
+        }
+        let volume = s(&claim, "/spec/volumeName");
+        if !volume.is_empty() && api.get_object("", "persistentvolumes", "", volume).is_some() {
+            return None;
+        }
+        Some(crate::kube::store::ObjectKey::new("", "persistentvolumeclaims", namespace, &util::name(&claim)))
+    }).collect()
+}
+
 pub(crate) fn reconcile_namespace(
     api: &ApiState,
     namespace: &str,
@@ -93,6 +130,21 @@ pub(crate) fn reconcile_namespace(
         return Ok(None);
     }
     let mut children = protected_children(api, namespace);
+    // Snapshot controller v8.2.0 will not drop a snapshot finalizer while a
+    // Pending restore claim still names that snapshot. An empty storage
+    // class and no PV never receives the PVC protection finalizer, so the
+    // claim has to be deleted with the snapshot or the namespace waits
+    // across every resync.
+    let snapshots = children
+        .iter()
+        .filter(|child| child.group == "snapshot.storage.k8s.io" && child.resource == "volumesnapshots")
+        .map(|child| child.name.clone())
+        .collect::<BTreeSet<_>>();
+    for claim in pending_restore_claims(api, namespace, &snapshots) {
+        if !children.contains(&claim) {
+            children.push(claim);
+        }
+    }
     if children.is_empty() {
         return super::misc::reconcile_namespace(api, namespace);
     }

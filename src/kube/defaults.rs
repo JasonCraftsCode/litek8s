@@ -373,6 +373,37 @@ pub(crate) fn normalize_snapshot_source(obj: &mut Value) {
     set_default(spec, "dataSourceRef", local);
 }
 
+/// The snapshot source immutability compares. A same-namespace source has no
+/// namespace; a legacy cross-namespace `dataSourceRef` keeps its namespace.
+/// Name alone is not enough: `other/backup` and a local `backup` are different
+/// sources, as are two different namespaces with the same snapshot name.
+pub(crate) fn snapshot_source_identity(claim: &Value) -> Option<Value> {
+    let source = snapshot_source(claim)?;
+    let mut identity = serde_json::Map::new();
+    for key in ["apiGroup", "kind", "name"] {
+        if let Some(value) = source.get(key).filter(|value| !value.is_null()) {
+            identity.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(namespace) = source.get("namespace").and_then(Value::as_str).filter(|namespace| !namespace.is_empty()) {
+        identity.insert("namespace".into(), json!(namespace));
+    }
+    Some(Value::Object(identity))
+}
+
+/// Put the spec that was stored back. Status admission can see a webhook
+/// rewrite it; the status subresource does not persist that rewrite.
+pub(crate) fn restore_stored_spec(old: &Value, obj: &mut Value) {
+    match old.get("spec") {
+        Some(spec) => obj["spec"] = spec.clone(),
+        None => {
+            if let Some(map) = obj.as_object_mut() {
+                map.remove("spec");
+            }
+        }
+    }
+}
+
 pub fn pvc(obj: &mut Value, old: Option<&Value>) {
     normalize_snapshot_source(obj);
     let spec = obj_entry(obj, "spec");

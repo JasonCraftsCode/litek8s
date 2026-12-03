@@ -670,3 +670,98 @@ impl Manager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn manager(api: Arc<ApiState>) -> Manager {
+        Manager {
+            api,
+            queue: BTreeSet::new(),
+            timers: BTreeMap::new(),
+            deleted: BTreeMap::new(),
+            unschedulable: BTreeSet::new(),
+            health: HashMap::new(),
+            pending: HashMap::new(),
+            gc_scan: None,
+            gc_rescan: false,
+            hpa: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_drops_pending_restores_that_block_snapshot_cleanup() {
+        const SNAPSHOTS: &str = "volumesnapshots";
+        const SNAPSHOT_GROUP: &str = "snapshot.storage.k8s.io";
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.set_enable_csi(true);
+        let api = Arc::new(api);
+        api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": format!("{SNAPSHOTS}.{SNAPSHOT_GROUP}")},
+            "spec": {
+                "group": SNAPSHOT_GROUP,
+                "scope": "Namespaced",
+                "names": {"plural": SNAPSHOTS, "singular": "volumesnapshot", "kind": "VolumeSnapshot"},
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": {"openAPIV3Schema": {"type": "object", "properties": {"spec": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}}}}
+                }]
+            }
+        })).unwrap();
+        let namespace = "snap-restore";
+        api.create_object("", "namespaces", None, json!({"metadata": {"name": namespace}})).unwrap();
+        api.create_object(SNAPSHOT_GROUP, SNAPSHOTS, Some(namespace), json!({
+            "metadata": {"name": "backup", "finalizers": ["snapshot.storage.kubernetes.io/volumesnapshot-bound-protection"]},
+            "spec": {"source": {"persistentVolumeClaimName": "source"}},
+        })).unwrap();
+        let claim = api.create_object("", "persistentvolumeclaims", Some(namespace), json!({
+            "metadata": {"name": "pending-restore"},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}},
+                "storageClassName": "",
+                "dataSource": {"apiGroup": SNAPSHOT_GROUP, "kind": "VolumeSnapshot", "name": "backup"},
+            }
+        })).unwrap();
+        assert_eq!(claim["spec"]["storageClassName"], "");
+        assert_eq!(claim["status"]["phase"], "Pending");
+        assert!(claim.pointer("/metadata/finalizers").is_none());
+        api.delete_named("", "namespaces", "", namespace).unwrap();
+        assert!(api.get_object("", "persistentvolumeclaims", namespace, "pending-restore").is_some());
+        assert!(api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, namespace, "backup").unwrap()["metadata"].get("deletionTimestamp").is_none());
+
+        let mut started = manager(api.clone());
+        started.resync();
+        started.process();
+        assert!(api.get_object("", "persistentvolumeclaims", namespace, "pending-restore").is_none());
+        let snapshot = api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, namespace, "backup").unwrap();
+        assert!(snapshot["metadata"].get("deletionTimestamp").is_some());
+        assert!(!snapshot["metadata"]["finalizers"].as_array().unwrap().is_empty());
+        assert!(api.get_object("", "namespaces", "", namespace).is_some());
+        drop(started);
+
+        let mut restarted = manager(api.clone());
+        restarted.resync();
+        restarted.process();
+        assert!(api.get_object("", "persistentvolumeclaims", namespace, "pending-restore").is_none());
+        assert!(api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, namespace, "backup").is_some());
+        assert!(api.get_object("", "namespaces", "", namespace).is_some());
+        drop(restarted);
+
+        let mut finished = api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, namespace, "backup").unwrap();
+        finished["metadata"]["finalizers"] = json!([]);
+        api.update_object(SNAPSHOT_GROUP, SNAPSHOTS, finished).unwrap();
+        assert!(api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, namespace, "backup").is_none());
+        assert!(csi::reconcile_namespace(&api, namespace).unwrap().is_none());
+        assert!(api.get_object("", "namespaces", "", namespace).is_none());
+    }
+}

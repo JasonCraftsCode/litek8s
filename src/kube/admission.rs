@@ -170,6 +170,25 @@ fn webhook_matches(api: &ApiState, hook: &Value, a: &Attributes, obj: &Value) ->
     true
 }
 
+/// After mutating admission, make the PVC match what will be persisted.
+///
+/// A mutator can remove `dataSource` and leave only `dataSourceRef`. The
+/// stored claim gets the sibling back, so a validator that requires the two
+/// fields to match must see that pair. A status webhook can instead rewrite
+/// the spec; that rewrite is discarded and validators see the stored spec.
+fn settle_pvc_admission(a: &Attributes<'_>, obj: &mut Value) {
+    if a.operation == "DELETE" || !a.rt.group.is_empty() || a.rt.plural != "persistentvolumeclaims" {
+        return;
+    }
+    if a.sub.is_some() {
+        if let Some(old) = a.old {
+            super::defaults::restore_stored_spec(old, obj);
+        }
+        return;
+    }
+    super::defaults::normalize_snapshot_source(obj);
+}
+
 /// Run mutating then validating webhooks on `obj`; returns the (possibly
 /// patched) object.
 pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Value) -> Result<Value, ApiError> {
@@ -178,6 +197,12 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
         return Ok(obj);
     }
     for (plural, mutating) in [("mutatingwebhookconfigurations", true), ("validatingwebhookconfigurations", false)] {
+        // Mutating webhooks can drop or rewrite a snapshot source. Validating
+        // webhooks and policies have to see the claim that will be stored:
+        // the normalized pair, or the exact spec of a status update.
+        if !mutating {
+            settle_pvc_admission(a, &mut obj);
+        }
         let (mut configs, _) = api.store().list("admissionregistration.k8s.io", plural, None);
         if configs.is_empty() {
             continue;

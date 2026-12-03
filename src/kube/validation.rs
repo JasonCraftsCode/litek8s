@@ -147,9 +147,7 @@ fn pvc_snapshot_source(claim: &Value, old: Option<&Value>, errs: &mut Vec<String
             errs.push("spec.dataSource: Invalid value: a VolumeSnapshot name must be a DNS subdomain".into());
         }
     }
-    if let Some(old) = old
-        && super::defaults::snapshot_source(old).map(|source| &source["name"]) != snapshot.map(|source| &source["name"])
-    {
+    if let Some(old) = old && super::defaults::snapshot_source_identity(old) != super::defaults::snapshot_source_identity(claim) {
         errs.push("spec.dataSource: Forbidden: snapshot source is immutable after creation".into());
     }
 }

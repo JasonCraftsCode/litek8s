@@ -279,15 +279,18 @@ Quiesce writes before taking a snapshot. Wait for the snapshot's
 `spec.dataSourceRef` or `spec.dataSource` on that claim with API group
 `snapshot.storage.k8s.io`, kind `VolumeSnapshot`, and the snapshot name.
 Request at least the snapshot's `status.restoreSize`. Snapshot controller
-v8.2.0 treats `spec.dataSource` as the restore in progress. The external
-provisioner follows `spec.dataSourceRef` when that field is set. litek8s
-writes both fields for a same-namespace VolumeSnapshot on create, replace,
-and patch, and checks them again after mutating admission so both
-components see the admitted claim. A claim already stored with only one of
-those fields is served with both on get, list, and watch. Serving it leaves
-the stored object unchanged, and a status update leaves the stored spec
-unchanged. If both fields are present, they must agree. A namespace on
-`dataSourceRef` stays only on that field. litek8s rejects explicit
+v8.2.0 treats `spec.dataSource` as the restore in progress. External
+provisioner v5.2.0 reads `spec.dataSource` first and falls back to
+`spec.dataSourceRef`. litek8s writes both fields for a same-namespace
+VolumeSnapshot on create, replace, and patch, and normalizes them again
+after mutating admission so validating admission and both components see
+the admitted claim. A claim already stored with only one of those fields
+is served with both on get, list, and watch, and a JSON patch is applied
+to that same view. Serving it leaves the stored object unchanged. A status
+update, including one whose webhook edits the spec, stores the new status
+and the exact spec that was already stored. If both fields are present,
+they must agree. A namespace on `dataSourceRef` stays only on that field,
+and that full source identity stays immutable. litek8s rejects explicit
 cross-namespace snapshot references. Check the restored data before
 switching the workload to the new claim.
 
@@ -300,17 +303,25 @@ delete the content while the driver and sidecar are available. Leave both
 snapshot components running until the requested deletions complete. With
 CSI enabled, deleting a namespace that still contains a VolumeSnapshot with
 a finalizer keeps that namespace until the snapshot controller removes the
-finalizer and records Delete-policy cleanup. Other custom resources in the
-namespace are removed directly once the protected objects are gone. With
-CSI disabled, namespace deletion removes VolumeSnapshot together with those
-other custom resources. The hostpath fixture stores its snapshots on the
-selected worker, so losing that worker's storage also loses its snapshots.
+finalizer and records Delete-policy cleanup. Pending restore claims for
+those snapshots are deleted even when they have no PVC protection
+finalizer, including after a restart, so the snapshot controller is not
+left waiting on them. Other custom resources in the namespace are removed
+directly once the protected objects are gone. With CSI disabled, namespace
+deletion removes VolumeSnapshot together with those other custom resources
+and does not wait on a snapshot finalizer. The hostpath fixture stores its
+snapshots on the selected worker, so losing that worker's storage also
+loses its snapshots.
 
 The pinned hostpath fixture provisions dynamic volumes. Those PVs carry
 `pv.kubernetes.io/provisioned-by` and the external-provisioner finalizer,
-and Delete reclaim waits for that finalizer. A static PV has no provisioner
-annotation, so the CSI reconciler retains it after the claim is released.
-The gate's checksum, Retain, and Delete checks use the dynamic volumes.
+and Delete reclaim waits for that finalizer. litek8s deletes a dynamic
+Delete PV only when that annotation and finalizer are both present.
+External provisioner v5.2.0 can still recognize an unannotated static CSI
+PV by its driver and delete the backing volume once the PV is Released
+with reclaim policy `Delete`. Use `Retain` when that backing volume must
+be preserved. The gate's checksum, Retain, and Delete checks use the
+dynamic volumes.
 Restore creates a new dynamic PV from the snapshot. The gate deletes the
 source volume before it checks the restored checksum, which is the
 snapshot's data.
