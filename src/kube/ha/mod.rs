@@ -1153,7 +1153,8 @@ pub async fn serve(state: &Arc<ApiState>, mut req: Request<Incoming>) -> Respons
                 Err(r) => return r,
             };
             let node = req["node"].as_str().unwrap_or_default();
-            match crate::kube::join::allocate_pod_cidr(state, node, req["requested"].as_str()) {
+            let provided_node_ip = req["providedNodeIP"].as_str().and_then(|ip| ip.parse().ok());
+            match crate::kube::join::allocate_pod_cidr(state, node, req["requested"].as_str(), provided_node_ip) {
                 Ok(cidr) => json_reply(StatusCode::OK, &json!({"cidr": cidr})),
                 Err(e) => error(StatusCode::CONFLICT, e.to_string()),
             }
