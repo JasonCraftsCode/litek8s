@@ -3409,6 +3409,10 @@ fn is_pods(rt: &ResourceType) -> bool {
     rt.group.is_empty() && rt.plural == "pods"
 }
 
+fn is_storage_version_migration(rt: &ResourceType) -> bool {
+    rt.group == "storagemigration.k8s.io" && rt.kind == "StorageVersionMigration"
+}
+
 pub(super) fn is_dra_claim_status(rt: &ResourceType, sub: Option<&str>) -> bool {
     sub == Some("status") && is_dra_claim(rt)
 }
@@ -5789,6 +5793,9 @@ impl ApiState {
             meta.insert("generation".into(), json!(1));
             map.remove("status");
         }
+        if is_storage_version_migration(rt) {
+            map.insert("status".into(), json!({}));
+        }
         self.validate_dra_shape(rt, obj, None, None)?;
         self.default_by_kind(rt, obj, None)?;
         if is_pods(rt) {
@@ -5983,11 +5990,7 @@ impl ApiState {
                     peer: None,
                 });
             }
-            if rt.group == "storagemigration.k8s.io" && rt.kind == "StorageVersionMigration" {
-                let errors = super::validation::storage_version_migration_status(&result, old);
-                if !errors.is_empty() {
-                    return Err(ApiError::invalid_fields(rt, url_name, &errors));
-                }
+            if is_storage_version_migration(rt) {
                 return Ok(PreparedUpdate { object: result, peer: None });
             }
             // The stock cloud Service controller owns its cleanup finalizer
@@ -8605,6 +8608,19 @@ impl ApiState {
         &self, attrs: &admission::Attributes<'_>, obj: &mut Value, allocation: &mut ServiceAllocation<'_>,
     ) -> Result<(), ApiError> {
         enforce_effective_pod_affinity(attrs, obj)?;
+        if attrs.sub == Some("status") && is_storage_version_migration(attrs.rt)
+            && let Some(old) = attrs.old
+        {
+            defaults::restore_stored_spec(old, obj);
+            obj["metadata"] = old["metadata"].clone();
+            if obj.get("status").is_none_or(Value::is_null) {
+                obj["status"] = json!({});
+            }
+            let errors = super::validation::storage_version_migration_status(obj, old);
+            if !errors.is_empty() {
+                return Err(ApiError::invalid_fields(attrs.rt, attrs.name, &errors));
+            }
+        }
         if matches!(attrs.operation, "CREATE" | "UPDATE") {
             self.settle_service_write(attrs, obj, allocation)?;
             if attrs.operation == "CREATE" && is_service(attrs.rt) {

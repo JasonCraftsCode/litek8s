@@ -1178,14 +1178,18 @@ async fn stable_storage_resources_validate_spec_edits_and_migration_status() -> 
     })).await?;
     assert_eq!(code, 201, "{migration}");
     assert_eq!(migration["kind"], "StorageVersionMigration");
-    assert!(migration.pointer("/status/resourceVersion").is_none());
+    assert_eq!(migration["status"], json!({}));
     assert_eq!(call(&addr, "PATCH", &format!("{MIGRATIONS}/objects"), "application/merge-patch+json",
         r#"{"spec":{"resource":{"resource":"secrets"}}}"#).await?.0, 422);
     let status = json!({"status": {"conditions": [{
         "type": "TestCondition", "status": "True", "reason": "TestReason", "message": "TestMessage",
         "lastTransitionTime": "2026-01-01T00:00:00Z",
     }], "resourceVersion": "42"}});
-    let (code, updated) = call(&addr, "PATCH", STATUS, "application/merge-patch+json", &status.to_string()).await?;
+    let status_patch = json!([
+        {"op": "add", "path": "/status/conditions", "value": status["status"]["conditions"]},
+        {"op": "add", "path": "/status/resourceVersion", "value": "42"},
+    ]);
+    let (code, updated) = call(&addr, "PATCH", STATUS, "application/json-patch+json", &status_patch.to_string()).await?;
     assert_eq!(code, 200, "{updated}");
     assert_eq!(updated["status"], status["status"]);
     let (code, updated) = call(&addr, "PATCH", STATUS, "application/merge-patch+json",
