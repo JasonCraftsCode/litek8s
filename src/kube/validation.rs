@@ -27,12 +27,7 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         }
         ("", "PodTemplate") => pod_template(obj.get("template"), "template", &mut errs),
         ("", "ReplicationController") => pod_template(obj.pointer("/spec/template"), "spec.template", &mut errs),
-        ("", "Pod") => {
-            pod_spec(obj.get("spec"), "spec", &mut errs);
-            if let Some(old) = old && super::defaults::inter_pod_affinity_changed(obj, old) {
-                errs.push(format!("spec: Forbidden: {POD_SPEC_IMMUTABLE}"));
-            }
-        }
+        ("", "Pod") => pod_spec(obj.get("spec"), "spec", &mut errs),
         ("", "Service") => service(obj, &mut errs),
         ("autoscaling", "HorizontalPodAutoscaler") => errs.extend(super::controllers::hpa::api::validate(obj)),
         _ => {}
@@ -290,6 +285,7 @@ fn pod_template(template: Option<&Value>, path: &str, errs: &mut Vec<String>) {
     labels(meta.and_then(|m| m.get("labels")), &format!("{path}.metadata.labels"), errs);
     annotations(meta.and_then(|m| m.get("annotations")), &format!("{path}.metadata.annotations"), errs);
     pod_spec(template.and_then(|t| t.get("spec")), &format!("{path}.spec"), errs);
+    affinity_preference_weights(template.and_then(|t| t.get("spec")), &format!("{path}.spec"), errs);
 }
 
 /// The parts of `ValidatePodSpec` clients run into most: containers (at
@@ -322,7 +318,6 @@ fn pod_spec(spec: Option<&Value>, path: &str, errs: &mut Vec<String>) {
             }
         }
     }
-    affinity_preference_weights(spec, path, errs);
     match spec.and_then(|s| s.get("restartPolicy")).and_then(Value::as_str) {
         // Unset or empty is defaulted, or left to the Job's own check.
         None | Some("" | "Always" | "OnFailure" | "Never") => {}
@@ -408,15 +403,120 @@ pub(crate) fn preferred_affinity_weight(weight: Option<&Value>) -> Option<i32> {
     (1..=100).contains(&value).then_some(value)
 }
 
-/// Weight and immutability errors for the effective Pod, after mutating
+/// Affinity errors for the effective Pod, after mutating
 /// admission. `old` is `None` on create.
 pub(crate) fn pod_affinity_errors(obj: &Value, old: Option<&Value>) -> Vec<String> {
     let mut errs = Vec::new();
     affinity_preference_weights(obj.get("spec"), "spec", &mut errs);
+    for field in ["podAffinity", "podAntiAffinity"] {
+        let rules = obj.pointer(&format!("/spec/affinity/{field}"));
+        for (preference, weighted) in [
+            ("requiredDuringSchedulingIgnoredDuringExecution", false),
+            ("preferredDuringSchedulingIgnoredDuringExecution", true),
+        ] {
+            let terms = rules.and_then(|rules| rules.get(preference)).and_then(Value::as_array);
+            for (index, term) in terms.into_iter().flatten().enumerate() {
+                let path = format!("spec.affinity.{field}.{preference}[{index}]");
+                if weighted {
+                    validate_affinity_term(term.get("podAffinityTerm"), &format!("{path}.podAffinityTerm"), &mut errs);
+                } else {
+                    validate_affinity_term(Some(term), &path, &mut errs);
+                }
+            }
+        }
+    }
     if let Some(old) = old && super::defaults::inter_pod_affinity_changed(obj, old) {
         errs.push(format!("spec: Forbidden: {POD_SPEC_IMMUTABLE}"));
     }
     errs
+}
+
+fn validate_affinity_term(term: Option<&Value>, path: &str, errs: &mut Vec<String>) {
+    let topology = term.and_then(|term| term.get("topologyKey")).and_then(Value::as_str).unwrap_or_default();
+    if topology.is_empty() {
+        errs.push(format!("{path}.topologyKey: Required value: can not be empty"));
+    }
+    for msg in is_qualified_name(topology) {
+        errs.push(format!("{path}.topologyKey: Invalid value: {}: {msg}", quote(topology)));
+    }
+    let Some(term) = term else { return };
+    for namespace in term.get("namespaces").and_then(Value::as_array).into_iter().flatten() {
+        let namespace = namespace.as_str().unwrap_or_default();
+        for msg in is_dns1123_label(namespace) {
+            errs.push(format!("{path}.namespace: Invalid value: {}: {msg}", quote(namespace)));
+        }
+    }
+    for field in ["labelSelector", "namespaceSelector"] {
+        if let Some(selector) = term.get(field).filter(|selector| !selector.is_null()) {
+            validate_affinity_selector(selector, &format!("{path}.{field}"), errs);
+        }
+    }
+    validate_affinity_label_keys(term, path, errs);
+}
+
+fn validate_affinity_label_keys(term: &Value, path: &str, errs: &mut Vec<String>) {
+    let keys = |field| term.get(field).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let selector = term.get("labelSelector").filter(|selector| !selector.is_null());
+    let matches = keys("matchLabelKeys");
+    let mismatches = keys("mismatchLabelKeys");
+    for (field, keys) in [("matchLabelKeys", matches), ("mismatchLabelKeys", mismatches)] {
+        if selector.is_none() && !keys.is_empty() {
+            errs.push(format!("{path}.{field}: Forbidden: must not be specified when labelSelector is not set"));
+            continue;
+        }
+        for (index, key) in keys.iter().enumerate() {
+            let key = key.as_str().unwrap_or_default();
+            for msg in is_qualified_name(key) {
+                errs.push(format!("{path}.{field}[{index}]: Invalid value: {}: {msg}", quote(key)));
+            }
+        }
+    }
+    for (index, key) in matches.iter().enumerate() {
+        if mismatches.contains(key) {
+            errs.push(format!("{path}.matchLabelKeys[{index}]: Invalid value: {key}: exists in both matchLabelKeys and mismatchLabelKeys"));
+        }
+    }
+    let Some(selector) = selector else { return };
+    let mut seen: std::collections::HashSet<&str> = selector.get("matchLabels")
+        .and_then(Value::as_object).into_iter().flat_map(|labels| labels.keys().map(String::as_str)).collect();
+    for expr in selector.get("matchExpressions").and_then(Value::as_array).into_iter().flatten() {
+        let Some(key) = expr.get("key").and_then(Value::as_str) else { continue };
+        // The create strategy has already added an expression for a matching
+        // Pod label. A second occurrence of that key came from the caller.
+        if !seen.insert(key)
+            && let Some(index) = matches.iter().position(|value| value.as_str() == Some(key))
+        {
+            errs.push(format!("{path}[{index}]: Invalid value: {}: exists in both matchLabelKeys and labelSelector", quote(key)));
+        }
+    }
+}
+
+fn validate_affinity_selector(selector: &Value, path: &str, errs: &mut Vec<String>) {
+    if !selector.is_object() {
+        errs.push(format!("{path}: Invalid value: must be an object"));
+        return;
+    }
+    labels(selector.get("matchLabels"), &format!("{path}.matchLabels"), errs);
+    for (index, expr) in selector.get("matchExpressions").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let path = format!("{path}.matchExpressions[{index}]");
+        let key = expr.get("key").and_then(Value::as_str).unwrap_or_default();
+        for msg in is_qualified_name(key) {
+            errs.push(format!("{path}.key: Invalid value: {}: {msg}", quote(key)));
+        }
+        let values = expr.get("values").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let operator = expr.get("operator").and_then(Value::as_str).unwrap_or_default();
+        match operator {
+            "In" | "NotIn" if values.is_empty() => errs.push(format!("{path}.values: Required value: must be specified when operator is 'In' or 'NotIn'")),
+            "Exists" | "DoesNotExist" if !values.is_empty() => errs.push(format!("{path}.values: Forbidden: may not be specified when operator is 'Exists' or 'DoesNotExist'")),
+            "In" | "NotIn" | "Exists" | "DoesNotExist" => {}
+            _ => errs.push(format!("{path}.operator: Invalid value: {}", quote(operator))),
+        }
+        for (index, value) in values.iter().enumerate() {
+            for msg in is_label_value(value.as_str().unwrap_or_default()) {
+                errs.push(format!("{path}.values[{index}]: Invalid value: {value}: {msg}"));
+            }
+        }
+    }
 }
 
 /// Preferred inter-pod affinity weights are an int32 in 1..=100. A missing
@@ -609,16 +709,16 @@ mod tests {
                 "podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{"weight": anti, "podAffinityTerm": {"topologyKey": "zone"}}]},
             }}})
         };
-        let errs = validate("", "Pod", &pod(json!(0), Value::Null), None);
+        let errs = pod_affinity_errors(&pod(json!(0), Value::Null), None);
         assert!(errs.iter().any(|err| err.contains("podAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight: Invalid value: 0: must be in the range 1-100")), "{errs:?}");
         assert!(errs.iter().any(|err| err.contains("podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight: Invalid value: 0: must be in the range 1-100")), "{errs:?}");
-        assert!(validate("", "Pod", &pod(json!(101), json!(1)), None)[0].contains("Invalid value: 101: must be in the range 1-100"));
-        let fractional = validate("", "Pod", &pod(json!(50.0), json!(1)), None);
+        assert!(pod_affinity_errors(&pod(json!(101), json!(1)), None)[0].contains("Invalid value: 101: must be in the range 1-100"));
+        let fractional = pod_affinity_errors(&pod(json!(50.0), json!(1)), None);
         assert!(fractional.iter().any(|err| err.contains("Invalid value: 50.0: must be in the range 1-100")), "{fractional:?}");
-        let text = validate("", "Pod", &pod(json!("50"), json!(1)), None);
+        let text = pod_affinity_errors(&pod(json!("50"), json!(1)), None);
         assert!(text.iter().any(|err| err.contains("must be in the range 1-100")), "{text:?}");
-        assert!(validate("", "Pod", &pod(json!(3_000_000_000u64), json!(1)), None)[0].contains("must be in the range 1-100"));
-        assert!(validate("", "Pod", &pod(json!(1), json!(100)), None).is_empty(), "{:?}", validate("", "Pod", &pod(json!(1), json!(100)), None));
+        assert!(pod_affinity_errors(&pod(json!(3_000_000_000u64), json!(1)), None)[0].contains("must be in the range 1-100"));
+        assert!(pod_affinity_errors(&pod(json!(1), json!(100)), None).is_empty(), "{:?}", pod_affinity_errors(&pod(json!(1), json!(100)), None));
         let mut legacy = pod(json!(50.0), json!(100));
         legacy["metadata"]["labels"] = json!({"team": "stored"});
         let stored_errs = pod_affinity_errors(&legacy, None);
@@ -627,12 +727,29 @@ mod tests {
         let stored = pod(json!(1), json!(100));
         let mut edited = stored.clone();
         edited["spec"]["affinity"]["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]["weight"] = json!(2);
-        let errs = validate("", "Pod", &edited, Some(&stored));
+        let errs = pod_affinity_errors(&edited, Some(&stored));
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert!(errs[0].starts_with("spec: Forbidden: pod updates may not change fields other than "), "{errs:?}");
         let mut labeled = stored.clone();
         labeled["metadata"]["labels"] = json!({"team": "a"});
-        assert!(validate("", "Pod", &labeled, Some(&stored)).is_empty());
+        assert!(pod_affinity_errors(&labeled, Some(&stored)).is_empty());
+    }
+
+    #[test]
+    fn affinity_rejects_an_effective_selector_with_overlapping_match_keys() {
+        let mut pod = json!({
+            "metadata": {"labels": {"cohort": "one"}},
+            "spec": {"affinity": {"podAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": [{
+                    "topologyKey": "zone",
+                    "labelSelector": {"matchLabels": {"cohort": "two"}},
+                    "matchLabelKeys": ["cohort"],
+                }],
+            }}},
+        });
+        super::super::defaults::pod_affinity_selectors(&mut pod);
+        let errs = pod_affinity_errors(&pod, None);
+        assert!(errs.iter().any(|e| e.contains("exists in both matchLabelKeys and labelSelector")), "{errs:?}");
     }
 
     #[test]

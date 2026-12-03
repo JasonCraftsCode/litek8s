@@ -2659,6 +2659,7 @@ impl ApiState {
             .filter(|s| !s.is_empty())
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
+        let expected = pod_subresource_version(rt, sub, name, &old, expected)?;
         let incoming = obj.pointer("/metadata/managedFields").cloned();
         let new = self.prepare_update(rt, &old, obj, sub, name)?;
         let attrs = admission::Attributes {
@@ -2748,6 +2749,7 @@ impl ApiState {
             };
             let stored_rv = resource_version(&old);
             let old = self.served_as(rt, vec![old]).await?.remove(0);
+            let expected = pod_subresource_version(rt, sub, name, &old, explicit_rv)?.or(stored_rv);
             let mut target = old.clone();
             let mut applied: Option<Vec<super::managed::Entry>> = None;
             match ct {
@@ -2799,7 +2801,6 @@ impl ApiState {
                 return Ok(json_response(StatusCode::OK, &new));
             }
             let new = self.to_storage(rt, new).await?;
-            let expected = explicit_rv.or(stored_rv);
             match self.commit_http_update(rt, key.clone(), new, expected).await {
                 Ok(stored) => {
                     let stored = self.served_as(rt, vec![stored]).await?.remove(0);
@@ -4818,12 +4819,46 @@ struct InternalAdmission<'a> {
     old: Option<&'a Value>,
 }
 
+fn pod_subresource_version(
+    rt: &ResourceType,
+    sub: Option<&str>,
+    name: &str,
+    old: &Value,
+    supplied: Option<u64>,
+) -> Result<Option<u64>, ApiError> {
+    if !is_pods(rt) || !matches!(sub, Some("status" | "ephemeralcontainers")) {
+        return Ok(supplied);
+    }
+    let observed = resource_version(old);
+    if supplied.is_some_and(|rv| rv != 0 && Some(rv) != observed) {
+        return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+    }
+    Ok(observed)
+}
+
 /// Built-in Pod affinity checks on the object mutating admission returned.
 /// Create materializes matchLabelKeys first. An update keeps an error the
 /// stored object already had, and keeps a same-manager selector that
 /// `prepare_update` restored before the webhook ran.
 fn enforce_effective_pod_affinity(attrs: &admission::Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
-    if !is_pods(attrs.rt) || attrs.sub.is_some() || !matches!(attrs.operation, "CREATE" | "UPDATE") {
+    if !is_pods(attrs.rt) || !matches!(attrs.operation, "CREATE" | "UPDATE") {
+        return Ok(());
+    }
+    if let Some(sub) = attrs.sub {
+        if matches!(sub, "status" | "ephemeralcontainers") && let Some(old) = attrs.old {
+            let ephemeral = (sub == "ephemeralcontainers")
+                .then(|| obj.pointer("/spec/ephemeralContainers").cloned())
+                .flatten();
+            let fields = obj.as_object_mut().ok_or_else(|| ApiError::bad_request("Pod must be an object"))?;
+            if let Some(mut spec) = old.get("spec").cloned() {
+                if let Some(ephemeral) = ephemeral && let Some(spec) = spec.as_object_mut() {
+                    spec.insert("ephemeralContainers".into(), ephemeral);
+                }
+                fields.insert("spec".into(), spec);
+            } else {
+                fields.remove("spec");
+            }
+        }
         return Ok(());
     }
     if attrs.operation == "CREATE" {
@@ -5101,7 +5136,7 @@ impl ApiState {
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, &name))?;
         let old = if super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
-        let expected = resource_version(&obj);
+        let expected = pod_subresource_version(&rt, sub, &name, &old, resource_version(&obj))?;
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
         let namespace = ns.as_deref().unwrap_or_default();
         let mut new = self.admit_internal(
