@@ -219,3 +219,22 @@ shortened (`LITEK8S_RAFT_HEARTBEAT_MS=100`); bench/HA.md measures both.
   authenticated (trusted with the cluster secret), so client certificates
   work against any server. Every server derives the same client CA from the
   shared service account key.
+- Scale writes can carry a commit-time fence alongside the target's own
+  resourceVersion. Raft mutation generation 1 supports a single object
+  revision (`guard`). Generation 2 also supports additional revisions
+  (`guards`) and a captured Raft term (`term`). The leader checks the
+  required generation against every voter and learner before proposing
+  the write. Guarded proposals stay on the leader that prepared them.
+  Joining servers advertise their own generation. Missing advertisements
+  and historical generation 1 records are treated as generation 0 because
+  earlier leaders assigned generation 1 to joiners regardless of support.
+  A fresh generation 1 join records its declaration separately. Existing
+  servers advertise their capability when they next lead.
+- Before adding an older learner, the leader snapshots and purges any
+  retained log entries the learner cannot apply. The leader records the
+  learner's capability in membership before letting guarded writes resume.
+  It checks the learner and its replication progress again before promotion.
+- To run an older binary, remove the member and rejoin with a fresh Raft
+  data directory. A restart with the existing `joined` marker retains the
+  generation and log of that membership. Piece 14a encrypts object bytes
+  only. Commit-time checks stay on the mutation envelope.

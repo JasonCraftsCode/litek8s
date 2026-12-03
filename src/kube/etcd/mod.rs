@@ -621,13 +621,19 @@ impl Backend {
         }
         let mut compare = if let Some(multi) = &self.multi {
             let term = term
-                .filter(|term| multi.term() == Some(*term))
+                .filter(|term| {
+                    multi.term() == Some(*term)
+                        && mutation.term.is_none_or(|captured| i64::try_from(captured) == Ok(*term))
+                })
                 .ok_or(StoreError::Fenced)?;
             vec![
                 modification(&self.keys.writer, term),
                 value(&self.keys.writer, multi.record.clone()),
             ]
         } else {
+            if mutation.term.is_some() {
+                return Err(StoreError::Fenced);
+            }
             vec![value(&self.keys.writer, self.token.clone())]
         };
         let store = self
@@ -728,6 +734,13 @@ impl Backend {
         // A delete-only transaction can free space during a NOSPACE alarm.
         if mutation.kind != MutationKind::Delete {
             ops.push(put(&self.keys.receipt, nonce.clone(), 0));
+        }
+        for guard in mutation.guard.iter().chain(&mutation.guards) {
+            if store.resource_version_of(&guard.key) != Some(guard.rv) {
+                return Err(StoreError::Conflict);
+            }
+            let revision = self.etcd_rv(guard.rv).map_err(|_| StoreError::Conflict)?;
+            compare.push(modification(&self.keys.object(&guard.key), revision));
         }
         let committed = match self.client.txn(compare, ops).await {
             Ok(result) => {
@@ -1166,6 +1179,117 @@ fn indeterminate() -> StoreError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guarded_scale_status_and_background_event_keep_the_etcd_writer_fence() -> Result<()> {
+        use std::convert::Infallible;
+        use http_body_util::{BodyExt, StreamBody};
+        use hyper::{HeaderMap, Response, body::{Bytes, Frame}, server::conn::http2, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use super::super::store::{CommitFence, RevisionGuard};
+
+        let store = Arc::new(Store::open(None)?);
+        let keys = Keys::new("/fixture");
+        let term = 7;
+        let offset = 100;
+        let crd = ObjectKey::new("apiextensions.k8s.io", "customresourcedefinitions", "", "pools.example");
+        let target = ObjectKey::new("example", "pools", "default", "pool");
+        let hpa = ObjectKey::new("autoscaling", "horizontalpodautoscalers", "default", "web");
+        let event = ObjectKey::new("", "events", "default", "web.rescaled");
+        let view = json!({"metadata": {}});
+        for (key, rv) in [(&crd, 108), (&target, 109), (&hpa, 110)] {
+            store.apply_external(key.clone(), Some(view.clone()), rv);
+        }
+        let multi = multi::Multi::test_writer(term)?;
+        let mut writer = vec![modification(&keys.writer, term), value(&keys.writer, multi.record.clone())];
+        let mut expected_status = writer.clone();
+        expected_status.extend([
+            modification(&keys.object(&hpa), 10),
+            modification(&keys.object(&target), 9),
+            modification(&keys.object(&crd), 8),
+        ]);
+        writer.push(version(&keys.object(&event), 0));
+        let expected_event = writer;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = GrpcClient::tcp(&format!("http://{}", listener.local_addr()?), None)?;
+        let expected = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            (hpa.clone(), expected_status, 111),
+            (event.clone(), expected_event, 112),
+        ])));
+        let (observed, read_view) = (expected.clone(), store.clone());
+        let fixture_keys = keys.clone();
+        let fixture = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                let (expected, store, keys) = (observed.clone(), read_view.clone(), fixture_keys.clone());
+                async move {
+                    assert_eq!(req.uri().path(), "/etcdserverpb.KV/Txn");
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let txn = wire::Txn::decode(&body[5..]).unwrap();
+                    let (key, compare, rv) = expected.lock().unwrap().pop_front().unwrap();
+                    let encode = |comparisons: Vec<wire::Compare>| {
+                        comparisons.iter().map(Message::encode_to_vec).collect::<Vec<_>>()
+                    };
+                    assert_eq!(encode(txn.compare), encode(compare));
+                    let Some(wire::op::Request::Put(put)) = &txn.success[0].request else {
+                        panic!("expected a put");
+                    };
+                    assert_eq!(put.key, keys.object(&key));
+                    store.apply_external(key, Some(serde_json::from_slice(&put.value).unwrap()), rv);
+                    let payload = wire::TxnResponse {
+                        header: Some(wire::Header { cluster_id: 1, revision: (rv - offset) as i64 }),
+                        succeeded: true,
+                    }.encode_to_vec();
+                    let mut body = vec![0];
+                    body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                    body.extend_from_slice(&payload);
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("grpc-status", hyper::header::HeaderValue::from_static("0"));
+                    let frames = [
+                        Ok::<_, Infallible>(Frame::data(Bytes::from(body))),
+                        Ok(Frame::trailers(trailers)),
+                    ];
+                    Ok::<_, Infallible>(Response::builder()
+                        .header("content-type", "application/grpc")
+                        .body(StreamBody::new(futures_util::stream::iter(frames))).unwrap())
+                }
+            });
+            http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(socket), service).await
+        });
+        let backend = Arc::new_cyclic(|me| Backend {
+            me: me.clone(), client: Client { endpoints: vec![endpoint], preferred: AtomicUsize::new(0) },
+            keys, cluster_id: 1, revision_base: offset, token: Vec::new(), multi: Some(multi),
+            allow_shared_identity: false, lease: AtomicI64::new(1), owns_lease: AtomicBool::new(true),
+            watch_ready: AtomicBool::new(true), store: Arc::downgrade(&store), progress: Notify::new(),
+            watch_restart: Notify::new(), write_lock: tokio::sync::Mutex::new(()),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let payload = json!({"metadata": {}, "status": {"desiredReplicas": 3}});
+        let mut status = Mutation::new(MutationKind::Update, hpa.clone(), Some(payload.clone()), Some(110)).unwrap();
+        status.guard = Some(RevisionGuard { key: target, rv: 109 });
+        status.guards.push(RevisionGuard { key: crd, rv: 108 });
+        status.term = Some(6);
+        assert_eq!(multi::in_term(term, backend.write(status.clone())).await.unwrap_err(), StoreError::Fenced);
+        status.term = Some(term as u64);
+        let mut stale = status.clone();
+        stale.guards[0].rv -= 1;
+        assert_eq!(multi::in_term(term, backend.write(stale)).await.unwrap_err(), StoreError::Conflict);
+        store.set_replicator(backend.clone());
+        let fence = CommitFence { guard: status.guard, guards: status.guards, term: status.term };
+        let written = multi::in_term(term, async { store.update_fenced(hpa, payload, Some(110), fence) }).await.unwrap();
+        assert_eq!(written["metadata"]["resourceVersion"], "111");
+
+        let mut create = Mutation::new(MutationKind::Create, event, Some(view), None).unwrap();
+        create.term = Some(term as u64);
+        assert_eq!(backend.write(create.clone()).await.unwrap_err(), StoreError::Fenced);
+        let task = multi::in_term(term, async {
+            super::super::ha::spawn_as_leader(async move { backend.write(create).await })
+        }).await;
+        assert_eq!(task.await?.unwrap()["metadata"]["resourceVersion"], "112");
+        assert!(expected.lock().unwrap().is_empty());
+        fixture.abort();
+        Ok(())
+    }
 
     #[test]
     fn service_port_conflicts_name_the_requested_field() {

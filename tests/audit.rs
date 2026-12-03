@@ -201,6 +201,41 @@ async fn audit_json_patches_keep_exact_numeric_tokens() -> Result<()> {
 }
 
 #[tokio::test]
+async fn audit_scale_patches_keep_the_submitted_patch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let options = options(dir.path())?;
+    std::fs::write(options.audit_policy_file.as_ref().unwrap(), format!(
+        "{POLICY}\n- level: RequestResponse\n  verbs: [patch]\n  resources: [{{group: apps, resources: [deployments/scale]}}]\n"
+    ))?;
+    let addr = start(dir.path(), &options).await?;
+    let deployments = "/apis/apps/v1/namespaces/default/deployments";
+    let deployment = json!({
+        "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"},
+        "spec": {
+            "replicas": 1, "selector": {"matchLabels": {"app": "web"}},
+            "template": {"metadata": {"labels": {"app": "web"}},
+                "spec": {"containers": [{"name": "web", "image": "nginx"}]}}
+        }
+    });
+    assert_eq!(call(&addr, "POST", deployments, ADMIN, "create-scale-target", &deployment.to_string()).await?.0, 201);
+    let path = format!("{deployments}/web/scale?fieldManager=audit-fixture&force=true");
+    let yaml = "apiVersion: autoscaling/v1\nkind: Scale\nspec:\n  replicas: 3\n";
+    let request = send(
+        &addr, "PATCH", &path, &[("Authorization", ADMIN)], "scale-apply",
+        "application/apply-patch+yaml", yaml,
+    ).await?;
+    let (status, response) = read_response(request).await?;
+    assert_eq!(status, 200, "{response}");
+    let patch = events(options.audit_log_path.as_deref().unwrap(), "scale-apply")?
+        .into_iter().find(|event| event["stage"] == "ResponseComplete")
+        .context("scale patch completion")?;
+    assert_eq!(patch["objectRef"]["subresource"], "scale");
+    assert_eq!(patch["requestObject"], serde_yaml::from_str::<Value>(yaml)?);
+    assert_eq!(patch["responseObject"]["spec"]["replicas"], 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn audit_secret_writes_and_actors_without_request_or_response_bodies() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let options = options(dir.path())?;

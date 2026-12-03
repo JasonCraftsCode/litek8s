@@ -702,7 +702,14 @@ the writer's container identity and data checksum.
 ## Workload controllers
 
 Pass `--hpa-controller=builtin` to the API server to reconcile
-`autoscaling/v1` and `autoscaling/v2` HPAs for Deployments and StatefulSets.
+`autoscaling/v1` and `autoscaling/v2` HPAs. The controller uses discovery to
+resolve a namespaced target in the HPA's namespace and reads and writes its
+`/scale` subresource. This covers built-in workloads and CRDs served by litek8s.
+For a custom target, enable `subresources.scale` on a served CRD version and
+set `specReplicasPath` and `statusReplicasPath` to the integer replica fields.
+Set `labelSelectorPath` to the string field that selects the workload's Pods.
+The workload controller is responsible for maintaining that selector and
+reconciling the replica field into actual Pods.
 Use `--hpa-controller=disabled` to keep HPA objects and manual `/scale`
 available with built-in reconciliation disabled. This is the default.
 The controller samples CPU and memory with the selected resource metrics
@@ -760,6 +767,12 @@ and release-level recovery as application operations.
   checks Pending behavior during outage, and verifies conflicts and restart.
   It needs neither a container runtime nor cluster credentials. Set
   `KEEP_SCHEDULER_LAB=1` to preserve the private logs and WAL after success.
+- `bench/spec12-hpa-scale.sh KUBECONFIG DISPOSABLE_CONTEXT builtin` checks
+  CPU-driven scaling through a CRD's nested replica path and status selector,
+  including stale `/scale` writes after parent edits and target replacement.
+  Use `disabled` for the manual scaling check or `upstream` against stock
+  Kubernetes v1.33.13. The `builtin` and `upstream` profiles need a schedulable
+  node and working Pod CPU metrics.
 - `bench/rollout-policy-e2e.sh /path/to/isolated-kubeconfig` uses Helm
   4.0.0 and NGINX 1.28.0-alpine for upgrade and recovery.
 - `bench/integrations-combined-e2e.sh /path/to/isolated-kubeconfig` uses

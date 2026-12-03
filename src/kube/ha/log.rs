@@ -105,6 +105,7 @@ struct Loc {
     offset: u64,
     len: u32,
     log_id: LogId<NodeId>,
+    generation: u32,
 }
 
 /// An appended entry the flusher has not written yet: reads take it from here.
@@ -179,6 +180,14 @@ pub struct LogReader {
     inner: Arc<Mutex<Inner>>,
 }
 
+impl LogReader {
+    /// The last retained entry an older learner cannot replay.
+    pub fn last_incompatible(&self, generation: u32) -> Option<u64> {
+        self.inner.lock().unwrap().index.iter().rev()
+            .find_map(|(index, loc)| (loc.generation > generation).then_some(*index))
+    }
+}
+
 fn segment_path(dir: &Path, first: u64) -> PathBuf {
     dir.join(format!("log-{first:020}.seg"))
 }
@@ -225,7 +234,7 @@ impl LogStore {
                     break;
                 }
                 let Ok(entry) = serde_json::from_slice::<Entry<TypeConfig>>(payload) else { break };
-                index.insert(entry.log_id.index, Loc { segment: first, offset: pos as u64, len: len as u32, log_id: entry.log_id });
+                index.insert(entry.log_id.index, Loc { segment: first, offset: pos as u64, len: len as u32, log_id: entry.log_id, generation: super::types::entry_generation(&entry) });
                 pos += HEADER + len;
             }
             let rest_is_zero = data[pos..].iter().all(|b| *b == 0);
@@ -257,6 +266,10 @@ impl LogStore {
         Ok(Self { inner, flusher: tx, raft: Arc::default() })
     }
 
+    pub fn reader(&self) -> LogReader {
+        LogReader { inner: self.inner.clone() }
+    }
+
     /// Where to put the Raft this log is given to, once it is started.
     pub fn raft_slot(&self) -> Arc<std::sync::OnceLock<openraft::Raft<TypeConfig>>> {
         self.raft.clone()
@@ -275,7 +288,7 @@ impl LogStore {
                 bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
                 bytes.extend_from_slice(&crc32(&payload).to_le_bytes());
                 bytes.extend_from_slice(&payload);
-                let loc = Loc { segment: first, offset: seg.len, len: payload.len() as u32, log_id: entry.log_id };
+                let loc = Loc { segment: first, offset: seg.len, len: payload.len() as u32, log_id: entry.log_id, generation: super::types::entry_generation(&entry) };
                 seg.len += bytes.len() as u64;
                 inner.seq += 1;
                 let seq = inner.seq;

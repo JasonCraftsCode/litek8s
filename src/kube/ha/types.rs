@@ -1,9 +1,31 @@
 //! The Raft type configuration of the replicated object store.
 
+use openraft::{Entry, EntryPayload};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::kube::store::{Mutation, StoreError};
+
+/// Wire generations for commit-time checks.
+pub const SINGLE_MUTATION_GUARD: u32 = 1;
+pub const MULTI_MUTATION_GUARD: u32 = 2;
+
+pub fn mutation_generation(mutation: &Mutation) -> u32 {
+    if !mutation.guards.is_empty() || mutation.term.is_some() {
+        MULTI_MUTATION_GUARD
+    } else if mutation.guard.is_some() {
+        SINGLE_MUTATION_GUARD
+    } else {
+        0
+    }
+}
+
+pub fn entry_generation(entry: &Entry<TypeConfig>) -> u32 {
+    match &entry.payload {
+        EntryPayload::Normal(command) => mutation_generation(&command.mutation),
+        _ => 0,
+    }
+}
 
 /// A member of the control plane.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,9 +37,68 @@ pub struct ServerNode {
     /// `host:port` of its Raft listener (default: the API port + 1).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raft: String,
+    /// The highest mutation generation this member can apply.
+    /// Absent on a member started by an older binary.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mutation: u32,
+    /// A generation 1 joiner explicitly declared its own capability.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_guard_declared: bool,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// Check all members, including learners, before proposing a guarded entry.
+pub fn every_member_applies<'a>(nodes: impl IntoIterator<Item = &'a ServerNode>, required: u32) -> bool {
+    let mut nodes = nodes.into_iter().peekable();
+    nodes.peek().is_some() && nodes.all(|node| node.guard_generation() >= required)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kube::store::{MutationKind, ObjectKey, RevisionGuard};
+
+    #[test]
+    fn mutation_wire_generations_distinguish_single_and_extended_guards() {
+        let key = ObjectKey::new("", "configmaps", "default", "test");
+        let mut mutation = Mutation::new(MutationKind::Update, key.clone(), None, None).unwrap();
+        assert_eq!(mutation_generation(&mutation), 0);
+        let guard = RevisionGuard { key, rv: 1 };
+        mutation.guard = Some(guard.clone());
+        assert_eq!(mutation_generation(&mutation), SINGLE_MUTATION_GUARD);
+        let single = ServerNode { mutation: SINGLE_MUTATION_GUARD, single_guard_declared: true, ..Default::default() };
+        let stamped: ServerNode = serde_json::from_str(r#"{"name":"stamped","addr":"10.0.0.4:6443","mutation":1}"#).unwrap();
+        let current = ServerNode { mutation: MULTI_MUTATION_GUARD, ..Default::default() };
+        let old: ServerNode = serde_json::from_str(r#"{"name":"old","addr":"10.0.0.3:6443"}"#).unwrap();
+        assert!(every_member_applies([&current, &single], mutation_generation(&mutation)));
+        assert!(!every_member_applies([&current, &stamped], mutation_generation(&mutation)));
+        assert!(!every_member_applies([&current, &old], mutation_generation(&mutation)));
+        mutation.term = Some(4);
+        assert_eq!(mutation_generation(&mutation), MULTI_MUTATION_GUARD);
+        assert!(!every_member_applies([&current, &single], mutation_generation(&mutation)));
+        assert!(every_member_applies([&current], mutation_generation(&mutation)));
+        mutation.term = None;
+        mutation.guards.push(guard);
+        assert_eq!(mutation_generation(&mutation), MULTI_MUTATION_GUARD);
+        assert!(!every_member_applies(std::iter::empty(), mutation_generation(&mutation)));
+    }
 }
 
 impl ServerNode {
+    pub fn guard_generation(&self) -> u32 {
+        // Earlier leaders stamped generation 1 on every learner, even if
+        // the joining binary never declared support. Generation 2 records
+        // have always come from the member's own declaration.
+        if self.mutation >= MULTI_MUTATION_GUARD || self.single_guard_declared {
+            self.mutation
+        } else {
+            0
+        }
+    }
+
     pub fn raft_addr(&self) -> String {
         if !self.raft.is_empty() {
             return self.raft.clone();

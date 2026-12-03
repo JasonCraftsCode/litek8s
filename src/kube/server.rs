@@ -53,6 +53,9 @@ use super::store::{Mutation, MutationKind, ObjectKey, Store, StoreError, WatchEv
 use super::table;
 use super::tls;
 
+mod scale;
+pub(crate) use scale::ScaleSnapshot;
+
 pub(crate) type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 
 pub(super) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -311,6 +314,11 @@ impl ApiState {
     #[cfg(test)]
     pub(crate) fn test_enable_csi(&mut self) {
         self.integrations.enable_csi = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hpa_controller(&mut self, controller: crate::integrations::HpaController) {
+        self.integrations.hpa_controller = controller;
     }
 
     pub(crate) fn storage_ready(&self) -> bool {
@@ -795,8 +803,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         };
         let ca = state.tls().map(|t| t.ca_pem().to_string()).context("HA needs TLS between servers, and TLS is disabled")?;
         let cluster = super::ha::Cluster::start(&opts, state.store_arc(), &ca, state.join_secret()).await?;
-        state.store.set_replicator(cluster.clone());
-        let _ = state.ha.set(cluster.clone());
+        state.attach_ha(cluster.clone());
         raft_listener.set_nonblocking(true)?;
         cluster.runtime().spawn(serve_raft_listener(state.clone(), raft_listener));
         // Serve before asking to join: the leader adds us through the API.
@@ -3174,7 +3181,7 @@ async fn resource_request(
             state.patch(rt, ns, name, target.sub.as_deref(), req).await
         }
         (&Method::DELETE, Some(name), None) => state.delete(rt, ns, name, req).await,
-        (m, Some(name), Some("scale")) if rt.has_scale => state.scale(rt, ns, name, m, req),
+        (m, Some(name), Some("scale")) if rt.has_scale => state.scale(rt, ns, name, m, req).await,
         (_, _, Some(sub)) => Err(ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "MethodNotAllowed",
@@ -4684,14 +4691,28 @@ impl ApiState {
         new: Value,
         expected: Option<u64>,
     ) -> Result<Value, StoreError> {
+        self.commit_update_guarded(rt, key, new, expected, super::store::CommitFence::default())
+    }
+
+    fn commit_update_guarded(
+        &self,
+        rt: &ResourceType,
+        key: ObjectKey,
+        new: Value,
+        expected: Option<u64>,
+        fence: super::store::CommitFence,
+    ) -> Result<Value, StoreError> {
+        if !fence_visible(&self.store, &fence) {
+            return Err(StoreError::Conflict);
+        }
         match self.update_action(&key, &new, expected) {
             UpdateAction::Delete => {
-                let gone = self.store.delete(&key, expected)?;
+                let gone = self.store.delete_fenced(&key, expected, fence)?;
                 self.after_delete(rt, &gone);
                 Ok(gone)
             }
             UpdateAction::Write => {
-                let stored = self.store.update(key, new, expected)?;
+                let stored = self.store.update_fenced(key, new, expected, fence)?;
                 self.after_write(rt, &stored);
                 Ok(stored)
             }
@@ -4702,13 +4723,31 @@ impl ApiState {
     /// Ordinary async API updates await etcd directly. The synchronous
     /// controller API uses the same mutation and watches its commit too.
     async fn commit_http_update(&self, rt: &ResourceType, key: ObjectKey, new: Value, expected: Option<u64>) -> Result<Value, StoreError> {
-        let Some(backend) = &self.etcd else { return self.commit_update(rt, key, new, expected) };
+        self.commit_http_update_guarded(rt, key, new, expected, super::store::CommitFence::default()).await
+    }
+
+    async fn commit_http_update_guarded(
+        &self,
+        rt: &ResourceType,
+        key: ObjectKey,
+        new: Value,
+        expected: Option<u64>,
+        fence: super::store::CommitFence,
+    ) -> Result<Value, StoreError> {
+        if !fence_visible(&self.store, &fence) {
+            return Err(StoreError::Conflict);
+        }
+        let Some(backend) = &self.etcd else { return self.commit_update_guarded(rt, key, new, expected, fence) };
         let (kind, object) = match self.update_action(&key, &new, expected) {
             UpdateAction::Delete => (MutationKind::Delete, None),
             UpdateAction::Write => (MutationKind::Update, Some(new)),
             UpdateAction::Unchanged(current) => return Ok(current),
         };
-        let stored = backend.write(Mutation::new(kind, key, object, expected)?).await?;
+        let mut mutation = Mutation::new(kind, key, object, expected)?;
+        mutation.guard = fence.guard;
+        mutation.guards = fence.guards;
+        mutation.term = fence.term;
+        let stored = backend.write(mutation).await?;
         if kind == MutationKind::Delete {
             self.after_delete(rt, &stored);
         } else {
@@ -4734,93 +4773,13 @@ impl ApiState {
         }
         UpdateAction::Write
     }
+}
 
-    fn scale(
-        &self,
-        rt: &ResourceType,
-        ns: Option<&str>,
-        name: &str,
-        method: &Method,
-        req: &Req,
-    ) -> Result<Response<Body>, ApiError> {
-        let key = key_for(rt, ns, name);
-        // Like GuaranteedUpdate, an unconditional change retries while
-        // controllers keep writing the object.
-        for attempt in 0..64 {
-            let old = self
-                .store
-                .get(&key)
-                .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
-            let current = scale_of(&old);
-            let desired = match *method {
-                Method::GET => return Ok(json_response(StatusCode::OK, &current)),
-                Method::PUT => parse_body(req)?,
-                Method::PATCH => {
-                    let body = parse_patch(req, false)?;
-                    let mut s = current.clone();
-                    if req.content_type.starts_with("application/json-patch+json") {
-                        patch::json_patch(&mut s, &body).map_err(|e| ApiError::bad_request(e.to_string()))?;
-                    } else {
-                        patch::merge_patch(&mut s, &body);
-                    }
-                    s
-                }
-                _ => {
-                    return Err(ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "unsupported verb on scale"));
-                }
-            };
-            let mut new = self.prepare_scale_update(rt, &old, &desired, name)?;
-            self.track_fields(rt, Some(&old), &mut new, None, req, Some("scale"));
-            if req.dry_run() {
-                return Ok(json_response(StatusCode::OK, &scale_of(&new)));
-            }
-            // A resourceVersion in the request is a precondition; without one
-            // the change applies to whatever is current.
-            let explicit = desired
-                .pointer("/metadata/resourceVersion")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty() && *method == Method::PUT)
-                .and_then(|v| v.parse::<u64>().ok());
-            match self.commit_update(rt, key.clone(), new, explicit.or(resource_version(&old))) {
-                Ok(stored) => return Ok(json_response(StatusCode::OK, &scale_of(&stored))),
-                Err(StoreError::Conflict) if explicit.is_none() && attempt < 63 => continue,
-                Err(e) => return Err(ApiError::from_store(e, rt, name)),
-            }
-        }
-        Err(ApiError::from_store(StoreError::Conflict, rt, name))
-    }
+fn fence_visible(store: &Store, fence: &super::store::CommitFence) -> bool {
+    fence.revisions().all(|guard| store.resource_version_of(&guard.key) == Some(guard.rv))
+}
 
-    fn prepare_scale_update(&self, rt: &ResourceType, old: &Value, scale: &Value, name: &str) -> Result<Value, ApiError> {
-        let replicas = scale.pointer("/spec/replicas").and_then(Value::as_i64)
-            .ok_or_else(|| ApiError::bad_request("scale needs spec.replicas"))?;
-        let mut updated = old.clone();
-        updated["spec"]["replicas"] = json!(replicas);
-        self.prepare_update(rt, old, updated, None, name)
-    }
-
-    /// Apply the autoscaler's decision through the scale subresource,
-    /// with the target version the calculation used as a precondition.
-    pub(crate) fn update_hpa_scale(&self, plural: &str, old: &Value, replicas: i64) -> Result<(), ApiError> {
-        let rt = self.internal_rt("apps", plural)?;
-        let name = name_of(old);
-        let ns = meta(old).get("namespace").and_then(Value::as_str).unwrap_or_default();
-        let expected = resource_version(old).ok_or_else(|| ApiError::from_store(StoreError::Conflict, &rt, &name))?;
-        let current = scale_of(old);
-        let mut desired = current.clone();
-        desired["spec"]["replicas"] = json!(replicas);
-        let desired = self.admit_internal(
-            &InternalAdmission { rt: &rt, operation: "UPDATE", namespace: ns, name: &name, sub: Some("scale"), old: Some(&current) },
-            desired, &mut self.service_allocation(false),
-        )?;
-        if desired.pointer("/spec/replicas").and_then(Value::as_i64) != Some(replicas) {
-            return Err(ApiError::bad_request("admission changed the autoscaler's replica decision"));
-        }
-        let mut new = self.prepare_scale_update(&rt, old, &desired, &name)?;
-        self.track_fields_as(&rt, Some(old), &mut new, None, "horizontal-pod-autoscaler", Some("scale"));
-        self.commit_update(&rt, key_for(&rt, Some(ns), &name), new, Some(expected))
-            .map(|_| ()).map_err(|e| ApiError::from_store(e, &rt, &name))
-    }
-
+impl ApiState {
     // -----------------------------------------------------------------------
     // Admission-like defaulting and invariants
 
@@ -5509,14 +5468,7 @@ impl ApiState {
                 }
             }
         }
-        result.map_err(|e| match e {
-            super::managed::ApplyError::Invalid(msg) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid", msg),
-            super::managed::ApplyError::Conflicts(c) => {
-                let mut err = ApiError::new(StatusCode::CONFLICT, "Conflict", c.message());
-                err.details = Some(json!({"causes": c.causes()}));
-                err
-            }
-        })
+        result.map_err(apply_error)
     }
 
     /// Custom resources: drop fields the schema does not declare, fill in
@@ -5848,6 +5800,7 @@ impl ApiState {
             }
             ("apiextensions.k8s.io", "CustomResourceDefinition") => {
                 let types = super::registry::crd_types(obj).map_err(|e| ApiError::invalid(rt, &name, e.to_string()))?;
+                super::registry::validate_scale_declarations(obj, old).map_err(|e| ApiError::invalid(rt, &name, e.to_string()))?;
                 if !obj.pointer("/spec/conversion").is_some_and(Value::is_object) {
                     obj["spec"]["conversion"] = json!({"strategy": "None"});
                 }
@@ -6776,6 +6729,11 @@ impl ApiState {
         self.store.clone()
     }
 
+    pub(super) fn attach_ha(&self, cluster: Arc<super::ha::Cluster>) {
+        self.store.set_replicator(cluster.clone());
+        let _ = self.ha.set(cluster);
+    }
+
     /// This server's part of an HA control plane, if it is one.
     pub fn ha(&self) -> Option<Arc<super::ha::Cluster>> {
         self.ha.get().cloned()
@@ -6810,6 +6768,15 @@ impl ApiState {
             return multi.term().is_some_and(|term| super::etcd::multi::current_term() == Some(term));
         }
         self.ha.get().is_none_or(|c| c.is_leader())
+    }
+
+    /// Raft or external etcd writer term. `None` on a single server.
+    /// A controller write captured under one term must not commit under the next.
+    pub(crate) fn leader_epoch(&self) -> Option<u64> {
+        if self.etcd_multi().is_some() {
+            return super::etcd::multi::current_term().and_then(|term| u64::try_from(term).ok());
+        }
+        self.ha.get().map(|cluster| cluster.status().term)
     }
 
     /// The pod CIDR of a server's own node: allocated by the leader in HA,
@@ -7030,24 +6997,78 @@ impl ApiState {
         Err(ApiError::from_store(StoreError::AlreadyExists, &rt, &name_of(&obj)))
     }
 
+    /// Create a named controller Event with cancellable webhook admission.
+    pub(crate) async fn create_event_as_leader(
+        self: &Arc<Self>,
+        namespace: &str,
+        mut obj: Value,
+        epoch: Option<u64>,
+    ) -> Result<Value, ApiError> {
+        let rt = self.internal_rt("", "events")?;
+        self.prepare_create(&rt, Some(namespace), &mut obj, true)?;
+        let name = name_of(&obj);
+        let user = controller_user();
+        let attrs = admission::Attributes {
+            rt: &rt, operation: "CREATE", namespace, name: &name, sub: None,
+            old: None, dry_run: false, user: Some(&user),
+        };
+        let mut obj = admission::admit(self, &attrs, obj).await?;
+        if name_of(&obj) != name {
+            return Err(ApiError::invalid(&rt, &name, "admission changed the object name"));
+        }
+        if !self.leads() || self.leader_epoch() != epoch {
+            return Err(ApiError::from_store(StoreError::Conflict, &rt, &name));
+        }
+        self.track_fields_as(&rt, None, &mut obj, None, CONTROLLER_MANAGER, None);
+        let key = key_for(&rt, Some(namespace), &name);
+        let stored = if let Some(backend) = &self.etcd {
+            let mut mutation = Mutation::new(MutationKind::Create, key, Some(obj), None)
+                .map_err(|error| ApiError::from_store(error, &rt, &name))?;
+            mutation.term = epoch;
+            backend.write(mutation).await
+        } else {
+            self.store.create_fenced(key, obj, super::store::CommitFence { term: epoch, ..Default::default() })
+        }.map_err(|error| ApiError::from_store(error, &rt, &name))?;
+        self.after_write(&rt, &stored);
+        Ok(stored)
+    }
+
     /// Replace an object's spec and metadata (status is kept), guarded by
     /// the resourceVersion `obj` carries.
     pub(crate) fn update_object(&self, group: &str, plural: &str, obj: Value) -> Result<Value, ApiError> {
-        self.internal_update(group, plural, obj, None, None)
+        self.internal_update(group, plural, obj, None, None, Default::default())
     }
 
     /// Commit the bundled scheduler's assignment through Pod admission.
     pub(crate) fn bind_scheduled_pod(&self, mut pod: Value, node: &str) -> Result<Value, ApiError> {
         pod["spec"]["nodeName"] = json!(node);
-        self.internal_update("", "pods", pod, None, Some(node))
+        self.internal_update("", "pods", pod, None, Some(node), Default::default())
     }
 
     /// Replace an object's status, guarded by the resourceVersion `obj` carries.
     pub(crate) fn update_status(&self, group: &str, plural: &str, obj: Value) -> Result<Value, ApiError> {
-        self.internal_update(group, plural, obj, Some("status"), None)
+        self.internal_update(group, plural, obj, Some("status"), None, super::store::CommitFence::default())
     }
 
-    fn internal_update(&self, group: &str, plural: &str, obj: Value, sub: Option<&str>, scheduled_node: Option<&str>) -> Result<Value, ApiError> {
+    pub(crate) fn update_status_guarded(
+        &self,
+        group: &str,
+        plural: &str,
+        obj: Value,
+        fence: super::store::CommitFence,
+    ) -> Result<Value, ApiError> {
+        self.internal_update(group, plural, obj, Some("status"), None, fence)
+    }
+
+    fn internal_update(
+        &self,
+        group: &str,
+        plural: &str,
+        obj: Value,
+        sub: Option<&str>,
+        scheduled_node: Option<&str>,
+        fence: super::store::CommitFence,
+    ) -> Result<Value, ApiError> {
         let rt = self.internal_rt(group, plural)?;
         let name = name_of(&obj);
         let ns = meta(&obj).get("namespace").and_then(Value::as_str).map(str::to_string);
@@ -7097,7 +7118,7 @@ impl ApiState {
         }
         self.finish_volume_assignment(&rt, ns.as_deref().unwrap_or_default(), Some(&old), &mut new, sub, false)?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
-        self.commit_update(&rt, key, new, expected)
+        self.commit_update_guarded(&rt, key, new, expected, fence)
             .map_err(|e| ApiError::from_store(e, &rt, &name))
     }
 
@@ -7224,6 +7245,21 @@ impl ApiError {
 const CONTROLLER_MANAGER: &str = "kube-controller-manager";
 /// Who the server's own writes are, to admission (kube-controller-manager's user).
 const INTERNAL_USER: &str = "system:kube-controller-manager";
+
+fn controller_user() -> super::rbac::UserInfo {
+    super::rbac::UserInfo { username: INTERNAL_USER.into(), ..Default::default() }.authenticated()
+}
+
+fn apply_error(e: super::managed::ApplyError) -> ApiError {
+    match e {
+        super::managed::ApplyError::Invalid(msg) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid", msg),
+        super::managed::ApplyError::Conflicts(c) => {
+            let mut err = ApiError::new(StatusCode::CONFLICT, "Conflict", c.message());
+            err.details = Some(json!({"causes": c.causes()}));
+            err
+        }
+    }
+}
 
 /// Store managedFields on an object (none if empty).
 fn set_managed_fields(obj: &mut Value, entries: Vec<super::managed::Entry>) {
@@ -7505,38 +7541,6 @@ fn validate_volume_update(
         return Err(ApiError::from_store(StoreError::Conflict, rt, name));
     }
     Ok(observed)
-}
-
-/// The `autoscaling/v1` Scale view of a workload.
-fn scale_of(obj: &Value) -> Value {
-    let m = meta(obj);
-    let selector = obj
-        .pointer("/spec/selector/matchLabels")
-        .and_then(Value::as_object)
-        .map(|labels| {
-            labels
-                .iter()
-                .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .unwrap_or_default();
-    json!({
-        "kind": "Scale",
-        "apiVersion": "autoscaling/v1",
-        "metadata": {
-            "name": m.get("name"),
-            "namespace": m.get("namespace"),
-            "uid": m.get("uid"),
-            "resourceVersion": m.get("resourceVersion"),
-            "creationTimestamp": m.get("creationTimestamp"),
-        },
-        "spec": {"replicas": obj.pointer("/spec/replicas").and_then(Value::as_i64).unwrap_or(0)},
-        "status": {
-            "replicas": obj.pointer("/status/replicas").and_then(Value::as_i64).unwrap_or(0),
-            "selector": selector,
-        },
-    })
 }
 
 #[cfg(test)]
@@ -10176,5 +10180,203 @@ mod tests {
         assert!(csi::reconcile_namespace(&api, "localns").unwrap().is_none());
         assert!(api.get_object("", "namespaces", "", "localns").is_none());
         assert!(api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, "localns", "backup").is_none());
+    }
+
+    fn scale_req(method: Method, content_type: &str, body: &str) -> Req {
+        let query = if content_type == "application/apply-patch+yaml" {
+            "fieldManager=scale-test&force=true"
+        } else {
+            "fieldManager=scale-test"
+        };
+        Req::for_test(method, query, content_type, body.as_bytes())
+    }
+
+    fn widget_crd(versions: Value) -> Value {
+        json!({
+            "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+            "metadata": {"name": "widgets.example.test"},
+            "spec": {"group": "example.test", "scope": "Namespaced",
+                "names": {"plural": "widgets", "kind": "Widget"},
+                "versions": versions}
+        })
+    }
+
+    fn preserved_schema() -> Value {
+        json!({"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}})
+    }
+
+    #[test]
+    fn stored_crd_with_an_incomplete_scale_path_is_served_and_deleted() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let stored = widget_crd(json!([
+            {"name": "v1beta1", "served": false, "storage": false,
+                "subresources": {"scale": {"specReplicasPath": "not-a-path"}}},
+            {"name": "v1", "served": true, "storage": true, "schema": preserved_schema(),
+                "subresources": {"scale": {"specReplicasPath": ".spec.count", "statusReplicasPath": "status.replicas"}}}
+        ]));
+        api.store().create(ObjectKey::new("apiextensions.k8s.io", "customresourcedefinitions", "", "widgets.example.test"), stored).unwrap();
+        api.register_stored_crds();
+        let served = api.registry.find("example.test", "v1", "widgets").expect("served version");
+        assert!(!served.has_scale, "an incomplete scale declaration is not advertised");
+        assert!(api.registry.find("example.test", "v1beta1", "widgets").is_none());
+        api.store().create(ObjectKey::new("example.test", "widgets", "default", "one"), json!({"metadata": {"name": "one", "namespace": "default"}})).unwrap();
+        let mut labeled = api.get_object("apiextensions.k8s.io", "customresourcedefinitions", "", "widgets.example.test").unwrap();
+        labeled["metadata"]["labels"] = json!({"keep": "yes"});
+        api.update_object("apiextensions.k8s.io", "customresourcedefinitions", labeled).unwrap();
+        api.delete_named("apiextensions.k8s.io", "customresourcedefinitions", "", "widgets.example.test").unwrap();
+        assert!(api.get_object("example.test", "widgets", "default", "one").is_none());
+        assert!(api.registry.find("example.test", "v1", "widgets").is_none());
+
+        let rejected = api.create_object(
+            "apiextensions.k8s.io", "customresourcedefinitions", None,
+            widget_crd(json!([{"name": "v1", "served": true, "storage": true, "schema": preserved_schema(),
+                "subresources": {"scale": {"specReplicasPath": ".spec.count", "statusReplicasPath": "status.replicas"}}}])),
+        ).unwrap_err();
+        assert!(rejected.message.contains("statusReplicasPath"), "{}", rejected.message);
+    }
+
+    #[test]
+    fn hpa_prefers_a_stable_scale_version_and_an_omitted_core_group() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let rc = api.hpa_scale_resource(&json!({"kind": "ReplicationController", "name": "web"})).unwrap();
+        assert_eq!((rc.group.as_str(), rc.plural.as_str()), ("", "replicationcontrollers"));
+        assert!(api.hpa_scale_resource(&json!({"apiVersion": "apps/v1/extra", "kind": "Deployment", "name": "web"})).is_none());
+        let scale = |path: &str| json!({"specReplicasPath": path, "statusReplicasPath": ".status.replicas"});
+        api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, json!({
+            "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+            "metadata": {"name": "pools.order.example.test"},
+            "spec": {"group": "order.example.test", "scope": "Namespaced",
+                "names": {"plural": "pools", "kind": "Pool"},
+                "versions": [
+                    {"name": "v1beta1", "served": true, "storage": false, "schema": preserved_schema(), "subresources": {"scale": scale(".spec.beta")}},
+                    {"name": "v1", "served": true, "storage": true, "schema": preserved_schema(), "subresources": {"scale": scale(".spec.stable")}}
+                ]}
+        })).unwrap();
+        let found = api.hpa_scale_resource(&json!({"apiVersion": "order.example.test/v1beta1", "kind": "Pool", "name": "p"})).unwrap();
+        assert_eq!(found.version, "v1");
+    }
+
+    #[test]
+    fn discovery_restmapper_and_aggregated_share_kube_aware_preference() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let scale = |path: &str| json!({"specReplicasPath": path, "statusReplicasPath": ".status.replicas"});
+        api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, json!({
+            "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+            "metadata": {"name": "pools.order.example.test"},
+            "spec": {"group": "order.example.test", "scope": "Namespaced",
+                "names": {"plural": "pools", "kind": "Pool"},
+                "versions": [
+                    {"name": "v2beta1", "served": true, "storage": false, "schema": preserved_schema(), "subresources": {"scale": scale(".spec.beta")}},
+                    {"name": "foo", "served": true, "storage": false, "schema": preserved_schema()},
+                    {"name": "v1", "served": true, "storage": true, "schema": preserved_schema(), "subresources": {"scale": scale(".spec.stable")}},
+                    {"name": "bar", "served": true, "storage": false, "schema": preserved_schema()},
+                    {"name": "v10beta1", "served": true, "storage": false, "schema": preserved_schema()},
+                    {"name": "v01", "served": true, "storage": false, "schema": preserved_schema(), "subresources": {"scale": scale(".spec.stable")}}
+                ]}
+        })).unwrap();
+        // v1 and v01 compare equal. Discovery keeps the first registered; the
+        // mapper must not prefer the later one.
+        let expected = ["v1", "v01", "v10beta1", "v2beta1", "bar", "foo"];
+        let groups = discovery::group_list(&api.registry);
+        let group = groups["groups"].as_array().unwrap().iter().find(|g| g["name"] == "order.example.test").unwrap();
+        let listed: Vec<&str> = group["versions"].as_array().unwrap().iter().map(|v| v["version"].as_str().unwrap()).collect();
+        assert_eq!(listed, expected);
+        assert_eq!(group["preferredVersion"]["version"], "v1");
+        let aggregated = discovery::aggregated(&api.registry, false);
+        let item = aggregated["items"].as_array().unwrap().iter().find(|g| g["metadata"]["name"] == "order.example.test").unwrap();
+        let aggregated_versions: Vec<&str> = item["versions"].as_array().unwrap().iter().map(|v| v["version"].as_str().unwrap()).collect();
+        assert_eq!(aggregated_versions, expected);
+        assert_eq!(api.resource("order.example.test", "pools").unwrap().version, "v1");
+        assert_eq!(api.resource_for_kind("order.example.test", "Pool").unwrap().version, "v1");
+        let hpa = api.hpa_scale_resource(&json!({"apiVersion": "order.example.test/v2beta1", "kind": "Pool", "name": "p"})).unwrap();
+        assert_eq!(hpa.version, "v1");
+    }
+
+    #[tokio::test]
+    async fn scale_patch_media_follows_custom_and_builtin_routes() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let scale = json!({"specReplicasPath": ".spec.replicas", "statusReplicasPath": ".status.replicas", "labelSelectorPath": ".status.selector"});
+        api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, widget_crd(json!([
+            {"name": "v1", "served": true, "storage": true, "schema": preserved_schema(),
+                "subresources": {"status": {}, "scale": scale}}
+        ]))).unwrap();
+        api.create_object("example.test", "widgets", Some("default"), json!({
+            "apiVersion": "example.test/v1", "kind": "Widget", "metadata": {"name": "one"},
+            "spec": {"replicas": 1}
+        })).unwrap();
+        api.update_status("example.test", "widgets", json!({
+            "apiVersion": "example.test/v1", "kind": "Widget",
+            "metadata": {"name": "one", "namespace": "default"},
+            "status": {"replicas": 7, "selector": "app=web"}
+        })).unwrap();
+        let rt = api.registry.find("example.test", "v1", "widgets").unwrap();
+        let strategic = api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/strategic-merge-patch+json", r#"{"spec":{"replicas":2}}"#)).await.unwrap_err();
+        assert_eq!(strategic.code, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let plain = api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/json", r#"{"spec":{"replicas":9}}"#)).await.unwrap_err();
+        assert_eq!(plain.code, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(api.get_object("example.test", "widgets", "default", "one").unwrap()["spec"]["replicas"], 1);
+        api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/apply-patch+yaml", "apiVersion: autoscaling/v1\nkind: Scale\nspec:\n  replicas: 9\n")).await.unwrap();
+        assert_eq!(api.get_object("example.test", "widgets", "default", "one").unwrap()["spec"]["replicas"], 9);
+        api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/merge-patch+json", r#"{"spec":{"replicas":3}}"#)).await.unwrap();
+        api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/json-patch+json", r#"[{"op":"replace","path":"/spec/replicas","value":4}]"#)).await.unwrap();
+        assert_eq!(api.get_object("example.test", "widgets", "default", "one").unwrap()["spec"]["replicas"], 4);
+
+        api.create_object("apps", "deployments", Some("default"), json!({
+            "metadata": {"name": "web"},
+            "spec": {"replicas": 1, "selector": {"matchLabels": {"app":"web"}}, "template": {
+                "metadata": {"labels": {"app":"web"}}, "spec": {"containers": [{"name":"app","image":"nginx"}]}
+            }}
+        })).unwrap();
+        let deploy = api.registry.find("apps", "v1", "deployments").unwrap();
+        let before = api.get_object("apps", "deployments", "default", "web").unwrap();
+        api.scale(&deploy, Some("default"), "web", &Method::PATCH, &scale_req(Method::PATCH, "application/merge-patch+json", r#"{"spec":{"replicas":1}}"#)).await.unwrap();
+        let unchanged = api.get_object("apps", "deployments", "default", "web").unwrap();
+        assert_eq!(unchanged["spec"]["replicas"], 1);
+        assert_eq!(unchanged["spec"]["template"], before["spec"]["template"]);
+        assert_eq!(unchanged["metadata"]["managedFields"], before["metadata"]["managedFields"]);
+        api.scale(&deploy, Some("default"), "web", &Method::PATCH, &scale_req(Method::PATCH, "application/apply-patch+yaml", "apiVersion: autoscaling/v1\nkind: Scale\nspec:\n  replicas: 4\n")).await.unwrap();
+        api.scale(&deploy, Some("default"), "web", &Method::PATCH, &scale_req(Method::PATCH, "application/strategic-merge-patch+json", r#"{"spec":{"replicas":5}}"#)).await.unwrap();
+        assert_eq!(api.get_object("apps", "deployments", "default", "web").unwrap()["spec"]["replicas"], 5);
+
+        api.store().create(ObjectKey::new("admissionregistration.k8s.io", "validatingadmissionpolicies", "", "projected"), json!({
+            "metadata": {"name": "projected"},
+            "spec": {"failurePolicy": "Fail", "matchConstraints": {"resourceRules": [
+                {"operations": ["UPDATE"], "apiGroups": ["example.test"], "apiVersions": ["v1"], "resources": ["widgets/scale"]}
+            ]}, "validations": [{"expression": "object.spec.replicas == 4 && object.status.replicas == 7 && object.status.selector == 'app=web'", "message": "stale scale"}]}
+        })).unwrap();
+        api.store().create(ObjectKey::new("admissionregistration.k8s.io", "validatingadmissionpolicybindings", "", "projected"), json!({
+            "metadata": {"name": "projected"},
+            "spec": {"policyName": "projected", "validationActions": ["Deny"]}
+        })).unwrap();
+        let stale = r#"{"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"name":"one","namespace":"default"},"spec":{"replicas":4},"status":{"replicas":999,"selector":"stale"}}"#;
+        api.scale(&rt, Some("default"), "one", &Method::PUT, &scale_req(Method::PUT, "application/json", stale)).await.unwrap();
+        let stored = api.get_object("example.test", "widgets", "default", "one").unwrap();
+        assert_eq!(stored["spec"]["replicas"], 4);
+        assert_eq!(stored["status"]["replicas"], 7);
+        assert_eq!(stored["status"]["selector"], "app=web");
+    }
+
+    #[tokio::test]
+    async fn scale_ownership_follows_each_versions_replica_path() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let version = |name: &str, storage: bool, path: &str| json!({
+            "name": name, "served": true, "storage": storage, "schema": preserved_schema(),
+            "subresources": {"scale": {"specReplicasPath": path, "statusReplicasPath": ".status.replicas"}}
+        });
+        api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, widget_crd(json!([
+            version("v1", true, ".spec.count"),
+            version("v2", false, ".spec.capacity.wanted")
+        ]))).unwrap();
+        let v1 = api.registry.find("example.test", "v1", "widgets").unwrap();
+        let created = r#"{"apiVersion":"example.test/v1","kind":"Widget","metadata":{"name":"one"},"spec":{"count":1,"capacity":{"wanted":1}}}"#;
+        api.create(&v1, Some("default"), &scale_req(Method::POST, "application/json", created)).await.unwrap();
+        let v2 = api.registry.find("example.test", "v2", "widgets").unwrap();
+        let body = r#"{"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"name":"one","namespace":"default"},"spec":{"replicas":4}}"#;
+        api.scale(&v2, Some("default"), "one", &Method::PUT, &scale_req(Method::PUT, "application/json", body)).await.unwrap();
+        let stored = api.get_object("example.test", "widgets", "default", "one").unwrap();
+        assert_eq!(stored["spec"]["capacity"]["wanted"], 4);
+        let fields = stored["metadata"]["managedFields"].as_array().unwrap();
+        assert!(fields.iter().all(|entry| entry.pointer("/fieldsV1/f:spec/f:count").is_none()), "{fields:?}");
+        assert!(fields.iter().any(|entry| entry["manager"] == "scale-test" && entry.pointer("/fieldsV1/f:spec/f:capacity/f:wanted").is_some()), "{fields:?}");
     }
 }

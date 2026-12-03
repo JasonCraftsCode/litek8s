@@ -329,13 +329,14 @@ pub struct Conn {
     target: u64,
     /// The peer's Raft address.
     addr: String,
+    mutation: u32,
 }
 
 impl RaftNetworkFactory<TypeConfig> for Network {
     type Network = Conn;
 
     async fn new_client(&mut self, target: u64, node: &ServerNode) -> Conn {
-        Conn { peers: self.peers.clone(), target, addr: node.raft_addr() }
+        Conn { peers: self.peers.clone(), target, addr: node.raft_addr(), mutation: node.guard_generation() }
     }
 }
 
@@ -378,6 +379,12 @@ impl Conn {
 
 impl RaftNetwork<TypeConfig> for Conn {
     async fn append_entries(&mut self, rpc: AppendEntriesRequest<TypeConfig>, option: RPCOption) -> Result<AppendEntriesResponse<u64>, RpcErr> {
+        // A different leader can still retain entries the admitting leader
+        // compacted. Never send guarded entries to an incompatible peer.
+        if rpc.entries.iter().any(|entry| super::types::entry_generation(entry) > self.mutation) {
+            let error = std::io::Error::other("peer needs a snapshot covering guarded log entries");
+            return Err(RPCError::Unreachable(Unreachable::new(&error)));
+        }
         let bytes = serde_json::to_vec(&rpc).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
         if bytes.len() > MAX_APPEND_BYTES && rpc.entries.len() > 1 {
             let fit = (rpc.entries.len() * MAX_APPEND_BYTES / bytes.len()).max(1);
