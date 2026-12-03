@@ -181,11 +181,12 @@ pub(crate) async fn exec(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req,
         None => req.query_all("command"),
     };
     let want = super::spdy::ExecStreams { stdin: truthy("stdin"), stdout: truthy("stdout"), stderr: truthy("stderr"), tty: truthy("tty") };
-    let (pod, node, container) = target(state, ns, name, container)?;
+    let target = target(state, ns, name, container)?;
     let upgrade = req.header(UPGRADE.as_str()).to_ascii_lowercase();
     if upgrade.starts_with("spdy/3.1") {
-        return exec_spdy(state, pod, node, container, req, attach, command, want).await;
+        return exec_spdy(state, target, req, attach, command, want).await;
     }
+    let (pod, node, container) = target;
     if upgrade != "websocket" {
         return Err(ApiError::bad_request("streaming requires a WebSocket or SPDY/3.1 upgrade"));
     }
@@ -232,7 +233,7 @@ pub(crate) async fn exec(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req,
 }
 
 /// exec/attach over a `SPDY/3.1` upgrade (`spdy::serve_exec`).
-async fn exec_spdy(state: &Arc<ApiState>, pod: Value, node: String, container: String, req: &Req, attach: bool, command: Vec<String>, want: super::spdy::ExecStreams) -> Result<Response<Body>, ApiError> {
+async fn exec_spdy(state: &Arc<ApiState>, (pod, node, container): (Value, String, String), req: &Req, attach: bool, command: Vec<String>, want: super::spdy::ExecStreams) -> Result<Response<Body>, ApiError> {
     let offered = req.header_all("x-stream-protocol-version");
     let protocol = ["v4.channel.k8s.io", "v3.channel.k8s.io", "v2.channel.k8s.io", "channel.k8s.io"]
         .into_iter()

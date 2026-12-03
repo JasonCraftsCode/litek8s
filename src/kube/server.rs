@@ -3714,6 +3714,11 @@ struct PreparedUpdate {
     peer: Option<EventPeerView>,
 }
 
+struct ManagedWrite {
+    submitted: Option<Value>,
+    incoming: Option<Value>,
+}
+
 type PeerMutationGuard = (Option<(ObjectKey, u64)>, Option<ObjectKey>);
 
 /// The peer observed for one Event delete decision. The paired delete uses
@@ -4420,7 +4425,7 @@ impl ApiState {
         prepare_volume_create(rt, &mut obj)?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         finish_pod_create(rt, &name, &mut obj)?;
-        self.track_fields(rt, None, &mut obj, submitted, incoming, req, None);
+        self.track_fields(rt, None, &mut obj, ManagedWrite { submitted, incoming }, req, None);
         if is_persistent_volume_claim(rt) {
             super::controllers::csi::restore_claim_reservations("", &mut obj);
         }
@@ -4532,7 +4537,7 @@ impl ApiState {
             validate_csi_publication_identity(rt, &old, &new)?;
             super::controllers::csi::restore_publication_annotations(publication_keys, old.pointer("/metadata/annotations"), &mut new);
             self.finish_volume_assignment(rt, ns.unwrap_or_default(), Some(&old), &mut new, sub, req.dry_run())?;
-            self.track_fields(rt, Some(&old), &mut new, submitted, incoming.clone(), req, sub);
+            self.track_fields(rt, Some(&old), &mut new, ManagedWrite { submitted, incoming: incoming.clone() }, req, sub);
             if req.dry_run() {
                 self.validate_cleanup_update(&key, &old, &new).map_err(|e| ApiError::from_store(e, rt, name))?;
                 return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
@@ -4745,7 +4750,7 @@ impl ApiState {
             self.finish_volume_assignment(rt, ns.unwrap_or_default(), Some(&old), &mut new, sub, req.dry_run())?;
             match applied {
                 Some(entries) => set_managed_fields(&mut new, entries),
-                None if !dra_apply => self.track_fields(rt, Some(prior), &mut new, submitted, incoming, req, sub),
+                None if !dra_apply => self.track_fields(rt, Some(prior), &mut new, ManagedWrite { submitted, incoming }, req, sub),
                 None => {}
             }
             if req.dry_run() {
@@ -6527,14 +6532,14 @@ impl ApiState {
     /// in `new`'s managedFields. `incoming` is the managedFields the request
     /// itself carried: `[{}]` clears them, other non-empty values replace
     /// the stored ones as the starting point.
-    fn track_fields(&self, rt: &ResourceType, old: Option<&Value>, new: &mut Value, submitted: Option<Value>, incoming: Option<Value>, req: &Req, sub: Option<&str>) {
-        self.track_fields_as(rt, old, new, submitted, incoming, &Self::manager_of(req), sub);
+    fn track_fields(&self, rt: &ResourceType, old: Option<&Value>, new: &mut Value, write: ManagedWrite, req: &Req, sub: Option<&str>) {
+        self.track_fields_as(rt, old, new, write, &Self::manager_of(req), sub);
     }
 
     /// [`Self::track_fields`] for a named manager (the in-process
     /// controllers write as `kube-controller-manager`).
-    fn track_fields_as(&self, rt: &ResourceType, old: Option<&Value>, new: &mut Value, submitted: Option<Value>, incoming: Option<Value>, manager: &str, sub: Option<&str>) {
-        let base = match incoming.as_ref().and_then(Value::as_array) {
+    fn track_fields_as(&self, rt: &ResourceType, old: Option<&Value>, new: &mut Value, write: ManagedWrite, manager: &str, sub: Option<&str>) {
+        let base = match write.incoming.as_ref().and_then(Value::as_array) {
             Some(list) if list.len() == 1 && list[0].as_object().is_some_and(|m| m.is_empty()) => {
                 if let Some(m) = new.get_mut("metadata").and_then(Value::as_object_mut) {
                     m.remove("managedFields");
@@ -6560,7 +6565,7 @@ impl ApiState {
         };
         let empty = json!({});
         let mut stripped_old = old.cloned().unwrap_or_else(|| empty.clone());
-        let mut stripped_new = submitted.unwrap_or_else(|| new.clone());
+        let mut stripped_new = write.submitted.unwrap_or_else(|| new.clone());
         for v in [&mut stripped_old, &mut stripped_new] {
             if let Some(m) = v.get_mut("metadata").and_then(Value::as_object_mut) {
                 m.remove("managedFields");
@@ -8865,7 +8870,7 @@ impl ApiState {
             }
         }
         self.finish_volume_assignment(&rt, ns.unwrap_or_default(), None, &mut obj, None, false)?;
-        self.track_fields_as(&rt, None, &mut obj, submitted, None, CONTROLLER_MANAGER, None);
+        self.track_fields_as(&rt, None, &mut obj, ManagedWrite { submitted, incoming: None }, CONTROLLER_MANAGER, None);
         for _ in 0..5 {
             let name = name_of(&obj);
             let mut key = key_for(&rt, ns, &name);
@@ -8918,7 +8923,7 @@ impl ApiState {
         if !self.leads() || self.leader_epoch() != epoch {
             return Err(ApiError::from_store(StoreError::Conflict, &rt, &name));
         }
-        self.track_fields_as(&rt, None, &mut obj, submitted, None, CONTROLLER_MANAGER, None);
+        self.track_fields_as(&rt, None, &mut obj, ManagedWrite { submitted, incoming: None }, CONTROLLER_MANAGER, None);
         let key = key_for(&rt, Some(namespace), &name);
         self.commit_http_create(key, obj, None, epoch).await
             .map_err(|error| ApiError::from_store(error, &rt, &name))
@@ -9053,7 +9058,7 @@ impl ApiState {
             finish_claim_update(&rt, &old, &mut new, &reservations)?;
         }
         self.finish_volume_assignment(&rt, ns.as_deref().unwrap_or_default(), Some(&old), &mut new, sub, false)?;
-        self.track_fields_as(&rt, Some(&old), &mut new, submitted, None, CONTROLLER_MANAGER, sub);
+        self.track_fields_as(&rt, Some(&old), &mut new, ManagedWrite { submitted, incoming: None }, CONTROLLER_MANAGER, sub);
         if dra {
             new = dra_api::canonical(&rt, new);
         }
@@ -9071,7 +9076,7 @@ impl ApiState {
             obj,
             &mut allocation,
         )?;
-        self.track_fields_as(rt, Some(old), &mut new, submitted, None, CONTROLLER_MANAGER, sub);
+        self.track_fields_as(rt, Some(old), &mut new, ManagedWrite { submitted, incoming: None }, CONTROLLER_MANAGER, sub);
         Ok(new)
     }
 
