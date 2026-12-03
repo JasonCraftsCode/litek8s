@@ -182,6 +182,7 @@ pub struct SandboxSpec {
 pub struct SandboxInfo {
     pub id: String,
     pub ip: Option<String>,
+    pub ip_v6: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -346,6 +347,10 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn prune_pod_files(&self, _keep: impl Fn(&str) -> bool) {}
     fn run_sandbox(&self, spec: &SandboxSpec) -> impl Future<Output = Result<SandboxInfo>> + Send;
     fn sandbox_ip(&self, id: &str) -> impl Future<Output = Result<Option<String>>> + Send;
+    fn sandbox_ips(&self, id: &str) -> impl Future<Output = Result<(Option<String>, Option<String>)>> + Send {
+        async move { Ok((self.sandbox_ip(id).await?, None)) }
+    }
+
     /// Make volume directories the sandbox mounts (targets as in
     /// `SandboxSpec::mounts`, optionally with a sub path) world-writable,
     /// creating them as needed.
@@ -912,7 +917,7 @@ impl PodRuntime for DockerPods {
             match self.docker.start_container(&created.id, None::<StartContainerOptions<String>>).await {
                 Ok(()) => {
                     let ip = self.sandbox_ip(&created.id).await?;
-                    return Ok(SandboxInfo { id: created.id, ip });
+                    return Ok(SandboxInfo { id: created.id, ip, ip_v6: None });
                 }
                 Err(e) => {
                     let _ = self.remove(&created.id).await;
@@ -1381,6 +1386,11 @@ impl PodRuntime for NodeRuntime {
     async fn sandbox_ip(&self, id: &str) -> Result<Option<String>> {
         each!(self, rt => rt.sandbox_ip(id).await)
     }
+
+    async fn sandbox_ips(&self, id: &str) -> Result<(Option<String>, Option<String>)> {
+        each!(self, rt => rt.sandbox_ips(id).await)
+    }
+
     async fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<String>, subdirs: Vec<String>) -> Result<()> {
         each!(self, rt => rt.prepare_sandbox_dirs(sandbox, world_writable, subdirs).await)
     }

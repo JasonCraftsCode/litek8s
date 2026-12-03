@@ -54,7 +54,7 @@ impl PodRuntime for FakeRuntime {
         Ok(Vec::new())
     }
     async fn run_sandbox(&self, spec: &SandboxSpec) -> Result<SandboxInfo> {
-        Ok(SandboxInfo { id: format!("sb-{}", spec.name), ip: Some("10.42.0.2".into()) })
+        Ok(SandboxInfo { id: format!("sb-{}", spec.name), ip: Some("10.42.0.2".into()), ip_v6: None })
     }
     async fn sandbox_ip(&self, _: &str) -> Result<Option<String>> {
         Ok(Some("10.42.0.2".into()))
