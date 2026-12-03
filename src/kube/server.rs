@@ -2708,12 +2708,15 @@ impl ApiState {
     ) -> Result<Response<Body>, ApiError> {
         let ct = req.content_type.split(';').next().unwrap_or_default().trim();
         let is_apply = ct == "application/apply-patch+yaml" || ct == "application/apply-patch+cbor";
-        let body: Value = if is_apply || ct.contains("yaml") {
+        let mut body: Value = if is_apply || ct.contains("yaml") {
             serde_yaml::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?
         } else {
             serde_json::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?
         };
         if is_apply {
+            if is_pods(rt) && sub.is_none() {
+                defaults::normalize_pod_affinity_values(&mut body);
+            }
             self.strict_fields(rt, req, &body, true)?;
         }
         let key = key_for(rt, ns, name);
@@ -3260,6 +3263,9 @@ impl ApiState {
         obj: &mut Value,
         check_namespace: bool,
     ) -> Result<(), ApiError> {
+        if is_pods(rt) {
+            defaults::normalize_pod_affinity_values(obj);
+        }
         if !rt.custom {
             super::fields::drop_typed_nulls(&rt.group, &rt.plural, obj);
         }
@@ -3363,6 +3369,9 @@ impl ApiState {
     ) -> Result<Value, ApiError> {
         if !new.is_object() {
             return Err(ApiError::bad_request("the request body must be a JSON object"));
+        }
+        if is_pods(rt) && sub.is_none() {
+            defaults::normalize_pod_affinity_values(&mut new);
         }
         if !rt.custom {
             super::fields::drop_typed_nulls(&rt.group, &rt.plural, &mut new);

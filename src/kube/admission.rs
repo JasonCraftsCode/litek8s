@@ -1861,6 +1861,30 @@ mod tests {
         assert_eq!(selector.pointer("/matchExpressions/0/values"), Some(&json!([""])));
         assert!(crate::kube::selector::LabelSelector::from_object(Some(selector)).unwrap()
             .matches_labels(Some(&json!({"app": "", "cohort": "first"}))));
+        let nullable_label = |name| {
+            let mut pod = required(name);
+            pod["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]["labelSelector"] =
+                json!({"matchLabels": {"app": null}});
+            pod
+        };
+        assert_eq!(
+            send(hyper::Method::POST, "/api/v1/namespaces/default/pods", "", "application/json", nullable_label("null-post")).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            send(hyper::Method::PATCH, "/api/v1/namespaces/default/pods/null-apply", "fieldManager=kubectl", "application/apply-patch+yaml", nullable_label("null-apply")).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        let legacy = nullable_label("null-legacy");
+        api.store().create(ObjectKey::new("", "pods", "default", "null-legacy"), legacy).unwrap();
+        assert_eq!(
+            send(hyper::Method::PATCH, "/api/v1/namespaces/default/pods/null-legacy", "", "application/merge-patch+json", json!({"metadata": {"labels": {"extra": "label"}}})).await.unwrap().status(),
+            StatusCode::OK
+        );
+        for name in ["null-post", "null-apply", "null-legacy"] {
+            let stored = api.get_object("", "pods", "default", name).unwrap();
+            assert_eq!(stored.pointer("/spec/affinity/podAffinity/requiredDuringSchedulingIgnoredDuringExecution/0/labelSelector/matchLabels/app"), Some(&json!("")));
+        }
 
         let stable = required("stable");
         assert_eq!(

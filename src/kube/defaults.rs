@@ -148,9 +148,9 @@ pub(super) fn inter_pod_affinity_changed(pod: &Value, old: &Value) -> bool {
 }
 
 fn canonical_rules(rules: Option<&Value>) -> Value {
-    let mut rules = rules.map(canonical).unwrap_or(Value::Null);
+    let mut rules = rules.cloned().unwrap_or(Value::Null);
     normalize_affinity_rule_values(&mut rules);
-    rules
+    canonical(&rules)
 }
 
 fn split_rules(rules: Option<&Value>) -> (Option<Value>, Vec<Value>) {
