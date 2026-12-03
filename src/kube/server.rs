@@ -656,6 +656,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             address,
             endpoint,
             token: config.token.clone(),
+            loadbalancer_owner: config.integrations.loadbalancer_owner,
             settings: json!({
                 "clusterCIDR": config.network.cluster_cidr,
                 "nodeCIDRMask": config.network.node_mask,

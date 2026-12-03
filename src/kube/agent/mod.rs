@@ -1191,6 +1191,8 @@ impl<R: PodRuntime> Agent<R> {
                     proxy.welcome(loadbalancer_owner);
                     if loadbalancer_owner.is_some() {
                         self.services.hold_for_legacy();
+                    } else {
+                        self.services.resume_legacy_updates();
                     }
                 } else {
                     // Keep the previous complete list visible. A snapshot
@@ -1419,18 +1421,22 @@ fn service_link(name: &str, ip: &str) -> protocol::ServiceLink {
 }
 
 #[cfg(test)]
-fn external_welcome(service_snapshot: bool) -> Message {
+fn service_welcome(
+    service_dataplane: ServiceDataplane,
+    service_snapshot: bool,
+    loadbalancer_owner: Option<crate::integrations::LoadBalancerOwner>,
+) -> Message {
     Message::Welcome {
         node: "test".into(),
         api_host: "10.0.0.1".into(),
         api_port: 6443,
-        service_dataplane: ServiceDataplane::External,
+        service_dataplane,
         cluster_dns: false,
         cluster_dns_ip: None,
         obs: None,
         overlay_status: false,
         host_source_ack: false,
-        loadbalancer_owner: None,
+        loadbalancer_owner,
         network_policy: false,
         pod_events: false,
         csi_enabled: false,
@@ -1467,6 +1473,59 @@ async fn marked_bundled_service_sync_replaces_pod_links_at_sync_done() {
     agent.handle(&link, Message::SyncDone).await;
     assert_eq!(agent.namespace_services("app"), [service_link("new", "10.43.1.3").service]);
     assert!(agent.service_links_ready());
+
+    agent.handle(&link, Message::Peers { peers: Vec::new(), relay: false, service_sync: true }).await;
+    assert!(!agent.service_links_ready());
+    agent.handle(&link, Message::SyncDone).await;
+    assert!(agent.service_environment("app").unwrap().1.is_empty());
+}
+
+#[tokio::test]
+async fn legacy_welcome_discards_an_interrupted_marked_service_sync() {
+    use crate::integrations::LoadBalancerOwner;
+
+    let root = tempfile::tempdir().unwrap();
+    let agent = Agent::new(podcert_e2e::FakeRuntime::default(), AgentConfig {
+        node_name: "test".into(),
+        root_dir: root.path().to_owned(),
+        node: json!({"metadata": {"name": "test"}}),
+        node_ip: "10.0.0.1".into(),
+        devices: Default::default(),
+        enable_csi: false,
+        service_dataplane: ServiceDataplane::Builtin,
+    });
+    let (tx, _rx) = mpsc::channel(4);
+    let current = Arc::new(Link::new(tx));
+    let welcome = service_welcome(ServiceDataplane::Builtin, false, Some(LoadBalancerOwner::Bundled));
+    let marker = Message::Peers { peers: Vec::new(), relay: false, service_sync: true };
+    let update = |name, ip| {
+        let service = service_link(name, ip);
+        Message::ServiceUpdate {
+            namespace: service.namespace, name: service.name, service: Some(service.service), endpoints: None,
+        }
+    };
+    agent.handle(&current, welcome).await;
+    agent.handle(&current, marker.clone()).await;
+    agent.handle(&current, update("db", "10.43.1.3")).await;
+    agent.handle(&current, update("web", "10.43.1.2")).await;
+    agent.handle(&current, Message::SyncDone).await;
+    let (_, published) = agent.service_environment("app").unwrap();
+
+    agent.handle(&current, marker).await;
+    agent.handle(&current, update("abandoned", "10.43.2.2")).await;
+    assert!(agent.service_environment("app").is_none());
+
+    let (tx, _rx) = mpsc::channel(4);
+    let legacy = Arc::new(Link::new(tx));
+    agent.handle(&legacy, service_welcome(ServiceDataplane::Builtin, false, None)).await;
+    assert_eq!(agent.namespace_services("app"), published);
+    agent.handle(&legacy, Message::SyncDone).await;
+    assert_eq!(agent.service_environment("app").unwrap().1, published);
+
+    agent.handle(&legacy, update("web", "10.43.3.2")).await;
+    let merged = [service_link("db", "10.43.1.3").service, service_link("web", "10.43.3.2").service];
+    assert_eq!(agent.service_environment("app").unwrap().1, merged);
+    assert_eq!(agent.proxy.as_ref().unwrap().namespace_services("app"), merged);
 }
 
 #[tokio::test]
@@ -1502,7 +1561,7 @@ async fn reconnect_with_service_updates(snapshots: bool) {
     let (tx, mut rx) = mpsc::channel(32);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let link = Arc::new(Link::new(tx));
-    let welcome = external_welcome(snapshots);
+    let welcome = service_welcome(ServiceDataplane::External, snapshots, None);
     agent.handle(&link, welcome.clone()).await;
     let initial = vec![service_link("web", "10.43.1.2"), service_link("db", "10.43.1.3")];
     if snapshots {

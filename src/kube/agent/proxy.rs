@@ -230,6 +230,19 @@ impl ServiceCache {
         self.begin(Stage::Legacy { links: BTreeMap::new() });
     }
 
+    /// Older bundled servers send Pod SyncDone before their incremental
+    /// Service updates. Drop any interrupted sync and keep its published list.
+    pub(super) fn resume_legacy_updates(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if matches!(inner.staged, Stage::Ready) {
+            return;
+        }
+        inner.staged = Stage::Ready;
+        inner.generation = inner.generation.wrapping_add(1);
+        drop(inner);
+        self.published.send_replace(true);
+    }
+
     #[cfg(test)]
     pub(super) fn snapshot_pending(&self) -> bool {
         matches!(self.inner.lock().unwrap().staged, Stage::Snapshot { .. })

@@ -291,4 +291,16 @@ if (frontend 4 0 --etcd-api-endpoint "$stable" --cluster-cidr 10.52.0.0/16); the
 grep -q 'cluster settings differ' "$WORK/multi-4.log"
 if (frontend 5 0); then exit 1; fi
 grep -q 'uses multi-server mode' "$WORK/multi-5.log"
+
+identity_revision=$(ctl get "$multi_prefix/v1/identity" -w json | jq -er '.kvs[0].mod_revision')
+writer_revision=$(ctl get "$multi_prefix/v1/writer" -w json | jq -er '.kvs[0].mod_revision')
+leases=$(ctl lease list | sort)
+if (frontend 6 0 --etcd-api-endpoint "$stable" --loadbalancer-owner=external); then exit 1; fi
+grep -q 'cluster settings differ' "$WORK/multi-6.log"
+[[ ! -e "$WORK/multi-6/tls.json" ]]
+[[ $(ctl get "$multi_prefix/v1/identity" -w json | jq -er '.kvs[0].mod_revision') == "$identity_revision" ]]
+[[ $(ctl get "$multi_prefix/v1/writer" -w json | jq -er '.kvs[0].mod_revision') == "$writer_revision" ]]
+[[ $(ctl lease list | sort) == "$leases" ]]
+echo 'mismatched LoadBalancer ownership left the shared identity and writer lease untouched'
+
 echo 'multi-server external etcd identity, allocations, stale writer fencing, crash failover and watch resume passed'

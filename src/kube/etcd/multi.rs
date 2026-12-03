@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, watch};
 
+use crate::integrations::LoadBalancerOwner;
+
 use super::super::{controllers::csi, ha::net::Peers, join, sa_token::TokenSigner, store::{ObjectKey, Store}, tls::ServerTls};
 use super::{Backend, modification, point, put, uuid, version, wire};
 
@@ -48,6 +50,7 @@ pub(crate) struct Options {
     pub address: String,
     pub endpoint: SocketAddr,
     pub settings: Value,
+    pub loadbalancer_owner: LoadBalancerOwner,
     pub token: Option<String>,
 }
 
@@ -68,6 +71,8 @@ struct Identity {
     secret: String,
     endpoint: SocketAddr,
     settings: Value,
+    #[serde(default)]
+    loadbalancer_owner: LoadBalancerOwner,
 }
 
 fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
@@ -111,6 +116,7 @@ impl Identity {
             secret: token.secret,
             endpoint: opts.endpoint,
             settings: opts.settings.clone(),
+            loadbalancer_owner: opts.loadbalancer_owner,
         };
         identity.check_options(opts, &serving)?;
         Ok(identity)
@@ -118,7 +124,9 @@ impl Identity {
 
     fn check_options(&self, opts: &Options, tls: &ServerTls) -> Result<()> {
         ensure!(
-            self.endpoint == opts.endpoint && self.settings == opts.settings,
+            self.endpoint == opts.endpoint
+                && self.settings == opts.settings
+                && self.loadbalancer_owner == opts.loadbalancer_owner,
             "multi-server etcd cluster settings differ from its stored identity"
         );
         if let Some(token) = &opts.token {
@@ -467,6 +475,41 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn multi_server_identity_agrees_on_loadbalancer_owner() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let options = |loadbalancer_owner| Options {
+            address: "127.0.0.1:6443".into(),
+            endpoint: ([192, 0, 2, 1], 6443).into(),
+            settings: json!({"clusterCIDR": "10.42.0.0/16"}),
+            loadbalancer_owner,
+            token: None,
+        };
+        let external = options(LoadBalancerOwner::External);
+        let stored = serde_json::to_value(Identity::candidate(root.path(), &external, false)?)?;
+        assert_eq!(stored["loadbalancer_owner"], "external");
+
+        let mut legacy = stored.clone();
+        legacy.as_object_mut().unwrap().remove("loadbalancer_owner");
+        for (stored, owner, mismatch) in [
+            (legacy, LoadBalancerOwner::Bundled, LoadBalancerOwner::External),
+            (stored, LoadBalancerOwner::External, LoadBalancerOwner::Bundled),
+        ] {
+            let dir = root.path().join(format!("{owner:?}"));
+            let identity: Identity = serde_json::from_value(stored.clone())?;
+            assert_eq!(identity.loadbalancer_owner, owner);
+            let error = Multi::install(identity, &dir, options(mismatch))
+                .err()
+                .expect("a frontend with different ownership must be rejected");
+            assert!(error.to_string().contains("cluster settings differ"));
+            assert!(!dir.exists(), "a mismatch must leave local identity files untouched");
+
+            Multi::install(serde_json::from_value(stored)?, &dir, options(owner))?;
+            assert!(dir.join("tls.json").is_file());
+        }
+        Ok(())
+    }
 
     #[test]
     fn multi_server_identity_requires_a_single_stack_prefix() -> Result<()> {
