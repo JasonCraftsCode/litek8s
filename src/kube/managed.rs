@@ -798,6 +798,20 @@ pub fn decode(obj: &Value) -> Vec<Entry> {
         .collect()
 }
 
+/// Whether admission left managedFields in a decodable wire format.
+pub(super) fn valid_fields(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(entries)) => entries.iter().all(|entry| {
+            matches!(entry.get("operation").and_then(Value::as_str), Some("Apply" | "Update"))
+                && entry.get("apiVersion").and_then(Value::as_str).is_some_and(|version| !version.is_empty())
+                && entry.get("fieldsType").and_then(Value::as_str) == Some("FieldsV1")
+                && entry.get("fieldsV1").is_none_or(|fields| fields.is_null() || Set::from_fields_v1(fields).is_some())
+        }),
+        Some(_) => false,
+    }
+}
+
 /// At most this many Update entries; older ones merge into
 /// `ancient-changes`.
 const MAX_UPDATE_MANAGERS: usize = 10;

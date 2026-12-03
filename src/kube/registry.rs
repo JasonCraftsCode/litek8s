@@ -162,6 +162,31 @@ fn category_for(kind: &str) -> Vec<String> {
     }
 }
 
+const DRA: &[Builtin] = &[
+    ("resource.k8s.io", "v1beta1", "DeviceClass", "deviceclasses", &[], false, false, false),
+    ("resource.k8s.io", "v1beta1", "ResourceClaim", "resourceclaims", &[], true, true, false),
+    ("resource.k8s.io", "v1beta1", "ResourceClaimTemplate", "resourceclaimtemplates", &[], true, false, false),
+    ("resource.k8s.io", "v1beta1", "ResourceSlice", "resourceslices", &[], false, false, false),
+];
+
+fn builtin_type(&(group, version, kind, plural, short, namespaced, has_status, has_scale): &Builtin) -> ResourceType {
+    ResourceType {
+        group: group.into(),
+        version: version.into(),
+        kind: kind.into(),
+        plural: plural.into(),
+        singular: kind.to_lowercase(),
+        namespaced,
+        short_names: short.iter().map(|s| s.to_string()).collect(),
+        categories: category_for(kind),
+        has_status,
+        has_scale,
+        printer_columns: Vec::new(),
+        custom: false,
+        aggregated: false,
+    }
+}
+
 pub struct Registry {
     types: RwLock<Vec<ResourceType>>,
 }
@@ -170,27 +195,15 @@ impl Registry {
     pub fn with_builtins() -> Self {
         let types = BUILTINS
             .iter()
-            .map(|&(group, version, kind, plural, short, namespaced, has_status, has_scale)| {
-                ResourceType {
-                    group: group.into(),
-                    version: version.into(),
-                    kind: kind.into(),
-                    plural: plural.into(),
-                    singular: kind.to_lowercase(),
-                    namespaced,
-                    short_names: short.iter().map(|s| s.to_string()).collect(),
-                    categories: category_for(kind),
-                    has_status,
-                    has_scale,
-                    printer_columns: Vec::new(),
-                    custom: false,
-                    aggregated: false,
-                }
-            })
+            .map(builtin_type)
             .collect();
         Self {
             types: RwLock::new(types),
         }
+    }
+
+    pub(crate) fn enable_dra(&self) {
+        self.types.write().unwrap().extend(DRA.iter().map(builtin_type));
     }
 
     pub fn find(&self, group: &str, version: &str, plural: &str) -> Option<ResourceType> {

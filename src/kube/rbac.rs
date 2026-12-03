@@ -478,6 +478,10 @@ impl Cache {
                 tokio::spawn(follow_changes(state.clone()));
             }
         });
+        self.snapshot(state)
+    }
+
+    pub(super) fn snapshot(&self, state: &ApiState) -> Arc<Policy> {
         let generation = self.generation.load(Ordering::SeqCst);
         if let Some((g, p)) = self.built.lock().unwrap().as_ref()
             && *g == generation

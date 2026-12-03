@@ -428,9 +428,9 @@ mod tests {
         api.delete_named("", "pods", "default", "writer")?;
         assert!(util::is_deleting(&get()));
         assert!(inline_volume_context(&api, "worker", "default", &request).is_none());
-        api.finish_pod_deletion("worker", "default", "writer", &uid, false);
+        api.finish_pod_deletion("worker", "default", "writer", &uid, false, false);
         assert!(csi::pod_protected(&get()));
-        api.finish_pod_deletion("worker", "default", "writer", &uid, true);
+        api.finish_pod_deletion("worker", "default", "writer", &uid, true, false);
         assert!(api.get_object("", "pods", "default", "writer").is_none());
         csi::verify_disabled(api.store())?;
         Ok(())

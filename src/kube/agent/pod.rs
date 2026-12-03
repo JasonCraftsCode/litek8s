@@ -184,6 +184,7 @@ struct Worker<R: PodRuntime> {
     main: Vec<Container>,
     /// Set once every init container has completed.
     initialized: bool,
+    dra: Option<super::dra::Prepared>,
     failed: Option<(String, String)>,
     blocked: Option<(String, String)>,
     start_time: String,
@@ -244,6 +245,7 @@ pub(crate) async fn run<R: PodRuntime>(
             }))
             .collect(),
         initialized: false,
+        dra: None,
         uid,
         tx,
         volumes: None,
@@ -318,8 +320,12 @@ pub(crate) async fn run<R: PodRuntime>(
             // Also finish release for Pods whose terminal phase survived an
             // agent restart. Their recorded status is already authoritative.
             w.release_terminal_sandbox().await;
-            if w.sandbox_stopped && w.release_devices(false).await {
-                w.release_completed_csi().await;
+            if w.sandbox_stopped {
+                if w.release_devices(false).await {
+                    w.release_completed_resources().await;
+                } else {
+                    w.wake_in(CLEANUP_RETRY);
+                }
             }
         }
         let wake = w.wake_at.take().into_iter().chain(w.exit_retry_at).min();
@@ -455,14 +461,15 @@ async fn stop_with_teardown_deadline<R: PodRuntime>(rt: &R, id: &str, deadline: 
 impl<R: PodRuntime> Worker<R> {
     async fn finish_teardown(&mut self, mut removed: bool, rx: &mut mpsc::UnboundedReceiver<PodMsg>) {
         loop {
-            if self.release_devices(true).await {
-                if removed || !self.deleting() {
-                    return;
-                }
-                self.notify_stopped().await;
-                if !crate::kube::controllers::csi::pod_protected(&self.pod) {
-                    return;
-                }
+            if removed || !self.deleting() {
+                return;
+            }
+            let dra_released = self.release_dra().await;
+            self.report_stopped(self.csi_released(), dra_released).await;
+            if !crate::kube::controllers::csi::pod_protected(&self.pod)
+                && !crate::kube::controllers::dra::pod_protected(&self.pod)
+            {
+                return;
             }
             tokio::select! {
                 message = rx.recv() => match message {
@@ -479,7 +486,7 @@ impl<R: PodRuntime> Worker<R> {
     /// `remove` is the deleting-pod path: retry container removal, which
     /// escalates past a stuck stop, and only then drop exclusive devices.
     /// A container whose runtime state is unknown is still in the way.
-    async fn release_devices(&mut self, remove: bool) -> bool {
+    async fn release_devices(&self, remove: bool) -> bool {
         let Some(plugins) = &self.agent.device_plugins else { return true };
         if !plugins.manager.has_allocations(&self.uid) {
             return true;
@@ -516,54 +523,82 @@ impl<R: PodRuntime> Worker<R> {
         }.await;
         if let Err(error) = result {
             eprintln!("node-agent: device plugin cleanup {}: {error:#}", self.uid);
-            self.wake_in(CLEANUP_RETRY);
             return false;
         }
         plugins.manager.prune(|uid| uid != self.uid);
-        let released = !plugins.manager.has_allocations(&self.uid);
-        if !released {
-            self.wake_in(CLEANUP_RETRY);
-        }
-        released
+        !plugins.manager.has_allocations(&self.uid)
     }
 
-    async fn notify_stopped(&self) {
-        // A completed pod can also reach this path through CSI cleanup.
+    fn csi_released(&self) -> bool {
+        crate::kube::controllers::csi::pod_protected(&self.pod)
+            && self.agent.csi.as_ref().map_or_else(
+                || super::csi::NodeVolumes::verify_disabled(&self.agent.config().root_dir).is_ok(),
+                |csi| !csi.has_mounts(&self.uid),
+            )
+    }
+
+    async fn release_dra(&self) -> bool {
+        let Some(dra) = self.agent.dra.as_ref().filter(|_| crate::kube::controllers::dra::pod_protected(&self.pod)) else {
+            return false;
+        };
+        match dra.cleanup(&self.uid, || false).await {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("node-agent: DRA cleanup {}: {error:#}", self.uid);
+                false
+            }
+        }
+    }
+
+    async fn report_stopped(&self, csi_released: bool, dra_released: bool) {
         if self.agent.device_plugins.as_ref()
             .is_some_and(|plugins| plugins.manager.has_allocations(&self.uid))
         {
             return;
         }
         if let Some(link) = self.agent.link() {
-            let csi_released = crate::kube::controllers::csi::pod_protected(&self.pod)
-                && self.agent.csi.as_ref().map_or_else(
-                    || super::csi::NodeVolumes::verify_disabled(&self.agent.config().root_dir).is_ok(),
-                    |csi| !csi.has_mounts(&self.uid),
-                );
             link.send(Message::PodTerminated {
                 namespace: self.ns.clone(),
                 name: self.name.clone(),
                 uid: self.uid.clone(),
                 csi_released,
+                dra_released,
             }).await;
         }
     }
 
-    async fn release_completed_csi(&mut self) {
-        if !self.sandbox_stopped || !crate::kube::controllers::csi::pod_protected(&self.pod) {
+    async fn release_completed_resources(&mut self) {
+        use crate::kube::controllers::{csi, dra};
+
+        let csi_protected = csi::pod_protected(&self.pod);
+        if !csi_protected && !dra::pod_protected(&self.pod) {
             return;
         }
-        let result = if let Some(csi) = &self.agent.csi {
-            csi.cleanup_pod(&self.uid).await
-        } else {
-            Ok(())
-        };
-        match result {
-            Ok(()) => self.notify_stopped().await,
-            Err(error) => eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid),
-        }
+        // Report each release as its driver completes so a pending unpublish
+        // cannot hold a DRA claim after the sandbox and devices are released.
+        tokio::join!(
+            async {
+                if !csi_protected {
+                    return;
+                }
+                if let Some(csi) = &self.agent.csi
+                    && let Err(error) = csi.cleanup_pod(&self.uid).await
+                {
+                    eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid);
+                    return;
+                }
+                if self.csi_released() {
+                    self.report_stopped(true, false).await;
+                }
+            },
+            async {
+                if self.release_dra().await {
+                    self.report_stopped(false, true).await;
+                }
+            },
+        );
         // Retry only until the API acknowledges cleanup by removing protection.
-        self.wake_in(Duration::from_secs(5));
+        self.wake_in(CLEANUP_RETRY);
     }
 
     fn volumes_cover_mounts(&self) -> bool {
@@ -708,6 +743,19 @@ impl<R: PodRuntime> Worker<R> {
     fn wake_in(&mut self, delay: Duration) {
         let at = Instant::now() + delay;
         self.wake_at = Some(self.wake_at.map_or(at, |w| w.min(at)));
+    }
+
+    async fn prepare_dra(&self) -> anyhow::Result<super::dra::Prepared> {
+        let dra = self.agent.dra.as_ref().context("DRA is disabled on this node")?;
+        let link = self.agent.link().context("not connected to the API server")?;
+        let request = json!({"name": self.name, "uid": self.uid});
+        let response = link.get("dra-claim-context", &self.ns, &request.to_string()).await?
+            .context("DRA claim context is unavailable")?;
+        if let Some(error) = response["error"].as_str() {
+            anyhow::bail!("{error}");
+        }
+        let claims = serde_json::from_value(response["claims"].clone()).context("invalid DRA claim context")?;
+        dra.prepare(&self.uid, claims).await
     }
 
     fn restart_policy(&self) -> &str {
@@ -1042,6 +1090,16 @@ impl<R: PodRuntime> Worker<R> {
                         self.wake_in(Duration::from_secs(3));
                         return;
                     }
+                }
+            }
+        }
+        if self.dra.is_none() && crate::kube::controllers::dra::has_claims(&self.pod) {
+            match self.prepare_dra().await {
+                Ok(prepared) => self.dra = Some(prepared),
+                Err(error) => {
+                    self.blocked = Some(("ContainerCreating".into(), format!("DRA preparation failed: {error:#}")));
+                    self.wake_in(Duration::from_secs(3));
+                    return;
                 }
             }
         }
@@ -1529,6 +1587,7 @@ impl<R: PodRuntime> Worker<R> {
             && preparation != StartPreparation::Observe
             && !self.terminal && !self.deleting()
             && self.sandbox.is_some() && self.volumes_cover_mounts()
+            && (self.dra.is_some() || !crate::kube::controllers::dra::has_claims(&self.pod))
             && self.agent.external_policy_ready()
             && let Some((generation, services)) = self.agent.service_environment(&self.ns)
         {
@@ -2391,6 +2450,13 @@ impl<R: PodRuntime> Worker<R> {
         }
         let mut plugin_mounts = device_spec.mounts;
         plugin_mounts.append(&mut mounts);
+        if let Some(dra) = &self.dra {
+            for device in dra.cdi_devices(spec) {
+                if !device_spec.cdi_devices.contains(&device) {
+                    device_spec.cdi_devices.push(device);
+                }
+            }
+        }
         let mut labels = self.labels();
         labels.insert(LABEL_CONTAINER.into(), c.name.clone());
         labels.insert(LABEL_ATTEMPT.into(), c.attempts.to_string());
@@ -2753,7 +2819,7 @@ impl<R: PodRuntime> Worker<R> {
     }
 
     /// Inventory can find objects missing from the slots after an agent restart.
-    /// Confirm removal before releasing devices or running CSI cleanup.
+    /// Confirm removal before releasing devices or volumes.
     async fn remove_runtime_objects(&self, grace: Duration) -> anyhow::Result<()> {
         let runtime = self.agent.runtime();
         let ours = |container: &&RuntimeContainer| container.labels.get(LABEL_POD_UID) == Some(&self.uid);
@@ -2898,17 +2964,38 @@ impl<R: PodRuntime> Worker<R> {
         if let Some(sb) = self.sandbox.take() {
             self.agent.untrack_container(&sb.id);
         }
-        if let Some(csi) = &self.agent.csi {
-            while csi.has_mounts(&self.uid) {
-                match csi.cleanup_pod(&self.uid).await {
-                    Ok(()) => break,
-                    Err(e) => {
-                        eprintln!("node-agent: CSI cleanup {}: {e:#}", self.uid);
-                        tokio::time::sleep(CLEANUP_RETRY).await;
+        let dra_protected = self.agent.dra.is_some() && crate::kube::controllers::dra::pod_protected(&self.pod);
+        let (devices_released, wait_for_devices) = oneshot::channel();
+        tokio::join!(
+            async {
+                if let Some(csi) = &self.agent.csi {
+                    while csi.has_mounts(&self.uid) {
+                        match csi.cleanup_pod(&self.uid).await {
+                            Ok(()) => break,
+                            Err(error) => {
+                                eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid);
+                                tokio::time::sleep(CLEANUP_RETRY).await;
+                            }
+                        }
                     }
                 }
-            }
-        }
+                if dra_protected && self.csi_released() && wait_for_devices.await.is_ok() {
+                    self.report_stopped(true, false).await;
+                }
+            },
+            async {
+                while !self.release_devices(true).await {
+                    tokio::time::sleep(CLEANUP_RETRY).await;
+                }
+                let _ = devices_released.send(());
+                if dra_protected {
+                    while !self.release_dra().await {
+                        tokio::time::sleep(CLEANUP_RETRY).await;
+                    }
+                    self.report_stopped(false, true).await;
+                }
+            },
+        );
         for (_, prepared) in self.volumes.take().into_iter().flatten() {
             if let Prepared::Named { volume, claim: None, .. } = prepared {
                 let _ = rt.remove_volume(&volume).await;
@@ -3101,6 +3188,7 @@ mod tests {
                 node_ip: "10.0.0.1".into(),
                 devices: Default::default(),
                 enable_csi: false,
+                enable_dra: false,
                 service_dataplane: Default::default(),
             },
         );
@@ -3281,6 +3369,7 @@ mod tests {
                 node_ip: "10.0.0.5".into(),
                 devices: Default::default(),
                 enable_csi: false,
+                enable_dra: false,
                 service_dataplane: Default::default(),
             });
             let mut status = agent.install_test_link();
@@ -3352,6 +3441,7 @@ mod tests {
             node_ip: "10.0.0.5".into(),
             devices: Default::default(),
             enable_csi: false,
+            enable_dra: false,
             service_dataplane: Default::default(),
         });
         let mut status = agent.install_test_link();
@@ -3437,6 +3527,7 @@ mod tests {
                 node_ip: "10.0.0.5".into(),
                 devices: Default::default(),
                 enable_csi: false,
+                enable_dra: false,
                 service_dataplane: Default::default(),
             },
         );
@@ -3532,6 +3623,7 @@ mod tests {
             node_ip: "10.0.0.5".into(),
             devices: Default::default(),
             enable_csi: false,
+            enable_dra: false,
             service_dataplane: Default::default(),
         });
         let mut status = agent.install_test_link();
@@ -3605,6 +3697,7 @@ mod tests {
                 node_ip: "10.0.0.5".into(),
                 devices: Default::default(),
                 enable_csi: false,
+                enable_dra: false,
                 service_dataplane: Default::default(),
             },
         );
@@ -3726,6 +3819,7 @@ mod tests {
                     node_ip: "10.0.0.5".into(),
                     devices: Default::default(),
                     enable_csi: false,
+                    enable_dra: false,
                     service_dataplane: Default::default(),
                 },
             );
@@ -3799,6 +3893,7 @@ mod tests {
                 node_ip: "10.0.0.5".into(),
                 devices: Default::default(),
                 enable_csi: false,
+                enable_dra: false,
                 service_dataplane: Default::default(),
             });
             let mut frames = agent.install_test_link();
@@ -3889,6 +3984,7 @@ mod tests {
                 node_ip: "10.0.0.1".into(),
                 devices: Default::default(),
                 enable_csi: false,
+                enable_dra: false,
                 service_dataplane: ServiceDataplane::External,
             });
             let mut outgoing = agent.install_test_link();
@@ -4008,6 +4104,7 @@ mod tests {
             node_ip: "10.0.0.1".into(),
             devices: Default::default(),
             enable_csi: false,
+            enable_dra: false,
             service_dataplane: super::super::ServiceDataplane::External,
         });
         let mut frames = agent.install_test_link();
@@ -4091,6 +4188,7 @@ mod tests {
             let agent = Agent::new(runtime, AgentConfig {
                 node_name: "test".into(), root_dir: root.path().into(), node: json!({"metadata": {"name": "test"}}),
                 node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: false,
+                enable_dra: false,
                 service_dataplane: Default::default(),
             });
             let mut frames = agent.install_test_link();
@@ -4167,6 +4265,7 @@ mod tests {
         let agent = Agent::new(runtime, AgentConfig {
             node_name: "worker".into(), root_dir: root.path().into(), node: json!({"metadata": {"name": "worker"}}),
             node_ip: "10.0.0.1".into(), devices: devices.clone(), enable_csi: false,
+            enable_dra: false,
             service_dataplane: Default::default(),
         });
         let mut frames = agent.install_test_link();
@@ -4299,7 +4398,7 @@ mod tests {
             let agent = Agent::new(runtime, AgentConfig {
                 node_name: "worker".into(), root_dir: root.path().into(),
                 node: json!({"metadata": {"name": "worker", "labels": {"kubernetes.io/hostname": "worker"}}}), node_ip: "10.0.0.1".into(),
-                devices: Default::default(), enable_csi: false, service_dataplane: Default::default(),
+                devices: Default::default(), enable_csi: false, enable_dra: false, service_dataplane: Default::default(),
             });
             let pod = json!({
                 "metadata": {"uid": uid, "name": "job", "namespace": "default"},
@@ -4430,7 +4529,7 @@ mod tests {
             let agent = Agent::new(runtime, AgentConfig {
                 node_name: "worker".into(), root_dir: root.path().into(),
                 node: json!({"metadata": {"name": "worker"}}), node_ip: "10.0.0.1".into(),
-                devices: Default::default(), enable_csi: false, service_dataplane: Default::default(),
+                devices: Default::default(), enable_csi: false, enable_dra: false, service_dataplane: Default::default(),
             });
             let pod = json!({
                 "metadata": {"uid": uid, "name": "job", "namespace": "default"},
@@ -4516,6 +4615,7 @@ mod tests {
                 node_ip: "10.0.0.5".into(),
                 devices: Default::default(),
                 enable_csi: false,
+                enable_dra: false,
                 service_dataplane: Default::default(),
             });
             let mut frames = agent.install_test_link();
@@ -4617,6 +4717,7 @@ mod tests {
                 node_ip: "10.0.0.5".into(),
                 devices: Default::default(),
                 enable_csi: false,
+                enable_dra: false,
                 service_dataplane: Default::default(),
             });
             let mut frames = agent.install_test_link();
@@ -4708,6 +4809,7 @@ mod tests {
             node_ip: "10.0.0.5".into(),
             devices: Default::default(),
             enable_csi: false,
+            enable_dra: false,
             service_dataplane: Default::default(),
         });
         let mut frames = agent.install_test_link();
@@ -4788,6 +4890,7 @@ mod tests {
         let agent = Agent::new(runtime, super::super::AgentConfig {
             node_name: "worker".into(), root_dir: root.path().into(), node: json!({"metadata": {"name": "worker"}}),
             node_ip: "10.0.0.5".into(), devices: Default::default(), enable_csi: false,
+            enable_dra: false,
             service_dataplane: Default::default(),
         });
         let mut frames = agent.install_test_link();
@@ -4833,6 +4936,7 @@ mod tests {
             node_ip: "10.0.0.5".into(),
             devices: Default::default(),
             enable_csi: false,
+            enable_dra: false,
             service_dataplane: Default::default(),
         });
         let mut frames = agent.install_test_link();
@@ -4906,6 +5010,7 @@ mod tests {
                     node_ip: "10.0.0.5".into(),
                     devices: Default::default(),
                     enable_csi: false,
+                    enable_dra: false,
                     service_dataplane: Default::default(),
                 },
             );
@@ -4950,6 +5055,7 @@ mod tests {
                 node_ip: "10.0.0.5".into(),
                 devices: Default::default(),
                 enable_csi: false,
+                enable_dra: false,
                 service_dataplane: Default::default(),
             },
         );
@@ -5010,6 +5116,7 @@ mod tests {
                 node_ip: "10.0.0.5".into(),
                 devices: Default::default(),
                 enable_csi: false,
+                enable_dra: false,
                 service_dataplane: Default::default(),
             },
         );
@@ -5124,6 +5231,7 @@ mod tests {
                 node_ip: "10.0.0.5".into(),
                 devices: devices.clone(),
                 enable_csi: false,
+                enable_dra: false,
                 service_dataplane: Default::default(),
             },
         );
@@ -5246,6 +5354,7 @@ mod tests {
                 node_ip: "10.0.0.5".into(),
                 devices: devices.clone(),
                 enable_csi: false,
+                enable_dra: false,
                 service_dataplane: Default::default(),
             },
         );
@@ -5301,6 +5410,7 @@ mod tests {
             node_ip: "10.0.0.5".into(),
             devices: devices.clone(),
             enable_csi: false,
+            enable_dra: false,
             service_dataplane: Default::default(),
         });
 
@@ -5325,6 +5435,7 @@ mod tests {
             node_ip: "10.0.0.5".into(),
             devices: Default::default(),
             enable_csi: true,
+            enable_dra: false,
             service_dataplane: Default::default(),
         });
         // container env is built only while the agent is connected.

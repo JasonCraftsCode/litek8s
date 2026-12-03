@@ -12,6 +12,7 @@
 
 mod cronjob;
 pub(crate) mod csi;
+pub(crate) mod dra;
 mod daemonset;
 mod deployment;
 mod gc;
@@ -59,6 +60,7 @@ pub(crate) enum Kind {
     Namespace,
     LocalClaim,
     LocalVolume,
+    DraClaim,
     CsiClaim,
     CsiVolume,
     /// Node health: heartbeats, taints, evictions.
@@ -346,6 +348,11 @@ impl Manager {
                 self.enqueue(Kind::CsiVolume, "", &key.name);
             }
         }
+        if api.integrations().enable_dra {
+            for key in store.keys_of_resource(dra::GROUP, dra::CLAIMS) {
+                self.enqueue(Kind::DraClaim, &key.namespace, &key.name);
+            }
+        }
         self.enqueue(Kind::EventTtl, "", "");
         if api.integrations().enable_csi {
             self.csi_node_labels = store.list("", "nodes", None).0.into_iter()
@@ -469,6 +476,11 @@ impl Manager {
             ("batch", "cronjobs") => self.enqueue(Kind::CronJob, ns, name),
             ("policy", "poddisruptionbudgets") if event.event != EventType::Deleted => self.enqueue(Kind::Pdb, ns, name),
             ("", "pods") => {
+                if self.api.integrations().enable_dra {
+                    for name in dra::claim_names(obj) {
+                        self.enqueue(Kind::DraClaim, ns, name);
+                    }
+                }
                 for name in csi::claims(obj) {
                     self.enqueue(Kind::LocalClaim, ns, name);
                     if self.api.integrations().enable_csi {
@@ -612,6 +624,12 @@ impl Manager {
             }
             (csi::GROUP, "storageclasses") if event.event != EventType::Deleted => {
                 self.retry_storage_class(name);
+            }
+            (dra::GROUP, plural) if self.api.integrations().enable_dra => {
+                if plural == dra::CLAIMS && event.event != EventType::Deleted {
+                    self.enqueue(Kind::DraClaim, ns, name);
+                }
+                self.retry_unschedulable();
             }
             (csi::GROUP, "volumeattachments") if self.api.integrations().enable_csi => {
                 let volume = util::s(obj, "/spec/source/persistentVolumeName");
@@ -820,13 +838,14 @@ impl Manager {
             Kind::Service => misc::reconcile_service(&api, ns, name),
             Kind::Namespace if api.get_object("", "namespaces", "", name).is_some_and(|ns| {
                     util::is_deleting(&ns) && ns.pointer("/metadata/finalizers").and_then(Value::as_array).is_some_and(|finalizers| {
-                        finalizers.iter().any(|entry| entry == csi::NAMESPACE_PROTECTION || entry == local_volume::NAMESPACE_PROTECTION)
+                        finalizers.iter().any(|entry| entry == csi::NAMESPACE_PROTECTION || entry == local_volume::NAMESPACE_PROTECTION || entry == dra::NAMESPACE_PROTECTION)
                     })
                 }) => csi::reconcile_namespace(&api, name),
             Kind::Namespace => misc::reconcile_namespace(&api, name),
             Kind::LocalClaim => local_volume::reconcile_claim(&api, ns, name),
             Kind::LocalVolume => local_volume::reconcile_volume(&api, name),
             Kind::CsiClaim => csi::reconcile_claim(&api, ns, name, true),
+            Kind::DraClaim => dra::reconcile_claim(&api, ns, name),
             Kind::CsiVolume => csi::reconcile_volume(&api, name),
             Kind::Node => node_lifecycle::reconcile(&api, name, self.health.get(name)),
             Kind::EventTtl => misc::expire_events(&api),

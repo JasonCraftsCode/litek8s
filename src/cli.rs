@@ -920,6 +920,7 @@ pub async fn run() -> Result<()> {
             obs,
         } => {
             integrations.enable_csi = node_integrations.enable_csi;
+            integrations.enable_dra = node_integrations.enable_dra;
             integrations.validate(data_dir.as_deref(), cluster_init || server.is_some())?;
             if !no_node {
                 node_integrations.validate(runtime)?;

@@ -173,6 +173,14 @@ impl Coster<'_> {
             }
             Kind::Call { target, func, args } => self.call(e, target.as_deref(), func, args),
             Kind::Comp(c) => self.comprehension(e, c),
+            Kind::Bind { name, init, result } => {
+                let init_cost = self.cost(init);
+                let init_size = self.size(init);
+                self.scopes.push((name.clone(), Some(init_size)));
+                let body = self.cost(result);
+                self.scopes.pop();
+                init_cost.add(body).add(Est::ONE)
+            }
         }
     }
 

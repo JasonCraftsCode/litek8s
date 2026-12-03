@@ -245,6 +245,45 @@ fn canonical(value: &Value) -> Value {
     }
 }
 
+/// v1beta1 device request defaults for the spec handed to /status admission.
+pub(super) fn dra_claim_status_spec(spec: &mut Value) {
+    for request in spec.pointer_mut("/devices/requests").and_then(Value::as_array_mut)
+        .into_iter().flatten().filter_map(Value::as_object_mut)
+    {
+        if request.get("deviceClassName").and_then(Value::as_str).is_some_and(|name| !name.is_empty()) {
+            dra_request_allocation_defaults(request);
+        }
+        dra_request_toleration_defaults(request);
+        for subrequest in request.get_mut("firstAvailable").and_then(Value::as_array_mut)
+            .into_iter().flatten().filter_map(Value::as_object_mut)
+        {
+            dra_request_allocation_defaults(subrequest);
+            dra_request_toleration_defaults(subrequest);
+        }
+    }
+}
+
+fn dra_request_allocation_defaults(request: &mut Map<String, Value>) {
+    if request.get("allocationMode").is_none_or(|v| v.as_str() == Some("")) {
+        request.insert("allocationMode".into(), json!("ExactCount"));
+    }
+    if request.get("allocationMode").and_then(Value::as_str) == Some("ExactCount")
+        && request.get("count").is_none_or(|v| v.as_i64() == Some(0))
+    {
+        request.insert("count".into(), json!(1));
+    }
+}
+
+fn dra_request_toleration_defaults(request: &mut Map<String, Value>) {
+    for toleration in request.get_mut("tolerations").and_then(Value::as_array_mut)
+        .into_iter().flatten().filter_map(Value::as_object_mut)
+    {
+        if toleration.get("operator").is_none_or(|v| v.as_str() == Some("")) {
+            toleration.insert("operator".into(), json!("Equal"));
+        }
+    }
+}
+
 /// `serviceAccount` is the pod's ServiceAccount object, if it exists (for
 /// `automountServiceAccountToken: false`). `suffix` names the token volume.
 /// `toleration_seconds` are the default not-ready and unreachable

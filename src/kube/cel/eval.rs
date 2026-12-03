@@ -2,33 +2,111 @@
 //! cel-go (`no such key: x`, `division by zero`, ...) because the API
 //! server copies them into validation errors.
 
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 
-use super::lib::{self, Quantity};
+use super::lib::{self, Quantity, Semver};
 use super::parse::{Comp, Expr, Kind, Program};
 use super::Val;
 
 /// Variables visible to an expression, and the runtime cost budget.
 #[derive(Default)]
-pub struct Env {
+pub struct Env<'a> {
     pub vars: BTreeMap<String, Val>,
+    pub authorizer: Option<&'a crate::kube::server::ApiState>,
     /// Cost units spent so far (roughly cel-go's runtime cost: one per
     /// variable, field selection, operator and call, plus string traversal).
-    pub cost: std::cell::Cell<u64>,
+    pub cost: Cell<u64>,
+    pub variables: BTreeMap<String, LazyVariable>,
     /// Stop with [`COST_EXCEEDED`] past this cost (0: unlimited).
     pub cost_limit: u64,
+    pub budget: EvaluationBudget,
+}
+
+#[derive(Default)]
+pub struct EvaluationBudget {
+    aggregate_limit: Cell<Option<u64>>,
+    suspended: Cell<u64>,
+    variables: Cell<u64>,
 }
 
 /// The error of an evaluation that ran out of its cost limit.
 pub const COST_EXCEEDED: &str = "operation cancelled: actual cost limit exceeded";
+pub const BUDGET_EXCEEDED: &str = "validation failed due to running out of cost budget, no further expressions will be run";
+pub const PER_CALL_LIMIT: u64 = 1_000_000;
+pub const RUNTIME_BUDGET: u64 = 10_000_000;
+pub const MATCH_BUDGET: u64 = 2_500_000;
+pub const MAX_MESSAGE_BYTES: usize = 5 * 1024;
 
-impl Env {
+pub struct LazyVariable {
+    program: Result<Program, String>,
+    value: OnceCell<Result<Val, String>>,
+    evaluating: Cell<bool>,
+}
+
+impl LazyVariable {
+    pub fn new(program: Result<Program, String>) -> Self {
+        Self { program, value: OnceCell::new(), evaluating: Cell::new(false) }
+    }
+
+    fn get(&self, env: &Env<'_>) -> Result<Val, String> {
+        if self.evaluating.replace(true) {
+            return Err("cyclic CEL variable reference".into());
+        }
+        let value = self.value.get_or_init(|| {
+            self.program.as_ref().map_err(Clone::clone).and_then(|p| env.eval_variable(p))
+        }).clone();
+        self.evaluating.set(false);
+        value
+    }
+}
+
+impl Env<'_> {
+    fn variable(&self, field: &str) -> Result<Option<Val>, String> {
+        self.variables.get(field).map(|var| var.get(self)).transpose()
+    }
+
+    fn eval_variable(&self, program: &Program) -> Result<Val, String> {
+        let caller = self.cost.replace(0);
+        let suspended = self.budget.suspended.get();
+        self.budget.suspended.set(suspended.saturating_add(caller));
+        let result = program.eval(self);
+        let spent = self.cost.replace(caller);
+        self.budget.suspended.set(suspended);
+        self.budget.variables.set(self.budget.variables.get().saturating_add(spent));
+        result
+    }
+
+    pub fn reset_variables(&mut self) {
+        for variable in self.variables.values_mut() {
+            variable.value.take();
+        }
+    }
+
+    /// Evaluate with a fresh per-call limit and charge the enclosing
+    /// expression list's budget separately.
+    pub fn eval_budgeted(&mut self, program: &Program, remaining: &mut u64) -> Result<Val, String> {
+        self.cost_limit = PER_CALL_LIMIT;
+        self.cost.set(0);
+        self.budget.variables.set(0);
+        self.budget.aggregate_limit.set(Some(*remaining));
+        let result = program.eval(self);
+        let spent = self.cost.get().saturating_add(self.budget.variables.get());
+        self.budget.aggregate_limit.set(None);
+        *remaining = remaining.saturating_sub(spent);
+        result
+    }
+
     fn charge(&self, units: u64) -> Result<(), String> {
         let c = self.cost.get().saturating_add(units);
         self.cost.set(c);
+        let total = c.saturating_add(self.budget.suspended.get()).saturating_add(self.budget.variables.get());
+        if self.budget.aggregate_limit.get().is_some_and(|limit| total > limit) {
+            return Err(BUDGET_EXCEEDED.into());
+        }
         if self.cost_limit > 0 && c > self.cost_limit {
             return Err(COST_EXCEEDED.into());
         }
@@ -36,28 +114,76 @@ impl Env {
     }
 }
 
-/// Traversal cost of a string or bytes value (0.1 per byte, rounded up).
-fn traversal(v: &Val) -> u64 {
+/// CEL sizes strings in Unicode code points and bytes in octets.
+fn actual_size(v: &Val) -> u64 {
     match v {
-        Val::Str(s) => (s.len() as u64).div_ceil(10),
-        Val::Bytes(b) => (b.len() as u64).div_ceil(10),
-        _ => 0,
+        Val::Str(s) => s.chars().count() as u64,
+        Val::Bytes(b) => b.len() as u64,
+        Val::List(l) => l.len() as u64,
+        Val::Map(m) | Val::DefaultMap(m, _) => m.len() as u64,
+        Val::Optional(Some(value)) => actual_size(value),
+        _ => 1,
     }
+}
+
+fn traversal(v: &Val) -> u64 {
+    actual_size(v).div_ceil(10)
+}
+
+// The Kubernetes list library uses a recursive traversal estimate for
+// ordered searches and comparisons, with string and byte costs rounded down.
+fn collection_traversal(v: &Val) -> u64 {
+    match v {
+        Val::Str(s) => s.len() as u64 / 10,
+        Val::Bytes(b) => b.len() as u64 / 10,
+        Val::List(items) => items.iter().map(collection_traversal).sum(),
+        Val::Map(fields) | Val::DefaultMap(fields, _) => fields.iter().map(|(key, value)| {
+            key.len() as u64 / 10 + collection_traversal(value)
+        }).sum(),
+        _ => 1,
+    }
+}
+
+fn regex_cost(text: &Val, pattern: &Val) -> u64 {
+    (actual_size(text) + 1).div_ceil(10) * actual_size(pattern).div_ceil(4)
 }
 
 impl Program {
-    pub fn eval(&self, env: &Env) -> Result<Val, String> {
-        eval(&self.root, env, &mut Vec::new())
+    pub fn eval(&self, env: &Env<'_>) -> Result<Val, String> {
+        let result = eval(&self.root, env, &mut Vec::new());
+        // Cost cancellation is terminal even when a later boolean operand
+        // could otherwise mask a normal evaluation error.
+        env.charge(0)?;
+        result
     }
 }
 
-type Scope = Vec<(String, Val)>;
+type Scope<'a> = Vec<(&'a str, Binding<'a>)>;
+
+enum Binding<'a> {
+    Value(Val),
+    Lazy(&'a Expr),
+    Evaluated(Result<Val, String>),
+}
 
 const TYPE_NAMES: &[&str] = &["int", "uint", "double", "bool", "string", "bytes", "list", "map", "null_type", "type"];
 
-fn lookup(env: &Env, scope: &Scope, name: &str) -> Result<Val, String> {
-    if let Some((_, v)) = scope.iter().rev().find(|(n, _)| n == name) {
-        return Ok(v.clone());
+fn lookup(env: &Env<'_>, scope: &mut Scope<'_>, name: &str) -> Result<Val, String> {
+    if let Some(index) = scope.iter().rposition(|(n, _)| *n == name) {
+        match &scope[index].1 {
+            Binding::Value(value) => return Ok(value.clone()),
+            Binding::Evaluated(value) => return value.clone(),
+            Binding::Lazy(init) => {
+                let init = *init;
+                // The initializer sees the outer scope, even when the
+                // binding or a later comprehension shadows its names.
+                let hidden = scope.split_off(index);
+                let result = eval(init, env, scope);
+                scope.extend(hidden);
+                scope[index].1 = Binding::Evaluated(result.clone());
+                return result;
+            }
+        }
     }
     if let Some(v) = env.vars.get(name) {
         return Ok(v.clone());
@@ -80,9 +206,14 @@ fn no_overload(name: &str, args: &[&Val]) -> String {
     format!("no such overload: {name}({})", types.join(", "))
 }
 
-fn select(base: Val, field: &str) -> Result<Val, String> {
+fn select(env: &Env<'_>, base: Val, field: &str) -> Result<Val, String> {
     match base {
         Val::Map(mut m) => m.remove(field).ok_or_else(|| format!("no such key: {field}")),
+        Val::DefaultMap(mut m, def) => Ok(m.remove(field).unwrap_or(*def)),
+        Val::Variables => env.variable(field)?.ok_or_else(|| format!("no such key: {field}")),
+        Val::Authz(value) if value.kind() == super::authz::Kind::Authorizer && field == "requestResource" => {
+            env.vars.get("authorizer.requestResource").cloned().ok_or_else(|| "authorizer.requestResource is unavailable".into())
+        }
         Val::Null => Err(format!("no such key: {field}")),
         other => Err(format!("type '{}' does not support field selection", other.type_name())),
     }
@@ -109,7 +240,7 @@ fn map_key(k: &Val) -> String {
     }
 }
 
-pub(super) fn eval(e: &Expr, env: &Env, scope: &mut Scope) -> Result<Val, String> {
+fn eval<'a>(e: &'a Expr, env: &Env<'_>, scope: &mut Scope<'a>) -> Result<Val, String> {
     match &e.kind {
         Kind::Lit(v) => Ok(v.clone()),
         Kind::Ident(name) => {
@@ -118,14 +249,27 @@ pub(super) fn eval(e: &Expr, env: &Env, scope: &mut Scope) -> Result<Val, String
         }
         Kind::Select { operand, field, test: true, .. } => Ok(Val::Bool(match eval(operand, env, scope)? {
             Val::Map(m) => m.contains_key(field),
+            // A domain map's Find reports the empty default as found, so
+            // `has(device.attributes.vendor)` is true when `vendor` is
+            // absent. The value itself is an ordinary empty map, and
+            // `has(device.attributes['vendor'].model)` stays false.
+            Val::DefaultMap(_, _) => true,
+            Val::Variables => env.variable(field)?.is_some(),
             Val::Null => false,
             other => return Err(format!("invalid type for field selection: {}", other.type_name())),
         })),
-        Kind::Select { operand, field, optional: true, .. } => match eval(operand, env, scope)? {
+        Kind::Select { operand, field, optional: true, .. } => match {
+            env.charge(1)?;
+            eval(operand, env, scope)?
+        } {
             Val::Map(mut m) => Ok(opt(m.remove(field))),
+            Val::Variables => Ok(opt(env.variable(field)?)),
+            Val::DefaultMap(mut m, def) => Ok(opt(Some(m.remove(field).unwrap_or(*def)))),
             Val::Optional(None) => Ok(Val::Optional(None)),
             Val::Optional(Some(inner)) => match *inner {
                 Val::Map(mut m) => Ok(opt(m.remove(field))),
+                Val::Variables => Ok(opt(env.variable(field)?)),
+                Val::DefaultMap(mut m, def) => Ok(opt(Some(m.remove(field).unwrap_or(*def)))),
                 other => Err(format!("type '{}' does not support field selection", other.type_name())),
             },
             Val::Null => Ok(Val::Optional(None)),
@@ -136,10 +280,11 @@ pub(super) fn eval(e: &Expr, env: &Env, scope: &mut Scope) -> Result<Val, String
             eval(operand, env, scope)?
         } {
             Val::Optional(None) => Ok(Val::Optional(None)),
-            Val::Optional(Some(inner)) => Ok(opt(Some(select(*inner, field)?))),
-            base => select(base, field),
+            Val::Optional(Some(inner)) => Ok(opt(Some(select(env, *inner, field)?))),
+            base => select(env, base, field),
         },
         Kind::Index { operand, index, optional } => {
+            env.charge(1)?;
             let base = eval(operand, env, scope)?;
             let idx = eval(index, env, scope)?;
             let base = match (base, optional) {
@@ -157,11 +302,20 @@ pub(super) fn eval(e: &Expr, env: &Env, scope: &mut Scope) -> Result<Val, String
                     m.remove(&k).ok_or_else(|| format!("no such key: {k}"))
                 }
                 (Val::Map(mut m), true) => Ok(opt(m.remove(&map_key(&idx)))),
+                (Val::DefaultMap(mut m, def), false) => Ok(m.remove(&map_key(&idx)).unwrap_or(*def)),
+                (Val::DefaultMap(mut m, def), true) => Ok(opt(Some(m.remove(&map_key(&idx)).unwrap_or(*def)))),
+                (Val::Variables, false) => select(env, Val::Variables, &map_key(&idx)),
+                (Val::Variables, true) => Ok(opt(env.variable(&map_key(&idx))?)),
                 (b, _) => Err(no_overload("_[_]", &[&b, &idx])),
             }
         }
-        Kind::List(items) => Ok(Val::List(items.iter().map(|i| eval(i, env, scope)).collect::<Result<_, _>>()?)),
+        Kind::List(items) => {
+            env.charge(10)?;
+            Ok(Val::List(items.iter().map(|i| eval(i, env, scope)).collect::<Result<_, _>>()?))
+        }
+
         Kind::Map(entries) => {
+            env.charge(30)?;
             let mut m = BTreeMap::new();
             for (k, v) in entries {
                 let key = map_key(&eval(k, env, scope)?);
@@ -172,8 +326,14 @@ pub(super) fn eval(e: &Expr, env: &Env, scope: &mut Scope) -> Result<Val, String
             }
             Ok(Val::Map(m))
         }
-        Kind::Unary("!", inner) => Ok(Val::Bool(!truth(eval(inner, env, scope)?)?)),
-        Kind::Unary(_, inner) => match eval(inner, env, scope)? {
+        Kind::Unary("!", inner) => {
+            env.charge(1)?;
+            Ok(Val::Bool(!truth(eval(inner, env, scope)?)?))
+        }
+        Kind::Unary(_, inner) => match {
+            env.charge(1)?;
+            eval(inner, env, scope)?
+        } {
             Val::Int(i) => i.checked_neg().map(Val::Int).ok_or_else(|| "integer overflow".into()),
             Val::Double(d) => Ok(Val::Double(-d)),
             Val::Duration(d) => d.checked_neg().map(Val::Duration).ok_or_else(|| "integer overflow".into()),
@@ -188,6 +348,7 @@ pub(super) fn eval(e: &Expr, env: &Env, scope: &mut Scope) -> Result<Val, String
         }
         Kind::Binary("&&", a, b) => {
             let left = eval(a, env, scope).and_then(truth);
+            env.charge(0)?;
             if left == Ok(false) {
                 return Ok(Val::Bool(false));
             }
@@ -196,6 +357,7 @@ pub(super) fn eval(e: &Expr, env: &Env, scope: &mut Scope) -> Result<Val, String
         }
         Kind::Binary("||", a, b) => {
             let left = eval(a, env, scope).and_then(truth);
+            env.charge(0)?;
             if left == Ok(true) {
                 return Ok(Val::Bool(true));
             }
@@ -204,15 +366,29 @@ pub(super) fn eval(e: &Expr, env: &Env, scope: &mut Scope) -> Result<Val, String
         }
         Kind::Binary(op, a, b) => {
             let (a, b) = (eval(a, env, scope)?, eval(b, env, scope)?);
-            let strings = matches!(*op, "==" | "!=" | "<" | "<=" | ">" | ">=") && traversal(&a).min(traversal(&b)) > 0;
-            env.charge(1 + if strings { traversal(&a).min(traversal(&b)) } else if *op == "+" { traversal(&a) + traversal(&b) } else { 0 })?;
+            let units = match (*op, &a, &b) {
+                ("in", _, Val::List(items)) => items.len() as u64,
+                ("==" | "!=", _, _)
+                | ("<" | "<=" | ">" | ">=", Val::Str(_), Val::Str(_))
+                | ("<" | "<=" | ">" | ">=", Val::Bytes(_), Val::Bytes(_)) => {
+                    actual_size(&a).min(actual_size(&b)).div_ceil(10)
+                }
+                ("+", Val::Str(_), Val::Str(_)) | ("+", Val::Bytes(_), Val::Bytes(_)) => {
+                    (actual_size(&a) + actual_size(&b)).div_ceil(10)
+                }
+                _ => 1,
+            };
+            env.charge(units)?;
             binary(op, a, b)
         }
-        Kind::Call { target, func, args } => {
-            env.charge(1)?;
-            call(target.as_deref(), func, args, env, scope)
-        }
+        Kind::Call { target, func, args } => call(target.as_deref(), func, args, env, scope),
         Kind::Comp(c) => comprehension(c, env, scope),
+        Kind::Bind { name, init, result } => {
+            scope.push((name, Binding::Lazy(init)));
+            let result = eval(result, env, scope);
+            scope.pop();
+            result
+        }
     }
 }
 
@@ -232,13 +408,13 @@ fn logical_or(left: Result<bool, String>, right: Result<bool, String>) -> Result
     }
 }
 
-fn comprehension(c: &Comp, env: &Env, scope: &mut Scope) -> Result<Val, String> {
+fn comprehension<'a>(c: &'a Comp, env: &Env<'_>, scope: &mut Scope<'a>) -> Result<Val, String> {
     let range = eval(&c.range, env, scope)?;
     match c.name {
         "optMap" | "optFlatMap" => {
             let Val::Optional(inner) = range else { return Err(no_overload(c.name, &[&range])) };
             let Some(v) = inner else { return Ok(Val::Optional(None)) };
-            scope.push((c.v1.clone(), *v));
+            scope.push((&c.v1, Binding::Value(*v)));
             let r = eval(&c.args[0], env, scope);
             scope.pop();
             let r = r?;
@@ -255,7 +431,7 @@ fn comprehension(c: &Comp, env: &Env, scope: &mut Scope) -> Result<Val, String> 
     }
     let pairs: Vec<(Val, Val)> = match range {
         Val::List(l) => l.into_iter().enumerate().map(|(i, v)| (Val::Int(i as i64), v)).collect(),
-        Val::Map(m) => m.into_iter().map(|(k, v)| (Val::Str(k), v)).collect(),
+        Val::Map(m) | Val::DefaultMap(m, _) => m.into_iter().map(|(k, v)| (Val::Str(k), v)).collect(),
         other => return Err(format!("expression of type '{}' cannot be range of a comprehension (must be list, map, or dynamic)", other.type_name())),
     };
     let two = c.v2.is_some();
@@ -270,13 +446,13 @@ fn comprehension(c: &Comp, env: &Env, scope: &mut Scope) -> Result<Val, String> 
         // The loop condition and step of the macro expansion.
         env.charge(2)?;
         let pushed = if two {
-            scope.push((c.v1.clone(), k.clone()));
-            scope.push((c.v2.clone().unwrap(), v.clone()));
+            scope.push((&c.v1, Binding::Value(k.clone())));
+            scope.push((c.v2.as_deref().unwrap(), Binding::Value(v.clone())));
             2
         } else {
             // Over a map, the single variable is the key.
             let item = if matches!(k, Val::Str(_)) { k.clone() } else { v.clone() };
-            scope.push((c.v1.clone(), item));
+            scope.push((&c.v1, Binding::Value(item)));
             1
         };
         let item_for_filter = if two { v.clone() } else if matches!(k, Val::Str(_)) { k.clone() } else { v.clone() };
@@ -392,7 +568,7 @@ fn binary(op: &str, a: Val, b: Val) -> Result<Val, String> {
         }
         "in" => match &b {
             List(l) => Ok(Bool(l.iter().any(|x| equal(x, &a)))),
-            Map(m) => Ok(Bool(m.contains_key(&map_key(&a)))),
+            Map(m) | DefaultMap(m, _) => Ok(Bool(m.contains_key(&map_key(&a)))),
             _ => Err(overload(&a, &b)),
         },
         "+" => match (a, b) {
@@ -462,13 +638,16 @@ fn check_ts_range(t: DateTime<Utc>) -> Result<Val, String> {
 pub fn equal(a: &Val, b: &Val) -> bool {
     match (a, b) {
         (Val::List(x), Val::List(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| equal(p, q)),
-        (Val::Map(x), Val::Map(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| equal(v, w))),
+        (Val::Map(x) | Val::DefaultMap(x, _), Val::Map(y) | Val::DefaultMap(y, _)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| equal(v, w)))
+        }
         (Val::Optional(x), Val::Optional(y)) => match (x, y) {
             (None, None) => true,
             (Some(p), Some(q)) => equal(p, q),
             _ => false,
         },
         (Val::Quantity(x), Val::Quantity(y)) => x.cmp(y).is_eq(),
+        (Val::Semver(x), Val::Semver(y)) => x.cmp(y).is_eq(),
         (Val::Url(x), Val::Url(y)) => x.raw == y.raw,
         (x, y) if num(x).is_some() && num(y).is_some() => num_cmp(x, y) == Some(std::cmp::Ordering::Equal),
         (Val::Null, Val::Null) => true,
@@ -490,7 +669,7 @@ fn size(v: &Val) -> Result<Val, String> {
         Val::Str(s) => s.chars().count() as i64,
         Val::Bytes(b) => b.len() as i64,
         Val::List(l) => l.len() as i64,
-        Val::Map(m) => m.len() as i64,
+        Val::Map(m) | Val::DefaultMap(m, _) => m.len() as i64,
         other => return Err(no_overload("size", &[other])),
     }))
 }
@@ -745,7 +924,7 @@ fn string_format(fmt: &str, args: &[Val]) -> Result<String, String> {
             Ok(match v {
                 Val::Str(s) if !top => quote(s),
                 Val::List(l) => format!("[{}]", l.iter().map(|x| inner(x, false)).collect::<Result<Vec<_>, _>>()?.join(", ")),
-                Val::Map(m) => format!(
+                Val::Map(m) | Val::DefaultMap(m, _) => format!(
                     "{{{}}}",
                     m.iter().map(|(k, x)| Ok(format!("{}: {}", quote(k), inner(x, false)?))).collect::<Result<Vec<_>, String>>()?.join(", ")
                 ),
@@ -811,6 +990,22 @@ fn string_format(fmt: &str, args: &[Val]) -> Result<String, String> {
     Ok(out)
 }
 
+fn semver_arg<'a>(v: Option<&'a Val>, name: &str) -> Result<&'a Semver, String> {
+    match v {
+        Some(Val::Semver(s)) => Ok(s),
+        Some(other) => Err(no_overload(name, &[other])),
+        None => Err(format!("{name}: missing argument")),
+    }
+}
+
+fn bool_arg(v: Option<&Val>, name: &str) -> Result<bool, String> {
+    match v {
+        Some(Val::Bool(b)) => Ok(*b),
+        Some(other) => Err(no_overload(name, &[other])),
+        None => Err(format!("{name}: missing argument")),
+    }
+}
+
 fn quantity_arg(v: Option<&Val>, name: &str) -> Result<Quantity, String> {
     match v {
         Some(Val::Quantity(q)) => Ok(q.clone()),
@@ -820,19 +1015,45 @@ fn quantity_arg(v: Option<&Val>, name: &str) -> Result<Quantity, String> {
     }
 }
 
-fn call(target: Option<&Expr>, name: &str, args: &[Expr], env: &Env, scope: &mut Scope) -> Result<Val, String> {
+fn call<'a>(target: Option<&'a Expr>, name: &str, args: &'a [Expr], env: &Env<'_>, scope: &mut Scope<'a>) -> Result<Val, String> {
     let recv = target.map(|t| eval(t, env, scope)).transpose()?;
     let args: Vec<Val> = args.iter().map(|a| eval(a, env, scope)).collect::<Result<_, _>>()?;
-    if let Some(r) = &recv {
-        let t = traversal(r);
-        match name {
-            "matches" | "find" | "findAll" => env.charge(t.max(1) * traversal(args.first().unwrap_or(&Val::Null)).max(1) * 5 / 2)?,
-            "contains" | "lowerAscii" | "upperAscii" | "trim" | "replace" | "split" | "substring" | "indexOf" | "lastIndexOf" => env.charge(t)?,
-            _ => {}
-        }
-    } else if matches!(name, "quantity" | "isQuantity") && let Some(arg) = args.first() {
-        env.charge(traversal(arg))?;
+    if let Some(Val::Authz(receiver)) = recv {
+        let api = env.authorizer.ok_or("authorizer is unavailable")?;
+        let units = match (name, args.as_slice()) {
+            ("check", [_]) => 350_000,
+            ("fieldSelector" | "labelSelector", [selector]) => {
+                10 + traversal(selector) + 50 * actual_size(selector).div_ceil(2)
+            }
+            _ => 1,
+        };
+        env.charge(units)?;
+        return super::authz::call(api, *receiver, name, &args);
     }
+    let arg = args.first().unwrap_or(&Val::Null);
+    let units = match (recv.as_ref(), name, args.as_slice()) {
+        (Some(r @ Val::Str(_)), "replace" | "split", _) => actual_size(r).div_ceil(5),
+        (Some(Val::List(items)), "join", _) => {
+            let separators = args.first().map_or(0, actual_size) * items.len().saturating_sub(1) as u64;
+            let size = items.iter().map(actual_size).sum::<u64>() + separators;
+            size.div_ceil(5)
+        }
+        (Some(r), "indexOf" | "lastIndexOf" | "sum" | "isSorted" | "min" | "max", _) => collection_traversal(r),
+        (None, "sets.contains" | "sets.equivalent" | "sets.intersects", [Val::List(a), Val::List(b)]) => {
+            let pairs = (a.len() as u64).saturating_mul(b.len() as u64);
+            let factor = if name == "sets.equivalent" { 2 } else { 1 };
+            1_u64.saturating_add(pairs.saturating_mul(factor))
+        }
+        (Some(r), "matches" | "find" | "findAll", _) => regex_cost(r, arg),
+        (None, "matches", [text, pattern]) => regex_cost(text, pattern),
+        (Some(r), "contains", _) => traversal(r).saturating_mul(traversal(arg)),
+        (Some(r), "lowerAscii" | "upperAscii" | "trim" | "substring" | "format" | "startsWith" | "endsWith", _) => traversal(r),
+        (Some(_), "containsIP" | "containsCIDR", _) => traversal(arg),
+        (None, "quantity" | "isQuantity" | "semver" | "isSemver" | "url" | "ip" | "cidr" | "isIP" | "isCIDR" | "strings.quote", _) => traversal(arg),
+        (None, "ip.isCanonical", _) => actual_size(arg).div_ceil(5),
+        _ => 1,
+    };
+    env.charge(units)?;
     call_values(recv, name, &args)
 }
 
@@ -894,7 +1115,17 @@ pub(super) fn call_values(recv: Option<Val>, name: &str, args: &[Val]) -> Result
             let from = str_arg(a0, name)?;
             let to = str_arg(a1, name)?;
             let n = if args.len() == 3 { int_arg(args.get(2), name)? } else { -1 };
-            Ok(Str(if n < 0 { s.replace(from, to) } else { s.replacen(from, to, n as usize) }))
+            // Kubernetes charges this call based on input traversal. Bound
+            // intermediate allocations independently of that cost.
+            const MAX_REPLACE_BYTES: usize = 10 * 1024 * 1024;
+            let limit = usize::try_from(n).unwrap_or(usize::MAX);
+            let growth = to.len().saturating_sub(from.len());
+            if let Some(max_matches) = MAX_REPLACE_BYTES.saturating_sub(s.len()).checked_div(growth)
+                && limit > max_matches && s.match_indices(from).nth(max_matches).is_some()
+            {
+                return Err("string replacement exceeds the CEL allocation limit".into());
+            }
+            Ok(Str(if n < 0 { s.replace(from, to) } else { s.replacen(from, to, limit) }))
         }
         (Some(Str(s)), "split", 1 | 2) => {
             let n = if args.len() == 2 { int_arg(a1, name)? } else { -1 };
@@ -1010,6 +1241,33 @@ pub(super) fn call_values(recv: Option<Val>, name: &str, args: &[Val]) -> Result
             std::cmp::Ordering::Equal => 0,
             std::cmp::Ordering::Greater => 1,
         })),
+        // Semantic versions.
+        (None, "semver", 1) => lib::Semver::parse(str_arg(a0, name)?).map(Val::Semver),
+        (None, "semver", 2) => {
+            let s = str_arg(a0, name)?;
+            if bool_arg(a1, name)? {
+                lib::Semver::parse_normalized(s).map(Val::Semver)
+            } else {
+                lib::Semver::parse(s).map(Val::Semver)
+            }
+        }
+        (None, "isSemver", 1) => Ok(Bool(lib::Semver::parse(str_arg(a0, name)?).is_ok())),
+        (None, "isSemver", 2) => {
+            let s = str_arg(a0, name)?;
+            Ok(Bool(if bool_arg(a1, name)? { lib::Semver::parse_normalized(s).is_ok() } else { lib::Semver::parse(s).is_ok() }))
+        }
+        // semverlib.go converts the uint64 component with `types.Int`, which
+        // truncates to int64. A component above MaxInt64 wraps.
+        (Some(Val::Semver(v)), "major", 0) => Ok(Int(v.major as i64)),
+        (Some(Val::Semver(v)), "minor", 0) => Ok(Int(v.minor as i64)),
+        (Some(Val::Semver(v)), "patch", 0) => Ok(Int(v.patch as i64)),
+        (Some(Val::Semver(v)), "isGreaterThan", 1) => Ok(Bool(v.cmp(semver_arg(a0, name)?).is_gt())),
+        (Some(Val::Semver(v)), "isLessThan", 1) => Ok(Bool(v.cmp(semver_arg(a0, name)?).is_lt())),
+        (Some(Val::Semver(v)), "compareTo", 1) => Ok(Int(match v.cmp(semver_arg(a0, name)?) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        })),
         // IPs and CIDRs.
         (None, "ip", 1) => lib::parse_ip(str_arg(a0, name)?).map(Ip),
         (None, "isIP", 1) => Ok(Bool(lib::parse_ip(str_arg(a0, name)?).is_ok())),
@@ -1070,7 +1328,7 @@ pub(super) fn call_values(recv: Option<Val>, name: &str, args: &[Val]) -> Result
                 Str(s) => s.is_empty(),
                 Bytes(b) => b.is_empty(),
                 List(l) => l.is_empty(),
-                Map(m) => m.is_empty(),
+                Map(m) | DefaultMap(m, _) => m.is_empty(),
                 Duration(d) => *d == 0,
                 _ => false,
             };

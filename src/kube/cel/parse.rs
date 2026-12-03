@@ -29,6 +29,8 @@ pub enum Kind {
     Binary(&'static str, Box<Expr>, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
     Comp(Box<Comp>),
+    /// `cel.bind(name, init, result)`, expanded only for DRA selectors.
+    Bind { name: String, init: Box<Expr>, result: Box<Expr> },
 }
 
 /// A macro comprehension: `range.all(v1, p)`, `range.map(v1, p, f)`,
@@ -357,6 +359,9 @@ struct Parser {
     pos: usize,
     next_id: u32,
     depth: usize,
+    /// Expand `cel.bind`, which Kubernetes enables only in the DRA selector
+    /// environment (`ext.Bindings` version 0).
+    bindings: bool,
 }
 
 impl Parser {
@@ -559,6 +564,21 @@ impl Parser {
             if QUALIFIED.contains(&q.as_str()) {
                 return Ok(self.node(at, Kind::Call { target: None, func: q, args }));
             }
+            if self.bindings && ns == "cel" && func == "bind" && args.len() == 3 {
+                let name = match &args[0].kind {
+                    Kind::Ident(name) => name.clone(),
+                    _ => {
+                        return Err(Error {
+                            pos: args[0].pos,
+                            msg: "cel.bind() variable names must be simple identifiers".into(),
+                        })
+                    }
+                };
+                return Ok(self.node(
+                    at,
+                    Kind::Bind { name, init: Box::new(args[1].clone()), result: Box::new(args[2].clone()) },
+                ));
+            }
         }
         match (&target, func.as_str(), args.len()) {
             (None, "has", 1) => {
@@ -690,8 +710,13 @@ fn macro_name(f: &str) -> &'static str {
 }
 
 pub fn parse(src: &str) -> Result<Program, Error> {
+    parse_bindings(src, false)
+}
+
+/// Parse `src`. `bindings` expands `cel.bind`, used by DRA selectors only.
+pub fn parse_bindings(src: &str, bindings: bool) -> Result<Program, Error> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, next_id: 0, depth: 0 };
+    let mut p = Parser { toks, pos: 0, next_id: 0, depth: 0, bindings };
     let root = p.expr()?;
     if p.tok() != &Tok::Eof {
         return Err(Error { pos: p.at(), msg: format!("Syntax error: extraneous input '{}' expecting <EOF>", p.tok().shown()) });

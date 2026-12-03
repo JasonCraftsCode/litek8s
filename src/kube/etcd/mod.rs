@@ -300,7 +300,7 @@ impl Backend {
             backend.snapshot().await?;
             if let Mode::Multi(options) = mode {
                 let base_revision = base.kvs.first().map_or(0, |kv| kv.mod_revision);
-                backend.multi = Some(multi::Multi::open(&backend, store, dir, options, config.enable_csi, base_revision).await?);
+                backend.multi = Some(multi::Multi::open(&backend, store, dir, options, config, base_revision).await?);
             }
             let mut stream = backend.open_watch().await?;
             backend.confirm_watch(&mut stream).await?;

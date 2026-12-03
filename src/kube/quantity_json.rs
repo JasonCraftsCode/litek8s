@@ -242,6 +242,10 @@ impl<'a> JsonPatch<'a> {
         self.ops.is_array()
     }
 
+    pub(super) fn has_operations(&self) -> bool {
+        self.ops.as_array().is_some_and(|ops| !ops.is_empty())
+    }
+
     pub(super) fn apply(&self, target: &mut Value) -> anyhow::Result<()> {
         let Some((fields, tokens)) = &self.quantities else {
             return patch::json_patch(target, &self.ops);

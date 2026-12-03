@@ -32,6 +32,8 @@
 # Requires: qemu-system-aarch64 (Homebrew), hdiutil (macOS) or genisoimage/xorriso.
 # On an x86_64 Linux host (BENCH_VM_ARCH=amd64, the default there) the guests
 # are amd64 Ubuntu under qemu-system-x86_64 with KVM instead (/dev/kvm).
+# With BENCH_VM_ARCH=amd64, BENCH_VM_FUNCTIONAL_TCG=1 enables software emulation
+# for functional checks only. Leave it unset for all performance measurements.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -186,6 +188,8 @@ boot() {
     machine=(qemu-system-aarch64 -machine virt,accel=hvf -cpu host
              -drive "if=pflash,format=raw,readonly=on,file=$dir/efi-code.fd"
              -drive "if=pflash,format=raw,file=$dir/efi-vars.fd")
+  elif [[ "${BENCH_VM_FUNCTIONAL_TCG:-0}" == 1 ]]; then
+    machine=(qemu-system-x86_64 -machine q35 -accel tcg,thread=multi -cpu max)
   else
     # The cloud image boots with SeaBIOS too.
     machine=(qemu-system-x86_64 -machine q35,accel=kvm -cpu host)
