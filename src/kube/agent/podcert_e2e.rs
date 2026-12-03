@@ -79,9 +79,6 @@ impl PodRuntime for FakeRuntime {
         if !known {
             return Ok(None);
         }
-        if self.state_unknown.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(Some(ContainerInfo { running: false, state_unknown: true, ..Default::default() }));
-        }
         if self.force_exited.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return Ok(Some(ContainerInfo {
                 running: false,
@@ -89,6 +86,9 @@ impl PodRuntime for FakeRuntime {
                 finished_at: Some("2026-01-01T00:00:01Z".into()),
                 ..Default::default()
             }));
+        }
+        if self.state_unknown.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(Some(ContainerInfo { running: false, state_unknown: true, ..Default::default() }));
         }
         Ok(Some(ContainerInfo { running: true, started_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() }))
     }
@@ -109,11 +109,10 @@ impl PodRuntime for FakeRuntime {
         Ok(())
     }
     async fn list(&self) -> Result<Vec<RuntimeContainer>> {
-        Ok(self.containers.lock().unwrap().iter().map(|(id, spec)| RuntimeContainer {
-            id: id.clone(),
-            running: !self.state_unknown.load(std::sync::atomic::Ordering::Relaxed),
-            state_unknown: self.state_unknown.load(std::sync::atomic::Ordering::Relaxed),
-            labels: spec.labels.clone(),
+        let unknown = self.state_unknown.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(self.containers.lock().unwrap().iter().map(|(id, spec)| {
+            let state_unknown = unknown && spec.labels.get(LABEL_ROLE).is_none_or(|role| role != "sandbox");
+            RuntimeContainer { id: id.clone(), running: !state_unknown, state_unknown, labels: spec.labels.clone() }
         }).collect())
     }
     async fn exec(&self, _: &str, _: Vec<String>, _: bool, _: bool) -> Result<ExecSession> {

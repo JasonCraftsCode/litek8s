@@ -172,6 +172,17 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+fn read_runtime_meta<T: serde::de::DeserializeOwned>(directory: &Path) -> Result<Option<T>> {
+    let path = directory.join("meta.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| format!("invalid runtime metadata in {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !directory.try_exists()? => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec(value)?)?;
@@ -1105,8 +1116,11 @@ impl PodRuntime for CrunPods {
     }
 
     async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
-        if let Some(meta) = self.container_meta(id) {
-            let dir = self.container_dir(id);
+        if id.is_empty() || id.contains('/') {
+            return Ok(None);
+        }
+        let dir = self.container_dir(id);
+        if let Some(meta) = read_runtime_meta::<ContainerMeta>(&dir)? {
             let started_at = std::fs::read_to_string(dir.join("started")).ok();
             let running = self.container_running(&meta)?;
             let exit: Option<ExitRecord> = if running { None } else { read_json(&dir.join("exit.json")) };
@@ -1125,17 +1139,21 @@ impl PodRuntime for CrunPods {
             }
             return Ok(Some(info));
         }
-        Ok(self.sandbox_meta(id).map(|s| ContainerInfo { running: Self::sandbox_running(&s), ..Default::default() }))
+        Ok(read_runtime_meta::<SandboxMeta>(&self.sandbox_dir(id))?
+            .map(|s| ContainerInfo { running: Self::sandbox_running(&s), ..Default::default() }))
     }
 
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
-        if let Some(mut meta) = self.sandbox_meta(id) {
+        if id.is_empty() || id.contains('/') {
+            return Ok(());
+        }
+        if let Some(mut meta) = read_runtime_meta::<SandboxMeta>(&self.sandbox_dir(id))? {
             if !meta.stopped {
                 self.stop_sandbox(&mut meta).await?;
             }
             return Ok(());
         }
-        let Some(meta) = self.container_meta(id) else { return Ok(()) };
+        let Some(meta) = read_runtime_meta::<ContainerMeta>(&self.container_dir(id))? else { return Ok(()) };
         if !self.container_running(&meta)? {
             return Ok(());
         }
@@ -1148,14 +1166,17 @@ impl PodRuntime for CrunPods {
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
-        if let Some(mut meta) = self.sandbox_meta(id) {
+        if id.is_empty() || id.contains('/') {
+            return Ok(());
+        }
+        if let Some(mut meta) = read_runtime_meta::<SandboxMeta>(&self.sandbox_dir(id))? {
             self.stop_sandbox(&mut meta).await?;
             let pod_uid = meta.labels.get(LABEL_POD_UID).cloned().unwrap_or_else(|| meta.id.clone());
             let _ = std::fs::remove_dir(self.cgroup_dir(&format!("/litek8s/pod{}", pod_uid.replace('-', "_"))));
             let _ = std::fs::remove_dir_all(self.sandbox_dir(id));
             return Ok(());
         }
-        let Some(meta) = self.container_meta(id) else { return Ok(()) };
+        let Some(meta) = read_runtime_meta::<ContainerMeta>(&self.container_dir(id))? else { return Ok(()) };
         if self.container_running(&meta)? {
             let _ = self.crun(&["kill", id, "KILL"]).await;
         }
@@ -1455,6 +1476,14 @@ mod device_plugin_teardown_tests {
             id: id.into(), name: "app".into(), labels: HashMap::from([(LABEL_POD_UID.into(), "holding".into())]),
             sandbox: "sandbox".into(), image_id: "image".into(), cgroup: "/litek8s/pod/live".into(), process: Value::Null,
         })?;
+
+        let saved = std::fs::read(&file)?;
+        std::fs::write(&file, b"{")?;
+        assert!(runtime.inspect(id).await.unwrap_err().to_string().contains("invalid runtime metadata"));
+        assert!(runtime.remove(id).await.is_err());
+        std::fs::remove_file(&file)?;
+        assert!(runtime.inspect(id).await.unwrap_err().to_string().contains("cannot read"));
+        std::fs::write(&file, saved)?;
 
         assert!(runtime.remove(id).await.unwrap_err().to_string().contains("still has live processes"));
         assert!(file.exists());

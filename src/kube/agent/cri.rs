@@ -280,11 +280,9 @@ impl CriPods {
     }
 
     fn remember(&self, item: RuntimeContainer) {
-        self.inner
-            .known
-            .lock()
-            .unwrap()
-            .insert(item.id.clone(), item);
+        let mut known = self.inner.known.lock().unwrap();
+        let previous_running = known.get(&item.id).is_some_and(|old| old.running);
+        known.insert(item.id.clone(), note_cri_observation(previous_running, item));
     }
 
     fn volume_dir(&self, name: &str) -> Result<PathBuf> {
@@ -965,35 +963,40 @@ impl PodRuntime for CriPods {
         let mut selector = self.selector();
         selector.insert(LABEL_CONTAINER.into(), name.into());
         selector.insert(LABEL_ATTEMPT.into(), attempt.to_string());
-        let existing = self
-            .containers(api::ContainerFilter {
-                pod_sandbox_id: sandbox.into(),
-                label_selector: selector,
-                ..Default::default()
-            })
-            .await?;
+        let filter = api::ContainerFilter {
+            pod_sandbox_id: sandbox.into(),
+            label_selector: selector,
+            ..Default::default()
+        };
+        let existing = self.containers(filter.clone()).await?;
+        let mut matching = None;
+        let mut removed = HashSet::new();
         for container in existing {
-            if container.labels.get(LABEL_HASH) == labels.get(LABEL_HASH) {
-                match container.state() {
-                    api::ContainerState::ContainerRunning
-                    | api::ContainerState::ContainerUnknown => {
-                        let (running, state_unknown) = observed_container(container.state());
-                        self.remember(RuntimeContainer {
-                            id: container.id.clone(),
-                            labels,
-                            running,
-                            state_unknown,
-                        });
-                        return Ok(container.id);
-                    }
-                    api::ContainerState::ContainerCreated => {
-                        self.start_container(&container.id, labels).await?;
-                        return Ok(container.id);
-                    }
-                    _ => {}
-                }
+            if matching.is_none()
+                && container.labels.get(LABEL_HASH) == labels.get(LABEL_HASH)
+                && container.state() != api::ContainerState::ContainerExited
+            {
+                matching = Some(container);
+            } else {
+                self.remove(&container.id).await?;
+                removed.insert(container.id);
             }
-            self.remove(&container.id).await?;
+        }
+        if !removed.is_empty() {
+            let current = self.containers(filter).await?;
+            ensure!(
+                !current.iter().any(|container| removed.contains(&container.id)),
+                "CRI still lists the replaced container attempt"
+            );
+        }
+        if let Some(container) = matching {
+            if container.state() == api::ContainerState::ContainerCreated {
+                self.start_container(&container.id, labels).await?;
+            } else {
+                let (running, state_unknown) = observed_container(container.state());
+                self.remember(RuntimeContainer { id: container.id.clone(), labels, running, state_unknown });
+            }
+            return Ok(container.id);
         }
         let security = self.container_security(spec, &sandbox_config).await?;
         let config = api::ContainerConfig {

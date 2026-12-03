@@ -22,7 +22,7 @@ use super::podcert;
 use super::probe::{self, ProbeKind, ProbeResult, ProbeTarget};
 use super::protocol::Message;
 use super::runtime::{
-    ContainerSpec, LABEL_ATTEMPT, LABEL_CONTAINER, LABEL_HASH, LABEL_NODE, LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LABEL_ROLE,
+    ContainerInfo, ContainerSpec, LABEL_ATTEMPT, LABEL_CONTAINER, LABEL_HASH, LABEL_NODE, LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LABEL_ROLE,
     MountSource, MountSpec, PodRuntime, Propagation, RuntimeContainer, SandboxInfo, SandboxSpec,
 };
 use super::volumes::{self, Prepared};
@@ -580,11 +580,9 @@ impl<R: PodRuntime> Worker<R> {
             let slot = self.main.iter_mut().chain(self.init.iter_mut()).find(|x| x.name == cname);
             match slot {
                 Some(slot) if (c.running || c.state_unknown) && Self::container_hash(&slot.spec) == hash && slot.id.is_none() => {
-                    let info = self.agent.runtime().inspect(&c.id).await.ok().flatten().unwrap_or_default();
                     slot.id = Some(c.id.clone());
                     slot.attempts = attempt + 1;
-                    slot.image_id = info.image_id;
-                    slot.state = State::Running { started_at: info.started_at.as_deref().map(normalize_time).unwrap_or_else(now_str) };
+                    slot.state = State::Running { started_at: now_str() };
                     slot.running_since = Some(Instant::now());
                     self.agent.track_container(&c.id, &self.uid);
                 }
@@ -620,7 +618,9 @@ impl<R: PodRuntime> Worker<R> {
             .chain(self.init.iter().enumerate().filter(|(_, c)| c.running()).map(|(i, _)| (true, i)))
             .collect();
         for (init, i) in indices {
-            self.start_probes(init, i);
+            if self.inspect_started_attempt(init, i).await {
+                self.start_probes(init, i);
+            }
         }
         Ok(())
     }
@@ -1148,25 +1148,12 @@ impl<R: PodRuntime> Worker<R> {
                 c.next_start = None;
                 c.ready = false;
                 c.started = false;
-                match self.agent.runtime().inspect(&id).await {
-                    Ok(Some(info)) => {
-                        c.image_id = info.image_id;
-                        if let Some(t) = info.started_at {
-                            c.state = State::Running { started_at: normalize_time(&t) };
-                        }
-                        if info.state_unknown {
-                            self.remember_uncertain_exit(&id);
-                        } else if !info.running {
-                            let _ = self.tx.send(PodMsg::Died(id.clone()));
-                        }
-                    }
-                    Ok(None) => {
-                        let _ = self.tx.send(PodMsg::Died(id.clone()));
-                    }
-                    Err(_) => self.remember_uncertain_exit(&id),
+                if self.inspect_started_attempt(init, i).await {
+                    self.start_probes(init, i);
+                    self.post_start(init, i);
+                } else {
+                    self.wake_in(Duration::ZERO);
                 }
-                self.start_probes(init, i);
-                self.post_start(init, i);
                 true
             }
             Err(e) => {
@@ -1176,6 +1163,33 @@ impl<R: PodRuntime> Worker<R> {
                 false
             }
         }
+    }
+
+    /// Reconcile an attempt after recording its ID for exit delivery. The
+    /// state can advance before the exit dispatcher finds the worker.
+    async fn inspect_started_attempt(&mut self, init: bool, index: usize) -> bool {
+        let slot = if init { &mut self.init[index] } else { &mut self.main[index] };
+        let Some(id) = slot.id.clone() else { return false };
+        match self.agent.runtime().inspect(&id).await {
+            Ok(Some(info)) => {
+                slot.image_id.clone_from(&info.image_id);
+                if let Some(started) = &info.started_at {
+                    slot.state = State::Running { started_at: normalize_time(started) };
+                }
+                if info.state_unknown {
+                    self.remember_uncertain_exit(&id);
+                } else if !info.running {
+                    self.record_exit(&id, Some(info)).await;
+                    return false;
+                }
+            }
+            Ok(None) => {
+                self.record_exit(&id, None).await;
+                return false;
+            }
+            Err(_) => self.remember_uncertain_exit(&id),
+        }
+        true
     }
 
     /// Where a container's hooks and probes connect.
@@ -1365,6 +1379,10 @@ impl<R: PodRuntime> Worker<R> {
                 return;
             }
         }
+        self.record_exit(id, info).await;
+    }
+
+    async fn record_exit(&mut self, id: &str, info: Option<ContainerInfo>) {
         if self.sandbox.as_ref().is_some_and(|s| s.id == id) {
             if self.sandbox_stopped {
                 return;

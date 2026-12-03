@@ -1448,6 +1448,58 @@ async fn device_plugin_unknown_status_does_not_restart_until_the_exit_is_proven(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_plugin_cold_adoption_reconciles_an_exit_without_an_event() -> Result<()> {
+    use crate::kube::agent::runtime::{LABEL_ATTEMPT, LABEL_CONTAINER, LABEL_HASH, LABEL_POD_UID, LABEL_ROLE};
+    use crate::kube::controllers::util::hash_of;
+
+    let f = Fixture::new();
+    let registration = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    plugin.health.send_replace(devices(true, false));
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&registration, 2, 1).await;
+    prepare(&registration, "first-pod", "app", &[]).await?;
+    let previous_starts = plugin.calls.starts.load(Ordering::Relaxed);
+    let agent = device_agent(f.root.path(), registration);
+    let runtime = agent.runtime();
+    let pod = running_pod("first-pod");
+    runtime.containers.lock().unwrap().extend([
+        ("sandbox".into(), ContainerSpec {
+            labels: std::collections::HashMap::from([
+                (LABEL_POD_UID.into(), "first-pod".into()), (LABEL_ROLE.into(), "sandbox".into()),
+            ]),
+            ..ContainerSpec::default()
+        }),
+        ("adopted".into(), ContainerSpec {
+            labels: std::collections::HashMap::from([
+                (LABEL_POD_UID.into(), "first-pod".into()), (LABEL_CONTAINER.into(), "app".into()),
+                (LABEL_HASH.into(), hash_of(&pod["spec"]["containers"][0])), (LABEL_ATTEMPT.into(), "4".into()),
+            ]),
+            ..ContainerSpec::default()
+        }),
+    ]);
+    runtime.state_unknown.store(true, Ordering::Relaxed);
+    runtime.force_exited.store(true, Ordering::Relaxed);
+    agent.upsert(pod);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let restarted = runtime.containers.lock().unwrap().values().any(|spec| {
+                spec.labels.get(LABEL_CONTAINER).is_some_and(|name| name == "app")
+                    && spec.labels.get(LABEL_ATTEMPT).is_some_and(|attempt| attempt == "5")
+            });
+            if restarted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.context("restart after adopting the exit without an event")?;
+    assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), previous_starts + 1);
+    assert!(agent.device_plugins.as_ref().unwrap().manager.has_allocations("first-pod"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_plugin_keeps_the_old_attempt_until_its_removal_is_proven() -> Result<()> {
     use std::collections::HashMap;
     use crate::kube::agent::runtime::{LABEL_ATTEMPT, LABEL_CONTAINER, LABEL_HASH, LABEL_POD_UID, LABEL_ROLE};
