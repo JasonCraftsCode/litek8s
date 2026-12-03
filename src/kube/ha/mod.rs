@@ -46,7 +46,7 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use openraft::error::{ClientWriteError, RaftError};
-use openraft::{ChangeMembers, Config, Raft, ServerState, SnapshotPolicy};
+use openraft::{ChangeMembers, Config, LogId, Membership, Raft, ServerState, SnapshotPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(test)]
@@ -54,7 +54,7 @@ use tokio::sync::oneshot;
 use tokio::sync::{OwnedMutexGuard, watch};
 
 use self::net::{Network, PREFIX, Peers};
-use self::types::{Command, EVENT_GUARD_GENERATION, Proposal, ServerNode, TypeConfig};
+use self::types::{Command, EVENT_GUARD_GENERATION, Entry, EntryPayload, ServerNode, TypeConfig};
 use crate::kube::encryption::Encryption;
 use crate::kube::server::{ApiState, Body, full};
 use crate::kube::store::{Mutation, MutationKind, Replicator, Store, StoreError};
@@ -112,6 +112,8 @@ pub struct Cluster {
     membership_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
     before_guarded_write: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    #[cfg(test)]
+    before_learner_registration: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     log: log::LogReader,
     /// Event guard requirement for the applied history.
     guard_generation: Arc<AtomicU32>,
@@ -449,6 +451,8 @@ impl Cluster {
             membership_lock: Default::default(),
             #[cfg(test)]
             before_guarded_write: Default::default(),
+            #[cfg(test)]
+            before_learner_registration: Default::default(),
             log: log_reader,
             guard_generation,
             leader_contact: AtomicU64::new(0),
@@ -821,7 +825,7 @@ impl Cluster {
                     let _ = resume.await;
                 }
             }
-            let proposal = Proposal { command: cmd, proposing_term: Some(term) };
+            let proposal = Entry::checked(EntryPayload::Normal(cmd), term);
             let response = cluster.raft.client_write(proposal).await.map_err(|e| StoreError::Unavailable(e.to_string()))?;
             // A blank response means Raft accepted the proposal in a later term.
             let result = response.data.0.unwrap_or(Err(StoreError::Conflict));
@@ -993,7 +997,7 @@ impl Cluster {
                         enforces_precondition: node.enforces_precondition,
                         ..old.clone()
                     };
-                    self.raft.change_membership(ChangeMembers::SetNodes(BTreeMap::from([(req.id, updated)])), false).await?;
+                    self.record_joining_server(req.id, updated, term, &_one_at_a_time).await?;
                 }
                 return Ok(());
             }
@@ -1003,7 +1007,7 @@ impl Cluster {
                 let registration = registration.context("learner membership has no log entry")?;
                 (term, registration, registration.index)
             } else {
-                // Replication starts at AddLearner. Compact entries an older
+                // Replication starts at registration. Compact entries an older
                 // binary cannot apply before recording it in membership.
                 let snapshot_floor = self.prepare_learner_log(generation).await?;
                 anyhow::ensure!(self.raft.with_raft_state(move |state| {
@@ -1024,12 +1028,8 @@ impl Cluster {
                     }
                 }
                 eprintln!("apiserver: adding server {} ({}) as a learner", req.name, req.addr);
-                let response = if existing.is_some() {
-                    self.raft.change_membership(ChangeMembers::SetNodes(BTreeMap::from([(req.id, node.clone())])), false).await?
-                } else {
-                    self.raft.add_learner(req.id, node.clone(), false).await?
-                };
-                (term, response.log_id, snapshot_floor.unwrap_or(0).max(response.log_id.index))
+                let registered = self.record_joining_server(req.id, node.clone(), term, &_one_at_a_time).await?;
+                (term, registered, snapshot_floor.unwrap_or(0).max(registered.index))
             }
         };
 
@@ -1072,6 +1072,44 @@ impl Cluster {
         self.raft.change_membership(ChangeMembers::AddVoterIds(BTreeSet::from([req.id])), false).await?;
         eprintln!("apiserver: server {} is a voter", req.name);
         Ok(())
+    }
+
+    async fn record_joining_server(
+        &self,
+        id: u64,
+        node: ServerNode,
+        term: u64,
+        _membership_lock: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<LogId<u64>> {
+        let name = node.name.clone();
+        let membership = self.raft.with_raft_state(move |state| {
+            anyhow::ensure!(state.server_state == ServerState::Leader && state.vote_ref().leader_id.term == term,
+                "leadership changed before registering server {}", node.name);
+            let effective = state.membership_state.effective();
+            // Like OpenRaft's membership API, require a committed base
+            // configuration. This update preserves the voter sets.
+            anyhow::ensure!(effective.log_id() == state.membership_state.committed().log_id(),
+                "a membership change is still in progress");
+            let membership = effective.membership();
+            let mut nodes: BTreeMap<_, _> = membership.nodes().map(|(id, node)| (*id, node.clone())).collect();
+            nodes.insert(id, node);
+            Ok::<_, anyhow::Error>(Membership::new(membership.get_joint_config().clone(), nodes))
+        }).await??;
+        #[cfg(test)]
+        {
+            let pause = self.before_learner_registration.lock().unwrap().take();
+            if let Some((checked, resume)) = pause {
+                let _ = checked.send(());
+                let _ = resume.await;
+            }
+        }
+        // The caller holds the membership lock, so only a change of term
+        // can invalidate this check before the core assigns the log ID.
+        // client_write can return a blank; change_membership requires a
+        // membership response and would attempt to unwrap it.
+        let response = self.raft.client_write(Entry::checked(EntryPayload::Membership(membership), term)).await?;
+        anyhow::ensure!(response.membership.is_some(), "leadership changed before registering server {name}");
+        Ok(response.log_id)
     }
 
     async fn prepare_learner_log(&self, generation: u32) -> Result<Option<u64>> {
@@ -1700,6 +1738,7 @@ fn test_encryption(keys: &[(&str, u8)], identity: bool) -> Arc<Encryption> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kube::server::serve_raft_listener;
 
     #[test]
     fn an_old_join_request_has_no_guard_generation() {
@@ -1772,47 +1811,132 @@ mod tests {
         (key, object)
     }
 
+    async fn peer(dir: &Path, name: &str, identity: &[u8], init: bool) -> Result<(Arc<Cluster>, Arc<ApiState>, std::net::TcpListener)> {
+        std::fs::write(dir.join("tls.json"), identity)?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?.to_string();
+        let api = Arc::new(ApiState::open_with(Arc::new(Store::open(None)?), Some(dir), address.clone(), false)?);
+        let cluster = Cluster::start(&Options {
+            data_dir: dir.into(), name: name.into(), advertise: address.clone(), advertise_raft: address,
+            cluster_init: init, join: None,
+        }, api.store_arc(), api.tls().unwrap().ca_pem(), "test", None).await?;
+        cluster.set_elections(false);
+        api.attach_ha(cluster.clone());
+        Ok((cluster, api, listener))
+    }
+
+    fn member(cluster: &Cluster, mutation: u32) -> MemberRequest {
+        MemberRequest {
+            id: cluster.id, name: cluster.name.clone(), addr: cluster.addr.clone(), raft: cluster.raft_addr.clone(),
+            mutation, enforces_precondition: true,
+        }
+    }
+
+    async fn elect(candidate: &Cluster, incumbent: &Cluster) -> Result<()> {
+        incumbent.raft.runtime_config().heartbeat(false);
+        let lease = Duration::from_millis(incumbent.raft.config().election_timeout_max);
+        let (previous_term, last_vote) = incumbent.raft.with_raft_state(|state| {
+            (state.vote_ref().leader_id.term, state.vote_last_modified())
+        }).await?;
+        // The incumbent must be able to grant its vote in this two-voter cluster.
+        tokio::time::sleep_until(last_vote.unwrap() + lease + Duration::from_millis(10)).await;
+        candidate.raft.trigger().elect().await?;
+        candidate.raft.wait(Some(READ_TIMEOUT)).metrics(
+            |m| m.state == ServerState::Leader && m.current_leader == Some(candidate.id) && m.current_term > previous_term,
+            "the candidate becomes leader in a newer term",
+        ).await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_new_learner_registration_cannot_start_replication() -> Result<()> {
+        stale_learner_registration(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_learner_replacement_cannot_start_replication() -> Result<()> {
+        stale_learner_registration(true).await
+    }
+
+    async fn stale_learner_registration(replacing: bool) -> Result<()> {
+        let identity = crate::kube::tls::ServerTls::generate_identity()?;
+        let leader_dir = tempfile::tempdir()?;
+        let other_dir = tempfile::tempdir()?;
+        let learner_dir = tempfile::tempdir()?;
+        let (first, api, listener) = peer(leader_dir.path(), "first", &identity, true).await?;
+        let first_server = tokio::spawn(serve_raft_listener(api, listener));
+        let (other, api, listener) = peer(other_dir.path(), "second", &identity, false).await?;
+        let other_store = api.store_arc();
+        let other_server = tokio::spawn(serve_raft_listener(api, listener));
+        first.add_member(member(&other, types::MULTI_MUTATION_GUARD)).await?;
+        let (learner, learner_api, learner_listener) = peer(learner_dir.path(), "legacy", &identity, false).await?;
+        let learner_store = learner_api.store_arc();
+        let request = || member(&learner, types::SINGLE_MUTATION_GUARD);
+        if replacing {
+            let mut previous = request();
+            previous.raft = "127.0.0.1:0".into();
+            let error = first.add_member_wait(previous, Duration::from_millis(50)).await.unwrap_err();
+            assert!(error.to_string().contains("learner catches up"), "{error:#}");
+        }
+        assert!(other.wait_applied(first.last_applied(), READ_TIMEOUT).await);
+
+        let (checked, check_finished) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        *first.before_learner_registration.lock().unwrap() = Some((checked, paused));
+        let mut pending = tokio::spawn({
+            let (first, req) = (first.clone(), request());
+            async move { first.add_member(req).await }
+        });
+        tokio::select! {
+            checked = tokio::time::timeout(READ_TIMEOUT, check_finished) => checked??,
+            result = &mut pending => panic!("join bypassed the registration pause: {result:?}"),
+        }
+        let metrics = first.raft.metrics();
+        assert_eq!(metrics.borrow().membership_config.membership().get_node(&learner.id).is_some(), replacing);
+
+        elect(&other, &first).await?;
+        if replacing {
+            // The prior registration would otherwise block generation 2.
+            other.remove_member(&learner.name).await?;
+        }
+        let (key, mut update) = guarded_update(&other).await;
+        update.term = Some(other.status().term);
+        other.propose(update, true).await.unwrap();
+        assert!(first.wait_applied(other.last_applied(), READ_TIMEOUT).await);
+        elect(&first, &other).await?;
+        let generation = types::SINGLE_MUTATION_GUARD;
+        let incompatible = first.log.last_incompatible(generation).context("generation 2 entry is still retained")?;
+        let base_membership = *metrics.borrow().membership_config.log_id();
+
+        resume.send(()).expect("registration is still paused");
+        let error = tokio::time::timeout(READ_TIMEOUT, pending).await??.unwrap_err();
+        {
+            let metrics = metrics.borrow();
+            assert!(metrics.membership_config.membership().get_node(&learner.id).is_none());
+            assert_eq!(*metrics.membership_config.log_id(), base_membership);
+            assert!(metrics.replication.as_ref().is_some_and(|peers| !peers.contains_key(&learner.id)));
+        }
+        assert_eq!(learner_listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(first.log.last_incompatible(generation), Some(incompatible));
+        assert!(error.to_string().contains("leadership changed before registering"), "{error:#}");
+
+        let learner_server = tokio::spawn(serve_raft_listener(learner_api, learner_listener));
+        first.add_member(request()).await?;
+        assert!(learner.wait_applied(first.last_applied(), READ_TIMEOUT).await);
+        assert!(metrics.borrow().membership_config.membership().voter_ids().any(|id| id == learner.id));
+        assert!(first.log.last_incompatible(generation).is_none());
+        assert!(learner.log.last_incompatible(generation).is_none());
+        assert_eq!(learner_store.get(&key), other_store.get(&key));
+        assert_eq!(learner_store.get(&key).unwrap()["data"]["value"], 2);
+        learner_server.abort();
+        other_server.abort();
+        first_server.abort();
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stale_node_port_proposal_stays_compatible_after_a_legacy_learner_joins() -> Result<()> {
-        async fn peer(dir: &Path, name: &str, identity: &[u8], init: bool) -> Result<(Arc<Cluster>, Arc<ApiState>, std::net::TcpListener)> {
-            std::fs::write(dir.join("tls.json"), identity)?;
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-            listener.set_nonblocking(true)?;
-            let address = listener.local_addr()?.to_string();
-            let api = Arc::new(ApiState::open_with(Arc::new(Store::open(None)?), Some(dir), address.clone(), false)?);
-            let cluster = Cluster::start(&Options {
-                data_dir: dir.into(), name: name.into(), advertise: address.clone(), advertise_raft: address,
-                cluster_init: init, join: None,
-            }, api.store_arc(), api.tls().unwrap().ca_pem(), "test", None).await?;
-            cluster.set_elections(false);
-            api.attach_ha(cluster.clone());
-            Ok((cluster, api, listener))
-        }
-
-        fn member(cluster: &Cluster, mutation: u32) -> MemberRequest {
-            MemberRequest {
-                id: cluster.id, name: cluster.name.clone(), addr: cluster.addr.clone(), raft: cluster.raft_addr.clone(),
-                mutation, enforces_precondition: true,
-            }
-        }
-
-        async fn elect(candidate: &Cluster, incumbent: &Cluster) -> Result<()> {
-            incumbent.raft.runtime_config().heartbeat(false);
-            let lease = Duration::from_millis(incumbent.raft.config().election_timeout_max);
-            let (previous_term, last_vote) = incumbent.raft.with_raft_state(|state| {
-                (state.vote_ref().leader_id.term, state.vote_last_modified())
-            }).await?;
-            // The incumbent must be able to grant its vote in this two-voter cluster.
-            tokio::time::sleep_until(last_vote.unwrap() + lease + Duration::from_millis(10)).await;
-            candidate.raft.trigger().elect().await?;
-            candidate.raft.wait(Some(READ_TIMEOUT)).metrics(
-                |m| m.state == ServerState::Leader && m.current_leader == Some(candidate.id) && m.current_term > previous_term,
-                "the candidate becomes leader in a newer term",
-            ).await?;
-            Ok(())
-        }
-
-        use crate::kube::server::serve_raft_listener;
         let identity = crate::kube::tls::ServerTls::generate_identity()?;
         let leader_dir = tempfile::tempdir()?;
         let other_dir = tempfile::tempdir()?;

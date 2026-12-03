@@ -24,11 +24,11 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Context, ensure};
 use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
-use openraft::{EntryPayload, ErrorSubject, ErrorVerb, LogId, StorageError, StorageIOError, Vote};
+use openraft::{ErrorSubject, ErrorVerb, LogId, StorageError, StorageIOError, Vote};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::types::{Command, Entry, TypeConfig};
+use super::types::{Command, Entry, EntryPayload, TypeConfig};
 use crate::kube::encryption::{self, Encryption};
 
 /// Start a new segment once the current one is this large.
@@ -47,10 +47,9 @@ fn log_err(e: impl std::error::Error + 'static) -> StorageError<NodeId> {
 }
 
 fn encode_entry(entry: &Entry, encryption: Option<&Encryption>) -> anyhow::Result<Vec<u8>> {
-    if let (Some(encryption), EntryPayload::Normal(proposal)) = (encryption, &entry.payload)
-        && encryption.encrypts(&proposal.command.mutation.key)
+    if let (Some(encryption), EntryPayload::Normal(command)) = (encryption, &entry.payload)
+        && encryption.encrypts(&command.mutation.key)
     {
-        let command = &proposal.command;
         let mut payload = SEALED_ENTRY_V1.to_vec();
         serde_json::to_writer(&mut payload, &entry.log_id)?;
         let record = encryption
@@ -79,14 +78,11 @@ fn decode_entry(payload: &[u8], encryption: Option<&Encryption>) -> anyhow::Resu
             key == command.mutation.key && index == log_id.index,
             "encrypted Raft entry metadata does not match its command"
         );
-        return Ok(Entry {
-            log_id,
-            payload: EntryPayload::Normal(command.into()),
-        });
+        return Ok(Entry::new(log_id, EntryPayload::Normal(command)));
     }
     let entry: Entry = serde_json::from_slice(payload)?;
-    if let (Some(encryption), EntryPayload::Normal(proposal)) = (encryption, &entry.payload) {
-        encryption.check_plaintext(&proposal.command.mutation.key)?;
+    if let (Some(encryption), EntryPayload::Normal(command)) = (encryption, &entry.payload) {
+        encryption.check_plaintext(&command.mutation.key)?;
     }
     Ok(entry)
 }
@@ -935,7 +931,7 @@ mod tests {
     use serde_json::json;
 
     fn entry(term: u64, index: u64) -> Entry {
-        Entry { log_id: LogId::new(CommittedLeaderId::new(term, 1), index), payload: EntryPayload::Blank }
+        Entry::new(LogId::new(CommittedLeaderId::new(term, 1), index), EntryPayload::Blank)
     }
 
     async fn append(log: &mut LogStore, entries: Vec<Entry>) {
@@ -974,9 +970,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let old = test_encryption(&[("old", 1)], true);
         let rotated = test_encryption(&[("new", 2), ("old", 1)], true);
-        let cmd = |index, resource, marker| Entry {
-            log_id: LogId::new(CommittedLeaderId::new(2, 1), index),
-            payload: EntryPayload::Normal(Command {
+        let cmd = |index, resource, marker| Entry::new(
+            LogId::new(CommittedLeaderId::new(2, 1), index),
+            EntryPayload::Normal(Command {
                 session: 6,
                 seq: index,
                 acked: 1,
@@ -987,16 +983,16 @@ mod tests {
                     Some(11),
                 )
                 .unwrap(),
-            }.into()),
-        };
+            }),
+        );
         let mut expected: Vec<Entry> = vec![
             cmd(1, "secrets", "legacy-visible"),
             cmd(2, "secrets", "old-confidential"),
             cmd(3, "secrets", "new-confidential"),
             cmd(4, "configmaps", "public-visible"),
         ];
-        let EntryPayload::Normal(proposal) = &mut expected[2].payload else { unreachable!() };
-        proposal.command.mutation.term = Some(2);
+        let EntryPayload::Normal(command) = &mut expected[2].payload else { unreachable!() };
+        command.mutation.term = Some(2);
         for (policy, range) in [(None, 0..1), (Some(old.clone()), 1..2), (Some(rotated.clone()), 2..4)] {
             let mut log = LogStore::open_with_encryption(dir.path(), policy, None).unwrap();
             append(&mut log, expected[range].to_vec()).await;
@@ -1144,7 +1140,7 @@ mod tests {
                 None,
             )
             .unwrap(),
-        }.into());
+        });
         for policy in [None, Some(test_encryption(&[("local", 1)], false))] {
             let dir = tempfile::tempdir().unwrap();
             let open = || LogStore::open_with_encryption(dir.path(), policy.clone(), None);
