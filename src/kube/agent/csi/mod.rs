@@ -10,6 +10,7 @@ use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -57,6 +58,8 @@ pub(super) struct NodeVolumes {
     journal: PathBuf,
     drivers: tokio::sync::RwLock<BTreeMap<String, Arc<Driver>>>,
     operations: tokio::sync::Mutex<()>,
+    /// Mounts whose last NodeExpandVolume returned FailedPrecondition.
+    expansion_blocked: Mutex<HashSet<(String, String, String)>>,
     enabled_by_server: AtomicBool,
 }
 
@@ -67,6 +70,7 @@ impl NodeVolumes {
             journal: agent_dir.join("csi-mounts.json"),
             drivers: Default::default(),
             operations: Default::default(),
+            expansion_blocked: Mutex::new(HashSet::new()),
             enabled_by_server: Default::default(),
         }
     }
@@ -389,6 +393,7 @@ impl NodeVolumes {
                 let _ = std::fs::remove_dir(&mount.staging);
             }
             journal.remove(index);
+            self.clear_expansion_block(&target);
             self.save(&journal)?;
         }
         Ok(())
@@ -476,8 +481,9 @@ fn mounted(target: &Path) -> Result<bool> {
     if !cfg!(target_os = "linux") {
         return Ok(true);
     }
+    // A thread can be in a different mount namespace from the process leader.
     let target = path_str(target)?;
-    Ok(std::fs::read_to_string("/proc/self/mountinfo")?
+    Ok(std::fs::read_to_string("/proc/thread-self/mountinfo")?
         .lines()
         .any(|line| line.split_ascii_whitespace().nth(4) == Some(target)))
 }

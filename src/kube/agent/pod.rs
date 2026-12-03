@@ -39,6 +39,8 @@ pub(crate) enum PodMsg {
     Wake,
     /// Refresh a projection or reconcile a pending CSI filesystem resize.
     ObjectChanged { resource: String, namespace: String, name: String },
+    /// The API feed restarted. Revisit mounted claims; a pod update does not.
+    Resync,
 }
 
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
@@ -270,6 +272,11 @@ pub(crate) async fn run<R: PodRuntime>(
                 Some(PodMsg::Died(id)) => w.on_exit(&id).await,
                 Some(PodMsg::Probe(result)) => w.on_probe(result).await,
                 Some(PodMsg::Wake) => {}
+                Some(PodMsg::Resync) => {
+                    if w.volumes.is_some() {
+                        resize_at.get_or_insert_with(Instant::now);
+                    }
+                }
                 Some(PodMsg::ObjectChanged { resource, namespace, name }) => {
                     if resource == "persistentvolumeclaims" {
                         if agent.csi.is_some() && namespace == w.ns && w.volumes.is_some()

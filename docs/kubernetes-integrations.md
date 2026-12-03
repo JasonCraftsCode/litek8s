@@ -272,18 +272,21 @@ The resizer owns `ControllerExpandVolume`, PV capacity and the handoff
 to node expansion. The agent calls `NodeExpandVolume` for a published,
 writable `ReadWriteOnce` or `ReadWriteOncePod` filesystem when the driver
 advertises it. The request includes the published path, the staging path
-when present, the PV capacity in bytes and the `nodeExpandSecretRef`
-credentials when configured. Controller-only drivers can complete the
-resize directly through the resizer.
+when present, the allocated storage size in bytes and the
+`nodeExpandSecretRef` credentials when configured. When an older resizer
+only sets `FileSystemResizePending`, the request uses the PV capacity.
+Controller-only drivers can complete the resize directly through the
+resizer for the supported filesystem modes.
 
 PVC status keeps the previous capacity until the node RPC succeeds. The
-agent then publishes the PV capacity on the claim and clears the storage
+agent then publishes the confirmed size on the claim and clears the storage
 resize state. It accepts the `NodeResizePending` and `NodeResizeInProgress`
 states and the legacy `FileSystemResizePending` condition. A transient
 RPC or status-write failure retries with bounded backoff. After a worker
-restart, the agent checks the pending state when it recovers the mount.
-Node resize with multi-node writers requires per-node completion tracking
-and is outside this profile.
+restart or full feed resync, the agent checks the pending state for the
+mounted claim. A driver that returns `FailedPrecondition` leaves retries
+paused until the mount is replaced. Expansion requests for multi-node
+writer filesystems are rejected before the external resizer sees them.
 
 The handoff follows Kubernetes v1.33.13. Kubernetes tracks errors for
 in-use expansion per mounted volume and supports expansion across multiple

@@ -393,6 +393,28 @@ async fn image_requests_share_only_matching_in_flight_pulls() {
     assert_eq!(pulls.last(), Some(&true));
 }
 
+#[tokio::test]
+async fn csi_expansion_resync_wakes_existing_workers() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = Agent::new(
+        podcert_e2e::FakeRuntime::default(),
+        AgentConfig {
+            node_name: "test".into(),
+            root_dir: root.path().to_owned(),
+            node: json!({"metadata": {"name": "test"}}),
+            node_ip: "10.0.0.1".into(),
+            devices: Default::default(),
+            enable_csi: true,
+        },
+    );
+    let (wake, mut messages) = mpsc::unbounded_channel();
+    agent.workers.lock().unwrap().insert("mounted-pod".into(), wake);
+    let (tx, _reply) = mpsc::channel(1);
+    let link = Arc::new(Link { tx, pending: Default::default(), next_id: Default::default() });
+    agent.handle(&link, Message::SyncDone).await;
+    assert!(matches!(messages.try_recv(), Ok(pod::PodMsg::Resync)));
+}
+
 impl<R: PodRuntime> Agent<R> {
     pub fn new(rt: R, config: AgentConfig) -> Arc<Self> {
         Self::with_overlay(rt, config, None)
@@ -541,6 +563,14 @@ impl<R: PodRuntime> Agent<R> {
     fn tell(&self, uid: &str, msg: pod::PodMsg) {
         if let Some(tx) = self.workers.lock().unwrap().get(uid) {
             let _ = tx.send(msg);
+        }
+    }
+
+    fn reconcile_mounted_expansions(&self) {
+        if self.csi.is_some() {
+            for worker in self.workers.lock().unwrap().values() {
+                let _ = worker.send(pod::PodMsg::Resync);
+            }
         }
     }
 
@@ -876,6 +906,8 @@ impl<R: PodRuntime> Agent<R> {
             Message::SyncDone => {
                 let agent = self.clone();
                 tokio::spawn(async move { agent.cleanup_orphans().await });
+                // Lag restarts the feed with a pod list and no claim replay.
+                self.reconcile_mounted_expansions();
             }
             Message::VolumeDelete { name } => {
                 let rt = self.rt.clone();
