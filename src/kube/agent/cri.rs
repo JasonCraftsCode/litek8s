@@ -270,7 +270,8 @@ impl CriPods {
             .await,
         )?;
         Ok(response
-            .and_then(|response| response.status)
+            .map(|response| response.status.context("CRI PodSandboxStatus returned no status"))
+            .transpose()?
             .filter(|status| self.owns(&status.labels)))
     }
 
@@ -287,16 +288,15 @@ impl CriPods {
             .await,
         )?;
         Ok(response
-            .and_then(|response| response.status)
+            .map(|response| response.status.context("CRI ContainerStatus returned no status"))
+            .transpose()?
             .filter(|status| self.owns(&status.labels)))
     }
 
     fn remember(&self, item: RuntimeContainer) {
-        self.inner
-            .known
-            .lock()
-            .unwrap()
-            .insert(item.id.clone(), item);
+        let mut known = self.inner.known.lock().unwrap();
+        let previous_running = known.get(&item.id).is_some_and(|old| old.running);
+        known.insert(item.id.clone(), note_cri_observation(previous_running, item));
     }
 
     fn volume_dir(&self, name: &str) -> Result<PathBuf> {
@@ -403,6 +403,7 @@ impl CriPods {
     fn mount(&self, mount: &MountSpec) -> Result<api::Mount> {
         let host_path = match &mount.source {
             MountSource::Bind(path)
+            | MountSource::ExistingBind(path)
             | MountSource::HostPath {
                 path,
                 subpath: None,
@@ -412,6 +413,10 @@ impl CriPods {
                     Path::new(path).is_absolute(),
                     "CRI mounts need an absolute host path"
                 );
+                if matches!(&mount.source, MountSource::ExistingBind(_)) {
+                    std::fs::metadata(path)
+                        .with_context(|| format!("device plugin bind source {path}"))?;
+                }
                 path.clone()
             }
             MountSource::HostPath {
@@ -827,6 +832,7 @@ impl PodRuntime for CriPods {
                         id: existing.id.clone(),
                         labels: existing.labels,
                         running: true,
+                        state_unknown: false,
                     });
                     return Ok(SandboxInfo {
                         id: existing.id,
@@ -926,6 +932,7 @@ impl PodRuntime for CriPods {
             id: id.clone(),
             labels,
             running: true,
+            state_unknown: false,
         });
         Ok(SandboxInfo { id, ip })
     }
@@ -997,34 +1004,44 @@ impl PodRuntime for CriPods {
         let mut selector = self.selector();
         selector.insert(LABEL_CONTAINER.into(), name.into());
         selector.insert(LABEL_ATTEMPT.into(), attempt.to_string());
-        let existing = self
-            .containers(api::ContainerFilter {
-                pod_sandbox_id: sandbox.into(),
-                label_selector: selector,
-                ..Default::default()
-            })
-            .await?;
+        let filter = api::ContainerFilter {
+            pod_sandbox_id: sandbox.into(),
+            label_selector: selector,
+            ..Default::default()
+        };
+        let mut existing = self.containers(filter.clone()).await?;
+        let matching = existing.iter().position(|container| {
+            container.labels.get(LABEL_HASH) == labels.get(LABEL_HASH)
+                && container.state() != api::ContainerState::ContainerExited
+        }).map(|index| existing.swap_remove(index));
+        let mut removed = HashSet::new();
         for container in existing {
-            if container.labels.get(LABEL_HASH) == labels.get(LABEL_HASH) {
-                match container.state() {
-                    api::ContainerState::ContainerRunning => {
-                        self.remember(RuntimeContainer {
-                            id: container.id.clone(),
-                            labels,
-                            running: true,
-                        });
-                        return Ok(container.id);
-                    }
-                    api::ContainerState::ContainerCreated => {
-                        self.start_container(&container.id, labels).await?;
-                        return Ok(container.id);
-                    }
-                    _ => {}
-                }
-            }
             self.remove(&container.id).await?;
+            removed.insert(container.id);
+        }
+        if !removed.is_empty() {
+            let current = self.containers(filter).await?;
+            ensure!(
+                !current.iter().any(|container| removed.contains(&container.id)),
+                "CRI still lists the replaced container attempt"
+            );
+        }
+        if let Some(container) = matching {
+            if container.state() == api::ContainerState::ContainerCreated {
+                self.start_container(&container.id, labels).await?;
+            } else {
+                let (running, state_unknown) = observed_container(container.state());
+                self.remember(RuntimeContainer { id: container.id.clone(), labels, running, state_unknown });
+            }
+            return Ok(container.id);
         }
         let security = self.container_security(spec, &sandbox_config).await?;
+        let mut devices = spec.block_devices.iter().map(block_device).collect::<Result<Vec<_>>>()?;
+        devices.extend(spec.devices.iter().map(|device| api::Device {
+            container_path: device.container_path.clone(),
+            host_path: device.host_path.clone(),
+            permissions: device.permissions.clone(),
+        }));
         let config = api::ContainerConfig {
             metadata: Some(api::ContainerMetadata {
                 name: name.into(),
@@ -1049,12 +1066,9 @@ impl PodRuntime for CriPods {
                 .iter()
                 .map(|mount| self.mount(mount))
                 .collect::<Result<_>>()?,
-            devices: spec
-                .block_devices
-                .iter()
-                .map(block_device)
-                .collect::<Result<_>>()?,
+            devices,
             labels: labels.clone(),
+            annotations: spec.annotations.clone(),
             log_path,
             stdin: spec.stdin,
             stdin_once: spec.stdin_once,
@@ -1100,12 +1114,13 @@ impl PodRuntime for CriPods {
                 ..Default::default()
             }));
         }
-        Ok(self
-            .container_status(id)
-            .await?
-            .map(|status| ContainerInfo {
-                running: status.state() == api::ContainerState::ContainerRunning,
-                exit_code: (status.state() == api::ContainerState::ContainerExited)
+        Ok(self.container_status(id).await?.map(|status| {
+            let state = status.state();
+            ContainerInfo {
+                running: state == api::ContainerState::ContainerRunning,
+                // CREATED is not a confirmed exit from an attempt we already started.
+                state_unknown: matches!(state, api::ContainerState::ContainerUnknown | api::ContainerState::ContainerCreated),
+                exit_code: (state == api::ContainerState::ContainerExited)
                     .then_some(i64::from(status.exit_code)),
                 oom_killed: status.reason == "OOMKilled",
                 started_at: timestamp(status.started_at),
@@ -1116,7 +1131,8 @@ impl PodRuntime for CriPods {
                     status.image_ref
                 },
                 error: (!status.message.is_empty()).then_some(status.message),
-            }))
+            }
+        }))
     }
 
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
@@ -1155,10 +1171,12 @@ impl PodRuntime for CriPods {
                     )
                     .await?;
                 if let Some(status) = status
-                    && let Some(path) = status.labels.get(LOG_PATH).map(PathBuf::from)
-                    && path.starts_with(self.inner.root.join("logs"))
-                    && path.is_file()
+                    && let Some(log) = status.labels.get(LOG_PATH)
+                    && Path::new(log).starts_with(self.inner.root.join("logs"))
+                    && Path::new(log).is_file()
+                    && self.last_log_owner(id, log).await
                 {
+                    let path = PathBuf::from(log);
                     if let Err(error) = crate::obs::logs::archive(
                         &self.inner.log_archive,
                         &status.labels,
@@ -1203,11 +1221,12 @@ impl PodRuntime for CriPods {
         let items: Vec<_> = containers
             .into_iter()
             .map(|c| {
-                let running = c.state() == api::ContainerState::ContainerRunning;
+                let (running, state_unknown) = observed_container(c.state());
                 RuntimeContainer {
                     id: c.id,
                     labels: c.labels,
                     running,
+                    state_unknown,
                 }
             })
             .chain(sandboxes.into_iter().map(|s| {
@@ -1216,16 +1235,18 @@ impl PodRuntime for CriPods {
                     id: s.id,
                     labels: s.labels,
                     running,
+                    state_unknown: false,
                 }
             }))
             .collect();
         let mut known = self.inner.known.lock().unwrap();
         for item in &items {
-            let mut stored = item.clone();
+            let previous_running = known.get(&item.id).is_some_and(|old| old.running);
             // An init container can exit before the first relist. Keep any
             // previous running observation until the exit task consumes it.
-            stored.running |= known.get(&item.id).is_some_and(|old| old.running);
-            known.insert(item.id.clone(), stored);
+            // Cold UNKNOWN is unresolved too: a later exited or absent list
+            // must still be able to deliver that exit.
+            known.insert(item.id.clone(), note_cri_observation(previous_running, item.clone()));
         }
         Ok(items)
     }
@@ -1370,12 +1391,11 @@ impl PodRuntime for CriPods {
                 tokio::select! {
                     _ = tick.tick() => {}
                     Some(id) = rx.recv() => {
-                        let mut known = rt.inner.known.lock().unwrap();
-                        if let Some(item) = known.get_mut(&id).filter(|item| item.running) {
-                            item.running = false;
-                            pending.push_back(id);
+                        // A CRI event prompts a relist. The current state or
+                        // confirmed absence decides whether to deliver the exit.
+                        if !rt.inner.known.lock().unwrap().get(&id).is_some_and(|item| item.running) {
+                            continue;
                         }
-                        continue;
                     }
                 }
                 let before = rt
@@ -1390,12 +1410,12 @@ impl PodRuntime for CriPods {
                 let mut known = rt.inner.known.lock().unwrap();
                 let observed = items
                     .iter()
-                    .map(|item| (item.id.as_str(), item.running))
+                    .map(|item| (item.id.as_str(), (item.running, item.state_unknown)))
                     .collect::<HashMap<_, _>>();
                 pending.extend(known.values_mut().filter_map(|item| {
                     if item.running
                         && before.contains(&item.id)
-                        && observed.get(item.id.as_str()) != Some(&true)
+                        && list_entry_proves_stop(observed.get(item.id.as_str()).copied())
                     {
                         item.running = false;
                         Some(item.id.clone())
@@ -1444,7 +1464,7 @@ impl CriPods {
         loop {
             let stream = tokio::select! {
                 _ = tx.closed() => return,
-                stream = self.inner.client.server_stream(PATH, Bytes::new(), Duration::from_secs(30)) => stream,
+                stream = self.inner.client.server_stream(PATH, Bytes::new(), Some(Duration::from_secs(30)), Some(Duration::from_secs(86_400))) => stream,
             };
             match stream {
                 Ok(mut stream) => loop {
@@ -1483,6 +1503,13 @@ impl CriPods {
         }
     }
 
+    async fn last_log_owner(&self, removed: &str, log: &str) -> bool {
+        let mut selector = self.selector();
+        selector.insert(LOG_PATH.into(), log.into());
+        let listed = self.containers(api::ContainerFilter { label_selector: selector, ..Default::default() }).await;
+        can_remove_log(listed, removed, log)
+    }
+
     async fn start_container(&self, id: &str, labels: HashMap<String, String>) -> Result<()> {
         let _: api::StartContainerResponse = self
             .runtime(
@@ -1497,6 +1524,7 @@ impl CriPods {
             id: id.into(),
             labels,
             running: true,
+            state_unknown: false,
         });
         Ok(())
     }
@@ -1645,6 +1673,50 @@ fn limits(spec: &ContainerSpec) -> api::LinuxContainerResources {
     }
 }
 
+/// A same-attempt CRI duplicate can use the same file, even during cold
+/// adoption. Archive and remove it only after a successful list proves
+/// there is no other owner.
+fn can_remove_log(listed: Result<Vec<api::Container>>, removed: &str, log: &str) -> bool {
+    listed.is_ok_and(|containers| {
+        !containers.iter().any(|container| {
+            container.id != removed && container.labels.get(LOG_PATH).is_some_and(|path| path == log)
+        })
+    })
+}
+
+/// `(running, state_unknown)` for a CRI container state. `CONTAINER_UNKNOWN`
+/// is not an exit: stop and removal can fail while a relist still returns it.
+fn observed_container(state: api::ContainerState) -> (bool, bool) {
+    match state {
+        api::ContainerState::ContainerRunning => (true, false),
+        api::ContainerState::ContainerUnknown => (false, true),
+        _ => (false, false),
+    }
+}
+
+/// A list observation proves a previously running container stopped.
+/// `None` means the container was absent from that successful list.
+/// Unknown does not prove a stop, so the same exclusive device stays put.
+fn list_entry_proves_stop(observed: Option<(bool, bool)>) -> bool {
+    match observed {
+        Some((running, state_unknown)) => !running && !state_unknown,
+        None => true,
+    }
+}
+
+/// Remember a CRI observation for the exit watcher.
+///
+/// `running` on the stored entry means the exit has not been delivered yet.
+/// A cold `CONTAINER_UNKNOWN` adoption has to set it too: the watcher only
+/// looks at that bit, and a later exited or absent list is the progress
+/// from unknown to a proven stop.
+fn note_cri_observation(previous_running: bool, mut stored: RuntimeContainer) -> RuntimeContainer {
+    if previous_running || stored.state_unknown {
+        stored.running = true;
+    }
+    stored
+}
+
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1788,6 +1860,7 @@ mod tests {
             id: "container".into(),
             labels: HashMap::from([(LABEL_ROLE.into(), "container".into())]),
             running: true,
+            state_unknown: false,
         });
 
         let runtime = Arc::new(super::runtime::NodeRuntime::Cri(cri.clone()));
@@ -1901,5 +1974,77 @@ mod tests {
             assert_eq!(attempts.lock().unwrap()[command], 1);
         }
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod observed_state_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_container_state_is_not_a_confirmed_stop() {
+        assert_eq!(
+            observed_container(api::ContainerState::ContainerRunning),
+            (true, false)
+        );
+        assert_eq!(
+            observed_container(api::ContainerState::ContainerUnknown),
+            (false, true)
+        );
+        assert_eq!(
+            observed_container(api::ContainerState::ContainerExited),
+            (false, false)
+        );
+        assert_eq!(
+            observed_container(api::ContainerState::ContainerCreated),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn unknown_list_observation_does_not_prove_stop() {
+        assert!(!list_entry_proves_stop(Some((false, true))));
+        assert!(!list_entry_proves_stop(Some((true, false))));
+        assert!(list_entry_proves_stop(Some((false, false))));
+        assert!(list_entry_proves_stop(None));
+    }
+
+    #[test]
+    fn device_plugin_cri_keeps_a_shared_attempt_log_in_either_listing_order() {
+        let log = "/node/logs/uid/app/4.log";
+        let container = |id: &str, path: &str| api::Container {
+            id: id.into(), labels: HashMap::from([(LOG_PATH.into(), path.into())]), ..Default::default()
+        };
+        let duplicate = container("removed", log);
+        let surviving = container("adopted", log);
+        assert!(!can_remove_log(Ok(vec![duplicate.clone(), surviving.clone()]), "removed", log));
+        assert!(!can_remove_log(Ok(vec![surviving, duplicate.clone()]), "removed", log));
+        assert!(!can_remove_log(Err(anyhow::anyhow!("runtime listing unavailable")), "removed", log));
+        assert!(can_remove_log(Ok(vec![duplicate, container("other-attempt", "/node/logs/uid/app/5.log")]), "removed", log));
+        assert!(can_remove_log(Ok(vec![]), "removed", log));
+    }
+
+    #[test]
+    fn cold_unknown_observation_reaches_an_exit_or_absence() {
+        let unknown = RuntimeContainer {
+            id: "adopted".into(),
+            labels: HashMap::new(),
+            running: false,
+            state_unknown: true,
+        };
+        let stored = note_cri_observation(false, unknown.clone());
+        assert!(stored.running);
+        assert!(stored.state_unknown);
+        assert!(!list_entry_proves_stop(Some((false, true))));
+
+        let exited = RuntimeContainer { running: false, state_unknown: false, ..unknown.clone() };
+        let after_exit = note_cri_observation(stored.running, exited);
+        assert!(after_exit.running, "the unresolved bit survives until the exit is consumed");
+        assert!(list_entry_proves_stop(Some((false, false))));
+        assert!(list_entry_proves_stop(None), "absence after cold unknown is progress");
+
+        let still_unknown = note_cri_observation(stored.running, unknown);
+        assert!(still_unknown.running);
+        assert!(!list_entry_proves_stop(Some((false, true))));
     }
 }

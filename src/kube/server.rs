@@ -750,7 +750,12 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             external_ip: config.node_external_ip.map(|ip| ip.to_string()),
             loadbalancer_ports: config.loadbalancer_ports,
         };
-        accept_local_node(super::agent::node_agent_with_integrations(config.runtime, Some(node_name), node_dir, network, None, config.node_integrations).await)?
+        let device_plugins = config.node_integrations.enable_device_plugins;
+        let started = super::agent::node_agent_with_integrations(config.runtime, Some(node_name), node_dir, network, None, config.node_integrations).await;
+        match started {
+            Err(error) if device_plugins => return Err(error).context("start local node with device plugins"),
+            started => accept_local_node(started)?,
+        }
     } else {
         None
     };

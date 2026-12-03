@@ -23,6 +23,7 @@ pub mod cdi;
 mod cni;
 mod cri;
 mod csi;
+mod device_plugin;
 pub mod hub;
 mod kube_router;
 mod kubelet;
@@ -196,6 +197,15 @@ pub struct NodeIntegrationOptions {
     /// Enable CSI node driver registration and mounts on this node.
     #[arg(long)]
     pub enable_csi: bool,
+    /// Enable Kubernetes v1beta1 device plugin registration on this node.
+    #[arg(long)]
+    pub enable_device_plugins: bool,
+    /// Override /var/lib/kubelet/device-plugins for a dedicated node.
+    #[arg(long, requires = "enable_device_plugins")]
+    pub device_plugin_dir: Option<PathBuf>,
+    /// Let a device plugin advertise this resource even if a bundled CDI spec has that kind.
+    #[arg(long = "device-plugin-resource", requires = "enable_device_plugins")]
+    pub device_plugin_resources: Vec<String>,
 }
 
 impl NodeIntegrationOptions {
@@ -231,7 +241,7 @@ impl NodeIntegrationOptions {
             anyhow::ensure!(runtime == RuntimeChoice::Cri && address.ip().is_loopback() && address.port() != 0, "--cri-stream-address requires --runtime=cri and a fixed loopback address");
         }
         anyhow::ensure!(self.pod_network == PodNetworkMode::Cni || (self.cni_config.is_none() && self.cni_bin_dir.is_none()), "CNI plugin paths require --pod-network=cni");
-        if self.pod_network != PodNetworkMode::Builtin || self.enable_csi {
+        if self.pod_network != PodNetworkMode::Builtin || self.enable_csi || self.enable_device_plugins {
             anyhow::ensure!(cfg!(target_os = "linux"), "external node integrations require Linux");
         }
         if self.enable_csi {
@@ -239,6 +249,15 @@ impl NodeIntegrationOptions {
         }
         if !self.service_dataplane.is_builtin() {
             anyhow::ensure!(cfg!(target_os = "linux") && runtime != RuntimeChoice::Docker, "external Service forwarding requires Linux with crun or CRI");
+        }
+        if self.enable_device_plugins {
+            anyhow::ensure!(runtime != RuntimeChoice::Docker, "device plugins require the crun or CRI runtime");
+            anyhow::ensure!(self.device_plugin_dir.as_ref().is_none_or(|path| path.is_absolute()), "--device-plugin-dir must be an absolute path");
+            for resource in &self.device_plugin_resources {
+                anyhow::ensure!(device_plugin::valid_resource(resource), "invalid --device-plugin-resource {resource:?}");
+            }
+        } else {
+            anyhow::ensure!(self.device_plugin_dir.is_none() && self.device_plugin_resources.is_empty(), "device plugin options require --enable-device-plugins");
         }
         Ok(())
     }
@@ -257,7 +276,7 @@ impl NodeIntegrationOptions {
     /// Check host prerequisites before installing or starting a selected node.
     pub fn check_node_host(&self, runtime: RuntimeChoice) -> Result<()> {
         use std::os::unix::fs::FileTypeExt;
-        if self.enable_csi || self.pod_network != PodNetworkMode::Builtin {
+        if self.enable_csi || self.enable_device_plugins || self.pod_network != PodNetworkMode::Builtin {
             anyhow::ensure!(cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0, "external node integrations require privileged Linux");
             anyhow::ensure!(std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").is_file(), "external node integrations require cgroup v2");
         }
@@ -361,6 +380,7 @@ pub struct Agent<R: PodRuntime> {
     rt: Arc<R>,
     config: AgentConfig,
     csi: Option<csi::NodeVolumes>,
+    device_plugins: Option<device_plugin::Registration>,
     link: watch::Sender<Option<Arc<Link>>>,
     api: Mutex<Option<ApiEndpoint>>,
     workers: Mutex<HashMap<String, mpsc::UnboundedSender<pod::PodMsg>>>,
@@ -554,10 +574,15 @@ async fn csi_expansion_resync_wakes_existing_workers() {
 
 impl<R: PodRuntime> Agent<R> {
     pub fn new(rt: R, config: AgentConfig) -> Arc<Self> {
-        Self::with_overlay(rt, config, None)
+        Self::with_overlay(rt, config, None, None)
     }
 
-    pub fn with_overlay(rt: R, mut config: AgentConfig, overlay: Option<overlay::Overlay>) -> Arc<Self> {
+    fn with_overlay(
+        rt: R,
+        mut config: AgentConfig,
+        overlay: Option<overlay::Overlay>,
+        device_plugins: Option<device_plugin::Registration>,
+    ) -> Arc<Self> {
         let (link, _) = watch::channel(None);
         let profile = config.node.pointer("/metadata/annotations").and_then(|v| v.get(ANNOTATION_NETWORK_PROFILE)).and_then(Value::as_str);
         let builtin_policy = profile.is_none_or(|profile| profile == DEFAULT_NETWORK_PROFILE);
@@ -573,6 +598,7 @@ impl<R: PodRuntime> Agent<R> {
         let agent = Arc::new(Self {
             rt: Arc::new(rt),
             csi: config.enable_csi.then(|| csi::NodeVolumes::new(&config.root_dir)),
+            device_plugins,
             config,
             link,
             api: Mutex::new(None),
@@ -861,7 +887,7 @@ impl<R: PodRuntime> Agent<R> {
         let known: HashSet<String> = self.workers.lock().unwrap().keys().cloned().collect();
         let node = self.config.node_name.clone();
         let mut live = known.clone();
-        for c in containers {
+        for c in &containers {
             // Another agent's container on a shared runtime is not ours.
             if c.labels.get(runtime::LABEL_NODE).is_some_and(|n| *n != node) {
                 continue;
@@ -871,8 +897,27 @@ impl<R: PodRuntime> Agent<R> {
                 live.insert(uid);
             }
         }
+        // A remove that returned success can still leave a workload whose
+        // state the runtime cannot confirm. Keep its devices until a relist
+        // shows it stopped.
+        let Ok(remaining) = self.rt.list().await else { return };
+        for c in remaining {
+            if c.labels.get(runtime::LABEL_NODE).is_some_and(|n| *n != node) {
+                continue;
+            }
+            if c.running || c.state_unknown {
+                let uid = c.labels.get(runtime::LABEL_POD_UID).cloned().unwrap_or_default();
+                if !known.contains(&uid) {
+                    live.insert(uid);
+                }
+            }
+        }
         if let Some(csi) = &self.csi {
             csi.orphans(&live, |uid| self.workers.lock().unwrap().contains_key(uid)).await;
+        }
+        if let Some(plugins) = &self.device_plugins {
+            let workers = self.workers.lock().unwrap();
+            plugins.manager.prune(|uid| live.contains(uid) || workers.contains_key(uid));
         }
         {
             let workers = self.workers.lock().unwrap();
@@ -941,6 +986,9 @@ impl<R: PodRuntime> Agent<R> {
         if self.csi.is_some() {
             features.push(csi::FEATURE.into());
         }
+        if self.device_plugins.is_some() {
+            features.push(device_plugin::FEATURE.into());
+        }
         if self.netpol.is_some() {
             features.push(netpol::FEATURE.into());
             features.push(netpol::GUARD_FEATURE.into());
@@ -1005,6 +1053,7 @@ impl<R: PodRuntime> Agent<R> {
             })
         };
 
+        let mut device_reports = tokio::task::JoinSet::new();
         let result = async {
             loop {
                 let frame = match tokio::time::timeout(SERVER_SILENCE, read_frame(&mut reader)).await {
@@ -1021,6 +1070,13 @@ impl<R: PodRuntime> Agent<R> {
                             Message::SyncDone => synced.store(true, Ordering::Release),
                             Message::ServiceSnapshot { more: true, .. } => synced.store(false, Ordering::Release),
                             _ => {}
+                        }
+                        if let Message::Welcome { device_plugin_reports: true, .. } = &msg
+                            && let Some(plugins) = &self.device_plugins
+                            && device_reports.is_empty()
+                        {
+                            let resources = plugins.manager.subscribe();
+                            device_reports.spawn(report_device_resources(tx.clone(), resources));
                         }
                         self.handle(&link, msg).await;
                     }
@@ -1301,6 +1357,7 @@ fn external_welcome(service_snapshot: bool) -> Message {
         pod_events: false,
         csi_enabled: false,
         service_snapshot,
+        device_plugin_reports: false,
     }
 }
 
@@ -1408,6 +1465,18 @@ async fn reconnect_with_service_updates(snapshots: bool) {
     assert!(env.iter().any(|v| v == "WEB_SERVICE_HOST=10.43.2.2"), "{env:?}");
     assert!(env.iter().any(|v| v == "DB_SERVICE_HOST=10.43.2.3"), "{env:?}");
     assert!(!env.iter().any(|v| v.contains("10.43.1.") || v.contains("10.43.9.9")), "{env:?}");
+}
+
+async fn report_device_resources(tx: mpsc::Sender<Frame>, mut resources: watch::Receiver<device_plugin::Resources>) {
+    loop {
+        let report = resources.borrow_and_update().clone();
+        if tx.send(Frame::Control(Message::DevicePluginResources { resources: report })).await.is_err() {
+            return;
+        }
+        if resources.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 async fn finish(link: &Link, stream: u32, exit_code: Option<i64>, error: Option<String>) {
@@ -1809,6 +1878,10 @@ pub async fn node_agent_with_integrations(
     if !options.service_dataplane.is_builtin() {
         anyhow::ensure!(use_crun || choice == RuntimeChoice::Cri, "external Service forwarding requires the crun or CRI runtime");
     }
+    anyhow::ensure!(!options.enable_device_plugins || use_crun || choice == RuntimeChoice::Cri, "device plugins require the crun or CRI runtime");
+    if !options.enable_device_plugins {
+        device_plugin::verify_disabled(&root_dir)?;
+    }
     if !options.enable_csi && root_dir.join("csi-mounts.json").exists() {
         csi::NodeVolumes::verify_disabled(&root_dir)?;
     }
@@ -1867,9 +1940,10 @@ pub async fn node_agent_with_integrations(
         node["metadata"]["annotations"][ANNOTATION_NETWORK_PROFILE] = json!(profile);
     }
     // CDI devices need crun, which applies their edits to the OCI spec.
-    let devices = if use_crun {
+    let devices = Arc::new(if use_crun {
         let dirs = cdi::spec_dirs();
-        let devices = cdi::Devices::new(&cdi::Registry::load(&dirs), root_dir.join("cdi-allocations.json"));
+        let mut devices = cdi::Devices::new(&cdi::Registry::load(&dirs), root_dir.join("cdi-allocations.json"));
+        devices.exclude(&options.device_plugin_resources)?;
         for (kind, n) in devices.capacity() {
             eprintln!("node-agent: {n} {kind} device(s) from CDI specs");
             node["status"]["capacity"][&kind] = json!(n.to_string());
@@ -1878,7 +1952,7 @@ pub async fn node_agent_with_integrations(
         devices
     } else {
         cdi::Devices::none()
-    };
+    });
     if let Some(o) = &overlay {
         node["metadata"]["annotations"][overlay::ANNOTATION_PUBLIC_KEY] = json!(o.public_key());
         let host = network.external_ip.as_deref().unwrap_or(&node_ip);
@@ -1905,7 +1979,13 @@ pub async fn node_agent_with_integrations(
         std::fs::write(profile_path, runtime_profile).context("save node runtime and network profile")?;
     }
     eprintln!("node-agent: running pods with {}", node.pointer("/status/nodeInfo/containerRuntimeVersion").and_then(Value::as_str).unwrap_or("?"));
-    let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices: Arc::new(devices), enable_csi: options.enable_csi, service_dataplane: options.service_dataplane }, overlay);
+    let device_plugins = if options.enable_device_plugins {
+        let dir = options.device_plugin_dir.unwrap_or_else(|| PathBuf::from(device_plugin::SOCKET_DIR));
+        Some(device_plugin::Registration::start(dir, &root_dir, devices.clone()).await?)
+    } else {
+        None
+    };
+    let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices: devices, enable_csi: options.enable_csi, service_dataplane: options.service_dataplane }, overlay, device_plugins);
     if let Some(proxy) = &agent.proxy {
         proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);
     }

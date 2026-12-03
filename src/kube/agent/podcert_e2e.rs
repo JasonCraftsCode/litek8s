@@ -20,11 +20,25 @@ use crate::kube::{ApiState, certificates, x509};
 /// Containers "run" forever; their specs are kept for the test to look at.
 #[derive(Default)]
 pub(super) struct FakeRuntime {
-    containers: Mutex<HashMap<String, ContainerSpec>>,
+    pub(super) containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
     pub(super) stops: Mutex<Vec<(String, Duration)>>,
     pub(super) started: Mutex<Vec<(String, Vec<String>)>>,
     exits: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
+    pub(super) removal_blocked: std::sync::atomic::AtomicBool,
+    pub(super) removal_is_unconfirmed: std::sync::atomic::AtomicBool,
+    pub(super) stop_attempts: std::sync::atomic::AtomicUsize,
+    pub(super) remove_attempts: std::sync::atomic::AtomicUsize,
+    /// `stop` fails while the workload is still alive. Removal must still run.
+    pub(super) stop_fails: std::sync::atomic::AtomicBool,
+    /// List reports the container, but not whether it is still running.
+    pub(super) state_unknown: std::sync::atomic::AtomicBool,
+    /// `inspect` fails instead of reporting absence or an exit.
+    pub(super) inspect_fails: std::sync::atomic::AtomicBool,
+    /// `inspect` reports a proven non-zero exit.
+    pub(super) force_exited: std::sync::atomic::AtomicBool,
+    /// Test hook for the runtime exit stream. Filled when `exits` is taken.
+    pub(super) exit_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
 }
 
 impl FakeRuntime {
@@ -69,19 +83,49 @@ impl PodRuntime for FakeRuntime {
         Ok(id)
     }
     async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
+        if self.inspect_fails.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("container status unavailable");
+        }
         let known = self.containers.lock().unwrap().contains_key(id);
-        Ok(known.then(|| ContainerInfo { running: true, started_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() }))
+        if !known {
+            return Ok(None);
+        }
+        if self.force_exited.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Ok(Some(ContainerInfo {
+                running: false,
+                exit_code: Some(1),
+                finished_at: Some("2026-01-01T00:00:01Z".into()),
+                ..Default::default()
+            }));
+        }
+        if self.state_unknown.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(Some(ContainerInfo { running: false, state_unknown: true, ..Default::default() }));
+        }
+        Ok(Some(ContainerInfo { running: true, started_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() }))
     }
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
         self.stops.lock().unwrap().push((id.to_string(), grace));
+        self.stop_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.stop_fails.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("container still has live processes");
+        }
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
-        self.containers.lock().unwrap().remove(id);
+        self.remove_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        anyhow::ensure!(!self.removal_blocked.load(std::sync::atomic::Ordering::Relaxed), "runtime teardown failed");
+        anyhow::ensure!(!self.state_unknown.load(std::sync::atomic::Ordering::Relaxed), "container state is unknown");
+        if !self.removal_is_unconfirmed.load(std::sync::atomic::Ordering::Relaxed) {
+            self.containers.lock().unwrap().remove(id);
+        }
         Ok(())
     }
     async fn list(&self) -> Result<Vec<RuntimeContainer>> {
-        Ok(Vec::new())
+        let unknown = self.state_unknown.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(self.containers.lock().unwrap().iter().map(|(id, spec)| {
+            let state_unknown = unknown && spec.labels.get(LABEL_ROLE).is_none_or(|role| role != "sandbox");
+            RuntimeContainer { id: id.clone(), running: !state_unknown, state_unknown, labels: spec.labels.clone() }
+        }).collect())
     }
     async fn exec(&self, _: &str, _: Vec<String>, _: bool, _: bool) -> Result<ExecSession> {
         bail!("no exec in the fake runtime")
@@ -107,7 +151,11 @@ impl PodRuntime for FakeRuntime {
     fn exits(&self) -> BoxStream<'static, String> {
         match self.exits.lock().unwrap().take() {
             Some(rx) => futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|id| (id, rx)) }).boxed(),
-            None => futures_util::stream::pending().boxed(),
+            None => {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                *self.exit_tx.lock().unwrap() = Some(tx);
+                futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|id| (id, rx)) }).boxed()
+            }
         }
     }
 }
