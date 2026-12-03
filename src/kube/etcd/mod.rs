@@ -1282,9 +1282,9 @@ mod tests {
         let mut create = Mutation::new(MutationKind::Create, event, Some(view), None).unwrap();
         create.term = Some(term as u64);
         assert_eq!(backend.write(create.clone()).await.unwrap_err(), StoreError::Fenced);
-        let task = multi::in_term(term, async {
+        let task = multi::in_term_sync(term, || {
             super::super::ha::spawn_as_leader(async move { backend.write(create).await })
-        }).await;
+        });
         assert_eq!(task.await?.unwrap()["metadata"]["resourceVersion"], "112");
         assert!(expected.lock().unwrap().is_empty());
         fixture.abort();
