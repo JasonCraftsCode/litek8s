@@ -1451,7 +1451,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn http_crd_scale_cannot_submit_after_the_leader_regains_its_role() -> Result<()> {
+    async fn scale_and_rescale_event_cannot_submit_after_the_leader_regains_its_role() -> Result<()> {
         use hyper_util::rt::TokioIo;
         use openraft::{Vote, raft::AppendEntriesRequest};
 
@@ -1497,9 +1497,22 @@ mod tests {
         let membership = cluster.membership_lock.lock().await;
         let seq = cluster.seq.load(Ordering::Relaxed);
         let pending = tokio::spawn(patch(2));
+        let epoch = api.leader_epoch();
+        let event = tokio::spawn({
+            let api = api.clone();
+            async move {
+                api.create_named_object_as_leader("", "events", "default", json!({
+                    "metadata": {"name": "completed-scale"},
+                    "involvedObject": {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "name": "example", "namespace": "default"},
+                    "reason": "SuccessfulRescale", "message": "New size: 2", "type": "Normal",
+                    "source": {"component": "horizontal-pod-autoscaler"},
+                }), epoch).await
+            }
+        });
         tokio::time::timeout(READ_TIMEOUT, async {
-            while cluster.seq.load(Ordering::Relaxed) == seq {
+            while cluster.seq.load(Ordering::Relaxed) < seq + 2 {
                 assert!(!pending.is_finished(), "the HTTP request never reached Raft");
+                assert!(!event.is_finished(), "the Event create bypassed the Raft term gate");
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }).await?;
@@ -1520,6 +1533,8 @@ mod tests {
 
         let (status, body) = tokio::time::timeout(READ_TIMEOUT, pending).await???;
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+        assert_eq!(tokio::time::timeout(READ_TIMEOUT, event).await??.unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
+        assert!(api.get_object("", "events", "default", "completed-scale").is_none());
         assert_eq!(cluster.raft.metrics().borrow().last_log_index, elected.last_log_index);
         let key = crate::kube::store::ObjectKey::new("scale.example.test", "widgets", "default", "one");
         assert_eq!(api.store().get(&key).unwrap()["spec"]["replicas"], 1);

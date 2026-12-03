@@ -580,7 +580,11 @@ impl Store {
     }
 
     pub fn create(&self, key: ObjectKey, object: Value) -> Result<Value, StoreError> {
-        self.mutate(MutationKind::Create, key, Some(object), None, CommitFence::default())
+        self.create_fenced(key, object, CommitFence::default())
+    }
+
+    pub(crate) fn create_fenced(&self, key: ObjectKey, object: Value, fence: CommitFence) -> Result<Value, StoreError> {
+        self.mutate(MutationKind::Create, key, Some(object), None, fence)
     }
 
     /// Replace an object. `expected_rv` is the caller's resourceVersion

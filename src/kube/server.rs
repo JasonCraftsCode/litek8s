@@ -4961,7 +4961,7 @@ impl ApiState {
         self.prepare_create(&rt, ns, &mut obj, true)?;
         let name = name_of(&obj);
         let obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
-        self.persist_internal_create(&rt, ns, obj, generated)
+        self.persist_internal_create(&rt, ns, obj, generated, None)
     }
 
     /// Create a named controller object with cancellable webhook admission.
@@ -4988,11 +4988,11 @@ impl ApiState {
         if !self.leads() || self.leader_epoch() != epoch {
             return Err(ApiError::from_store(StoreError::Conflict, &rt, &name));
         }
-        self.persist_internal_create(&rt, Some(namespace), obj, false)
+        self.persist_internal_create(&rt, Some(namespace), obj, false, epoch)
     }
 
     fn persist_internal_create(
-        &self, rt: &ResourceType, ns: Option<&str>, mut obj: Value, generated: bool,
+        &self, rt: &ResourceType, ns: Option<&str>, mut obj: Value, generated: bool, term: Option<u64>,
     ) -> Result<Value, ApiError> {
         if is_pods(rt) {
             for field in ["initContainers", "containers"] {
@@ -5004,7 +5004,8 @@ impl ApiState {
         self.track_fields_as(rt, None, &mut obj, None, CONTROLLER_MANAGER, None);
         for _ in 0..5 {
             let name = name_of(&obj);
-            match self.store.create(key_for(rt, ns, &name), obj.clone()) {
+            let fence = super::store::CommitFence { term, ..Default::default() };
+            match self.store.create_fenced(key_for(rt, ns, &name), obj.clone(), fence) {
                 Ok(stored) => {
                     self.after_write(rt, &stored);
                     return Ok(stored);
