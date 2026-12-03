@@ -143,6 +143,15 @@ fn parse_label_term(term: &str) -> Result<LabelRequirement> {
         else {
             bail!("invalid set-based label selector term {term:?}");
         };
+        // Kubernetes consumes adjacent commas in pairs. A trailing comma
+        // must still be available to terminate the set before its ')'.
+        let trailing_commas = values.chars().rev()
+            .take_while(|&c| c == ',' || label_whitespace(c))
+            .filter(|&c| c == ',')
+            .count();
+        if trailing_commas > 0 && trailing_commas.is_multiple_of(2) {
+            bail!("invalid set-based label selector term {term:?}");
+        }
         let values = values.split(',').map(|value| value.trim_matches(label_whitespace).to_owned()).collect();
         return Ok(if op == "in" {
             LabelRequirement::In(key.to_owned(), values)
@@ -333,7 +342,13 @@ mod tests {
         assert!(!m("app in()"));
         let with_empty = obj(json!({"app": "", "count": "3"}));
         assert!(LabelSelector::parse("app in(),count>2,count<4").unwrap().matches(&with_empty));
-        for invalid in ["=web", "bad key=web", "app=bad/value", "app in (x,bad/value)", "app,", "\u{a0}", "app>\u{a0}1", "app>word"] {
+        assert!(m("app in(web,)"));
+        assert!(m("app in(web,,api)"));
+        assert!(LabelSelector::parse("app in(,,,)").unwrap().matches(&with_empty));
+        for invalid in [
+            "=web", "bad key=web", "app=bad/value", "app in (x,bad/value)", "app,",
+            "\u{a0}", "app>\u{a0}1", "app>word", "app in(web,,)", "app in(, ,)",
+        ] {
             assert!(LabelSelector::parse(invalid).is_err(), "{invalid}");
         }
     }

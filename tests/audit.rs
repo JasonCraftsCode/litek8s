@@ -526,6 +526,7 @@ rules:
         ("invalid-field-selector", "fieldSelector=metadata.name%3Dnamed-cm%2Cinvalid"),
         ("invalid-label-selector", "fieldSelector=metadata.name%3Dnamed-cm&labelSelector=%3Dx"),
         ("nonbreaking-space-label-selector", "fieldSelector=metadata.name%3Dnamed-cm&labelSelector=%C2%A0"),
+        ("invalid-trailing-set-comma", "fieldSelector=metadata.name%3Dnamed-cm&labelSelector=app%20in%28web%2C%2C%29"),
     ] {
         let (status, _) = call(&addr, "GET", &format!("{CONFIGMAPS}?{query}"), ADMIN, id, "").await?;
         assert_eq!(status, 400, "{id}");
