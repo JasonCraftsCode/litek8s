@@ -24,10 +24,8 @@ shift
 source "$here/spec12-vm-state.sh"
 if spec12_owns "$BENCH_WORK" bundled; then
     api_ip=192.168.77.81
-    tls_name=127.0.0.1
 elif spec12_owns "$BENCH_WORK" reference-v1.37.3 || spec12_owns "$BENCH_WORK" reference; then
     api_ip=192.168.77.11
-    tls_name=$api_ip
 else
     echo "A bundled or reference Spec 12 fixture must own BENCH_WORK" >&2
     exit 1
@@ -58,16 +56,19 @@ trap 'exit 143' TERM
 
 kubectl --kubeconfig "$fixture_config" config view --flatten --minify --raw >"$scratch/kubeconfig"
 cluster=$(kubectl --kubeconfig "$scratch/kubeconfig" config view -o jsonpath='{.clusters[0].name}')
-configured_name=$(kubectl --kubeconfig "$scratch/kubeconfig" config view -o jsonpath='{.clusters[0].cluster.tls-server-name}')
+# The e2e framework can override the server URL and clear tls-server-name.
+# Address the API by a DNS name on both fixture certificates.
+api_name=kubernetes.default.svc
 kubectl --kubeconfig "$scratch/kubeconfig" config set-cluster "$cluster" \
-    --server="https://$api_ip:6443" --tls-server-name="${configured_name:-$tls_name}" >/dev/null
+    --server="https://$api_name:6443" --tls-server-name="$api_name" >/dev/null
 printf '%s\0' "$@" --out "$guest/report" >"$scratch/arguments"
-tar -C "$root" -czf "$scratch/runner.tar.gz" compat/conformance.sh compat/conformance_runner.py \
+tar --no-xattrs -C "$root" -czf "$scratch/runner.tar.gz" compat/conformance.sh compat/conformance_runner.py \
     compat/conformance_summary.py compat/conformance-data
 
 driver_started=1
 "$vm" up "$driver" "$driver_ssh" 3072 2 192.168.77.99 >"$output/driver.log" 2>&1
 "$vm" ssh "$driver" "umask 077 && mkdir '$guest'"
+printf '%s %s\n' "$api_ip" "$api_name" | "$vm" ssh "$driver" 'sudo tee -a /etc/hosts >/dev/null'
 for file in runner.tar.gz kubeconfig arguments; do
     "$vm" scp "$driver" "$scratch/$file" "$guest/$file"
 done
