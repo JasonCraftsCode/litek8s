@@ -24,8 +24,10 @@ shift
 source "$here/spec12-vm-state.sh"
 if spec12_owns "$BENCH_WORK" bundled; then
     api_ip=192.168.77.81
+    tls_name=127.0.0.1
 elif spec12_owns "$BENCH_WORK" reference-v1.37.3 || spec12_owns "$BENCH_WORK" reference; then
     api_ip=192.168.77.11
+    tls_name=$api_ip
 else
     echo "A bundled or reference Spec 12 fixture must own BENCH_WORK" >&2
     exit 1
@@ -56,7 +58,9 @@ trap 'exit 143' TERM
 
 kubectl --kubeconfig "$fixture_config" config view --flatten --minify --raw >"$scratch/kubeconfig"
 cluster=$(kubectl --kubeconfig "$scratch/kubeconfig" config view -o jsonpath='{.clusters[0].name}')
-kubectl --kubeconfig "$scratch/kubeconfig" config set-cluster "$cluster" --server="https://$api_ip:6443" >/dev/null
+configured_name=$(kubectl --kubeconfig "$scratch/kubeconfig" config view -o jsonpath='{.clusters[0].cluster.tls-server-name}')
+kubectl --kubeconfig "$scratch/kubeconfig" config set-cluster "$cluster" \
+    --server="https://$api_ip:6443" --tls-server-name="${configured_name:-$tls_name}" >/dev/null
 printf '%s\0' "$@" --out "$guest/report" >"$scratch/arguments"
 tar -C "$root" -czf "$scratch/runner.tar.gz" compat/conformance.sh compat/conformance_runner.py \
     compat/conformance_summary.py compat/conformance-data
