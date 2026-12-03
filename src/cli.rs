@@ -316,6 +316,8 @@ struct Cli {
 struct AuthnArgs {
     #[arg(long, help = "Opt into Kubernetes v1.33 bearer authentication and TokenReview/TokenRequest validation")]
     kubernetes_authentication: bool,
+    #[arg(long, value_name = "FILE", conflicts_with = "oidc_issuer_url", help = "Kubernetes AuthenticationConfiguration for JWT issuers and anonymous paths")]
+    authentication_config: Option<PathBuf>,
     #[arg(long, value_name = "FILE", help = "Bearer tokens from a CSV file: token,user,uid,\"group1,group2\" per line; read at start")]
     token_auth_file: Option<PathBuf>,
     #[arg(long, value_name = "URL", requires = "oidc_client_id", help = "Accept ID tokens of this OpenID Connect issuer (https; its discovery document and keys are fetched from it)")]
@@ -369,6 +371,7 @@ impl AuthnArgs {
             kubernetes_authentication: self.kubernetes_authentication,
             token_file: self.token_auth_file,
             oidc,
+            authentication_config: self.authentication_config,
             webhook,
         })
     }
@@ -425,8 +428,12 @@ enum Command {
         after_help = APISERVER_AFTER_HELP
     )]
     Apiserver {
-        #[arg(long, default_value = "127.0.0.1:6443", help = "Address to listen on (HTTPS, and plain HTTP on the same port)")]
+        #[arg(long, default_value = "127.0.0.1:6443", help = "HTTPS address to listen on")]
         listen: std::net::SocketAddr,
+        #[arg(long, help = "Also accept plaintext HTTP on the selected API listener")]
+        allow_http: bool,
+        #[arg(long, help = "Enforce Pod Security Baseline in ordinary namespaces without an enforce label")]
+        pod_security_baseline: bool,
         #[arg(long, help = "Directory for the object log; omit to keep objects in memory only")]
         data_dir: Option<PathBuf>,
         #[arg(
@@ -491,6 +498,8 @@ enum Command {
         disable_loadbalancer_ports: bool,
         #[arg(long, help = "Also serve the Docker Engine API on this Unix socket (crun runtime; published ports bind on 127.0.0.1)")]
         docker_socket: Option<PathBuf>,
+        #[arg(long, requires = "docker_socket", help = "Allow this Unix group to administer the Docker engine socket")]
+        docker_socket_group: Option<String>,
         #[arg(long, value_name = "FILE", help = "Registry mirrors, credentials and TLS for image pulls (k3s registries.yaml format; default /etc/litek8s/registries.yaml when it exists); read at start")]
         registry_config: Option<PathBuf>,
         #[arg(long, requires = "data_dir", help = "Start a highly available control plane with this server as its first member (a single server's objects move into it)")]
@@ -685,10 +694,14 @@ enum Command {
         listen: std::net::SocketAddr,
         #[arg(long = "server", required = true, value_name = "URL", help = "An API server (repeat for more; the others are learned from it)")]
         servers: Vec<String>,
-        #[arg(long, help = "Check /readyz over HTTPS without verifying the certificate (a kube-apiserver with anonymous /readyz)")]
+        #[arg(long, hide = true)]
         https_check: bool,
-        #[arg(long, conflicts_with = "https_check", help = "Consider a server ready when it accepts TCP connections (for servers whose /readyz needs credentials)")]
+        #[arg(long, conflicts_with_all = ["https_check", "ca_file"], help = "Explicitly poll /readyz over plaintext HTTP")]
+        http_check: bool,
+        #[arg(long, conflicts_with_all = ["https_check", "http_check", "ca_file"], help = "Consider a server ready when it accepts TCP connections")]
         tcp_check: bool,
+        #[arg(long, value_name = "PEM", help = "Trust this litek8s cluster CA for HTTPS readiness checks")]
+        ca_file: Option<PathBuf>,
     },
     #[command(hide = true, about = "Linearizability check of an HA control plane: a CRUD register workload, recorded and checked")]
     HaCheck {
@@ -831,8 +844,23 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
 enum ServerCommand {
     #[command(about = "List the API servers, the leader and how far behind each is")]
     List {
-        #[arg(long, default_value = "http://127.0.0.1:6443", value_name = "URL", help = "Any API server of the cluster")]
+        #[arg(long, conflicts_with = "context", value_name = "URL", help = "An HTTPS API server with trust from the system or --ca-file")]
+        server: Option<String>,
+        #[arg(long, value_name = "CONTEXT", help = "Kubeconfig context for an authenticated server list")]
+        context: Option<String>,
+        #[arg(long, requires = "server", value_name = "PEM", help = "The litek8s cluster CA for --server")]
+        ca_file: Option<PathBuf>,
+    },
+    #[command(about = "Renew an operator kubeconfig using local access to the server identity")]
+    Credentials {
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+        #[arg(long, default_value = "https://127.0.0.1:6443")]
         server: String,
+        #[arg(long, help = "Issue a one-hour local recovery credential in system:masters")]
+        recovery: bool,
     },
     #[command(about = "Remove an API server from the cluster (then stop it)")]
     Remove {
@@ -891,6 +919,8 @@ pub async fn run() -> Result<()> {
     match cli.command {
         Command::Apiserver {
             listen,
+            allow_http,
+            pod_security_baseline,
             data_dir,
             encryption_provider_config,
             kubeconfig,
@@ -921,6 +951,7 @@ pub async fn run() -> Result<()> {
             node_external_ip,
             disable_loadbalancer_ports,
             docker_socket,
+            docker_socket_group,
             registry_config,
             cluster_init,
             server,
@@ -946,11 +977,7 @@ pub async fn run() -> Result<()> {
             crate::registries::init(registry_config.as_deref())?;
             let docker = match &docker_socket {
                 Some(path) => {
-                    clear_socket_path(path)?;
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let listener = std::os::unix::net::UnixListener::bind(path).with_context(|| format!("failed to listen on {}", path.display()))?;
+                    let listener = crate::docker::bind_private_socket(path, docker_socket_group.as_deref())?;
                     Some(crate::docker::Settings {
                         root: data_dir.clone().unwrap_or_else(|| std::env::temp_dir().join("litek8s")).join("docker"),
                         listener: Some(listener),
@@ -963,6 +990,8 @@ pub async fn run() -> Result<()> {
             };
             crate::kube::serve(crate::kube::ApiServerConfig {
                 listen,
+                allow_http,
+                pod_security_baseline,
                 data_dir,
                 encryption_provider_config,
                 kubeconfig_out: kubeconfig,
@@ -1033,13 +1062,32 @@ pub async fn run() -> Result<()> {
         }
         Command::Dev { command } => crate::dev::run(command).await,
         Command::Server { command } => match command {
-            ServerCommand::List { server } => crate::kube::ha::lb::list(&server).await,
+            ServerCommand::List { server, context, ca_file } => {
+                let endpoint = if let Some(server) = server {
+                    anyhow::ensure!(server.starts_with("https://"), "--server requires HTTPS");
+                    let ca = ca_file.map(std::fs::read_to_string).transpose()?;
+                    let check = crate::kube::ha::lb::Check::Https { ca };
+                    check.endpoint(&crate::kube::ha::authority(&server))?
+                } else {
+                    crate::ui::resolve_kube(context.as_deref())?.0
+                };
+                crate::kube::ha::lb::list(&endpoint).await
+            }
+            ServerCommand::Credentials { data_dir, output, server, recovery } => {
+                crate::kube::tls::renew_kubeconfig(&data_dir, &output, &server, recovery)
+            }
             ServerCommand::Remove { name, server, token } => crate::kube::ha::lb::remove(&server, &token, &name).await,
         },
         Command::Storage { command } => command.run().await,
-        Command::Lb { listen, servers, https_check, tcp_check } => {
+        Command::Lb { listen, servers, https_check: _, http_check, tcp_check, ca_file } => {
             use crate::kube::ha::lb::Check;
-            let check = if https_check { Check::Https } else if tcp_check { Check::Tcp } else { Check::Http };
+            let check = if tcp_check {
+                Check::Tcp
+            } else if http_check {
+                Check::Http
+            } else {
+                Check::Https { ca: ca_file.map(std::fs::read_to_string).transpose()? }
+            };
             crate::kube::ha::lb::run(listen, servers, check).await
         }
         Command::HaProbe { server, interval, duration, namespace, out } => {
@@ -1358,19 +1406,6 @@ fn in_cluster_port_for(flag: Option<u16>, loadbalancer_ports: bool) -> Option<u1
     }
 }
 
-/// Make room for a unix socket at `path`: remove a stale socket, or the
-/// empty directory a pod's hostPath mount leaves when it starts before the
-/// socket exists. Anything else there is an error, not ours to delete.
-fn clear_socket_path(path: &std::path::Path) -> anyhow::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("failed to inspect {}", path.display())),
-        Ok(m) if m.is_dir() => std::fs::remove_dir(path)
-            .with_context(|| format!("{} is a directory that is not empty; remove it so the Docker API can listen there", path.display())),
-        Ok(_) => std::fs::remove_file(path).with_context(|| format!("failed to remove stale {}", path.display())),
-    }
-}
-
 #[cfg(test)]
 mod main_help_tests {
     use clap::CommandFactory;
@@ -1491,27 +1526,6 @@ mod main_help_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn a_socket_path_is_cleared_of_stale_sockets_and_empty_dirs() {
-        let dir = std::env::temp_dir().join(format!("litek8s-sock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("docker.sock");
-        clear_socket_path(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        clear_socket_path(&path).unwrap();
-        assert!(!path.exists());
-        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
-        clear_socket_path(&path).unwrap();
-        assert!(!path.exists());
-        std::fs::create_dir_all(path.join("x")).unwrap();
-        assert!(clear_socket_path(&path).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-
     #[test]
     fn in_cluster_port_leaves_443_to_load_balancers() {
         use super::in_cluster_port_for as f;

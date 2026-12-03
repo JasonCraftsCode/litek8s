@@ -930,10 +930,14 @@ impl<R: PodRuntime> Worker<R> {
                     mine.retain(|c| !stale.contains(&c.id));
                 }
             }
-            if let (Some(np), Some(ip)) = (self.agent.netpol(), sandbox.ip.as_deref())
-                && let Err(e) = np.register(&self.uid, ip).await
-            {
-                eprintln!("node-agent: network policy of pod {}/{}: {e:#}", self.ns, self.name);
+            let protection = self.protect_sandbox(&sandbox).await;
+            if let Err(error) = protection {
+                if self.untrusted() && !self.deleting() {
+                    self.stop_runtime_sandboxes().await?;
+                    self.failed = Some(("WorkloadGuardUnavailable".into(), error.to_string()));
+                    return Ok(());
+                }
+                eprintln!("node-agent: network policy of pod {}/{}: {error:#}", self.ns, self.name);
             }
             self.agent.track_container(&sandbox.id, &self.uid);
             self.sandbox = Some(sandbox);
@@ -1147,6 +1151,22 @@ impl<R: PodRuntime> Worker<R> {
             return;
         }
         self.blocked = None;
+        if self.untrusted() {
+            let guarded = self.agent.runtime().scheme() == "crun"
+                && self.agent.netpol().is_some_and(|policy| policy.guard_ready(&self.uid))
+                && self.sandbox.as_ref().is_none_or(|sandbox| sandbox.ip_v6.is_none());
+            if !guarded {
+                let message = "the required IPv4 crun workload guard is unavailable";
+                if self.sandbox.is_some() {
+                    self.failed = Some(("WorkloadGuardUnavailable".into(), message.into()));
+                } else {
+                    self.blocked = Some(("CreateContainerConfigError".into(), message.into()));
+                    self.wake_in(Duration::from_secs(2));
+                }
+                return;
+            }
+            self.wake_in(Duration::from_secs(1));
+        }
         if !self.agent.external_policy_ready() {
             self.blocked = Some(("ContainerCreating".into(), "The selected kube-router NetworkPolicy provider is unready".into()));
             self.wake_in(Duration::from_secs(3));
@@ -1374,6 +1394,21 @@ impl<R: PodRuntime> Worker<R> {
         self.phase() == "Succeeded"
     }
 
+    async fn protect_sandbox(&self, sandbox: &SandboxInfo) -> anyhow::Result<()> {
+        let policy = self.agent.netpol();
+        if self.untrusted() {
+            anyhow::ensure!(self.agent.runtime().scheme() == "crun" && sandbox.ip_v6.is_none(),
+                "the untrusted workload requires the built-in IPv4 crun guard");
+            let policy = policy.context("the required Pod network guard is unavailable")?;
+            let ip = sandbox.ip.as_deref().context("the untrusted Pod has no IPv4 address")?;
+            return policy.register_guarded(&self.uid, ip).await;
+        }
+        if let (Some(policy), Some(ip)) = (policy, sandbox.ip.as_deref()) {
+            policy.register(&self.uid, ip).await?;
+        }
+        Ok(())
+    }
+
     async fn run_sandbox(&mut self) -> anyhow::Result<SandboxInfo> {
         let mut labels = self.labels();
         labels.insert(LABEL_ROLE.into(), "sandbox".into());
@@ -1454,7 +1489,7 @@ impl<R: PodRuntime> Worker<R> {
                 match s(&self.pod, "/spec/runtimeClassName") {
                     "" => String::new(),
                     name => {
-                        let runtime_class = self.agent.lookup_object("runtimeclasses", "", name).await.context("RuntimeClass not found")?;
+                        let runtime_class = self.agent.lookup_object(&self.pod, "runtimeclasses", "", name).await.context("RuntimeClass not found")?;
                         runtime_class.get("handler").and_then(Value::as_str).context("RuntimeClass has no handler")?.to_owned()
                     }
                 }
@@ -1478,11 +1513,12 @@ impl<R: PodRuntime> Worker<R> {
         };
         let sandbox = self.agent.runtime().run_sandbox(&spec).await?;
         // The pod's NetworkPolicy chains exist before any container runs.
-        if let (Some(np), Some(ip)) = (self.agent.netpol(), sandbox.ip.as_deref()) {
-            if let Err(e) = np.register(&self.uid, ip).await {
-                let _ = self.agent.runtime().remove(&sandbox.id).await;
-                return Err(e.context("network policy"));
+        if let Err(error) = self.protect_sandbox(&sandbox).await {
+            let _ = self.agent.runtime().remove(&sandbox.id).await;
+            if let Some(policy) = self.agent.netpol() {
+                policy.unregister(&self.uid);
             }
+            return Err(error.context("network policy"));
         }
         self.agent.track_container(&sandbox.id, &self.uid);
         if !self.agent.runtime().writes_pod_files() && !spec.host_network {
@@ -1527,7 +1563,7 @@ impl<R: PodRuntime> Worker<R> {
             let mut found = Vec::new();
             let mut missing = Vec::new();
             for name in super::pull_secrets::names(&self.pod) {
-                match self.agent.lookup_object("secrets", &self.ns, &name).await {
+                match self.agent.lookup_object(&self.pod, "secrets", &self.ns, &name).await {
                     Some(secret) => found.push(secret),
                     None => missing.push(name),
                 }
@@ -2278,7 +2314,7 @@ impl<R: PodRuntime> Worker<R> {
             } else {
                 continue;
             };
-            match link.get(resource, &self.ns, name).await.map_err(|e| e.to_string())? {
+            match link.get_for_pod(&self.pod, resource, &self.ns, name).await.map_err(|e| e.to_string())? {
                 Some(obj) => {
                     for (k, v) in obj.get("data").and_then(Value::as_object).into_iter().flatten() {
                         let value = if resource == "secrets" { decode(v) } else { v.as_str().unwrap_or_default().to_string() };
@@ -2318,7 +2354,7 @@ impl<R: PodRuntime> Worker<R> {
                     };
                     let optional = r.get("optional").and_then(Value::as_bool) == Some(true);
                     let (obj_name, key) = (s(r, "/name"), s(r, "/key"));
-                    let obj = link.get(resource, &self.ns, obj_name).await.map_err(|e| e.to_string())?;
+                    let obj = link.get_for_pod(&self.pod, resource, &self.ns, obj_name).await.map_err(|e| e.to_string())?;
                     let value = obj.as_ref().and_then(|o| o.pointer(&format!("/data/{}", key.replace('~', "~0").replace('/', "~1"))));
                     match value {
                         Some(v) if resource == "secrets" => decode(v),
@@ -4048,7 +4084,7 @@ mod tests {
                 let link = link.clone();
                 async move {
                     while let Some(frame) = outgoing.recv().await {
-                        if let Frame::Control(Message::Get { id, resource, namespace, name }) = frame {
+                        if let Frame::Control(Message::Get { id, resource, namespace, name, .. }) = frame {
                             assert_eq!((resource.as_str(), namespace.as_str(), name.as_str()), ("configmaps", "app", "env"));
                             let reply = link.pending.lock().unwrap().remove(&id).unwrap();
                             let _ = reply.send(Some(json!({"data": {"DB_SERVICE_PORT_SQL": "9001"}})));
@@ -4459,6 +4495,7 @@ mod tests {
                 "spec": {"nodeName": "worker", "restartPolicy": "Never", "containers": [spec],
                     "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]},
             });
+            api.store().create(crate::kube::store::ObjectKey::new("", "pods", "default", "job"), pod.clone()).unwrap();
             agent.upsert(pod);
             let tx = agent.workers.lock().unwrap()[uid].clone();
             let session = tokio::spawn(super::super::run_local(api.clone(), agent.clone(), 6443));
@@ -4590,6 +4627,7 @@ mod tests {
                 "spec": {"nodeName": "worker", "restartPolicy": "Never", "containers": [spec],
                     "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]},
             });
+            api.store().create(crate::kube::store::ObjectKey::new("", "pods", "default", "job"), pod.clone()).unwrap();
             agent.upsert(pod);
             let tx = agent.workers.lock().unwrap()[uid].clone();
             let session = tokio::spawn(super::super::run_local(api.clone(), agent.clone(), 6443));

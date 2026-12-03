@@ -66,6 +66,7 @@ use tokio::sync::Notify;
 pub(crate) const FEATURE: &str = "network-policy";
 /// The agent renders [`Guard`]s; the server sends them to no other.
 pub(crate) const GUARD_FEATURE: &str = "network-policy-guard";
+pub(super) const REQUIRED_GUARD_FEATURE: &str = "required-network-guard-v1";
 const TABLE: &str = "mangle";
 pub(crate) const CHAIN: &str = "LITEK8S-NETPOL";
 const INGRESS_PREFIX: &str = "LITEK8S-NPI-";
@@ -126,6 +127,8 @@ pub struct Guard {
     /// CIDRs only an [`Allow::exact`] rule opens: private ranges.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 impl PodRules {
@@ -213,6 +216,10 @@ fn render_allows<'a>(out: &mut String, chain: &str, allows: impl Iterator<Item =
 }
 
 fn render_chain(out: &mut String, chain: &str, allows: &[Allow], peer_flag: &str, dns: &[Ipv4Addr], guard: Option<&Guard>) {
+    if guard.is_some_and(|guard| guard.closed) {
+        let _ = writeln!(out, "-A {chain} -j DROP");
+        return;
+    }
     let _ = writeln!(out, "-A {chain} -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN");
     match guard {
         None => render_allows(out, chain, allows.iter(), peer_flag, dns, false),
@@ -250,7 +257,7 @@ pub(crate) fn render(names: &Names, pods: &BTreeMap<Ipv4Addr, PodRules>, dns: &[
             let _ = writeln!(decl, ":{chain} - [0:0]");
             let _ = writeln!(rules, "-A {dispatcher} {dir} {ip}/32 -j {chain}");
             // The guard is about where the pod connects to.
-            render_chain(&mut rules, &chain, allows, flag, dns, r.guard.as_ref().filter(|_| dir == "-s"));
+            render_chain(&mut rules, &chain, allows, flag, dns, r.guard.as_ref().filter(|guard| guard.closed || dir == "-s"));
             wanted.push(chain);
         }
     }
@@ -345,6 +352,8 @@ struct State {
     /// pod uid → sandbox address on this node.
     ips: HashMap<String, Ipv4Addr>,
     dns: Vec<Ipv4Addr>,
+    required: std::collections::HashSet<String>,
+    guard_failed: bool,
     /// The server sent the full set (or said it has none): until then the
     /// chains in the kernel (from before a restart) stay as they are.
     synced: bool,
@@ -424,8 +433,26 @@ impl NetPol {
         if isolated { self.apply().await } else { Ok(()) }
     }
 
+    pub(super) fn guard_ready(&self, uid: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.synced && !state.guard_failed
+            && state.rules.get(uid).is_some_and(|rules| rules.guard.is_some())
+    }
+
+    pub(super) async fn register_guarded(&self, uid: &str, ip: &str) -> Result<()> {
+        anyhow::ensure!(self.guard_ready(uid), "the required Pod network guard is unavailable");
+        self.state.lock().unwrap().required.insert(uid.to_owned());
+        self.changed.notify_one();
+        self.register(uid, ip).await?;
+        anyhow::ensure!(self.guard_ready(uid), "the required Pod network guard is unavailable");
+        Ok(())
+    }
+
     pub(crate) fn unregister(&self, uid: &str) {
-        let had = self.state.lock().unwrap().ips.remove(uid).is_some();
+        let mut state = self.state.lock().unwrap();
+        state.required.remove(uid);
+        let had = state.ips.remove(uid).is_some();
+        drop(state);
         if had {
             self.changed.notify_one();
         }
@@ -434,12 +461,24 @@ impl NetPol {
     /// Load the rules of every registered pod.
     async fn apply(&self) -> Result<()> {
         let _held = self.apply_lock.lock().await;
+        let result = self.apply_rules().await;
+        self.state.lock().unwrap().guard_failed = result.is_err();
+        result
+    }
+
+    async fn apply_rules(&self) -> Result<()> {
         let (pods, dns, any) = {
             let st = self.state.lock().unwrap();
             if !st.synced {
                 return Ok(());
             }
-            let pods: BTreeMap<Ipv4Addr, PodRules> = st.ips.iter().filter_map(|(uid, ip)| Some((*ip, st.rules.get(uid)?.clone()))).collect();
+            let pods: BTreeMap<Ipv4Addr, PodRules> = st.ips.iter().filter_map(|(uid, ip)| {
+                let rules = st.rules.get(uid);
+                if st.required.contains(uid) && !rules.is_some_and(|rules| rules.guard.is_some()) {
+                    return Some((*ip, PodRules { egress: Some(Vec::new()), ingress: Some(Vec::new()), guard: Some(Guard { closed: true, ..Default::default() }) }));
+                }
+                Some((*ip, rules?.clone()))
+            }).collect();
             let any = !pods.is_empty();
             (pods, st.dns.clone(), any)
         };
@@ -531,7 +570,15 @@ impl NetPol {
     /// Apply changes as they come (batched).
     pub(crate) async fn run(self: std::sync::Arc<Self>) {
         loop {
-            self.changed.notified().await;
+            let recheck = !self.state.lock().unwrap().required.is_empty();
+            if recheck {
+                tokio::select! {
+                    _ = self.changed.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
+            } else {
+                self.changed.notified().await;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
             if let Err(e) = self.apply().await {
                 eprintln!("node-agent: network policies not applied: {e:#}");
@@ -732,7 +779,7 @@ COMMIT
     #[test]
     fn guard_drops_before_the_allow_rules() {
         let dns53 = vec![PortRange { protocol: "udp".into(), port: Some((53, 53)) }, tcp(53)];
-        let guard = Guard { never: vec!["169.254.0.0/16".into(), "2.31.142.12/32".into()], private: vec!["10.0.0.0/8".into(), "100.64.0.0/10".into()] };
+        let guard = Guard { never: vec!["169.254.0.0/16".into(), "2.31.142.12/32".into()], private: vec!["10.0.0.0/8".into(), "100.64.0.0/10".into()], closed: false };
         let rules = PodRules {
             ingress: Some(vec![]),
             egress: Some(vec![

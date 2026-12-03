@@ -346,8 +346,16 @@ pub struct ObsSample {
 }
 
 /// One sample of the dev cluster's state and use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecuritySample {
+    Active(Vec<String>, usize),
+    Forbidden,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HomeSample {
+    pub security: Option<SecuritySample>,
     pub status: DevStatus,
     pub mode: String,
     pub uptime_s: u64,
@@ -442,6 +450,7 @@ pub enum Field {
 pub enum Overlay {
     None,
     Help,
+    Security,
     Confirm { title: String, lines: Vec<String>, effect: Effect },
     Input { prompt: String, value: String, kind: InputKind, error: Option<String> },
     NewCluster(NewCluster),
@@ -1503,7 +1512,7 @@ impl App {
         }
         match std::mem::replace(&mut self.overlay, Overlay::None) {
             Overlay::None => {}
-            Overlay::Help => {
+            Overlay::Help | Overlay::Security => {
                 // Any key closes the help.
                 return Vec::new();
             }
@@ -1574,6 +1583,10 @@ impl App {
         }
         if self.tab != Tab::Kube {
             self.argo.back_to = None;
+        }
+        if key.code == KeyCode::F(8) && self.home.security.is_some() {
+            self.overlay = Overlay::Security;
+            return Vec::new();
         }
         if self.tab == Tab::Kube {
             self.kube.now = self.now;

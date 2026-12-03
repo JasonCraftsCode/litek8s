@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::app::{DevStatus, HomeSample, Msg};
+use super::app::{DevStatus, HomeSample, Msg, SecuritySample};
 
 /// Seconds between samples, by what is on screen.
 pub const VISIBLE: u64 = 2;
@@ -39,6 +39,7 @@ pub fn spawn(
         let mut remote_litek8s = false;
         let (mut nodes_at, mut disk_at): (Option<Instant>, Option<Instant>) = (None, None);
         let mut disk_refused = false;
+        let mut last_security: Option<(String, u64, Instant, SecuritySample)> = None;
         loop {
             let name = active.lock().unwrap().clone();
             let cluster = crate::dev::cluster::Cluster { name: name.clone() };
@@ -79,7 +80,7 @@ pub fn spawn(
                     s.status = if crate::dev::ready(st).await { DevStatus::Up } else { DevStatus::Starting };
                     s.mode = st.mode.clone();
                     s.uptime_s = crate::dev::now_ms().saturating_sub(st.started_unix_ms) / 1000;
-                    s.api = format!("http://127.0.0.1:{}", st.port);
+                    s.api = st.server();
                     s.vm_ip = st.vm_ip.clone();
                     // The VM's size, or the sandbox's machine (its limits,
                     // when set, are in the cluster's state).
@@ -111,7 +112,7 @@ pub fn spawn(
                         node_disks = all_nodes(ep, crate::kube::server::DISK_PATH, 40).await;
                         None
                     }
-                    (None, Some(st)) => local_disk(st.port).await,
+                    (None, Some(st)) => local_disk(st).await,
                     (None, None) => None,
                 };
                 let own = if remote.is_some() { 0 } else { crate::dev::disk::litek8s_files(&dev_home) };
@@ -171,6 +172,22 @@ pub fn spawn(
                     (None, Some(_)) => crate::dev::resources(&name).await,
                     (None, None) => (None, None),
                 };
+            }
+            let generation = state.as_ref().map(|state| state.started_unix_ms).unwrap_or(0);
+            if remote_litek8s || state.is_some() {
+                if let Some((key, started, at, result)) = &last_security
+                    && key == &name && *started == generation && at.elapsed() < Duration::from_secs(10)
+                {
+                    s.security = Some(result.clone());
+                } else {
+                    let endpoint = remote.clone().or_else(|| state.as_ref().and_then(|state| crate::dev::security_endpoint(state).ok()));
+                    let report = match endpoint {
+                        Some(endpoint) => security_sample(&endpoint).await,
+                        None => SecuritySample::Unavailable,
+                    };
+                    last_security = Some((name.clone(), generation, Instant::now(), report.clone()));
+                    s.security = Some(report);
+                }
             }
             s.running = state;
             if tx.send(Msg::Home(Box::new(s))).is_err() {
@@ -287,9 +304,52 @@ async fn all_nodes<T: serde::de::DeserializeOwned>(ep: &super::client::Endpoint,
     Some((ok, failed))
 }
 
+async fn security_sample(endpoint: &super::client::Endpoint) -> SecuritySample {
+    use http_body_util::BodyExt;
+    use serde_json::Value;
+    let read = async {
+        let resp = endpoint.send(hyper::Method::GET, "/litek8s/v1/security", None, Vec::new()).await?;
+        if matches!(resp.status(), hyper::StatusCode::FORBIDDEN | hyper::StatusCode::UNAUTHORIZED) {
+            return anyhow::Ok(SecuritySample::Forbidden);
+        }
+        anyhow::ensure!(resp.status().is_success());
+        let body = http_body_util::Limited::new(resp.into_body(), 128 * 1024).collect().await
+            .map_err(|error| anyhow::anyhow!("read security status: {error}"))?;
+        let value: Value = serde_json::from_slice(&body.to_bytes())?;
+        let mut details = Vec::new();
+        let mut count = 0;
+        let mut collect = |name: &str, warning: &Value| {
+            if let (Some(reason), Some(message), Some(remediation)) = (
+                warning["reason"].as_str(), warning["message"].as_str(), warning["remediation"].as_str(),
+            ) {
+                let scope = if name.is_empty() { String::new() } else { format!("{name} · ") };
+                details.push(format!("{scope}{reason} — {message} {remediation}"));
+                count += 1;
+            }
+        };
+        if let Some(members) = value["members"].as_array().filter(|members| !members.is_empty()) {
+            for member in members.iter().filter(|member| member["available"] == true) {
+                for warning in member["status"]["warnings"].as_array().into_iter().flatten() {
+                    collect(member["name"].as_str().unwrap_or_default(), warning);
+                }
+            }
+            for member in members.iter().filter(|member| member["available"] != true) {
+                details.push(format!("{} · status unavailable", member["name"].as_str().unwrap_or("API server")));
+            }
+        } else {
+            let warnings = value["warnings"].as_array().ok_or_else(|| anyhow::anyhow!("security status is missing warnings"))?;
+            for warning in warnings {
+                collect("", warning);
+            }
+        }
+        anyhow::Ok(SecuritySample::Active(details, count))
+    };
+    tokio::time::timeout(Duration::from_secs(3), read).await.ok().and_then(Result::ok).unwrap_or(SecuritySample::Unavailable)
+}
+
 /// The local cluster's node's disk, from its API server.
-async fn local_disk(port: u16) -> Option<crate::dev::disk::NodeDisk> {
-    let (status, body) = tokio::time::timeout(Duration::from_secs(60), crate::dev::http(port, hyper::Method::GET, crate::kube::server::DISK_PATH, None)).await.ok()?.ok()?;
+async fn local_disk(state: &crate::dev::DevState) -> Option<crate::dev::disk::NodeDisk> {
+    let (status, body) = tokio::time::timeout(Duration::from_secs(60), crate::dev::http(state, hyper::Method::GET, crate::kube::server::DISK_PATH, None)).await.ok()?.ok()?;
     if !status.is_success() {
         return None;
     }

@@ -1,0 +1,388 @@
+//! Kubernetes AuthenticationConfiguration for JWT issuers and anonymous paths.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::cel::{self, Env, Program, Val, check::{Ty, Var}};
+use super::rbac::UserInfo;
+use super::token_auth::{Oidc, OidcConfig};
+
+const MAX_FILE: usize = 256 * 1024;
+const MAX_EXPRESSION: usize = 4096;
+const MAX_RULES: usize = 32;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FileConfig {
+    api_version: String,
+    kind: String,
+    #[serde(default)]
+    jwt: Vec<Jwt>,
+    anonymous: Option<Anonymous>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Anonymous {
+    enabled: bool,
+    #[serde(default)]
+    conditions: Vec<PathCondition>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathCondition {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Jwt {
+    issuer: Issuer,
+    claim_mappings: Mappings,
+    #[serde(default)]
+    claim_validation_rules: Vec<ClaimRule>,
+    #[serde(default)]
+    user_validation_rules: Vec<UserRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Issuer {
+    url: String,
+    discovery_url: Option<String>,
+    certificate_authority: Option<String>,
+    audiences: Vec<String>,
+    audience_match_policy: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mappings {
+    username: Mapping,
+    groups: Option<Mapping>,
+    uid: Option<Mapping>,
+    #[serde(default)]
+    extra: Vec<ExtraMapping>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mapping {
+    claim: Option<String>,
+    expression: Option<String>,
+    prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExtraMapping {
+    key: String,
+    value_expression: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClaimRule {
+    claim: Option<String>,
+    required_value: Option<String>,
+    expression: Option<String>,
+    #[serde(rename = "message")]
+    _message: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserRule {
+    expression: String,
+    #[serde(rename = "message")]
+    _message: Option<String>,
+}
+
+enum ValueMapping {
+    Claim { key: String, prefix: String },
+    Expression(Program),
+}
+
+type Validation = (Vec<(String, String)>, Vec<Program>);
+
+pub(super) struct JwtAuthenticator {
+    oidc: Oidc,
+    username: ValueMapping,
+    groups: Option<ValueMapping>,
+    uid: Option<ValueMapping>,
+    extra: Vec<(String, Program)>,
+    validate_claims: Validation,
+    validate_user: Vec<Program>,
+}
+
+pub(super) struct Active {
+    issuers: HashMap<String, Arc<JwtAuthenticator>>,
+    anonymous: Option<Anonymous>,
+}
+
+pub(super) struct Configuration {
+    active: RwLock<Arc<Active>>,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl Configuration {
+    pub(super) fn load(path: &Path) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            active: RwLock::new(Arc::new(Active::parse(&read_config(path)?)?)),
+            failed: false.into(),
+        }))
+    }
+
+    pub(super) fn snapshot(&self) -> Arc<Active> {
+        self.active.read().unwrap().clone()
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) async fn follow(self: Arc<Self>, path: std::path::PathBuf) {
+        let mut previous = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let config = self.clone();
+            let path = path.clone();
+            if let Ok(bytes) = tokio::task::spawn_blocking(move || {
+                let source = read_config(&path);
+                if source.as_ref().is_ok_and(|source| previous.as_ref() == Some(source)) {
+                    return previous;
+                }
+                let result = source.as_ref().map_err(|_| ()).and_then(|bytes| Active::parse(bytes).map_err(|_| ()));
+                match result {
+                    Ok(active) => {
+                        *config.active.write().unwrap() = Arc::new(active);
+                        config.failed.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(()) => {
+                        if !config.failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!("apiserver: invalid authentication configuration reload; retaining the last valid configuration");
+                        }
+                    }
+                }
+                source.ok()
+            }).await {
+                previous = bytes;
+            } else {
+                previous = None;
+            }
+        }
+    }
+}
+
+fn read_config(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    std::fs::File::open(path).with_context(|| format!("open authentication configuration {}", path.display()))?
+        .take((MAX_FILE + 1) as u64).read_to_end(&mut data)?;
+    ensure!(data.len() <= MAX_FILE, "authentication configuration is too large");
+    Ok(data)
+}
+
+impl Active {
+    fn parse(data: &[u8]) -> Result<Self> {
+        let file: FileConfig = serde_yaml::from_slice(data).map_err(|_| anyhow::anyhow!("invalid AuthenticationConfiguration YAML"))?;
+        ensure!(file.api_version == "apiserver.config.k8s.io/v1beta1" && file.kind == "AuthenticationConfiguration",
+            "expected apiserver.config.k8s.io/v1beta1 AuthenticationConfiguration");
+        ensure!(file.jwt.len() <= 64, "too many JWT issuers");
+        if let Some(anonymous) = &file.anonymous {
+            ensure!(anonymous.enabled || anonymous.conditions.is_empty(), "disabled anonymous authentication cannot have conditions");
+            ensure!(anonymous.conditions.iter().all(|condition| super::authn::is_public(&hyper::Method::GET, &condition.path)),
+                "anonymous conditions must name supported public API endpoints");
+        }
+        let mut issuers = HashMap::new();
+        let mut discovery = HashSet::new();
+        for jwt in file.jwt {
+            let url = jwt.issuer.url.clone();
+            ensure!(url != super::sa_token::ISSUER && !issuers.contains_key(&url),
+                "duplicate or reserved JWT issuer URL");
+            if let Some(discovery_url) = &jwt.issuer.discovery_url {
+                ensure!(valid_url(discovery_url) && discovery_url != &url && discovery.insert(discovery_url.clone()),
+                    "invalid or duplicate issuer discovery URL");
+            }
+            issuers.insert(url, Arc::new(JwtAuthenticator::compile(jwt)?));
+        }
+        Ok(Self { issuers, anonymous: file.anonymous })
+    }
+
+    pub(super) fn issuer(&self, url: &str) -> Option<Arc<JwtAuthenticator>> {
+        self.issuers.get(url).cloned()
+    }
+
+    pub(super) fn anonymous_allowed(&self, path: &str) -> bool {
+        self.anonymous.as_ref().is_none_or(|anonymous| {
+            anonymous.enabled && (anonymous.conditions.is_empty()
+                || anonymous.conditions.iter().any(|condition| condition.path == path))
+        })
+    }
+}
+
+fn valid_url(url: &str) -> bool {
+    url.parse::<hyper::Uri>().is_ok_and(|uri| {
+        uri.scheme_str() == Some("https") && uri.authority().is_some_and(|authority| !authority.as_str().contains('@'))
+        && uri.query().is_none() && !url.contains('#')
+    })
+}
+
+fn compile(expression: &str, variable: &str, types: &[Ty]) -> Result<Program> {
+    ensure!(expression.len() <= MAX_EXPRESSION, "authentication CEL expression is too long");
+    let program = cel::compile(expression).map_err(anyhow::Error::msg).context("invalid authentication CEL expression")?;
+    let vars = BTreeMap::from([(variable.to_owned(), Var { ty: Ty::Map(Box::new(Ty::Str), Box::new(Ty::Dyn)), decl: None })]);
+    let checked = cel::check::check(&program, &vars).map_err(anyhow::Error::msg)?;
+    ensure!(matches!(checked.result, Ty::Dyn) || types.iter().any(|ty| ty.name() == checked.result.name()), "invalid authentication CEL result type");
+    Ok(program)
+}
+
+impl ValueMapping {
+    fn compile(mapping: Mapping, types: &[Ty]) -> Result<Self> {
+        match (mapping.claim, mapping.expression, mapping.prefix) {
+            (Some(key), None, prefix) if !key.is_empty() => Ok(Self::Claim { key, prefix: prefix.unwrap_or_default() }),
+            (None, Some(expression), None) => Ok(Self::Expression(compile(&expression, "claims", types)?)),
+            _ => anyhow::bail!("an identity mapping needs exactly one claim or CEL expression"),
+        }
+    }
+
+    fn resolve(&self, claims: &Value, env: &mut Env<'_>, budget: &mut u64) -> Result<Val, String> {
+        match self {
+            Self::Expression(program) => env.eval_budgeted(program, budget),
+            Self::Claim { key, prefix } => {
+                let prefix = |value| match value {
+                    Val::Str(value) => Val::Str(format!("{prefix}{value}")),
+                    value => value,
+                };
+                Ok(match claims.get(key).map(Val::from_json).unwrap_or(Val::Null) {
+                    Val::List(values) => Val::List(values.into_iter().map(prefix).collect()),
+                    value => prefix(value),
+                })
+            }
+        }
+    }
+}
+
+impl JwtAuthenticator {
+    fn compile(jwt: Jwt) -> Result<Self> {
+        let issuer = jwt.issuer;
+        ensure!(valid_url(&issuer.url), "JWT issuer must be an HTTPS URL");
+        ensure!(!issuer.audiences.is_empty() && issuer.audiences.iter().all(|a| !a.is_empty()),
+            "JWT issuers require nonempty audiences");
+        ensure!(match issuer.audience_match_policy.as_deref() {
+            Some("MatchAny") => true,
+            None => issuer.audiences.len() == 1,
+            _ => false,
+        }, "multiple JWT audiences require audienceMatchPolicy MatchAny");
+        ensure!(jwt.claim_validation_rules.len() <= MAX_RULES && jwt.user_validation_rules.len() <= MAX_RULES
+            && jwt.claim_mappings.extra.len() <= MAX_RULES, "too many authentication rules");
+        let mut required = Vec::new();
+        let mut claim_rules = Vec::new();
+        for rule in jwt.claim_validation_rules {
+            match (rule.claim, rule.required_value, rule.expression) {
+                (Some(key), Some(value), None) if !key.is_empty() => required.push((key, value)),
+                (None, None, Some(expression)) => claim_rules.push(compile(&expression, "claims", &[Ty::Bool])?),
+                _ => anyhow::bail!("invalid JWT claim validation rule"),
+            }
+        }
+        let user_rules = jwt.user_validation_rules.into_iter()
+            .map(|rule| compile(&rule.expression, "user", &[Ty::Bool])).collect::<Result<_>>()?;
+        let mappings = jwt.claim_mappings;
+        let many = [Ty::Str, Ty::List(Box::new(Ty::Str)), Ty::List(Box::new(Ty::Dyn))];
+        let mut keys = HashSet::new();
+        let extra = mappings.extra.into_iter().map(|extra| {
+            let key = extra.key;
+            ensure!(key.split_once('/').is_some_and(|(prefix, suffix)| !prefix.is_empty() && !suffix.is_empty()
+                && prefix != "kubernetes.io" && prefix != "k8s.io" && !prefix.ends_with(".kubernetes.io") && !prefix.ends_with(".k8s.io"))
+                && key == key.to_ascii_lowercase() && keys.insert(key.clone()), "invalid or duplicate JWT extra key");
+            Ok((key, compile(&extra.value_expression, "claims", &many)?))
+        }).collect::<Result<_>>()?;
+        let mut config = OidcConfig::new(&issuer.url, &issuer.audiences[0]);
+        config.signing_algs = super::token_auth::SUPPORTED_ALGS.iter().map(|a| (*a).to_owned()).collect();
+        let oidc = Oidc::structured(config, issuer.audiences, issuer.certificate_authority, issuer.discovery_url)?;
+        Ok(Self {
+            oidc,
+            username: ValueMapping::compile(mappings.username, &[Ty::Str])?,
+            groups: mappings.groups.map(|mapping| ValueMapping::compile(mapping, &many)).transpose()?,
+            uid: mappings.uid.map(|mapping| ValueMapping::compile(mapping, &[Ty::Str])).transpose()?,
+            extra,
+            validate_claims: (required, claim_rules),
+            validate_user: user_rules,
+        })
+    }
+
+    pub(super) async fn authenticate(&self, token: &str) -> Result<UserInfo, String> {
+        let claims = self.oidc.verified_claims(token).await?;
+        self.oidc.check_claims(&claims, super::token_auth::now())?;
+        self.map_identity(&claims)
+    }
+
+    fn map_identity(&self, claims: &Value) -> Result<UserInfo, String> {
+        for (key, value) in &self.validate_claims.0 {
+            if claims.get(key).and_then(Value::as_str) != Some(value) {
+                return Err("JWT required claim mismatch".into());
+            }
+        }
+        let mut env = Env { vars: BTreeMap::from([("claims".into(), Val::from_json(claims))]), ..Default::default() };
+        let mut budget = cel::eval::MATCH_BUDGET;
+        for rule in &self.validate_claims.1 {
+            if !matches!(env.eval_budgeted(rule, &mut budget), Ok(Val::Bool(true))) {
+                return Err("JWT claim validation failed".into());
+            }
+        }
+        if matches!(&self.username, ValueMapping::Claim { key, .. } if key == "email")
+            && claims.get("email_verified") != Some(&Value::Bool(true))
+        {
+            return Err("JWT email is not verified".into());
+        }
+        let mut resolve = |mapping: &ValueMapping| mapping.resolve(claims, &mut env, &mut budget);
+        let Val::Str(username) = resolve(&self.username)? else {
+            return Err("JWT username must be a string".into());
+        };
+        if username.is_empty() || username.starts_with("system:") {
+            return Err("JWT username is empty or reserved".into());
+        }
+        let uid = match self.uid.as_ref().map(&mut resolve).transpose()? {
+            Some(Val::Str(uid)) => uid,
+            None => String::new(),
+            _ => return Err("JWT UID must be a string".into()),
+        };
+        let groups = strings(self.groups.as_ref().map(&mut resolve).transpose()?.unwrap_or(Val::Null))?;
+        if groups.iter().any(|group| group.starts_with("system:")) {
+            return Err("JWT group is reserved".into());
+        }
+        let mut extra = BTreeMap::new();
+        for (key, expression) in &self.extra {
+            let values = strings(env.eval_budgeted(expression, &mut budget)?)?;
+            if !values.is_empty() {
+                extra.insert(key.to_owned(), values);
+            }
+        }
+        let user = UserInfo { username, uid, groups, extra };
+        let mut env = Env { vars: BTreeMap::from([("user".into(), Val::from_json(&user.to_json()))]), ..Default::default() };
+        for rule in &self.validate_user {
+            if !matches!(env.eval_budgeted(rule, &mut budget), Ok(Val::Bool(true))) {
+                return Err("JWT user validation failed".into());
+            }
+        }
+        Ok(user.authenticated())
+    }
+}
+
+fn strings(value: Val) -> Result<Vec<String>, String> {
+    match value {
+        Val::Null => Ok(Vec::new()),
+        Val::Str(value) => Ok(vec![value]),
+        Val::List(values) => values.into_iter().map(|value| match value {
+            Val::Str(value) => Ok(value),
+            _ => Err("JWT mapping must return strings".into()),
+        }).collect(),
+        _ => Err("JWT mapping must return a string or list of strings".into()),
+    }
+}

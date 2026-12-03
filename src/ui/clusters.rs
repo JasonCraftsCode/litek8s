@@ -37,7 +37,7 @@ pub async fn sample() -> ClustersSample {
     // Ready nodes of the running ones, all at once.
     let ready = futures_util::future::join_all(infos.iter().map(|c| async move {
         match &c.running {
-            Some(s) => Some(crate::dev::ready_nodes(s.port).await),
+            Some(s) => Some(crate::dev::ready_nodes(s).await),
             None => None,
         }
     }))

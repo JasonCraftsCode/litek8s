@@ -492,6 +492,12 @@ pub async fn install(mut o: InstallOptions) -> Result<()> {
     }
     let saved_token = std::fs::read_to_string(role.env_file()).ok().and_then(|t| env_token(&t));
     let env = std::env::var("LITEK8S_TOKEN").ok().filter(|t| !t.is_empty());
+    if role == Role::Server
+        && !has_flag(&o.args, &["--audit-policy-file", "--default-audit", "--disable-audit"])
+        && std::fs::read_to_string(role.unit_path()).map_or(true, |unit| unit.split_whitespace().any(|word| word == "--default-audit"))
+    {
+        o.args.push("--default-audit".into());
+    }
     let plan = plan(role, &o.args, env.or(saved_token), || {
         let ip = crate::kube::agent::local_ip();
         (!ip.starts_with("127.")).then_some(ip)
@@ -617,16 +623,20 @@ pub fn kubeconfig_client_cert(doc: &str) -> Option<(String, String)> {
     Some((decode("client-certificate-data")?, decode("client-key-data")?))
 }
 
+pub(crate) fn kubeconfig_ca(doc: &str) -> Option<String> {
+    use base64::Engine;
+    let config: serde_yaml::Value = serde_yaml::from_str(doc).ok()?;
+    let ca = config["clusters"][0]["cluster"]["certificate-authority-data"].as_str()?;
+    String::from_utf8(base64::engine::general_purpose::STANDARD.decode(ca.trim()).ok()?).ok()
+}
+
 async fn print_result(role: Role, svc: &ServiceArgs, changed: bool) {
     let node = if role == Role::Agent || svc.run_node { svc.node_name.clone().unwrap_or_else(crate::kube::agent::default_node_name) } else { String::new() };
     let mut result = InstallResult { changed, node, version: crate::config::VERSION.to_string(), ..Default::default() };
     if role == Role::Server {
         let token = svc.data_dir.as_ref().and_then(|d| std::fs::read_to_string(d.join("join-token")).ok()).map(|t| t.trim().to_string());
-        if let Some(t) = &token
-            && let Ok(parsed) = crate::kube::join::Token::parse(t)
-        {
-            result.ca = crate::kube::join::fetch_ca(&loopback(svc).to_string(), &parsed).await.ok();
-        }
+        result.ca = svc.kubeconfig.as_ref().and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|doc| kubeconfig_ca(&doc));
         result.url = Some(join_url(svc));
         result.token = token;
         result.agent_token = read_token(svc, "agent-token");
@@ -664,17 +674,6 @@ fn print_server_summary(svc: &ServiceArgs) {
     }
 }
 
-/// GET `path` over plain HTTP; the status code.
-async fn http_status(addr: SocketAddr, path: &str) -> Result<u16> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr)).await??;
-    stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
-    let mut buf = vec![0u8; 64];
-    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await??;
-    let line = String::from_utf8_lossy(&buf[..n]);
-    line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).context("not an HTTP answer")
-}
-
 /// Where this machine reaches the server it runs.
 fn loopback(svc: &ServiceArgs) -> SocketAddr {
     let listen = svc.listen.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 6443)));
@@ -688,13 +687,22 @@ fn loopback(svc: &ServiceArgs) -> SocketAddr {
 async fn wait_server(svc: &ServiceArgs, timeout: Duration) -> Result<()> {
     let addr = loopback(svc);
     let started = Instant::now();
-    println!("waiting for the API server to be ready (http://{addr}/readyz)");
+    println!("waiting for the API server to be ready (https://{addr}/readyz)");
+    let dir = svc.data_dir.as_deref().context("server data directory is missing")?;
     loop {
-        if matches!(http_status(addr, "/readyz").await, Ok(200)) {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let probe = async {
+            let ca = svc.kubeconfig.as_ref().and_then(|path| std::fs::read_to_string(path).ok())
+                .and_then(|doc| kubeconfig_ca(&doc));
+            let ca = ca.map(Ok).unwrap_or_else(|| crate::kube::tls::stored_ca(dir))?;
+            let tls = crate::kube::join::pinned_client_config(&ca)?;
+            crate::kube::join::verified_get(&addr.to_string(), "/readyz", tls, crate::kube::join::SERVER_NAME).await
+        };
+        if matches!(tokio::time::timeout(remaining.min(Duration::from_secs(5)), probe).await, Ok(Ok((200, _)))) {
             return Ok(());
         }
-        if started.elapsed() > timeout {
-            bail!("the API server did not answer /readyz within {timeout:?}");
+        if started.elapsed() >= timeout {
+            bail!("the API server did not answer /readyz over verified HTTPS within {timeout:?}");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }

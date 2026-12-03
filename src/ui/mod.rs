@@ -23,8 +23,7 @@ mod obs;
 /// The API server a kubeconfig context (or the local dev cluster) names,
 /// for the CLI (`litek8s logs`, `alerts`, `query`).
 pub(crate) use kube::resolve as resolve_kube;
-#[cfg(test)]
-pub(crate) use kube::endpoint_for as kube_endpoint_for;
+pub(crate) use kube::{endpoint_for as kube_endpoint_for, tls_config as kube_tls_config};
 // What `litek8s mcp` reuses of the Kubernetes view.
 pub(crate) use kube::{auth as kube_auth, gitops as kube_gitops, ops as kube_ops, resources as kube_resources, state as kube_state, yaml as kube_yaml};
 pub mod theme;
@@ -862,9 +861,9 @@ impl Runtime {
         for t in self.kube_watches.drain(..) {
             t.abort();
         }
-        match port {
-            Some(p) => {
-                self.kube = dev_endpoint(p);
+        match app.home.running.as_ref().map(crate::dev::endpoint) {
+            Some(Ok(endpoint)) => {
+                self.kube = endpoint;
                 *self.obs_ep.lock().unwrap() = Some(self.kube.clone());
                 app.kube_endpoint = self.kube.display.clone();
                 self.kube_watches = kube::spawn_watches(self.kube.clone(), self.tx.clone());
@@ -872,6 +871,11 @@ impl Runtime {
                 let ns = app.kube.namespace.clone();
                 let ctx = app.kube_context.clone();
                 app.kube.reset(ns, ctx);
+            }
+            Some(Err(error)) => {
+                self.kube_port = None;
+                *self.obs_ep.lock().unwrap() = None;
+                app.apply(Msg::KubeDown(error.to_string()));
             }
             None => {
                 *self.obs_ep.lock().unwrap() = None;

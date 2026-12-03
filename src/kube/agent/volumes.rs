@@ -304,20 +304,26 @@ impl<R: PodRuntime> Agent<R> {
         link.get(resource, ns, name).await.map_err(|e| format!("{e:#}"))
     }
 
-    /// An object a pod needs, or `None` when it is missing or cannot be read now.
-    pub(crate) async fn lookup_object(&self, resource: &str, ns: &str, name: &str) -> Option<Value> {
-        self.lookup(resource, ns, name).await.ok().flatten()
+    async fn lookup_for_pod(&self, pod: &Value, resource: &str, ns: &str, name: &str) -> Result<Option<Value>, String> {
+        let link = self.link().ok_or("not connected to the API server")?;
+        link.get_for_pod(pod, resource, ns, name).await.map_err(|e| format!("{e:#}"))
     }
 
-    async fn claim_volume(&self, ns: &str, claim: &str) -> Result<(Value, Value), String> {
-        let pvc = self.lookup("persistentvolumeclaims", ns, claim).await?
+    /// An object a pod needs, or `None` when it is missing or cannot be read now.
+    pub(crate) async fn lookup_object(&self, pod: &Value, resource: &str, ns: &str, name: &str) -> Option<Value> {
+        self.lookup_for_pod(pod, resource, ns, name).await.ok().flatten()
+    }
+
+    async fn claim_volume(&self, pod: &Value, claim: &str) -> Result<(Value, Value), String> {
+        let ns = s(pod, "/metadata/namespace");
+        let pvc = self.lookup_for_pod(pod, "persistentvolumeclaims", ns, claim).await?
             .ok_or_else(|| format!("persistentvolumeclaim {claim:?} not found"))?;
         let pv = s(&pvc, "/spec/volumeName");
         if pv.is_empty() {
             return Err(format!("persistentvolumeclaim {claim:?} is not bound"));
         }
-        let volume = self.lookup("persistentvolumes", "", pv).await?
-            .ok_or_else(|| format!("persistentvolume {pv:?} not found"))?;
+        let volume = self.lookup_for_pod(pod, "persistentvolumes", "", pv).await?
+            .ok_or_else(|| format!("persistentvolume {pv:?} does not match the bound claim, or is absent"))?;
         Ok((pvc, volume))
     }
 
@@ -346,9 +352,9 @@ impl<R: PodRuntime> Agent<R> {
 
     /// A container restart can reuse a prepared volume. Check the live binding
     /// before mounting it again, including after a forced deletion or rebind.
-    async fn verify_claim_mount(&self, prepared: &Prepared, ns: &str) -> Result<(), String> {
+    async fn verify_claim_mount(&self, prepared: &Prepared, pod: &Value) -> Result<(), String> {
         let Some(claim) = prepared.claim() else { return Ok(()) };
-        let (pvc, pv) = self.claim_volume(ns, &claim.name).await?;
+        let (pvc, pv) = self.claim_volume(pod, &claim.name).await?;
         if claim.claim_uid != s(&pvc, "/metadata/uid") || claim.pv_uid != s(&pv, "/metadata/uid") {
             return Err(format!("persistentvolumeclaim {:?} has a different binding", claim.name));
         }
@@ -360,7 +366,7 @@ impl<R: PodRuntime> Agent<R> {
             {
                 return Err(format!("persistentvolumeclaim {:?} has a different backing", claim.name));
             }
-            return self.validate_csi_binding(ns, &claim.name, &pvc, &pv).await;
+            return self.validate_csi_binding(s(pod, "/metadata/namespace"), &claim.name, &pvc, &pv).await;
         }
         let node = self.current_volume_node().await?;
         let source = local_mount_source(&pv, &pvc, &node)?;
@@ -381,7 +387,7 @@ impl<R: PodRuntime> Agent<R> {
     /// Refresh only the affected claim. Keep the old preparation if lookup
     /// or setup fails, and let pod teardown retire any previous CSI mounts.
     pub(super) async fn refresh_claim_mount(&self, pod: &Value, name: &str, prepared: &mut Prepared) -> Result<(), String> {
-        if self.verify_claim_mount(prepared, s(pod, "/metadata/namespace")).await.is_err() {
+        if self.verify_claim_mount(prepared, pod).await.is_err() {
             let volume = pod["spec"]["volumes"].as_array().into_iter().flatten()
                 .find(|volume| s(volume, "/name") == name).ok_or_else(|| format!("volume {name:?} not found"))?;
             let claim = s(volume, "/persistentVolumeClaim/claimName");
@@ -410,7 +416,7 @@ impl<R: PodRuntime> Agent<R> {
     async fn prepare_claim_volume(&self, pod: &Value, volume: &Value, claim: &str) -> Result<Prepared, String> {
         let ns = s(pod, "/metadata/namespace");
         let uid = s(pod, "/metadata/uid");
-        let (pvc, pv_obj) = self.claim_volume(ns, claim).await?;
+        let (pvc, pv_obj) = self.claim_volume(pod, claim).await?;
         let pv = s(&pvc, "/spec/volumeName");
         let capacity = pv_obj.pointer("/spec/capacity/storage").and_then(Value::as_str).and_then(crate::kube::quantity::parse_units);
         let read_only = volume.pointer("/persistentVolumeClaim/readOnly").and_then(Value::as_bool) == Some(true);
@@ -566,7 +572,7 @@ impl<R: PodRuntime> Agent<R> {
                 let stage = begin_write(&dir)?;
                 let cm_name = s(src, "/name");
                 let optional = src.get("optional").and_then(Value::as_bool) == Some(true);
-                match self.lookup("configmaps", ns, cm_name).await? {
+                match self.lookup_for_pod(pod, "configmaps", ns, cm_name).await? {
                     Some(cm) => project(&stage, &object_data(&cm, false), src.get("items"), default_mode(src), optional, &format!("configmap {cm_name}"))?,
                     None if optional => {}
                     None => return Err(format!("configmap \"{cm_name}\" not found")),
@@ -577,7 +583,7 @@ impl<R: PodRuntime> Agent<R> {
                 let stage = begin_write(&dir)?;
                 let secret_name = s(src, "/secretName");
                 let optional = src.get("optional").and_then(Value::as_bool) == Some(true);
-                match self.lookup("secrets", ns, secret_name).await? {
+                match self.lookup_for_pod(pod, "secrets", ns, secret_name).await? {
                     Some(sec) => project(&stage, &object_data(&sec, true), src.get("items"), default_mode(src), optional, &format!("secret {secret_name}"))?,
                     None if optional => {}
                     None => return Err(format!("secret \"{secret_name}\" not found")),
@@ -623,7 +629,7 @@ impl<R: PodRuntime> Agent<R> {
             if let Some(cm) = source.get("configMap") {
                 let cm_name = s(cm, "/name");
                 let optional = cm.get("optional").and_then(Value::as_bool) == Some(true);
-                match self.lookup("configmaps", ns, cm_name).await? {
+                match self.lookup_for_pod(pod, "configmaps", ns, cm_name).await? {
                     Some(obj) => project(&stage, &object_data(&obj, false), cm.get("items"), mode, optional, &format!("configmap {cm_name}"))?,
                     None if optional => {}
                     None => return Err(format!("configmap \"{cm_name}\" not found")),
@@ -631,7 +637,7 @@ impl<R: PodRuntime> Agent<R> {
             } else if let Some(sec) = source.get("secret") {
                 let sec_name = s(sec, "/name");
                 let optional = sec.get("optional").and_then(Value::as_bool) == Some(true);
-                match self.lookup("secrets", ns, sec_name).await? {
+                match self.lookup_for_pod(pod, "secrets", ns, sec_name).await? {
                     Some(obj) => project(&stage, &object_data(&obj, true), sec.get("items"), mode, optional, &format!("secret {sec_name}"))?,
                     None if optional => {}
                     None => return Err(format!("secret \"{sec_name}\" not found")),
@@ -648,7 +654,7 @@ impl<R: PodRuntime> Agent<R> {
                 })
                 .to_string();
                 let token = self
-                    .lookup("token", ns, &request)
+                    .lookup_for_pod(pod, "token", ns, &request)
                     .await?
                     .and_then(|t| t.get("token").and_then(Value::as_str).map(str::to_string))
                     .ok_or("failed to get a service account token")?;
@@ -656,7 +662,7 @@ impl<R: PodRuntime> Agent<R> {
                 write_file(&stage, path, token.as_bytes(), mode)?;
             } else if let Some(pc) = source.get("podCertificate") {
                 let now = chrono::Utc::now().timestamp();
-                let issued = super::podcert::ensure(&LinkPcrApi(self), pod_dir, pod, &format!("{volume}-{i}"), pc, now).await?;
+                let issued = super::podcert::ensure(&LinkPcrApi(self, pod), pod_dir, pod, &format!("{volume}-{i}"), pc, now).await?;
                 let path = |field: &str| pc.get(field).and_then(Value::as_str).filter(|p| !p.is_empty());
                 if let Some(p) = path("credentialBundlePath") {
                     write_file(&stage, p, format!("{}{}", issued.key_pem, issued.chain_pem).as_bytes(), mode)?;
@@ -670,7 +676,7 @@ impl<R: PodRuntime> Agent<R> {
             } else if let Some(ctb) = source.get("clusterTrustBundle") {
                 let optional = ctb.get("optional").and_then(Value::as_bool) == Some(true);
                 let reply = self
-                    .lookup("clustertrustbundles", "", &ctb.to_string())
+                    .lookup_for_pod(pod, "clustertrustbundles", "", &ctb.to_string())
                     .await?
                     .ok_or("the API server does not serve ClusterTrustBundles to this node (upgrade litek8s)")?;
                 let bundles = reply.get("bundles").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
@@ -1008,6 +1014,7 @@ mod tests {
 
         let pod = json!({"metadata": {"namespace": "default", "name": "consumer", "uid": "pod-id"},
             "spec": {"nodeName": "worker", "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]}});
+        api.store().create(crate::kube::store::ObjectKey::new("", "pods", "default", "consumer"), pod.clone()).unwrap();
         let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
             "metadata": {"name": "data", "annotations": {"pv.kubernetes.io/bind-completed": "yes"}},
             "spec": {"volumeName": "disk", "storageClassName": "", "accessModes": ["ReadWriteOnce"],
@@ -1250,13 +1257,13 @@ fn host_path_type(path: &Path, ty: &str) -> Result<(), String> {
 }
 
 /// The agent's connection as the API for pod certificates.
-struct LinkPcrApi<'a, R: PodRuntime>(&'a Agent<R>);
+struct LinkPcrApi<'a, R: PodRuntime>(&'a Agent<R>, &'a Value);
 
 impl<R: PodRuntime> super::podcert::PcrApi for LinkPcrApi<'_, R> {
     async fn create(&self, ns: &str, request: Value) -> Result<Value, String> {
         let reply = self
             .0
-            .lookup("podcertificaterequests/create", ns, &request.to_string())
+            .lookup_for_pod(self.1, "podcertificaterequests/create", ns, &request.to_string())
             .await?
             .ok_or("the API server does not take PodCertificateRequests from this node (upgrade litek8s)")?;
         match reply.get("error").and_then(Value::as_str) {
@@ -1266,7 +1273,7 @@ impl<R: PodRuntime> super::podcert::PcrApi for LinkPcrApi<'_, R> {
     }
 
     async fn get(&self, ns: &str, name: &str) -> Result<Option<Value>, String> {
-        self.0.lookup("podcertificaterequests", ns, name).await
+        self.0.lookup_for_pod(self.1, "podcertificaterequests", ns, name).await
     }
 }
 

@@ -29,7 +29,7 @@ use super::overlay::{
     ANNOTATION_ENDPOINT, ANNOTATION_HOST_SOURCE, ANNOTATION_HOST_SOURCE_SESSION,
     ANNOTATION_HOST_SOURCES_APPLIED, ANNOTATION_PUBLIC_KEY, HostSourceMapping, NodePeer,
 };
-use super::protocol::{Frame, Message, read_frame, write_frame};
+use super::protocol::{Frame, Message, PodIdentity, read_frame, write_frame};
 use super::relay::{self, MeshNode, Route};
 use crate::integrations::CloudProvider;
 use crate::kube::certificates;
@@ -49,6 +49,7 @@ struct NodeConn {
     /// What the agent announced it can do beyond the base protocol.
     features: Vec<String>,
     tx: mpsc::Sender<Frame>,
+    replaced: tokio::sync::oneshot::Sender<()>,
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>>,
 }
 
@@ -182,9 +183,9 @@ impl AgentHub {
     }
 
     /// Serve one agent connection until it ends. `authenticated` is the
-    /// node the connection's credentials are for (`None`: the in-process
+    /// node name and UID the connection's credentials are for (`None`: the in-process
     /// local node).
-    pub async fn serve_agent<IO>(api: Arc<ApiState>, io: IO, api_host: String, api_port: u16, authenticated: Option<String>) -> Result<()>
+    pub async fn serve_agent<IO>(api: Arc<ApiState>, io: IO, api_host: String, api_port: u16, authenticated: Option<(String, String)>) -> Result<()>
     where
         IO: AsyncRead + AsyncWrite + Send + 'static,
     {
@@ -212,8 +213,12 @@ impl AgentHub {
         if node_name.is_empty() {
             bail!("agent sent a Node without a name");
         }
-        if authenticated.as_ref().is_some_and(|n| *n != node_name) {
-            bail!("agent authenticated as {authenticated:?} but announced node {node_name}");
+        if let Some((name, uid)) = &authenticated {
+            if name != &node_name || current_node(&api, name, uid).is_none() {
+                api.audit_agent_denial(name, "registration-identity");
+                bail!("agent registration does not match its current Node");
+            }
+            restrict_hello(&mut node);
         }
         let network_profile = node.pointer("/metadata/annotations").and_then(|a| a.get(super::ANNOTATION_NETWORK_PROFILE)).and_then(Value::as_str).unwrap_or(super::DEFAULT_NETWORK_PROFILE);
         let expected = api.node_integrations.network_profile();
@@ -247,6 +252,11 @@ impl AgentHub {
         if let Some(annotations) = node["metadata"]["annotations"].as_object_mut() {
             annotations.remove(ANNOTATION_HOST_SOURCES_APPLIED);
         }
+        let guarded_runtime = features.iter().any(|feature| feature == netpol::REQUIRED_GUARD_FEATURE)
+            && features.iter().any(|feature| feature == netpol::GUARD_FEATURE)
+            && expected == super::DEFAULT_NETWORK_PROFILE
+            && !api.network_dual_stack();
+        node["metadata"]["annotations"][crate::kube::podsecurity::NODE_GUARD] = json!(guarded_runtime.to_string());
         let dra_enabled = api.integrations().enable_dra && features.iter().any(|feature| feature == super::dra::FEATURE);
         if api.integrations().enable_dra {
             node["metadata"]["annotations"][crate::kube::controllers::dra::NODE_ENABLED] = json!(if dra_enabled { "true" } else { "false" });
@@ -254,19 +264,27 @@ impl AgentHub {
         if expected == super::kube_router::PROFILE {
             let mut initial = node.clone();
             set_runtime_unready(&mut initial["status"]);
-            register_node(&api, &initial)?;
+            register_node(&api, &initial, authenticated.as_ref().map(|(_, uid)| uid.as_str()))?;
         } else {
-            register_node(&api, &node)?;
+            register_node(&api, &node, authenticated.as_ref().map(|(_, uid)| uid.as_str()))?;
         }
-        renew_lease(&api, &node_name);
+        let node_uid = authenticated.map(|(_, uid)| uid).or_else(|| {
+            api.get_object("", "nodes", "", &node_name).map(|node| util::uid(&node).to_owned())
+        }).context("Node disappeared during agent registration")?;
+        let mut changes = api.store().subscribe(None).map_err(|err| anyhow::anyhow!("Node change feed: {err:?}"))?.live;
+        anyhow::ensure!(current_node(&api, &node_name, &node_uid).is_some(), "Node disappeared during agent registration");
+        renew_agent_lease(&api, &node_name, &node_uid);
 
         let (tx, mut rx) = mpsc::channel::<Frame>(1024);
         let streams: Arc<Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>> = Arc::default();
         let conn_id = hub.next_conn.fetch_add(1, Ordering::Relaxed);
-        hub.nodes.lock().unwrap().insert(
+        let (replaced, replacement) = tokio::sync::oneshot::channel();
+        if let Some(old) = hub.nodes.lock().unwrap().insert(
             node_name.clone(),
-            NodeConn { id: conn_id, features: features.clone(), tx: tx.clone(), streams: streams.clone() },
-        );
+            NodeConn { id: conn_id, features: features.clone(), tx: tx.clone(), replaced, streams: streams.clone() },
+        ) {
+            let _ = old.replaced.send(());
+        }
         eprintln!("apiserver: node {node_name} connected");
 
         let writer_task = tokio::spawn(async move {
@@ -311,7 +329,7 @@ impl AgentHub {
         let volume_reclaim = features.iter().any(|f| f == super::protocol::VOLUME_RECLAIM_FEATURE);
         let snapshot_frame_limit = service_snapshot.then_some(super::protocol::MAX_FRAME);
         let feed_task = tokio::spawn(feed_pods(
-            api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), volume_reclaim, snapshot_frame_limit, csi,
+            api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), volume_reclaim, snapshot_frame_limit, csi, guarded_runtime,
         ));
 
         let mut status = node.get("status").cloned().unwrap_or_else(|| json!({}));
@@ -325,6 +343,17 @@ impl AgentHub {
                     Err(_) => bail!("no heartbeat from node {node_name} for {}s", AGENT_SILENCE.as_secs()),
                 };
                 let Some(frame) = frame else { break };
+                if let Some(cluster) = api.ha()
+                    && matches!(&frame, Frame::Control(Message::Get { .. }))
+                {
+                    cluster.read_barrier().await.map_err(anyhow::Error::msg)?;
+                }
+                if !hub.nodes.lock().unwrap().get(&node_name).is_some_and(|connection| connection.id == conn_id)
+                    || current_node(&api, &node_name, &node_uid).is_none()
+                {
+                    api.audit_agent_denial(&node_name, "stale-session");
+                    bail!("agent Node identity has changed");
+                }
                 match frame {
                     Frame::Control(Message::DevicePluginResources { resources }) if device_plugin_reports => {
                         if hub.nodes.lock().unwrap().get(&node_name).is_some_and(|c| c.id == conn_id) {
@@ -332,24 +361,24 @@ impl AgentHub {
                                 device_plugin::valid_resource(name) && r.allocatable <= r.capacity
                                     && !node.pointer("/status/capacity").is_some_and(|cap| cap.get(name).is_some())
                             }).collect();
-                            write_device_resources(&api, &node_name, &devices, &resources)?;
+                            write_device_resources(&api, &node_name, &node_uid, &devices, &resources)?;
                             set_device_resources(&mut status, &devices, &resources);
                             devices = resources;
                         }
                     }
                     Frame::Control(Message::Heartbeat) => {
-                        renew_lease(&api, &node_name);
-                        if ensure_ready(&api, &node_name, &status) {
+                        renew_agent_lease(&api, &node_name, &node_uid);
+                        if ensure_ready(&api, &node_name, &node_uid, &status) {
                             let _ = tx.send(Frame::Control(Message::Resync)).await;
                         }
                         let _ = tx.send(Frame::Control(Message::HeartbeatAck)).await;
                     }
                     Frame::Control(Message::RuntimeHeartbeat { ready }) => {
-                        renew_lease(&api, &node_name);
-                        if ready && ensure_ready(&api, &node_name, &status) {
+                        renew_agent_lease(&api, &node_name, &node_uid);
+                        if ready && ensure_ready(&api, &node_name, &node_uid, &status) {
                             let _ = tx.send(Frame::Control(Message::Resync)).await;
                         } else if !ready {
-                            mark_runtime_unready(&api, &node_name);
+                            mark_runtime_unready(&api, &node_name, &node_uid);
                         }
                         let _ = tx.send(Frame::Control(Message::HeartbeatAck)).await;
                     }
@@ -369,11 +398,19 @@ impl AgentHub {
                         }
                     }
 
-                    Frame::Control(Message::PodEvent { namespace, name, uid, event_type, reason, message }) => {
+                    Frame::Control(Message::PodEvent { namespace, name, uid, event_type, reason, message })
+                        if features.iter().any(|feature| feature == super::protocol::POD_EVENTS_FEATURE) =>
+                    {
                         // Only for a pod this node runs, and the same instance.
                         if let Some(pod) = api.get_object("", "pods", &namespace, &name).filter(|p| util::uid(p) == uid && util::s(p, "/spec/nodeName") == node_name) {
                             let event_type = if event_type == "Warning" { "Warning" } else { "Normal" };
-                            util::record_event_counted(&api, &pod, event_type, &reason, &message, "kubelet");
+                            if reason.len() <= 128 && message.len() <= 1024 {
+                                util::record_event_counted(&api, &pod, event_type, &reason, &message, "kubelet");
+                            } else {
+                                api.audit_agent_denial(&node_name, "pod-event-size");
+                            }
+                        } else {
+                            api.audit_agent_denial(&node_name, "pod-event-assignment");
                         }
                     }
                     Frame::Control(msg) => handle_message(&api, &node_name, &tx, &streams, local_backing, msg).await,
@@ -381,6 +418,8 @@ impl AgentHub {
                         let sender = streams.lock().unwrap().get(&stream).cloned();
                         if let Some(sender) = sender {
                             let _ = sender.send(StreamEvent::Data { channel, bytes }).await;
+                        } else {
+                            api.audit_agent_denial(&node_name, "unknown-stream");
                         }
                     }
                     // The agent's output ended; StreamDone follows.
@@ -389,24 +428,43 @@ impl AgentHub {
             }
             Ok::<_, anyhow::Error>(())
         };
+        let node_changed = async {
+            loop {
+                match changes.recv().await {
+                    Ok(event) if event.key.group != "" || event.key.resource != "nodes" || event.key.name != node_name => continue,
+                    Ok(_) | Err(RecvError::Lagged(_)) => {
+                        if current_node(&api, &node_name, &node_uid).is_none() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        };
         let result = tokio::select! {
-            result = messages => result,
+            biased;
+            _ = replacement => Ok(()),
             _ = lost_writer() => Ok(()),
+            _ = node_changed => Ok(()),
+            result = messages => result,
         };
 
         feed_task.abort();
         writer_task.abort();
-        {
+        let removed = {
             let mut nodes = hub.nodes.lock().unwrap();
             if nodes.get(&node_name).is_some_and(|c| c.id == conn_id) {
                 nodes.remove(&node_name);
+                true
+            } else {
+                false
             }
-        }
-        if let Some(session) = source_session {
+        };
+        if removed && let Some(session) = source_session {
             record_host_sources(&api, &node_name, session, &BTreeMap::new());
         }
         streams.lock().unwrap().clear();
-        if let Some(obs) = api.obs.get() {
+        if removed && let Some(obs) = api.obs.get() {
             obs.node_gone(&node_name);
         }
         eprintln!("apiserver: node {node_name} disconnected");
@@ -414,9 +472,41 @@ impl AgentHub {
     }
 }
 
+fn current_node(api: &ApiState, name: &str, uid: &str) -> Option<Value> {
+    api.get_object("", "nodes", "", name).filter(|node| util::uid(node) == uid && !util::is_deleting(node))
+}
+
+fn restrict_hello(node: &mut Value) {
+    use crate::kube::{join::PROVIDED_NODE_IP, netpol::NODE_ADDRESSES};
+    if let Some(labels) = node.pointer_mut("/metadata/labels").and_then(Value::as_object_mut) {
+        labels.retain(|key, value| value.is_string() && matches!(key.as_str(),
+            "kubernetes.io/os" | "kubernetes.io/arch" | "beta.kubernetes.io/os" | "beta.kubernetes.io/arch"));
+    }
+    if let Some(annotations) = node.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut) {
+        annotations.retain(|key, value| value.is_string() && matches!(key.as_str(),
+            ANNOTATION_PUBLIC_KEY | ANNOTATION_ENDPOINT | ANNOTATION_HOST_SOURCE | ANNOTATION_HOST_SOURCE_SESSION
+            | super::ANNOTATION_NETWORK_PROFILE | super::ANNOTATION_SERVICE_DATAPLANE | NODE_ADDRESSES | PROVIDED_NODE_IP));
+    }
+    if let Some(spec) = node.get_mut("spec") {
+        *spec = json!({});
+    }
+    if let Some(status) = node.get_mut("status") {
+        if let Some(fields) = status.as_object_mut() {
+            fields.retain(|key, _| matches!(key.as_str(),
+                "addresses" | "capacity" | "allocatable" | "conditions" | "daemonEndpoints" | "nodeInfo"));
+            if let Some(conditions) = fields.get_mut("conditions").and_then(Value::as_array_mut) {
+                conditions.retain(|c| matches!(util::s(c, "/type"),
+                    "Ready" | "MemoryPressure" | "DiskPressure" | "PIDPressure"));
+            }
+        } else {
+            *status = json!({});
+        }
+    }
+}
+
 /// Create or refresh the Node an agent describes. Retry against the latest
 /// object if a controller writes between the read and either update.
-fn register_node(api: &ApiState, node: &Value) -> Result<(), ApiError> {
+fn register_node(api: &ApiState, node: &Value, expected_uid: Option<&str>) -> Result<(), ApiError> {
     let name = util::name(node);
     let external_cloud = api.integrations().cloud_provider == CloudProvider::External;
     let mut node = node.clone();
@@ -433,15 +523,21 @@ fn register_node(api: &ApiState, node: &Value) -> Result<(), ApiError> {
     }
     let mut retries = 7;
     loop {
-        match refresh_node(api, &name, &node, external_cloud, provided_ip) {
+        match refresh_node(api, &name, &node, external_cloud, provided_ip, expected_uid) {
             Err(e) if retries > 0 && (e.is_conflict() || e.is_already_exists() || e.is_not_found()) => retries -= 1,
             result => return result,
         }
     }
 }
 
-fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool, provided_ip: Option<&str>) -> Result<(), ApiError> {
-    let current = match api.get_object("", "nodes", "", name) {
+fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool, provided_ip: Option<&str>, expected_uid: Option<&str>) -> Result<(), ApiError> {
+    let existing = api.get_object("", "nodes", "", name);
+    if let Some(uid) = expected_uid
+        && !existing.as_ref().is_some_and(|node| util::uid(node) == uid && !util::is_deleting(node))
+    {
+        return Err(ApiError::new(hyper::StatusCode::FORBIDDEN, "Forbidden", "Node identity has changed"));
+    }
+    let current = match existing {
         Some(existing) => {
             let mut updated = existing.clone();
             for field in ["labels", "annotations"] {
@@ -525,9 +621,9 @@ fn node_status(api: &ApiState, current: &Value, mut announced: Value) -> Value {
     announced
 }
 
-fn write_device_resources(api: &ApiState, node: &str, previous: &Resources, resources: &Resources) -> Result<()> {
+fn write_device_resources(api: &ApiState, node: &str, uid: &str, previous: &Resources, resources: &Resources) -> Result<()> {
     for attempt in 0..5 {
-        let Some(current) = api.get_object("", "nodes", "", node) else { return Ok(()) };
+        let Some(current) = current_node(api, node, uid) else { return Ok(()) };
         let mut status = current["status"].clone();
         set_device_resources(&mut status, previous, resources);
         match util::write_status(api, "", "nodes", &current, status) {
@@ -561,11 +657,16 @@ fn micro_time() -> String {
 
 /// Renew (or create) the node's Lease, as the kubelet does. The server's
 /// clock stamps it, so nodes with skewed clocks are judged fairly.
-pub(crate) fn renew_lease(api: &ApiState, node: &str) {
+fn renew_agent_lease(api: &ApiState, node: &str, uid: &str) {
     for _ in 0..3 {
+        if current_node(api, node, uid).is_none() {
+            return;
+        }
+        let owners = json!([{"apiVersion": "v1", "kind": "Node", "name": node, "uid": uid}]);
         let now = micro_time();
         let result = match api.get_object("coordination.k8s.io", "leases", "kube-node-lease", node) {
             Some(mut lease) => {
+                lease["metadata"]["ownerReferences"] = owners;
                 lease["spec"]["renewTime"] = json!(now);
                 lease["spec"]["holderIdentity"] = json!(node);
                 if let Some(cluster) = api.ha() {
@@ -574,18 +675,12 @@ pub(crate) fn renew_lease(api: &ApiState, node: &str) {
                 api.update_object("coordination.k8s.io", "leases", lease).map(|_| ())
             }
             None => {
-                let owner = api.get_object("", "nodes", "", node).map(|n| {
-                    json!([{"apiVersion": "v1", "kind": "Node", "name": node, "uid": util::uid(&n)}])
-                });
                 let mut lease = json!({
                     "apiVersion": "coordination.k8s.io/v1",
                     "kind": "Lease",
-                    "metadata": {"name": node, "namespace": "kube-node-lease"},
+                    "metadata": {"name": node, "namespace": "kube-node-lease", "ownerReferences": owners},
                     "spec": {"holderIdentity": node, "leaseDurationSeconds": LEASE_DURATION_SECS, "renewTime": now, "acquireTime": now},
                 });
-                if let Some(owner) = owner {
-                    lease["metadata"]["ownerReferences"] = owner;
-                }
                 if let Some(cluster) = api.ha() {
                     lease["metadata"]["annotations"][super::super::server::NODE_SERVER_ANNOTATION] = json!(cluster.name);
                 }
@@ -604,8 +699,8 @@ pub(crate) fn renew_lease(api: &ApiState, node: &str) {
 /// marked it otherwise (its Lease expired while the connection stayed up,
 /// e.g. the node slept), post the status it announced again. Returns
 /// whether it did, so the agent re-reports its pods.
-fn ensure_ready(api: &ApiState, node: &str, announced: &Value) -> bool {
-    let Some(current) = api.get_object("", "nodes", "", node) else { return false };
+fn ensure_ready(api: &ApiState, node: &str, uid: &str, announced: &Value) -> bool {
+    let Some(current) = current_node(api, node, uid) else { return false };
     if util::condition_true(&current, "Ready") {
         return false;
     }
@@ -618,8 +713,8 @@ fn ensure_ready(api: &ApiState, node: &str, announced: &Value) -> bool {
     util::write_status(api, "", "nodes", &current, node_status(api, &current, status)).is_ok()
 }
 
-fn mark_runtime_unready(api: &ApiState, node: &str) {
-    let Some(current) = api.get_object("", "nodes", "", node) else { return };
+fn mark_runtime_unready(api: &ApiState, node: &str, uid: &str) {
+    let Some(current) = current_node(api, node, uid) else { return };
     let mut status = current["status"].clone();
     if set_runtime_unready(&mut status) {
         let _ = util::write_status(api, "", "nodes", &current, status);
@@ -852,10 +947,12 @@ const POLICY_BATCH: std::time::Duration = std::time::Duration::from_millis(100);
 fn policy_snapshot(api: &ApiState) -> Option<(crate::kube::netpol::Snapshot, Vec<Value>)> {
     let (policies, _) = api.store().list(crate::kube::netpol::GROUP, crate::kube::netpol::RESOURCE, None);
     let (namespaces, _) = api.store().list("", "namespaces", None);
-    if policies.is_empty() && !namespaces.iter().any(|n| crate::kube::podsecurity::untrusted(Some(n))) {
+    let (pods, _) = api.store().list("", "pods", None);
+    if policies.is_empty() && !namespaces.iter().any(|n| crate::kube::podsecurity::untrusted(Some(n)))
+        && !pods.iter().any(crate::kube::podsecurity::requires_guard)
+    {
         return None;
     }
-    let (pods, _) = api.store().list("", "pods", None);
     let (nodes, _) = api.store().list("", "nodes", None);
     let snapshot = crate::kube::netpol::Snapshot::new(policies, namespaces, &pods).with_nodes(&nodes);
     Some((snapshot, pods))
@@ -1005,6 +1102,7 @@ async fn feed_pods(
     volume_reclaim: bool,
     snapshot_frame_limit: Option<usize>,
     csi: bool,
+    guarded_runtime: bool,
 ) {
     let mut sent: HashMap<String, Value> = HashMap::new();
     let bundled_services = api.node_integrations.service_dataplane.is_builtin();
@@ -1083,6 +1181,9 @@ async fn feed_pods(
         }
         let (pods, listed_rv) = api.store().list("", "pods", None);
         for pod in pods.iter().filter(|p| util::s(p, "/spec/nodeName") == node) {
+            if !guarded_runtime && crate::kube::podsecurity::requires_guard(pod) && !util::is_deleting(pod) {
+                continue;
+            }
             let uid = util::uid(pod);
             let was_sent = previous_pods.remove(&uid).is_some();
             // A reconnect has no sent map. A terminating Pod may already
@@ -1179,13 +1280,15 @@ async fn feed_pods(
                 ("", "pods") if util::s(&event.object, "/spec/nodeName") == node => {
                     let uid = util::uid(&event.object);
                     let ns = event.key.namespace.clone();
-                    if event.event == EventType::Deleted {
+                    let blocked = !guarded_runtime && crate::kube::podsecurity::requires_guard(&event.object)
+                        && !util::is_deleting(&event.object);
+                    if event.event == EventType::Deleted || blocked {
                         if sent.remove(&uid).is_some() {
                             if let Some(n) = namespaces.get_mut(&ns) {
                                 *n = n.saturating_sub(1);
                             }
                         }
-                        let force = event.object.pointer("/metadata/deletionGracePeriodSeconds").and_then(Value::as_i64) == Some(0);
+                        let force = blocked || event.object.pointer("/metadata/deletionGracePeriodSeconds").and_then(Value::as_i64) == Some(0);
                         Message::PodDelete { uid, force }
                     } else {
                         let unknown = !sent.contains_key(&uid);
@@ -1362,31 +1465,41 @@ async fn handle_message(
 ) {
     match msg {
         Message::PodStatus { namespace, name, uid, status } => {
-            apply_pod_status(api, &namespace, &name, &uid, status);
+            if !assigned_pod(api, node, &namespace, &name, &uid) || !status.is_object() {
+                api.audit_agent_denial(node, "pod-status");
+            } else {
+                apply_pod_status(api, node, &namespace, &name, &uid, status);
+            }
         }
         Message::PodTerminated { namespace, name, uid, csi_released, dra_released } => {
-            api.finish_pod_deletion(node, &namespace, &name, &uid, csi_released, dra_released);
+            if assigned_pod(api, node, &namespace, &name, &uid) {
+                api.finish_pod_deletion(node, &namespace, &name, &uid, csi_released, dra_released);
+            } else {
+                api.audit_agent_denial(node, "pod-termination");
+            }
         }
         Message::VolumeReclaimed { name, uid } => {
             if let Err(error) = crate::kube::controllers::local_volume::complete_reclaim(api, node, &name, &uid) {
                 eprintln!("apiserver: local volume reclaim of {name} on {node}: {error}");
             }
         }
-        Message::Get { id, resource, namespace, name } => {
-            let mut object = lookup(api, node, &resource, &namespace, &name);
-            // An agent needs current Node labels for mount affinity. A reclaim
-            // lookup also needs current state before the agent can remove data.
-            if ((resource == "nodes" && namespace.is_empty() && name == node)
-                || resource == "local-volume-reclaim"
-                || (resource == "persistentvolumes"
-                    && object.as_ref().is_some_and(|pv| local_volume::reclaim_requested(pv, node))))
-                && let Some(cluster) = api.ha()
-            {
-                object = match cluster.read_barrier().await {
-                    Ok(()) => lookup(api, node, &resource, &namespace, &name),
-                    Err(_) => None,
-                };
+        Message::Get { id, resource, namespace, name, pod } => {
+            if namespace.is_empty() && pod.is_none() && resource == "kubelet-serving-identity" && name == node {
+                let object = api.kubelet_ca().and_then(|ca| ca.issue_kubelet(node)).ok()
+                    .map(|(cert, key)| json!({"certificate": cert, "key": key}));
+                let _ = tx.send(Frame::Control(Message::GetResult { id, object })).await;
+                return;
             }
+            if namespace.is_empty() && pod.is_none() && resource == "kubelet-access-review" {
+                let code = if let Ok(review) = serde_json::from_str::<Value>(&name) {
+                    api.check_kubelet_access(node, util::s(&review, "/token"), util::s(&review, "/path")).await
+                } else {
+                    401
+                };
+                let _ = tx.send(Frame::Control(Message::GetResult { id, object: Some(json!({"code": code})) })).await;
+                return;
+            }
+            let mut object = lookup(api, node, &resource, &namespace, &name, pod.as_ref());
             if resource == "persistentvolumes" && object.as_ref().is_some_and(|pv| {
                 // Older agents use this lookup as their final reclaim check.
                 (local_volume::reclaim_requested(pv, node) && local_volume::reclaim_blocked(api, pv))
@@ -1396,6 +1509,9 @@ async fn handle_message(
                         && local_volume::managed_node(pv).is_none())
             }) {
                 object = None;
+            }
+            if object.is_none() {
+                api.audit_agent_denial(node, "lookup-unavailable");
             }
             let _ = tx.send(Frame::Control(Message::GetResult { id, object })).await;
         }
@@ -1410,18 +1526,50 @@ async fn handle_message(
                 let _ = sender.send(StreamEvent::Done { exit_code, error }).await;
             }
         }
-        Message::Hello { .. } => {}
-        other => eprintln!("apiserver: unexpected message from agent: {other:?}"),
+        _ => api.audit_agent_denial(node, "unexpected-message"),
     }
 }
 
+fn assigned_pod(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str) -> bool {
+    !uid.is_empty() && api.get_object("", "pods", ns, name).is_some_and(|pod| {
+        util::uid(&pod) == uid && util::s(&pod, "/spec/nodeName") == node
+    })
+}
+
+pub(in crate::kube) fn referenced_object(api: &ApiState, node: &str, resource: &str, ns: &str, name: &str) -> bool {
+    lookup(api, node, resource, ns, name, None).is_some()
+}
+
 /// Objects an agent may read: only what pods need.
-fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &str) -> Option<Value> {
+fn lookup(
+    api: &ApiState,
+    node: &str,
+    resource: &str,
+    namespace: &str,
+    name: &str,
+    identity: Option<&PodIdentity>,
+) -> Option<Value> {
+    let assigned = |pod: &Value| {
+        util::s(pod, "/spec/nodeName") == node && util::is_active(pod) && !util::uid(pod).is_empty()
+    };
+    let scoped = match identity {
+        Some(identity) => Some(api.get_object("", "pods", &identity.namespace, &identity.name)
+            .filter(|pod| assigned(pod) && util::uid(pod) == identity.uid)?),
+        None => None,
+    };
+    // Compatibility for requests from agents that predate PodIdentity. Only
+    // derive authority from a live reference on this node.
+    let on_node = |namespace: Option<&str>, matches: &dyn Fn(&Value) -> bool| {
+        if let Some(pod) = &scoped {
+            return namespace.is_none_or(|ns| util::s(pod, "/metadata/namespace") == ns) && matches(pod);
+        }
+        api.store().list("", "pods", namespace).0.iter().any(|pod| assigned(pod) && matches(pod))
+    };
     match resource {
         "dra-claim-context" if api.integrations().enable_dra => {
             let request: Value = serde_json::from_str(name).ok()?;
             let pod = api.get_object("", "pods", namespace, request.get("name")?.as_str()?)?;
-            if util::s(&pod, "/spec/nodeName") != node || pod["metadata"]["uid"] != request["uid"] {
+            if !assigned(&pod) || pod["metadata"]["uid"] != request["uid"] {
                 return None;
             }
             Some(match crate::kube::controllers::dra::node_claims(api, &pod) {
@@ -1433,49 +1581,128 @@ fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &st
         super::csi::expansion::RESOURCE if api.integrations().enable_csi => super::csi::expansion::handle(api, node, namespace, name),
         "csi-inline-volume-context" if api.integrations().enable_csi => super::csi::server::inline_volume_context(api, node, namespace, name),
         // `name`: a `clusterTrustBundle` projection (JSON).
-        "clustertrustbundles" => Some(trust_bundles(api, &serde_json::from_str(name).ok()?)),
+        "clustertrustbundles" if namespace.is_empty() => {
+            let projection = serde_json::from_str(name).ok()?;
+            on_node(None, &|pod| projections(pod, "clusterTrustBundle").any(|p| *p == projection))
+                .then(|| trust_bundles(api, &projection))
+        }
         "podcertificaterequests" => {
             let pcr = api.get_object(certificates::GROUP, resource, namespace, name)?;
-            (util::s(&pcr, "/spec/nodeName") == node).then_some(pcr)
+            let pod = api.get_object("", "pods", namespace, util::s(&pcr, "/spec/podName"))?;
+            let node_object = api.get_object("", "nodes", "", node)?;
+            (assigned(&pod)
+                && scoped.as_ref().is_none_or(|requested| util::uid(requested) == util::uid(&pod))
+                && util::s(&pcr, "/spec/podUID") == util::uid(&pod)
+                && util::s(&pcr, "/spec/nodeName") == node
+                && util::s(&pcr, "/spec/nodeUID") == util::uid(&node_object)).then_some(pcr)
         }
         // `name`: JSON {podName, source, signerName, maxExpirationSeconds,
         // stubPKCS10Request, unverifiedUserAnnotations}.
-        "podcertificaterequests/create" => Some(match create_pcr(api, node, namespace, name) {
+        "podcertificaterequests/create" => Some(match create_pcr(api, node, namespace, name, scoped.as_ref()) {
             Ok(pcr) => pcr,
             Err(e) => json!({"error": e}),
         }),
-        "configmaps" | "secrets" | "persistentvolumeclaims" | "serviceaccounts" => {
-            api.get_object("", resource, namespace, name)
+        "configmaps" | "secrets" => {
+            on_node(Some(namespace), &|pod| references_object(pod, resource, name))
+                .then(|| api.get_object("", resource, namespace, name)).flatten()
         }
-        "local-volume-reclaim" if namespace.is_empty() => local_volume::authorized_reclaim(api, node, name),
-        "persistentvolumes" => api.get_object("", resource, "", name),
+        "persistentvolumeclaims" => {
+            on_node(Some(namespace), &|pod| references_claim(pod, name))
+                .then(|| api.get_object("", resource, namespace, name)).flatten()
+        }
+        "serviceaccounts" => {
+            on_node(Some(namespace), &|pod| service_account(pod) == name)
+                .then(|| api.get_object("", resource, namespace, name)).flatten()
+        }
+        "local-volume-reclaim" if namespace.is_empty() && identity.is_none() => local_volume::authorized_reclaim(api, node, name),
+        "persistentvolumes" if namespace.is_empty() => {
+            if identity.is_none() && let Some(pv) = local_volume::authorized_reclaim(api, node, name) {
+                return Some(pv);
+            }
+            let volume = api.get_object("", resource, "", name)?;
+            let ns = util::s(&volume, "/spec/claimRef/namespace");
+            let name = util::s(&volume, "/spec/claimRef/name");
+            let claim = api.get_object("", "persistentvolumeclaims", ns, name)?;
+            (util::claim_bound_to_volume(&claim, &volume)
+                && on_node(Some(ns), &|pod| references_claim(pod, name))).then_some(volume)
+        }
         "nodes" if namespace.is_empty() && name == node => api.get_object("", resource, "", node),
-        "runtimeclasses" => api.get_object("node.k8s.io", resource, "", name),
-        // `name` is the service account, or JSON {"sa", "pod", "audience", "expirationSeconds"}.
+        "runtimeclasses" if namespace.is_empty() => {
+            on_node(None, &|pod| util::s(pod, "/spec/runtimeClassName") == name)
+                .then(|| api.get_object("node.k8s.io", resource, "", name)).flatten()
+        }
         "token" => {
-            let (sa, pod, aud, exp) = match serde_json::from_str::<Value>(name) {
-                Ok(v) if v.is_object() => (
-                    util::s(&v, "/sa").to_string(),
-                    util::s(&v, "/pod").to_string(),
-                    util::s(&v, "/audience").to_string(),
-                    v.get("expirationSeconds").and_then(Value::as_i64),
-                ),
-                _ => (name.to_string(), String::new(), String::new(), None),
-            };
-            let audiences = if aud.is_empty() { Vec::new() } else { vec![aud] };
-            let bound = (!pod.is_empty()).then_some(crate::kube::sa_token::BoundObjectRef { api_version: "v1", kind: "Pod", name: &pod, uid: None });
-            let exp = exp.unwrap_or(crate::kube::sa_token::PROJECTED_TOKEN_LIFETIME);
-            let exp = if api.authz.tokens.kubernetes_authentication {
-                exp.clamp(600, 1 << 32)
-            } else if exp == crate::kube::sa_token::PROJECTED_TOKEN_LIFETIME {
-                crate::kube::sa_token::EXTENDED_PROJECTED_TOKEN_LIFETIME
-            } else {
-                exp.max(600)
-            };
-            api.mint_token(namespace, &sa, audiences, exp, bound).ok().map(|(token, _)| json!({"token": token}))
+            let request: Value = serde_json::from_str(name).ok()?;
+            let pod = api.get_object("", "pods", namespace, request.get("pod")?.as_str()?)?;
+            let account = service_account(&pod);
+            if !assigned(&pod) || request["sa"].as_str() != Some(account)
+                || scoped.as_ref().is_some_and(|requested| util::uid(requested) != util::uid(&pod))
+            {
+                return None;
+            }
+            let audience = request.get("audience").and_then(Value::as_str).unwrap_or_default();
+            let expiration = token_lifetime(&request);
+            if !projections(&pod, "serviceAccountToken").any(|p|
+                util::s(p, "/audience") == audience && token_lifetime(p) == expiration)
+            {
+                return None;
+            }
+            api.mint_agent_token(&pod, account, audience, expiration)
+                .map(|token| json!({"token": token}))
         }
         _ => None,
     }
+}
+
+fn array_at<'a>(object: &'a Value, path: &str) -> &'a [Value] {
+    object.pointer(path).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+fn projections<'a>(pod: &'a Value, field: &'a str) -> impl Iterator<Item = &'a Value> {
+    array_at(pod, "/spec/volumes").iter()
+        .flat_map(|volume| array_at(volume, "/projected/sources"))
+        .filter_map(move |source| source.get(field))
+}
+
+fn service_account(pod: &Value) -> &str {
+    match util::s(pod, "/spec/serviceAccountName") {
+        "" => "default",
+        name => name,
+    }
+}
+
+fn token_lifetime(value: &Value) -> i64 {
+    value.get("expirationSeconds").and_then(Value::as_i64)
+        .unwrap_or(crate::kube::sa_token::PROJECTED_TOKEN_LIFETIME)
+}
+
+fn references_claim(pod: &Value, name: &str) -> bool {
+    !name.is_empty() && array_at(pod, "/spec/volumes").iter().any(|volume| {
+        util::s(volume, "/persistentVolumeClaim/claimName") == name
+            || (volume.get("ephemeral").is_some()
+                && format!("{}-{}", util::name(pod), util::s(volume, "/name")) == name)
+    })
+}
+
+fn references_object(pod: &Value, resource: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if super::volumes::uses_object(pod, resource, name)
+        || (resource == "secrets" && array_at(pod, "/spec/imagePullSecrets")
+            .iter().any(|secret| util::s(secret, "/name") == name))
+    {
+        return true;
+    }
+    let (from, key) = if resource == "secrets" {
+        ("/secretRef/name", "/valueFrom/secretKeyRef/name")
+    } else {
+        ("/configMapRef/name", "/valueFrom/configMapKeyRef/name")
+    };
+    ["/spec/containers", "/spec/initContainers", "/spec/ephemeralContainers"].iter()
+        .flat_map(|path| array_at(pod, path))
+        .any(|c| array_at(c, "/envFrom").iter().any(|e| util::s(e, from) == name)
+            || array_at(c, "/env").iter().any(|e| util::s(e, key) == name))
 }
 
 /// The trust bundles a `clusterTrustBundle` projection selects:
@@ -1503,21 +1730,33 @@ pub const PCR_SOURCE_LABEL: &str = "litek8s.dev/pod-certificate-source";
 /// pod, service account and node identities from the store (an agent can
 /// only ask for its own pods), owned by the pod. Earlier finished requests
 /// of the same projection are removed.
-fn create_pcr(api: &ApiState, node: &str, ns: &str, request: &str) -> Result<Value, String> {
+fn create_pcr(api: &ApiState, node: &str, ns: &str, request: &str, scoped: Option<&Value>) -> Result<Value, String> {
     let req: Value = serde_json::from_str(request).map_err(|e| format!("bad request: {e}"))?;
     let pod_name = util::s(&req, "/podName");
     let pod = api.get_object("", "pods", ns, pod_name).ok_or_else(|| format!("pod {ns}/{pod_name} not found"))?;
-    if util::s(&pod, "/spec/nodeName") != node {
-        return Err(format!("pod {ns}/{pod_name} is not on node {node}"));
+    if util::s(&pod, "/spec/nodeName") != node || !util::is_active(&pod)
+        || scoped.is_some_and(|requested| util::uid(requested) != util::uid(&pod))
+    {
+        return Err("Pod certificate request is outside this agent's current assignment".into());
     }
-    let sa_name = match util::s(&pod, "/spec/serviceAccountName") {
-        "" => "default",
-        sa => sa,
-    };
+    let source = util::s(&req, "/source");
+    let projection = source.rsplit_once('-')
+        .and_then(|(name, index)| Some((name, index.parse::<usize>().ok()?)))
+        .and_then(|(name, index)| array_at(&pod, "/spec/volumes").iter()
+            .find(|volume| util::s(volume, "/name") == name)
+            .and_then(|volume| array_at(volume, "/projected/sources").get(index)))
+        .and_then(|source| source.get("podCertificate"))
+        .ok_or("Pod certificate request does not match a projection")?;
+    if req["signerName"] != projection["signerName"]
+        || req["maxExpirationSeconds"] != projection["maxExpirationSeconds"]
+        || req["unverifiedUserAnnotations"] != projection["userAnnotations"]
+    {
+        return Err("Pod certificate request does not match its projection".into());
+    }
+    let sa_name = service_account(&pod);
     let sa = api.get_object("", "serviceaccounts", ns, sa_name).ok_or_else(|| format!("serviceaccount {ns}/{sa_name} not found"))?;
     let node_obj = api.get_object("", "nodes", "", node).ok_or_else(|| format!("node {node} not found"))?;
     let pod_uid = util::uid(&pod);
-    let source = util::s(&req, "/source");
     let (existing, _) = api.store().list(certificates::GROUP, "podcertificaterequests", Some(ns));
     for old in existing.iter().filter(|p| {
         util::s(p, "/spec/podUID") == pod_uid && util::s(p, &format!("/metadata/labels/{}", PCR_SOURCE_LABEL.replace('/', "~1"))) == source
@@ -1614,10 +1853,10 @@ fn waiting_events(pod: &Value, status: &Value) -> Vec<(&'static str, &'static st
 
 /// Store a pod status reported by its node, keeping conditions owned by the
 /// control plane (PodScheduled, DisruptionTarget).
-fn apply_pod_status(api: &ApiState, ns: &str, name: &str, uid: &str, mut status: Value) {
+fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str, mut status: Value) {
     for _ in 0..8 {
         let Some(pod) = api.get_object("", "pods", ns, name) else { return };
-        if util::uid(&pod) != uid {
+        if util::uid(&pod) != uid || util::s(&pod, "/spec/nodeName") != node || !status.is_object() {
             return;
         }
         let kept: Vec<Value> = util::conditions_of(&pod)
@@ -1677,12 +1916,12 @@ mod tests {
         api.create_object("", "nodes", None, json!({"metadata": {"name": "other"}})).unwrap();
         current["metadata"]["labels"]["storage.example.com/disk"] = json!("ssd");
         api.update_object("", "nodes", current).unwrap();
-        let current = lookup(&api, "worker", "nodes", "", "worker").unwrap();
+        let current = lookup(&api, "worker", "nodes", "", "worker", None).unwrap();
         assert_eq!(util::s(&current, "/metadata/name"), "worker");
         assert_eq!(current["metadata"]["labels"]["storage.example.com/disk"], "ssd");
         assert_eq!(advertised["metadata"]["labels"]["storage.example.com/disk"], Value::Null);
-        assert!(lookup(&api, "worker", "nodes", "", "other").is_none());
-        assert!(lookup(&api, "worker", "nodes", "default", "worker").is_none());
+        assert!(lookup(&api, "worker", "nodes", "", "other", None).is_none());
+        assert!(lookup(&api, "worker", "nodes", "default", "worker", None).is_none());
     }
 
     #[tokio::test]
@@ -1715,7 +1954,7 @@ mod tests {
         let streams = Arc::new(Mutex::new(HashMap::new()));
         for expect_visible in [false, true] {
             handle_message(&api, "worker", &tx, &streams, true, Message::Get {
-                id: 1, resource: "persistentvolumes".into(), namespace: String::new(), name: "disk".into(),
+                id: 1, resource: "persistentvolumes".into(), namespace: String::new(), name: "disk".into(), pod: None,
             }).await;
             let Some(Frame::Control(Message::GetResult { object, .. })) = rx.recv().await else {
                 panic!("missing volume lookup response");
@@ -1858,7 +2097,7 @@ mod tests {
             "spec": {"nodeName": "n1"},
         })).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, true, Some(512), false));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, true, Some(512), false, true));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if matches!(rx.recv().await.unwrap(), Frame::Control(Message::SyncDone)) {
@@ -1963,7 +2202,7 @@ mod tests {
             "status": {"phase": "Running"},
         })).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
-        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), true));
+        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), true, true));
         assert!(futures_util::poll!(&mut feed).is_pending());
         assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::Peers { .. })));
         assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::ServiceSnapshot { more: true, .. })));
@@ -2004,7 +2243,7 @@ mod tests {
             "spec": {"nodeName": "n1"},
         })).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
-        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false));
+        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false, true));
         assert!(futures_util::poll!(&mut feed).is_pending());
         let mut initial = Vec::new();
         while let Ok(frame) = rx.try_recv() {
@@ -2085,7 +2324,7 @@ mod tests {
         let old_pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
         let uid = util::uid(&old_pod);
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(frame) = rx.recv().await {
                 if matches!(frame, Frame::Control(Message::SyncDone)) {
@@ -2108,7 +2347,7 @@ mod tests {
     async fn an_empty_service_resync_is_bracketed_by_the_feed() {
         let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             // Finish the first sync, then install a store snapshot without
             // Services. The same connection sends a new full sync.
@@ -2184,16 +2423,15 @@ mod tests {
             assert_eq!(destination().confirmed_host_source, None);
             let next = HostSourceMapping { session: 11, ..mapping };
             let (mut dest, mut dest_write) = connect(&api, "dest", 2, Some(21)).await;
-            confirm(&mut old_dest, &mut old_write, next).await;
+            while read_frame(&mut old_dest).await.unwrap().is_some() {}
+            drop(old_write);
             assert_eq!(destination().confirmed_host_source, None);
             confirm(&mut dest, &mut dest_write, next).await;
-            assert_eq!(destination().confirmed_host_source, Some(next));
-            confirm(&mut old_dest, &mut old_write, mapping).await;
             assert_eq!(destination().confirmed_host_source, Some(next));
 
             let (_legacy_replacement, _legacy_replacement_write) = connect(&api, "dest", 2, None).await;
             assert_eq!(destination().confirmed_host_source, None);
-            confirm(&mut dest, &mut dest_write, next).await;
+            while read_frame(&mut dest).await.unwrap().is_some() {}
             assert_eq!(destination().confirmed_host_source, None);
         }).await.unwrap();
     }
@@ -2205,7 +2443,7 @@ mod tests {
         let mut pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
         let uid = util::uid(&pod);
         let (tx, mut rx) = mpsc::channel(1);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false, true));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Frame::Control(Message::PodUpsert { .. }) = rx.recv().await.unwrap() {
@@ -2251,7 +2489,7 @@ mod tests {
         let finished = put_pod(&api, finished);
         let cascaded = put_pod(&api, pod("cascaded", "n1", "web", "10.42.0.6"));
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true));
         let server = tokio::spawn(crate::kube::serve_listener(api, listener));
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(frame) = rx.recv().await {

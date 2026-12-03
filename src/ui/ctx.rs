@@ -71,7 +71,7 @@ pub fn detect(cluster: &Cluster, dev_port: Option<u16>) -> Contexts {
     let ctx_host = docker_context_host(&docker_context).unwrap_or_default();
     let path = kubeconfig::default_path();
     let (kube_context, server) = kubeconfig::current(&path).unwrap_or_default();
-    let dev_server = dev_port.map(|p| format!("http://127.0.0.1:{p}"));
+    let dev_server = dev_port.and_then(|_| crate::dev::cluster_state(&cluster.name)).map(|state| state.server());
     Contexts {
         docker_host_is_litek8s: docker_host_env.as_deref().is_some_and(|h| same_host(h, &ours)),
         docker_host_env,
@@ -205,7 +205,7 @@ pub fn switch_kube(on: bool, cluster: &Cluster, dev_port: Option<u16>) -> Result
             remember("kube_context_before", &current);
         }
         match dev_port {
-            Some(port) => kubeconfig::install(&path, &context, &format!("http://127.0.0.1:{port}"), true)?,
+            Some(_) => crate::dev::install_context(&crate::dev::cluster_state(&cluster.name).context("dev cluster stopped")?, true)?,
             None => kubeconfig::set_current(&path, &context).with_context(|| format!("start {} first (it adds the {context} context)", cluster.name))?,
         }
         return Ok(format!("kubectl context: {context}"));

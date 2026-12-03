@@ -545,6 +545,10 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     };
     for node in &nodes {
         let node_name = s(node, "/metadata/name");
+        if crate::kube::podsecurity::requires_guard(&pod) && !crate::kube::podsecurity::node_has_guard(node) {
+            reasons.push("node did not report the required workload guard".into());
+            continue;
+        }
         if let Err(reason) = volume_constraints(node) {
             reasons.push(reason.into());
             continue;
@@ -749,7 +753,8 @@ fn preempt<'a>(
     let daemon = is_daemon_pod(pod);
     let mine = priority(pod);
     let eligible_node = |node: &Value| {
-        volume_fits(node)
+        (!crate::kube::podsecurity::requires_guard(pod) || crate::kube::podsecurity::node_has_guard(node))
+            && volume_fits(node)
             && node_fits_constraints(&spec, node, daemon).is_ok()
             && spread.is_none_or(|spread| spread.has_hard_labels(node))
     };

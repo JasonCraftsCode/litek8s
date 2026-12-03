@@ -1,0 +1,106 @@
+//! Kubernetes HTTP permissions that depend on a Node and its assignments.
+
+use serde_json::{Value, json};
+
+use super::{
+    authn::{NODES, forbidden},
+    controllers::util::{self, s},
+    rbac::{Attributes, Decision, UserInfo},
+    registry::ResourceType,
+    server::{ApiError, ApiState},
+};
+
+pub(super) fn node_name(user: &UserInfo) -> Option<&str> {
+    let name = user.username.strip_prefix("system:node:")?;
+    (!name.is_empty() && user.groups.iter().any(|group| group == NODES)).then_some(name)
+}
+
+pub(super) fn decide(api: &ApiState, user: &UserInfo, attrs: &Attributes) -> Option<Decision> {
+    let node = node_name(user)?;
+    if !attrs.resource_request || user.is_master() {
+        return None;
+    }
+    let group = attrs.api_group.as_str();
+    let resource = attrs.resource.as_str();
+    let verb = attrs.verb.as_str();
+    let sub = attrs.subresource.as_str();
+    let exists = api.get_object("", "nodes", "", node).is_some_and(|node| !util::is_deleting(&node));
+    let owned_pod = || api.get_object("", "pods", &attrs.namespace, &attrs.name)
+        .is_some_and(|pod| s(&pod, "/spec/nodeName") == node);
+    let allowed = match (group, resource, sub, verb) {
+        ("", "nodes", "" | "status", "get") => exists && attrs.name == node,
+        ("", "nodes", "" | "status", "patch" | "update") => exists && attrs.name == node,
+        ("", "pods", "" | "status", "get") => exists && owned_pod(),
+        ("", "pods", "status", "update" | "patch") => exists && owned_pod(),
+        ("", "secrets" | "configmaps" | "serviceaccounts" | "persistentvolumeclaims" | "persistentvolumes", "", "get")
+        | ("node.k8s.io", "runtimeclasses", "", "get") => {
+            exists && super::agent::hub::referenced_object(api, node, resource, &attrs.namespace, &attrs.name)
+        }
+        ("", "pods" | "nodes" | "secrets" | "configmaps" | "serviceaccounts" | "persistentvolumeclaims" | "persistentvolumes", _, _)
+        | ("node.k8s.io", "runtimeclasses", _, _) => false,
+        _ => return None,
+    };
+    Some(Decision {
+        allowed,
+        reason: if allowed { "Node authorizer: assigned object" } else { "Node authorizer: object is outside the current node scope" }.into(),
+    })
+}
+
+pub(super) fn restrict_update(
+    user: Option<&UserInfo>,
+    rt: &ResourceType,
+    old: &Value,
+    new: &mut Value,
+    subresource: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(user) = user.filter(|user| !user.is_master()) else { return Ok(()) };
+    let Some(node) = node_name(user) else { return Ok(()) };
+    let name = util::name(old);
+    let reject = || forbidden(user, &Attributes::resource("update", &rt.group, &rt.plural, s(old, "/metadata/namespace"), &name));
+    match (rt.group.as_str(), rt.plural.as_str(), subresource) {
+        ("", "nodes", Some("status")) if name == node => {
+            if old.get("spec") != new.get("spec") || old["metadata"]["labels"] != new["metadata"]["labels"]
+                || old["metadata"]["annotations"] != new["metadata"]["annotations"] {
+                return Err(reject());
+            }
+        }
+        ("", "nodes", None) if name == node => {
+            if old.get("spec") != new.get("spec")
+                || ["uid", "ownerReferences", "finalizers", "annotations"]
+                    .iter().any(|field| old["metadata"][field] != new["metadata"][field])
+            {
+                return Err(reject());
+            }
+            for key in [old, &*new].into_iter().flat_map(|object| {
+                object.pointer("/metadata/labels").and_then(Value::as_object).into_iter().flat_map(|labels| labels.keys())
+            }) {
+                if old["metadata"]["labels"][key] != new["metadata"]["labels"][key] && !matches!(key.as_str(),
+                    "kubernetes.io/os" | "kubernetes.io/arch" | "beta.kubernetes.io/os" | "beta.kubernetes.io/arch")
+                {
+                    return Err(reject());
+                }
+            }
+        }
+        ("", "pods", Some("status")) if s(old, "/spec/nodeName") == node => {
+            if old.get("spec") != new.get("spec") {
+                return Err(reject());
+            }
+            let mut conditions: Vec<Value> = util::conditions_of(new).into_iter()
+                .filter(|condition| !control_plane_condition(condition)).collect();
+            conditions.extend(util::conditions_of(old).into_iter().filter(control_plane_condition));
+            new["status"]["conditions"] = json!(conditions);
+            if let Some(claims) = old.pointer("/status/resourceClaimStatuses") {
+                new["status"]["resourceClaimStatuses"] = claims.clone();
+            } else if let Some(status) = new["status"].as_object_mut() {
+                status.remove("resourceClaimStatuses");
+            }
+        }
+        ("", "nodes" | "pods", _) => return Err(reject()),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn control_plane_condition(condition: &Value) -> bool {
+    matches!(s(condition, "/type"), "PodScheduled" | "DisruptionTarget")
+}

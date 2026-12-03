@@ -58,6 +58,8 @@ impl Server {
             Default::default()
         };
         let config = ApiServerConfig {
+            allow_http: true,
+        pod_security_baseline: false,
             integrations,
             node_integrations: Default::default(),
             listen: addr.parse().unwrap(),
@@ -512,15 +514,25 @@ async fn linearizable_under_leader_kills_and_partitions() {
     }));
 
     // Nemesis: partition the leader away, heal; kill the leader, restart it.
+    use rustls::pki_types::pem::PemObject;
+    let stored: Value = serde_json::from_slice(&std::fs::read(root.path().join("s1/tls.json")).unwrap()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(rustls::pki_types::CertificateDer::from_pem_slice(stored["ca_pem"].as_str().unwrap().as_bytes()).unwrap()).unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth(),
+    ));
     let partition = |from: String, to: Vec<String>, blocked: bool| {
         let secret = secret.clone();
+        let tls = tls.clone();
         async move {
             let body = json!({"addrs": to, "blocked": blocked}).to_string();
             let req = format!(
                 "POST /apis/server.litek8s.dev/v1/debug/partition HTTP/1.1\r\nHost: {from}\r\nAuthorization: Bearer {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            if let Ok(mut s) = tokio::net::TcpStream::connect(&from).await {
+            if let Ok(stream) = tokio::net::TcpStream::connect(&from).await {
+                let mut s = tls.connect("kubernetes.default.svc".try_into().unwrap(), stream).await.unwrap();
                 let _ = s.write_all(req.as_bytes()).await;
                 let mut sink = Vec::new();
                 let _ = s.read_to_end(&mut sink).await;

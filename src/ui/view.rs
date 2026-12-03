@@ -49,6 +49,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     match &app.overlay {
         Overlay::None => {}
         Overlay::Help => help(f, &t, area),
+        Overlay::Security => security_detail(f, app, &t, area),
         Overlay::Confirm { title, lines, .. } => confirm(f, &t, title, lines, area),
         Overlay::Input { prompt, value, error, kind } => input(f, &t, prompt, value, error.as_deref(), kind, area),
         Overlay::NewCluster(form) => new_cluster(f, app, &t, form, area),
@@ -131,6 +132,15 @@ fn badge(app: &App, t: &Theme, room: usize) -> Vec<Span<'static>> {
         (None, _) => app.cluster.clone(),
     };
     let mut parts: Vec<String> = Vec::new();
+    if let Some(status) = &h.security {
+        use super::app::SecuritySample;
+        parts.push(match status {
+            SecuritySample::Active(details, count) if details.len() > *count => format!("{count} warnings, incomplete [F8]"),
+            SecuritySample::Active(_, count) => format!("{count} warnings [F8]"),
+            SecuritySample::Forbidden => "Security access denied [F8]".into(),
+            SecuritySample::Unavailable => "Security unavailable [F8]".into(),
+        });
+    }
     match h.status {
         DevStatus::Up | DevStatus::Starting => {
             if h.status == DevStatus::Starting {
@@ -2094,6 +2104,23 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
     ("Apps", &[("enter", "open"), ("s", "sync"), ("r R", "refresh"), ("T", "stop"), ("D", "diff"), ("A", "sets")]),
     ("Logs", &[("f", "follow"), ("w", "wrap"), ("PgUp PgDn", "scroll"), ("g G", "top/end"), ("esc", "back")]),
 ];
+
+fn security_detail(f: &mut Frame, app: &App, t: &Theme, area: Rect) {
+    use super::app::SecuritySample;
+    let details = match &app.home.security {
+        Some(SecuritySample::Active(details, _)) if !details.is_empty() => details.clone(),
+        Some(SecuritySample::Active(_, _)) => vec!["No active security warnings.".into()],
+        Some(SecuritySample::Forbidden) => vec!["This context cannot read the security status. Ask an administrator to grant the litek8s:security-viewer ClusterRole.".into()],
+        _ => vec!["Security status is unavailable.".into()],
+    };
+    let width = 78.min(area.width.saturating_sub(2));
+    let rows: usize = details.iter().map(|line| line.chars().count().div_ceil(width.saturating_sub(4).max(1) as usize)).sum();
+    let rect = centered(area, width, (rows + details.len() + 3) as u16);
+    let content: Vec<Line> = details.into_iter().flat_map(|detail| [Line::raw(detail), Line::raw("")]).collect();
+    f.render_widget(Clear, rect);
+    f.render_widget(Paragraph::new(content).wrap(Wrap { trim: false })
+        .block(t.dialog("Security · any key closes", t.accent).padding(Padding::horizontal(1))), rect);
+}
 
 fn help(f: &mut Frame, t: &Theme, area: Rect) {
     let r = centered(area, 78, HELP.len() as u16 + 9);

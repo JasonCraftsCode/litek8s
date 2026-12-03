@@ -356,18 +356,27 @@ impl Link {
     }
 
     pub(crate) async fn get(&self, resource: &str, namespace: &str, name: &str) -> Result<Option<Value>> {
+        self.get_with_identity(None, resource, namespace, name).await
+    }
+
+    pub(super) async fn get_for_pod(&self, pod: &Value, resource: &str, namespace: &str, name: &str) -> Result<Option<Value>> {
+        self.get_with_identity(Some(protocol::PodIdentity::of(pod)), resource, namespace, name).await
+    }
+
+    async fn get_with_identity(&self, pod: Option<protocol::PodIdentity>, resource: &str, namespace: &str, name: &str) -> Result<Option<Value>> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
-        let msg = Message::Get { id, resource: resource.into(), namespace: namespace.into(), name: name.into() };
+        let msg = Message::Get { id, resource: resource.into(), namespace: namespace.into(), name: name.into(), pod };
         if self.tx.send(Frame::Control(msg)).await.is_err() {
+            self.pending.lock().unwrap().remove(&id);
             bail!("disconnected from the API server");
         }
         match tokio::time::timeout(Duration::from_secs(15), rx).await {
             Ok(Ok(obj)) => Ok(obj),
             _ => {
                 self.pending.lock().unwrap().remove(&id);
-                bail!("lookup of {resource} {namespace}/{name} timed out")
+                bail!("lookup of {resource} timed out")
             }
         }
     }
@@ -1107,6 +1116,11 @@ impl<R: PodRuntime> Agent<R> {
         }
         if self.netpol.is_some() {
             features.extend([netpol::FEATURE, netpol::GUARD_FEATURE].map(str::to_string));
+            if self.runtime().scheme() == "crun" && self.config().node.pointer("/spec/podCIDRs")
+                .and_then(Value::as_array).is_none_or(|cidrs| cidrs.len() <= 1)
+            {
+                features.push(netpol::REQUIRED_GUARD_FEATURE.into());
+            }
         }
         tx.send(Frame::Control(Message::Hello { node, features }))
             .await

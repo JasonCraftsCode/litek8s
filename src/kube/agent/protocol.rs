@@ -45,6 +45,25 @@ pub const LOCAL_BACKING_FEATURE: &str = "local-volume-backing";
 /// The agent respects the cluster's LoadBalancer owner.
 pub const LOAD_BALANCER_OWNER_FEATURE: &str = "load-balancer-owner";
 
+/// Identity of the Pod whose current assignment authorizes a lookup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PodIdentity {
+    pub namespace: String,
+    pub name: String,
+    pub uid: String,
+}
+
+impl PodIdentity {
+    pub(super) fn of(pod: &Value) -> Self {
+        use crate::kube::controllers::util::{name, s, uid};
+        Self {
+            namespace: s(pod, "/metadata/namespace").to_owned(),
+            name: name(pod),
+            uid: uid(pod).to_owned(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
@@ -70,7 +89,14 @@ pub enum Message {
     },
     /// Look up an object a pod needs (configmaps, secrets, claims, volumes)
     /// or mint a service account token (`resource: "token"`).
-    Get { id: u64, resource: String, namespace: String, name: String },
+    Get {
+        id: u64,
+        resource: String,
+        namespace: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pod: Option<PodIdentity>,
+    },
     /// The registered CSI drivers and their topology on this node.
     CsiNode { drivers: Vec<super::csi::DriverReport> },
     /// The complete set of extended resources supplied by device plugins.

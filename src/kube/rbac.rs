@@ -532,7 +532,6 @@ async fn follow_changes(state: Arc<ApiState>) {
 /// group × resource × name (or URL) `wanted` names is allowed by one of
 /// them. A `*` in `wanted` is only covered by a `*`.
 pub fn covers(held: &[&Rule], wanted: &Rule) -> bool {
-    let allowed = |a: &Attributes| held.iter().any(|r| r.allows(a));
     if !wanted.non_resource_urls.is_empty() {
         return wanted.verbs.iter().all(|v| {
             wanted.non_resource_urls.iter().all(|u| {
@@ -543,30 +542,29 @@ pub fn covers(held: &[&Rule], wanted: &Rule) -> bool {
             })
         });
     }
-    let names: Vec<&str> = if wanted.resource_names.is_empty() { vec![""] } else { wanted.resource_names.iter().map(String::as_str).collect() };
-    for v in &wanted.verbs {
-        for g in &wanted.api_groups {
-            for res in &wanted.resources {
-                for n in &names {
-                    let (resource, sub) = res.split_once('/').unwrap_or((res, ""));
-                    let a = Attributes {
-                        verb: v.clone(),
-                        resource_request: true,
-                        api_group: g.clone(),
-                        resource: resource.into(),
-                        subresource: sub.into(),
-                        name: n.to_string(),
-                        ..Default::default()
-                    };
-                    // A wanted rule without names must be held without names.
-                    let ok = if n.is_empty() {
-                        held.iter().any(|r| r.resource_names.is_empty() && r.allows(&a))
-                    } else {
-                        allowed(&a)
-                    };
-                    if !ok {
+    let name_covered = |rule: &Rule, name: Option<&String>| {
+        rule.resource_names.is_empty() || name.is_some_and(|name| rule.resource_names.contains(name))
+    };
+    let name_covered_by = |verb: &str, group: &str, resource: &str, name: Option<&String>| {
+        held.iter().any(|rule| {
+            rule.verb_matches(verb)
+                && rule.api_groups.iter().any(|held| held == "*" || held == group)
+                && rule.resources.iter().any(|held| {
+                    held == "*" || held == resource
+                        || resource.split_once('/').is_some_and(|(_, sub)| held.strip_prefix("*/") == Some(sub))
+                })
+                && name_covered(rule, name)
+        })
+    };
+    for verb in &wanted.verbs {
+        for group in &wanted.api_groups {
+            for resource in &wanted.resources {
+                if wanted.resource_names.is_empty() {
+                    if !name_covered_by(verb, group, resource, None) {
                         return false;
                     }
+                } else if !wanted.resource_names.iter().all(|name| name_covered_by(verb, group, resource, Some(name))) {
+                    return false;
                 }
             }
         }
@@ -664,7 +662,7 @@ pub fn review_access(state: &Arc<ApiState>, mode: Mode, user: &UserInfo, spec: &
     if mode == Mode::AlwaysAllow {
         return json!({"allowed": true, "reason": "authorization mode AlwaysAllow"});
     }
-    let d = state.rbac.policy(state).authorize(user, &attrs);
+    let d = super::authn::authorization_decision(state, user, &attrs);
     if d.allowed {
         json!({"allowed": true, "reason": d.reason})
     } else {
@@ -743,6 +741,9 @@ pub fn bootstrap_objects() -> Vec<(&'static str, Value)> {
     let view_core = json!(["configmaps", "endpoints", "persistentvolumeclaims", "persistentvolumeclaims/status", "pods", "replicationcontrollers", "replicationcontrollers/scale", "serviceaccounts", "services", "services/status", "bindings", "events", "limitranges", "namespaces/status", "pods/log", "pods/status", "replicationcontrollers/status", "resourcequotas", "resourcequotas/status"]);
     let view_apps = json!(["controllerrevisions", "daemonsets", "daemonsets/status", "deployments", "deployments/scale", "deployments/status", "replicasets", "replicasets/scale", "replicasets/status", "statefulsets", "statefulsets/scale", "statefulsets/status"]);
     let objects = vec![
+        ("clusterroles", role("litek8s:security-viewer", json!({}), json!([
+            {"nonResourceURLs": [super::security::PATH], "verbs": ["get"]},
+        ]))),
         ("clusterroles", role("cluster-admin", json!({}), json!([
             {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]},
             {"nonResourceURLs": ["*"], "verbs": ["*"]},
@@ -808,6 +809,7 @@ pub fn bootstrap_objects() -> Vec<(&'static str, Value)> {
             {"nonResourceURLs": ["/healthz", "/healthz/*", "/livez", "/livez/*", "/metrics", "/metrics/slis", "/readyz", "/readyz/*"], "verbs": ["get"]},
         ]))),
         ("clusterrolebindings", binding("cluster-admin", "cluster-admin", json!([group(MASTERS)]))),
+        ("clusterrolebindings", binding("litek8s:administrators", "cluster-admin", json!([group(super::tls::ADMIN_GROUP)]))),
         ("clusterrolebindings", binding("system:litek8s:node", "system:litek8s:node", json!([group("system:nodes")]))),
         ("clusterrolebindings", binding("system:discovery", "system:discovery", json!([group(AUTHENTICATED)]))),
         ("clusterrolebindings", binding("system:basic-user", "system:basic-user", json!([group(AUTHENTICATED)]))),

@@ -238,6 +238,16 @@ pub(crate) fn authorize(api: &ApiState, authorization: &str, node: &str, passwor
         .map_err(|message| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", message))
 }
 
+/// Connections use the credential of an enrolled Node and retain its UID.
+pub(crate) fn authorize_connection(api: &ApiState, authorization: &str, node: &str, password: &str) -> Result<String, ApiError> {
+    use hyper::StatusCode;
+    if token_kind(api, bearer(authorization)).is_none() {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "invalid join token"));
+    }
+    bind_node_password(api, node, password)
+        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "node must enroll before connecting"))
+}
+
 fn valid_node_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 253
@@ -246,34 +256,80 @@ fn valid_node_name(name: &str) -> bool {
         && !name.ends_with(['-', '.'])
 }
 
-/// Whether `password` is the one `node` joined with (and the Node exists).
+const PASSWORD_NODE_UID: &str = "litek8s.dev/node-password-node-uid";
+
+fn password_hash(password: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(Sha256::digest(password.as_bytes()))
+}
+
+fn password_matches(secret: &Value, password: &str, uid: &str) -> bool {
+    secret["metadata"]["annotations"].get(PASSWORD_NODE_UID).is_none_or(|bound| bound.as_str() == Some(uid))
+        && constant_time_eq(util::s(secret, "/data/hash").as_bytes(), password_hash(password).as_bytes())
+}
+
+/// Whether the enrolled credential still belongs to the current Node.
 pub(crate) fn node_password_matches(api: &ApiState, node: &str, password: &str) -> bool {
-    if !valid_node_name(node) || password.len() < 16 || api.get_object("", "nodes", "", node).is_none() {
-        return false;
+    valid_node_name(node) && password.len() >= 16
+        && api.get_object("", "nodes", "", node).is_some_and(|current| {
+            !util::is_deleting(&current) && api.get_object("", "secrets", "kube-system", &format!("{node}{PASSWORD_SUFFIX}"))
+                .is_some_and(|secret| password_matches(&secret, password, &util::uid(&current)))
+        })
+}
+
+/// Record the Node incarnation on first enrollment or on the first
+/// reconnect with a pre-upgrade credential. Both reads fence the write.
+fn bind_node_password(api: &ApiState, node: &str, password: &str) -> Option<String> {
+    use super::store::{ObjectKey, RevisionGuard, StoreError};
+    if !valid_node_name(node) || password.len() < 16 {
+        return None;
     }
-    let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(password.as_bytes()));
-    api.get_object("", "secrets", "kube-system", &format!("{node}{PASSWORD_SUFFIX}"))
-        .is_some_and(|secret| constant_time_eq(util::s(&secret, "/data/hash").as_bytes(), hash.as_bytes()))
+    let node_key = ObjectKey::new("", "nodes", "", node);
+    let credential = ObjectKey::new("", "secrets", "kube-system", &format!("{node}{PASSWORD_SUFFIX}"));
+    for _ in 0..5 {
+        let current = api.store().get(&node_key).filter(|node| !util::is_deleting(node))?;
+        let uid = util::uid(&current);
+        let mut secret = api.store().get(&credential).filter(|secret| password_matches(secret, password, &uid))?;
+        if secret["metadata"]["annotations"].get(PASSWORD_NODE_UID).is_some() {
+            if api.store().get(&node_key).is_some_and(|latest| !util::is_deleting(&latest) && util::uid(&latest) == uid) {
+                return Some(uid);
+            }
+            continue;
+        }
+        let expected = util::s(&secret, "/metadata/resourceVersion").parse().ok()?;
+        let rv = util::s(&current, "/metadata/resourceVersion").parse().ok()?;
+        secret["metadata"]["annotations"][PASSWORD_NODE_UID] = json!(uid);
+        match api.store().update_guarded(credential.clone(), secret, Some(expected), RevisionGuard { key: node_key.clone(), rv }) {
+            Ok(_) => return Some(uid),
+            Err(StoreError::Conflict) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// The first join of a node records its password; later ones must match,
 /// unless the Node was deleted in between (the name is free again).
 fn check_node_password(api: &ApiState, node: &str, password: &str) -> Result<(), String> {
     let name = format!("{node}{PASSWORD_SUFFIX}");
-    let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(password.as_bytes()));
+    let hash = password_hash(password);
     let stored = api.get_object("", "secrets", "kube-system", &name);
-    let node_exists = api.get_object("", "nodes", "", node).is_some();
+    let current = api.get_object("", "nodes", "", node);
     if let Some(secret) = &stored {
-        let current = util::s(secret, "/data/hash");
-        if constant_time_eq(current.as_bytes(), hash.as_bytes()) {
+        let uid = current.as_ref().map(util::uid).unwrap_or_default();
+        if password_matches(secret, password, &uid) {
             return Ok(());
         }
-        if node_exists {
+        if current.is_some() {
             return Err(format!(
                 "node {node} already joined with a different node password; delete the node (kubectl delete node {node}) to let another machine take its name"
             ));
         }
-        let _ = api.delete_named("", "secrets", "kube-system", &name);
+        let key = super::store::ObjectKey::new("", "secrets", "kube-system", &name);
+        let revision = util::s(secret, "/metadata/resourceVersion").parse().map_err(|_| "missing node password revision")?;
+        match api.store().delete(&key, Some(revision)) {
+            Ok(_) | Err(super::store::StoreError::NotFound) => {}
+            Err(error) => return Err(format!("cannot replace the old node enrollment: {error:?}")),
+        }
     }
     let secret = json!({
         "apiVersion": "v1",
@@ -517,6 +573,9 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     }
     let provided_node_ip = provided_node_ip_annotation(request.provided_node_ip, request.provided_node_ip_v6);
     let cidrs = allocate_pod_cidrs(api, &request.node, request.pod_cidr.as_deref(), request.pod_cidr_v6.as_deref(), provided_node_ip.as_deref())?;
+    if bind_node_password(api, &request.node, password).is_none() {
+        return Err(ApiError::new(hyper::StatusCode::FORBIDDEN, "Forbidden", "unable to pin the enrolled Node identity"));
+    }
     eprintln!("apiserver: node {} joined (Pod CIDRs {})", request.node, cidrs.join(", "));
     let response = JoinResponse {
         pod_cidr: cidrs[0].clone(),
@@ -677,8 +736,8 @@ impl Client {
         let server = server.trim_end_matches('/');
         let (https, authority) = if let Some(rest) = server.strip_prefix("https://") {
             (true, rest)
-        } else if let Some(rest) = server.strip_prefix("http://") {
-            (false, rest)
+        } else if server.starts_with("http://") {
+            bail!("agent enrollment and connection require HTTPS");
         } else {
             (true, server)
         };
@@ -787,19 +846,8 @@ impl Client {
         let pem = match saved {
             Some(pem) => pem,
             None => {
-                let any = client_config(Arc::new(AnyCert(provider())))?;
-                let io = self.dial(Some(&any)).await?;
-                let (status, body) = request(io, &self.authority, "GET", "/cacerts", &[], Vec::new()).await?;
-                if status != 200 {
-                    bail!("GET /cacerts answered {status}");
-                }
-                let pem = String::from_utf8(body).context("CA is not text")?;
-                match &self.token.ca_hash {
-                    Some(hash) if *hash != sha256_hex(&pem) => bail!("the server's CA does not match the join token (wrong server, or a man in the middle)"),
-                    Some(_) => {}
-                    None => eprintln!("node-agent: the join token pins no CA; trusting the server's CA on first use"),
-                }
-                std::fs::write(&path, &pem).with_context(|| format!("failed to write {}", path.display()))?;
+                let pem = fetch_ca(&self.authority, &self.token).await?;
+                super::server::write_private(&path, pem.as_bytes())?;
                 pem
             }
         };
@@ -923,6 +971,12 @@ pub(crate) const SERVER_NAME: &str = "kubernetes.default.svc";
 /// Fetch the cluster CA from `authority` (`host:port`) and check it against
 /// the token's hash.
 pub(crate) async fn fetch_ca(authority: &str, token: &Token) -> Result<String> {
+    anyhow::ensure!(token.ca_hash.is_some(), "use the CA-pinned join token printed by the server");
+    tokio::time::timeout(std::time::Duration::from_secs(10), fetch_ca_inner(authority, token))
+        .await.with_context(|| format!("timed out reading the CA from {authority}"))?
+}
+
+async fn fetch_ca_inner(authority: &str, token: &Token) -> Result<String> {
     let any = client_config(Arc::new(AnyCert(provider())))?;
     let tcp = tokio::time::timeout(std::time::Duration::from_secs(10), tokio::net::TcpStream::connect(authority))
         .await
@@ -940,19 +994,16 @@ pub(crate) async fn fetch_ca(authority: &str, token: &Token) -> Result<String> {
     }
 }
 
-/// The status of `GET path` over TLS without checking the certificate: only
-/// for health checks (`litek8s lb --https-check`), which trust nothing in the
-/// answer but its status.
-pub(crate) async fn unverified_status(authority: &str, path: &str, timeout: std::time::Duration) -> Result<u16> {
-    let any = client_config(Arc::new(AnyCert(provider())))?;
-    tokio::time::timeout(timeout, async {
-        let tcp = tokio::net::TcpStream::connect(authority).await?;
-        let name = rustls::pki_types::ServerName::try_from(SERVER_NAME)?;
-        let io = tokio_rustls::TlsConnector::from(any).connect(name, tcp).await?;
-        Ok(request(Box::new(io), authority, "GET", path, &[], Vec::new()).await?.0)
-    })
-    .await
-    .with_context(|| format!("timed out checking {authority}"))?
+pub(crate) async fn verified_get(
+    authority: &str,
+    path: &str,
+    tls: Arc<rustls::ClientConfig>,
+    server_name: &str,
+) -> Result<(u16, Vec<u8>)> {
+    let tcp = tokio::net::TcpStream::connect(authority).await?;
+    let name = rustls::pki_types::ServerName::try_from(server_name.to_owned())?;
+    let io = tokio_rustls::TlsConnector::from(tls).connect(name, tcp).await?;
+    request(Box::new(io), authority, "GET", path, &[], Vec::new()).await
 }
 
 /// One HTTP/1.1 request on a fresh connection.

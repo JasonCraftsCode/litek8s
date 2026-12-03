@@ -144,7 +144,7 @@ fn unauthorized() -> ApiError {
 pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) -> Result<Option<UserInfo>, String> {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let presented = header(FORWARDED_AUTH_HEADER);
-    if !presented.is_empty() {
+    if conn.encrypted && !presented.is_empty() {
         let trusted = state.ha().is_some_and(|cluster| constant_time_eq(presented.as_bytes(), cluster.peers.secret().as_bytes()))
             || state.trusts_etcd_peer(presented, conn);
         if trusted {
@@ -255,10 +255,14 @@ pub(crate) async fn authenticate_bearer(
     let mut error = None;
     // Only tokens claiming our issuer are candidates for the local signer.
     if super::token_auth::unverified_claims(token).as_ref().and_then(|claims| claims["iss"].as_str()) == Some(super::sa_token::ISSUER) {
-        match state.authenticate_service_account(token, wanted) {
-            Ok(identity) => return Ok(identity),
-            Err(err) => error = Some(err),
+        return state.authenticate_service_account(token, wanted);
+    }
+    if let Some(issuer) = tokens.structured_issuer(token) {
+        if implicit.is_empty() {
+            return Err("JWT review audience is not served by this API".into());
         }
+        let user = issuer.authenticate(token).await?;
+        return Ok(AuthenticatedToken { user, audiences: implicit });
     }
     if !implicit.is_empty()
         && let Some(oidc) = tokens.oidc_for(token)
@@ -330,6 +334,12 @@ pub(crate) async fn check(
             _ => None,
         },
     };
+    if user.is_none() && !state.authz.tokens.anonymous_allowed(path) {
+        if let Some(audit) = audit {
+            Box::pin(audit.begin(method.as_str(), path, query, None, Some("anonymous authentication is disabled for this path".into()))).await;
+        }
+        return Err(unauthorized());
+    }
     if let Some(audit) = &mut audit {
         let missing_credentials = user.is_none() && mode == Mode::Rbac && !public;
         let anonymous = UserInfo::anonymous();
@@ -387,7 +397,7 @@ fn authorize_with_audit(
     if mode == Mode::AlwaysAllow {
         return Ok(());
     }
-    let decision = state.rbac.policy(state).authorize(user, attrs);
+    let decision = authorization_decision(state, user, attrs);
     if let Some(audit) = audit {
         if !decision.allowed && mode == Mode::RbacAudit {
             audit.authorize("allow", "RBAC-audit: would deny");
@@ -449,7 +459,8 @@ fn authentication_attempt(headers: &HeaderMap, query: &HashMap<String, String>, 
 pub(super) fn authorization_decision(state: &ApiState, user: &UserInfo, attrs: &Attributes) -> rbac::Decision {
     match state.authz.mode {
         Mode::AlwaysAllow => rbac::Decision { allowed: true, reason: String::new() },
-        Mode::Rbac | Mode::RbacAudit => state.rbac.snapshot(state).authorize(user, attrs),
+        Mode::Rbac | Mode::RbacAudit => super::node_authz::decide(state, user, attrs)
+            .unwrap_or_else(|| state.rbac.snapshot(state).authorize(user, attrs)),
     }
 }
 

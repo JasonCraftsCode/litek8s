@@ -72,6 +72,11 @@ pub struct ServerTls {
 /// The ALPN protocol of HA servers' Raft connections (their own listener).
 pub const RAFT_ALPN: &[u8] = b"litek8s-raft";
 
+pub(crate) fn stored_ca(data_dir: &Path) -> Result<String> {
+    let stored: Stored = serde_json::from_slice(&std::fs::read(data_dir.join("tls.json"))?)?;
+    Ok(stored.ca_pem)
+}
+
 impl ServerTls {
     /// The serving certificate from `<data_dir>/tls.json` (created if
     /// missing) and the client and front-proxy CAs derived from the cluster signer.
@@ -86,16 +91,23 @@ impl ServerTls {
         };
         // Certificates from before the authority key identifier was added are
         // rejected by strict verifiers (Python 3.13's ssl): make new ones.
-        let existing = existing.filter(|s| {
-            let b64 = base64::engine::general_purpose::STANDARD;
-            b64.decode(&s.cert_der).is_ok_and(|der| has_authority_key_identifier(&der))
-        });
+        let existing = match existing {
+            Some(stored) => {
+                let cert = base64::engine::general_purpose::STANDARD.decode(&stored.cert_der)
+                    .context("invalid stored serving certificate")?;
+                // Only migrate an otherwise valid legacy certificate.
+                rustls::server::ParsedCertificate::try_from(&CertificateDer::from(cert.as_slice()))
+                    .map_err(|err| anyhow::anyhow!("invalid stored serving certificate: {err}"))?;
+                has_authority_key_identifier(&cert).then_some(stored)
+            }
+            None => None,
+        };
         let stored = match existing {
             Some(s) => s,
             None => {
                 let fresh = generate()?;
                 if let Some(p) = &path {
-                    std::fs::write(p, serde_json::to_vec(&fresh)?).with_context(|| format!("failed to write {}", p.display()))?;
+                    super::server::write_private(p, &serde_json::to_vec(&fresh)?)?;
                 }
                 fresh
             }
@@ -218,11 +230,18 @@ impl ServerTls {
         &self.client_ca
     }
 
-    /// A kubeconfig for `server` as `system:admin` (group `system:masters`)
+    /// A kubeconfig for `server` as a routine administrator.
     /// with a client certificate. `tls_server_name` when `server`'s host is
     /// not one the serving certificate names.
     pub fn admin_kubeconfig(&self, server: &str, tls_server_name: Option<&str>) -> Result<String> {
-        let (cert, key) = self.client_ca.issue(ADMIN_USER, Some(crate::kube::rbac::MASTERS))?;
+        self.operator_kubeconfig(server, tls_server_name, false)
+    }
+
+    fn operator_kubeconfig(&self, server: &str, tls_server_name: Option<&str>, recovery: bool) -> Result<String> {
+        let group = if recovery { crate::kube::rbac::MASTERS } else { ADMIN_GROUP };
+        let (cert, key) = self.client_ca.issue_client(
+            ADMIN_USER, Some(group), None, if recovery { 3_600 } else { 7 * 86_400 },
+        )?;
         let b64 = base64::engine::general_purpose::STANDARD;
         let name_line = tls_server_name.map(|n| format!("    tls-server-name: {n}\n")).unwrap_or_default();
         Ok(format!(
@@ -236,8 +255,25 @@ impl ServerTls {
     }
 }
 
+/// Mint a fresh operator credential using local access to the server's
+/// persisted identity. Recovery uses a one-hour system:masters identity.
+pub(crate) fn renew_kubeconfig(data: &Path, output: &Path, server: &str, recovery: bool) -> Result<()> {
+    let uri: hyper::Uri = server.parse().context("invalid HTTPS server URL")?;
+    anyhow::ensure!(uri.scheme_str() == Some("https") && uri.authority().is_some_and(|authority| !authority.as_str().contains('@'))
+        && uri.query().is_none(), "use a verified HTTPS server URL");
+    let stored: Stored = serde_json::from_slice(&std::fs::read(data.join("tls.json"))?)?;
+    let signer = super::sa_token::TokenSigner::from_key(&std::fs::read(data.join("sa.key"))?)?;
+    let tls = ServerTls::from_stored(stored, None, &signer)?;
+    if let Some(parent) = output.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let yaml = tls.operator_kubeconfig(server, Some(super::join::SERVER_NAME), recovery)?;
+    super::server::write_private(output, yaml.as_bytes())
+}
+
 /// The user of the admin kubeconfig.
 pub const ADMIN_USER: &str = "system:admin";
+pub(super) const ADMIN_GROUP: &str = "litek8s:administrators";
 pub(crate) const METRICS_PROXY_USER: &str = "front-proxy-client";
 
 /// The CA that signs client certificates (kube-apiserver's
@@ -257,7 +293,7 @@ impl ClientCa {
         Self::derive_named(seed, "litek8s-client-ca")
     }
 
-    fn derive_named(seed: [u8; 32], name: &str) -> Result<Self> {
+    pub(super) fn derive_named(seed: [u8; 32], name: &str) -> Result<Self> {
         // PKCS#8 v1 of an Ed25519 key is a fixed prefix and the seed.
         let mut pkcs8 = hex_bytes("302e020100300506032b657004220420");
         pkcs8.extend_from_slice(&seed);
@@ -287,6 +323,10 @@ impl ClientCa {
 
     /// [`issue`] plus the Kubernetes v1.33.13 certificate UID attribute.
     pub fn issue_with_uid(&self, user: &str, group: Option<&str>, uid: Option<&str>) -> Result<(String, String)> {
+        self.issue_client(user, group, uid, 3_650 * 86_400)
+    }
+
+    fn issue_client(&self, user: &str, group: Option<&str>, uid: Option<&str>, lifetime: i64) -> Result<(String, String)> {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.distinguished_name.push(DnType::CommonName, user);
@@ -299,11 +339,23 @@ impl ClientCa {
         params.use_authority_key_identifier_extension = true;
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
-        use chrono::Datelike;
-        let ymd = |d: chrono::DateTime<chrono::Utc>| rcgen::date_time_ymd(d.year(), d.month() as u8, d.day() as u8);
-        let now = chrono::Utc::now();
-        params.not_before = ymd(now - chrono::Duration::days(1));
-        params.not_after = ymd(now + chrono::Duration::days(3650));
+        let now = chrono::Utc::now().timestamp();
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(now - 60)?;
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(now + lifetime)?;
+        let cert = params.signed_by(&key, &self.issuer, &self.key)?;
+        Ok((cert.pem(), key.serialize_pem()))
+    }
+
+    pub(super) fn issue_kubelet(&self, node: &str) -> Result<(String, String)> {
+        let key = KeyPair::generate()?;
+        let mut params = CertificateParams::new(vec![node.to_owned()])?;
+        params.distinguished_name.push(DnType::CommonName, node);
+        params.use_authority_key_identifier_extension = true;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        let now = chrono::Utc::now().timestamp();
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(now - 60)?;
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(now + 3_600)?;
         let cert = params.signed_by(&key, &self.issuer, &self.key)?;
         Ok((cert.pem(), key.serialize_pem()))
     }
@@ -318,7 +370,7 @@ impl ClientCa {
         }
         let key_pem = self.key.serialize_pem();
         if std::fs::read_to_string(&key).ok().as_deref() != Some(key_pem.as_str()) {
-            std::fs::write(&key, &key_pem).with_context(|| format!("failed to write {}", key.display()))?;
+            super::server::write_private(&key, key_pem.as_bytes())?;
         }
         #[cfg(unix)]
         {

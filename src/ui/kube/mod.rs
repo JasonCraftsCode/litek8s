@@ -52,7 +52,7 @@ pub fn resolve(context: Option<&str>) -> Result<(Endpoint, String)> {
     if context.is_none()
         && let Some(state) = crate::dev::running_state()
     {
-        let ep = Endpoint::parse_http(&format!("http://127.0.0.1:{}", state.port), None)?;
+        let ep = crate::dev::endpoint(&state)?;
         return Ok((ep, default));
     }
     let cfg = auth::load()?;
@@ -128,7 +128,7 @@ pub fn endpoint_for(cfg: &serde_yaml::Value, context: &str, dir: &Path) -> Resul
     Ok(ep)
 }
 
-fn tls_config(ca: Option<Vec<u8>>, client: Option<(Vec<u8>, Vec<u8>)>, insecure: bool) -> Result<Arc<rustls::ClientConfig>> {
+pub(crate) fn tls_config(ca: Option<Vec<u8>>, client: Option<(Vec<u8>, Vec<u8>)>, insecure: bool) -> Result<Arc<rustls::ClientConfig>> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     let provider = Arc::new(rustls::crypto::ring::default_provider());

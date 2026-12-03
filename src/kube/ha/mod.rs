@@ -1457,6 +1457,7 @@ pub async fn serve(state: &Arc<ApiState>, mut req: Request<Incoming>) -> Respons
         }
     }
     match (method, path.as_str()) {
+        (Method::GET, "/security") => json_reply(StatusCode::OK, &state.local_security()),
         (Method::POST, "/raft/append") => {
             let bytes = match read_body(body, MAX_RPC_BYTES).await {
                 Ok(b) => b,
