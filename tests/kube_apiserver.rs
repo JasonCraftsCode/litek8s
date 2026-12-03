@@ -93,6 +93,113 @@ async fn discovery_and_default_objects() -> Result<()> {
 }
 
 #[tokio::test]
+async fn standalone_wal_encrypts_api_secret_writes_and_replays_after_restart() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let root = tempfile::tempdir()?;
+    let data = root.path().join("state");
+    let policy = root.path().join("encryption.yaml");
+    let kubeconfig = root.path().join("kubeconfig");
+    std::fs::write(
+        &policy,
+        format!(
+            "apiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\n\
+             resources:\n- resources: [secrets]\n  providers:\n  - aesgcm:\n      keys:\n      - name: api-test\n        secret: {}\n",
+            STANDARD.encode([42; 32]),
+        ),
+    )?;
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_litek8s"));
+        cmd.kill_on_drop(true)
+            .env("LITEK8S_HOME", root.path().join("home"))
+            .args([
+                "apiserver",
+                "--listen",
+                "127.0.0.1:0",
+                "--no-node",
+                "--no-cluster-dns",
+                "--no-observability",
+                "--in-cluster-port",
+                "0",
+                "--authorization-mode",
+                "AlwaysAllow",
+            ])
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("--kubeconfig")
+            .arg(&kubeconfig)
+            .stdout(Stdio::null());
+        cmd
+    };
+    let wait_ready = || async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(content) = std::fs::read(&kubeconfig)
+                    && let Ok(config) = serde_yaml::from_slice::<Value>(&content)
+                    && let Some(addr) = config
+                        .pointer("/clusters/0/cluster/server")
+                        .and_then(Value::as_str)
+                    && let Some(addr) = addr.strip_prefix("https://")
+                    && matches!(get(addr, "/readyz").await, Ok((200, _)))
+                {
+                    return addr.to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("encrypted WAL API server did not become ready")
+    };
+
+    let mut first = command()
+        .arg("--encryption-provider-config")
+        .arg(&policy)
+        .spawn()?;
+    let addr = wait_ready().await?;
+    let secret = json!({
+        "apiVersion": "v1", "kind": "Secret", "metadata": {"name": "wal-secret"},
+        "data": {"password": "YXBpLXRlc3Qtc2VjcmV0"}
+    });
+    let resource = "/api/v1/namespaces/default/secrets";
+    let (status, created) = post(&addr, resource, secret).await?;
+    assert_eq!(status, 201, "{created}");
+    first.kill().await?;
+
+    let wal = data.join("objects.wal");
+    let bytes = std::fs::read(&wal)?;
+    let inspection = String::from_utf8_lossy(&bytes);
+    assert!(inspection.contains("litek8s:wal:aesgcm:v1:"));
+    assert!(!inspection.contains("YXBpLXRlc3Qtc2VjcmV0"));
+    assert!(inspection.contains("\"kind\":\"Namespace\""));
+    std::fs::remove_file(&kubeconfig)?;
+
+    let missing = tokio::time::timeout(Duration::from_secs(5), command().output()).await??;
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr)
+            .contains("encrypted WAL requires --encryption-provider-config")
+    );
+    assert_eq!(std::fs::read(&wal)?, bytes);
+
+    let mut restarted = command()
+        .arg("--encryption-provider-config")
+        .arg(&policy)
+        .spawn()?;
+    let addr = wait_ready().await?;
+    let (status, read) = get(&addr, &format!("{resource}/wal-secret")).await?;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["data"], created["data"]);
+    assert_eq!(
+        read["metadata"]["resourceVersion"],
+        created["metadata"]["resourceVersion"]
+    );
+    restarted.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn reports_where_its_nodes_memory_goes() -> Result<()> {
     let addr = start().await?;
     let (code, mem) = get(&addr, "/litek8s/v1/memory").await?;
@@ -207,16 +314,27 @@ async fn watch_resumes_from_resource_version() -> Result<()> {
 async fn watch_from_an_expired_resource_version_ends_with_an_error_event() -> Result<()> {
     // A restarted server has no event history: older versions are expired.
     let dir = tempfile::tempdir()?;
-    let addr = {
+    let (addr, server, state_ref) = {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?.to_string();
         let state = Arc::new(ApiState::open(Some(dir.path()), addr.clone(), false)?);
-        tokio::spawn(serve_listener(state, listener));
-        addr
+        let state_ref = Arc::downgrade(&state);
+        let server = tokio::spawn(serve_listener(state, listener));
+        (addr, server, state_ref)
     };
     let base = "/api/v1/namespaces/default/configmaps";
     post(&addr, base, cm("a", json!({}))).await?;
     post(&addr, base, cm("b", json!({}))).await?;
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    // Connection tasks can outlive the listener. Wait for them to release the WAL.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state_ref.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("original API server did not release the WAL")?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let restarted = listener.local_addr()?.to_string();
     let state = Arc::new(ApiState::open(Some(dir.path()), restarted.clone(), false)?);
@@ -233,7 +351,11 @@ async fn watch_from_an_expired_resource_version_ends_with_an_error_event() -> Re
 
 #[tokio::test]
 async fn crds_serve_custom_resources() -> Result<()> {
-    let addr = start().await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let state = Arc::new(ApiState::open(None, addr.clone(), false)?);
+    tokio::spawn(litek8s::kube::controllers::run(state.clone()));
+    tokio::spawn(serve_listener(state, listener));
     let crd = json!({
         "apiVersion": "apiextensions.k8s.io/v1",
         "kind": "CustomResourceDefinition",
@@ -259,9 +381,46 @@ async fn crds_serve_custom_resources() -> Result<()> {
     let (code, _) = call(&addr, "PATCH", &format!("{path}/w"), "application/strategic-merge-patch+json", "{}").await?;
     assert_eq!(code, 415, "strategic merge patch is rejected for custom resources");
 
-    call(&addr, "DELETE", "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.example.dev", "application/json", "").await?;
-    let (code, _) = get(&addr, &format!("{path}/w")).await?;
-    assert_eq!(code, 404);
+    let instance = format!("{path}/w");
+    let patch_type = "application/merge-patch+json";
+    assert_eq!(call(&addr, "PATCH", &instance, patch_type, r#"{"metadata":{"finalizers":["example.dev/hold"]}}"#).await?.0, 200);
+    let definition = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.example.dev";
+    let (code, pending) = call(&addr, "DELETE", definition, "application/json", "").await?;
+    assert_eq!(code, 200, "{pending}");
+    assert!(pending["metadata"]["deletionTimestamp"].is_string());
+    assert_eq!(pending["metadata"]["finalizers"], json!(["customresourcecleanup.apiextensions.k8s.io"]));
+    assert_eq!(post(&addr, path, json!({"metadata":{"name":"late"}})).await?.0, 405);
+    assert_eq!(call(&addr, "PATCH", &format!("{path}/late?fieldManager=test"), "application/apply-patch+yaml",
+        r#"{"apiVersion":"example.dev/v1","kind":"Widget","metadata":{"name":"late"}}"#).await?.0, 405);
+    let (code, _) = call(&addr, "PATCH", definition, patch_type, r#"{"metadata":{"finalizers":[]}}"#).await?;
+    assert_eq!(code, 409);
+    let dry_run = format!("{definition}?dryRun=All");
+    assert_eq!(call(&addr, "PATCH", &dry_run, patch_type, r#"{"metadata":{"finalizers":[]}}"#).await?.0, 409);
+    let mut finalizer_removal = get(&addr, definition).await?.1;
+    finalizer_removal["metadata"].as_object_mut().unwrap().remove("resourceVersion");
+    finalizer_removal["metadata"]["finalizers"] = json!([]);
+    assert_eq!(call(&addr, "PUT", &dry_run, "application/json", &finalizer_removal.to_string()).await?.0, 409);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (code, child) = get(&addr, &instance).await?;
+            assert_eq!(code, 200, "{child}");
+            if child["metadata"]["deletionTimestamp"].is_string() {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await??;
+    assert_eq!(get(&addr, definition).await?.0, 200);
+    assert_eq!(call(&addr, "PATCH", &instance, patch_type, r#"{"metadata":{"finalizers":[]}}"#).await?.0, 200);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if get(&addr, definition).await?.0 == 404 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await??;
+    assert_eq!(get(&addr, &instance).await?.0, 404);
     Ok(())
 }
 
@@ -2621,5 +2780,223 @@ async fn local_pv_source_and_existing_affinity_cannot_change() -> Result<()> {
     ).await?;
     assert_eq!(code, 422, "{status}");
     assert_eq!(status["details"]["causes"][0]["field"], "spec.persistentvolumesource");
+    Ok(())
+}
+
+#[tokio::test]
+async fn custom_scale_uses_discovered_paths_and_rejects_stale_writes() -> Result<()> {
+    let addr = start().await?;
+    let version = "/apis/scaling.example.test/v1";
+    let objects = format!("{version}/namespaces/default/workerpools");
+    let target = format!("{objects}/workers");
+    let scale_path = format!("{target}/scale");
+    let crds = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+    let mut crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": "workerpools.scaling.example.test"},
+        "spec": {"group": "scaling.example.test", "scope": "Namespaced",
+            "names": {"kind": "WorkerPool", "plural": "workerpools"},
+            "versions": [{"name": "v1", "served": true, "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}},
+                "subresources": {"status": {}, "scale": {
+                    "specReplicasPath": ".spec.capacity.desired",
+                    "statusReplicasPath": ".status.capacity.running",
+                    "labelSelectorPath": ".status.workloadSelector"
+                }}
+            }]
+        }
+    });
+    crd["spec"]["versions"][0]["subresources"]["scale"]["specReplicasPath"] = json!(".status.replicas");
+    let (code, response) = post(&addr, crds, crd.clone()).await?;
+    assert_eq!(code, 422, "{response}");
+    crd["spec"]["versions"][0]["subresources"]["scale"]["specReplicasPath"] = json!(".spec.capacity.desired");
+    let mut v2 = crd["spec"]["versions"][0].clone();
+    v2["name"] = json!("v2");
+    v2["storage"] = json!(false);
+    v2["subresources"]["scale"]["specReplicasPath"] = json!(".spec.replicas");
+    crd["spec"]["versions"].as_array_mut().unwrap().push(v2);
+    for name in ["v3", "v4"] {
+        crd["spec"]["versions"].as_array_mut().unwrap().push(json!({
+            "name":name, "served":true, "storage":false,
+            "schema":{"openAPIV3Schema":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}
+        }));
+    }
+    let (code, response) = post(&addr, crds, crd).await?;
+    assert_eq!(code, 201, "{response}");
+    let (_, discovery) = get(&addr, version).await?;
+    assert!(discovery["resources"].as_array().unwrap().iter().any(|r|
+        r["name"] == "workerpools/scale" && r["kind"] == "Scale" && r["namespaced"] == true
+    ));
+
+    let create = |desired: i64| json!({
+        "apiVersion": "scaling.example.test/v1", "kind": "WorkerPool",
+        "metadata": {"name": "workers"},
+        "spec": {"capacity": {"desired": desired, "pool": "keep"}, "replicas": 100}
+    });
+    let (code, _) = post(&addr, &objects, json!({
+        "apiVersion": "scaling.example.test/v1", "kind": "WorkerPool",
+        "metadata": {"name": "workers"}
+    })).await?;
+    assert_eq!(code, 201);
+    assert_eq!(get(&addr, &scale_path).await?.0, 500);
+    let (_, before) = get(&addr, &target).await?;
+    let missing_replicas = r#"{"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"name":"workers"}}"#;
+    let (code, response) = call(&addr, "PATCH", &format!("{scale_path}?fieldManager=apply-scale"),
+        "application/apply-patch+yaml", missing_replicas).await?;
+    assert_eq!(code, 400, "{response}");
+    assert!(response["message"].as_str().unwrap().contains(".spec.capacity.desired"));
+    assert_eq!(get(&addr, &target).await?.1, before);
+    let (code, repaired) = call(&addr, "PATCH", &scale_path, "application/merge-patch+json",
+        r#"{"spec":{"replicas":1}}"#).await?;
+    assert_eq!(code, 200, "{repaired}");
+    assert_eq!(repaired["status"], json!({"replicas": 0, "selector": ""}));
+    let status = json!({"status": {"capacity": {"running": 1}, "workloadSelector": "app in (worker,batch),!paused"}});
+    let (code, response) = call(&addr, "PATCH", &format!("{target}/status"), "application/merge-patch+json", &status.to_string()).await?;
+    assert_eq!(code, 200, "{response}");
+    let (_, mut stale) = get(&addr, &scale_path).await?;
+    assert_eq!(stale["status"], json!({"replicas": 1, "selector": "app in (worker,batch),!paused"}));
+    stale["spec"]["replicas"] = json!(9);
+
+    // A parent edit wins over a stale Scale update.
+    let (code, response) = call(&addr, "PATCH", &target, "application/merge-patch+json",
+        r#"{"spec":{"capacity":{"pool":"edited"},"replicas":100}}"#).await?;
+    assert_eq!(code, 200, "{response}");
+    let (code, response) = call(&addr, "PUT", &scale_path, "application/json", &stale.to_string()).await?;
+    assert_eq!(code, 409, "{response}");
+    let (_, mut current) = get(&addr, &scale_path).await?;
+    current["spec"]["replicas"] = json!(2);
+    let (code, response) = call(&addr, "PUT", &format!("{scale_path}?fieldManager=scale-test"),
+        "application/json", &current.to_string()).await?;
+    assert_eq!(code, 200, "{response}");
+    let (_, stored) = get(&addr, &target).await?;
+    assert_eq!(stored["spec"], json!({"capacity": {"desired": 2, "pool": "edited"}, "replicas": 100}));
+    assert_eq!(stored["status"], status["status"]);
+    let fields = stored["metadata"]["managedFields"].as_array().unwrap().iter()
+        .find(|m| m["manager"] == "scale-test" && m["subresource"] == "scale").unwrap();
+    assert_eq!(fields["fieldsV1"], json!({"f:spec": {"f:capacity": {"f:desired": {}}}}));
+
+    for (version, manager) in [("v3", "declared-version"), ("v4", "removed-version")] {
+        let path = format!("{}?fieldManager={manager}", target.replace("/v1/", &format!("/{version}/")));
+        let patch = json!({"metadata":{"annotations":{(manager): "keep"}}});
+        let (code, response) = call(&addr, "PATCH", &path, "application/merge-patch+json", &patch.to_string()).await?;
+        assert_eq!(code, 200, "{response}");
+    }
+    let (code, response) = call(&addr, "PATCH", &format!("{crds}/workerpools.scaling.example.test"),
+        "application/json-patch+json", r#"[{"op":"remove","path":"/spec/versions/3"}]"#).await?;
+    assert_eq!(code, 200, "{response}");
+    let (_, stored) = get(&addr, &target).await?;
+    let entries = stored["metadata"]["managedFields"].as_array().unwrap();
+    assert!(entries.iter().any(|entry| entry["manager"] == "removed-version"));
+    let declared = entries.iter().find(|entry| entry["manager"] == "declared-version").unwrap().clone();
+
+    // The v2 Scale sees v1's ownership of its logical replica field.
+    let v2_scale = scale_path.replace("/v1/", "/v2/");
+    let apply = format!("{v2_scale}?fieldManager=apply-scale");
+    let config = "apiVersion: autoscaling/v1
+kind: Scale
+metadata: {name: workers}
+spec: {replicas: 6}";
+    let (code, conflict) = call(&addr, "PATCH", &apply, "application/apply-patch+yaml", config).await?;
+    assert_eq!(code, 409, "{conflict}");
+    assert_eq!(conflict["details"]["causes"][0]["field"], ".spec.replicas");
+    assert!(conflict["message"].as_str().unwrap().contains("scale-test"));
+    let (code, updated) = call(&addr, "PATCH", &format!("{apply}&force=true"), "application/apply-patch+yaml", config).await?;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(updated["spec"]["replicas"], 6);
+    let (_, stored) = get(&addr, &target).await?;
+    let entries = stored["metadata"]["managedFields"].as_array().unwrap();
+    assert!(entries.contains(&declared));
+    assert!(!entries.iter().any(|entry| entry["manager"] == "removed-version"));
+    assert!(!entries.iter().any(|entry| entry["manager"] == "scale-test"));
+    let applied = entries.iter().find(|entry| entry["manager"] == "apply-scale").unwrap();
+    assert_eq!(applied["apiVersion"], "scaling.example.test/v2");
+    assert_eq!(applied["operation"], "Apply");
+    assert_eq!(applied["subresource"], "scale");
+    assert_eq!(applied["fieldsV1"], json!({"f:spec":{"f:replicas":{}}}));
+    assert!(entries.iter().any(|entry| entry["apiVersion"] == "scaling.example.test/v1"
+        && entry["fieldsV1"].pointer("/f:spec/f:replicas").is_some()
+        && entry["fieldsV1"].pointer("/f:spec/f:capacity/f:pool").is_some()));
+    assert_eq!(stored["spec"]["capacity"], json!({"desired":2,"pool":"edited"}));
+
+    // Omitting a previously owned replica field prunes it to the Scale default.
+    let (code, pruned) = call(&addr, "PATCH", &apply, "application/apply-patch+yaml", missing_replicas).await?;
+    assert_eq!(code, 200, "{pruned}");
+    assert_eq!(pruned["spec"]["replicas"], 0);
+    assert!(!get(&addr, &target).await?.1["metadata"]["managedFields"].as_array().unwrap()
+        .iter().any(|entry| entry["manager"] == "apply-scale"));
+
+    let (code, response) = call(&addr, "DELETE", &target, "application/json", "{}").await?;
+    assert_eq!(code, 200, "{response}");
+    let (code, replacement) = post(&addr, &objects, create(3)).await?;
+    assert_eq!(code, 201, "{replacement}");
+    assert_ne!(replacement["metadata"]["uid"], current["metadata"]["uid"]);
+    // A UID alone can also pin an update to the old object.
+    current["metadata"].as_object_mut().unwrap().remove("resourceVersion");
+    let (code, response) = call(&addr, "PUT", &scale_path, "application/json", &current.to_string()).await?;
+    assert_eq!(code, 409, "{response}");
+    assert_eq!(get(&addr, &scale_path).await?.1["spec"]["replicas"], 3);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn builtin_scale_apply_conflicts_forces_and_shares_ownership() -> Result<()> {
+    let addr = start().await?;
+    let deployments = "/apis/apps/v1/namespaces/default/deployments";
+    let target = format!("{deployments}/ssa");
+    let scale = format!("{target}/scale");
+    let (code, deployment) = post(&addr, &format!("{deployments}?fieldManager=parent"), json!({
+        "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "ssa"},
+        "spec": {
+            "replicas": 2,
+            "selector": {"matchLabels": {"app":"ssa"}},
+            "template": {"metadata":{"labels":{"app":"ssa"}},"spec":{"containers":[{"name":"web","image":"nginx"}]}}
+        }
+    })).await?;
+    assert_eq!(code, 201, "{deployment}");
+
+    let yaml = |replicas| format!("apiVersion: autoscaling/v1
+kind: Scale
+metadata: {{name: ssa}}
+spec: {{replicas: {replicas}}}");
+    let media = "application/apply-patch+yaml";
+    let apply = format!("{scale}?fieldManager=scale-owner");
+    let (code, conflict) = call(&addr, "PATCH", &apply, media, &yaml(5)).await?;
+    assert_eq!(code, 409, "{conflict}");
+    assert_eq!(conflict["details"]["causes"][0]["field"], ".spec.replicas");
+    assert!(conflict["message"].as_str().unwrap().contains("parent"));
+
+    let force = format!("{apply}&force=true");
+    let (code, preview) = call(&addr, "PATCH", &format!("{force}&dryRun=All"), media, &yaml(5)).await?;
+    assert_eq!(code, 200, "{preview}");
+    assert_eq!(preview["spec"]["replicas"], 5);
+    assert_eq!(get(&addr, &target).await?.1["metadata"]["managedFields"], deployment["metadata"]["managedFields"]);
+
+    let (code, result) = call(&addr, "PATCH", &force, media, &yaml(5)).await?;
+    assert_eq!(code, 200, "{result}");
+    let coowner = format!("{scale}?fieldManager=coowner");
+    let (code, same) = call(&addr, "PATCH", &coowner, media, &yaml(5)).await?;
+    assert_eq!(code, 200, "{same}");
+    let (_, stored) = get(&addr, &target).await?;
+    let fields = stored["metadata"]["managedFields"].as_array().unwrap();
+    for manager in ["scale-owner", "coowner"] {
+        let entry = fields.iter().find(|entry| entry["manager"] == manager).unwrap();
+        assert_eq!(entry["operation"], "Apply");
+        assert_eq!(entry["subresource"], "scale");
+        assert_eq!(entry["fieldsV1"], json!({"f:spec":{"f:replicas":{}}}));
+    }
+    let parent = fields.iter().find(|entry| entry["manager"] == "parent").unwrap();
+    assert!(parent["fieldsV1"].pointer("/f:spec/f:replicas").is_none());
+    assert!(parent["fieldsV1"].pointer("/f:spec/f:template").is_some());
+
+    let omit = "apiVersion: autoscaling/v1
+kind: Scale
+metadata: {name: ssa}";
+    let (code, omitted) = call(&addr, "PATCH", &coowner, media, omit).await?;
+    assert_eq!(code, 200, "{omitted}");
+    assert_eq!(omitted["spec"]["replicas"], 5);
+    let (code, omitted) = call(&addr, "PATCH", &apply, media, omit).await?;
+    assert_eq!(code, 200, "{omitted}");
+    assert_eq!(omitted["spec"]["replicas"], 0);
     Ok(())
 }

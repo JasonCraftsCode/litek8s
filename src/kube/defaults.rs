@@ -704,8 +704,12 @@ pub fn event_to_core(v1: &Value) -> Value {
     copy(&mut out, "reportingInstance", "reportingInstance");
     copy(&mut out, "deprecatedSource", "source");
     // core/v1 selects events by source component: the reporting controller.
-    if out.pointer("/source/component").is_none() {
-        if let Some(rc) = v1.get("reportingController").filter(|v| !v.is_null()) {
+    if out.pointer("/source/component").is_none()
+        && let Some(rc) = v1.get("reportingController").filter(|v| !v.is_null())
+    {
+        if let Some(source) = out.get_mut("source").and_then(Value::as_object_mut) {
+            source.insert("component".into(), rc.clone());
+        } else {
             out["source"] = json!({"component": rc});
         }
     }

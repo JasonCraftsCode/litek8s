@@ -35,7 +35,7 @@ use serde_json::Value;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::Instant;
 
-use super::server::ApiState;
+use super::server::{ApiState, CRD_GROUP, CRD_RESOURCE, EVENT_GROUPS};
 use super::store::{EventType, WatchEvent};
 
 pub use node_lifecycle::NodeLifecycle;
@@ -59,12 +59,16 @@ pub(crate) enum Kind {
     Namespace,
     LocalClaim,
     LocalVolume,
+    /// Clean up the instances of a terminating CRD.
+    CrdCleanup,
     CsiClaim,
     CsiVolume,
     /// Node health: heartbeats, taints, evictions.
     Node,
     /// Delete Events older than the event TTL (as kube-apiserver does).
     EventTtl,
+    /// Resume deletion of both API representations of an Event.
+    EventCleanup,
     /// `status.used` of a ResourceQuota.
     Quota,
     /// Status of a PodDisruptionBudget.
@@ -163,7 +167,9 @@ pub async fn run(api: Arc<ApiState>) {
     loop {
         // Read before subscribing: an event between the two is seen twice at
         // worst, and observing is idempotent.
-        let mut last_rv = manager.api.store().current_rv();
+        let mut skip_through = manager.api.store().current_rv();
+        let mut completed_rv = skip_through;
+        let mut pending_rv = skip_through;
         let mut live = match manager.api.store().subscribe(None) {
             Ok(sub) => sub.live,
             Err(_) => return,
@@ -171,7 +177,7 @@ pub async fn run(api: Arc<ApiState>) {
         manager.resync();
         'feed: loop {
             let next_timer = if manager.api.storage_ready() {
-                manager.process();
+                manager.process().await;
                 manager.timers.keys().next().copied()
             } else {
                 Some(Instant::now() + Duration::from_secs(1))
@@ -190,34 +196,61 @@ pub async fn run(api: Arc<ApiState>) {
             }
             let mut lagged = false;
             match received {
-                Some(Ok(event)) => manager.observe_at(&event, &mut last_rv),
+                Some(Ok(event)) => manager.observe_at(&event, skip_through, &mut completed_rv, &mut pending_rv),
                 Some(Err(RecvError::Lagged(_))) => lagged = true,
                 Some(Err(RecvError::Closed)) => break 'feed,
                 None => {}
             }
             // Batch whatever else is already queued before reconciling.
+            // An empty channel does not close the open revision: its sibling
+            // may not have been broadcast yet. Only a quiescent receiver,
+            // checked under the store lock, has consumed that revision.
             while !lagged {
                 match live.try_recv() {
-                    Ok(event) => manager.observe_at(&event, &mut last_rv),
-                    Err(TryRecvError::Empty) => break,
+                    Ok(event) => manager.observe_at(&event, skip_through, &mut completed_rv, &mut pending_rv),
+                    Err(TryRecvError::Empty) => {
+                        match manager.api.store().bookmark_progress(&live) {
+                            Ok(quiescent) => note_feed_idle(&mut completed_rv, &mut pending_rv, &mut skip_through, quiescent),
+                            Err(_) => break 'feed,
+                        }
+                        break;
+                    }
                     Err(TryRecvError::Lagged(_)) => lagged = true,
                     Err(TryRecvError::Closed) => break 'feed,
                 }
             }
             // Fell behind the live feed (a burst of writes): catch up from
             // the store's history, as watches do. Only when the history no
-            // longer reaches back does it take a full resync.
+            // longer reaches back does it take a full resync. Resume from the
+            // last closed revision so a same-revision event still in flight
+            // is replayed, and do not close the open revision unless the new
+            // receiver is quiescent.
             if lagged {
-                let Ok(caught_up) = manager.api.store().subscribe(Some(last_rv)) else { break 'feed };
+                let Ok(caught_up) = manager.api.store().subscribe(Some(completed_rv)) else { break 'feed };
                 live = caught_up.live;
                 for event in &caught_up.backlog {
-                    manager.observe_at(event, &mut last_rv);
+                    manager.observe_at(event, skip_through, &mut completed_rv, &mut pending_rv);
+                }
+                match manager.api.store().bookmark_progress(&live) {
+                    Ok(quiescent) => note_feed_idle(&mut completed_rv, &mut pending_rv, &mut skip_through, quiescent),
+                    Err(_) => break 'feed,
                 }
             }
         }
         // Fell behind the change feed: start over from a full resync.
         eprintln!("controllers: fell behind the change feed, resyncing");
     }
+}
+
+/// Close the feed cursor through `quiescent` only when the store lock proved
+/// the receiver has every event published through that revision. `None` means
+/// a same-revision sibling may still be unpublished or queued, so the open
+/// revision stays open and catch-up will replay it.
+fn note_feed_idle(completed_rv: &mut u64, pending_rv: &mut u64, skip_through: &mut u64, quiescent: Option<u64>) {
+    let Some(rv) = quiescent.filter(|rv| *rv >= *pending_rv) else { return };
+    *completed_rv = rv;
+    *pending_rv = rv;
+    *skip_through = (*skip_through).max(rv);
 }
 
 async fn gc_scan_done(scan: &mut Option<tokio::task::JoinHandle<Vec<(String, String)>>>) -> Vec<(String, String)> {
@@ -307,6 +340,7 @@ impl Manager {
             ("batch", "jobs", Kind::Job),
             ("batch", "cronjobs", Kind::CronJob),
             ("", "services", Kind::Service),
+            (CRD_GROUP, CRD_RESOURCE, Kind::CrdCleanup),
             ("", "resourcequotas", Kind::Quota),
             ("policy", "poddisruptionbudgets", Kind::Pdb),
         ] {
@@ -351,6 +385,13 @@ impl Manager {
             self.csi_node_labels = store.list("", "nodes", None).0.into_iter()
                 .map(|node| (util::name(&node), node["metadata"]["labels"].clone())).collect();
         }
+        for group in EVENT_GROUPS {
+            let (events, _) = store.list(group, "events", None);
+            for event in events.iter().filter(|event| util::is_deleting(event)) {
+                let (ns, name) = util::ns_name(event);
+                self.enqueue(Kind::EventCleanup, &ns, &name);
+            }
+        }
         // Heartbeat clocks start now: a restart must not expire anyone.
         for key in store.keys_of_resource("", "nodes") {
             if !self.health.contains_key(&key.name) {
@@ -393,19 +434,27 @@ impl Manager {
         }
     }
 
-    /// [`observe`](Self::observe) a feed event once: skip what `last_rv`
-    /// already covers (the history replays from it), and advance it.
-    fn observe_at(&mut self, event: &WatchEvent, last_rv: &mut u64) {
-        if event.rv <= *last_rv {
+    /// [`observe`](Self::observe) a feed event once: skip what `skip_through`
+    /// already covers, keep observing multiple keys that share a revision, and
+    /// advance `completed_rv` once a higher revision starts. The open revision
+    /// stays incomplete until [`note_feed_idle`] sees a quiescent receiver.
+    fn observe_at(&mut self, event: &WatchEvent, skip_through: u64, completed_rv: &mut u64, pending_rv: &mut u64) {
+        if event.rv <= skip_through {
             return;
         }
-        *last_rv = event.rv;
+        if event.rv > *pending_rv {
+            *completed_rv = *pending_rv;
+            *pending_rv = event.rv;
+        }
         self.observe(event);
     }
 
     /// Map one change to the reconciles it calls for.
     fn observe(&mut self, event: &WatchEvent) {
         let key = &event.key;
+        if key.resource == super::events::WATCH_RESOURCE {
+            return;
+        }
         let obj = &event.object;
         let (ns, name) = (key.namespace.as_str(), key.name.as_str());
         if event.event == EventType::Deleted {
@@ -432,6 +481,12 @@ impl Manager {
             }
         }
         match (key.group.as_str(), key.resource.as_str()) {
+            (CRD_GROUP, CRD_RESOURCE) if event.event != EventType::Deleted && util::is_deleting(obj) => {
+                self.enqueue(Kind::CrdCleanup, "", name);
+            }
+            ("" | "events.k8s.io", "events") if event.event != EventType::Deleted && util::is_deleting(obj) => {
+                self.enqueue(Kind::EventCleanup, ns, name);
+            }
             ("apps", "deployments") => {
                 self.enqueue(Kind::Deployment, ns, name);
                 if self.api.integrations().enable_rollout_policy && rollout::policy_name(obj).is_some() {
@@ -748,7 +803,7 @@ impl Manager {
 
     /// Run due timers, the garbage collector and every queued reconcile,
     /// until nothing is left to do right now.
-    fn process(&mut self) {
+    async fn process(&mut self) {
         let now = Instant::now();
         let due: Vec<Instant> = self.timers.range(..=now).map(|(t, _)| *t).collect();
         for t in due {
@@ -764,19 +819,19 @@ impl Manager {
             gc::collect(&self.api, &deleted);
         }
         while let Some(key) = self.queue.pop_first() {
-            let requeue = self.reconcile(&key);
+            let requeue = self.reconcile(&key).await;
             if let Some(delay) = requeue {
                 self.after(delay, key);
             }
         }
     }
 
-    fn reconcile(&mut self, key: &WorkKey) -> Requeue {
+    async fn reconcile(&mut self, key: &WorkKey) -> Requeue {
         let (ns, name) = (key.namespace.as_str(), key.name.as_str());
         let api = self.api.clone();
         let result = match key.kind {
             Kind::Deployment => deployment::reconcile(&api, ns, name),
-            Kind::Hpa => self.hpa.reconcile(&api, ns, name),
+            Kind::Hpa => self.hpa.reconcile(&api, ns, name).await,
             Kind::Rollout => rollout::reconcile(&api, ns, name),
             Kind::ReplicaSet => replicaset::reconcile(&api, ns, name),
             Kind::ReplicationController => replicaset::reconcile_rc(&api, ns, name),
@@ -824,12 +879,14 @@ impl Manager {
                     })
                 }) => csi::reconcile_namespace(&api, name),
             Kind::Namespace => misc::reconcile_namespace(&api, name),
+            Kind::CrdCleanup => api.reconcile_crd_cleanup(name),
             Kind::LocalClaim => local_volume::reconcile_claim(&api, ns, name),
             Kind::LocalVolume => local_volume::reconcile_volume(&api, name),
             Kind::CsiClaim => csi::reconcile_claim(&api, ns, name, true),
             Kind::CsiVolume => csi::reconcile_volume(&api, name),
             Kind::Node => node_lifecycle::reconcile(&api, name, self.health.get(name)),
             Kind::EventTtl => misc::expire_events(&api),
+            Kind::EventCleanup => api.reconcile_event_delete(ns, name),
             Kind::Quota => misc::reconcile_quota(&api, ns, name),
             Kind::Pdb => misc::reconcile_pdb(&api, ns, name),
             Kind::Taints => scheduler::evict_for_taints(&api, name),
@@ -859,6 +916,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::kube::store::ObjectKey;
 
     #[test]
     fn pvc_volume_index_removes_only_the_departed_claim() {
@@ -940,7 +998,7 @@ mod tests {
 
         let mut started = Manager::new(api.clone());
         started.resync();
-        started.process();
+        started.process().await;
         assert!(api.get_object("", "persistentvolumeclaims", namespace, "pending-restore").is_none());
         let snapshot = api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, namespace, "backup").unwrap();
         assert!(snapshot["metadata"].get("deletionTimestamp").is_some());
@@ -952,7 +1010,7 @@ mod tests {
         let api = open();
         let mut restarted = Manager::new(api.clone());
         restarted.resync();
-        restarted.process();
+        restarted.process().await;
         assert!(api.get_object("", "persistentvolumeclaims", namespace, "pending-restore").is_none());
         assert!(api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, namespace, "backup").is_some());
         assert!(api.get_object("", "namespaces", "", namespace).is_some());
@@ -1218,5 +1276,60 @@ mod tests {
         assert!(restore["metadata"].get("deletionTimestamp").is_some());
         assert_eq!(restore["metadata"]["finalizers"], json!(["example.com/restore"]));
         assert!(api.get_object("", "namespaces", "", namespace).is_some());
+    }
+
+    #[test]
+    fn observe_at_keeps_every_event_at_the_same_revision() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let mut manager = Manager::new(api);
+        let first = WatchEvent {
+            rv: 5,
+            key: ObjectKey::new("", "events", "default", "first"),
+            event: EventType::Modified,
+            object: json!({"metadata":{"name":"first","namespace":"default","deletionTimestamp":"2026-01-01T00:00:00Z"}}),
+        };
+        let second = WatchEvent {
+            rv: 5,
+            key: ObjectKey::new("events.k8s.io", "events", "default", "second"),
+            event: EventType::Modified,
+            object: json!({"metadata":{"name":"second","namespace":"default","deletionTimestamp":"2026-01-01T00:00:00Z"}}),
+        };
+        let mut completed_rv = 4;
+        let mut pending_rv = 4;
+        manager.observe_at(&first, 4, &mut completed_rv, &mut pending_rv);
+        manager.observe_at(&second, 4, &mut completed_rv, &mut pending_rv);
+        assert_eq!(completed_rv, 4);
+        assert_eq!(pending_rv, 5);
+        assert!(manager.queue.contains(&WorkKey { kind: Kind::EventCleanup, namespace: "default".into(), name: "first".into() }));
+        assert!(manager.queue.contains(&WorkKey { kind: Kind::EventCleanup, namespace: "default".into(), name: "second".into() }));
+    }
+
+    #[test]
+    fn same_revision_catch_up_does_not_pass_an_unbroadcast_sibling() {
+        let mut completed_rv = 4;
+        let mut pending_rv = 4;
+        let mut skip_through = 4;
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let mut manager = Manager::new(api);
+        let event = |name: &str| WatchEvent {
+            rv: 5,
+            key: ObjectKey::new("", "configmaps", "default", name),
+            event: EventType::Deleted,
+            object: json!({"metadata":{"name":name,"namespace":"default"}}),
+        };
+        let first = event("first");
+        manager.observe_at(&first, skip_through, &mut completed_rv, &mut pending_rv);
+        // Empty channel, sibling not yet broadcast.
+        note_feed_idle(&mut completed_rv, &mut pending_rv, &mut skip_through, None);
+        assert_eq!((completed_rv, pending_rv, skip_through), (4, 5, 4));
+        assert_eq!(completed_rv, 4, "catch-up resumes where the sibling is still visible");
+        let second = event("second");
+        manager.observe_at(&second, skip_through, &mut completed_rv, &mut pending_rv);
+        assert_eq!(skip_through, 4, "the open revision is still delivered");
+        note_feed_idle(&mut completed_rv, &mut pending_rv, &mut skip_through, Some(5));
+        assert_eq!((completed_rv, pending_rv, skip_through), (5, 5, 5));
+        let queued = manager.queue.len();
+        manager.observe_at(&second, skip_through, &mut completed_rv, &mut pending_rv);
+        assert_eq!(manager.queue.len(), queued);
     }
 }

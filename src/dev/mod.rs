@@ -1565,6 +1565,7 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
         node_integrations: Default::default(),
         listen,
         data_dir: Some(o.data_dir.join("state")),
+        encryption_provider_config: None,
         kubeconfig_out: None,
         log_requests: false,
         run_node: true,

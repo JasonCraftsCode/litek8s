@@ -19,13 +19,14 @@ use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine, Snapshot, SnapshotMeta};
 use openraft::{EntryPayload, ErrorSubject, ErrorVerb, LogId, StorageError, StorageIOError, StoredMembership};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::types::{Applied, Command, ServerNode, TypeConfig};
+use super::types::{Applied, Command, EVENT_GUARD_GENERATION, ServerNode, TypeConfig, event_guard_generation};
 use crate::kube::store::{self, ObjectKey, Store, StoreError};
 
 type NodeId = u64;
@@ -54,6 +55,22 @@ struct Header {
     meta: SnapshotMeta<NodeId, ServerNode>,
     rv: u64,
     sessions: Sessions,
+    // Keep the Piece 14a wire field. This tracks Event guards independently
+    // of the Scale generations in membership and the retained log.
+    #[serde(default)]
+    guard_generation: Option<u32>,
+}
+
+impl Header {
+    fn required_guard_generation(&self) -> u32 {
+        // A snapshot from before this field was added can have compacted
+        // guarded entries. Without the log we cannot prove otherwise.
+        self.guard_generation.unwrap_or(if self.meta.last_log_id.is_some() {
+            EVENT_GUARD_GENERATION
+        } else {
+            0
+        })
+    }
 }
 
 fn snap_err(verb: ErrorVerb, e: impl std::error::Error + 'static) -> StorageError<NodeId> {
@@ -66,6 +83,7 @@ pub struct StateMachine {
     applied: Option<LogId<NodeId>>,
     membership: StoredMembership<NodeId, ServerNode>,
     sessions: Sessions,
+    guard_generation: Arc<AtomicU32>,
     /// The file the snapshot being received is written to.
     incoming: Option<PathBuf>,
 }
@@ -163,6 +181,7 @@ impl StateMachine {
             applied: None,
             membership: StoredMembership::default(),
             sessions: Sessions::default(),
+            guard_generation: Arc::default(),
             incoming: None,
         };
         if let Some(path) = newest_snapshot(dir) {
@@ -170,9 +189,14 @@ impl StateMachine {
             sm.store.restore(objects, header.rv);
             sm.applied = header.meta.last_log_id;
             sm.membership = header.meta.last_membership.clone();
+            sm.guard_generation.store(header.required_guard_generation(), Ordering::Release);
             sm.sessions = header.sessions;
         }
         Ok(sm)
+    }
+
+    pub(super) fn guard_generation(&self) -> Arc<AtomicU32> {
+        self.guard_generation.clone()
     }
 
     /// Seed a fresh state machine (a single server becoming the first
@@ -184,12 +208,16 @@ impl StateMachine {
             meta: SnapshotMeta { last_log_id: None, last_membership: membership, snapshot_id: "seed".into() },
             rv,
             sessions: Sessions::default(),
+            guard_generation: Some(0),
         };
         write_snapshot(dir, &header, &objects)?;
         Ok(())
     }
 
-    fn apply_command(&mut self, index: u64, cmd: Command) -> Result<Value, StoreError> {
+    fn apply_command(&mut self, index: u64, term: u64, cmd: Command) -> Result<Value, StoreError> {
+        // A rejected command still requires compatible replay until the
+        // log is compacted, and the Event history floor survives compaction.
+        self.guard_generation.fetch_max(event_guard_generation(&cmd.mutation), Ordering::Release);
         let session = self.sessions.0.entry(cmd.session).or_default();
         session.last_index = index;
         // Answered and acknowledged: the proposer stopped waiting long ago.
@@ -202,7 +230,14 @@ impl StateMachine {
                 .ok_or_else(|| StoreError::Unavailable("applied, but the result is no longer available".into())),
             Some(Outcome::Err(e)) => Err(e),
             None => {
-                let result = self.store.apply(&cmd.mutation);
+                // A decision captured in one term must not apply after this
+                // process commits it in a later term. The check is on the
+                // log entry, so every member reaches the same conflict.
+                let result = if cmd.mutation.term.is_some_and(|expected| expected != term) {
+                    Err(StoreError::Conflict)
+                } else {
+                    self.store.apply(&cmd.mutation)
+                };
                 let outcome = match &result {
                     Ok(obj) => Outcome::Ok { key: cmd.mutation.key.clone(), rv: store::resource_version(obj).unwrap_or(0) },
                     Err(e) => Outcome::Err(e.clone()),
@@ -233,6 +268,7 @@ impl RaftSnapshotBuilder<TypeConfig> for Builder {
             meta: self.header.meta.clone(),
             rv: self.header.rv,
             sessions: std::mem::take(&mut self.header.sessions),
+            guard_generation: self.header.guard_generation,
         };
         let objects = std::mem::take(&mut self.objects);
         let meta = header.meta.clone();
@@ -266,7 +302,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     out.push(Applied(None));
                 }
                 EntryPayload::Normal(cmd) => {
-                    let result = self.apply_command(entry.log_id.index, cmd);
+                    let result = self.apply_command(entry.log_id.index, entry.log_id.leader_id.term, cmd);
                     out.push(Applied(Some(result)));
                 }
             }
@@ -288,6 +324,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 meta: SnapshotMeta { last_log_id: self.applied, last_membership: self.membership.clone(), snapshot_id: id },
                 rv,
                 sessions: self.sessions.clone(),
+                guard_generation: Some(self.guard_generation.load(Ordering::Acquire)),
             },
             objects,
         }
@@ -321,12 +358,18 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         self.store.restore(objects, header.rv);
         self.applied = meta.last_log_id;
         self.membership = meta.last_membership.clone();
+        let incoming_generation = header.required_guard_generation();
+        let generation = incoming_generation.max(self.guard_generation.fetch_max(incoming_generation, Ordering::AcqRel));
         self.sessions = header.sessions;
         // Keep it as the current snapshot: the received file as is, when
         // it is the one begin_receiving_snapshot made.
         let name = snapshot_name(meta);
         let kept = match received {
-            Some(path) => std::fs::rename(&path, self.dir.join(&name)).is_ok(),
+            Some(path) if generation == incoming_generation => std::fs::rename(&path, self.dir.join(&name)).is_ok(),
+            Some(path) => {
+                let _ = std::fs::remove_file(path);
+                false
+            }
             None => false,
         };
         if kept {
@@ -334,7 +377,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             prune(&self.dir, &name);
         } else {
             let (objects, rv) = self.store.export();
-            let header = Header { meta: meta.clone(), rv, sessions: self.sessions.clone() };
+            let header = Header { meta: meta.clone(), rv, sessions: self.sessions.clone(), guard_generation: Some(generation) };
             write_snapshot(&self.dir, &header, &objects).map_err(|e| snap_err(ErrorVerb::Write, e))?;
         }
         Ok(())
@@ -379,8 +422,49 @@ mod tests {
             session,
             seq,
             acked: 0,
-            mutation: Mutation { kind, key: ObjectKey::new("", "configmaps", "default", name), expected_rv: expected, object },
+            mutation: Mutation {
+                kind,
+                key: ObjectKey::new("", "configmaps", "default", name),
+                expected_rv: expected,
+                precondition: None,
+                absent: None,
+                object,
+                guard: None,
+                guards: Vec::new(),
+                term: None,
+            },
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_guard_generation_survives_snapshot_install_and_restart() -> anyhow::Result<()> {
+        let leader_dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(None)?);
+        let mut leader = StateMachine::open(leader_dir.path(), store)?;
+        let mut create = cmd(1, 1, MutationKind::Create, "candidate", None, Some(1));
+        create.mutation.precondition = Some((ObjectKey::new("", "configmaps", "default", "absent"), 1));
+        let result = leader.apply(entries(vec![create], 1)).await?;
+        assert_eq!(result[0].0, Some(Err(StoreError::Conflict)));
+        let snapshot = leader.get_snapshot_builder().await.build_snapshot().await?;
+
+        let follower_dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(None)?);
+        let mut follower = StateMachine::open(follower_dir.path(), store.clone())?;
+        assert_eq!(follower.guard_generation().load(Ordering::Acquire), 0);
+        follower.install_snapshot(&snapshot.meta, snapshot.snapshot).await?;
+        assert_eq!(follower.guard_generation().load(Ordering::Acquire), EVENT_GUARD_GENERATION);
+
+        // A newer snapshot with a lower reported requirement cannot erase
+        // a guarded command this member already applied.
+        let legacy_dir = tempfile::tempdir()?;
+        let mut legacy = StateMachine::open(legacy_dir.path(), Arc::new(Store::open(None)?))?;
+        legacy.apply(entries(vec![cmd(2, 1, MutationKind::Create, "ordinary", None, Some(1))], 2)).await?;
+        let snapshot = legacy.get_snapshot_builder().await.build_snapshot().await?;
+        follower.install_snapshot(&snapshot.meta, snapshot.snapshot).await?;
+        drop(follower);
+        let restarted = StateMachine::open(follower_dir.path(), store)?;
+        assert_eq!(restarted.guard_generation().load(Ordering::Acquire), EVENT_GUARD_GENERATION);
+        Ok(())
     }
 
     fn entries(cmds: Vec<Command>, from: u64) -> Vec<Entry<TypeConfig>> {
@@ -518,5 +602,22 @@ mod tests {
         later.acked = 3;
         sm.apply(entries(vec![later], 5)).await.unwrap();
         assert_eq!(sm.sessions.0[&7].done.keys().copied().collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fenced_decision_conflicts_in_a_later_term() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(None).unwrap());
+        let mut sm = StateMachine::open(dir.path(), store.clone()).unwrap();
+        sm.apply(entries(vec![cmd(1, 1, MutationKind::Create, "a", None, Some(1))], 1)).await.unwrap();
+        let mut same_term = cmd(1, 2, MutationKind::Update, "a", Some(1), Some(2));
+        same_term.mutation.term = Some(1);
+        let ok = sm.apply(vec![Entry { log_id: LogId::new(CommittedLeaderId::new(1, 1), 2), payload: EntryPayload::Normal(same_term) }]).await.unwrap();
+        assert!(ok[0].0.as_ref().unwrap().is_ok());
+        let mut later = cmd(1, 3, MutationKind::Update, "a", None, Some(3));
+        later.mutation.term = Some(1);
+        let conflict = sm.apply(vec![Entry { log_id: LogId::new(CommittedLeaderId::new(9, 9), 3), payload: EntryPayload::Normal(later) }]).await.unwrap();
+        assert!(matches!(conflict[0].0, Some(Err(StoreError::Conflict))));
+        assert_eq!(store.get(&ObjectKey::new("", "configmaps", "default", "a")).unwrap()["data"]["v"], "2");
     }
 }

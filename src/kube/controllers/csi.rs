@@ -2409,7 +2409,7 @@ mod tests {
             manager.observe(event);
             let key = WorkKey::new(Kind::CsiClaim, "default", "data");
             assert!(manager.queue.contains(&key));
-            manager.reconcile(&key);
+            manager.reconcile(&key).await;
             assert_eq!(s(&get_claim(), "/status/phase"), "Lost");
             assert_eq!(s(&get_claim(), "/spec/volumeName"), "disk");
         }

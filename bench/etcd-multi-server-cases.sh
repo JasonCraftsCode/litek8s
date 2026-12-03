@@ -205,6 +205,21 @@ port_for() {
 node_session "$(port_for "$standby")"
 k "$standby" -n kube-node-lease get lease multi-node-1 >/dev/null
 
+# Keep a terminating Event across a writer change. The alternate API's
+# finalizer removal must delete both storage rows in the successor's term.
+event_core=/api/v1/namespaces/default/events
+event_v1=/apis/events.k8s.io/v1/namespaces/default/events
+event_name=multi-writer-event
+event_uid=$(k "$standby" create --raw "$event_v1" -f - <<'JSON' | jq -er 'select(.apiVersion == "events.k8s.io/v1") | .metadata.uid'
+{"apiVersion":"events.k8s.io/v1","kind":"Event","metadata":{"name":"multi-writer-event","finalizers":["fixture.test/hold"]},"regarding":{"apiVersion":"v1","kind":"ConfigMap","name":"before-failover","namespace":"default"},"reason":"Fixture","type":"Normal","action":"Test","reportingController":"fixture.test/controller","reportingInstance":"fixture"}
+JSON
+)
+k "$standby" delete --raw "$event_core/$event_name" |
+    jq -e --arg uid "$event_uid" '.metadata.uid == $uid and .metadata.deletionTimestamp != null'
+event_rv=$(k "$writer" get --raw "$event_v1/$event_name" | jq -er '.metadata.resourceVersion')
+k "$standby" get --raw "$event_core/$event_name" |
+    jq -e --arg uid "$event_uid" --arg rv "$event_rv" '.metadata.uid == $uid and .metadata.resourceVersion == $rv'
+
 # Pause after admission starts under the old term. It may not mutate the
 # prefix after etcd has chosen a successor, even after resuming the process.
 ca_bundle=$(openssl base64 -A -in "$WORK/ca.crt")
@@ -228,6 +243,16 @@ pending_delete_pid=
 grep -E 'writer term|writer lease' "$WORK/stale-write"
 [[ -z $(k "$standby" get cm stale-write --ignore-not-found -o name) ]]
 k "$standby" delete validatingwebhookconfiguration paused-writer >/dev/null
+
+# The former writer is now a standby and forwards the finalizer removal.
+k "$writer" patch events.events.k8s.io "$event_name" --type=merge -p '{"metadata":{"finalizers":[]}}' >/dev/null
+deletion_rv=
+for event_path in "$event_core" "$event_v1"; do
+    deleted=$(k "$standby" get --raw "$event_path?watch=true&resourceVersion=$event_rv&fieldSelector=metadata.name%3D$event_name&timeoutSeconds=1" |
+        jq -ser --arg uid "$event_uid" 'select(length == 1 and .[0].type == "DELETED" and .[0].object.metadata.uid == $uid) | .[0].object.metadata.resourceVersion')
+    [[ -z "$deletion_rv" || "$deletion_rv" == "$deleted" ]]
+    deletion_rv=$deleted
+done
 
 # Crash the new writer with clients active on both ports. The remaining
 # frontend serves committed reads while waiting for natural lease expiry.
