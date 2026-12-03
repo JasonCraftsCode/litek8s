@@ -314,6 +314,8 @@ struct Cli {
 /// certificates, with kube-apiserver's flag names (docs/auth.md).
 #[derive(Debug, clap::Args)]
 struct AuthnArgs {
+    #[arg(long, value_name = "FILE", help = "PEM CA bundle for additional Kubernetes API client certificates")]
+    additional_client_ca_file: Option<PathBuf>,
     #[arg(long, help = "Opt into Kubernetes v1.33 bearer authentication and TokenReview/TokenRequest validation")]
     kubernetes_authentication: bool,
     #[arg(long, help = "Use the server join token only for enrollment and peer operations, not Kubernetes API authentication")]
@@ -1062,6 +1064,7 @@ pub async fn run() -> Result<()> {
                 prometheus_listen: obs.prometheus_listen,
                 obs: obs.config()?,
                 authorization_mode,
+                additional_client_ca_file: authn.additional_client_ca_file.clone(),
                 token_auth: authn.config()?,
                 audit,
             })

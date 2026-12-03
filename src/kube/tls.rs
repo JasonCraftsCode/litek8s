@@ -6,8 +6,7 @@
 //! first start (kept in the data directory when there is one) and serves TLS
 //! on the same port as plain HTTP, telling them apart by the first byte.
 //! Clients may present a certificate signed by the cluster's client CA
-//! ([`ClientCa`], derived from the service account key so that every HA
-//! server has the same one); its CN is the user, its O entries the
+//! ([`ClientCa`], shared across HA frontends); its CN is the user, its O entries the
 //! groups, and a single subject UID `1.3.6.1.4.1.57683.2` is `user.uid`.
 //! Presenting none is fine at the TLS level (bearer tokens,
 //! anonymous requests); `authn` decides what the request may do.
@@ -240,6 +239,37 @@ impl ServerTls {
 
     pub fn client_ca(&self) -> &ClientCa {
         &self.client_ca
+    }
+
+    pub(super) fn read_client_trust(path: &Path) -> Result<rustls::RootCertStore> {
+        let mut roots = rustls::RootCertStore::empty();
+        let read = || -> Result<rustls::RootCertStore> {
+            for certificate in CertificateDer::pem_file_iter(path)? {
+                roots.add(certificate?)?;
+            }
+            anyhow::ensure!(!roots.is_empty(), "expected at least one PEM CA certificate");
+            Ok(roots)
+        };
+        read().with_context(|| format!("invalid additional client CA bundle {}", path.display()))
+    }
+
+    /// Install externally managed trust for Kubernetes clients on the API listener.
+    /// The Raft listener keeps its own verifier and the built-in local recovery CA stays trusted.
+    pub(super) fn add_client_trust(&mut self, mut roots: rustls::RootCertStore) -> Result<()> {
+        roots.add(CertificateDer::from(self.client_ca.cert_der.clone()))?;
+        let roots = Arc::new(roots);
+        for prior in [&mut self.config, &mut self.x25519] {
+            let provider = prior.crypto_provider().clone();
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
+                .allow_unauthenticated().build()?;
+            let mut config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
+                .with_client_cert_verifier(verifier)
+                .with_cert_resolver(prior.cert_resolver.clone());
+            config.alpn_protocols = prior.alpn_protocols.clone();
+            *prior = Arc::new(config);
+        }
+        Ok(())
     }
 
     /// A kubeconfig for `server` as a routine administrator.
@@ -766,6 +796,39 @@ fn hostname() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn trusts_both_client_cas_during_rotation() -> Result<()> {
+        let signer = crate::kube::sa_token::TokenSigner::load_or_create(None)?;
+        let mut server = ServerTls::load_or_create(None, &signer)?;
+        let old = ClientCa::derive([5; 32])?;
+        let next = ClientCa::derive([6; 32])?;
+        let bundle = tempfile::NamedTempFile::new()?;
+        std::fs::write(bundle.path(), format!("{}{}", old.cert_pem(), next.cert_pem()))?;
+        server.add_client_trust(ServerTls::read_client_trust(bundle.path())?)?;
+
+        async fn accepted(server: &ServerTls, ca: &ClientCa) -> Result<bool> {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from_pem_slice(server.ca_pem().as_bytes())?)?;
+            let (cert, key) = ca.issue("jane", Some("devs"))?;
+            let client = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()?.with_root_certificates(roots)
+                .with_client_auth_cert(vec![CertificateDer::from_pem_slice(cert.as_bytes())?], PrivateKeyDer::from_pem_slice(key.as_bytes())?)?;
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let (client, server) = tokio::join!(connector.connect("kubernetes.default.svc".try_into()?, client_io), server.accept(server_io));
+            Ok(client.is_ok() && server.is_ok_and(|tls| tls.get_ref().1.peer_certificates().is_some()))
+        }
+
+        assert!(accepted(&server, &old).await?);
+        assert!(accepted(&server, &next).await?);
+        assert!(accepted(&server, server.client_ca()).await?);
+        std::fs::write(bundle.path(), next.cert_pem())?;
+        server.add_client_trust(ServerTls::read_client_trust(bundle.path())?)?;
+        assert!(!accepted(&server, &old).await?);
+        assert!(accepted(&server, &next).await?);
+        Ok(())
+    }
 
     fn record(kind: u8, body: &[u8]) -> Vec<u8> {
         let mut r = vec![kind, 3, 3];

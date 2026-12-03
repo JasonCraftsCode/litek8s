@@ -154,6 +154,8 @@ pub struct ApiServerConfig {
     pub authorization_mode: super::rbac::Mode,
     /// Bearer authentication settings, including the optional Kubernetes behavior.
     pub token_auth: super::token_auth::TokenAuthConfig,
+    /// Additional client certificate issuers for the Kubernetes API listener.
+    pub additional_client_ca_file: Option<PathBuf>,
     /// Request audit policy and local log, disabled by default.
     pub audit: audit::Options,
 }
@@ -653,6 +655,7 @@ impl ApiState {
 
 pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     use crate::integrations::StorageBackend;
+    let extra_client_trust = config.additional_client_ca_file.as_deref().map(tls::ServerTls::read_client_trust).transpose()?;
     let ha_mode = config.cluster_init || config.join_server.is_some() || config.data_dir.as_deref().is_some_and(super::ha::is_member);
     super::encryption::validate_backend(
         config.encryption_provider_config.as_deref(),
@@ -799,6 +802,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         state.registry.enable_dra();
     }
     state.etcd = etcd;
+    if let Some(roots) = extra_client_trust {
+        state.tls.as_mut().context("required API TLS is missing")?.add_client_trust(roots)?;
+    }
     if !ha_mode && !etcd_multi && let Err(error) = state.bootstrap() {
         if let Some(backend) = &state.etcd {
             backend.revoke().await;
@@ -2056,7 +2062,7 @@ async fn handle_http(
         // Authentication and authorization look up persisted RBAC objects,
         // so they need the same current view as the ensuing handler.
         if let Some(backend) = &state.etcd
-            && !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations")
+            && (conn.cert_user.is_some() || !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations"))
         {
             let minimum = query.get("resourceVersion").and_then(|rv| rv.parse().ok());
             let current = async {
@@ -2085,7 +2091,7 @@ async fn handle_http(
             && (!super::authn::is_public(method, path) || headers.contains_key("impersonate-user")));
         let has_bearer = headers.get(hyper::header::AUTHORIZATION).and_then(|value| value.to_str().ok())
             .and_then(super::authn::bearer_token).is_some();
-        if let Some(cluster) = state.ha() && (uses_rbac || has_bearer || super::authn::is_agent_rpc(method, path)) {
+        if let Some(cluster) = state.ha() && (uses_rbac || has_bearer || conn.cert_user.is_some() || super::authn::is_agent_rpc(method, path)) {
             cluster.read_barrier().await.map_err(|error| ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", format!("cannot confirm authorization state: {error}"),
             ))?;

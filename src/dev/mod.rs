@@ -1691,6 +1691,7 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
         prometheus_listen: None,
         authorization_mode: if o.local_compat { crate::kube::rbac::Mode::AlwaysAllow } else { crate::kube::rbac::Mode::Rbac },
         token_auth: crate::kube::token_auth::TokenAuthConfig { disable_join_token_auth: true, ..Default::default() },
+        additional_client_ca_file: None,
         audit: Default::default(),
     })
     .await;

@@ -95,6 +95,7 @@ impl Server {
             raft_listener: Some(raft_listener),
             authorization_mode: litek8s::kube::rbac::Mode::AlwaysAllow,
             token_auth: Default::default(),
+            additional_client_ca_file: None,
             audit,
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

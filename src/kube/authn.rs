@@ -47,6 +47,9 @@ pub const FORWARDED_AUTH_HEADER: &str = "x-litek8s-forwarded-auth";
 pub const CLUSTER_TOKEN_USER: &str = "system:litek8s:cluster-token";
 /// The group of nodes (the join token's, and a node's own identity).
 pub const NODES: &str = "system:nodes";
+const CREDENTIAL_ID: &str = "authentication.kubernetes.io/credential-id";
+static REVOKED_CERTIFICATES: std::sync::LazyLock<super::store::ObjectKey> = std::sync::LazyLock::new(||
+    super::store::ObjectKey::new("", "configmaps", "kube-system", "litek8s-revoked-client-certificates"));
 
 /// What the connection says about the client (its certificate).
 #[derive(Debug, Clone, Default)]
@@ -67,7 +70,7 @@ impl Conn {
                 Ok(Some(identity)) => {
                     let mut extra = BTreeMap::new();
                     extra.insert(
-                        "authentication.kubernetes.io/credential-id".into(),
+                        CREDENTIAL_ID.into(),
                         vec![format!("X509SHA256={}", hex::encode(Sha256::digest(c.as_ref())))],
                     );
                     (
@@ -141,6 +144,15 @@ fn unauthorized() -> ApiError {
     ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "Unauthorized")
 }
 
+fn check_certificate_revocation(state: &ApiState, user: &UserInfo) -> Result<(), String> {
+    let Some(fingerprint) = user.extra.get(CREDENTIAL_ID).and_then(|ids| ids.first())
+        .and_then(|id| id.strip_prefix("X509SHA256=")) else { return Ok(()) };
+    if state.store().get(&REVOKED_CERTIFICATES).is_some_and(|revocations| revocations["data"][fingerprint] == "revoked") {
+        return Err("client certificate is revoked".into());
+    }
+    Ok(())
+}
+
 /// Who presents `headers` on `conn`: `Ok(None)` without credentials,
 /// `Err` with invalid ones.
 pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) -> Result<Option<UserInfo>, String> {
@@ -155,6 +167,7 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
                 .ok()
                 .and_then(|b| serde_json::from_slice::<UserInfo>(&b).ok());
             if let Some(user) = user.filter(|u| !u.username.is_empty()) {
+                check_certificate_revocation(state, &user)?;
                 return Ok(Some(user));
             }
         }
@@ -171,6 +184,7 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
         // matching the Kubernetes authenticator chain, and stays an error
         // when bearer does not succeed.
         if let Some(user) = &conn.cert_user {
+            check_certificate_revocation(state, user)?;
             return Ok(Some(user.clone()));
         }
         if let Some(token) = bearer_token(authorization) {
@@ -197,6 +211,9 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
     }
     if !authorization.is_empty() {
         return Err("unsupported authorization scheme (bearer tokens and client certificates only)".into());
+    }
+    if let Some(user) = &conn.cert_user {
+        check_certificate_revocation(state, user)?;
     }
     Ok(conn.cert_user.clone())
 }
@@ -324,12 +341,12 @@ pub(crate) async fn check(
     mut audit: Option<&mut super::audit::RequestAudit>,
 ) -> Result<RequestIdentity, ApiError> {
     let kubernetes = state.authz.tokens.kubernetes_authentication;
-    if kubernetes && is_agent_rpc(method, path) {
+    let agent_rpc = is_agent_rpc(method, path);
+    if kubernetes && agent_rpc {
         return Ok(RequestIdentity::default());
     }
     let mode = state.authz.mode;
-    let public = is_public(method, path)
-        || (!kubernetes && matches!(path.trim_end_matches('/'), "/apis/agent.litek8s.dev/v1/connect" | "/apis/agent.litek8s.dev/v1/join"));
+    let public = is_public(method, path) || agent_rpc;
     let user = match authenticate(state, headers, conn).await {
         Ok(user) => user,
         Err(reason) => match mode {
@@ -594,6 +611,28 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn revocation_applies_to_an_existing_certificate_connection() {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let ca = api.tls().unwrap().client_ca();
+        let connection = || {
+            let (pem, _) = ca.issue("jane", Some("devs")).unwrap();
+            let cert = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+            let fingerprint = hex::encode(Sha256::digest(&cert));
+            (Conn::from_certificates(Some(&[cert])), fingerprint)
+        };
+        let headers = HeaderMap::new();
+        let (old, fingerprint) = connection();
+        assert_eq!(authenticate(&api, &headers, &old).await.unwrap().unwrap().username, "jane");
+        api.create_object("", "configmaps", Some("kube-system"), serde_json::json!({
+            "metadata": {"name": REVOKED_CERTIFICATES.name},
+            "data": {fingerprint: "revoked"},
+        })).unwrap();
+        assert!(authenticate(&api, &headers, &old).await.is_err());
+        assert_eq!(authenticate(&api, &headers, &connection().0).await.unwrap().unwrap().username, "jane");
+    }
 
     #[test]
     fn public_paths() {

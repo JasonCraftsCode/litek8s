@@ -126,6 +126,23 @@ atomically and is readable only by the owner. Refresh any copies or merged
 contexts used on other machines before expiry. Already-issued legacy
 credentials continue to follow their original lifetimes and trust.
 
+To rotate an external client CA, set `--additional-client-ca-file FILE` on
+each API frontend. During a rolling restart, supply a PEM bundle containing
+both issuers. Distribute credentials from the new CA, then restart each
+frontend with a bundle containing only the new issuer. This affects client
+certificates on the Kubernetes API listener. The built-in administrator
+and recovery CA, aggregation proxy CA and ServiceAccount signer have their
+own trust and issuance paths.
+
+To revoke a client certificate, add its lowercase SHA-256 fingerprint of
+the DER-encoded leaf as a key in the `data` of the ConfigMap
+`kube-system/litek8s-revoked-client-certificates`. Set its value to `revoked`.
+Grant writes to this ConfigMap only to credential administrators. The
+shared object store distributes changes to every upgraded API frontend.
+Revocation takes effect on the next authenticated request, including over
+an existing TLS connection. TLS checks expiry and issuer trust at handshake.
+Already accepted watches and upgraded streams continue until they close.
+
 ## Viewing security status
 
 Grant the `litek8s:security-viewer` ClusterRole to readers who need
