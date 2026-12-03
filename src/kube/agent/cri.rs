@@ -901,7 +901,17 @@ impl PodRuntime for CriPods {
                     });
                 }
             }
-            self.remove_sandbox(&existing.id).await?;
+            // RemovePodSandbox cascades to workloads. Keep a stopped
+            // sandbox while its exited attempts still serve container logs.
+            let children = self.containers(api::ContainerFilter {
+                pod_sandbox_id: existing.id.clone(),
+                ..Default::default()
+            }).await?;
+            if children.iter().any(|c| c.pod_sandbox_id == existing.id && c.state() == api::ContainerState::ContainerExited) {
+                self.stop_sandbox(&existing.id).await?;
+            } else {
+                self.remove_sandbox(&existing.id).await?;
+            }
         }
         let log_directory = self.inner.root.join("logs").join(component(&uid)?);
         std::fs::create_dir_all(&log_directory)?;

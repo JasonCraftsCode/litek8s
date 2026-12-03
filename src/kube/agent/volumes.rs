@@ -38,10 +38,12 @@ pub(crate) enum Prepared {
     Csi {
         path: PathBuf,
         read_only: bool,
+        claim: Option<ClaimMount>,
     },
     CsiBlock {
         path: PathBuf,
         read_only: bool,
+        claim: Option<ClaimMount>,
     },
 }
 
@@ -76,7 +78,7 @@ pub(super) fn block_devices(
         {
             return Err(format!("duplicate volume device path {}", target.display()));
         }
-        let Some(Prepared::CsiBlock { path, read_only }) = volumes.and_then(|v| v.get(name)) else {
+        let Some(Prepared::CsiBlock { path, read_only, .. }) = volumes.and_then(|v| v.get(name)) else {
             return Err(format!("volumeDevice {name:?} requires a CSI block volume"));
         };
         devices.push(BlockDeviceSpec {
@@ -94,12 +96,13 @@ pub(crate) struct ClaimMount {
     claim_uid: String,
     pv_uid: String,
     pub(crate) read_only: bool,
+    csi_source: Option<(String, String)>,
 }
 
 impl Prepared {
-    pub(crate) fn local_claim(&self) -> Option<&ClaimMount> {
+    pub(crate) fn claim(&self) -> Option<&ClaimMount> {
         match self {
-            Self::Named { claim, .. } => claim.as_ref(),
+            Self::Named { claim, .. } | Self::Csi { claim, .. } | Self::CsiBlock { claim, .. } => claim.as_ref(),
             Self::Static { claim, .. } => Some(claim),
             _ => None,
         }
@@ -343,13 +346,24 @@ impl<R: PodRuntime> Agent<R> {
 
     /// A container restart can reuse a prepared volume. Check the live binding
     /// before mounting it again, including after a forced deletion or rebind.
-    pub(crate) async fn verify_local_mount(&self, prepared: &Prepared, ns: &str) -> Result<(), String> {
-        let Some(claim) = prepared.local_claim() else { return Ok(()) };
-        let ((pvc, pv), node) = tokio::try_join!(self.claim_volume(ns, &claim.name), self.current_volume_node())?;
-        let source = local_mount_source(&pv, &pvc, &node)?;
+    async fn verify_claim_mount(&self, prepared: &Prepared, ns: &str) -> Result<(), String> {
+        let Some(claim) = prepared.claim() else { return Ok(()) };
+        let (pvc, pv) = self.claim_volume(ns, &claim.name).await?;
         if claim.claim_uid != s(&pvc, "/metadata/uid") || claim.pv_uid != s(&pv, "/metadata/uid") {
             return Err(format!("persistentvolumeclaim {:?} has a different binding", claim.name));
         }
+        if let Some((driver, handle)) = &claim.csi_source {
+            if !csi::has_csi_source(&pv) || driver != s(&pv, "/spec/csi/driver") || handle != s(&pv, "/spec/csi/volumeHandle")
+                || (csi::volume_mode(&pv) == "Block") != matches!(prepared, Prepared::CsiBlock { .. })
+                || (claim.read_only || pv.pointer("/spec/csi/readOnly").and_then(Value::as_bool) == Some(true))
+                    != matches!(prepared, Prepared::Csi { read_only: true, .. } | Prepared::CsiBlock { read_only: true, .. })
+            {
+                return Err(format!("persistentvolumeclaim {:?} has a different backing", claim.name));
+            }
+            return self.validate_csi_binding(ns, &claim.name, &pvc, &pv).await;
+        }
+        let node = self.current_volume_node().await?;
+        let source = local_mount_source(&pv, &pvc, &node)?;
         match (prepared, source) {
             (Prepared::Named { .. }, Backing::Managed(_)) => Ok(()),
             (Prepared::Named { volume, .. }, Backing::LegacyRuntime) => {
@@ -362,6 +376,114 @@ impl<R: PodRuntime> Agent<R> {
             }
             _ => Err(format!("persistentvolumeclaim {:?} has a different backing", claim.name)),
         }
+    }
+
+    /// Refresh only the affected claim. Keep the old preparation if lookup
+    /// or setup fails, and let pod teardown retire any previous CSI mounts.
+    pub(super) async fn refresh_claim_mount(&self, pod: &Value, name: &str, prepared: &mut Prepared) -> Result<(), String> {
+        if self.verify_claim_mount(prepared, s(pod, "/metadata/namespace")).await.is_err() {
+            let volume = pod["spec"]["volumes"].as_array().into_iter().flatten()
+                .find(|volume| s(volume, "/name") == name).ok_or_else(|| format!("volume {name:?} not found"))?;
+            let claim = s(volume, "/persistentVolumeClaim/claimName");
+            *prepared = self.prepare_claim_volume(pod, volume, claim).await?;
+        }
+        Ok(())
+    }
+
+    async fn validate_csi_binding(&self, ns: &str, claim: &str, pvc: &Value, pv: &Value) -> Result<(), String> {
+        let name = s(pv, "/metadata/name");
+        if csi::volume_mode(pvc) != csi::volume_mode(pv) {
+            return Err(format!("claim {ns}/{claim} and volume {name:?} have different volume modes"));
+        }
+        if !util::claim_bound_to_volume(pvc, pv) {
+            return Err(format!("persistentvolume {name:?} is not bound to claim {ns}/{claim}"));
+        }
+        if scheduler::volume_node_selector(pv).is_some()
+            && !scheduler::volume_fits_node(pv, &self.current_volume_node().await?)
+        {
+            let node_name = &self.config().node_name;
+            return Err(format!("persistentvolume {name:?} node affinity conflicts with node {node_name:?}"));
+        }
+        Ok(())
+    }
+
+    async fn prepare_claim_volume(&self, pod: &Value, volume: &Value, claim: &str) -> Result<Prepared, String> {
+        let ns = s(pod, "/metadata/namespace");
+        let uid = s(pod, "/metadata/uid");
+        let (pvc, pv_obj) = self.claim_volume(ns, claim).await?;
+        let pv = s(&pvc, "/spec/volumeName");
+        let capacity = pv_obj.pointer("/spec/capacity/storage").and_then(Value::as_str).and_then(crate::kube::quantity::parse_units);
+        let read_only = volume.pointer("/persistentVolumeClaim/readOnly").and_then(Value::as_bool) == Some(true);
+        let block = csi::volume_mode(&pv_obj) == "Block";
+        if !csi::has_csi_source(&pv_obj) && (block || csi::volume_mode(&pvc) == "Block") {
+            return Err(format!("raw block volume {pv:?} requires a CSI driver"));
+        }
+        let mut binding = ClaimMount {
+            name: claim.to_string(), claim_uid: s(&pvc, "/metadata/uid").to_string(),
+            pv_uid: s(&pv_obj, "/metadata/uid").to_string(), read_only, csi_source: None,
+        };
+        if csi::has_csi_source(&pv_obj) {
+            self.validate_csi_binding(ns, claim, &pvc, &pv_obj).await?;
+            binding.csi_source = Some((s(&pv_obj, "/spec/csi/driver").into(), s(&pv_obj, "/spec/csi/volumeHandle").into()));
+            let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
+            let read_only = read_only || pv_obj.pointer("/spec/csi/readOnly").and_then(Value::as_bool) == Some(true);
+            let request = serde_json::json!({
+                "pod": s(pod, "/metadata/name"), "uid": uid,
+                "claim": claim, "claimUid": util::uid(&pvc),
+                "volumeUid": util::uid(&pv_obj),
+                "driver": s(&pv_obj, "/spec/csi/driver"),
+                "volumeHandle": s(&pv_obj, "/spec/csi/volumeHandle"),
+            });
+            let inputs = self.lookup("csi-volume-context", ns, &request.to_string()).await?.ok_or("CSI volume is unavailable for this pod")?;
+            let path = csi.publish(pod, &pv_obj, &inputs, read_only).await.map_err(|e| e.to_string())?;
+            let prepared = if block {
+                Prepared::CsiBlock { path, read_only, claim: Some(binding) }
+            } else {
+                self.track_claim(
+                    uid,
+                    crate::obs::node::ClaimRef {
+                        namespace: ns.to_string(),
+                        claim: claim.to_string(),
+                        path: path.clone(),
+                        capacity: capacity.map(|c| c as u64),
+                    },
+                );
+                Prepared::Csi { path, read_only, claim: Some(binding) }
+            };
+            return Ok(prepared);
+        }
+        let volume_node = self.current_volume_node().await?;
+        let (prepared, data) = match local_mount_source(&pv_obj, &pvc, &volume_node)? {
+            Backing::Managed(_) => {
+                let v = pv_volume_name(pv);
+                let fresh = self.runtime().ensure_volume(&v, HashMap::from([("litek8s.pv".to_string(), pv.to_string())]))
+                    .await.map_err(|e| format!("{e:#}"))?;
+                let data = self.runtime().volume_path(&v);
+                (Prepared::Named { volume: v, fresh, claim: Some(binding), read_only: false }, data)
+            }
+            Backing::LegacyRuntime => {
+                let v = pv_volume_name(pv);
+                let data = self.existing_legacy_volume(pv, &v).await?;
+                (Prepared::Named { volume: v, fresh: false, claim: Some(binding), read_only: false }, data)
+            }
+            Backing::UnselectedLocal => unreachable!("local_mount_source rejects unselected backing"),
+            Backing::Path { path, host_path_type } => {
+                let host_path_type = static_host_path_type(&pv_obj, host_path_type);
+                let runtime = self.runtime().scheme();
+                prepare_static_mount(runtime, path, host_path_type)?;
+                let data = (runtime != "docker").then(|| PathBuf::from(path));
+                let prepared = Prepared::Static {
+                    path: path.to_string(),
+                    host_path_type: host_path_type.map(str::to_string),
+                    claim: binding,
+                };
+                (prepared, data)
+            }
+        };
+        if let Some(path) = data {
+            self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(), path, capacity: capacity.map(|c| c as u64) });
+        }
+        Ok(prepared)
     }
 
     /// The named scratch volume inline CSI used before publication existed.
@@ -411,91 +533,7 @@ impl<R: PodRuntime> Agent<R> {
                     Prepared::Named { volume: v, fresh, claim: None, read_only: false }
                 }
             } else if let Some(claim) = volume.pointer("/persistentVolumeClaim/claimName").and_then(Value::as_str) {
-                let (pvc, pv_obj) = self.claim_volume(ns, claim).await?;
-                let pv = s(&pvc, "/spec/volumeName");
-                let capacity = pv_obj.pointer("/spec/capacity/storage").and_then(Value::as_str).and_then(crate::kube::quantity::parse_units);
-                let read_only = volume.pointer("/persistentVolumeClaim/readOnly").and_then(Value::as_bool) == Some(true);
-                let block = csi::volume_mode(&pv_obj) == "Block";
-                if !csi::has_csi_source(&pv_obj) && (block || csi::volume_mode(&pvc) == "Block") {
-                    return Err(format!("raw block volume {pv:?} requires a CSI driver"));
-                }
-                if csi::has_csi_source(&pv_obj) {
-                    if csi::volume_mode(&pvc) != csi::volume_mode(&pv_obj) {
-                        return Err(format!("claim {ns}/{claim} and volume {pv:?} have different volume modes"));
-                    }
-                    if !util::claim_bound_to_volume(&pvc, &pv_obj) {
-                        return Err(format!("persistentvolume {pv:?} is not bound to claim {ns}/{claim}"));
-                    }
-                    if scheduler::volume_node_selector(&pv_obj).is_some()
-                        && !scheduler::volume_fits_node(&pv_obj, &self.current_volume_node().await?)
-                    {
-                        let node_name = &self.config().node_name;
-                        return Err(format!("persistentvolume {pv:?} node affinity conflicts with node {node_name:?}"));
-                    }
-                    let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
-                    let read_only = read_only || pv_obj.pointer("/spec/csi/readOnly").and_then(Value::as_bool) == Some(true);
-                    let request = serde_json::json!({
-                        "pod": s(pod, "/metadata/name"), "uid": uid,
-                        "claim": claim, "claimUid": util::uid(&pvc),
-                        "volumeUid": util::uid(&pv_obj),
-                        "driver": s(&pv_obj, "/spec/csi/driver"),
-                        "volumeHandle": s(&pv_obj, "/spec/csi/volumeHandle"),
-                    });
-                    let inputs = self.lookup("csi-volume-context", ns, &request.to_string()).await?.ok_or("CSI volume is unavailable for this pod")?;
-                    let path = csi.publish(pod, &pv_obj, &inputs, read_only).await.map_err(|e| e.to_string())?;
-                    let prepared = if block {
-                        Prepared::CsiBlock { path, read_only }
-                    } else {
-                        self.track_claim(
-                            uid,
-                            crate::obs::node::ClaimRef {
-                                namespace: ns.to_string(),
-                                claim: claim.to_string(),
-                                path: path.clone(),
-                                capacity: capacity.map(|c| c as u64),
-                            },
-                        );
-                        Prepared::Csi { path, read_only }
-                    };
-                    out.insert(name, prepared);
-                    continue;
-                }
-                let binding = ClaimMount {
-                    name: claim.to_string(), claim_uid: s(&pvc, "/metadata/uid").to_string(),
-                    pv_uid: s(&pv_obj, "/metadata/uid").to_string(), read_only,
-                };
-                let volume_node = self.current_volume_node().await?;
-                let (prepared, data) = match local_mount_source(&pv_obj, &pvc, &volume_node)? {
-                    Backing::Managed(_) => {
-                        let v = pv_volume_name(pv);
-                        let fresh = self.runtime().ensure_volume(&v, HashMap::from([("litek8s.pv".to_string(), pv.to_string())]))
-                            .await.map_err(|e| format!("{e:#}"))?;
-                        let data = self.runtime().volume_path(&v);
-                        (Prepared::Named { volume: v, fresh, claim: Some(binding), read_only: false }, data)
-                    }
-                    Backing::LegacyRuntime => {
-                        let v = pv_volume_name(pv);
-                        let data = self.existing_legacy_volume(pv, &v).await?;
-                        (Prepared::Named { volume: v, fresh: false, claim: Some(binding), read_only: false }, data)
-                    }
-                    Backing::UnselectedLocal => unreachable!("local_mount_source rejects unselected backing"),
-                    Backing::Path { path, host_path_type } => {
-                        let host_path_type = static_host_path_type(&pv_obj, host_path_type);
-                        let runtime = self.runtime().scheme();
-                        prepare_static_mount(runtime, path, host_path_type)?;
-                        let data = (runtime != "docker").then(|| PathBuf::from(path));
-                        let prepared = Prepared::Static {
-                            path: path.to_string(),
-                            host_path_type: host_path_type.map(str::to_string),
-                            claim: binding,
-                        };
-                        (prepared, data)
-                    }
-                };
-                if let Some(path) = data {
-                    self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(), path, capacity: capacity.map(|c| c as u64) });
-                }
-                prepared
+                self.prepare_claim_volume(pod, volume, claim).await?
             } else if let Some(source) = volume.get("csi").filter(|source| !source.is_null()) {
                 // A Pod that already has the pre-publication scratch volume keeps
                 // that one store until teardown. Publishing beside it would split
@@ -515,7 +553,7 @@ impl<R: PodRuntime> Agent<R> {
                         .ok_or("inline CSI volume is unavailable for this Pod")?;
                     let path = csi.publish_inline(pod, &name, source, &inputs).await.map_err(|e| e.to_string())?;
                     let read_only = source.get("readOnly").and_then(Value::as_bool) == Some(true);
-                    Prepared::Csi { path, read_only }
+                    Prepared::Csi { path, read_only, claim: None }
                 }
             } else if let Some(path) = volume.pointer("/hostPath/path").and_then(Value::as_str) {
                 // Where containers see this host's files (crun): the
@@ -871,6 +909,7 @@ mod tests {
                 Prepared::CsiBlock {
                     path: path.clone(),
                     read_only: true,
+                    claim: None,
                 },
             ),
             (
@@ -878,6 +917,7 @@ mod tests {
                 Prepared::Csi {
                     path: "/kubelet/mount".into(),
                     read_only: false,
+                    claim: None,
                 },
             ),
         ]);

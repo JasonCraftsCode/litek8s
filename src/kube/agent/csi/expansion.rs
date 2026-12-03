@@ -317,6 +317,7 @@ pub(in crate::kube::agent) async fn reconcile<R: PodRuntime>(
         let Some(Prepared::Csi {
             path,
             read_only: false,
+            ..
         }) = volumes.get(s(volume, "/name"))
         else {
             continue;

@@ -53,6 +53,7 @@ pub(super) struct FakeRuntime {
     pub(super) stop_calls: Mutex<Vec<String>>,
     pub(super) removed: Mutex<Vec<String>>,
     pub(super) volumes: Mutex<Vec<String>>,
+    pub(super) volume_paths: Mutex<HashMap<String, std::path::PathBuf>>,
     pub(super) ensured: Mutex<Vec<String>>,
     /// 1-based `list` calls that fail once. Adopt and terminal release share
     /// this counter, so a test can fail the release without failing adopt.
@@ -92,6 +93,9 @@ impl PodRuntime for FakeRuntime {
             volumes.push(name.to_string());
         }
         Ok(fresh)
+    }
+    fn volume_path(&self, name: &str) -> Option<std::path::PathBuf> {
+        self.volume_paths.lock().unwrap().get(name).cloned()
     }
     async fn remove_volume(&self, name: &str) -> Result<()> {
         self.volumes.lock().unwrap().retain(|volume| volume != name);
