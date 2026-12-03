@@ -2293,7 +2293,10 @@ fn relay_response(req: &Req, mut resp: Response<Incoming>, skip_audit_response: 
 
 fn relay_etcd_response(req: &Req, resp: Response<Incoming>) -> Response<Body> {
     let log_stream = follows_live_log_writer(req);
-    if !log_stream && !resp.headers().contains_key(ETCD_PROXY_RESPONSE) {
+    if !log_stream
+        && !matches!(req.method, Method::GET | Method::HEAD)
+        && !resp.headers().contains_key(ETCD_PROXY_RESPONSE)
+    {
         capture_forwarded_write(req, resp.status());
     }
     relay_response(req, resp, log_stream)
@@ -7708,6 +7711,8 @@ mod tests {
             let mut record = RequestAudit::new(audit.clone(), &request, std::net::Ipv4Addr::LOCALHOST.into());
             assert!(record.begin("GET", path, &Default::default(), None, None).await);
             let mut req = writer_test_request(Method::GET, path);
+            req.content_type = "application/json".into();
+            req.body = Bytes::from_static(br#"{"metadata":{"name":"ignored-request-body"}}"#);
             req.audit = record.capture();
             let response = record.finish(relay_etcd_response(&req, incoming)).await;
             assert_eq!(response.status(), status);
@@ -7721,6 +7726,8 @@ mod tests {
         let events = std::fs::read_to_string(log)?.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>, _>>()?;
         let completed = |id: &str| events.iter().find(|event| event["auditID"] == id && event["stage"] == "ResponseComplete").unwrap();
         assert_eq!(completed("builtin")["responseObject"]["kind"], "NodeMetricsList");
+        assert!(completed("builtin").get("requestObject").is_none());
+        assert!(completed("builtin")["objectRef"].get("name").is_none());
         assert_eq!(completed("missing")["responseStatus"]["reason"], "NotFound");
         assert!(completed("aggregate").get("responseObject").is_none());
         Ok(())
