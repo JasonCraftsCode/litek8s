@@ -410,11 +410,12 @@ impl NodeVolumes {
             return Ok(Attempt::Settled);
         };
         let driver_name = csi::driver(&plan.pv);
+        let handle = s(&plan.pv, "/spec/csi/volumeHandle");
+        let targets = self.persistent_targets(
+            &request.consumer.uid, s(&plan.pv, "/metadata/name"), driver_name, handle, false,
+        );
         ensure!(
-            path.parent()
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str())
-                == Some(s(&plan.pv, "/metadata/name")),
+            targets.iter().any(|target| target == path),
             "CSI claim no longer refers to the published volume"
         );
         let driver = self
@@ -436,7 +437,7 @@ impl NodeVolumes {
                     && Path::new(&m.target) == path
                     && !m.unpublished
                     && m.driver == driver_name
-                    && m.id == s(&plan.pv, "/spec/csi/volumeHandle")
+                    && m.id == handle
             })
             .cloned()
             .context("CSI publish record for expansion is unavailable")?;

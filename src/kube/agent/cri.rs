@@ -486,9 +486,18 @@ impl CriPods {
             } => bail!(runtime::DAEMON_HOST_SUBPATH_LIMIT),
             MountSource::Volume { name, subpath } => {
                 let path = self.volume_dir(name)?.canonicalize()?;
-                checked_subpath(&path, subpath.as_deref().unwrap_or_default())?
-                    .to_string_lossy()
-                    .into_owned()
+                let path = if let Some(subpath) = subpath {
+                    // Use the container's validated source. A reused sandbox
+                    // may still describe the PVC's previous runtime volume.
+                    let path = checked_subpath(&path, subpath)?;
+                    if !path.try_exists()? {
+                        prepare_volume_dir(&path)?;
+                    }
+                    path
+                } else {
+                    path
+                };
+                path.to_string_lossy().into_owned()
             }
             MountSource::Tmpfs => {
                 bail!("inline CRI tmpfs mounts are unsupported; use memory-backed emptyDir")
@@ -614,6 +623,13 @@ fn checked_subpath(base: &Path, sub: &str) -> Result<PathBuf> {
         }
     }
     Ok(path)
+}
+
+fn prepare_volume_dir(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))?;
+    Ok(())
 }
 
 fn timestamp(nanos: i64) -> Option<String> {
@@ -1018,9 +1034,11 @@ impl PodRuntime for CriPods {
         &self,
         sandbox: &str,
         world_writable: Vec<String>,
-        subdirs: Vec<String>,
+        _subdirs: Vec<String>,
     ) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
+        if world_writable.is_empty() {
+            return Ok(());
+        }
         let status = self
             .sandbox_status(sandbox)
             .await?
@@ -1031,16 +1049,9 @@ impl PodRuntime for CriPods {
             .context("CRI sandbox has no pod UID")?;
         let volumes: HashMap<String, String> =
             serde_json::from_slice(&std::fs::read(self.sandbox_dir(uid)?.join("volumes.json"))?)?;
-        for target in world_writable.iter().chain(&subdirs) {
-            if let Some((name, sub)) = volumes.iter().find_map(|(prefix, name)| {
-                let sub = target.strip_prefix(prefix)?;
-                (sub.is_empty() || sub.starts_with('/'))
-                    .then(|| (name, sub.trim_start_matches('/')))
-            }) {
-                let base = self.volume_dir(name)?.canonicalize()?;
-                let path = checked_subpath(&base, sub)?;
-                std::fs::create_dir_all(&path)?;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777))?;
+        for target in world_writable {
+            if let Some(name) = volumes.get(&target) {
+                prepare_volume_dir(&self.volume_dir(name)?.canonicalize()?)?;
             }
         }
         Ok(())
@@ -2093,6 +2104,69 @@ mod observed_state_tests {
         RuntimeContainer { id: "attempt".into(), labels: HashMap::new(), state }
     }
 
+    fn test_pods(root: &Path, socket: PathBuf) -> CriPods {
+        CriPods {
+            inner: Arc::new(Inner {
+                client: GrpcClient::unix(socket),
+                root: root.to_path_buf(),
+                log_archive: root.join("archive"),
+                node: "test-node".into(),
+                owner: "test-owner".into(),
+                subnet: Subnet::parse("10.42.0.0/24").unwrap(),
+                node_ip: "10.0.0.5".into(),
+                cgroup_parent: "/litek8s",
+                version: "2.1.6".into(),
+                streams: streaming::Streams::new(([127, 0, 0, 1], 1).into()),
+                known: Default::default(),
+            }),
+        }
+    }
+
+    #[test]
+    fn cri_subpaths_prepare_the_rebound_local_volume() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir()?;
+        let pods = test_pods(dir.path(), dir.path().join("unused.sock"));
+        let old = pods.volume_dir("local-pv-old")?;
+        let current = pods.volume_dir("local-pv-current")?;
+        std::fs::create_dir_all(old.join("nested/expanded"))?;
+        std::fs::set_permissions(old.join("nested/expanded"), std::fs::Permissions::from_mode(0o700))?;
+        std::fs::create_dir_all(&current)?;
+        let sandbox = pods.sandbox_dir("test-pod")?;
+        std::fs::create_dir_all(&sandbox)?;
+        let snapshot = sandbox.join("volumes.json");
+        let original = br#"{"/.litek8s/volumes/data":"local-pv-old"}"#;
+        std::fs::write(&snapshot, original)?;
+
+        // Both Pod subpath forms become a resolved named-volume mount in CRI.
+        let mount = |subpath: &str| pods.mount(&MountSpec {
+            source: MountSource::Volume {
+                name: "local-pv-current".into(),
+                subpath: Some(subpath.into()),
+            },
+            target: "/data".into(),
+            read_only: false,
+            propagation: Propagation::Private,
+        });
+        for subpath in ["nested/literal", "nested/expanded"] {
+            assert!(!current.join(subpath).exists());
+            let source = mount(subpath)?.host_path;
+            assert_eq!(Path::new(&source), current.canonicalize()?.join(subpath));
+            assert_eq!(std::fs::metadata(source)?.permissions().mode() & 0o777, 0o777);
+        }
+        assert!(!old.join("nested/literal").exists());
+        assert_eq!(std::fs::metadata(old.join("nested/expanded"))?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::read(snapshot)?, original);
+
+        std::fs::write(current.join("existing-file"), b"keep")?;
+        assert_eq!(std::fs::read(mount("existing-file")?.host_path)?, b"keep");
+        symlink(&old, current.join("escape"))?;
+        assert!(mount("escape/untouched").is_err());
+        assert!(!old.join("untouched").exists());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn cri_created_attempt_is_returned_before_an_ambiguous_start() -> Result<()> {
         use http_body_util::{BodyExt, StreamBody};
@@ -2103,21 +2177,7 @@ mod observed_state_tests {
         let dir = tempfile::tempdir()?;
         let socket = dir.path().join("cri.sock");
         let listener = tokio::net::UnixListener::bind(&socket)?;
-        let pods = CriPods {
-            inner: Arc::new(Inner {
-                client: GrpcClient::unix(socket),
-                root: dir.path().to_path_buf(),
-                log_archive: dir.path().join("archive"),
-                node: "test-node".into(),
-                owner: "test-owner".into(),
-                subnet: Subnet::parse("10.42.0.0/24")?,
-                node_ip: "10.0.0.5".into(),
-                cgroup_parent: "/litek8s",
-                version: "2.1.6".into(),
-                streams: streaming::Streams::new("127.0.0.1:1".parse()?),
-                known: Default::default(),
-            }),
-        };
+        let pods = test_pods(dir.path(), socket);
         let config_dir = pods.sandbox_dir("test-pod")?;
         std::fs::create_dir_all(&config_dir)?;
         std::fs::write(config_dir.join("config.pb"), api::PodSandboxConfig::default().encode_to_vec())?;

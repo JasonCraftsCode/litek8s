@@ -242,25 +242,24 @@ impl NodeVolumes {
             .context("CSI driver is not registered on this node")?;
         let _operation = self.operations.lock().await;
 
-        let (target, staging) = if block {
-            self.block_paths(uid, pv_name, driver_name, &id)
+        let [standard, alternate] = self.persistent_targets(uid, pv_name, driver_name, &id, block);
+        let journal = self.load()?;
+        // Keep the original publication for containers that still use it.
+        // Once recorded, reuse the alternate even if cleanup freed the
+        // standard path before a restart.
+        let target = if journal.iter().any(|mount| Path::new(&mount.target) == alternate)
+            || journal.iter().any(|mount| {
+                Path::new(&mount.target) == standard && (mount.driver != driver_name || mount.id != id)
+            })
+        {
+            alternate
         } else {
-            let target = self
-                .kubelet
-                .join("pods")
-                .join(uid)
-                .join("volumes/kubernetes.io~csi")
-                .join(pv_name)
-                .join("mount");
-            let staging = self
-                .kubelet
-                .join("plugins/kubernetes.io/csi")
-                .join(driver_name)
-                .join(hex::encode(Sha256::digest(id.as_bytes())))
-                .join("globalmount");
-            checked_dir(&self.kubelet, &target)?;
-            (target, staging)
+            standard
         };
+        if !block {
+            checked_dir(&self.kubelet, &target)?;
+        }
+        let staging = self.staging_path(driver_name, &id, block);
         if driver.stage {
             checked_dir(&self.kubelet, &staging)?;
         }
@@ -347,14 +346,32 @@ impl NodeVolumes {
         self.save(&journal)
     }
 
-    fn block_paths(&self, uid: &str, pv: &str, driver: &str, id: &str) -> (PathBuf, PathBuf) {
-        let root = self.kubelet.join("plugins/kubernetes.io/csi/volumeDevices");
-        let target = root.join("publish").join(pv).join(uid);
-        let staging = root
-            .join("staging")
-            .join(driver)
-            .join(hex::encode(Sha256::digest(id.as_bytes())));
-        (target, staging)
+    fn persistent_targets(&self, uid: &str, pv: &str, driver: &str, id: &str, block: bool) -> [PathBuf; 2] {
+        let mut identity = Sha256::new();
+        // PV and driver names cannot contain the separators.
+        identity.update(pv);
+        identity.update([0]);
+        identity.update(driver);
+        identity.update([0]);
+        identity.update(id);
+        let alternate = format!("pv~{}", hex::encode(identity.finalize()));
+        if block {
+            let root = self.kubelet.join("plugins/kubernetes.io/csi/volumeDevices/publish");
+            [root.join(pv).join(uid), root.join(alternate).join(uid)]
+        } else {
+            let root = self.kubelet.join("pods").join(uid).join("volumes/kubernetes.io~csi");
+            [root.join(pv).join("mount"), root.join(alternate).join("mount")]
+        }
+    }
+
+    fn staging_path(&self, driver: &str, id: &str, block: bool) -> PathBuf {
+        let root = self.kubelet.join("plugins/kubernetes.io/csi");
+        let handle = hex::encode(Sha256::digest(id.as_bytes()));
+        if block {
+            root.join("volumeDevices/staging").join(driver).join(handle)
+        } else {
+            root.join(driver).join(handle).join("globalmount")
+        }
     }
 
     fn check_block_target(&self, target: &Path) -> Result<()> {
@@ -446,11 +463,12 @@ impl NodeVolumes {
                     [uid, pv, &mount.driver].into_iter().all(safe_component),
                     "invalid CSI block identity in journal"
                 );
-                let (target, staging) = self.block_paths(uid, pv, &mount.driver, &mount.id);
+                let targets = self.persistent_targets(uid, pv, &mount.driver, &mount.id, true);
+                let staging = self.staging_path(&mount.driver, &mount.id, true);
                 ensure!(
-                    target.as_os_str() == mount.target.as_str()
+                    targets.iter().any(|target| target == Path::new(&mount.target))
                         && (mount.staging.is_empty()
-                            || staging.as_os_str() == mount.staging.as_str()),
+                            || staging == Path::new(&mount.staging)),
                     "unexpected CSI block path in journal"
                 );
                 true

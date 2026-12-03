@@ -1351,14 +1351,17 @@ impl<R: PodRuntime> Worker<R> {
         // emptyDir volumes are world-writable in Kubernetes, and fresh
         // persistent volumes start out that way too (like local-path).
         let mut subdirs = Vec::new();
-        for c in self.init.iter().chain(self.main.iter()) {
-            for m in c.spec.get("volumeMounts").and_then(Value::as_array).into_iter().flatten() {
-                let sub = m.get("subPath").and_then(Value::as_str).unwrap_or_default();
-                if sub.is_empty() || sub.contains("..") {
-                    continue;
-                }
-                if let Some(Prepared::Named { .. }) = self.volumes.as_ref().and_then(|v| v.get(s(m, "/name"))) {
-                    subdirs.push(format!("/.litek8s/volumes/{}/{}", s(m, "/name"), sub.trim_matches('/')));
+        // CRI prepares named subpaths from the container's mount sources.
+        if self.agent.runtime().scheme() != "containerd" {
+            for c in self.init.iter().chain(self.main.iter()) {
+                for m in c.spec.get("volumeMounts").and_then(Value::as_array).into_iter().flatten() {
+                    let sub = m.get("subPath").and_then(Value::as_str).unwrap_or_default();
+                    if sub.is_empty() || sub.contains("..") {
+                        continue;
+                    }
+                    if let Some(Prepared::Named { .. }) = self.volumes.as_ref().and_then(|v| v.get(s(m, "/name"))) {
+                        subdirs.push(format!("/.litek8s/volumes/{}/{}", s(m, "/name"), sub.trim_matches('/')));
+                    }
                 }
             }
         }
@@ -2266,8 +2269,9 @@ impl<R: PodRuntime> Worker<R> {
                     MountSource::Bind(path.to_string_lossy().to_string())
                 }
                 Prepared::Named { volume, .. } => {
-                    // Expanded subpaths are only known now: create them.
-                    if from_expr.is_some() && !sub.is_empty() {
+                    // CRI prepares both forms when it builds the mount.
+                    // Other runtimes prepare expanded paths in the sandbox.
+                    if from_expr.is_some() && !sub.is_empty() && self.agent.runtime().scheme() != "containerd" {
                         if let Some(sb) = self.sandbox.as_ref() {
                             let _ = self.agent.runtime().prepare_sandbox_dirs(&sb.id, Vec::new(), vec![format!("/.litek8s/volumes/{vname}/{sub}")]).await;
                         }
@@ -4203,9 +4207,11 @@ mod tests {
             })).unwrap();
             let runtime = FakeRuntime::default();
             runtime.split_start.store(true, Ordering::Relaxed);
+            let recorded_pv = if same_root { new_pv } else { old_pv };
             for pv in [old_pv, new_pv] {
                 let path = root.path().join(pv);
-                std::fs::create_dir_all(path.join("nested"))?;
+                let dir = if pv == recorded_pv { path.join("nested/work") } else { path.clone() };
+                std::fs::create_dir_all(dir)?;
                 runtime.volume_paths.lock().unwrap().insert(volumes::pv_volume_name(pv), path.canonicalize()?);
                 let volume = api.create_object("", "persistentvolumes", None, json!({
                     "metadata": {"name": pv},
@@ -4220,9 +4226,9 @@ mod tests {
             let mount = if notify {
                 json!({"name": "data", "mountPath": "/data", "subPathExpr": "$(DIR)"})
             } else {
-                json!({"name": "data", "mountPath": "/data", "subPath": "nested"})
+                json!({"name": "data", "mountPath": "/data", "subPath": "nested/work"})
             };
-            let spec = json!({"name": "app", "image": "cached:test", "volumeMounts": [mount], "env": [{"name": "DIR", "value": "nested"}]});
+            let spec = json!({"name": "app", "image": "cached:test", "volumeMounts": [mount], "env": [{"name": "DIR", "value": "nested/work"}]});
             let service_env = [
                 ("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc"),
                 ("KUBERNETES_SERVICE_PORT", "6443"),
@@ -4248,8 +4254,7 @@ mod tests {
                     ]),
                 },
             ]);
-            let recorded_pv = if same_root { new_pv } else { old_pv };
-            let source = root.path().join(recorded_pv).join("nested").canonicalize()?;
+            let source = root.path().join(recorded_pv).join("nested/work").canonicalize()?;
             runtime.containers.lock().unwrap().insert(id.into(), ContainerSpec {
                 mounts: vec![MountSpec {
                     source: MountSource::Bind(source.to_string_lossy().into_owned()),
@@ -4313,7 +4318,7 @@ mod tests {
                     assert_eq!(*runtime.create_calls.lock().unwrap(), [started.clone()]);
                     assert!(runtime.containers.lock().unwrap()[&started].mounts.iter().any(|mount| {
                         mount.target == "/data" && matches!(&mount.source, MountSource::Volume { name, subpath }
-                            if name == &volumes::pv_volume_name(new_pv) && subpath.as_deref() == Some("nested"))
+                            if name == &volumes::pv_volume_name(new_pv) && subpath.as_deref() == Some("nested/work"))
                     }));
                 }
             }
