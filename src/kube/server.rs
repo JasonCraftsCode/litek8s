@@ -2212,6 +2212,22 @@ pub(crate) fn service_port_field(index: Option<usize>) -> String {
     }
 }
 
+fn service_needs_health_port(spec: &Value) -> bool {
+    spec["type"] == "LoadBalancer" && spec["externalTrafficPolicy"] == "Local"
+}
+
+fn clear_service_health_port(spec: &mut Value, old: Option<&Value>) {
+    if !service_needs_health_port(spec)
+        && old.is_some_and(|old| {
+            service_needs_health_port(&old["spec"])
+                && old["spec"]["healthCheckNodePort"] == spec["healthCheckNodePort"]
+        })
+        && let Some(spec) = spec.as_object_mut()
+    {
+        spec.remove("healthCheckNodePort");
+    }
+}
+
 fn occupied_service_port(rt: &ResourceType, name: &str, index: Option<usize>, port: i64) -> ApiError {
     ApiError::invalid_fields(rt, name, &[format!("{}: Invalid value: {port}: provided port is already allocated", service_port_field(index))])
 }
@@ -3218,48 +3234,57 @@ impl ApiState {
         let obj = parse_body(req)?;
         self.strict_fields(rt, req, &obj, false)?;
         let key = key_for(rt, ns, name);
-        let old = self
-            .store
-            .get(&key)
-            .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
-        let old = self.served_as(rt, vec![old]).await?.remove(0);
-        let expected = meta(&obj)
+        let service = rt.group.is_empty() && rt.plural == "services";
+        let explicit_rv = meta(&obj)
             .get("resourceVersion")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !(service && *s == "0"))
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
-        let expected = if rt.group.is_empty() && rt.plural == "services" && sub == Some("status") {
-            expected.or_else(|| resource_version(&old))
-        } else {
-            expected
-        };
         let incoming = obj.pointer("/metadata/managedFields").cloned();
-        let mut allocation = self.service_allocation(req.dry_run());
-        let new = self.prepare_update(rt, &old, obj, sub, name, &mut allocation)?;
-        let attrs = admission::Attributes {
-            rt,
-            operation: "UPDATE",
-            namespace: ns.unwrap_or_default(),
-            name,
-            sub,
-            old: Some(&old),
-            dry_run: req.dry_run(),
-            user: req.user.as_ref(),
-        };
-        let mut new = admission::admit_allocated(self, &attrs, new, &mut allocation).await?;
-        self.check_rbac_escalation(rt, ns, &new, req)?;
-        self.track_fields(rt, Some(&old), &mut new, incoming, req, sub);
-        if req.dry_run() {
-            return Ok(json_response(StatusCode::OK, &new));
+        let requested_uid = obj.pointer("/metadata/uid").and_then(Value::as_str).filter(|uid| !uid.is_empty());
+        for _ in 0..8 {
+            let old = self.store.get(&key)
+                .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
+            let stored_rv = resource_version(&old);
+            if service && (explicit_rv.is_some_and(|rv| stored_rv != Some(rv))
+                || requested_uid.is_some_and(|uid| old.pointer("/metadata/uid").and_then(Value::as_str) != Some(uid)))
+            {
+                return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+            }
+            let old = self.served_as(rt, vec![old]).await?.remove(0);
+            let mut allocation = self.service_allocation(req.dry_run());
+            let new = self.prepare_update(rt, &old, obj.clone(), sub, name, &mut allocation)?;
+            let attrs = admission::Attributes {
+                rt,
+                operation: "UPDATE",
+                namespace: ns.unwrap_or_default(),
+                name,
+                sub,
+                old: Some(&old),
+                dry_run: req.dry_run(),
+                user: req.user.as_ref(),
+            };
+            let mut new = admission::admit_allocated(self, &attrs, new, &mut allocation).await?;
+            self.check_rbac_escalation(rt, ns, &new, req)?;
+            self.track_fields(rt, Some(&old), &mut new, incoming.clone(), req, sub);
+            if req.dry_run() {
+                return Ok(json_response(StatusCode::OK, &new));
+            }
+            let new = self.to_storage(rt, new).await?;
+            let expected = if service { stored_rv } else { explicit_rv };
+            match self.commit_http_update(rt, key.clone(), new, expected).await {
+                Ok(stored) => {
+                    let stored = self.served_as(rt, vec![stored]).await?.remove(0);
+                    return Ok(json_response(StatusCode::OK, &stored));
+                }
+                // The old allocations were observed at the guarded revision.
+                // Reacquire against the current Service after a concurrent write.
+                Err(StoreError::Conflict) if service && explicit_rv.is_none() => continue,
+                Err(e) => return Err(ApiError::from_store(e, rt, name)),
+            }
         }
-        let new = self.to_storage(rt, new).await?;
-        let stored = self
-            .commit_http_update(rt, key, new, expected)
-            .await
-            .map_err(|e| ApiError::from_store(e, rt, name))?;
-        let stored = self.served_as(rt, vec![stored]).await?.remove(0);
-        Ok(json_response(StatusCode::OK, &stored))
+        Err(ApiError::from_store(StoreError::Conflict, rt, name))
     }
 
     async fn patch(
@@ -4865,6 +4890,9 @@ impl ApiState {
         if attrs.sub == Some("status") && let Some(old) = attrs.old {
             object["spec"] = old["spec"].clone();
         }
+        if attrs.sub.is_none() && let Some(spec) = object.get_mut("spec") {
+            clear_service_health_port(spec, attrs.old);
+        }
         if let Some(allocation) = allocation && attrs.sub.is_none() {
             let current = super::store::service_port_uses(object);
             let old = attrs.old.map(super::store::service_port_numbers).unwrap_or_default();
@@ -4904,6 +4932,7 @@ impl ApiState {
             spec["type"] = json!("ClusterIP");
         }
         let svc_type = spec["type"].as_str().unwrap_or("ClusterIP").to_string();
+        clear_service_health_port(spec, old);
         if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
             for port in ports {
                 if port.get("protocol").is_none() {
@@ -5005,8 +5034,7 @@ impl ApiState {
                     *port,
                 );
             }
-            let health_required = svc_type == "LoadBalancer"
-                && spec["externalTrafficPolicy"] == "Local";
+            let health_required = service_needs_health_port(spec);
             let old_health = old
                 .and_then(|old| old.pointer("/spec/healthCheckNodePort"))
                 .and_then(Value::as_i64)
@@ -5016,8 +5044,7 @@ impl ApiState {
                 .and_then(Value::as_i64)
                 .filter(|port| *port != 0);
             if requested_health.is_none() && health_required
-                && old.is_some_and(|old| old["spec"]["type"] == "LoadBalancer"
-                    && old["spec"]["externalTrafficPolicy"] == "Local")
+                && old.is_some_and(|old| service_needs_health_port(&old["spec"]))
                 && let Some(port) = old_health
             {
                 spec["healthCheckNodePort"] = json!(port);
@@ -6310,6 +6337,69 @@ mod tests {
         service["spec"].as_object_mut().unwrap().remove("healthCheckNodePort");
         let replaced = api.update_object("", "services", service).unwrap();
         assert_eq!(replaced["spec"]["healthCheckNodePort"], 30000);
+    }
+
+    #[tokio::test]
+    async fn service_health_port_is_released_when_local_policy_ends() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let service = api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "health"},
+            "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local",
+                "healthCheckNodePort": 30080, "ports": [{"port": 80}]}
+        })).unwrap();
+        assert_eq!(service["spec"]["healthCheckNodePort"], 30080);
+        let rt = api.builtin("", "services");
+        let mut patch = request(Method::PATCH, "/api/v1/namespaces/default/services/health");
+        patch.content_type = "application/merge-patch+json".into();
+        patch.body = Bytes::from_static(br#"{"spec":{"externalTrafficPolicy":"Cluster"}}"#);
+        let response = api.patch(&rt, Some("default"), "health", None, &patch).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let key = ObjectKey::new("", "services", "default", "health");
+        assert!(api.store.get(&key).unwrap().pointer("/spec/healthCheckNodePort").is_none());
+        let reused = api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "reuse"},
+            "spec": {"type": "NodePort", "ports": [{"port": 81, "nodePort": 30080}]}
+        })).unwrap();
+        assert_eq!(reused["spec"]["ports"][0]["nodePort"], 30080);
+    }
+
+    #[tokio::test]
+    async fn unconditional_service_put_cannot_restore_a_port_reserved_during_admission() {
+        use super::super::admission::tests::{review, server, url_hook, webhook_config};
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let key = ObjectKey::new("", "services", "default", "first");
+        let mut service = api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "first"},
+            "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 30080}]}
+        })).unwrap();
+        let stored_rv = resource_version(&service);
+        service["metadata"].as_object_mut().unwrap().remove("resourceVersion");
+        let release = {
+            let api = api.clone();
+            let key = key.clone();
+            Box::new(move |_: &str, request: &Value| {
+                let mut service = api.store.get(&key).unwrap();
+                assert_eq!(resource_version(&service), stored_rv);
+                service["spec"]["ports"][0]["nodePort"] = json!(30081);
+                api.store.update(key.clone(), service, stored_rv).unwrap();
+                // The next create has reserved the number and is awaiting admission.
+                assert!(api.allocated.lock().unwrap().insert(super::super::store::service_port_claim(30080)));
+                review(request, json!({"allowed": true}))
+            })
+        };
+        let webhook = server(Duration::ZERO, release).await;
+        webhook_config(&api, true, "release-port", json!([url_hook("release.spec12.test", &webhook, "/release", json!({
+            "rules": [{"operations": ["UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["services"]}]
+        }))]));
+        let rt = api.builtin("", "services");
+        let mut put = request(Method::PUT, "/api/v1/namespaces/default/services/first");
+        put.content_type = "application/json".into();
+        put.body = Bytes::from(service.to_string());
+        let err = api.update(&rt, Some("default"), "first", None, &put).await.unwrap_err();
+        assert_eq!(err.code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(err.message.contains("30080"), "{}", err.message);
+        assert_eq!(api.store.get(&key).unwrap()["spec"]["ports"][0]["nodePort"], 30081);
     }
 
     #[test]

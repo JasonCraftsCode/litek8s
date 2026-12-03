@@ -718,7 +718,7 @@ fn rand_u128() -> u128 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn rt() -> ResourceType {
@@ -778,9 +778,9 @@ mod tests {
 
     const ALL_PODS: &str = r#"[{"operations": ["CREATE", "UPDATE", "DELETE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods", "pods/status"]}]"#;
 
-    type Handler = Box<dyn Fn(&str, &Value) -> (u16, Value) + Send + Sync>;
+    pub(in crate::kube) type Handler = Box<dyn Fn(&str, &Value) -> (u16, Value) + Send + Sync>;
 
-    struct Server {
+    pub(in crate::kube) struct Server {
         port: u16,
         ca: String,
         seen: Arc<Mutex<Vec<(String, Value)>>>,
@@ -788,7 +788,7 @@ mod tests {
 
     /// An HTTPS server for `localhost` and `hook.default.svc` that answers
     /// every POST with `handler(path and query, body)` after `delay`.
-    async fn server(delay: Duration, handler: Handler) -> Server {
+    pub(in crate::kube) async fn server(delay: Duration, handler: Handler) -> Server {
         server_on("127.0.0.1:0", delay, handler).await.unwrap()
     }
 
@@ -842,7 +842,7 @@ mod tests {
         Some(Server { port, ca: base64::engine::general_purpose::STANDARD.encode(ca.pem()), seen })
     }
 
-    fn review(request: &Value, response: Value) -> (u16, Value) {
+    pub(in crate::kube) fn review(request: &Value, response: Value) -> (u16, Value) {
         let mut response = response;
         response["uid"] = request.pointer("/request/uid").cloned().unwrap_or_default();
         (200, json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": response}))
@@ -852,7 +852,7 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&ops).unwrap())
     }
 
-    fn webhook_config(api: &ApiState, mutating: bool, name: &str, hooks: Value) {
+    pub(in crate::kube) fn webhook_config(api: &ApiState, mutating: bool, name: &str, hooks: Value) {
         let (plural, kind) = if mutating {
             ("mutatingwebhookconfigurations", "MutatingWebhookConfiguration")
         } else {
@@ -861,7 +861,7 @@ mod tests {
         put(api, "admissionregistration.k8s.io", plural, "", json!({"apiVersion": "admissionregistration.k8s.io/v1", "kind": kind, "metadata": {"name": name}, "webhooks": hooks}));
     }
 
-    fn url_hook(name: &str, s: &Server, path: &str, extra: Value) -> Value {
+    pub(in crate::kube) fn url_hook(name: &str, s: &Server, path: &str, extra: Value) -> Value {
         let mut hook = json!({
             "name": name,
             "clientConfig": {"url": format!("https://localhost:{}{path}", s.port), "caBundle": s.ca},
