@@ -1545,6 +1545,15 @@ impl PodRuntime for NodeRuntime {
     async fn start_created(&self, id: &str) -> Result<()> {
         each!(self, rt => rt.start_created(id).await)
     }
+    fn supports_resize(&self) -> bool {
+        each!(self, rt => rt.supports_resize())
+    }
+    async fn update_resources(&self, id: &str, actual: &serde_json::Value, desired: &serde_json::Value, spec_hash: &str) -> Result<()> {
+        each!(self, rt => rt.update_resources(id, actual, desired, spec_hash).await)
+    }
+    fn mark_resize_restart(&self, id: &str) -> Result<()> {
+        each!(self, rt => rt.mark_resize_restart(id))
+    }
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
         each!(self, rt => rt.stop(id, grace).await)
     }

@@ -2049,10 +2049,12 @@ test ! -f "$0.fail"
         std::fs::write(cgroup.join("memory.max"), "33554432\n")?;
         write_json(&bundle.join("meta.json"), &meta)?;
 
+        let runtime = crate::kube::agent::runtime::NodeRuntime::Crun(pods.clone());
+        assert!(runtime.supports_resize());
         let fault = root.path().join("crun.fail");
         std::fs::write(&fault, "")?;
-        assert!(pods.update_resources(id, &original, &desired, "resize:compatible").await.is_err());
-        let interrupted = pods.inspect(id).await?.unwrap();
+        assert!(runtime.update_resources(id, &original, &desired, "resize:compatible").await.is_err());
+        let interrupted = runtime.inspect(id).await?.unwrap();
         assert!(interrupted.resource_update_pending);
         assert_eq!(interrupted.pod_resources.as_ref(), Some(&original));
         let sent: Value = read_json(&root.path().join("crun.last-update")).context("missing update payload")?;
@@ -2060,15 +2062,17 @@ test ! -f "$0.fail"
         assert_eq!(sent["memory"]["limit"], 16_777_216);
 
         std::fs::remove_file(fault)?;
-        pods.update_resources(id, &original, &original, "resize:compatible").await?;
+        runtime.update_resources(id, &original, &original, "resize:compatible").await?;
         let sent: Value = read_json(&root.path().join("crun.last-update")).context("missing rollback payload")?;
         assert_eq!(sent["cpu"]["quota"], 20_000);
         assert_eq!(sent["memory"]["limit"], 33_554_432);
-        let restored = pods.inspect(id).await?.unwrap();
+        let restored = runtime.inspect(id).await?.unwrap();
         assert!(!restored.resource_update_pending);
         assert_eq!(restored.pod_resources, Some(original));
         assert_eq!(restored.state, RuntimeContainerState::Running);
         assert_eq!(pods.container_meta(id).unwrap().labels[LABEL_HASH], "resize:compatible");
+        runtime.mark_resize_restart(id)?;
+        assert!(runtime.inspect(id).await?.unwrap().restarting_for_resize);
         Ok(())
     }
 
