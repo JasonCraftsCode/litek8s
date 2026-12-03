@@ -973,12 +973,9 @@ impl PodRuntime for CriPods {
             container.labels.get(LABEL_HASH) == labels.get(LABEL_HASH)
                 && container.state() != api::ContainerState::ContainerExited
         }).map(|index| existing.swap_remove(index));
-        let retained_log = matching.as_ref().and_then(|container| {
-            container.labels.get(LOG_PATH).or_else(|| labels.get(LOG_PATH)).map(String::as_str)
-        });
         let mut removed = HashSet::new();
         for container in existing {
-            self.remove_with_retained_log(&container.id, retained_log).await?;
+            self.remove(&container.id).await?;
             removed.insert(container.id);
         }
         if !removed.is_empty() {
@@ -1116,7 +1113,40 @@ impl PodRuntime for CriPods {
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
-        self.remove_with_retained_log(id, None).await
+        match self.owned_sandbox(id).await? {
+            Some(true) => self.remove_sandbox(id).await?,
+            Some(false) => {
+                let status = self.container_status(id).await?;
+                let _: api::RemoveContainerResponse = self
+                    .runtime(
+                        "RemoveContainer",
+                        api::RemoveContainerRequest {
+                            container_id: id.into(),
+                        },
+                        START_TIMEOUT,
+                    )
+                    .await?;
+                if let Some(status) = status
+                    && let Some(log) = status.labels.get(LOG_PATH)
+                    && Path::new(log).starts_with(self.inner.root.join("logs"))
+                    && Path::new(log).is_file()
+                    && self.last_log_owner(id, log).await
+                {
+                    let path = PathBuf::from(log);
+                    if let Err(error) = crate::obs::logs::archive(
+                        &self.inner.log_archive,
+                        &status.labels,
+                        std::slice::from_ref(&path),
+                    ) {
+                        eprintln!("node-agent: archiving CRI log for {id}: {error:#}");
+                    }
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            None => {}
+        }
+        self.inner.known.lock().unwrap().remove(id);
+        Ok(())
     }
 
     fn prune_pod_files(&self, keep: impl Fn(&str) -> bool) {
@@ -1407,41 +1437,11 @@ impl CriPods {
         }
     }
 
-    async fn remove_with_retained_log(&self, id: &str, retained_log: Option<&str>) -> Result<()> {
-        match self.owned_sandbox(id).await? {
-            Some(true) => self.remove_sandbox(id).await?,
-            Some(false) => {
-                let status = self.container_status(id).await?;
-                let _: api::RemoveContainerResponse = self
-                    .runtime(
-                        "RemoveContainer",
-                        api::RemoveContainerRequest {
-                            container_id: id.into(),
-                        },
-                        START_TIMEOUT,
-                    )
-                    .await?;
-                if let Some(status) = status
-                    && let Some(path) = status.labels.get(LOG_PATH)
-                        .filter(|path| Some(path.as_str()) != retained_log)
-                        .map(PathBuf::from)
-                    && path.starts_with(self.inner.root.join("logs"))
-                    && path.is_file()
-                {
-                    if let Err(error) = crate::obs::logs::archive(
-                        &self.inner.log_archive,
-                        &status.labels,
-                        std::slice::from_ref(&path),
-                    ) {
-                        eprintln!("node-agent: archiving CRI log for {id}: {error:#}");
-                    }
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            None => {}
-        }
-        self.inner.known.lock().unwrap().remove(id);
-        Ok(())
+    async fn last_log_owner(&self, removed: &str, log: &str) -> bool {
+        let mut selector = self.selector();
+        selector.insert(LOG_PATH.into(), log.into());
+        let listed = self.containers(api::ContainerFilter { label_selector: selector, ..Default::default() }).await;
+        can_remove_log(listed, removed, log)
     }
 
     async fn start_container(&self, id: &str, labels: HashMap<String, String>) -> Result<()> {
@@ -1607,6 +1607,17 @@ fn limits(spec: &ContainerSpec) -> api::LinuxContainerResources {
     }
 }
 
+/// A same-attempt CRI duplicate can use the same file, even during cold
+/// adoption. Archive and remove it only after a successful list proves
+/// there is no other owner.
+fn can_remove_log(listed: Result<Vec<api::Container>>, removed: &str, log: &str) -> bool {
+    listed.is_ok_and(|containers| {
+        !containers.iter().any(|container| {
+            container.id != removed && container.labels.get(LOG_PATH).is_some_and(|path| path == log)
+        })
+    })
+}
+
 /// `(running, state_unknown)` for a CRI container state. `CONTAINER_UNKNOWN`
 /// is not an exit: stop and removal can fail while a relist still returns it.
 fn observed_container(state: api::ContainerState) -> (bool, bool) {
@@ -1691,6 +1702,21 @@ mod observed_state_tests {
         assert!(!list_entry_proves_stop(Some((true, false))));
         assert!(list_entry_proves_stop(Some((false, false))));
         assert!(list_entry_proves_stop(None));
+    }
+
+    #[test]
+    fn device_plugin_cri_keeps_a_shared_attempt_log_in_either_listing_order() {
+        let log = "/node/logs/uid/app/4.log";
+        let container = |id: &str, path: &str| api::Container {
+            id: id.into(), labels: HashMap::from([(LOG_PATH.into(), path.into())]), ..Default::default()
+        };
+        let duplicate = container("removed", log);
+        let surviving = container("adopted", log);
+        assert!(!can_remove_log(Ok(vec![duplicate.clone(), surviving.clone()]), "removed", log));
+        assert!(!can_remove_log(Ok(vec![surviving, duplicate.clone()]), "removed", log));
+        assert!(!can_remove_log(Err(anyhow::anyhow!("runtime listing unavailable")), "removed", log));
+        assert!(can_remove_log(Ok(vec![duplicate, container("other-attempt", "/node/logs/uid/app/5.log")]), "removed", log));
+        assert!(can_remove_log(Ok(vec![]), "removed", log));
     }
 
     #[test]
