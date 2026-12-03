@@ -276,7 +276,8 @@ pub(crate) async fn fetch_bootstrap(data_dir: &Path, server: &str, token: &str, 
     anyhow::ensure!(peers.uses_mtls() || client_ca_state.is_none(), "rotated client CA state requires secure peer enrollment");
     std::fs::create_dir_all(data_dir)?;
     if peers.uses_mtls() && let Some(peer) = &data.peer {
-        crate::kube::tls::client_ca_rotation::install_bootstrap(data_dir, client_ca_state.as_deref())?;
+        let signer = crate::kube::sa_token::TokenSigner::from_key(&key)?;
+        crate::kube::tls::client_ca_rotation::install_bootstrap(data_dir, client_ca_state.as_deref(), data.tls.as_bytes(), &signer)?;
         crate::kube::server::write_private(&data_file(data_dir, "peer-bootstrap.json"), &serde_json::to_vec(peer)?)?;
     }
     crate::kube::server::write_private(&data_file(data_dir, "tls.json"), data.tls.as_bytes())?;

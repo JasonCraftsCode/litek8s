@@ -970,7 +970,7 @@ mod tests {
 
     #[tokio::test]
     async fn rotates_the_built_in_client_ca_without_rotating_cluster_keys() -> Result<()> {
-        use client_ca_rotation::{Action, install_bootstrap, read_record, rotate};
+        use client_ca_rotation::{Action, Reconcile, install_bootstrap, read_record, reconcile, rotate};
 
         let directory = tempfile::tempdir()?;
         let data = directory.path();
@@ -981,6 +981,9 @@ mod tests {
         let serving = std::fs::read(data.join("tls.json"))?;
         let original = initial.client_ca();
         rotate(data, Action::Generate(&bundle))?;
+        let original_bundle = std::fs::read(&bundle)?;
+        assert!(rotate(data, Action::Generate(&bundle)).is_err());
+        assert_eq!(std::fs::read(&bundle)?, original_bundle);
         assert!(rotate(data, Action::Activate(&bundle)).is_err());
         assert!(rotate(data, Action::Retire(&bundle)).is_err());
 
@@ -991,7 +994,11 @@ mod tests {
         for name in ["tls.json", "sa.key"] {
             std::fs::copy(data.join(name), other.path().join(name))?;
         }
-        install_bootstrap(other.path(), read_record(data)?.as_deref())?;
+        let staged_record = read_record(data)?.unwrap();
+        install_bootstrap(other.path(), Some(&staged_record), &serving, &signer)?;
+        assert!(matches!(reconcile(&serving, &signer, Some(&staged_record), None)?, Reconcile::Publish));
+        let other_signer = crate::kube::sa_token::TokenSigner::load_or_create(None)?;
+        assert!(reconcile(&serving, &other_signer, None, Some(&staged_record)).is_err());
         let mut second = ServerTls::load_or_create(Some(other.path()), &signer)?;
         let external = ClientCa::derive([31; 32])?;
         let external_bundle = data.join("external.pem");
@@ -1009,11 +1016,19 @@ mod tests {
             assert_eq!(server.metrics_proxy_ca(), initial.metrics_proxy_ca());
         }
         assert!(accepted(&second, &external).await?);
-        assert!(install_bootstrap(other.path(), read_record(data)?.as_deref()).is_err());
+        let activated_record = read_record(data)?.unwrap();
+        install_bootstrap(other.path(), Some(&activated_record), &serving, &signer)?;
+        assert!(install_bootstrap(other.path(), Some(&staged_record), &serving, &signer).is_err());
+        assert!(matches!(reconcile(&serving, &signer, Some(&activated_record), Some(&staged_record))?, Reconcile::Publish));
 
         rotate(data, Action::Retire(&bundle))?;
         rotate(data, Action::Retire(&bundle))?;
         assert!(rotate(data, Action::Stage(&bundle)).is_err());
+        let retired_record = read_record(data)?.unwrap();
+        assert!(matches!(reconcile(&serving, &signer, None, Some(&retired_record))?, Reconcile::Receive));
+        assert!(matches!(reconcile(&serving, &signer, Some(&activated_record), Some(&retired_record))?, Reconcile::Receive));
+        assert!(reconcile(&serving, &signer, Some(&retired_record), None).is_err());
+        install_bootstrap(other.path(), Some(&retired_record), &serving, &signer)?;
         let retired = ServerTls::load_or_create(Some(data), &signer)?;
         assert!(!accepted(&retired, original).await?);
         assert!(accepted(&retired, next).await?);

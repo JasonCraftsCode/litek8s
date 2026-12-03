@@ -150,9 +150,9 @@ sudo litek8s server client-ca --data-dir /var/lib/litek8s/apiserver generate   -
 
 Run the rotation on frontends that support all three phases. A new embedded
 Raft frontend receives the managed CA state through scoped peer enrollment.
-Seed a new external-etcd frontend with the same private
-`client-ca-state.json` as the existing frontends before starting it. Keep
-this file with the private identity backup for each frontend. The API
+A multi-server external-etcd frontend loads the established rotation phase
+from its shared etcd state on startup. Keep the private
+`client-ca-state.json` file with the identity backup for each frontend. The API
 serving CA, service account signer, kubelet serving CA and aggregation proxy
 CA stay in service across this rotation.
 

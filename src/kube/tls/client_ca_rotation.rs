@@ -2,12 +2,13 @@
 //! aggregation, kubelet and ServiceAccount authorities have separate keys.
 
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::{hmac, rand::{SecureRandom, SystemRandom}};
 use serde::{Deserialize, Serialize};
 
 use super::{ClientCa, Stored};
@@ -18,6 +19,7 @@ const STATE_FILE: &str = "client-ca-state.json";
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct State {
+    generation: u64,
     active_seed: String,
     overlap: Option<Overlap>,
 }
@@ -27,6 +29,13 @@ pub(super) struct State {
 enum Overlap {
     Staged(String),
     Retiring(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    state: State,
+    authentication: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -56,6 +65,7 @@ fn fingerprint(cert: &[u8]) -> String {
 impl State {
     fn original(stored: &Stored, signer: &TokenSigner) -> Self {
         Self {
+            generation: 0,
             active_seed: stored.client_ca_seed.clone().unwrap_or_else(|| STANDARD.encode(signer.seed("client-ca"))),
             overlap: None,
         }
@@ -76,24 +86,46 @@ impl State {
         }
     }
 
-    fn read(data: &Path) -> Result<Option<Self>> {
-        let Some(bytes) = read_record(data)? else { return Ok(None) };
-        Self::parse(&bytes).map(Some)
-    }
-
-    fn parse(bytes: &[u8]) -> Result<Self> {
-        let state: Self = serde_json::from_slice(bytes).context("invalid human client CA state")?;
+    fn parse(bytes: &[u8], stored: &Stored, signer: &TokenSigner) -> Result<Self> {
+        let record: Record = serde_json::from_slice(bytes).context("invalid human client CA state")?;
+        let authentication = hex::decode(&record.authentication)?;
+        let key = state_key(stored, signer);
+        hmac::verify(&key, &serde_json::to_vec(&record.state)?, &authentication)
+            .map_err(|_| anyhow::anyhow!("human client CA state belongs to a different cluster or was modified"))?;
+        let state = record.state;
         let active = state.active()?;
-        ensure!(state.overlap_certificate()?.as_ref() != Some(&active.cert_der), "human client CA overlap repeats the active certificate");
+        ensure!(
+            matches!((state.generation % 3, &state.overlap), (0, None) | (1, Some(Overlap::Staged(_))) | (2, Some(Overlap::Retiring(_))))
+                && state.generation != 0 && state.overlap_certificate()?.as_ref() != Some(&active.cert_der),
+            "invalid human client CA rotation phase"
+        );
         Ok(state)
     }
 
     pub(super) fn load(data: Option<&Path>, stored: &Stored, signer: &TokenSigner) -> Result<Self> {
-        Ok(match data.map(Self::read).transpose()?.flatten() {
-            Some(state) => state,
-            None => Self::original(stored, signer),
+        match data.map(read_record).transpose()?.flatten() {
+            Some(bytes) => Self::parse(&bytes, stored, signer),
+            None => Ok(Self::original(stored, signer)),
+        }
+    }
+
+    fn follows(&self, previous: &Self) -> Result<bool> {
+        if previous.generation.checked_add(1) != Some(self.generation) {
+            return Ok(false);
+        }
+        Ok(match (&previous.overlap, &self.overlap) {
+            (None, Some(Overlap::Staged(_))) | (Some(Overlap::Retiring(_)), None) => self.active_seed == previous.active_seed,
+            (Some(Overlap::Staged(next)), Some(Overlap::Retiring(old))) => {
+                STANDARD.decode(next)? == self.active()?.cert_der && STANDARD.decode(old)? == previous.active()?.cert_der
+            }
+            _ => false,
         })
     }
+}
+
+fn state_key(stored: &Stored, signer: &TokenSigner) -> hmac::Key {
+    let domain = format!("human client CA rotation state {}", crate::kube::join::sha256_hex(&stored.ca_pem));
+    hmac::Key::new(hmac::HMAC_SHA256, &signer.seed(&domain))
 }
 
 pub(crate) fn read_record(data: &Path) -> Result<Option<Vec<u8>>> {
@@ -104,18 +136,57 @@ pub(crate) fn read_record(data: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-pub(crate) fn install_bootstrap(data: &Path, record: Option<&[u8]>) -> Result<()> {
+pub(crate) fn install_bootstrap(
+    data: &Path, record: Option<&[u8]>, identity: &[u8], signer: &TokenSigner,
+) -> Result<()> {
     let _lock = lock(data)?;
-    let incoming = record.map(State::parse).transpose()?;
-    if let Some(current) = State::read(data)? {
-        ensure!(incoming.as_ref() == Some(&current), "local human client CA state differs from the enrollment server; use matching state before resuming");
-    } else if let Some(bytes) = record {
-        save(data, bytes)?;
+    let stored: Stored = serde_json::from_slice(identity)?;
+    let local = State::load(Some(data), &stored, signer)?;
+    if let Some(bytes) = record {
+        let incoming = State::parse(bytes, &stored, signer)?;
+        ensure!(
+            local == incoming
+                || local.generation == 0
+                || incoming.follows(&local)?
+                || incoming.generation / 3 > local.generation / 3,
+            "the enrollment server has older or conflicting human client CA state"
+        );
+        if local != incoming {
+            save(data, bytes)?;
+        }
+    } else {
+        ensure!(local.generation == 0, "the enrollment server has older human client CA state");
     }
     Ok(())
 }
 
-fn lock(data: &Path) -> Result<File> {
+pub(crate) enum Reconcile {
+    Unchanged,
+    Receive,
+    Publish,
+}
+
+pub(crate) fn reconcile(
+    identity: &[u8], signer: &TokenSigner, local: Option<&[u8]>, shared: Option<&[u8]>,
+) -> Result<Reconcile> {
+    let stored: Stored = serde_json::from_slice(identity)?;
+    let decode = |record: Option<&[u8]>| {
+        record.map_or_else(|| Ok(State::original(&stored, signer)), |record| State::parse(record, &stored, signer))
+    };
+    let local = decode(local)?;
+    let shared = decode(shared)?;
+    if local == shared {
+        Ok(Reconcile::Unchanged)
+    } else if local.generation < shared.generation {
+        Ok(Reconcile::Receive)
+    } else if local.follows(&shared)? {
+        Ok(Reconcile::Publish)
+    } else {
+        anyhow::bail!("local and shared human client CA state disagree; stage each phase on all frontends before advancing")
+    }
+}
+
+pub(crate) fn lock(data: &Path) -> Result<File> {
     let lock = OpenOptions::new()
         .create(true).read(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW)
         .open(data.join("client-ca-state.lock"))?;
@@ -124,7 +195,7 @@ fn lock(data: &Path) -> Result<File> {
     Ok(lock)
 }
 
-fn save(data: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn save(data: &Path, bytes: &[u8]) -> Result<()> {
     write_private(&data.join(STATE_FILE), bytes)?;
     File::open(data)?.sync_all()?;
     Ok(())
@@ -145,7 +216,13 @@ pub(crate) fn rotate(data: &Path, action: Action<'_>) -> Result<()> {
             let mut seed = [0; 32];
             SystemRandom::new().fill(&mut seed).map_err(|_| anyhow::anyhow!("generate human client CA key"))?;
             let bundle = Bundle { api_ca, previous: active_fingerprint, next_seed: STANDARD.encode(seed) };
-            return write_private(output, &serde_json::to_vec(&bundle)?);
+            let parent = output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            file.write_all(&serde_json::to_vec(&bundle)?)?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(output).context("create a new client CA rotation bundle; the output path must be unused")?;
+            File::open(parent)?.sync_all()?;
+            return Ok(());
         }
         Action::Stage(path) | Action::Activate(path) | Action::Retire(path) => path,
     };
@@ -158,7 +235,10 @@ pub(crate) fn rotate(data: &Path, action: Action<'_>) -> Result<()> {
     match action {
         Action::Stage(_) => {
             ensure!(active_fingerprint == bundle.previous, "rotation bundle does not match the active issuer");
-            ensure!(state.overlap.as_ref().is_none_or(|current| *current == staged), "a different rotation is already in progress");
+            if state.overlap.as_ref() == Some(&staged) {
+                return Ok(());
+            }
+            ensure!(state.overlap.is_none(), "a different rotation is already in progress");
             state.overlap = Some(staged);
         }
         Action::Activate(_) => {
@@ -180,5 +260,7 @@ pub(crate) fn rotate(data: &Path, action: Action<'_>) -> Result<()> {
         }
         Action::Generate(_) => unreachable!(),
     }
-    save(data, &serde_json::to_vec(&state)?)
+    state.generation = state.generation.checked_add(1).context("human client CA rotation generation exhausted")?;
+    let authentication = hex::encode(hmac::sign(&state_key(&stored, &signer), &serde_json::to_vec(&state)?).as_ref());
+    save(data, &serde_json::to_vec(&Record { state, authentication })?)
 }

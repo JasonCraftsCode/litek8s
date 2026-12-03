@@ -284,7 +284,7 @@ impl Multi {
             if let Ok(response) = &result {
                 backend.revision(response.header.clone())?;
                 if response.succeeded {
-                    return Self::install(candidate, dir, opts);
+                    return Self::install_shared(backend, candidate, dir, opts).await;
                 }
             }
             // Resolve concurrent creation or a lost reply from the CAS.
@@ -298,10 +298,45 @@ impl Multi {
                 }
             }
         };
-        Self::install(identity, dir, opts)
+        Self::install_shared(backend, identity, dir, opts).await
     }
 
-    fn install(identity: Identity, dir: &Path, opts: Options) -> Result<Self> {
+    async fn sync_human_client_ca(backend: &Backend, dir: &Path, identity: &[u8], signer: &TokenSigner) -> Result<()> {
+        use super::super::tls::client_ca_rotation as rotation;
+
+        let _lock = rotation::lock(dir)?;
+        let local = rotation::read_record(dir)?;
+        let key = &backend.keys.human_client_ca;
+        for _ in 0..5 {
+            let response = backend.client.range(point(key)).await?;
+            backend.revision(response.header)?;
+            let shared = response.kvs.into_iter().next();
+            let shared_bytes = shared.as_ref().map(|kv| kv.value.as_slice());
+            match rotation::reconcile(identity, signer, local.as_deref(), shared_bytes)? {
+                rotation::Reconcile::Unchanged => return Ok(()),
+                rotation::Reconcile::Receive => return rotation::save(dir, shared_bytes.context("missing shared human client CA state")?),
+                rotation::Reconcile::Publish => {
+                    let fence = shared.map_or_else(|| version(key, 0), |kv| modification(key, kv.mod_revision));
+                    let bytes = local.as_ref().context("missing local human client CA state")?;
+                    let response = backend.client.txn(vec![fence], vec![put(key, bytes.clone(), 0)]).await?;
+                    backend.revision(response.header)?;
+                    if response.succeeded {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        bail!("human client CA rotation changed concurrently; restart this frontend")
+    }
+
+    async fn install_shared(backend: &Backend, identity: Identity, dir: &Path, opts: Options) -> Result<Self> {
+        let installed = Self::install(&identity, dir, opts)?;
+        let signer = TokenSigner::from_key(&identity.sa_key)?;
+        Self::sync_human_client_ca(backend, dir, &identity.tls, &signer).await?;
+        Ok(installed)
+    }
+
+    fn install(identity: &Identity, dir: &Path, opts: Options) -> Result<Self> {
         let signer = TokenSigner::from_key(&identity.sa_key)?;
         let tls = ServerTls::from_identity(&identity.tls, &signer)?;
         identity.check_options(&opts, &tls)?;
@@ -527,7 +562,7 @@ mod tests {
             assert_eq!(identity.loadbalancer_owner, owner);
             assert_eq!(identity.cloud_provider, CloudProvider::None);
             assert_eq!(identity.pod_routes_owner, PodRoutesOwner::Bundled);
-            let error = Multi::install(identity, &dir, options(mismatch))
+            let error = Multi::install(&identity, &dir, options(mismatch))
                 .err()
                 .expect("a frontend with different ownership must be rejected");
             assert!(error.to_string().contains("cluster settings differ"));
@@ -537,14 +572,14 @@ mod tests {
                 Options { pod_routes_owner: PodRoutesOwner::External, ..options(owner) },
             ] {
                 let identity = serde_json::from_value(stored.clone())?;
-                let error = Multi::install(identity, &dir, mismatch)
+                let error = Multi::install(&identity, &dir, mismatch)
                     .err()
                     .expect("a frontend with different cloud settings must be rejected");
                 assert!(error.to_string().contains("cluster settings differ"));
                 assert!(!dir.exists());
             }
 
-            Multi::install(serde_json::from_value(stored)?, &dir, options(owner))?;
+            Multi::install(&serde_json::from_value(stored)?, &dir, options(owner))?;
             assert!(dir.join("tls.json").is_file());
         }
         Ok(())
