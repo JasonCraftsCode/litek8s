@@ -190,6 +190,53 @@ def timed(action):
     return (time.monotonic() - start) * 1000
 
 
+def install_training_policy(work):
+    api_version = "admissionregistration.k8s.io/v1"
+    work.apply(
+        {
+            "apiVersion": api_version,
+            "kind": "MutatingAdmissionPolicy",
+            "metadata": {"name": NAMESPACE},
+            "spec": {
+                "failurePolicy": "Fail",
+                "reinvocationPolicy": "Never",
+                "matchConstraints": {"resourceRules": [{
+                    "apiGroups": ["apps"], "apiVersions": ["v1"],
+                    "operations": ["CREATE"], "resources": ["deployments"],
+                }]},
+                "matchConditions": [{
+                    "name": "training-workload",
+                    "expression": f"request.namespace == '{NAMESPACE}' && object.metadata.name == 'web'",
+                }],
+                "mutations": [{
+                    "patchType": "ApplyConfiguration",
+                    "applyConfiguration": {"expression":
+                        "Object{metadata: Object.metadata{annotations: {'litek8s.dev/pgo-mutated': 'true'}}}"},
+                }],
+            },
+        },
+        {
+            "apiVersion": api_version,
+            "kind": "MutatingAdmissionPolicyBinding",
+            "metadata": {"name": NAMESPACE},
+            "spec": {"policyName": NAMESPACE},
+        },
+    )
+
+
+def train_resize(work, pods):
+    resized = []
+    resources = {"requests": {"cpu": "25m"}, "limits": {"cpu": "100m"}}
+    patch = json.dumps({"spec": {"containers": [{"name": "web", "resources": resources}]}})
+    for pod in pods:
+        name = "pod/" + pod["metadata"]["name"]
+        work.in_namespace("patch", name, "--subresource=resize", "--type=strategic", "-p", patch)
+        work.in_namespace("wait", name, "--timeout=60s",
+                          "--for=jsonpath={.status.containerStatuses[0].resources.requests.cpu}=25m")
+        resized.append(name)
+    return resized
+
+
 def exercise(work, stage, topology, tag, nodes):
     count = 3 if topology == "leader" else 2
     if stage == "warm":
@@ -206,6 +253,10 @@ def exercise(work, stage, topology, tag, nodes):
     results = {"tag": tag, "stage": stage, "topology": topology, "nodes": nodes,
                "idle_pss_kib": work.pss()}
     measured = stage in ("base", "head")
+    train_v137 = False
+    if stage == "train":
+        version = json.loads(work.k("get", "--raw", "/version"))
+        train_v137 = int(version["minor"].rstrip("+")) >= 37
     if measured:
         group = work.unit_cgroup()
 
@@ -233,6 +284,8 @@ def exercise(work, stage, topology, tag, nodes):
            "command": ["sh", "-ec", 'mkdir -p /www; printf "%s %s\\n" "$VERSION" "$POD_NAME" >/www/index.html; '
                                     "exec httpd -f -p 8080 -h /www"],
            "readinessProbe": {"httpGet": {"path": "/", "port": 8080}, "periodSeconds": 1}}
+    if train_v137:
+        web["resources"] = {"requests": {"cpu": "10m"}}
     deployment = object_("Deployment", "web", {"replicas": count, "selector": {"matchLabels": labels},
                          "strategy": {"type": "RollingUpdate",
                                       "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}},
@@ -259,7 +312,13 @@ def exercise(work, stage, topology, tag, nodes):
     thread = threading.Thread(target=sample)
     thread.start()
     try:
+        if train_v137:
+            install_training_policy(work)
         results["deploy_ms"] = timed(deploy)
+        if train_v137:
+            admitted = json.loads(work.in_namespace("get", "deployment/web", "-o", "json"))
+            if admitted["metadata"].get("annotations", {}).get("litek8s.dev/pgo-mutated") != "true":
+                raise RuntimeError("training policy did not mutate the Deployment")
         prober = {"name": "probe", "image": IMAGE, "command": ["sh", "-c",
                   f"while :; do wget -T 1 -qO- http://web.{NAMESPACE}.svc.cluster.local/ || echo error; "
                   "sleep 0.1; done"]}
@@ -270,6 +329,9 @@ def exercise(work, stage, topology, tag, nodes):
         pods = json.loads(work.in_namespace("get", "pods", "-l", "app=web", "-o", "json"))["items"]
         if {pod["spec"].get("nodeName") for pod in pods} != set(nodes):
             raise RuntimeError("initial Service backends did not span all nodes")
+        if train_v137:
+            results["admission_policy"] = NAMESPACE
+            results["resized_pods"] = train_resize(work, pods)
         if topology != "worker":
             results["list_pods"] = work.latency()
 

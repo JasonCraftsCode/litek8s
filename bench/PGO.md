@@ -60,7 +60,10 @@ The workload deploys a replicated HTTP app, verifies traffic to each Pod
 through ClusterIP and DNS, rolls the app template to v2 with traffic flowing,
 scales it up, and deletes one Pod to check endpoint recovery. It samples
 Pod LIST latency on the single server and leader over a reused
-client-certificate TLS connection. In HA
+client-certificate TLS connection. On Kubernetes v1.37 and later, training
+also verifies a stable MutatingAdmissionPolicy annotation on the Deployment
+and resizes the running web containers' CPU resources. The training reports
+record the policy and Pods exercised. In HA
 comparison runs it also kills the confirmed leader, verifies that a write
 acknowledged before the kill survives and a watch resumes from the prior
 resource version, restarts the original server, and checks the Service
