@@ -680,14 +680,12 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                 Ok(frames) => Some(frames),
                 Err(error) => {
                     eprintln!("apiserver: {error:#}");
-                    // Preserve the prior publication and wait for a Service
-                    // change before rebuilding. Heartbeats alone do not
-                    // recover a feed that failed to encode the Service list.
+                    // Keep the prior publication until a Service changes or
+                    // the subscription needs to be rebuilt after a store restore.
                     loop {
                         match live.recv().await {
                             Ok(event) if event.key.group.is_empty() && event.key.resource == "services" => break,
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                            Err(RecvError::Lagged(_) | RecvError::Closed) => break,
                             Ok(_) => {}
                         }
                     }
@@ -1397,6 +1395,47 @@ mod tests {
         }).await.unwrap();
         assert!(messages);
         feed.abort();
+    }
+
+    #[tokio::test]
+    async fn service_snapshot_resumes_pod_delivery_after_store_restore() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let pod_key = ObjectKey::new("", "pods", "default", "worker");
+        api.store().create(pod_key, json!({
+            "metadata": {"name": "worker", "namespace": "default", "uid": "worker-uid"},
+            "spec": {"nodeName": "n1"},
+        })).unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, Some(512)));
+        assert!(futures_util::poll!(&mut feed).is_pending());
+        let mut initial = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            initial.push(frame);
+        }
+        assert!(initial.iter().any(|frame| matches!(frame, Frame::Control(Message::PodUpsert { pod }) if util::uid(pod) == "worker-uid")));
+        assert!(matches!(initial.last(), Some(Frame::Control(Message::SyncDone))));
+
+        let problematic = ObjectKey::new("", "services", "default", "problematic");
+        let service = json!({
+            "metadata": {"name": "problematic", "namespace": "default", "resourceVersion": "100"},
+            "spec": {"clusterIP": "10.43.1.10", "ports": (1..=50).map(|port| json!({"name": format!("p{port}"), "port": port})).collect::<Vec<_>>()},
+        });
+        api.store().restore(vec![(problematic, service)], 100);
+        assert!(futures_util::poll!(&mut feed).is_pending());
+        assert!(rx.is_empty());
+        api.store().restore(Vec::new(), 101);
+
+        assert!(futures_util::poll!(&mut feed).is_pending());
+        let mut recovered = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            recovered.push(frame);
+        }
+        assert!(matches!(recovered.as_slice(), [
+            Frame::Control(Message::Peers { .. }),
+            Frame::Control(Message::ServiceSnapshot { more: false, services }),
+            Frame::Control(Message::PodDelete { uid }),
+            Frame::Control(Message::SyncDone),
+        ] if services.is_empty() && uid == "worker-uid"));
     }
 
     #[tokio::test]
