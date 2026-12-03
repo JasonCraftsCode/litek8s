@@ -14,6 +14,34 @@ These settings can be used independently and are reported by `/litek8s/v1/integr
 
 To adopt already registered Nodes, verify each one maps to the intended provider instance before applying the initialization taint to it. The CCM initializes tainted Nodes. Plan the ownership change before creating LoadBalancer Services. For rollback, delete externally managed LoadBalancer Services while the CCM can still reach the provider, wait for their finalizers to clear, and verify provider resources are gone before restoring the bundled owner. [Service ownership](networking.md)
 
+## Local Spec 12 qualification
+
+The local fixture runs the published Hetzner Cloud CCM v1.37.0 image at the same pinned digest as the cloud profile. The local overlay runs CCM on the API guest's host network and sets `HCLOUD_ENDPOINT=http://127.0.0.1:18442/v1`. The test double binds only to that guest's loopback and accepts only the fixture's synthetic token. The CCM's HTTP and HTTPS proxy settings also point there. The double rejects proxy requests. Bootstrapping the guests and pulling the pinned controller and echo images require access to public artifact hosts. [Provider endpoint configuration](https://github.com/hetznercloud/hcloud-cloud-controller-manager/blob/v1.37.0/hcloud/cloud.go) · [Local fixture](../compat/fixtures/spec12/hetzner-ccm/check-local.py)
+
+From the repository root, use the bundled [Spec 12 local VM harness](specs/12-workflow-baseline.md) and a Linux binary built from the candidate. Each run starts with fresh VMs and uses their dedicated kubeconfig and API UID. The local profile expects the harness's `lk1`, `lk2`, and `lk3` nodes on `192.168.77.81–83`.
+
+```bash
+export LITEK8S_BIN=/absolute/path/to/candidate-linux-litek8s
+mkdir -p target
+export BENCH_WORK="$(mktemp -d "$PWD/target/spec12-ccm-vms.XXXXXX")"
+export SPEC12_BUNDLED_OPTIONS="--cloud-provider=external --pod-routes-owner=bundled --loadbalancer-owner=external"
+bench/spec12-cluster.sh up
+python3 compat/fixtures/spec12/hetzner-ccm/check-local.py --output "$BENCH_WORK/results"
+bench/spec12-cluster.sh down
+```
+
+The runner verifies the bootstrap taint blocks echo scheduling, then checks CCM's provider IDs, instance type, region, zone, addresses, and taint removal. It checks that Node UIDs and Pod CIDRs survive initialization. The double records the Load Balancer's Service UID, server targets, and TCP NodePort destination. The runner requests `/hostname` from each configured target on the guest LAN and verifies the replies came from the echo Pods. It stops CCM, restarts the `lk2` agent, waits for a fresh Lease renewal, and checks that the Node's cloud fields, Service status, and NodePort traffic survive.
+
+The runner deletes the Service with CCM stopped, then restarts CCM while the provider double returns HTTP 503 to Load Balancer deletion. It waits for a provider deletion attempt and verifies that the Service still has its cleanup finalizer and the provider object still exists. Restoring deletion in the double lets CCM retry, remove the provider object by Service UID, and finish deleting the Service. The results directory retains the rendered manifest, API snapshots, target responses, and provider and CCM logs. On failure, inspect those results before shutting down the guests. Use a fresh scratch directory for another run.
+
+The synthetic ingress address is a status value. Traffic checks connect to the recorded guest NodePorts. This qualification covers the bundled Pod routes and Service dataplane, the published controller's API requests, and the double's provider state. Public ingress, provider health checks, real cloud resource cleanup, and external Pod route programming require separate evidence. The native replay below supplements the local run with strategic address-list replacement, preservation of unrelated finalizers, dry-run removal, and NodePort reuse.
+
+Run the provider HTTP mock tests without guests:
+
+```bash
+python3 -m unittest discover -s compat/fixtures/spec12/hetzner-ccm
+```
+
 ## Hetzner Cloud disposable profile
 
 The fixture uses Hetzner Cloud CCM **v1.37.0** with the published `ccm.yaml` and pins both the release manifest checksum and the multi-architecture image digest. The provider lists this release for Kubernetes 1.33. It runs with cloud routes disabled, bundled WireGuard Pod routes, and Hetzner-managed classless LoadBalancers reached through the bundled NodePort proxy. [Provider release](https://github.com/hetznercloud/hcloud-cloud-controller-manager/releases/tag/v1.37.0) · [Provider version policy](https://github.com/hetznercloud/hcloud-cloud-controller-manager/blob/v1.37.0/docs/reference/version-policy.md)
@@ -45,4 +73,4 @@ Scale the CCM Deployment to zero, wait for its Pod to exit, restart the worker a
 
 Run [check-api.py](../compat/fixtures/spec12/hetzner-ccm/check-api.py) against a fresh loopback API for each build. It replays the v1.33.13 controller's Node update and strategic address patch, and the Service finalizer add, delete and recovery sequence. Use a synthetic test token file and an isolated `LITEK8S_HOME` for each litek8s process. A stock native `kube-apiserver` can run with disposable loopback etcd and its TLS CA. [Node controller](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/cloud-provider/controllers/node/node_controller.go) · [Node patch helper](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/component-helpers/node/util/status.go) · [Service patch helper](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/cloud-provider/service/helpers/helper.go)
 
-Use the Spec 12 fixed reference `9957e58db63f89eb5461bc0b66014456870ce702` as the cumulative control. Use `c7b7fcb5398daf674e86fad18e55f5d0802703eb` with `--loadbalancer-owner=external` as the dependency-only control. Compare both with the Piece 12 candidate and stock Kubernetes `v1.33.13`. For performance, pair the same native release build profile against each control with `bench/perf-compare.sh --pairs 3 <sha>` and a worktree-local `CARGO_TARGET_DIR`. Check idle API process CPU and RSS with identical options and node counts, and time the CCM request sequence against the candidate and stock API. Native measurements exclude the Linux Pod dataplane, real CCM process and provider convergence. A separate live gate covers those paths and cloud resource cleanup.
+Use the Spec 12 fixed reference `9957e58db63f89eb5461bc0b66014456870ce702` as the cumulative control. Use `c7b7fcb5398daf674e86fad18e55f5d0802703eb` with `--loadbalancer-owner=external` as the dependency-only control. Compare both with the Piece 12 candidate and stock Kubernetes `v1.33.13`. For performance, pair the same native release build profile against each control with `bench/perf-compare.sh --pairs 3 <sha>` and a worktree-local `CARGO_TARGET_DIR`. Check idle API process CPU and RSS with identical options and node counts, and time the CCM request sequence against the candidate and stock API. The local VM profile covers the Linux Pod dataplane and CCM process against the provider double. Use the disposable cloud profile for real provider convergence and resource cleanup.
