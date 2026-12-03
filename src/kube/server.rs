@@ -172,7 +172,8 @@ pub struct ApiState {
     /// ClusterIPs and nodePorts handed out but maybe not stored yet. Helm
     /// creates a chart's Services concurrently; each allocation looks at the
     /// stored Services, so without this two could get the same address.
-    allocated: std::sync::Mutex<Vec<(String, std::time::Instant)>>,
+    /// Entries live only for the request that reserved them.
+    allocated: std::sync::Mutex<HashSet<String>>,
     /// The secret of join tokens; node agents authenticate with it.
     join_secret: String,
     /// Serializes pod CIDR allocation.
@@ -479,7 +480,8 @@ impl ApiState {
         if self.store.get(&key).is_some() {
             return Ok(());
         }
-        self.prepare_create(rt, ns, &mut obj, false, true)
+        let mut allocation = self.service_allocation(false);
+        self.prepare_create(rt, ns, &mut obj, false, &mut allocation)
             .map_err(|e| anyhow::anyhow!(e.message))?;
         match self.store.create(key, obj) {
             Ok(stored) => {
@@ -1546,8 +1548,30 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
     }
     let query = parse_query(req.uri().query());
     let mut etcd_writer = None;
+    let path = req.uri().path();
+    // A writer probe, including a predecessor's `/readyz` probe, is answered
+    // before bearer authentication so neither credential reaches TokenReview.
+    if is_writer_probe(path, req.headers()) {
+        let Some(backend) = &state.etcd else {
+            return writer_probe_rejected();
+        };
+        match backend.barrier(None).await {
+            Ok(writer) => etcd_writer = writer,
+            Err(error) => return etcd_unavailable(error.to_string()).into_response(),
+        }
+        let Some(multi) = backend.multi() else {
+            return writer_probe_rejected();
+        };
+        return writer_probe_response(
+            &state,
+            path,
+            req.headers(),
+            conn,
+            multi,
+            etcd_writer.as_ref(),
+        );
+    }
     if let Some(backend) = &state.etcd {
-        let path = req.uri().path();
         // Authentication and authorization look up persisted RBAC objects,
         // so they need the same current view as the ensuing handler.
         if !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations") {
@@ -1556,18 +1580,11 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
                 Ok(writer) => etcd_writer = writer,
                 Err(error) => return etcd_unavailable(error.to_string()).into_response(),
             }
-            if let Some(multi) = backend.multi() && (path == "/readyz" || path.starts_with("/readyz/")) {
-                // Peer probes stay on the internal header and the observed
-                // term. They never present Authorization, so TokenReview
-                // does not see the frontend secret.
-                if let Some(term) = authenticated_writer_probe(&state, req.headers(), conn) {
-                    let writer = etcd_writer.as_ref().map(|writer| (writer.address.as_str(), writer.term));
-                    let ready = local_writer_serves(&multi.address, multi.serves_term(term), writer, term);
-                    return if ready { text_response("ok") } else { etcd_unavailable("there is no ready etcd writer").into_response() };
-                }
-                if !etcd_frontend_ready(multi, etcd_writer.as_ref(), false).await {
-                    return etcd_unavailable("there is no ready etcd writer").into_response();
-                }
+            if let Some(multi) = backend.multi()
+                && (path == "/readyz" || path.starts_with("/readyz/"))
+                && !etcd_frontend_ready(multi, etcd_writer.as_ref(), false).await
+            {
+                return etcd_unavailable("there is no ready etcd writer").into_response();
             }
             if backend.multi().is_some() {
                 state.sync_external_crds();
@@ -1636,8 +1653,13 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         user,
     };
     let machine = is_machine_report(&req.method, &req.path);
-    let live_logs = req.path == "/litek8s/v1/logs" && matches!(req.method, Method::GET | Method::HEAD);
-    if machine || live_logs {
+    let live_logs =
+        req.path == "/litek8s/v1/logs" && matches!(req.method, Method::GET | Method::HEAD);
+    // An unqualified report, or one that names this frontend's own node,
+    // describes the contacted host. Other names and `*` follow the writer.
+    let forward_machine =
+        machine && machine_report_follows_writer(req.q("node"), &super::agent::default_node_name());
+    if forward_machine || live_logs {
         if let Some(multi) = state.etcd_multi() {
             match forward_live_logs(&state, multi, etcd_writer.as_ref(), forwarded_term, &req).await {
                 Ok(None) => {}
@@ -1645,9 +1667,9 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
                 Err(error) => return error.into_response(),
             }
         }
-        if machine {
-            return serve_machine_report(&state, &req).await;
-        }
+    }
+    if machine {
+        return serve_machine_report(&state, &req).await;
     }
     if let Some(resp) = crate::obs::api::route(&state, &req.method, &path, &req.raw_query, &req.body, &req.content_type).await {
         return resp;
@@ -1726,6 +1748,17 @@ pub const DISK_PATH: &str = "/litek8s/v1/disk";
 
 fn is_machine_report(method: &Method, path: &str) -> bool {
     method == Method::GET && matches!(path, DISK_PATH | CPU_PATH | MEMORY_PATH)
+}
+
+/// `None` and this frontend's own node stay on the contacted process.
+/// Every other name, including `*`, is answered by the frontend that owns
+/// the agent sessions.
+fn machine_report_follows_writer(node: Option<&str>, local_node: &str) -> bool {
+    match node {
+        None => false,
+        Some(name) if name == local_node => false,
+        Some(_) => true,
+    }
 }
 
 /// CPU, memory and disk reads use the agent sessions owned by the writer.
@@ -1950,25 +1983,96 @@ async fn etcd_frontend_ready(multi: &super::etcd::multi::Multi, writer: Option<&
     }
 }
 
-fn authenticated_writer_probe(state: &ApiState, headers: &hyper::HeaderMap, conn: &super::authn::Conn) -> Option<i64> {
-    use super::{authn::FORWARDED_AUTH_HEADER, etcd::multi::{TERM_HEADER, WRITER_PROBE}};
-    headers.get(WRITER_PROBE)?;
-    let presented = headers.get(FORWARDED_AUTH_HEADER).and_then(|value| value.to_str().ok()).unwrap_or("");
+fn local_writer_serves(
+    our_address: &str,
+    serves_term: bool,
+    writer: Option<(&str, i64)>,
+    probed: i64,
+) -> bool {
+    serves_term && writer.is_some_and(|(address, term)| address == our_address && term == probed)
+}
+
+fn writer_ready_body(term: i64) -> String {
+    format!("writer-ready {term}\n")
+}
+
+fn is_writer_probe(path: &str, headers: &hyper::HeaderMap) -> bool {
+    use super::etcd::multi::{WRITER_PROBE, WRITER_READY_PATH};
+    path == WRITER_READY_PATH || headers.get(WRITER_PROBE).is_some()
+}
+
+/// The updated probe only: the dedicated path, the internal credential, the
+/// exact term, and no bearer token. A predecessor probe or a mix of the two
+/// is not this shape, so it cannot fall through to public readiness.
+fn updated_writer_term(
+    path: &str,
+    headers: &hyper::HeaderMap,
+    state: &ApiState,
+    conn: &super::authn::Conn,
+) -> Option<i64> {
+    use super::{
+        authn::FORWARDED_AUTH_HEADER,
+        etcd::multi::{TERM_HEADER, WRITER_PROBE, WRITER_READY_PATH},
+    };
+    if path != WRITER_READY_PATH
+        || headers.get(WRITER_PROBE).is_none()
+        || headers.contains_key(hyper::header::AUTHORIZATION)
+    {
+        return None;
+    }
+    let presented = headers
+        .get(FORWARDED_AUTH_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
     if !state.trusts_etcd_peer(presented, conn) {
         return None;
     }
     headers.get(TERM_HEADER).and_then(|value| value.to_str().ok()).and_then(|value| value.parse().ok()).filter(|term| *term > 0)
 }
 
-fn local_writer_serves(our_address: &str, serves_term: bool, writer: Option<(&str, i64)>, probed: i64) -> bool {
-    serves_term && writer.is_some_and(|(address, term)| address == our_address && term == probed)
+fn writer_probe_rejected() -> Response<Body> {
+    etcd_unavailable("writer probe rejected").into_response()
 }
 
-fn writer_probe_request(host: &str, secret: &str, term: i64) -> Result<Request<super::ha::net::ClientBody>> {
-    use super::{authn::FORWARDED_AUTH_HEADER, etcd::multi::{TERM_HEADER, WRITER_PROBE}};
+fn writer_probe_response(
+    state: &ApiState,
+    path: &str,
+    headers: &hyper::HeaderMap,
+    conn: &super::authn::Conn,
+    multi: &super::etcd::multi::Multi,
+    writer: Option<&super::etcd::multi::Writer>,
+) -> Response<Body> {
+    let Some(term) = updated_writer_term(path, headers, state, conn) else {
+        return writer_probe_rejected();
+    };
+    let observed = writer.map(|writer| (writer.address.as_str(), writer.term));
+    if !local_writer_serves(&multi.address, multi.serves_term(term), observed, term) {
+        return writer_probe_rejected();
+    }
+    let mut resp = Response::new(full(Bytes::from(writer_ready_body(term))));
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp
+}
+
+fn writer_probe_succeeded(status: StatusCode, body: &[u8], term: i64) -> bool {
+    status == StatusCode::OK && body == writer_ready_body(term).as_bytes()
+}
+
+fn writer_probe_request(
+    host: &str,
+    secret: &str,
+    term: i64,
+) -> Result<Request<super::ha::net::ClientBody>> {
+    use super::{
+        authn::FORWARDED_AUTH_HEADER,
+        etcd::multi::{TERM_HEADER, WRITER_PROBE, WRITER_READY_PATH},
+    };
     Ok(Request::builder()
         .method(Method::GET)
-        .uri("/readyz")
+        .uri(WRITER_READY_PATH)
         .header(hyper::header::HOST, host)
         .header(FORWARDED_AUTH_HEADER, secret)
         .header(TERM_HEADER, term.to_string())
@@ -1980,8 +2084,14 @@ async fn remote_writer_ready(peers: &super::ha::net::Peers, address: &str, term:
     let secret = peers.secret().to_string();
     let host = address.to_string();
     let dial = host.clone();
-    let probed = tokio::time::timeout(Duration::from_secs(2), peers.send(&dial, Duration::from_secs(2), move || writer_probe_request(&host, &secret, term))).await;
-    matches!(probed, Ok(Ok((parts, _))) if parts.status == StatusCode::OK)
+    let probed = tokio::time::timeout(
+        Duration::from_secs(2),
+        peers.send(&dial, Duration::from_secs(2), move || {
+            writer_probe_request(&host, &secret, term)
+        }),
+    )
+    .await;
+    matches!(probed, Ok(Ok((parts, body))) if writer_probe_succeeded(parts.status, &body, term))
 }
 
 /// Live log search reads the agent sessions owned by the writer. `Ok(None)`
@@ -2009,10 +2119,80 @@ async fn forward_live_logs(
     state.forward_etcd(&multi.peers, writer, req).await.map(Some)
 }
 
-fn reserved_service_port(claim: &str) -> Option<(String, i64)> {
-    let rest = claim.strip_prefix("port:")?;
-    let (protocol, port) = rest.split_once(':')?;
-    Some((super::store::service_port_protocol_name(protocol), port.parse().ok()?))
+/// Tentative Service allocations belong to one request. Dry-run inspects the
+/// pool without inserting, and dropping the guard releases every reservation
+/// whether the write commits or the request fails.
+struct ServiceAllocation<'a> {
+    pool: &'a std::sync::Mutex<HashSet<String>>,
+    reserved: Vec<String>,
+    dry_run: bool,
+}
+
+impl Drop for ServiceAllocation<'_> {
+    fn drop(&mut self) {
+        if self.reserved.is_empty() {
+            return;
+        }
+        let mut pool = self.pool.lock().unwrap();
+        for entry in &self.reserved {
+            pool.remove(entry);
+        }
+    }
+}
+
+fn explicit_node_port(port: &Value) -> Option<i64> {
+    port.get("nodePort")
+        .and_then(Value::as_i64)
+        .filter(|port| *port != 0)
+}
+
+fn service_port_name(port: &Value) -> &str {
+    port.get("name").and_then(Value::as_str).unwrap_or("")
+}
+
+fn service_port_number(port: &Value) -> Option<i64> {
+    port.get("port").and_then(Value::as_i64)
+}
+
+fn reserve_service_port(
+    dry_run: bool,
+    old_numbers: &HashSet<i64>,
+    pool: &mut HashSet<String>,
+    reserved: &mut Vec<String>,
+    used: &mut HashSet<i64>,
+    port: i64,
+) {
+    used.insert(port);
+    if dry_run || old_numbers.contains(&port) {
+        return;
+    }
+    let entry = format!("port:{port}");
+    if pool.insert(entry.clone()) {
+        reserved.push(entry);
+    }
+}
+
+fn allocate_service_port(
+    offset: i64,
+    dry_run: bool,
+    old_numbers: &HashSet<i64>,
+    pool: &mut HashSet<String>,
+    reserved: &mut Vec<String>,
+    used: &mut HashSet<i64>,
+) -> Result<i64, ApiError> {
+    let start = offset % NODE_PORTS;
+    let port = (0..NODE_PORTS)
+        .map(|i| 30000 + (start + i) % NODE_PORTS)
+        .find(|port| !used.contains(port))
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalError",
+                "no Service NodePorts available",
+            )
+        })?;
+    reserve_service_port(dry_run, old_numbers, pool, reserved, used, port);
+    Ok(port)
 }
 
 /// `None` selects `spec.healthCheckNodePort`, matching Piece 11's field.
@@ -2962,7 +3142,8 @@ impl ApiState {
         self.strict_fields(rt, req, &obj, false)?;
         let generated = meta(&obj).get("name").and_then(Value::as_str).unwrap_or_default().is_empty();
         let incoming = obj.pointer("/metadata/managedFields").cloned();
-        self.prepare_create(rt, ns, &mut obj, true, !req.dry_run())?;
+        let mut allocation = self.service_allocation(req.dry_run());
+        self.prepare_create(rt, ns, &mut obj, true, &mut allocation)?;
         let name = name_of(&obj);
         let attrs = admission::Attributes {
             rt,
@@ -3039,8 +3220,14 @@ impl ApiState {
             .filter(|s| !s.is_empty())
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
+        let expected = if rt.group.is_empty() && rt.plural == "services" && sub == Some("status") {
+            expected.or_else(|| resource_version(&old))
+        } else {
+            expected
+        };
         let incoming = obj.pointer("/metadata/managedFields").cloned();
-        let new = self.prepare_update(rt, &old, obj, sub, name, !req.dry_run())?;
+        let mut allocation = self.service_allocation(req.dry_run());
+        let new = self.prepare_update(rt, &old, obj, sub, name, &mut allocation)?;
         let attrs = admission::Attributes {
             rt,
             operation: "UPDATE",
@@ -3098,7 +3285,8 @@ impl ApiState {
                     if name_of(&obj).is_empty() {
                         obj["metadata"]["name"] = json!(name);
                     }
-                    self.prepare_create(rt, ns, &mut obj, true, !req.dry_run())?;
+                    let mut allocation = self.service_allocation(req.dry_run());
+                    self.prepare_create(rt, ns, &mut obj, true, &mut allocation)?;
                     let attrs = admission::Attributes {
                         rt,
                         operation: "CREATE",
@@ -3157,8 +3345,12 @@ impl ApiState {
                     ));
                 }
             }
-            let incoming = target.pointer("/metadata/managedFields").cloned().filter(|m| Some(m) != old.pointer("/metadata/managedFields"));
-            let new = self.prepare_update(rt, &old, target, sub, name, !req.dry_run())?;
+            let incoming = target
+                .pointer("/metadata/managedFields")
+                .cloned()
+                .filter(|m| Some(m) != old.pointer("/metadata/managedFields"));
+            let mut allocation = self.service_allocation(req.dry_run());
+            let new = self.prepare_update(rt, &old, target, sub, name, &mut allocation)?;
             let attrs = admission::Attributes {
                 rt,
                 operation: "UPDATE",
@@ -3592,7 +3784,8 @@ impl ApiState {
             .ok_or_else(|| ApiError::bad_request("scale needs spec.replicas"))?;
         let mut updated = old.clone();
         updated["spec"]["replicas"] = json!(replicas);
-        self.prepare_update(rt, old, updated, None, name, true)
+        let mut allocation = self.service_allocation(false);
+        self.prepare_update(rt, old, updated, None, name, &mut allocation)
     }
 
     /// Apply the autoscaler's decision through the scale subresource,
@@ -3624,7 +3817,7 @@ impl ApiState {
         ns: Option<&str>,
         obj: &mut Value,
         check_namespace: bool,
-        reserve_service: bool,
+        allocation: &mut ServiceAllocation<'_>,
     ) -> Result<(), ApiError> {
         if !rt.custom {
             super::fields::drop_typed_nulls(&rt.group, &rt.plural, obj);
@@ -3701,7 +3894,7 @@ impl ApiState {
             meta.insert("generation".into(), json!(1));
             map.remove("status");
         }
-        self.default_by_kind(rt, obj, None, reserve_service)?;
+        self.default_by_kind(rt, obj, None, allocation)?;
         self.enforce_crd_schema(rt, obj, None)?;
         let errs = super::validation::validate(&rt.group, &rt.kind, obj, None);
         if !errs.is_empty() {
@@ -3726,7 +3919,7 @@ impl ApiState {
         mut new: Value,
         sub: Option<&str>,
         url_name: &str,
-        reserve_service: bool,
+        allocation: &mut ServiceAllocation<'_>,
     ) -> Result<Value, ApiError> {
         if !new.is_object() {
             return Err(ApiError::bad_request("the request body must be a JSON object"));
@@ -3838,7 +4031,7 @@ impl ApiState {
             let bumped = if comparable(old) != comparable(&new) { generation + 1 } else { generation };
             new["metadata"]["generation"] = json!(bumped);
         }
-        self.default_by_kind(rt, &mut new, Some(old), reserve_service)?;
+        self.default_by_kind(rt, &mut new, Some(old), allocation)?;
         self.enforce_crd_schema(rt, &mut new, Some(old))?;
         let mut errs = super::validation::validate(&rt.group, &rt.kind, &new, Some(old));
         if !errs.is_empty() {
@@ -4402,7 +4595,13 @@ impl ApiState {
     }
 
     /// Per-kind defaults the real apiserver applies (a small subset).
-    fn default_by_kind(&self, rt: &ResourceType, obj: &mut Value, old: Option<&Value>, reserve_service: bool) -> Result<(), ApiError> {
+    fn default_by_kind(
+        &self,
+        rt: &ResourceType,
+        obj: &mut Value,
+        old: Option<&Value>,
+        allocation: &mut ServiceAllocation<'_>,
+    ) -> Result<(), ApiError> {
         let name = name_of(obj);
         match (rt.group.as_str(), rt.kind.as_str()) {
             ("", "Namespace") => {
@@ -4434,9 +4633,13 @@ impl ApiState {
                     obj["type"] = json!("Opaque");
                 }
             }
-            ("", "Service") => self.default_service(rt, obj, old, reserve_service)?,
-            ("autoscaling", "HorizontalPodAutoscaler") => super::controllers::hpa::api::defaults(obj),
-            (super::certificates::GROUP, "PodCertificateRequest") if old.is_none() => super::certificates::default_pcr(obj),
+            ("", "Service") => self.default_service(rt, obj, old, allocation)?,
+            ("autoscaling", "HorizontalPodAutoscaler") => {
+                super::controllers::hpa::api::defaults(obj)
+            }
+            (super::certificates::GROUP, "PodCertificateRequest") if old.is_none() => {
+                super::certificates::default_pcr(obj)
+            }
             ("", "Node") => {
                 // The API server stamps when a NoExecute taint was added.
                 let old_taints: Vec<Value> = old.and_then(|o| o.pointer("/spec/taints")).and_then(Value::as_array).cloned().unwrap_or_default();
@@ -4638,7 +4841,29 @@ impl ApiState {
         Ok(())
     }
 
-    fn default_service(&self, rt: &ResourceType, obj: &mut Value, old: Option<&Value>, reserve: bool) -> Result<(), ApiError> {
+    pub(super) fn finalize_service_admission(
+        &self, attrs: &admission::Attributes<'_>, object: &mut Value,
+    ) -> Result<(), ApiError> {
+        if !attrs.rt.group.is_empty() || attrs.rt.plural != "services" || attrs.operation == "DELETE" {
+            return Ok(());
+        }
+        if attrs.sub == Some("status") && let Some(old) = attrs.old {
+            object["spec"] = old["spec"].clone();
+        }
+        if attrs.dry_run {
+            let key = key_for(attrs.rt, Some(attrs.namespace), attrs.name);
+            self.store.check_service_ports(&key, object).map_err(|error| ApiError::from_store(error, attrs.rt, attrs.name))?;
+        }
+        Ok(())
+    }
+
+    fn default_service(
+        &self,
+        rt: &ResourceType,
+        obj: &mut Value,
+        old: Option<&Value>,
+        allocation: &mut ServiceAllocation<'_>,
+    ) -> Result<(), ApiError> {
         let name = name_of(obj);
         let spec = obj.as_object_mut().unwrap().entry("spec").or_insert_with(|| json!({}));
         if spec.get("type").and_then(Value::as_str).unwrap_or_default().is_empty() {
@@ -4683,7 +4908,7 @@ impl ApiState {
         if current.is_empty() {
             let ip = match old_ip {
                 Some(Value::String(ip)) if !ip.is_empty() => ip,
-                _ => self.allocate_cluster_ip(reserve),
+                _ => self.allocate_cluster_ip(allocation),
             };
             spec["clusterIP"] = json!(ip);
         }
@@ -4697,86 +4922,172 @@ impl ApiState {
             spec["sessionAffinity"] = json!("None");
         }
         if svc_type == "NodePort" || svc_type == "LoadBalancer" {
-            let old_ports: Vec<Value> = old.and_then(|o| o.pointer("/spec/ports")).and_then(Value::as_array).cloned().unwrap_or_default();
-            let mut allocated = self.recent_allocations();
-            let mut used = self.used_service_ports();
-            if let Some(old) = old {
-                for use_ in super::store::service_port_uses(old) {
-                    used.remove(&(use_.protocol, use_.port));
+            let old_ports: Vec<Value> = old
+                .and_then(|o| o.pointer("/spec/ports"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let old_numbers = old
+                .map(super::store::service_port_numbers)
+                .unwrap_or_default();
+            let ServiceAllocation {
+                pool,
+                reserved,
+                dry_run,
+            } = allocation;
+            let mut pool = pool.lock().unwrap();
+            let mut used = self.used_node_ports();
+            for claim in pool.iter() {
+                if let Some(port) = claim
+                    .strip_prefix("port:")
+                    .and_then(|port| port.parse().ok())
+                {
+                    used.insert(port);
                 }
             }
-            for (protocol, port) in allocated.iter().filter_map(|(claim, _)| reserved_service_port(claim)) {
-                used.insert((protocol, port));
-            }
-            let mut hold = |used: &mut HashSet<(String, i64)>, protocol: &str, port: i64| {
-                if used.insert((protocol.to_string(), port)) && reserve {
-                    allocated.push((format!("port:{}:{port}", protocol.to_ascii_lowercase()), std::time::Instant::now()));
-                }
-            };
-            let explicit: Vec<(usize, String, i64)> = spec
+            let offset = i64::from(self.node_port_offset);
+            let explicit: Vec<(usize, i64)> = spec
                 .get("ports")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .enumerate()
-                .filter_map(|(index, port)| {
-                    let number = port.get("nodePort").and_then(Value::as_i64).filter(|port| *port != 0)?;
-                    Some((index, super::store::service_port_protocol(port), number))
-                })
+                .filter_map(|(index, port)| explicit_node_port(port).map(|number| (index, number)))
                 .collect();
-            for (index, protocol, port) in &explicit {
-                let key = (protocol.clone(), *port);
-                let kept = old.is_some_and(|old| super::store::service_port_uses(old).iter().any(|old| old.protocol == key.0 && old.port == key.1));
-                if !kept && used.contains(&key) {
+            let mut claimed = HashSet::new();
+            for (index, port) in &explicit {
+                // A second entry in this Service may share the number. Another
+                // Service, or an in-flight reservation, may not.
+                if !old_numbers.contains(port) && used.contains(port) && !claimed.contains(port) {
                     return Err(occupied_service_port(rt, &name, Some(*index), *port));
                 }
-                if kept { used.insert(key); } else { hold(&mut used, protocol, *port); }
+                claimed.insert(*port);
+                reserve_service_port(
+                    *dry_run,
+                    &old_numbers,
+                    &mut pool,
+                    reserved,
+                    &mut used,
+                    *port,
+                );
             }
-            if let Some(port) = spec.get("healthCheckNodePort").and_then(Value::as_i64).filter(|port| *port != 0) {
-                let matches_tcp = explicit.iter().any(|(_, protocol, number)| protocol == "TCP" && *number == port);
-                let kept = old.and_then(|old| old.pointer("/spec/healthCheckNodePort")).and_then(Value::as_i64) == Some(port);
-                let key = ("TCP".to_string(), port);
-                if matches_tcp || (!kept && used.contains(&key)) {
-                    return Err(occupied_service_port(rt, &name, None, port));
-                }
-                if kept { used.insert(key); } else { hold(&mut used, "TCP", port); }
-            }
-            let mut shared: HashMap<i64, i64> = HashMap::new();
+            let requested_health = spec
+                .get("healthCheckNodePort")
+                .and_then(Value::as_i64)
+                .filter(|port| *port != 0);
+            let old_health = old
+                .and_then(|old| old.pointer("/spec/healthCheckNodePort"))
+                .and_then(Value::as_i64)
+                .filter(|port| *port != 0);
             if old.is_none() {
-                for port in spec.get("ports").and_then(Value::as_array).into_iter().flatten() {
-                    let Some(number) = port.get("port").and_then(Value::as_i64) else { continue };
-                    let Some(np) = port.get("nodePort").and_then(Value::as_i64).filter(|port| *port != 0) else { continue };
-                    shared.entry(number).or_insert(np);
+                let mut hinted: HashMap<i64, i64> = HashMap::new();
+                if let Some(ports) = spec.get("ports").and_then(Value::as_array) {
+                    for port in ports {
+                        if let (Some(number), Some(np)) =
+                            (service_port_number(port), explicit_node_port(port))
+                        {
+                            hinted.entry(number).or_insert(np);
+                        }
+                    }
                 }
-            }
-            if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
-                for port in ports {
-                    if port.get("nodePort").and_then(Value::as_i64).unwrap_or(0) != 0 {
-                        continue;
-                    }
-                    let protocol = super::store::service_port_protocol(port);
-                    let service_port = port.get("port").and_then(Value::as_i64);
-                    if old.is_none() && let Some(number) = service_port && let Some(np) = shared.get(&number).copied() && !used.contains(&(protocol.clone(), np)) {
-                        hold(&mut used, &protocol, np);
+                let mut chosen: HashMap<i64, i64> = HashMap::new();
+                if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
+                    for port in ports {
+                        let Some(number) = service_port_number(port) else {
+                            continue;
+                        };
+                        if let Some(np) = explicit_node_port(port) {
+                            chosen.entry(number).or_insert(np);
+                            continue;
+                        }
+                        if let Some(np) = chosen
+                            .get(&number)
+                            .copied()
+                            .or_else(|| hinted.get(&number).copied())
+                        {
+                            port["nodePort"] = json!(np);
+                            chosen.insert(number, np);
+                            continue;
+                        }
+                        let np = allocate_service_port(
+                            offset,
+                            *dry_run,
+                            &old_numbers,
+                            &mut pool,
+                            reserved,
+                            &mut used,
+                        )?;
                         port["nodePort"] = json!(np);
+                        chosen.insert(number, np);
+                    }
+                }
+            } else if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
+                // The last stored port of a name keeps that NodePort, including "".
+                let mut by_name: HashMap<String, i64> = HashMap::new();
+                for old_port in &old_ports {
+                    if let Some(np) = explicit_node_port(old_port) {
+                        by_name.insert(service_port_name(old_port).to_string(), np);
+                    }
+                }
+                let old_named: HashSet<i64> = by_name.values().copied().collect();
+                let mut requested: HashSet<i64> = explicit.iter().map(|(_, port)| *port).collect();
+                if let Some(health) = requested_health {
+                    requested.insert(health);
+                }
+                let mut blocked: HashSet<i64> =
+                    requested.intersection(&old_named).copied().collect();
+                if let Some(health) = old_health {
+                    blocked.insert(health);
+                }
+                for port in ports.iter_mut() {
+                    if explicit_node_port(port).is_some() {
                         continue;
                     }
-                    let reused = old_ports.iter().find(|old| old.get("port") == port.get("port") && super::store::service_port_protocol(old) == protocol);
-                    let reused = reused.and_then(|old| old.get("nodePort").and_then(Value::as_i64)).filter(|port| *port != 0);
-                    if let Some(np) = reused.filter(|np| !used.contains(&(protocol.clone(), *np))) {
-                        used.insert((protocol, np));
-                        port["nodePort"] = json!(np);
-                        continue;
-                    }
-                    let start = self.node_port_offset as i64 % NODE_PORTS;
-                    let np = (0..NODE_PORTS).map(|i| 30000 + (start + i) % NODE_PORTS).find(|port| !used.contains(&(protocol.clone(), *port))).unwrap_or(30000);
-                    hold(&mut used, &protocol, np);
-                    if old.is_none() && let Some(number) = service_port {
-                        shared.entry(number).or_insert(np);
-                    }
+                    let restored = by_name
+                        .get(service_port_name(port))
+                        .copied()
+                        .filter(|np| !blocked.contains(np));
+                    let np = if let Some(np) = restored {
+                        np
+                    } else {
+                        allocate_service_port(
+                            offset,
+                            *dry_run,
+                            &old_numbers,
+                            &mut pool,
+                            reserved,
+                            &mut used,
+                        )?
+                    };
+                    used.insert(np);
                     port["nodePort"] = json!(np);
                 }
             }
+            if let Some(port) = spec
+                .get("healthCheckNodePort")
+                .and_then(Value::as_i64)
+                .filter(|port| *port != 0)
+            {
+                let node_ports: HashSet<i64> = spec
+                    .get("ports")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(explicit_node_port)
+                    .collect();
+                let kept = old
+                    .and_then(|old| old.pointer("/spec/healthCheckNodePort"))
+                    .and_then(Value::as_i64)
+                    == Some(port);
+                let historical = kept && old_numbers.contains(&port);
+                if (node_ports.contains(&port) && !historical) || (!kept && used.contains(&port)) {
+                    return Err(occupied_service_port(rt, &name, None, port));
+                }
+                reserve_service_port(*dry_run, &old_numbers, &mut pool, reserved, &mut used, port);
+            }
+        }
+        if let Some(error) = super::store::introduced_service_port_conflict(obj, old) {
+            return Err(ApiError::from_store(error, rt, &name));
         }
         if old.is_none() {
             obj["status"] = json!({"loadBalancer": {}});
@@ -4784,27 +5095,33 @@ impl ApiState {
         Ok(())
     }
 
-    /// The recent allocations, locked: allocate while holding it. Entries
-    /// expire after a minute, long after the Service is stored or rejected.
-    fn recent_allocations(&self) -> std::sync::MutexGuard<'_, Vec<(String, std::time::Instant)>> {
-        let mut allocated = self.allocated.lock().unwrap();
-        allocated.retain(|(_, at)| at.elapsed() < std::time::Duration::from_secs(60));
-        allocated
+    fn service_allocation(&self, dry_run: bool) -> ServiceAllocation<'_> {
+        ServiceAllocation {
+            pool: &self.allocated,
+            reserved: Vec::new(),
+            dry_run,
+        }
     }
 
-    fn allocate_cluster_ip(&self, reserve: bool) -> String {
-        let mut allocated = self.recent_allocations();
+    fn allocate_cluster_ip(&self, allocation: &mut ServiceAllocation<'_>) -> String {
+        let mut pool = allocation.pool.lock().unwrap();
         let (services, _) = self.store.list("", "services", None);
         let mut used: Vec<String> = services
             .iter()
             .filter_map(|s| s.pointer("/spec/clusterIP").and_then(Value::as_str).map(str::to_string))
             .collect();
-        used.extend(allocated.iter().filter_map(|(a, _)| a.strip_prefix("ip:").map(str::to_string)));
+        used.extend(
+            pool.iter()
+                .filter_map(|claim| claim.strip_prefix("ip:").map(str::to_string)),
+        );
         for n in 10u32..65_000 {
             let ip = format!("{SERVICE_CIDR_PREFIX}.{}.{}", n / 256, n % 256);
             if !used.contains(&ip) {
-                if reserve {
-                    allocated.push((format!("ip:{ip}"), std::time::Instant::now()));
+                if !allocation.dry_run {
+                    let entry = format!("ip:{ip}");
+                    if pool.insert(entry.clone()) {
+                        allocation.reserved.push(entry);
+                    }
                 }
                 return ip;
             }
@@ -4812,9 +5129,12 @@ impl ApiState {
         format!("{SERVICE_CIDR_PREFIX}.255.254")
     }
 
-    fn used_service_ports(&self) -> HashSet<(String, i64)> {
+    fn used_node_ports(&self) -> HashSet<i64> {
         let (services, _) = self.store.list("", "services", None);
-        services.iter().flat_map(|service| super::store::service_port_uses(service).into_iter().map(|use_| (use_.protocol, use_.port))).collect()
+        services
+            .iter()
+            .flat_map(|service| super::store::service_port_numbers(service))
+            .collect()
     }
 
     fn after_write(&self, rt: &ResourceType, stored: &Value) {
@@ -5410,7 +5730,8 @@ impl ApiState {
     pub(crate) fn create_object(&self, group: &str, plural: &str, ns: Option<&str>, mut obj: Value) -> Result<Value, ApiError> {
         let rt = self.internal_rt(group, plural)?;
         let generated = name_of(&obj).is_empty();
-        self.prepare_create(&rt, ns, &mut obj, true, true)?;
+        let mut allocation = self.service_allocation(false);
+        self.prepare_create(&rt, ns, &mut obj, true, &mut allocation)?;
         let name = name_of(&obj);
         let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
         if is_pods(&rt) {
@@ -5460,8 +5781,17 @@ impl ApiState {
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, &name))?;
         let old = if super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
         let expected = resource_version(&obj);
-        let new = self.prepare_update(&rt, &old, obj, sub, &name, true)?;
-        let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;
+        let mut allocation = self.service_allocation(false);
+        let new = self.prepare_update(&rt, &old, obj, sub, &name, &mut allocation)?;
+        let mut new = self.admit_internal(
+            &rt,
+            "UPDATE",
+            ns.as_deref().unwrap_or_default(),
+            &name,
+            sub,
+            Some(&old),
+            new,
+        )?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
         self.commit_update(&rt, key, new, expected)
             .map_err(|e| ApiError::from_store(e, &rt, &name))
@@ -5771,22 +6101,72 @@ mod tests {
         assert!(is_machine_report(&Method::GET, MEMORY_PATH));
         assert!(is_machine_report(&Method::GET, DISK_PATH));
         assert!(!is_machine_report(&Method::POST, CPU_PATH));
-        assert!(!uses_etcd_writer(&request(Method::GET, CPU_PATH)), "machine reports are forwarded with log search");
+        assert!(
+            !uses_etcd_writer(&request(Method::GET, CPU_PATH)),
+            "machine reports are forwarded with log search"
+        );
+        assert!(!machine_report_follows_writer(None, "standby"));
+        assert!(!machine_report_follows_writer(Some("standby"), "standby"));
+        assert!(machine_report_follows_writer(Some("other"), "standby"));
+        assert!(machine_report_follows_writer(Some("*"), "standby"));
     }
 
     #[test]
     fn peer_readiness_uses_the_internal_term() {
-        use super::super::{authn::FORWARDED_AUTH_HEADER, etcd::multi::{TERM_HEADER, WRITER_PROBE}};
+        use super::super::{
+            authn::FORWARDED_AUTH_HEADER,
+            etcd::multi::{TERM_HEADER, WRITER_PROBE, WRITER_READY_PATH},
+        };
         let request = writer_probe_request("b:6443", "secret", 7).unwrap();
-        assert!(request.headers().get(hyper::header::AUTHORIZATION).is_none());
-        assert_eq!(request.headers().get(FORWARDED_AUTH_HEADER).unwrap(), "secret");
+        assert_eq!(request.uri().path(), WRITER_READY_PATH);
+        assert!(
+            request
+                .headers()
+                .get(hyper::header::AUTHORIZATION)
+                .is_none()
+        );
+        assert_eq!(
+            request.headers().get(FORWARDED_AUTH_HEADER).unwrap(),
+            "secret"
+        );
         assert_eq!(request.headers().get(TERM_HEADER).unwrap(), "7");
         assert!(request.headers().get(WRITER_PROBE).is_some());
+        assert!(writer_probe_succeeded(
+            StatusCode::OK,
+            writer_ready_body(7).as_bytes(),
+            7
+        ));
+        assert!(
+            !writer_probe_succeeded(StatusCode::OK, b"ok", 7),
+            "public readiness is not a writer probe"
+        );
+        assert!(!writer_probe_succeeded(
+            StatusCode::OK,
+            writer_ready_body(8).as_bytes(),
+            7
+        ));
+        assert!(!writer_probe_succeeded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            writer_ready_body(7).as_bytes(),
+            7
+        ));
         assert!(local_writer_serves("a:6443", true, Some(("a:6443", 7)), 7));
         assert!(!local_writer_serves("a:6443", true, Some(("a:6443", 7)), 8));
         assert!(!local_writer_serves("a:6443", false, Some(("a:6443", 7)), 7));
         assert!(!local_writer_serves("a:6443", true, Some(("b:6443", 7)), 7));
         assert!(!local_writer_serves("a:6443", true, None, 7));
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(WRITER_PROBE, hyper::header::HeaderValue::from_static("1"));
+        headers.insert(
+            hyper::header::AUTHORIZATION,
+            hyper::header::HeaderValue::from_static("Bearer predecessor-secret"),
+        );
+        assert!(
+            is_writer_probe("/readyz", &headers),
+            "a predecessor probe is intercepted before bearer authentication"
+        );
+        assert!(is_writer_probe(WRITER_READY_PATH, &hyper::HeaderMap::new()));
+        assert!(!is_writer_probe("/readyz", &hyper::HeaderMap::new()));
     }
 
     #[test]
@@ -5821,17 +6201,42 @@ mod tests {
                 "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30080, "ports": [{"port": 83, "nodePort": 30081}]}
             }))
             .unwrap_err();
-        assert!(health.message.contains("spec.healthCheckNodePort: Invalid value: 30080: provided port is already allocated"), "{}", health.message);
-        api.create_object("", "services", Some("default"), json!({
+        assert!(
+            health.message.contains(
+                "spec.healthCheckNodePort: Invalid value: 30080: provided port is already allocated"
+            ),
+            "{}",
+            health.message
+        );
+        let udp = api.create_object("", "services", Some("default"), json!({
             "metadata": {"name": "udp"},
             "spec": {"type": "NodePort", "ports": [{"name": "dns", "port": 53, "protocol": "UDP", "nodePort": 30080}]}
         }))
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            udp.message.contains(
+                "spec.ports[0].nodePort: Invalid value: 30080: provided port is already allocated"
+            ),
+            "{}",
+            udp.message
+        );
         api.create_object("", "services", Some("default"), json!({
             "metadata": {"name": "health-udp"},
             "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30111, "ports": [{"name": "dns", "port": 53, "protocol": "UDP", "nodePort": 30110}]}
         }))
         .unwrap();
+        let health_on_udp = api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "health-on-udp"},
+            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30110, "ports": [{"name": "dns", "port": 54, "protocol": "UDP", "nodePort": 30113}]}
+        }))
+        .unwrap_err();
+        assert!(
+            health_on_udp.message.contains(
+                "spec.healthCheckNodePort: Invalid value: 30110: provided port is already allocated"
+            ),
+            "{}",
+            health_on_udp.message
+        );
         let matched = api.create_object("", "services", Some("default"), json!({
             "metadata": {"name": "matched"},
             "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30111, "ports": [{"port": 84, "protocol": "TCP", "nodePort": 30112}]}
@@ -5857,16 +6262,116 @@ mod tests {
             "metadata": {"name": "dry", "namespace": "default"},
             "spec": {"type": "NodePort", "ports": [{"port": 80}]}
         });
-        api.default_service(&services, &mut dry, None, false).unwrap();
+        {
+            let mut allocation = api.service_allocation(true);
+            api.default_service(&services, &mut dry, None, &mut allocation)
+                .unwrap();
+            assert!(allocation.reserved.is_empty());
+        }
         let chosen = dry["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
-        assert!(api.recent_allocations().iter().all(|(claim, _)| !claim.starts_with("port:") && !claim.starts_with("ip:")));
+        assert!(api.allocated.lock().unwrap().is_empty());
         let mut live = json!({
             "metadata": {"name": "live", "namespace": "default"},
             "spec": {"type": "NodePort", "ports": [{"port": 81}]}
         });
-        api.default_service(&services, &mut live, None, true).unwrap();
-        assert_eq!(live["spec"]["ports"][0]["nodePort"].as_i64().unwrap(), chosen);
-        assert!(api.recent_allocations().iter().any(|(claim, _)| claim.starts_with("port:")));
+        {
+            let mut allocation = api.service_allocation(false);
+            api.default_service(&services, &mut live, None, &mut allocation)
+                .unwrap();
+            assert_eq!(
+                live["spec"]["ports"][0]["nodePort"].as_i64().unwrap(),
+                chosen
+            );
+            assert!(
+                allocation
+                    .reserved
+                    .iter()
+                    .any(|claim| claim.starts_with("port:"))
+            );
+            assert!(!api.allocated.lock().unwrap().is_empty());
+        }
+        assert!(
+            api.allocated.lock().unwrap().is_empty(),
+            "a finished request releases its reservation"
+        );
+    }
+
+    #[test]
+    fn failed_service_port_can_be_reused_immediately() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let rejected = api
+            .create_object(
+                "",
+                "services",
+                Some("default"),
+                json!({
+                    "metadata": {"name": "rejected"},
+                    "spec": {"type": "NodePort", "ports": [{"nodePort": 30040}]}
+                }),
+            )
+            .unwrap_err();
+        assert!(!rejected.message.is_empty());
+        assert!(api.allocated.lock().unwrap().is_empty());
+        let created = api
+            .create_object(
+                "",
+                "services",
+                Some("default"),
+                json!({
+                    "metadata": {"name": "taken"},
+                    "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 30040}]}
+                }),
+            )
+            .unwrap();
+        assert_eq!(created["spec"]["ports"][0]["nodePort"], 30040);
+        let mut updated = created.clone();
+        updated["spec"]["ports"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("nodePort");
+        updated["metadata"]["labels"] = json!({"kept": "yes"});
+        let updated = api.update_object("", "services", updated).unwrap();
+        assert_eq!(updated["spec"]["ports"][0]["nodePort"], 30040);
+        assert_eq!(
+            updated["spec"]["ports"][0]["name"],
+            created["spec"]["ports"][0]["name"]
+        );
+    }
+
+    #[test]
+    fn historical_service_ports_stay_writable() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let legacy = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "legacy", "namespace": "default", "uid": "legacy"},
+            "spec": {"type": "LoadBalancer", "clusterIP": "10.43.0.20", "ports": [{"name": "web", "port": 80, "protocol": "TCP", "nodePort": 30060, "targetPort": 80}], "healthCheckNodePort": 30060}
+        });
+        api.store()
+            .apply(
+                &crate::kube::store::Mutation::new(
+                    crate::kube::store::MutationKind::Create,
+                    ObjectKey::new("", "services", "default", "legacy"),
+                    Some(legacy),
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut stored = api.get_object("", "services", "default", "legacy").unwrap();
+        stored["status"] = json!({"loadBalancer": {"ingress": [{"ip": "192.0.2.20"}]}});
+        let status = api.update_status("", "services", stored.clone()).unwrap();
+        assert_eq!(status["spec"]["healthCheckNodePort"], 30060);
+        assert_eq!(
+            status["status"]["loadBalancer"]["ingress"][0]["ip"],
+            "192.0.2.20"
+        );
+        let mut labeled = status;
+        labeled["metadata"]["labels"] = json!({"kept": "yes"});
+        let labeled = api.update_object("", "services", labeled).unwrap();
+        assert_eq!(labeled["spec"]["ports"][0]["nodePort"], 30060);
+        assert_eq!(labeled["spec"]["healthCheckNodePort"], 30060);
+        assert_eq!(labeled["metadata"]["labels"]["kept"], "yes");
     }
 
     #[test]

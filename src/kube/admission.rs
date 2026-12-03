@@ -178,6 +178,9 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
         return Ok(obj);
     }
     for (plural, mutating) in [("mutatingwebhookconfigurations", true), ("validatingwebhookconfigurations", false)] {
+        if !mutating {
+            api.finalize_service_admission(a, &mut obj)?;
+        }
         let (mut configs, _) = api.store().list("admissionregistration.k8s.io", plural, None);
         if configs.is_empty() {
             continue;

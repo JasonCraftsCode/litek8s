@@ -678,17 +678,15 @@ impl Backend {
         let nonce = uuid().into_bytes();
         let mut ops = vec![op];
         let mut claims = Vec::new();
-        if self.multi.is_some()
-            && mutation.kind != MutationKind::Delete
-            && mutation.key.group.is_empty()
-            && mutation.key.resource == "services"
-            && let Some(error) = super::store::own_service_port_conflict(&object)
+        let service = mutation.key.group.is_empty() && mutation.key.resource == "services";
+        if service && mutation.kind != MutationKind::Delete
+            && let Some(error) =
+                super::store::introduced_service_port_conflict(&object, current.as_ref())
         {
             return Err(error);
         }
-        if self.multi.is_some()
-            && mutation.kind != MutationKind::Delete
-            && allocation_resource(&mutation.key)
+        if mutation.kind != MutationKind::Delete
+            && (service || (self.multi.is_some() && allocation_resource(&mutation.key)))
         {
             claims = current_allocations(&object, &mutation.key);
             if let Some(old) = &current {
@@ -710,7 +708,7 @@ impl Backend {
                 .kubernetes_rv(self.revision(result.header).map_err(unavailable)?)
                 .map_err(unavailable)?;
             self.wait_view(rv, None).await.map_err(unavailable)?;
-            check_allocations(&store, &mutation.key, &object, &claims)?;
+            check_allocations(&store, &mutation.key, &object, &claims, current.as_ref())?;
             compare.push(modification(
                 &self.keys.allocations,
                 result.kvs.first().map_or(0, |kv| kv.mod_revision),
@@ -733,7 +731,7 @@ impl Backend {
                         return Err(StoreError::Fenced);
                     }
                     if let Err(error @ StoreError::ServicePortInUse(_, _)) =
-                        check_allocations(&store, &mutation.key, &object, &claims)
+                        check_allocations(&store, &mutation.key, &object, &claims, current.as_ref())
                     {
                         return Err(error);
                     }
@@ -1096,10 +1094,17 @@ fn current_allocations(object: &Value, key: &ObjectKey) -> Vec<String> {
         .and_then(Value::as_str)
         .filter(|ip| !ip.is_empty() && *ip != "None")
         .map(str::to_owned);
-    let ports = super::store::service_port_uses(object)
-        .into_iter()
-        .map(|use_| super::store::service_port_claim(&use_.protocol, use_.port));
-    ips.into_iter().chain(ports).collect()
+    let mut claims: Vec<String> = ips.into_iter().collect();
+    if key.resource == "services" {
+        let mut ports: Vec<String> = super::store::service_port_uses(object)
+            .into_iter()
+            .map(|use_| super::store::service_port_claim(use_.port))
+            .collect();
+        ports.sort();
+        ports.dedup();
+        claims.extend(ports);
+    }
+    claims
 }
 
 fn check_allocations(
@@ -1107,10 +1112,11 @@ fn check_allocations(
     key: &ObjectKey,
     object: &Value,
     requested: &[String],
+    previous: Option<&Value>,
 ) -> Result<(), StoreError> {
     if key.group.is_empty()
         && key.resource == "services"
-        && let Some(error) = super::store::own_service_port_conflict(object)
+        && let Some(error) = super::store::introduced_service_port_conflict(object, previous)
     {
         return Err(error);
     }
@@ -1139,11 +1145,10 @@ fn service_port_conflict(key: &ObjectKey, object: &Value, claim: &str) -> Option
     if !key.group.is_empty() || key.resource != "services" {
         return None;
     }
-    let (protocol, port) = claim.split_once(':')?;
-    let port = port.parse().ok()?;
+    let port = claim.strip_prefix("port:")?.parse().ok()?;
     let use_ = super::store::service_port_uses(object)
         .into_iter()
-        .find(|use_| use_.protocol.eq_ignore_ascii_case(protocol) && use_.port == port)?;
+        .find(|use_| use_.port == port)?;
     Some(StoreError::ServicePortInUse(port, use_.index))
 }
 
@@ -1174,23 +1179,94 @@ mod tests {
             &key,
             &incoming,
             &current_allocations(&incoming, &key),
+            None,
         )
         .unwrap_err();
         assert_eq!(error, StoreError::ServicePortInUse(30050, Some(0)));
         let health = json!({"spec": {"clusterIP": "10.43.0.10", "ports": [{"port": 81, "nodePort": 30082}], "healthCheckNodePort": 30080}});
-        let error = check_allocations(&store, &key, &health, &current_allocations(&health, &key))
-            .unwrap_err();
+        let error = check_allocations(
+            &store,
+            &key,
+            &health,
+            &current_allocations(&health, &key),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error, StoreError::ServicePortInUse(30080, None));
         let address =
             json!({"spec": {"clusterIP": "10.43.0.2", "ports": [{"port": 82, "nodePort": 30083}]}});
-        let error = check_allocations(&store, &key, &address, &current_allocations(&address, &key))
-            .unwrap_err();
+        let error = check_allocations(
+            &store,
+            &key,
+            &address,
+            &current_allocations(&address, &key),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error, StoreError::Conflict);
         let udp = json!({"spec": {"clusterIP": "10.43.0.11", "ports": [{"port": 83, "protocol": "UDP", "nodePort": 30080}]}});
-        assert!(check_allocations(&store, &key, &udp, &current_allocations(&udp, &key)).is_ok());
-        let matched = json!({"spec": {"clusterIP": "10.43.0.12", "ports": [{"port": 84, "nodePort": 30090}], "healthCheckNodePort": 30090}});
-        let error = check_allocations(&store, &key, &matched, &current_allocations(&matched, &key))
+        let error = check_allocations(&store, &key, &udp, &current_allocations(&udp, &key), None)
             .unwrap_err();
+        assert_eq!(error, StoreError::ServicePortInUse(30080, Some(0)));
+        let matched = json!({"spec": {"clusterIP": "10.43.0.12", "ports": [{"port": 84, "nodePort": 30090}], "healthCheckNodePort": 30090}});
+        let error = check_allocations(
+            &store,
+            &key,
+            &matched,
+            &current_allocations(&matched, &key),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error, StoreError::ServicePortInUse(30090, None));
+        let shared = json!({"spec": {"clusterIP": "10.43.0.13", "ports": [
+            {"port": 53, "protocol": "TCP", "nodePort": 30110},
+            {"port": 53, "protocol": "UDP", "nodePort": 30110}
+        ]}});
+        assert!(
+            check_allocations(
+                &store,
+                &key,
+                &shared,
+                &current_allocations(&shared, &key),
+                None
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            current_allocations(&shared, &key)
+                .into_iter()
+                .filter(|claim| claim.starts_with("port:"))
+                .collect::<Vec<_>>(),
+            vec!["port:30110".to_string()]
+        );
+        let legacy_key = ObjectKey::new("", "services", "default", "legacy");
+        let legacy = json!({
+            "metadata": {"name": "legacy", "namespace": "default"},
+            "spec": {"clusterIP": "10.43.0.14", "ports": [{"port": 85, "nodePort": 30060}], "healthCheckNodePort": 30060}
+        });
+        store
+            .apply(
+                &Mutation::new(
+                    MutationKind::Create,
+                    legacy_key.clone(),
+                    Some(legacy.clone()),
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut status = legacy.clone();
+        status["status"] = json!({"loadBalancer": {}});
+        assert!(check_allocations(&store, &legacy_key, &status, &[], Some(&legacy)).is_ok());
+        let moved = json!({"spec": {"clusterIP": "10.43.0.14", "ports": [{"port": 85, "nodePort": 30080}], "healthCheckNodePort": 30061}});
+        let error = check_allocations(
+            &store,
+            &legacy_key,
+            &moved,
+            &current_allocations(&moved, &legacy_key),
+            Some(&legacy),
+        )
+        .unwrap_err();
+        assert_eq!(error, StoreError::ServicePortInUse(30080, Some(0)));
     }
 }

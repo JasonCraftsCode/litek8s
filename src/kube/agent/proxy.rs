@@ -202,7 +202,9 @@ impl Proxy {
     fn node_port_target(&self, node_port: u16) -> (Vec<Backend>, Option<u64>) {
         for (svc, eps) in self.services.lock().unwrap().values() {
             for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
-                if port.get("nodePort").and_then(Value::as_u64) == Some(node_port as u64) {
+                if matches!(s(port, "/protocol"), "" | "TCP")
+                    && port.get("nodePort").and_then(Value::as_u64) == Some(node_port as u64)
+                {
                     return (backends(port, eps.as_ref()), affinity_seconds(svc));
                 }
             }
@@ -525,6 +527,21 @@ mod tests {
         assert_eq!(proxy.node_port_backends(30080).len(), 2);
         proxy.update("ns".into(), "web".into(), None, None);
         assert!(!proxy.rules().contains("DNAT"));
+    }
+
+    #[test]
+    fn tcp_listener_selects_tcp_when_protocols_share_a_node_port() {
+        let proxy = Proxy::default();
+        let service = json!({"spec": {"type": "NodePort", "ports": [
+            {"name": "dns-udp", "port": 53, "protocol": "UDP", "nodePort": 30053},
+            {"name": "dns-tcp", "port": 53, "protocol": "TCP", "nodePort": 30053}
+        ]}});
+        let endpoints = json!({"subsets": [{
+            "addresses": [{"ip": "10.42.0.7"}],
+            "ports": [{"name": "dns-udp", "port": 5353}, {"name": "dns-tcp", "port": 8053}]
+        }]});
+        proxy.update("ns".into(), "dns".into(), Some(service), Some(endpoints));
+        assert_eq!(proxy.node_port_backends(30053)[0].port, 8053);
     }
 
     #[test]

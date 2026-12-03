@@ -70,6 +70,12 @@ done
 writer=$(writer_index)
 standby=$((3 - writer))
 wait_writer "$writer"
+k "$standby" get --raw /readyz >/dev/null
+if k "$writer" get --raw /litek8s/v1/etcd-writer-ready >"$WORK/untrusted-writer-probe.log" 2>&1; then
+    echo 'an ordinary API credential passed the internal writer probe' >&2
+    exit 1
+fi
+grep -F 'writer probe rejected' "$WORK/untrusted-writer-probe.log"
 if ! cmp -s "$WORK/multi-1/join-token" "$WORK/multi-2/join-token"; then exit 1; fi
 if ! cmp -s "$WORK/multi-1/sa.key" "$WORK/multi-2/sa.key"; then exit 1; fi
 k "$standby" get --raw /cacerts >"$WORK/shared-ca"
@@ -93,9 +99,9 @@ k "$writer" get --raw /apis/fixture.test/v1/namespaces/default/checks/via-standb
 # Both frontends submit allocations; each result must come from fresh state on
 # the same writer. An explicit request for the same allocation can only win once.
 service() {
-    local i=$1 name=$2 requested=${3:-0}
+    local i=$1 name=$2 requested=${3:-0} protocol=${4:-TCP}
     k "$i" create -f - >/dev/null <<JSON
-{"apiVersion":"v1","kind":"Service","metadata":{"name":"$name","labels":{"suite":"etcd-multi"}},"spec":{"type":"NodePort","ports":[{"port":80,"nodePort":$requested}]}}
+{"apiVersion":"v1","kind":"Service","metadata":{"name":"$name","labels":{"suite":"etcd-multi"}},"spec":{"type":"NodePort","ports":[{"port":80,"nodePort":$requested,"protocol":"$protocol"}]}}
 JSON
 }
 jobs=()
@@ -106,7 +112,7 @@ done
 for job in "${jobs[@]}"; do wait "$job"; done
 service 1 multi-explicit-1 32001 >"$WORK/explicit-1" 2>&1 &
 first=$!
-service 2 multi-explicit-2 32001 >"$WORK/explicit-2" 2>&1 &
+service 2 multi-explicit-2 32001 UDP >"$WORK/explicit-2" 2>&1 &
 second=$!
 wins=0
 if wait "$first"; then wins=$((wins+1)); fi

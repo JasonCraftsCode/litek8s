@@ -100,7 +100,9 @@ port 53 through the load balancer when binding DNS to a wildcard address. Point
 client kubeconfigs at the load balancer and use
 `tls-server-name: kubernetes.default.svc`. Probe `/readyz` and use
 `--authorization-mode=RBAC` with the same authentication settings on each
-frontend.
+frontend. Keep at least one compatible writer and standby during upgrades.
+A standby using a different internal readiness protocol from its writer
+reports unready until both run the same protocol.
 
 The first frontend persists the serving certificate and CA, service-account
 signing key, and join secret under the dedicated etcd prefix. Every frontend
