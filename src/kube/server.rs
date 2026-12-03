@@ -5191,7 +5191,7 @@ impl ApiState {
         let (services, _) = self.store.list("", "services", None);
         services
             .iter()
-            .flat_map(|service| super::store::service_port_numbers(service))
+            .flat_map(super::store::service_port_numbers)
             .collect()
     }
 
