@@ -12901,7 +12901,7 @@ mod tests {
             }
             if allow_http {
                 for path in ["/apis/agent.litek8s.dev/v1/connect", "/apis//agent.litek8s.dev/v1/connect"] {
-                    let insecure = request(plain, path).await;
+                    let insecure = request(plain.clone(), path).await;
                     assert!(insecure.starts_with("HTTP/1.1 400 "), "{insecure}");
                     assert!(insecure.contains("verified TLS is required"), "{insecure}");
                 }
