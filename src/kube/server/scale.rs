@@ -444,6 +444,11 @@ impl ApiState {
             hpa_guard = Some((hpa_key, rv, epoch));
         }
         let mut fence = CommitFence::default();
+        if let ScaleWrite::Http { epoch, .. } = write
+            && rt.custom
+        {
+            fence.term = epoch;
+        }
         if let Some((definition, rv)) = &snapshot.definition {
             fence.guard = Some(RevisionGuard { key: definition.clone(), rv: *rv });
         }

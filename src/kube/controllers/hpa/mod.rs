@@ -17,6 +17,7 @@ use super::{Requeue, util};
 use crate::kube::{
     selector::LabelSelector,
     server::{ApiError, ApiState, ScaleSnapshot},
+    store::{ObjectKey, RevisionGuard, resource_version},
 };
 use crate::obs::tsdb;
 use metrics::PodSamples;
@@ -86,36 +87,38 @@ struct CompletedScale {
     selection: ScaleSelection,
     target_uid: String,
     status: Value,
-    status_saved: bool,
-    event_name: String,
-    message: String,
+    event: RescaleEvent,
 }
 
 impl CompletedScale {
-    /// Check the storage identity without running a conversion webhook.
-    fn live_hpa(&self, api: &ApiState, namespace: &str, name: &str) -> Option<Value> {
+    /// Check the storage identities without running a conversion webhook.
+    fn live_objects(&self, api: &ApiState, namespace: &str, name: &str) -> Option<(Value, RevisionGuard)> {
         let hpa = api::canonical(api.get_object(GROUP, PLURAL, namespace, name)?);
         let reference = &hpa["spec"]["scaleTargetRef"];
         let resource = api.hpa_scale_resource(reference)?;
         if util::is_deleting(&hpa) || ScaleSelection::new(api, &hpa, reference, &resource) != self.selection {
             return None;
         }
-        let target = api.get_object(&resource.group, &resource.plural, namespace, &self.selection.target_name)?;
-        (!util::is_deleting(&target) && util::uid(&target) == self.target_uid).then_some(hpa)
-    }
-
-    /// Returns false if this rescale no longer belongs to the live objects.
-    fn save(&mut self, api: &ApiState, namespace: &str, name: &str) -> Result<bool, ApiError> {
-        let Some(hpa) = self.live_hpa(api, namespace, name) else { return Ok(false) };
-        if !self.status_saved {
-            util::write_status(api, GROUP, PLURAL, &hpa, self.status.clone())?;
-            self.status_saved = true;
+        let key = ObjectKey::new(&resource.group, &resource.plural, namespace, &self.selection.target_name);
+        let target = api.store().get(&key)?;
+        if util::is_deleting(&target) || util::uid(&target) != self.target_uid {
+            return None;
         }
-        let Some(hpa) = self.live_hpa(api, namespace, name) else { return Ok(false) };
-        match util::record_named_event(api, &hpa, &self.event_name, "Normal", "SuccessfulRescale", &self.message, COMPONENT) {
-            Ok(()) => Ok(true),
-            Err(error) if error.is_already_exists() => Ok(true),
-            Err(error) => Err(error),
+        Some((hpa, RevisionGuard { key, rv: resource_version(&target)? }))
+    }
+}
+
+struct RescaleEvent {
+    hpa_uid: String,
+    name: String,
+    message: String,
+}
+
+impl RescaleEvent {
+    fn record(&self, api: &ApiState, hpa: &Value) -> bool {
+        match util::record_named_event(api, hpa, &self.name, "Normal", "SuccessfulRescale", &self.message, COMPONENT) {
+            Ok(()) => true,
+            Err(error) => error.is_already_exists(),
         }
     }
 }
@@ -160,16 +163,22 @@ pub(crate) struct Controller {
     scale_reads: HashMap<(String, String), ScaleRead>,
     scale_writes: HashMap<(String, String), ScaleWrite>,
     completed_scales: HashMap<(String, String), CompletedScale>,
+    pending_events: HashMap<(String, String), Vec<RescaleEvent>>,
 }
 
 impl Controller {
     pub(crate) fn forget(&mut self, namespace: &str, name: &str) {
         let key = (namespace.into(), name.into());
-        self.history.remove(&key);
-        self.requests.remove(&key);
-        self.scale_reads.remove(&key);
-        self.scale_writes.remove(&key);
-        self.completed_scales.remove(&key);
+        self.forget_scale_work(&key);
+        self.pending_events.remove(&key);
+    }
+
+    fn forget_scale_work(&mut self, key: &(String, String)) {
+        self.history.remove(key);
+        self.requests.remove(key);
+        self.scale_reads.remove(key);
+        self.scale_writes.remove(key);
+        self.completed_scales.remove(key);
     }
 
     /// Drop async scale work that belongs to a different HPA or target.
@@ -224,14 +233,41 @@ impl Controller {
     }
 
     fn save_completed_scale(&mut self, api: &ApiState, key: &(String, String)) -> Result<Requeue, ApiError> {
-        let completion = self.completed_scales.get_mut(key).unwrap();
-        let saved = match completion.save(api, &key.0, &key.1) {
-            Ok(saved) => saved,
-            Err(error) if error.is_not_found() => return Ok(Some(AGGREGATE_POLL)),
-            Err(error) => return Err(error),
+        let completion = &self.completed_scales[key];
+        let Some((mut hpa, guard)) = completion.live_objects(api, &key.0, &key.1) else {
+            self.completed_scales.remove(key);
+            return Ok(Some(AGGREGATE_POLL));
         };
-        self.completed_scales.remove(key);
-        Ok(Some(if saved { INTERVAL } else { AGGREGATE_POLL }))
+        if hpa.get("status") != Some(&completion.status) {
+            hpa["status"] = completion.status.clone();
+            match api.update_status_guarded(GROUP, PLURAL, hpa, guard) {
+                Ok(stored) => hpa = api::canonical(stored),
+                Err(error) if error.is_conflict() || error.is_not_found() => {
+                    // Admission can overlap updates to either object.
+                    // Retry with fresh revisions only for the same pair.
+                    if completion.live_objects(api, &key.0, &key.1).is_none() {
+                        self.completed_scales.remove(key);
+                    }
+                    return Ok(Some(AGGREGATE_POLL));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let event = self.completed_scales.remove(key).unwrap().event;
+        if !event.record(api, &hpa) {
+            self.pending_events.entry(key.clone()).or_default().push(event);
+        }
+        Ok(Some(INTERVAL))
+    }
+
+    fn retry_events(&mut self, api: &ApiState, key: &(String, String), hpa: &Value) {
+        if let Some(events) = self.pending_events.get_mut(key) {
+            let uid = util::uid(hpa);
+            events.retain(|event| event.hpa_uid == uid && !event.record(api, hpa));
+            if events.is_empty() {
+                self.pending_events.remove(key);
+            }
+        }
     }
 
     fn complete_scale(
@@ -254,9 +290,11 @@ impl Controller {
             selection: write.selection.clone(),
             target_uid: write.target_uid.clone(),
             status: status.object(hpa, write.desired),
-            status_saved: false,
-            event_name: util::event_name(hpa),
-            message: format!("New size: {}; reason: {}", write.desired, write.reason),
+            event: RescaleEvent {
+                hpa_uid: write.selection.hpa_uid.clone(),
+                name: util::event_name(hpa),
+                message: format!("New size: {}; reason: {}", write.desired, write.reason),
+            },
         });
         self.save_completed_scale(api, &key)
     }
@@ -330,13 +368,14 @@ impl Controller {
         let hpa = api::canonical(hpa);
         let mut status = Status::new(&hpa);
         let key = (namespace.to_string(), name.to_string());
+        self.retry_events(api, &key, &hpa);
         if self.completed_scales.contains_key(&key) {
             return self.save_completed_scale(api, &key);
         }
         let reference = &hpa["spec"]["scaleTargetRef"];
         let target_name = reference["name"].as_str().unwrap_or_default();
         let Some(resource) = api.hpa_scale_resource(reference) else {
-            self.forget(namespace, name);
+            self.forget_scale_work(&key);
             return status.failed_target(
                 api,
                 &hpa,
@@ -383,7 +422,7 @@ impl Controller {
                     Ok(Ok(snapshot)) if !snapshot.is_deleting() && snapshot_is_current(api, &snapshot) => snapshot,
                     Ok(Ok(snapshot)) if !snapshot.is_deleting() => return Ok(Some(AGGREGATE_POLL)),
                     Ok(result) => {
-                        self.forget(namespace, name);
+                        self.forget_scale_work(&key);
                         let message = match result {
                             Err(error) => error.to_string(),
                             Ok(_) => "the scale target is being deleted".into(),
@@ -391,7 +430,7 @@ impl Controller {
                         return status.failed_target(api, &hpa, "FailedGetScale", &message);
                     }
                     Err(error) => {
-                        self.forget(namespace, name);
+                        self.forget_scale_work(&key);
                         return status.failed_target(api, &hpa, "FailedGetScale", &error.to_string());
                     }
                 }
@@ -406,7 +445,7 @@ impl Controller {
             match api.load_scale(&resource, Some(namespace), target_name).await {
                 Ok(snapshot) if !snapshot.is_deleting() => snapshot,
                 result => {
-                    self.forget(namespace, name);
+                    self.forget_scale_work(&key);
                     let message = match result {
                         Err(error) => error.to_string(),
                         Ok(_) => "the scale target is being deleted".into(),
@@ -418,7 +457,7 @@ impl Controller {
         let scale = match snapshot.view() {
             Ok(scale) => scale,
             Err(error) => {
-                self.forget(namespace, name);
+                self.forget_scale_work(&key);
                 return status.failed_target(api, &hpa, "FailedGetScale", &error.to_string());
             }
         };
@@ -449,7 +488,7 @@ impl Controller {
                         })
             });
         if duplicate {
-            self.forget(namespace, name);
+            self.forget_scale_work(&key);
             return status.failed_target(
                 api,
                 &hpa,
@@ -466,7 +505,7 @@ impl Controller {
             "the target scale is available",
         );
         if max < min || min < 1 || max > i32::MAX.into() {
-            self.forget(namespace, name);
+            self.forget_scale_work(&key);
             return status.failed_target(
                 api,
                 &hpa,
@@ -475,7 +514,7 @@ impl Controller {
             );
         }
         if current == 0 {
-            self.forget(namespace, name);
+            self.forget_scale_work(&key);
             status.condition(
                 "ScalingActive",
                 "False",
@@ -499,7 +538,7 @@ impl Controller {
             .get(&key)
             .is_some_and(|entry| entry.uid != uid || entry.target_uid != target_uid)
         {
-            self.forget(namespace, name);
+            self.forget_scale_work(&key);
         }
         self.history.entry(key.clone()).or_insert_with(|| Entry {
             uid: uid.into(),
@@ -530,7 +569,7 @@ impl Controller {
                 .ok()
                 .filter(|selector| !selector.is_empty())
             else {
-                self.forget(namespace, name);
+                self.forget_scale_work(&key);
                 status.warning(
                     api,
                     &hpa,
@@ -799,7 +838,6 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kube::store::ObjectKey;
     use crate::obs::server::{Obs, ObsConfig};
 
     #[test]
@@ -1309,17 +1347,19 @@ mod tests {
             let target = api.get_object("apps", "deployments", "default", "web").unwrap();
             assert_eq!(target["spec"]["replicas"], 3);
 
-            assert!(controller.reconcile(&api, "default", "web").await.is_err());
+            assert_eq!(controller.reconcile(&api, "default", "web").await?, Some(INTERVAL));
             let live = api.get_object(GROUP, PLURAL, "default", "web").unwrap();
             assert!(live["status"]["lastScaleTime"].is_string());
             assert_eq!(live["status"]["desiredReplicas"], 3);
             assert_eq!(live["metadata"]["annotations"]["test.example/note"], "edit during retry");
-            assert_eq!(controller.completed_scales.len(), 1);
+            assert!(controller.completed_scales.is_empty());
+            assert_eq!(controller.pending_events.len(), 1);
 
             assert_eq!(controller.reconcile(&api, "default", "web").await?, Some(INTERVAL));
-            assert!(controller.completed_scales.is_empty());
+            assert!(controller.pending_events.is_empty());
             assert_eq!(api.get_object("apps", "deployments", "default", "web").unwrap(), target);
-            assert_eq!(api.get_object(GROUP, PLURAL, "default", "web").unwrap(), live);
+            let after = api.get_object(GROUP, PLURAL, "default", "web").unwrap();
+            assert_eq!(after["status"]["lastScaleTime"], live["status"]["lastScaleTime"]);
             assert_eq!(api.store().list("", "events", Some("default")).0.iter()
                 .filter(|event| event["reason"] == "SuccessfulRescale").count(), 1);
         }

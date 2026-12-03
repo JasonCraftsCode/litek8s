@@ -1820,6 +1820,148 @@ mod tests {
         text.split(' ').nth(1).unwrap().parse().unwrap()
     }
 
+    fn deployment_below_hpa_minimum() -> (Value, Value) {
+        let deployment = json!({
+            "metadata": {"name": "web"},
+            "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "web"}}, "template": {
+                "metadata": {"labels": {"app": "web"}},
+                "spec": {"containers": [{"name": "web", "image": "nginx"}]}
+            }}
+        });
+        let hpa = json!({
+            "metadata": {"name": "web"},
+            "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+                "minReplicas": 3, "maxReplicas": 5}
+        });
+        (deployment, hpa)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hpa_scale_completion_fences_status_during_admission() -> anyhow::Result<()> {
+        use crate::kube::controllers::hpa::{Controller, GROUP, PLURAL};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for change in ["edit target", "replace target", "replace hpa", "retarget hpa"] {
+            let api = api();
+            api.adopt();
+            let (deployment, hpa) = deployment_below_hpa_minimum();
+            api.create_object("apps", "deployments", Some("default"), deployment.clone())?;
+            api.create_object(GROUP, PLURAL, Some("default"), hpa.clone())?;
+            let hooked = api.clone();
+            let once = AtomicBool::new(true);
+            let s = server(Duration::ZERO, Box::new(move |_, body| {
+                if once.swap(false, Ordering::Relaxed) {
+                    match change {
+                        "edit target" => {
+                            let mut target = hooked.get_object("apps", "deployments", "default", "web").unwrap();
+                            target["metadata"]["annotations"]["test.example/updated"] = json!("true");
+                            hooked.update_object("apps", "deployments", target).unwrap();
+                        }
+                        "replace target" => {
+                            hooked.delete_named("apps", "deployments", "default", "web").unwrap();
+                            hooked.create_object("apps", "deployments", Some("default"), deployment.clone()).unwrap();
+                        }
+                        "replace hpa" => {
+                            hooked.delete_named(GROUP, PLURAL, "default", "web").unwrap();
+                            hooked.create_object(GROUP, PLURAL, Some("default"), hpa.clone()).unwrap();
+                        }
+                        "retarget hpa" => {
+                            let mut live = hooked.get_object(GROUP, PLURAL, "default", "web").unwrap();
+                            live["spec"]["scaleTargetRef"]["name"] = json!("other");
+                            hooked.update_object(GROUP, PLURAL, live).unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                review(body, json!({"allowed": true}))
+            })).await;
+            webhook_config(&api, false, "status", json!([url_hook("status.example.test", &s, "/status", json!({
+                "rules": [{"operations": ["UPDATE"], "apiGroups": [GROUP], "apiVersions": ["*"], "resources": ["horizontalpodautoscalers/status"]}]
+            }))]));
+
+            let live = || api.get_object(GROUP, PLURAL, "default", "web").unwrap();
+            let rescale_events = || api.store().list("", "events", Some("default")).0.into_iter()
+                .filter(|event| event["reason"] == "SuccessfulRescale").count();
+            let mut controller = Controller::default();
+            assert_eq!(controller.reconcile(&api, "default", "web").await?, Some(Duration::from_millis(250)), "{change}");
+            assert!(live()["status"]["lastScaleTime"].is_null(), "{change}");
+            assert_eq!(rescale_events(), 0, "{change}");
+
+            if change == "replace target" || change == "replace hpa" {
+                // Keep the fresh HPA decision within bounds so it cannot
+                // produce another scale while checking the rejected status.
+                let mut target = api.get_object("apps", "deployments", "default", "web").unwrap();
+                target["spec"]["replicas"] = json!(3);
+                api.update_object("apps", "deployments", target)?;
+            }
+            controller.reconcile(&api, "default", "web").await?;
+            if change == "edit target" {
+                assert!(live()["status"]["lastScaleTime"].is_string());
+                assert_eq!(live()["status"]["desiredReplicas"], 3);
+                assert_eq!(rescale_events(), 1);
+            } else {
+                assert!(live()["status"]["lastScaleTime"].is_null(), "{change}");
+                assert_eq!(rescale_events(), 0, "{change}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hpa_scale_continues_while_rescale_events_are_rejected() -> anyhow::Result<()> {
+        use crate::kube::controllers::hpa::{Controller, GROUP, PLURAL};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let api = api();
+        api.adopt();
+        let (deployment, hpa) = deployment_below_hpa_minimum();
+        api.create_object("apps", "deployments", Some("default"), deployment)?;
+        api.create_object(GROUP, PLURAL, Some("default"), hpa)?;
+        let reject = Arc::new(AtomicBool::new(true));
+        let blocked = reject.clone();
+        let s = server(Duration::ZERO, Box::new(move |_, body| {
+            if body["request"]["object"]["reason"] == "SuccessfulRescale" && blocked.load(Ordering::Relaxed) {
+                return review(body, json!({"allowed": false, "status": {"code": 403, "message": "rescale Events are blocked"}}));
+            }
+            review(body, json!({"allowed": true}))
+        })).await;
+        webhook_config(&api, false, "events", json!([url_hook("events.example.test", &s, "/events", json!({
+            "rules": [{"operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["events"]}]
+        }))]));
+
+        let live = || api.get_object(GROUP, PLURAL, "default", "web").unwrap();
+        let replicas = || api.get_object("apps", "deployments", "default", "web").unwrap()["spec"]["replicas"].clone();
+        let mut controller = Controller::default();
+        controller.reconcile(&api, "default", "web").await?;
+        assert_eq!(replicas(), 3);
+        assert_eq!(live()["status"]["desiredReplicas"], 3);
+        let mut hpa = live();
+        hpa["spec"]["minReplicas"] = json!(4);
+        api.update_object(GROUP, PLURAL, hpa)?;
+
+        controller.reconcile(&api, "default", "web").await?;
+        assert_eq!(replicas(), 4);
+        assert_eq!(live()["status"]["desiredReplicas"], 4);
+        assert!(api.store().list("", "events", Some("default")).0.iter().all(|event| event["reason"] != "SuccessfulRescale"));
+        reject.store(false, Ordering::Relaxed);
+        controller.reconcile(&api, "default", "web").await?;
+
+        let seen = s.seen.lock().unwrap();
+        let attempts: Vec<_> = seen.iter().map(|(_, body)| &body["request"]["object"])
+            .filter(|event| event["reason"] == "SuccessfulRescale")
+            .map(|event| &event["metadata"]["name"]).collect();
+        assert_eq!(attempts.len(), 5);
+        assert_eq!(attempts[0], attempts[1]);
+        assert_eq!(attempts[0], attempts[3]);
+        assert_eq!(attempts[2], attempts[4]);
+        assert_ne!(attempts[0], attempts[2]);
+        let events = api.store().list("", "events", Some("default")).0;
+        let rescale: Vec<_> = events.iter().filter(|event| event["reason"] == "SuccessfulRescale").collect();
+        assert_eq!(rescale.len(), 2);
+        assert!(rescale.iter().all(|event| event["involvedObject"]["uid"] == live()["metadata"]["uid"]));
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn scale_commit_conflicts_when_the_mapping_changes_during_admission() {
         let api = api();

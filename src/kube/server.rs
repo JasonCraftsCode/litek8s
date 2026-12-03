@@ -636,8 +636,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         };
         let ca = state.tls().map(|t| t.ca_pem().to_string()).context("HA needs TLS between servers, and TLS is disabled")?;
         let cluster = super::ha::Cluster::start(&opts, state.store_arc(), &ca, state.join_secret()).await?;
-        state.store.set_replicator(cluster.clone());
-        let _ = state.ha.set(cluster.clone());
+        state.attach_ha(cluster.clone());
         raft_listener.set_nonblocking(true)?;
         cluster.runtime().spawn(serve_raft_listener(state.clone(), raft_listener));
         // Serve before asking to join: the leader adds us through the API.
@@ -4786,6 +4785,11 @@ impl ApiState {
         self.store.clone()
     }
 
+    pub(super) fn attach_ha(&self, cluster: Arc<super::ha::Cluster>) {
+        self.store.set_replicator(cluster.clone());
+        let _ = self.ha.set(cluster);
+    }
+
     /// This server's part of an HA control plane, if it is one.
     pub fn ha(&self) -> Option<Arc<super::ha::Cluster>> {
         self.ha.get().cloned()
@@ -4985,15 +4989,33 @@ impl ApiState {
     /// Replace an object's spec and metadata (status is kept), guarded by
     /// the resourceVersion `obj` carries.
     pub(crate) fn update_object(&self, group: &str, plural: &str, obj: Value) -> Result<Value, ApiError> {
-        self.internal_update(group, plural, obj, None)
+        self.internal_update(group, plural, obj, None, super::store::CommitFence::default())
     }
 
     /// Replace an object's status, guarded by the resourceVersion `obj` carries.
     pub(crate) fn update_status(&self, group: &str, plural: &str, obj: Value) -> Result<Value, ApiError> {
-        self.internal_update(group, plural, obj, Some("status"))
+        self.internal_update(group, plural, obj, Some("status"), super::store::CommitFence::default())
     }
 
-    fn internal_update(&self, group: &str, plural: &str, obj: Value, sub: Option<&str>) -> Result<Value, ApiError> {
+    pub(crate) fn update_status_guarded(
+        &self,
+        group: &str,
+        plural: &str,
+        obj: Value,
+        guard: super::store::RevisionGuard,
+    ) -> Result<Value, ApiError> {
+        let fence = super::store::CommitFence { guard: Some(guard), ..Default::default() };
+        self.internal_update(group, plural, obj, Some("status"), fence)
+    }
+
+    fn internal_update(
+        &self,
+        group: &str,
+        plural: &str,
+        obj: Value,
+        sub: Option<&str>,
+        fence: super::store::CommitFence,
+    ) -> Result<Value, ApiError> {
         let rt = self.internal_rt(group, plural)?;
         let name = name_of(&obj);
         let ns = meta(&obj).get("namespace").and_then(Value::as_str).map(str::to_string);
@@ -5007,7 +5029,7 @@ impl ApiState {
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
         let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
-        self.commit_update(&rt, key, new, expected)
+        self.commit_update_guarded(&rt, key, new, expected, fence)
             .map_err(|e| ApiError::from_store(e, &rt, &name))
     }
 
