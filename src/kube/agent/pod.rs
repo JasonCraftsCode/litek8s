@@ -1468,14 +1468,14 @@ impl<R: PodRuntime> Worker<R> {
                     let p = if sub.is_empty() { path.clone() } else { format!("{}/{sub}", path.trim_end_matches('/')) };
                     MountSource::Bind(p)
                 }
-                Prepared::Csi { path, .. } => {
+                Prepared::Csi { path, read_only: source_read_only } => {
                     let bound;
                     let path = if sub.is_empty() {
                         path
                     } else {
                         let csi = self.agent.csi.as_ref().ok_or("CSI is disabled on this node")?;
                         bound = csi
-                            .prepare_subpath(&self.uid, path, vname, &c.name, index, Path::new(&sub))
+                            .prepare_subpath(&self.uid, (path, *source_read_only), vname, &c.name, index, Path::new(&sub))
                             .await
                             .map_err(|e| subpath_error(&e))?;
                         &bound
@@ -1957,7 +1957,8 @@ impl<R: PodRuntime> Worker<R> {
                 let _ = rt.remove_volume(&volume).await;
             }
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let check_mounts = super::pod_dir_overlaps_kubelet(&self.agent.config().root_dir);
+        let _ = super::remove_pod_dir(&self.dir, check_mounts);
     }
 }
 
