@@ -311,6 +311,12 @@ pub struct StoreStats {
     pub feed_receivers: usize,
 }
 
+pub(super) struct ApiListItem {
+    /// Only paginated API lists need to copy a namespace and name.
+    pub cursor: Option<(String, String)>,
+    pub json: Arc<[u8]>,
+}
+
 /// An object as stored: its resourceVersion and its compact JSON.
 #[derive(Clone)]
 struct Stored {
@@ -716,20 +722,23 @@ impl Store {
     /// Like [`Store::list`], without parsing: each object's key and its
     /// stored compact JSON, for callers that send the bytes on as they are.
     pub fn list_raw(&self, group: &str, resource: &str, namespace: Option<&str>) -> (Vec<(ObjectKey, Arc<[u8]>)>, u64) {
-        self.list_serialized(group, resource, namespace, |stored| &stored.json)
+        self.list_serialized(group, resource, namespace, |(key, stored)| (key.clone(), stored.json.clone()))
     }
 
-    pub(super) fn list_raw_for_api(&self, group: &str, resource: &str, namespace: Option<&str>) -> (Vec<(ObjectKey, Arc<[u8]>)>, u64) {
-        self.list_serialized(group, resource, namespace, Stored::api_json)
+    pub(super) fn list_raw_for_api(&self, group: &str, resource: &str, namespace: Option<&str>, with_cursors: bool) -> (Vec<ApiListItem>, u64) {
+        self.list_serialized(group, resource, namespace, |(key, stored)| ApiListItem {
+            cursor: with_cursors.then(|| (key.namespace.clone(), key.name.clone())),
+            json: stored.api_json().clone(),
+        })
     }
 
-    fn list_serialized(&self, group: &str, resource: &str, namespace: Option<&str>, json: impl Fn(&Stored) -> &Arc<[u8]>) -> (Vec<(ObjectKey, Arc<[u8]>)>, u64) {
+    fn list_serialized<T>(&self, group: &str, resource: &str, namespace: Option<&str>, project: impl FnMut((&ObjectKey, &Stored)) -> T) -> (Vec<T>, u64) {
         let inner = self.inner.lock().unwrap();
         let items = inner
             .objects
             .range(range_start(group, resource, namespace)..)
             .take_while(|(k, _)| k.group == group && k.resource == resource && namespace.is_none_or(|ns| k.namespace == ns))
-            .map(|(k, v)| (k.clone(), json(v).clone()))
+            .map(project)
             .collect();
         (items, inner.rv)
     }

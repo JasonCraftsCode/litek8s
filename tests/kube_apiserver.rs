@@ -1960,7 +1960,7 @@ async fn lists_select_and_paginate_stored_objects() -> Result<()> {
     let (_, by_name) = get(&addr, &format!("{base}?fieldSelector=metadata.name%3Dc4&labelSelector=group%3Dodd")).await?;
     assert_eq!(names(&by_name), Vec::<String>::new());
 
-    // Pages of 3 over the odd ones and then all: same items, one resourceVersion.
+    // Pages of 3: same items and a single resourceVersion.
     let mut seen = Vec::new();
     let mut path = format!("{base}?limit=3");
     let mut first_rv = None;
@@ -1979,6 +1979,17 @@ async fn lists_select_and_paginate_stored_objects() -> Result<()> {
         }
     }
     assert_eq!(seen, names(&all));
+
+    let selector = format!("{base}?labelSelector=group%3Deven");
+    let (code, first_page) = get(&addr, &format!("{selector}&limit=2")).await?;
+    assert_eq!(code, 200);
+    assert_eq!(names(&first_page), ["c0", "c2"]);
+    let cursor = first_page["metadata"]["continue"].as_str().unwrap()
+        .replace('+', "%2B").replace('/', "%2F").replace('=', "%3D");
+    let (code, rest) = get(&addr, &format!("{selector}&continue={cursor}")).await?;
+    assert_eq!(code, 200);
+    assert_eq!(names(&rest), ["c4", "c6"]);
+    assert_eq!(rest["metadata"]["resourceVersion"], first_page["metadata"]["resourceVersion"]);
 
     // Cluster-scoped.
     let (_, ns) = get(&addr, "/api/v1/namespaces?fieldSelector=metadata.name%3Ddefault").await?;

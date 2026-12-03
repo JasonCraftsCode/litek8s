@@ -49,7 +49,7 @@ use super::quantity_json::{self, JsonPatch};
 use super::registry::{Registry, ResourceType};
 use super::sa_token::BoundObjectRef;
 use super::selector::{FieldSelector, LabelSelector};
-use super::store::{Mutation, MutationKind, ObjectKey, Store, StoreError, WatchEvent, resource_version};
+use super::store::{ApiListItem, Mutation, MutationKind, ObjectKey, Store, StoreError, WatchEvent, resource_version};
 use super::table;
 use super::tls;
 
@@ -3916,7 +3916,7 @@ impl ApiState {
         let mut items = if rt.custom { self.served_as(rt, items).await? } else { items };
         items.retain(|o| labels.matches(o) && fields.matches_with_pod_defaults(o, is_pods(rt)));
         let mut list_rv = rv;
-        let (cont, remaining) = paginate(&mut items, item_order, req, continuation, &mut list_rv);
+        let (cont, remaining) = paginate(&mut items, item_order, list_limit(req), continuation, &mut list_rv);
         let items = if rt.custom { items } else { self.served_as(rt, items).await? };
         let items: Vec<Value> = items.into_iter().map(|object| project_claim(rt, object)).collect();
 
@@ -3949,20 +3949,25 @@ impl ApiState {
     /// a label selector alone only `metadata.labels`.
     async fn list_stored(&self, rt: &ResourceType, ns: Option<&str>, req: &Req, labels: &LabelSelector, fields: &FieldSelector, continuation: Option<ListContinuation>) -> Result<Response<Body>, ApiError> {
         let mut slice_started = tokio::time::Instant::now();
+        let limit = list_limit(req);
+        let with_cursors = limit.is_some() || continuation.is_some();
         let (mut items, rv) = match fields.exact_name() {
             Some(name) if ns.is_some() || !rt.namespaced => {
                 let key = key_for(rt, ns, name);
-                let found = self.store.get_raw_for_api(&key).map(|j| (key, j));
+                let found = self.store.get_raw_for_api(&key).map(|json| ApiListItem {
+                    cursor: with_cursors.then_some((key.namespace, key.name)),
+                    json,
+                });
                 (found.into_iter().collect(), self.store.current_rv())
             }
-            _ => self.store.list_raw_for_api(&rt.group, &rt.plural, if rt.namespaced { ns } else { None }),
+            _ => self.store.list_raw_for_api(&rt.group, &rt.plural, if rt.namespaced { ns } else { None }, with_cursors),
         };
         if !labels.is_empty() || !fields.is_empty() {
             let mut selected = Vec::new();
             let mut work = 0;
             for item in items {
-                work += item.1.len();
-                if stored_selected(&item.1, labels, fields) {
+                work += item.json.len();
+                if stored_selected(&item.json, labels, fields) {
                     selected.push(item);
                 }
                 if work >= LIST_WORK_CHUNK {
@@ -3973,7 +3978,10 @@ impl ApiState {
             items = selected;
         }
         let mut list_rv = rv;
-        let (cont, remaining) = paginate(&mut items, |(k, _)| (&k.namespace, &k.name), req, continuation, &mut list_rv);
+        let (cont, remaining) = paginate(&mut items, |item| {
+            let (namespace, name) = item.cursor.as_ref().expect("pagination requires list cursors");
+            (namespace.as_str(), name.as_str())
+        }, limit, continuation, &mut list_rv);
         let mut list_meta = json!({"resourceVersion": list_rv.to_string()});
         if let Some(c) = cont {
             list_meta["continue"] = json!(c);
@@ -3981,17 +3989,17 @@ impl ApiState {
         }
         // Keys in the order serde_json writes a json!() object (sorted), so
         // the bytes are the same as the general path's.
-        let mut out = Vec::with_capacity(items.iter().map(|(_, j)| j.len() + 1).sum::<usize>() + 256);
+        let mut out = Vec::with_capacity(items.iter().map(|item| item.json.len() + 1).sum::<usize>() + 256);
         out.extend_from_slice(br#"{"apiVersion":"#);
         serde_json::to_writer(&mut out, &rt.api_version()).unwrap_or_default();
         out.extend_from_slice(br#","items":["#);
         let mut work = 0;
-        for (i, (_, json)) in items.iter().enumerate() {
+        for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
-            out.extend_from_slice(json);
-            work += json.len();
+            out.extend_from_slice(&item.json);
+            work += item.json.len();
             if work >= LIST_WORK_CHUNK {
                 list_work_checkpoint(req.deadline, &mut slice_started).await?;
                 work = 0;
@@ -9036,7 +9044,7 @@ fn list_limit(req: &Req) -> Option<usize> {
 }
 
 /// Page items in store order and carry the first page's revision forward.
-fn paginate<T>(items: &mut Vec<T>, cursor: impl Fn(&T) -> (&str, &str), req: &Req, continuation: Option<ListContinuation>, list_rv: &mut u64) -> (Option<String>, Option<usize>) {
+fn paginate<T>(items: &mut Vec<T>, cursor: impl Fn(&T) -> (&str, &str), limit: Option<usize>, continuation: Option<ListContinuation>, list_rv: &mut u64) -> (Option<String>, Option<usize>) {
     let b64 = base64::engine::general_purpose::STANDARD;
     let issued = if let Some(continuation) = continuation {
         if let Some(rv) = continuation.rv {
@@ -9050,7 +9058,7 @@ fn paginate<T>(items: &mut Vec<T>, cursor: impl Fn(&T) -> (&str, &str), req: &Re
     };
     let mut cont = None;
     let mut remaining = None;
-    if let Some(limit) = list_limit(req) {
+    if let Some(limit) = limit {
         if items.len() > limit {
             remaining = Some(items.len() - limit);
             items.truncate(limit);
@@ -9686,8 +9694,8 @@ mod tests {
             assert_eq!(pod["spec"]["schedulerName"], expected);
             let raw = api.store.get_raw_for_api(&key).unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&raw)?, pod);
-            let (listed, _) = api.store.list_raw_for_api("", "pods", Some("default"));
-            assert!(Arc::ptr_eq(&raw, &listed.iter().find(|(item, _)| item == &key).unwrap().1));
+            let (listed, _) = api.store.list_raw_for_api("", "pods", Some("default"), false);
+            assert!(listed.iter().any(|item| item.cursor.is_none() && Arc::ptr_eq(&raw, &item.json)));
             let original = api.store.get_raw(&key).unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&original)?, stored);
             assert_eq!(Arc::ptr_eq(&raw, &original), name == "alternate");
