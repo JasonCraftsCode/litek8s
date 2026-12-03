@@ -154,11 +154,11 @@ fn sync_endpoints(api: &ApiState, svc: &Value, pods: &[&Value]) -> Result<(), Ap
         a
     };
     let publish_not_ready = svc["spec"]["publishNotReadyAddresses"] == true;
-    // The legacy Endpoints API publishes the primary family without terminating Pods.
+    // The legacy Endpoints API publishes the primary family.
     let subsets: Vec<Value> = groups.iter().filter_map(|(ps, members)| {
         let mut addresses = Vec::new();
         let mut not_ready = Vec::new();
-        for p in members.iter().filter(|p| !util::is_deleting(p)) {
+        for p in members.iter().filter(|p| publish_not_ready || !util::is_deleting(p)) {
             if let Some(ip) = pod_ips(p).find(|ip| Family::of(*ip) == primary) {
                 let bucket = if publish_not_ready || util::is_ready(p) { &mut addresses } else { &mut not_ready };
                 bucket.push(address(p, ip));
@@ -596,8 +596,14 @@ mod tests {
                 assert_eq!(slice["endpoints"][1]["conditions"], json!({"ready": publish, "serving": false, "terminating": false}));
             }
             let ep = endpoints(&api, "web").unwrap();
-            let address_list = if publish { "addresses" } else { "notReadyAddresses" };
-            assert_eq!(ips(&ep["subsets"][0][address_list]), ["10.42.0.3"]);
+            let subset = &ep["subsets"][0];
+            if publish {
+                assert_eq!(ips(&subset["addresses"]), ["10.42.0.2", "10.42.0.3"]);
+                assert!(subset.get("notReadyAddresses").is_none());
+            } else {
+                assert!(subset.get("addresses").is_none());
+                assert_eq!(ips(&subset["notReadyAddresses"]), ["10.42.0.3"]);
+            }
         }
     }
 

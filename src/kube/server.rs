@@ -438,8 +438,14 @@ impl ApiState {
         });
         let mismatch = "the Pod or Service network differs from the stored dual-stack profile; use a fresh cluster";
         let dual = self.network.service_cidr_v6.is_some();
-        if let Some(stored) = self.store.get(&profile_key) {
+        if let Some(mut stored) = self.store.get(&profile_key) {
             anyhow::ensure!(stored["profile"] == profile, "{mismatch}");
+            if !stored["metadata"]["uid"].as_str().is_some_and(|uid| !uid.is_empty()) {
+                let rv = resource_version(&stored).context("stored dual-stack profile has no resourceVersion")?;
+                stored["metadata"]["uid"] = json!(random_uid());
+                self.store.update(profile_key, stored, Some(rv))
+                    .map_err(|error| anyhow::anyhow!("failed to repair the dual-stack profile UID: {error:?}"))?;
+            }
         } else {
             // Adopt the previous release's bootstrap marker once.
             if let Some(legacy) = self.store.get(&key) {
@@ -455,7 +461,9 @@ impl ApiState {
                     "the dual-stack profile needs a fresh cluster or an existing network profile matching external CNI IPAM");
             }
             if dual {
-                self.store.create(profile_key, json!({"metadata": {"name": "service-network"}, "profile": profile}))
+                self.store.create(profile_key, json!({
+                    "metadata": {"name": "service-network", "uid": random_uid()}, "profile": profile,
+                }))
                     .map_err(|error| anyhow::anyhow!("failed to persist the dual-stack profile: {error:?}"))?;
             }
         }
@@ -7041,6 +7049,44 @@ mod tests {
         api.store.delete(&key, None).unwrap();
         api.bootstrap()?;
         assert_eq!(api.store.get(&key).unwrap()["spec"]["cidrs"], json!(api.network.service_cidrs()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dual_stack_profile_uid_survives_wal_migration() -> Result<()> {
+        use super::super::etcd::migration::Command;
+
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let restored = temp.path().join("restored");
+        let archive = temp.path().join("cluster.json");
+        let key = ObjectKey::new(super::super::registry::INTERNAL_GROUP, "cluster-network", "", "service-network");
+        let open = |dir: &Path| -> Result<ApiState> {
+            let store = Arc::new(Store::open(Some(dir))?);
+            let mut api = ApiState::open_with(store, Some(dir), "127.0.0.1:0".into(), false)?;
+            api.network.cluster_cidr_v6 = Some("fd42:42:42::/56".into());
+            api.network.service_cidr_v6 = Some("fd43:43:43::/112".into());
+            api.bootstrap()?;
+            Ok(api)
+        };
+
+        let api = open(&source)?;
+        let mut legacy = api.store.get(&key).unwrap();
+        assert!(!legacy["metadata"]["uid"].as_str().unwrap().is_empty());
+        legacy["metadata"].as_object_mut().unwrap().remove("uid");
+        api.store.update(key.clone(), legacy, None).unwrap();
+        drop(api);
+
+        let api = open(&source)?;
+        let profile = api.store.get(&key).unwrap();
+        assert!(!profile["metadata"]["uid"].as_str().unwrap().is_empty());
+        drop(api);
+        Command::ExportLocal { wal: Some(source.join("objects.wal")), raft_snapshot: None, output: archive.clone() }.run().await?;
+        Command::ImportWal { input: archive, data_dir: restored.clone() }.run().await?;
+        let api = open(&restored)?;
+        let imported = api.store.get(&key).unwrap();
+        assert_eq!(profile["metadata"]["uid"], imported["metadata"]["uid"]);
+        assert_eq!(profile["profile"], imported["profile"]);
         Ok(())
     }
 
