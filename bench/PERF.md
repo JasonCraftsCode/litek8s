@@ -5,8 +5,8 @@ measure **speed** on the local machine, no VM and no Docker:
 
 | bench | what | run |
 |---|---|---|
-| `benches/micro.rs` | criterion micro-benchmarks: store create/get/update/list, WAL write and replay, watch fan-out, merge/strategic patch, JSON | `cargo bench --bench micro` |
-| `benches/api_load.rs` | in-process `apiserver` (WAL on disk, controllers on) under concurrent HTTP/1.1 keep-alive clients: ops/s and p50/p90/p99/p99.9 per scenario | `cargo bench --bench api_load` |
+| `benches/micro.rs` | criterion micro-benchmarks: store create/get/update/list, WAL write and replay, watch fan-out, merge/strategic patch, JSON | `dev/cargo bench --bench micro` |
+| `benches/api_load.rs` | in-process `apiserver` (WAL on disk, controllers on) under concurrent HTTP/1.1 keep-alive clients: ops/s and p50/p90/p99/p99.9 per scenario | `dev/cargo bench --bench api_load` |
 
 ## api_load
 
@@ -18,9 +18,9 @@ ConfigMaps, a new Deployment → its ReplicaSet exists; after `create`, on the s
 how long controllers stop reacting under a burst of writes; judged by its median wait).
 
 ```bash
-cargo bench --bench api_load                      # compare with bench/perf-baseline.json, exit 1 on regression
-cargo bench --bench api_load -- list watch        # only matching scenarios
-cargo bench --bench api_load -- --save-baseline   # accept the current numbers
+dev/cargo bench --bench api_load                      # compare with bench/perf-baseline.json, exit 1 on regression
+dev/cargo bench --bench api_load -- list watch        # only matching scenarios
+dev/cargo bench --bench api_load -- --save-baseline   # accept the current numbers
 ```
 
 Env: `PERF_SECS=3 PERF_RUNS=3 PERF_CONC=32 PERF_OBJECTS=1000 PERF_REPLICAS=100 PERF_TOLERANCE=0.15
@@ -80,13 +80,13 @@ the report, run `python3 bench/perf-report.py <results-directory> <pair-count>`.
 ## micro
 
 Criterion prints the change against the previous run. Named baselines:
-`cargo bench --bench micro -- --save-baseline main`, then `-- --baseline main` on a branch.
+`dev/cargo bench --bench micro -- --save-baseline main`, then `-- --baseline main` on a branch.
 Quick pass: `-- --warm-up-time 1 --measurement-time 3`.
 
 ## Workflow
 
 1. `--save-baseline` on main.
-2. Change code; rerun the scenario you target (`cargo bench --bench api_load -- list`).
+2. Change code; rerun the scenario you target (`dev/cargo bench --bench api_load -- list`).
 3. Profile hot spots: `cargo flamegraph --bench api_load -- list_all` or `samply record`.
 
 ## Kubernetes PGO

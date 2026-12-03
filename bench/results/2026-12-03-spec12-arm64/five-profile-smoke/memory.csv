@@ -1,0 +1,11 @@
+role,stage,pss_kib,file_pss_kib,anonymous_pss_kib
+shim,stock,14540,1976,12564
+shim,optimize,14260,1296,12964
+worker,stock,26052,23716,2336
+worker,optimize,17232,14820,2412
+follower,stock,37236,31972,5264
+follower,optimize,24184,18980,5204
+single,stock,38884,29508,9376
+single,optimize,26752,17348,9404
+leader,stock,44688,32484,12204
+leader,optimize,33444,21028,12416

@@ -12,10 +12,10 @@ sección 5 de la licencia.
 ## Usar litek8s vs. desarrollarlo
 
 Mantén las dos cosas separadas en tu máquina. **Usa** litek8s desde un release
-(`brew install jairoFernandez/tap/litek8s`, install.sh o `cargo install
-litek8s`): sus clusters, `~/.litek8s/docker.sock` y los contextos
+(`brew install jairoFernandez/tap/litek8s` o install.sh): sus clusters,
+`~/.litek8s/docker.sock` y los contextos
 `litek8s-<cluster>` son los tuyos. **Desarróllalo** con `dev/lk`, que ejecuta el
-`target/release/litek8s` de este checkout (lo recompila cuando hay un archivo
+binario de este checkout (lo recompila cuando hay un archivo
 fuente más nuevo) con `LITEK8S_HOME=~/.litek8s-dev`: su propia VM de desarrollo,
 clusters, socket de Docker, configuración, kubeconfig y contextos
 `lkdev-<cluster>`. Un build hecho desde un checkout lo indica:
@@ -33,12 +33,22 @@ Los detalles, el primer guest en un Mac nuevo y el `dev/stable.sh` fijado, en
 
 ## Compilar
 
-Rust stable (≥ 1.90; el crate usa la edición 2024):
+Usa Rust estable (≥ 1.90) y `dev/cargo` desde el repositorio. En Linux, el
+script selecciona el target estático con musl para x86_64 o ARM64. En un
+host GNU/Linux, instala `musl-gcc` (`sudo apt-get install musl-tools` en
+Debian o Ubuntu) y ejecuta `rustup target add "$(dev/cargo --print-target)"`.
+En Alpine, instala `musl-dev gcc g++ make perl`.
 
 ```bash
-cargo build                          # debug
-cargo build --release                # what the releases ship
+dev/cargo build                      # depuración
+dev/cargo build --release            # perfil de release
 ```
+
+Los builds de release, benchmarks y del guest de Linux usan
+`pgo/<target de Rust>.profdata` si el archivo está en el repositorio. Genera
+el perfil con la misma revisión, target y toolchain de Rust que el release.
+La [guía de PGO](../../bench/PGO.md) describe cómo medir el consumo de
+recursos entre revisiones.
 
 En macOS, `litek8s dev up` también necesita el guest de la VM de desarrollo (un
 build estático de litek8s para Linux más un kernel y un userland de Alpine):
@@ -53,10 +63,10 @@ API de Docker ([docs/develop-without-docker.md](../develop-without-docker.md)).
 ## Pruebas
 
 ```bash
-cargo test                           # unit and API tests, no Docker needed
-cargo nextest run                    # the same, in parallel processes, as CI runs them
-cargo test discovery_and_default_objects        # one test
-cargo clippy --all-targets -- -D warnings
+dev/cargo test                       # pruebas unitarias y de API
+dev/cargo nextest run                # pruebas en paralelo, como en CI
+dev/cargo test discovery_and_default_objects    # una prueba
+dev/cargo clippy --all-targets -- -D warnings
 cargo fmt
 ```
 
@@ -75,7 +85,7 @@ L0 a L4. Un cambio en el API server, los controladores o el agente de nodo debe
 mantenerlo al 100 %:
 
 ```bash
-cargo run --release -- apiserver --kubeconfig /tmp/litek8s.kubeconfig &
+dev/cargo run --release -- apiserver --kubeconfig /tmp/litek8s.kubeconfig &
 KUBECONFIG=/tmp/litek8s.kubeconfig compat/run.sh --tiers L0,L1   # quick, API only
 KUBECONFIG=/tmp/litek8s.kubeconfig compat/run.sh                 # everything (needs helm, ~15 min)
 compat/baseline-k3d.sh                                           # the same cases on k3s
@@ -88,7 +98,7 @@ k3s (k3d) antes de que cuente. La suite oficial de conformidad corre con
 ## Pull requests
 
 - Limita cada PR a un solo cambio, con pruebas donde el código las tenga.
-- `cargo fmt`, `cargo clippy --all-targets -- -D warnings` y `cargo test`
+- `cargo fmt`, `dev/cargo clippy --all-targets -- -D warnings` y `dev/cargo test`
   pasan; CI los corre en Linux y macOS, además de los niveles L0/L1 del corpus
   y los ejemplos de GitHub Actions en Linux
   ([docs/ci.md](../ci.md#ci-del-propio-litek8s)).

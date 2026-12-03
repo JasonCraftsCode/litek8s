@@ -16,7 +16,7 @@ Use a disposable cluster with three Ready, uncordoned Linux nodes with unique ho
 | Reference networking, PVCs, and metrics | Calico VXLAN `v3.30.7`, Local Path Provisioner `v0.0.32`, and Metrics Server `v0.8.1` |
 | Linux build | Cargo and Rust `1.90.0`, release profile, PGO disabled |
 
-Download the clients for their host architecture and verify their published checksums. Put kubectl and Helm first on `PATH`. Build the Linux litek8s binary with `LITEK8S_RELEASE=1 cargo build --locked --release`. The reference harness provisions the cluster with upstream Kubernetes binaries. [Kubernetes client releases](https://dl.k8s.io/) · [Helm release](https://github.com/helm/helm/releases/tag/v3.18.6) · [Creating a cluster with kubeadm](https://v1-33.docs.kubernetes.io/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/)
+Download the clients for their host architecture and verify their published checksums. Put kubectl and Helm first on `PATH`. Build the Linux litek8s binary with `LITEK8S_RELEASE=1 dev/cargo build --locked --release`. The reference harness provisions the cluster with upstream Kubernetes binaries. [Kubernetes client releases](https://dl.k8s.io/) · [Helm release](https://github.com/helm/helm/releases/tag/v3.18.6) · [Creating a cluster with kubeadm](https://v1-33.docs.kubernetes.io/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/)
 
 ```sh
 # Run from the workflow fixture checkout. Use a fresh scratch directory.

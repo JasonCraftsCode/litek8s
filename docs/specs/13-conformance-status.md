@@ -15,7 +15,7 @@ The fixed comparison revision is the final accepted Spec 12 `main` at `5e3332fc4
 | Image-backed volumes | Both ARM64 runs passed the upstream `Always` pull policy case. The privileged bind and overlay mount lifecycle passed. | Repeat on amd64 after ARM64 qualification. |
 | Additional stable API resources | Both ARM64 runs passed all five stable DRA CRUD cases, plus `VolumeAttributesClass` and `StorageVersionMigration`. The separate pinned driver workflow passed with `--enable-dra`. | Repeat on amd64 after ARM64 qualification. |
 | Live upgrade | The standard ARM64 candidate `1e80735` preserved the workload process, CRD, PVC and checksum through upgrade, restarts, and Pod replacement. Its Raft check also preserved an acknowledged write and resumed the watch after failover. | Repeat with the selected release configuration if it changes. |
-| Small Linux hosts | ARM64 discovery and the initial candidate smoke test passed both 512 MiB shapes. | The shared workload benchmarks record resource usage. The historical amd64/KVM comparison awaits native hardware. |
+| Bundled Linux footprint | ARM64 discovery and the initial candidate smoke test passed both 512 MiB shapes. | The shared workload benchmarks record resource usage. The historical amd64/KVM comparison awaits native hardware. |
 | Final PGO and release qualification | The standard ARM64 build `1e80735` reports `v1.37.3+litek8s` and passed the full suite twice. The benchmark branch now uses the five-role fixture from `main`. | The 30 matched real-Pod PGO trials completed. Finish the PGO conformance runs and paired API benchmark, then run amd64 checks and both requested reviews. |
 
 ## ARM64 standard candidate

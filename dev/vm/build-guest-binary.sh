@@ -13,22 +13,27 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TARGET_DIR="target/guest-musl-arm64"
-SETUP='apk add -q musl-dev gcc g++ make perl >/dev/null'
 args=(--rm --platform linux/arm64 -e CARGO_PROFILE_RELEASE_STRIP=symbols -v "${ROOT}:/work" -w /work)
 [[ -n "${CARGO_BUILD_JOBS:-}" ]] && args+=(-e "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}")
 [[ -n "${LITEK8S_RELEASE:-}" ]] && args+=(-e "LITEK8S_RELEASE=${LITEK8S_RELEASE}")
 # The container has the sources but not the repository (build.rs: DEV <commit>).
 COMMIT="${LITEK8S_GIT_COMMIT:-$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || true)}"
 [[ -n "$COMMIT" ]] && args+=(-e "LITEK8S_GIT_COMMIT=${COMMIT}")
+OUT="/work/$TARGET_DIR/release"
+mkdir -p "$ROOT/$TARGET_DIR/release"
 if [[ -n "${LITEK8S_BUILD_VOLUME:-}" ]]; then
-  mkdir -p "${ROOT}/${TARGET_DIR}/release"
-  docker run "${args[@]}" -v "${LITEK8S_BUILD_VOLUME}:/cache" \
-    -e CARGO_TARGET_DIR=/cache/target -e CARGO_HOME=/cache/cargo-home \
-    rust:1.90-alpine sh -c "${SETUP} && cargo build --release && cp /cache/target/release/litek8s /work/${TARGET_DIR}/release/litek8s.tmp && chown $(id -u):$(id -g) /work/${TARGET_DIR}/release/litek8s.tmp" >&2
-  mv "${ROOT}/${TARGET_DIR}/release/litek8s.tmp" "${ROOT}/${TARGET_DIR}/release/litek8s"
+  args+=(-v "${LITEK8S_BUILD_VOLUME}:/cache" -e CARGO_TARGET_DIR=/cache/target -e CARGO_HOME=/cache/cargo-home)
 else
-  docker run "${args[@]}" \
-    -e "CARGO_TARGET_DIR=/work/${TARGET_DIR}" -e CARGO_HOME=/work/target/guest-cargo-home \
-    rust:1.90-alpine sh -c "${SETUP} && cargo build --release && chown -R $(id -u):$(id -g) /work/${TARGET_DIR} /work/target/guest-cargo-home" >&2
+  args+=(-e "CARGO_TARGET_DIR=/work/$TARGET_DIR" -e CARGO_HOME=/work/target/guest-cargo-home)
 fi
+docker run "${args[@]}" rust:1.90-alpine sh -ec '
+  if [ "$CARGO_TARGET_DIR" != /cache/target ]; then
+    trap '\''chown -R "$1" "$2/.." "$CARGO_HOME"'\'' EXIT
+  fi
+  apk add -q bash musl-dev gcc g++ make perl >/dev/null
+  dev/cargo build --release
+  cp "$CARGO_TARGET_DIR/$(dev/cargo --print-target)/release/litek8s" "$2/litek8s.tmp"
+  chown "$1" "$2/litek8s.tmp"
+' sh "$(id -u):$(id -g)" "$OUT" >&2
+mv "$ROOT/$TARGET_DIR/release/litek8s.tmp" "$ROOT/$TARGET_DIR/release/litek8s"
 echo "${ROOT}/${TARGET_DIR}/release/litek8s"

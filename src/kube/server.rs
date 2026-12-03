@@ -87,8 +87,8 @@ pub struct ApiServerConfig {
     pub node_name: Option<String>,
     /// Where the local node agent keeps pod files.
     pub node_dir: Option<PathBuf>,
-    /// UDP address for cluster DNS (pods use port 53); `None` disables it.
-    pub cluster_dns: Option<SocketAddr>,
+    /// UDP and TCP listeners for cluster DNS (pods use port 53).
+    pub cluster_dns: super::dns::Listen,
     /// Also serve the API on this port of the listen address, so pods reach
     /// it at `https://kubernetes.default.svc` (port 443) as in Kubernetes.
     pub in_cluster_port: Option<u16>,
@@ -979,33 +979,24 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         None => None,
     };
 
-    if let Some(dns_addr) = config.cluster_dns {
-        // The wildcard address may be taken (systemd-resolved holds
-        // 127.0.0.53:53); the gateway address is all pods need.
-        let mut socket = super::dns::bind(dns_addr).await;
-        if socket.is_none() {
-            if let Some(ip) = gateway {
-                socket = super::dns::bind(SocketAddr::new(ip, dns_addr.port())).await;
-            }
+    let dns_fallback = || {
+        if config.run_node {
+            return gateway;
         }
-        if let Some(socket) = socket {
-            if let Ok(addr) = socket.local_addr() {
+        dedicated_dns_ip(config.node_ip, primary_listener.ipv4)
+    };
+    match super::dns::bind(config.cluster_dns, config.run_node, dns_fallback).await {
+        Ok(Some((udp, tcp))) => {
+            if let Ok(addr) = udp.local_addr() {
                 let _ = state.cluster_dns.set(addr.ip());
-                // macOS's mDNSResponder holds tcp *:53; a loopback bind is
-                // more specific (a VM-backed Docker forwards pods there).
-                let mut tcp = TcpListener::bind(addr).await;
-                if tcp.is_err() && addr.ip().is_unspecified() {
-                    tcp = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], addr.port()))).await;
-                }
-                match tcp {
-                    Ok(tcp) => {
-                        tokio::spawn(super::dns::serve_tcp(state.clone(), tcp));
-                    }
-                    Err(e) => eprintln!("apiserver: cluster DNS over TCP disabled: cannot listen on tcp {addr}: {e}"),
-                }
             }
-            tokio::spawn(super::dns::serve(state.clone(), socket));
+            if let Some(tcp) = tcp {
+                tokio::spawn(super::dns::serve_tcp(state.clone(), tcp));
+            }
+            tokio::spawn(super::dns::serve(state.clone(), udp));
         }
+        Ok(None) => {}
+        Err(error) => eprintln!("apiserver: cluster DNS disabled: {error:#}"),
     }
 
     // Use the actual listener, including a gateway socket only when it
@@ -1114,6 +1105,27 @@ impl ApiListener {
         };
         Ok(Self { addr, ipv4 })
     }
+}
+
+fn dedicated_dns_ip(
+    configured_node_ip: Option<IpAddr>,
+    api_listener: Option<SocketAddrV4>,
+) -> Option<IpAddr> {
+    // A configured node address or a concrete API listener can pinpoint
+    // the worker LAN on hosts with a separate default route. The API's
+    // advertised address can belong to a load balancer.
+    let configured = match configured_node_ip {
+        Some(IpAddr::V4(ip)) => Some(ip),
+        _ => None,
+    };
+    let local = super::agent::local_ipv4_addresses();
+    let is_local = |ip: &Ipv4Addr| !ip.is_unspecified() && local.contains(ip);
+    [configured, api_listener.map(|addr| *addr.ip())]
+        .into_iter()
+        .flatten()
+        .find(is_local)
+        .or_else(|| super::agent::local_ip().parse().ok().filter(is_local))
+        .map(IpAddr::V4)
 }
 
 /// The Kubernetes Service has one IPv4 ClusterIP. Use only listeners

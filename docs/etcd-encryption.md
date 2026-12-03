@@ -153,8 +153,8 @@ the [fixture](../bench/etcd-encryption-e2e.sh) from the candidate revision
 for all runs. Prepare release binaries with the same toolchain, build
 flags, architecture and PGO setting. Use qualification-owned Cargo target
 directories and fresh fixture state for each invocation. Build each litek8s
-revision with `cargo build --release --locked --bin litek8s` and record its
-binary size and SHA.
+revision with the candidate checkout's `dev/cargo build --release --locked --bin litek8s`
+and record its binary size and SHA.
 
 | Binary | Revision | Fixture mode |
 | --- | --- | --- |

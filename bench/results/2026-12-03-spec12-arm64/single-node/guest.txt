@@ -1,0 +1,3 @@
+Linux aarch64
+crun version 1.14.1
+PRETTY_NAME="Ubuntu 24.04.5 LTS"

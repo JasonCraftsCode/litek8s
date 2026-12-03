@@ -22,7 +22,7 @@ En una misma Mac pueden convivir hasta tres litek8s sin compartir nada:
 | | qué | binario | `LITEK8S_HOME` | contextos |
 |---|---|---|---|---|
 | **usarlo** | el release | `brew install jairoFernandez/tap/litek8s` (o install.sh) | sin definir: `~/.litek8s`, el directorio de datos, `~/.kube/config` | `litek8s-<cluster>` |
-| **desarrollarlo** | este checkout | `dev/lk` (compila `target/release/litek8s` cuando está desactualizado) | `~/.litek8s-dev` | `lkdev-<cluster>` |
+| **desarrollarlo** | este checkout | `dev/lk` (recompila cuando está desactualizado) | `~/.litek8s-dev` | `lkdev-<cluster>` |
 | **probar con él** | una revisión fijada | `dev/stable.sh` (= `dev/lk stable`) | `~/.litek8s/stable` | `lkstable-<cluster>` |
 
 `LITEK8S_HOME=<dir>` mueve bajo `<dir>` todas las rutas por usuario: los
@@ -40,7 +40,7 @@ release (`LITEK8S_RELEASE=1`, definido por el workflow de release) imprimen la
 versión sin más.
 
 ```bash
-dev/lk --version                    # builds target/release/litek8s first if a source is newer
+dev/lk --version                    # recompila si cambió el código fuente
 dev/lk build-vm                     # the VM's guest from this checkout, into ~/.litek8s-dev/data/vm
 dev/lk dev up --cpus 4 --memory 4096
 dev/lk ui
@@ -136,7 +136,7 @@ mismo comando.
 ```bash
 eval "$(dev/stable.sh env)"
 CARGO_BUILD_JOBS=4 dev/vm/build-guest-binary.sh          # static musl arm64, the VM's /init
-CARGO_BUILD_JOBS=4 bench/build-linux.sh arm64            # glibc, what `node add --install` runs
+CARGO_BUILD_JOBS=4 bench/build-linux.sh arm64            # musl estático arm64 para los benchmarks
 ```
 
 Ambos montan el checkout con bind mount (por virtiofs dentro de la VM). Con
@@ -152,7 +152,7 @@ condiciones que arriba, `CARGO_BUILD_JOBS=4`:
 |---|---|---|---|
 | `dev/vm/build-guest-binary.sh` (musl), en frío | 293 s | 254 s | 300 s |
 | lo mismo, incremental | 193 s | 199 s | 238 s |
-| `bench/build-linux.sh arm64` (glibc), en frío | 130 s | 124 s | 215 s |
+| `bench/build-linux.sh arm64` (compilación anterior con glibc), en frío | 130 s | 124 s | 215 s |
 
 virtiofs no es el cuello de botella: el volumen ahorra un 13 % en un build musl
 en frío y nada en uno incremental, así que los scripts mantienen el bind mount
