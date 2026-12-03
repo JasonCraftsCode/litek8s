@@ -119,6 +119,10 @@ struct Inner {
     hostports: tokio::sync::Mutex<()>,
     /// The default AppArmor profile is loaded on this node.
     apparmor: bool,
+    /// Test hook: the next this many CNI DEL calls fail after the sandbox
+    /// has been marked stopped, the same way a plugin error does.
+    #[cfg(test)]
+    cni_delete_failures: Mutex<usize>,
 }
 
 #[derive(Clone)]
@@ -250,6 +254,8 @@ impl CrunPods {
                 hostports: tokio::sync::Mutex::new(()),
                 apparmor,
                 root,
+                #[cfg(test)]
+                cni_delete_failures: Mutex::new(0),
             }),
         };
         if let Some(ipam) = &pods.inner.ipam {
@@ -443,7 +449,10 @@ impl CrunPods {
     }
 
     /// Release what a sandbox holds on the node (namespaces, address,
-    /// shared memory); its directory stays until it is removed.
+    /// shared memory); its directory stays until it is removed. Processes
+    /// are marked stopped before CNI DEL. A failed DEL or IPAM release
+    /// leaves that work pending: the stopped flag stays set, so a retry
+    /// does not start the pause process or any container.
     async fn stop_sandbox(&self, meta: &mut SandboxMeta) -> Result<()> {
         if let Some(pid) = meta.pause_pid.take().filter(|p| pid_alive(*p, "crun-pause")) {
             // Ends the shared PID namespace (and anything left in it).
@@ -453,6 +462,8 @@ impl CrunPods {
         if let Some(attachment) = &meta.cni {
             meta.stopped = true;
             write_json(&self.sandbox_dir(&meta.id).join("meta.json"), meta)?;
+            #[cfg(test)]
+            self.fail_injected_cni_delete()?;
             attachment.delete().await?;
             meta.cni = None;
         }
@@ -462,13 +473,23 @@ impl CrunPods {
         sys::remove_ns_file(Path::new(&meta.ipc));
         sys::unmount(&self.sandbox_dir(&meta.id).join("shm"));
         if let Some(ipam) = &self.inner.ipam {
-            ipam.lock().unwrap().release(&meta.id);
+            ipam.lock().unwrap().release(&meta.id)?;
         }
         let had_ports = !meta.host_ports.is_empty() && !meta.stopped;
         meta.stopped = true;
-        let _ = write_json(&self.sandbox_dir(&meta.id).join("meta.json"), meta);
+        write_json(&self.sandbox_dir(&meta.id).join("meta.json"), meta)?;
         if had_ports && self.inner.cni.is_none() {
             let _ = self.sync_hostports().await;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn fail_injected_cni_delete(&self) -> Result<()> {
+        let mut left = self.inner.cni_delete_failures.lock().unwrap();
+        if *left > 0 {
+            *left -= 1;
+            bail!("CNI DEL failed");
         }
         Ok(())
     }
@@ -1043,9 +1064,9 @@ impl PodRuntime for CrunPods {
 
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
         if let Some(mut meta) = self.sandbox_meta(id) {
-            if !meta.stopped {
-                self.stop_sandbox(&mut meta).await?;
-            }
+            // A stopped pause process does not complete CNI DEL. The
+            // persisted attachment remains available for another attempt.
+            self.stop_sandbox(&mut meta).await?;
             return Ok(());
         }
         if self.shim_pid(id).is_none() {
@@ -1325,5 +1346,96 @@ impl PodRuntime for CrunPods {
             .map_err(std::io::Error::other)??;
         stream.set_nonblocking(true)?;
         Ok(Some(tokio::net::TcpStream::from_std(stream)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(root: &std::path::Path) -> CrunPods {
+        std::fs::create_dir_all(root.join("sandboxes")).unwrap();
+        let subnet = net::Subnet::parse("10.42.0.0/24").unwrap();
+        let (exits_tx, exits_rx) = mpsc::unbounded_channel();
+        CrunPods {
+            inner: Arc::new(Inner {
+                root: root.to_path_buf(),
+                crun: PathBuf::from("crun"),
+                state_root: root.join("state"),
+                images: Arc::new(image::ImageStore::open(&root.join("images")).unwrap()),
+                ipam: Some(Mutex::new(
+                    net::Ipam::open(&root.join("ipam"), subnet).unwrap(),
+                )),
+                cni: None,
+                subnet,
+                mtu: 1500,
+                exits_tx,
+                exits_rx: Mutex::new(Some(exits_rx)),
+                execs: Mutex::new(HashMap::new()),
+                hostports: tokio::sync::Mutex::new(()),
+                apparmor: false,
+                cni_delete_failures: Mutex::new(0),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_sandbox_retries_failed_cni_and_ipam_release() {
+        let root = tempfile::tempdir().unwrap();
+        let pods = open(root.path());
+        let id = "sb-1";
+        std::fs::create_dir_all(pods.sandbox_dir(id)).unwrap();
+        let ip = pods
+            .inner
+            .ipam
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .allocate(id)
+            .unwrap();
+        assert!(root.path().join("ipam").join(ip.to_string()).exists());
+        let meta = SandboxMeta {
+            id: id.into(),
+            name: "job".into(),
+            stopped: true,
+            pause_pid: None,
+            cni: Some(super::cni::test_attachment(id)),
+            ip: Some(ip.to_string()),
+            ..SandboxMeta::default()
+        };
+        write_json(&pods.sandbox_dir(id).join("meta.json"), &meta).unwrap();
+        *pods.inner.cni_delete_failures.lock().unwrap() = 1;
+
+        let error = pods.stop(id, Duration::from_secs(1)).await.unwrap_err();
+        assert!(error.to_string().contains("CNI DEL failed"), "{error:#}");
+        let stored: SandboxMeta = read_json(&pods.sandbox_dir(id).join("meta.json")).unwrap();
+        assert!(
+            stored.stopped,
+            "the sandbox stays stopped while cleanup is pending"
+        );
+        assert!(stored.cni.is_some(), "a failed CNI DEL stays attached");
+        assert!(
+            stored.pause_pid.is_none(),
+            "retrying cleanup must not start the pause process"
+        );
+        assert!(
+            root.path().join("ipam").join(ip.to_string()).exists(),
+            "IPAM stays reserved when DEL fails"
+        );
+
+        pods.stop(id, Duration::from_secs(1)).await.unwrap();
+        let stored: SandboxMeta = read_json(&pods.sandbox_dir(id).join("meta.json")).unwrap();
+        assert!(stored.stopped);
+        assert!(stored.cni.is_none());
+        assert!(stored.pause_pid.is_none());
+        assert!(!root.path().join("ipam").join(ip.to_string()).exists());
+        assert!(!root.path().join("containers").exists());
+
+        pods.stop(id, Duration::from_secs(1)).await.unwrap();
+        let stored: SandboxMeta = read_json(&pods.sandbox_dir(id).join("meta.json")).unwrap();
+        assert!(stored.pause_pid.is_none());
+        assert!(stored.cni.is_none());
+        assert_eq!(*pods.inner.cni_delete_failures.lock().unwrap(), 0);
     }
 }

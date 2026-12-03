@@ -321,6 +321,11 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn run_container(&self, sandbox: &str, spec: &ContainerSpec) -> impl Future<Output = Result<String>> + Send;
     fn inspect(&self, id: &str) -> impl Future<Output = Result<Option<ContainerInfo>>> + Send;
     fn stop(&self, id: &str, grace: Duration) -> impl Future<Output = Result<()>> + Send;
+    /// Release a terminal Pod sandbox after its workload containers stop.
+    /// Runtimes with cascading sandbox removal must retain the sandbox for logs.
+    fn release_terminal_sandbox(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
+        self.stop(id, Duration::from_secs(1))
+    }
     fn remove(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
     /// Containers carrying the pod label (sandboxes and pod containers).
     fn list(&self) -> impl Future<Output = Result<Vec<RuntimeContainer>>> + Send;
@@ -1006,6 +1011,14 @@ impl PodRuntime for DockerPods {
         Ok(())
     }
 
+    async fn release_terminal_sandbox(&self, id: &str) -> Result<()> {
+        // Docker preserves the network endpoint of a stopped container.
+        // Its workload containers are independent and keep their logs.
+        self.remove(id).await?;
+        anyhow::ensure!(self.inspect(id).await?.is_none(), "Docker sandbox {id} still holds networking");
+        Ok(())
+    }
+
     async fn remove(&self, id: &str) -> Result<()> {
         let image_volumes: Vec<String> = match self.docker.inspect_container(id, None).await {
             Ok(c) => c
@@ -1336,6 +1349,9 @@ impl PodRuntime for NodeRuntime {
     }
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
         each!(self, rt => rt.stop(id, grace).await)
+    }
+    async fn release_terminal_sandbox(&self, id: &str) -> Result<()> {
+        each!(self, rt => rt.release_terminal_sandbox(id).await)
     }
     async fn remove(&self, id: &str) -> Result<()> {
         each!(self, rt => rt.remove(id).await)

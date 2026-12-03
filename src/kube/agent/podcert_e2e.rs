@@ -23,6 +23,8 @@ pub(super) struct FakeRuntime {
     pub(super) image_pulls: Mutex<Vec<bool>>,
     pub(super) listed: Mutex<Vec<RuntimeContainer>>,
     pub(super) stopped: Mutex<Vec<String>>,
+    pub(super) cascade_sandbox_remove: std::sync::atomic::AtomicBool,
+    pub(super) stop_calls: Mutex<Vec<String>>,
     pub(super) removed: Mutex<Vec<String>>,
     pub(super) volumes: Mutex<Vec<String>>,
     pub(super) ensured: Mutex<Vec<String>>,
@@ -82,6 +84,7 @@ impl PodRuntime for FakeRuntime {
         Ok(known.then(|| ContainerInfo { running: true, started_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() }))
     }
     async fn stop(&self, id: &str, _: Duration) -> Result<()> {
+        self.stop_calls.lock().unwrap().push(id.to_string());
         let fail = {
             let mut left = self.stop_errors.lock().unwrap();
             if *left > 0 {
@@ -103,9 +106,40 @@ impl PodRuntime for FakeRuntime {
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
-        self.removed.lock().unwrap().push(id.to_string());
-        self.containers.lock().unwrap().remove(id);
-        self.listed.lock().unwrap().retain(|container| container.id != id);
+        // CRI RemovePodSandbox removes the sandbox and every container that
+        // was retained in it. RemoveContainer removes only that container.
+        let mut gone = vec![id.to_string()];
+        if self.cascade_sandbox_remove.load(std::sync::atomic::Ordering::Relaxed) {
+            let listed = self.listed.lock().unwrap();
+            if let Some(uid) = listed
+                .iter()
+                .find(|container| {
+                    container.id == id
+                        && container.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox")
+                })
+                .and_then(|container| container.labels.get(LABEL_POD_UID).cloned())
+            {
+                gone.extend(
+                    listed
+                        .iter()
+                        .filter(|container| {
+                            container.id != id && container.labels.get(LABEL_POD_UID) == Some(&uid)
+                        })
+                        .map(|container| container.id.clone()),
+                );
+            }
+        }
+        self.removed.lock().unwrap().extend(gone.iter().cloned());
+        {
+            let mut containers = self.containers.lock().unwrap();
+            for id in &gone {
+                containers.remove(id);
+            }
+        }
+        self.listed
+            .lock()
+            .unwrap()
+            .retain(|container| !gone.iter().any(|id| id == &container.id));
         Ok(())
     }
     async fn list(&self) -> Result<Vec<RuntimeContainer>> {

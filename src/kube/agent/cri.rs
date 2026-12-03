@@ -373,6 +373,8 @@ impl CriPods {
     }
 
     async fn remove_sandbox(&self, id: &str) -> Result<()> {
+        // RemovePodSandbox also removes containers retained for logs.
+        // Terminal retirement only calls StopPodSandbox.
         self.stop_sandbox(id).await?;
         let _: api::RemovePodSandboxResponse = self
             .runtime(

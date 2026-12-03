@@ -4,7 +4,7 @@
 //! updates, container exits from the runtime's event stream, probe results)
 //! and to its own back-off timers; it never polls the runtime.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Context;
 use std::path::PathBuf;
@@ -44,6 +44,11 @@ pub(crate) enum PodMsg {
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const TERMINAL_RELEASE_RETRY: Duration = Duration::from_secs(1);
 const SA_MOUNT: &str = crate::kube::defaults::SA_MOUNT_PATH;
+
+fn is_sandbox(container: &RuntimeContainer) -> bool {
+    container.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox")
+}
+
 
 #[derive(Debug, Clone)]
 enum State {
@@ -340,23 +345,14 @@ impl<R: PodRuntime> Worker<R> {
     }
 
     async fn release_completed_csi(&mut self) {
-        if !crate::kube::controllers::csi::pod_protected(&self.pod) {
+        if !self.sandbox_stopped || !crate::kube::controllers::csi::pod_protected(&self.pod) {
             return;
         }
-        let result = async {
-            if let Some(csi) = self.agent.csi.as_ref().filter(|csi| csi.has_mounts(&self.uid)) {
-                let rt = self.agent.runtime();
-                let running = |container: &super::runtime::RuntimeContainer| {
-                    container.running && container.labels.get(LABEL_POD_UID) == Some(&self.uid)
-                };
-                for container in rt.list().await?.iter().filter(|container| running(container)) {
-                    rt.stop(&container.id, Duration::from_secs(1)).await?;
-                }
-                anyhow::ensure!(!rt.list().await?.iter().any(running), "completed pod still has running containers");
-                csi.cleanup_pod(&self.uid).await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        }.await;
+        let result = if let Some(csi) = &self.agent.csi {
+            csi.cleanup_pod(&self.uid).await
+        } else {
+            Ok(())
+        };
         match result {
             Ok(()) => self.notify_stopped().await,
             Err(error) => eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid),
@@ -370,87 +366,74 @@ impl<R: PodRuntime> Worker<R> {
         volumes::mounted_volume_names(&self.pod).iter().all(|name| volumes.contains_key(name))
     }
 
-    /// Stop live containers of a finished Pod, by Pod UID, even when no
-    /// sandbox was recorded. Exited containers stay so their logs remain
-    /// readable. A list or stop that does not succeed is retried; the flag
-    /// is set only once every live container is confirmed stopped, so an
-    /// exit observed during the stop cannot recreate the sandbox. The
-    /// recorded API status is not reported. The local log lookup is rebuilt
-    /// from the containers that remain.
+    /// Retire Pods in process order. A runtime can report a sandbox as
+    /// stopped before its CNI/IPAM cleanup has succeeded. Keep retrying
+    /// that step and retain all exited workload containers for logs.
     async fn release_terminal_sandbox(&mut self) {
         if self.sandbox_stopped {
             return;
         }
-        let rt = self.agent.runtime().clone();
-        let containers = match rt.list().await {
-            Ok(containers) => containers,
+        let result = async {
+            let runtime = self.agent.runtime();
+            let containers = runtime.list().await?;
+            self.publish_terminal_logs(&containers);
+            let ours = |container: &&RuntimeContainer| container.labels.get(LABEL_POD_UID) == Some(&self.uid);
+            let grace = Duration::from_secs(1);
+            for container in containers.iter().filter(ours).filter(|c| !is_sandbox(c) && c.running) {
+                runtime.stop(&container.id, grace).await?;
+            }
+            let confirmed = runtime.list().await?;
+            anyhow::ensure!(
+                !confirmed.iter().filter(ours).any(|c| !is_sandbox(c) && c.running),
+                "terminal Pod still has running containers"
+            );
+            self.publish_terminal_logs(&confirmed);
+            if let Some(policy) = self.agent.netpol() {
+                policy.unregister(&self.uid);
+            }
+            for sandbox in confirmed.iter().filter(ours).filter(|c| is_sandbox(c)) {
+                runtime.release_terminal_sandbox(&sandbox.id).await?;
+            }
+            // An already recorded sandbox may no longer appear in the runtime list.
+            if let Some(sandbox) = &self.sandbox
+                && !confirmed.iter().any(|c| c.id == sandbox.id)
+            {
+                runtime.release_terminal_sandbox(&sandbox.id).await?;
+            }
+            let remaining = runtime.list().await?;
+            anyhow::ensure!(
+                !remaining.iter().filter(ours).any(|c| c.running),
+                "terminal Pod teardown is still pending"
+            );
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        match result {
+            Ok(()) => self.sandbox_stopped = true,
             Err(error) => {
-                eprintln!("node-agent: listing containers of terminal pod {}/{}: {error:#}", self.ns, self.name);
-                self.wake_in(TERMINAL_RELEASE_RETRY);
-                return;
-            }
-        };
-        self.publish_terminal_logs(&containers);
-        let mut pending = false;
-        for container in &containers {
-            if container.running && container.labels.get(LABEL_POD_UID) == Some(&self.uid) {
-                if let Err(error) = rt.stop(&container.id, Duration::from_secs(1)).await {
-                    eprintln!("node-agent: stopping container {} of terminal pod {}/{}: {error:#}", container.id, self.ns, self.name);
-                    pending = true;
-                }
-            }
-        }
-        // A sandbox recorded at adoption can be missing from the list while
-        // it still holds the address. Stop that id too. Docker and crun
-        // treat a missing id as already stopped.
-        if let Some(id) = self.sandbox.as_ref().map(|sandbox| sandbox.id.clone()) {
-            let listed = containers.iter().any(|container| container.id == id);
-            if !listed {
-                if let Err(error) = rt.stop(&id, Duration::from_secs(1)).await {
-                    eprintln!("node-agent: stopping sandbox of terminal pod {}/{}: {error:#}", self.ns, self.name);
-                    pending = true;
-                }
-            }
-        }
-        if pending {
-            self.wake_in(TERMINAL_RELEASE_RETRY);
-            return;
-        }
-        match rt.list().await {
-            Ok(again) if again.iter().any(|container| container.running && container.labels.get(LABEL_POD_UID) == Some(&self.uid)) => {
-                self.wake_in(TERMINAL_RELEASE_RETRY);
-            }
-            Ok(_) => self.sandbox_stopped = true,
-            Err(error) => {
-                eprintln!("node-agent: confirming terminal pod {}/{} stopped: {error:#}", self.ns, self.name);
+                eprintln!("node-agent: stopping terminal pod {}/{}: {error:#}", self.ns, self.name);
                 self.wake_in(TERMINAL_RELEASE_RETRY);
             }
         }
     }
 
-    /// Container ids for `kubectl logs` after a terminal adoption. This
-    /// writes the agent's local view only. It does not change container
-    /// state, so a later status report cannot replace the recorded phase.
+    /// Rebuild current and previous logs from distinct attempts after restart.
     fn publish_terminal_logs(&self, containers: &[RuntimeContainer]) {
-        let mut chosen: HashMap<String, (u32, bool, String)> = HashMap::new();
+        let mut chosen: HashMap<&str, BTreeMap<u32, &RuntimeContainer>> = HashMap::new();
         for container in containers {
-            if container.labels.get(LABEL_POD_UID) != Some(&self.uid) {
-                continue;
-            }
-            if container.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox") {
+            if container.labels.get(LABEL_POD_UID) != Some(&self.uid) || is_sandbox(container) {
                 continue;
             }
             let Some(name) = container.labels.get(LABEL_CONTAINER).filter(|name| !name.is_empty()) else {
                 continue;
             };
             let attempt = container.labels.get(LABEL_ATTEMPT).and_then(|attempt| attempt.parse().ok()).unwrap_or(0);
-            let replace = match chosen.get(name) {
-                Some((previous, was_running, _)) => attempt > *previous || (attempt == *previous && container.running && !*was_running),
-                None => true,
-            };
-            if replace {
-                chosen.insert(name.clone(), (attempt, container.running, container.id.clone()));
-            }
+            chosen.entry(name).or_default().entry(attempt)
+                .and_modify(|current| {
+                    if (container.running, &container.id) > (current.running, &current.id) {
+                        *current = container;
+                    }
+                })
+                .or_insert(container);
         }
         let mut view = PodView {
             namespace: self.ns.clone(),
@@ -466,8 +449,10 @@ impl<R: PodRuntime> Worker<R> {
                 .unwrap_or_default(),
             images: HashMap::new(),
         };
-        for (name, (_, _, id)) in chosen {
-            view.containers.insert(name, (Some(id), None));
+        for (name, attempts) in chosen {
+            let mut attempts = attempts.into_values().rev();
+            let mut id = || attempts.next().map(|container| container.id.clone());
+            view.containers.insert(name.to_string(), (id(), id()));
         }
         self.agent.set_view(&self.uid, view);
     }
@@ -516,14 +501,14 @@ impl<R: PodRuntime> Worker<R> {
     /// (the API server restarted with its pods intact).
     async fn adopt(&mut self) -> anyhow::Result<()> {
         let runtime = self.agent.runtime();
-        let is_sandbox = |container: &super::runtime::RuntimeContainer| {
-            container.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox")
-        };
         let strict = runtime.reports_runtime_health();
-        let terminal = matches!(s(&self.pod, "/status/phase"), "Succeeded" | "Failed");
         let mut mine: Vec<_> = runtime.list().await?.into_iter()
             .filter(|c| c.labels.get(LABEL_POD_UID) == Some(&self.uid))
             .collect();
+        if matches!(s(&self.pod, "/status/phase"), "Succeeded" | "Failed") {
+            self.publish_terminal_logs(&mine);
+            return Ok(());
+        }
         let sandbox = mine.iter().find(|c| is_sandbox(c) && c.running);
         let mut adopted = None;
         if let Some(sandbox) = sandbox {
@@ -537,22 +522,6 @@ impl<R: PodRuntime> Worker<R> {
             }
         }
         let Some((sandbox, ip)) = adopted else {
-            if terminal {
-                for container in &mine {
-                    // Keep exited containers for logs, and leave live ones
-                    // for release_terminal_sandbox. A stopped sandbox is
-                    // removed so it does not keep the address.
-                    if container.running || !is_sandbox(container) {
-                        continue;
-                    }
-                    let result = runtime.remove(&container.id).await;
-                    if strict {
-                        result?;
-                    }
-                }
-                self.publish_terminal_logs(&mine);
-                return Ok(());
-            }
             mine.sort_by_key(is_sandbox);
             for container in &mine {
                 let result = runtime.remove(&container.id).await;
@@ -572,13 +541,6 @@ impl<R: PodRuntime> Worker<R> {
         let all_inits_done = !mine.is_empty();
         for c in &mine {
             if c.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox") {
-                continue;
-            }
-            if terminal {
-                // Do not remove containers while adopting a finished Pod.
-                // release_terminal_sandbox stops live ones and keeps the
-                // exited ones for logs. Their ids are published below,
-                // without copying them into the status this worker reports.
                 continue;
             }
             let cname = c.labels.get(LABEL_CONTAINER).cloned().unwrap_or_default();
@@ -624,9 +586,6 @@ impl<R: PodRuntime> Worker<R> {
             .collect();
         for (init, i) in indices {
             self.start_probes(init, i);
-        }
-        if terminal {
-            self.publish_terminal_logs(&mine);
         }
         Ok(())
     }
@@ -1986,6 +1945,33 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
+    /// A restarted terminal worker has no runtime IDs in its slots. Collect
+    /// every object for that Pod before permitting its CSI and directory cleanup.
+    async fn remove_terminal_runtime_objects(&self, grace: Duration) -> anyhow::Result<()> {
+        let runtime = self.agent.runtime();
+        let ours = |container: &&RuntimeContainer| container.labels.get(LABEL_POD_UID) == Some(&self.uid);
+        let containers = runtime.list().await?;
+        for container in containers.iter().filter(ours).filter(|c| !is_sandbox(c)) {
+            if container.running {
+                let _ = runtime.stop(&container.id, grace).await;
+            }
+            runtime.remove(&container.id).await?;
+        }
+        let confirmed = runtime.list().await?;
+        anyhow::ensure!(
+            confirmed.iter().filter(ours).all(is_sandbox),
+            "terminal Pod still has workload containers"
+        );
+        for sandbox in confirmed.iter().filter(ours) {
+            runtime.remove(&sandbox.id).await?;
+        }
+        anyhow::ensure!(
+            runtime.list().await?.iter().filter(ours).next().is_none(),
+            "terminal Pod still has runtime objects"
+        );
+        Ok(())
+    }
+
     async fn teardown(&mut self) {
         let grace = self
             .pod
@@ -2039,6 +2025,14 @@ impl<R: PodRuntime> Worker<R> {
         if let Some(np) = self.agent.netpol() {
             // Before the address is released and given to another pod.
             np.unregister(&self.uid);
+        }
+        if self.sandbox_stopped || self.failed.is_some() || self.succeeded()
+            || matches!(s(&self.pod, "/status/phase"), "Succeeded" | "Failed")
+        {
+            while let Err(error) = self.remove_terminal_runtime_objects(Duration::from_secs(grace)).await {
+                eprintln!("node-agent: removing terminal pod {}/{}: {error:#}", self.ns, self.name);
+                tokio::time::sleep(TERMINAL_RELEASE_RETRY).await;
+            }
         }
         if let Some(sb) = self.sandbox.take() {
             let _ = rt.remove(&sb.id).await;
@@ -2297,32 +2291,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_adoption_without_sandbox_stops_running_containers() {
+    async fn terminal_adoption_stops_workloads_before_sandboxes_and_retains_logs() {
         let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
         let root = tempfile::tempdir().unwrap();
         let runtime = super::super::podcert_e2e::FakeRuntime::default();
         let labels = |role: &str, name: &str, attempt: &str| {
-            let mut labels = HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string()), (LABEL_ROLE.to_string(), role.to_string())]);
+            let mut labels = HashMap::from([
+                (LABEL_POD_UID.to_string(), uid.to_string()),
+                (LABEL_ROLE.to_string(), role.to_string()),
+            ]);
             if !name.is_empty() {
                 labels.insert(LABEL_CONTAINER.to_string(), name.to_string());
                 labels.insert(LABEL_ATTEMPT.to_string(), attempt.to_string());
             }
             labels
         };
+        runtime.cascade_sandbox_remove.store(true, std::sync::atomic::Ordering::Relaxed);
         runtime.listed.lock().unwrap().extend([
-            super::super::runtime::RuntimeContainer { id: "sb-dead".into(), running: false, labels: labels("sandbox", "", "") },
-            super::super::runtime::RuntimeContainer { id: "app-old".into(), running: false, labels: labels("container", "app", "1") },
-            super::super::runtime::RuntimeContainer { id: "app-new".into(), running: false, labels: labels("container", "app", "3") },
-            super::super::runtime::RuntimeContainer { id: "extra-live".into(), running: true, labels: labels("container", "extra", "0") },
+            RuntimeContainer { id: "sb-live".into(), running: true, labels: labels("sandbox", "", "") },
+            super::super::runtime::RuntimeContainer {
+                id: "sb-dead".into(),
+                running: false,
+                labels: labels("sandbox", "", ""),
+            },
+            super::super::runtime::RuntimeContainer {
+                id: "app-old".into(),
+                running: false,
+                labels: labels("container", "app", "1"),
+            },
+            super::super::runtime::RuntimeContainer {
+                id: "app-new".into(),
+                running: false,
+                labels: labels("container", "app", "3"),
+            },
+            super::super::runtime::RuntimeContainer {
+                id: "extra-live".into(),
+                running: true,
+                labels: labels("container", "extra", "0"),
+            },
         ]);
-        let agent = super::Agent::new(runtime, super::super::AgentConfig {
-            node_name: "worker".into(),
-            root_dir: root.path().to_path_buf(),
-            node: json!({"metadata": {"name": "worker"}}),
-            node_ip: "10.0.0.5".into(),
-            devices: Default::default(),
-            enable_csi: false,
-        });
+        let agent = super::Agent::new(
+            runtime,
+            super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: Default::default(),
+                enable_csi: false,
+            },
+        );
         let mut status = agent.install_test_link();
         let pod = json!({
             "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
@@ -2334,15 +2352,58 @@ mod tests {
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
-        until("the live container stops", || agent.runtime().stopped.lock().unwrap().iter().any(|id| id == "extra-live")).await;
+        until("the terminal sandboxes stop", || {
+            let stopped = agent.runtime().stopped.lock().unwrap();
+            stopped.iter().any(|id| id == "sb-live") && stopped.iter().any(|id| id == "sb-dead")
+        }).await;
+        let stopped = agent.runtime().stopped.lock().unwrap().clone();
+        assert_eq!(stopped[0], "extra-live");
         let removed = agent.runtime().removed.lock().unwrap().clone();
-        assert!(removed.iter().any(|id| id == "sb-dead"), "a stopped sandbox must not keep the address");
-        assert!(!removed.iter().any(|id| id == "app-old" || id == "app-new" || id == "extra-live"));
-        assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok("app-new"));
-        assert_eq!(agent.container_id(uid, "extra", false).as_deref(), Ok("extra-live"));
+        assert!(
+            stopped.iter().any(|id| id == "sb-dead"),
+            "stopping the sandbox frees its address"
+        );
+        assert!(
+            !removed.iter().any(|id| id == "sb-dead"
+                || id == "app-old"
+                || id == "app-new"
+                || id == "extra-live")
+        );
+        let listed = agent.runtime().listed.lock().unwrap().clone();
+        assert!(
+            listed
+                .iter()
+                .any(|container| container.id == "app-old" && !container.running)
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|container| container.id == "app-new" && !container.running)
+        );
+        assert_eq!(
+            agent.container_id(uid, "app", false).as_deref(),
+            Ok("app-new")
+        );
+        assert_eq!(
+            agent.container_id(uid, "app", true).as_deref(),
+            Ok("app-old")
+        );
+        assert_eq!(
+            agent.container_id(uid, "extra", false).as_deref(),
+            Ok("extra-live")
+        );
+        assert!(
+            agent.container_id(uid, "extra", true).is_err(),
+            "a single attempt has no previous id"
+        );
         assert_no_pod_status(&mut status);
         tx.send(PodMsg::Delete).unwrap();
         worker.await.unwrap();
+        assert!(agent.runtime().listed.lock().unwrap().is_empty());
+        let removal = agent.runtime().removed.lock().unwrap();
+        assert!(removal.iter().take(3).all(|id| !id.starts_with("sb-")));
+        assert!(removal.iter().any(|id| id == "sb-live"));
+        assert!(removal.iter().any(|id| id == "sb-dead"));
     }
 
     #[tokio::test]
@@ -2394,6 +2455,105 @@ mod tests {
         let removed = agent.runtime().removed.lock().unwrap().clone();
         assert!(!removed.iter().any(|id| id == "app-done" || id == "app-live" || id == "sb-1"));
         assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok("app-done"));
+        assert_no_pod_status(&mut status);
+        tx.send(PodMsg::Delete).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_release_retries_cleanup_when_the_sandbox_is_already_stopped() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let root = tempfile::tempdir().unwrap();
+        let runtime = super::super::podcert_e2e::FakeRuntime::default();
+        let labels = |role: &str, name: &str, attempt: &str| {
+            let mut labels = HashMap::from([
+                (LABEL_POD_UID.to_string(), uid.to_string()),
+                (LABEL_ROLE.to_string(), role.to_string()),
+            ]);
+            if !name.is_empty() {
+                labels.insert(LABEL_CONTAINER.to_string(), name.to_string());
+                labels.insert(LABEL_ATTEMPT.to_string(), attempt.to_string());
+            }
+            labels
+        };
+        runtime.listed.lock().unwrap().extend([
+            super::super::runtime::RuntimeContainer {
+                id: "sb-dead".into(),
+                running: false,
+                labels: labels("sandbox", "", ""),
+            },
+            super::super::runtime::RuntimeContainer {
+                id: "app-old".into(),
+                running: false,
+                labels: labels("container", "app", "1"),
+            },
+            super::super::runtime::RuntimeContainer {
+                id: "app-new".into(),
+                running: false,
+                labels: labels("container", "app", "3"),
+            },
+        ]);
+        // The sandbox is already down, and the first stop still fails.
+        // That failure must be retried; the containers must stay.
+        *runtime.stop_errors.lock().unwrap() = 1;
+        let agent = super::Agent::new(
+            runtime,
+            super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: Default::default(),
+                enable_csi: false,
+            },
+        );
+        let mut status = agent.install_test_link();
+        let pod = json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{"name": "app", "image": "busybox"}],
+            },
+            "status": {"phase": "Succeeded"},
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+        until("the failed sandbox stop is retried", || {
+            agent
+                .runtime()
+                .stop_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|id| id.as_str() == "sb-dead")
+                .count()
+                >= 2
+                && agent
+                    .runtime()
+                    .stopped
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|id| id == "sb-dead")
+        })
+        .await;
+        assert_eq!(*agent.runtime().stop_errors.lock().unwrap(), 0);
+        let removed = agent.runtime().removed.lock().unwrap().clone();
+        assert!(
+            removed.is_empty(),
+            "a failed cleanup must not fall back to RemovePodSandbox"
+        );
+        let listed = agent.runtime().listed.lock().unwrap().clone();
+        assert!(listed.iter().any(|container| container.id == "app-old"));
+        assert!(listed.iter().any(|container| container.id == "app-new"));
+        assert_eq!(
+            agent.container_id(uid, "app", false).as_deref(),
+            Ok("app-new")
+        );
+        assert_eq!(
+            agent.container_id(uid, "app", true).as_deref(),
+            Ok("app-old")
+        );
         assert_no_pod_status(&mut status);
         tx.send(PodMsg::Delete).unwrap();
         worker.await.unwrap();
