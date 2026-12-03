@@ -32,6 +32,12 @@ pub(crate) enum Outcome {
 
 type PodsByNode<'a> = HashMap<&'a str, Vec<&'a Value>>;
 
+#[derive(Default)]
+struct PodPlacements<'a> {
+    assigned: PodsByNode<'a>,
+    nominations: PodsByNode<'a>,
+}
+
 fn owns(api: &ApiState, pod_spec: &Value) -> bool {
     api.integrations().scheduler == Scheduler::Builtin
         && matches!(s(pod_spec, "/schedulerName"), "" | DEFAULT_SCHEDULER)
@@ -477,13 +483,23 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
 
     let (nodes, _) = api.store().list("", "nodes", None);
     let (pods, _) = api.store().list("", "pods", None);
-    // Reuse the scheduling snapshot for resource accounting and preemption
-    // without scanning every Pod again for each candidate node.
-    let mut assigned = PodsByNode::new();
+    // Reuse the same resource reservations for placement and preemption.
+    let mut placements = PodPlacements::default();
+    let incoming_priority = priority(&pod);
+    let incoming_uid = s(&pod, "/metadata/uid");
     for peer in &pods {
         let node = s(peer, "/spec/nodeName");
         if !node.is_empty() {
-            assigned.entry(node).or_default().push(peer);
+            placements.assigned.entry(node).or_default().push(peer);
+        } else {
+            let nominated_node = s(peer, "/status/nominatedNodeName");
+            if !nominated_node.is_empty()
+                && priority(peer) >= incoming_priority
+                && s(peer, "/metadata/uid") != incoming_uid
+                && needs_scheduling(api, peer)
+            {
+                placements.nominations.entry(nominated_node).or_default().push(peer);
+            }
         }
     }
     let spread = topology::Spread::new(&pod, &nodes, &pods);
@@ -491,7 +507,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let soft_spread = spread.as_ref().filter(|spread| spread.has_soft());
     let mut topology_blocked = false;
     let mut candidates = Vec::new();
-    let mut affinity = affinity::Cycle::new(api, &pod, &nodes, &assigned);
+    let mut affinity = affinity::Cycle::new(api, &pod, &nodes, &placements.assigned);
     let mut affinity_blocked = false;
     let has_affinity_scores = affinity.has_scores();
     let score_preferences = soft_spread.is_some() || has_affinity_scores;
@@ -550,25 +566,29 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             continue;
         }
         let alloc = |res: &str| node.pointer("/status/allocatable").and_then(|m| m.get(res)).and_then(quantity::milli_of);
-        let on_node: Vec<&Value> = assigned.get(node_name).into_iter().flatten().copied()
+        let assigned = || placements.assigned.get(node_name).into_iter().flatten().copied();
+        let nominations = || placements.nominations.get(node_name).into_iter().flatten().copied();
+        let on_node: Vec<&Value> = assigned()
             .filter(|p| util::is_active(p))
             .collect();
-        let (used_cpu, used_mem) = on_node
-            .iter()
+        let (used_cpu, used_mem) = on_node.iter()
             .map(|p| pod_requests(p.get("spec").unwrap_or(&Value::Null)))
             .fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
+        let (reserved_cpu, reserved_mem, reserved_pods) = nominations()
+            .map(|p| pod_requests(p.get("spec").unwrap_or(&Value::Null)))
+            .fold((0, 0, 0), |(cpu, mem, count), (c, m)| (cpu + c, mem + m, count + 1));
         if let Some(max_pods) = alloc("pods") {
-            if (on_node.len() as i128 + 1) * 1000 > max_pods {
+            if (on_node.len() as i128 + reserved_pods + 1) * 1000 > max_pods {
                 reasons.push("Too many pods".into());
                 continue;
             }
         }
         let cpu_cap = alloc("cpu");
-        if cpu_cap.is_some_and(|cap| used_cpu + want_cpu > cap) {
+        if cpu_cap.is_some_and(|cap| used_cpu + reserved_cpu + want_cpu > cap) {
             reasons.push("Insufficient cpu".into());
             continue;
         }
-        if alloc("memory").is_some_and(|cap| (used_mem + want_mem) * 1000 > cap) {
+        if alloc("memory").is_some_and(|cap| (used_mem + reserved_mem + want_mem) * 1000 > cap) {
             reasons.push("Insufficient memory".into());
             continue;
         }
@@ -577,7 +597,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         // keep its devices until the agent acknowledges teardown.
         let short = want_ext.iter().find(|(res, want)| {
             let used = extended_resource_used(
-                assigned.get(node_name).into_iter().flatten().copied().filter(|p| !util::is_terminal(p)),
+                assigned().filter(|p| !util::is_terminal(p)).chain(nominations()),
                 res,
             );
             used + want > alloc(res).unwrap_or(0)
@@ -642,7 +662,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             dra::unreserve_pending(api, &pod)?;
             None
         } else {
-            preempt(api, &pod, &nodes, &assigned, |node| volume_constraints(node).is_ok(),
+            preempt(api, &pod, &nodes, &placements, |node| volume_constraints(node).is_ok(),
                 Some(&mut affinity), hard_spread)?
         };
         let outcome = unschedulable(api, updated.as_ref().unwrap_or(&pod), &message)?;
@@ -711,7 +731,7 @@ fn preempt<'a>(
     api: &ApiState,
     pod: &Value,
     nodes: &'a [Value],
-    assigned: &PodsByNode<'a>,
+    placements: &PodPlacements<'a>,
     volume_fits: impl Fn(&Value) -> bool,
     mut affinity: Option<&mut affinity::Cycle<'a>>,
     spread: Option<&topology::Spread<'_>>,
@@ -729,7 +749,7 @@ fn preempt<'a>(
     };
     let nominated = s(pod, "/status/nominatedNodeName");
     // A nomination delays a new attempt while the previous victims drain.
-    if let Some(peers) = assigned.get(nominated)
+    if let Some(peers) = placements.assigned.get(nominated)
         && nodes.iter().any(|node| s(node, "/metadata/name") == nominated && eligible_node(node))
         && peers.iter().any(|peer| {
             priority(peer) < mine
@@ -759,21 +779,23 @@ fn preempt<'a>(
         // Succeeded and Failed Pods are not victims. Hard affinity still
         // considers a nonterminal Pod that is already deleting, because that
         // Pod remains an affinity peer.
-        let mut on_node: Vec<&Value> = assigned.get(node_name.as_str()).into_iter().flatten().copied()
+        let assigned = || placements.assigned.get(node_name.as_str()).into_iter().flatten().copied();
+        let nominations = || placements.nominations.get(node_name.as_str()).into_iter().flatten().copied();
+        let mut on_node: Vec<&Value> = assigned()
             .filter(|p| !util::is_terminal(p) && (check_affinity || !util::is_deleting(p)))
             .collect();
         // Terminating Pods keep exclusive extended resources while the runtime drains.
-        let draining = assigned.get(node_name.as_str()).into_iter().flatten().copied()
+        let draining = assigned()
             .filter(|p| util::is_deleting(p) && !util::is_terminal(p));
-        let fits = |on: &[&Value], victims: &[&Value]| {
-            let active = || on.iter().filter(|p| util::is_active(p));
+        let fits = |on: &[&'a Value], victims: &[&Value]| {
+            let active = || on.iter().copied().filter(|p| util::is_active(p)).chain(nominations());
             let (cpu, mem, count) = active().map(|p| pod_requests(p.get("spec").unwrap_or(&Value::Null)))
                 .fold((0, 0, 0), |(a, b, n), (c, d)| (a + c, b + d, n + 1));
             alloc("pods").is_none_or(|m| (count + 1) * 1000 <= m)
                 && alloc("cpu").is_none_or(|c| cpu + want_cpu <= c)
                 && alloc("memory").is_none_or(|m| (mem + want_mem) * 1000 <= m)
                 && want_ext.iter().all(|(res, want)| {
-                    let used = extended_resource_used(active().copied(), res) + extended_resource_used(draining.clone(), res);
+                    let used = extended_resource_used(active(), res) + extended_resource_used(draining.clone(), res);
                     used + want <= alloc(res).unwrap_or(0)
                 })
                 && spread.is_none_or(|spread| spread.filter(node, victims).is_ok())
@@ -2063,6 +2085,65 @@ mod tests {
     }
 
     #[test]
+    fn replica_replacements_yield_resources_to_the_nominated_preemptor() {
+        let api = new_api();
+        let mut worker = node("a");
+        worker["status"]["allocatable"]["example.com/fakecpu"] = json!("1000");
+        add_node(&api, worker);
+        let pod_spec = |priority, quantity: &str| json!({
+            "priority": priority,
+            "containers": [{"name": "c", "image": "x", "resources": {
+                "requests": {"example.com/fakecpu": quantity},
+                "limits": {"example.com/fakecpu": quantity},
+            }}],
+        });
+        for (name, priority, quantity) in [("first", 1, "200"), ("second", 2, "300"), ("third", 3, "450")] {
+            let mut spec = pod_spec(priority, quantity);
+            spec["nodeName"] = json!("a");
+            add_pod(&api, name, spec);
+        }
+        add_pod(&api, "preemptor", pod_spec(4, "500"));
+        schedule(&api, "default", "preemptor").unwrap();
+        assert_eq!(s(&get_pod(&api, "preemptor").unwrap(), "/status/nominatedNodeName"), "a");
+        assert!(!evicted(&api, "third"));
+
+        for (victim, replacement, priority, quantity) in [
+            ("first", "first-next", 1, "200"), ("second", "second-next", 2, "300"),
+        ] {
+            assert!(evicted(&api, victim));
+            api.store().delete(&crate::kube::store::ObjectKey::new("", "pods", "default", victim), None).unwrap();
+            add_pod(&api, replacement, pod_spec(priority, quantity));
+        }
+        for replacement in ["first-next", "second-next"] {
+            schedule(&api, "default", replacement).unwrap();
+            assert_eq!(node_of(&api, replacement), "");
+        }
+        schedule(&api, "default", "preemptor").unwrap();
+        assert_eq!(node_of(&api, "preemptor"), "a");
+        assert_eq!(events(&api, "Preempted").len(), 2);
+    }
+
+    #[test]
+    fn preemption_respects_equal_priority_nominations() {
+        let api = new_api();
+        add_node(&api, node("a"));
+        add_pod(&api, "occupant", json!({"nodeName": "a", "priority": 1, "containers": [container("1500m", "1Mi")]}));
+        add_pod(&api, "nominee", json!({"priority": 4, "containers": [container("1500m", "1Mi")]}));
+        let nominee = get_pod(&api, "nominee").unwrap();
+        util::write_status(&api, "", "pods", &nominee, json!({"nominatedNodeName": "a"})).unwrap();
+
+        add_pod(&api, "equal", json!({"priority": 4, "containers": [container("1", "1Mi")]}));
+        schedule(&api, "default", "equal").unwrap();
+        assert_eq!(node_of(&api, "equal"), "");
+        assert!(!evicted(&api, "occupant"));
+
+        add_pod(&api, "higher", json!({"priority": 5, "containers": [container("1", "1Mi")]}));
+        schedule(&api, "default", "higher").unwrap();
+        assert!(evicted(&api, "occupant"));
+        assert_eq!(s(&get_pod(&api, "higher").unwrap(), "/status/nominatedNodeName"), "a");
+    }
+
+    #[test]
     fn preemption_retries_from_fresh_state_after_a_victim_status_conflict() {
         let api = new_api();
         add_node(&api, node("a"));
@@ -2070,10 +2151,10 @@ mod tests {
         add_pod(&api, "high", json!({"priority": 10, "containers": [container("1", "1Mi")]}));
         let victim = get_pod(&api, "victim").unwrap();
         let high = get_pod(&api, "high").unwrap();
-        let assigned = PodsByNode::from([("a", vec![&victim])]);
+        let placements = PodPlacements { assigned: PodsByNode::from([("a", vec![&victim])]), ..Default::default() };
         util::write_status(&api, "", "pods", &victim, json!({"phase": "Running"})).unwrap();
 
-        let err = preempt(&api, &high, &[node("a")], &assigned, |_| true, None, None).unwrap_err();
+        let err = preempt(&api, &high, &[node("a")], &placements, |_| true, None, None).unwrap_err();
         assert!(err.is_conflict());
         let current = get_pod(&api, "victim").unwrap();
         assert!(!util::is_deleting(&current));
@@ -2113,8 +2194,8 @@ mod tests {
         // With the original snapshot the status write conflicts. With the
         // marked snapshot it is a no-op and the deletion must check the UID.
         for stale in [victim, marked] {
-            let assigned = PodsByNode::from([("a", vec![&stale])]);
-            let err = preempt(&api, &high, &[node("a")], &assigned, |_| true, None, None).unwrap_err();
+            let placements = PodPlacements { assigned: PodsByNode::from([("a", vec![&stale])]), ..Default::default() };
+            let err = preempt(&api, &high, &[node("a")], &placements, |_| true, None, None).unwrap_err();
             assert!(err.is_conflict());
             assert_eq!(get_pod(&api, "victim").unwrap(), replacement);
             assert!(events(&api, "Preempted").is_empty());
@@ -2132,8 +2213,8 @@ mod tests {
         let victim = get_pod(&api, "victim").unwrap();
         api.delete_named("", "pods", "default", "victim").unwrap();
 
-        let assigned = PodsByNode::from([("a", vec![&victim])]);
-        let error = preempt(&api, &high, &[node("a")], &assigned, |_| true, None, None).unwrap_err();
+        let placements = PodPlacements { assigned: PodsByNode::from([("a", vec![&victim])]), ..Default::default() };
+        let error = preempt(&api, &high, &[node("a")], &placements, |_| true, None, None).unwrap_err();
         assert!(error.is_not_found());
         assert!(events(&api, "Preempted").is_empty());
         assert_eq!(s(&get_pod(&api, "high").unwrap(), "/status/nominatedNodeName"), "");
@@ -2195,7 +2276,7 @@ mod tests {
         replacement["status"]["nominatedNodeName"] = json!("b");
         let replacement = api.update_status("", "pods", replacement).unwrap();
 
-        let err = preempt(&api, &original, &[node("a")], &PodsByNode::new(), |_| true, None, None).unwrap_err();
+        let err = preempt(&api, &original, &[node("a")], &PodPlacements::default(), |_| true, None, None).unwrap_err();
         assert!(err.is_conflict());
         assert_eq!(get_pod(&api, "high").unwrap(), replacement);
     }
