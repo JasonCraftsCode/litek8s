@@ -182,13 +182,13 @@ fn webhook_matches(api: &ApiState, hook: &Value, a: &Attributes, obj: &Value) ->
 
 /// True when a mutating or validating webhook would be called for this
 /// scale update. The controller isolates that write from the shared loop.
-pub(crate) fn scale_update_calls_webhook(api: &ApiState, rt: &ResourceType, namespace: &str, name: &str, obj: &Value) -> bool {
-    let attrs = Attributes { rt, operation: "UPDATE", namespace, name, sub: Some("scale"), old: Some(obj), dry_run: false, user: None };
+pub(crate) fn scale_update_calls_webhook(api: &ApiState, rt: &ResourceType, namespace: &str, name: &str, old: &Value, new: &Value) -> bool {
+    let attrs = Attributes { rt, operation: "UPDATE", namespace, name, sub: Some("scale"), old: Some(old), dry_run: false, user: None };
     for plural in ["mutatingwebhookconfigurations", "validatingwebhookconfigurations"] {
         let (configs, _) = api.store().list("admissionregistration.k8s.io", plural, None);
         for config in &configs {
             for hook in config.get("webhooks").and_then(Value::as_array).into_iter().flatten() {
-                if webhook_matches(api, hook, &attrs, obj) {
+                if webhook_matches(api, hook, &attrs, new) {
                     return true;
                 }
             }
@@ -1008,6 +1008,22 @@ mod tests {
         assert!(webhook_matches(&api, &hook(&["object == null && oldObject.metadata.name == 'p'"]), &delete, &pod()));
         let dry = Attributes { dry_run: true, sub: Some("status"), ..attrs(&pods, "UPDATE") };
         assert!(webhook_matches(&api, &hook(&["request.dryRun && request.subResource == 'status' && request.userInfo.username == 'system:admin'"]), &dry, &pod()));
+    }
+
+    #[test]
+    fn a_scale_webhook_sees_the_replica_change() {
+        let api = api();
+        let deployments = api.resource("apps", "deployments").unwrap();
+        webhook_config(&api, false, "scale", json!([{
+            "name": "scale.example.com",
+            "rules": [{"operations": ["UPDATE"], "apiGroups": ["apps"], "apiVersions": ["v1"], "resources": ["deployments/scale"]}],
+            "matchConditions": [{"name": "up", "expression": "object.spec.replicas > oldObject.spec.replicas"}]
+        }]));
+        let current = json!({"apiVersion": "autoscaling/v1", "kind": "Scale", "metadata": {"name": "web", "namespace": "default"}, "spec": {"replicas": 1}});
+        let mut up = current.clone();
+        up["spec"]["replicas"] = json!(3);
+        assert!(!scale_update_calls_webhook(&api, &deployments, "default", "web", &current, &current));
+        assert!(scale_update_calls_webhook(&api, &deployments, "default", "web", &current, &up));
     }
 
     #[tokio::test]

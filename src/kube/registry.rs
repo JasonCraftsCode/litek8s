@@ -213,7 +213,17 @@ impl Registry {
     }
 
     fn preferred(&self, pred: impl Fn(&ResourceType) -> bool) -> Option<ResourceType> {
-        self.types.read().unwrap().iter().filter(|t| pred(t)).max_by(|a, b| cmp_kube_aware(&a.version, &b.version)).cloned()
+        let types = self.types.read().unwrap();
+        let mut matched = types.iter().filter(|t| pred(t));
+        let mut best = matched.next()?;
+        for next in matched {
+            // Equal versions keep the earlier registration. `max_by` would
+            // keep the later one, while discovery's stable sort keeps the first.
+            if cmp_kube_aware(&next.version, &best.version).is_gt() {
+                best = next;
+            }
+        }
+        Some(best.clone())
     }
 
     /// Namespaced local resources with a discoverable Scale endpoint.
@@ -375,30 +385,27 @@ pub(crate) fn cmp_kube_aware(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// `(qualifier, major, minor)` with qualifier GA=2, beta=1, alpha=0.
 /// Matches `^v([\d]+)(?:(alpha|beta)([\d]+))?$`: the qualifier outranks the
-/// major, so v1 is preferred to v2beta1.
-fn kube_version(version: &str) -> Option<(u8, u64, u64)> {
+/// major, so v1 is preferred to v2beta1. A number that does not fit in a
+/// signed 64-bit integer is a plain name, as Go's `Atoi` overflow is.
+fn kube_version(version: &str) -> Option<(u8, i64, i64)> {
     let rest = version.strip_prefix('v')?;
     let (major, rest) = leading_number(rest)?;
     if rest.is_empty() {
         return Some((2, major, 0));
     }
-    let (qualifier, rest) = if let Some(rest) = rest.strip_prefix("beta") {
-        (1, rest)
-    } else if let Some(rest) = rest.strip_prefix("alpha") {
-        (0, rest)
-    } else {
-        return None;
+    let (qualifier, rest) = match rest.strip_prefix("beta") {
+        Some(rest) => (1, rest),
+        None => (0, rest.strip_prefix("alpha")?),
     };
     let (minor, rest) = leading_number(rest)?;
     rest.is_empty().then_some((qualifier, major, minor))
 }
 
-fn leading_number(text: &str) -> Option<(u64, &str)> {
+fn leading_number(text: &str) -> Option<(i64, &str)> {
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return None;
-    }
-    Some((text[..digits].parse().ok()?, &text[digits..]))
+    let head = text.get(..digits).filter(|head| !head.is_empty())?;
+    let number = head.parse::<i64>().ok()?;
+    Some((number, &text[digits..]))
 }
 
 /// The resource types a CRD defines, one per served version.
@@ -473,7 +480,7 @@ pub fn crd_types(crd: &Value) -> Result<Vec<ResourceType>> {
 
 #[cfg(test)]
 mod tests {
-    use super::cmp_kube_aware;
+    use super::{cmp_kube_aware, kube_version};
     use std::cmp::Ordering;
 
     #[test]
@@ -482,7 +489,12 @@ mod tests {
         versions.sort_by(|a, b| cmp_kube_aware(b, a));
         assert_eq!(versions, ["v2", "v1", "v10beta1", "v2beta1", "v1beta2", "v1beta1", "v1alpha2", "bar", "foo"]);
         assert_eq!(cmp_kube_aware("v1", "v1"), Ordering::Equal);
+        assert_eq!(cmp_kube_aware("v1", "v01"), Ordering::Equal);
         assert_eq!(cmp_kube_aware("v1", "v2beta1"), Ordering::Greater);
         assert_eq!(cmp_kube_aware("bar", "foo"), Ordering::Greater);
+        assert!(cmp_kube_aware("v9223372036854775808", "v1").is_lt());
+        assert_eq!(kube_version("v9223372036854775808"), None);
+        assert_eq!(kube_version("v9223372036854775807"), Some((2, i64::MAX, 0)));
+        assert_eq!(kube_version("v01"), Some((2, 1, 0)));
     }
 }

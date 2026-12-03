@@ -585,8 +585,13 @@ impl Backend {
         if mutation.kind != MutationKind::Delete {
             ops.push(put(&self.keys.receipt, nonce.clone(), 0));
         }
+        // Raft is the only place a captured term can be checked. Applying
+        // the object here would drop that fence.
+        if mutation.term.is_some() {
+            return Err(StoreError::Conflict);
+        }
         let mut compares = vec![fence, precondition];
-        if let Some(guard) = &mutation.guard {
+        for guard in mutation.guard.iter().chain(mutation.guards.iter()) {
             let guarded = store.get(&guard.key).ok_or(StoreError::Conflict)?;
             let rv = super::store::resource_version(&guarded).ok_or(StoreError::Conflict)?;
             if rv != guard.rv {

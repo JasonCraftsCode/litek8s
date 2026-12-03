@@ -3126,7 +3126,7 @@ impl ApiState {
         new: Value,
         expected: Option<u64>,
     ) -> Result<Value, StoreError> {
-        self.commit_update_guarded(rt, key, new, expected, None)
+        self.commit_update_guarded(rt, key, new, expected, super::store::CommitFence::default())
     }
 
     fn commit_update_guarded(
@@ -3135,27 +3135,19 @@ impl ApiState {
         key: ObjectKey,
         new: Value,
         expected: Option<u64>,
-        guard: Option<super::store::RevisionGuard>,
+        fence: super::store::CommitFence,
     ) -> Result<Value, StoreError> {
-        if let Some(guard) = &guard
-            && self.store.resource_version_of(&guard.key) != Some(guard.rv)
-        {
+        if !fence_visible(&self.store, &fence) {
             return Err(StoreError::Conflict);
         }
         match self.update_action(&key, &new, expected) {
             UpdateAction::Delete => {
-                let gone = match guard {
-                    Some(guard) => self.store.delete_guarded(&key, expected, guard)?,
-                    None => self.store.delete(&key, expected)?,
-                };
+                let gone = self.store.delete_fenced(&key, expected, fence)?;
                 self.after_delete(rt, &gone);
                 Ok(gone)
             }
             UpdateAction::Write => {
-                let stored = match guard {
-                    Some(guard) => self.store.update_guarded(key, new, expected, guard)?,
-                    None => self.store.update(key, new, expected)?,
-                };
+                let stored = self.store.update_fenced(key, new, expected, fence)?;
                 self.after_write(rt, &stored);
                 Ok(stored)
             }
@@ -3166,7 +3158,7 @@ impl ApiState {
     /// Ordinary async API updates await etcd directly. The synchronous
     /// controller API uses the same mutation and watches its commit too.
     async fn commit_http_update(&self, rt: &ResourceType, key: ObjectKey, new: Value, expected: Option<u64>) -> Result<Value, StoreError> {
-        self.commit_http_update_guarded(rt, key, new, expected, None).await
+        self.commit_http_update_guarded(rt, key, new, expected, super::store::CommitFence::default()).await
     }
 
     async fn commit_http_update_guarded(
@@ -3175,21 +3167,21 @@ impl ApiState {
         key: ObjectKey,
         new: Value,
         expected: Option<u64>,
-        guard: Option<super::store::RevisionGuard>,
+        fence: super::store::CommitFence,
     ) -> Result<Value, StoreError> {
-        if let Some(guard) = &guard
-            && self.store.resource_version_of(&guard.key) != Some(guard.rv)
-        {
+        if !fence_visible(&self.store, &fence) {
             return Err(StoreError::Conflict);
         }
-        let Some(backend) = &self.etcd else { return self.commit_update_guarded(rt, key, new, expected, guard) };
+        let Some(backend) = &self.etcd else { return self.commit_update_guarded(rt, key, new, expected, fence) };
         let (kind, object) = match self.update_action(&key, &new, expected) {
             UpdateAction::Delete => (MutationKind::Delete, None),
             UpdateAction::Write => (MutationKind::Update, Some(new)),
             UpdateAction::Unchanged(current) => return Ok(current),
         };
         let mut mutation = Mutation::new(kind, key, object, expected)?;
-        mutation.guard = guard;
+        mutation.guard = fence.guard;
+        mutation.guards = fence.guards;
+        mutation.term = fence.term;
         let stored = backend.write(mutation).await?;
         if kind == MutationKind::Delete {
             self.after_delete(rt, &stored);
@@ -3216,7 +3208,13 @@ impl ApiState {
         }
         UpdateAction::Write
     }
+}
 
+fn fence_visible(store: &Store, fence: &super::store::CommitFence) -> bool {
+    fence.revisions().all(|guard| store.resource_version_of(&guard.key) == Some(guard.rv))
+}
+
+impl ApiState {
     // -----------------------------------------------------------------------
     // Admission-like defaulting and invariants
 
@@ -5496,10 +5494,13 @@ mod tests {
                     {"name": "foo", "served": true, "storage": false, "schema": preserved_schema()},
                     {"name": "v1", "served": true, "storage": true, "schema": preserved_schema(), "subresources": {"scale": scale(".spec.stable")}},
                     {"name": "bar", "served": true, "storage": false, "schema": preserved_schema()},
-                    {"name": "v10beta1", "served": true, "storage": false, "schema": preserved_schema()}
+                    {"name": "v10beta1", "served": true, "storage": false, "schema": preserved_schema()},
+                    {"name": "v01", "served": true, "storage": false, "schema": preserved_schema(), "subresources": {"scale": scale(".spec.stable")}}
                 ]}
         })).unwrap();
-        let expected = ["v1", "v10beta1", "v2beta1", "bar", "foo"];
+        // v1 and v01 compare equal. Discovery keeps the first registered; the
+        // mapper must not prefer the later one.
+        let expected = ["v1", "v01", "v10beta1", "v2beta1", "bar", "foo"];
         let groups = discovery::group_list(&api.registry);
         let group = groups["groups"].as_array().unwrap().iter().find(|g| g["name"] == "order.example.test").unwrap();
         let listed: Vec<&str> = group["versions"].as_array().unwrap().iter().map(|v| v["version"].as_str().unwrap()).collect();
@@ -5516,7 +5517,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scale_rejects_apply_media_and_projects_before_validation() {
+    async fn scale_patch_media_follows_custom_and_builtin_routes() {
         let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
         let scale = json!({"specReplicasPath": ".spec.replicas", "statusReplicasPath": ".status.replicas", "labelSelectorPath": ".status.selector"});
         api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, widget_crd(json!([
@@ -5533,12 +5534,13 @@ mod tests {
             "status": {"replicas": 7, "selector": "app=web"}
         })).unwrap();
         let rt = api.registry.find("example.test", "v1", "widgets").unwrap();
-        let apply = api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/apply-patch+yaml", "spec:\n  replicas: 9\n")).await.unwrap_err();
-        assert_eq!(apply.code, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let strategic = api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/strategic-merge-patch+json", r#"{"spec":{"replicas":2}}"#)).await.unwrap_err();
+        assert_eq!(strategic.code, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         let plain = api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/json", r#"{"spec":{"replicas":9}}"#)).await.unwrap_err();
         assert_eq!(plain.code, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_eq!(api.get_object("example.test", "widgets", "default", "one").unwrap()["spec"]["replicas"], 1);
-        api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/strategic-merge-patch+json", r#"{"spec":{"replicas":2}}"#)).await.unwrap();
+        api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/apply-patch+yaml", "spec:\n  replicas: 9\n")).await.unwrap();
+        assert_eq!(api.get_object("example.test", "widgets", "default", "one").unwrap()["spec"]["replicas"], 9);
         api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/merge-patch+json", r#"{"spec":{"replicas":3}}"#)).await.unwrap();
         api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/json-patch+json", r#"[{"op":"replace","path":"/spec/replicas","value":4}]"#)).await.unwrap();
         assert_eq!(api.get_object("example.test", "widgets", "default", "one").unwrap()["spec"]["replicas"], 4);
@@ -5550,8 +5552,13 @@ mod tests {
             }}
         })).unwrap();
         let deploy = api.registry.find("apps", "v1", "deployments").unwrap();
-        let rejected = api.scale(&deploy, Some("default"), "web", &Method::PATCH, &scale_req(Method::PATCH, "application/apply-patch+yaml", "spec:\n  replicas: 9\n")).await.unwrap_err();
-        assert_eq!(rejected.code, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let before = api.get_object("apps", "deployments", "default", "web").unwrap();
+        api.scale(&deploy, Some("default"), "web", &Method::PATCH, &scale_req(Method::PATCH, "application/merge-patch+json", r#"{"spec":{"replicas":1}}"#)).await.unwrap();
+        let unchanged = api.get_object("apps", "deployments", "default", "web").unwrap();
+        assert_eq!(unchanged["spec"]["replicas"], 1);
+        assert_eq!(unchanged["spec"]["template"], before["spec"]["template"]);
+        assert_eq!(unchanged["metadata"]["managedFields"], before["metadata"]["managedFields"]);
+        api.scale(&deploy, Some("default"), "web", &Method::PATCH, &scale_req(Method::PATCH, "application/apply-patch+yaml", "spec:\n  replicas: 4\n")).await.unwrap();
         api.scale(&deploy, Some("default"), "web", &Method::PATCH, &scale_req(Method::PATCH, "application/strategic-merge-patch+json", r#"{"spec":{"replicas":5}}"#)).await.unwrap();
         assert_eq!(api.get_object("apps", "deployments", "default", "web").unwrap()["spec"]["replicas"], 5);
 

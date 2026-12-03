@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::*;
-use crate::kube::store::RevisionGuard;
+use crate::kube::store::{CommitFence, RevisionGuard};
 use crate::kube::{aggregator, registry::ScalePaths};
 
 #[derive(Clone, Copy)]
@@ -12,12 +12,24 @@ enum ScaleWrite<'a> {
     Hpa { hpa: &'a Value, epoch: Option<u64> },
 }
 
-/// Patch types the autoscaling/v1 Scale object accepts for both built-in
-/// and custom targets. The parent CRD's lack of strategic merge does not
-/// apply: the patched object is Scale. Apply and any other media are rejected.
+/// Custom `/scale` follows the CRD handler: JSON patch, merge patch, and
+/// apply YAML. Built-in `/scale` follows the generic route and also accepts
+/// strategic merge. Apply CBOR is not served.
 const SCALE_JSON_PATCH: &str = "application/json-patch+json";
 const SCALE_MERGE_PATCH: &str = "application/merge-patch+json";
 const SCALE_STRATEGIC_PATCH: &str = "application/strategic-merge-patch+json";
+const SCALE_APPLY_YAML: &str = "application/apply-patch+yaml";
+
+fn scale_patch_supported(custom: bool, media: &str) -> bool {
+    let common = matches!(media, SCALE_JSON_PATCH | SCALE_MERGE_PATCH | SCALE_APPLY_YAML);
+    if custom { common } else { common || media == SCALE_STRATEGIC_PATCH }
+}
+
+/// A CRD mapping or an HPA decision is only safe when the commit itself can
+/// reject a newer revision or a later Raft term.
+pub(crate) fn commit_fence_allowed(needs_fence: bool, replicated: bool) -> bool {
+    !needs_fence || replicated
+}
 
 #[derive(Clone)]
 pub(crate) struct ScaleSnapshot {
@@ -95,8 +107,8 @@ impl ApiState {
 
     /// A scale write that calls a conversion or admission webhook. Built-in
     /// and custom targets both leave the shared controller loop for that.
-    pub(crate) fn scale_update_is_remote(&self, rt: &ResourceType, namespace: &str, name: &str, scale: &Value) -> bool {
-        self.scale_write_needs_webhook(rt) || admission::scale_update_calls_webhook(self, rt, namespace, name, scale)
+    pub(crate) fn scale_update_is_remote(&self, rt: &ResourceType, namespace: &str, name: &str, old: &Value, new: &Value) -> bool {
+        self.scale_write_needs_webhook(rt) || admission::scale_update_calls_webhook(self, rt, namespace, name, old, new)
     }
 
     pub(crate) async fn load_scale(
@@ -168,14 +180,27 @@ impl ApiState {
             ));
         }
         let media = req.content_type.split(';').next().unwrap_or("").trim();
-        if *method == Method::PATCH && !matches!(media, SCALE_JSON_PATCH | SCALE_MERGE_PATCH | SCALE_STRATEGIC_PATCH) {
+        if *method == Method::PATCH && !scale_patch_supported(rt.custom, media) {
+            let message = if rt.custom && media == SCALE_STRATEGIC_PATCH {
+                "strategic merge patch is not supported for custom resources; use --type merge".to_string()
+            } else {
+                format!("the patch content type `{media}` is not supported on scale")
+            };
+            return Err(ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "UnsupportedMediaType", message));
+        }
+        let apply_yaml = *method == Method::PATCH && media == SCALE_APPLY_YAML;
+        if apply_yaml && req.q("fieldManager").is_none() {
             return Err(ApiError::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "UnsupportedMediaType",
-                format!("the patch content type `{media}` is not supported on scale"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Invalid",
+                "PatchOptions.meta.k8s.io \"\" is invalid: fieldManager: Required value: is required for apply patch",
             ));
         }
-        let body = parse_body(req)?;
+        let body = if apply_yaml {
+            serde_yaml::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?
+        } else {
+            parse_body(req)?
+        };
         let json_patch = *method == Method::PATCH && media == SCALE_JSON_PATCH;
         let strategic_patch = *method == Method::PATCH && media == SCALE_STRATEGIC_PATCH;
         // An unconditional write can retry against a new version of the
@@ -331,12 +356,19 @@ impl ApiState {
             Some(paths) => paths.spec.clone(),
             None => vec!["spec".into(), "replicas".into()],
         };
-        let mut entries = crate::kube::managed::decode(old);
-        crate::kube::managed::claim_scale(&mut entries, &manager, &rt.api_version(), &replica_path, &now_rfc3339());
-        if rt.custom {
-            crate::kube::managed::release_versioned_paths(&mut entries, &snapshot.replica_paths, &rt.api_version(), &manager);
+        // prepare_update drops managedFields. An unchanged count puts them
+        // back untouched: claiming the replica path would take unrelated
+        // versioned fields on a no-op request.
+        if current.pointer("/spec/replicas").and_then(Value::as_i64) == Some(replicas) {
+            if let Some(fields) = old.pointer("/metadata/managedFields") {
+                new["metadata"]["managedFields"] = fields.clone();
+            }
+        } else {
+            let mut entries = crate::kube::managed::decode(old);
+            let version_paths = rt.custom.then_some(&snapshot.replica_paths);
+            crate::kube::managed::claim_scale(&mut entries, &manager, &rt.api_version(), &replica_path, version_paths, &now_rfc3339());
+            set_managed_fields(&mut new, entries);
         }
-        set_managed_fields(&mut new, entries);
         let new = self.to_storage(rt, new).await?;
         // Admission and conversion may await other writers. The target's
         // revision is checked at commit, and definition or HPA changes
@@ -349,11 +381,12 @@ impl ApiState {
         {
             return Err(conflict());
         }
+        let mut hpa_guard = None;
         if let ScaleWrite::Hpa { hpa, epoch } = write {
             use crate::kube::controllers::hpa::{GROUP, PLURAL};
             let hpa_key = ObjectKey::new(GROUP, PLURAL, &key.namespace, &name_of(hpa));
-            // A deposed leader, or the same process leading a later term,
-            // must not commit a scale it decided earlier.
+            // Fast reject. The mutation carries the same revision and term,
+            // and the state machine checks them again when the entry commits.
             if !self.leads() || self.leader_epoch() != epoch || self.store.resource_version_of(&hpa_key) != resource_version(hpa) {
                 return Err(conflict());
             }
@@ -361,15 +394,27 @@ impl ApiState {
             if live_uid != meta(old).get("uid").cloned() {
                 return Err(conflict());
             }
+            let Some(rv) = resource_version(hpa) else { return Err(conflict()) };
+            hpa_guard = Some((hpa_key, rv, epoch));
         }
-        // Omit the guard unless every member applies it. An older voter
-        // ignores the field and would commit this object where we conflict.
-        let guard = snapshot.definition.as_ref().filter(|_| self.mutation_guards_replicated()).map(|(key, rv)| RevisionGuard {
-            key: key.clone(),
-            rv: *rv,
-        });
+        let needs_fence = snapshot.definition.is_some() || hpa_guard.is_some();
+        if !commit_fence_allowed(needs_fence, self.mutation_guards_replicated()) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "Conflict",
+                "the scale write cannot be committed until every server applies commit-time checks",
+            ));
+        }
+        let mut fence = CommitFence::default();
+        if let Some((definition, rv)) = &snapshot.definition {
+            fence.guard = Some(RevisionGuard { key: definition.clone(), rv: *rv });
+        }
+        if let Some((hpa_key, rv, epoch)) = hpa_guard {
+            fence.guards.push(RevisionGuard { key: hpa_key, rv });
+            fence.term = epoch;
+        }
         let stored = self
-            .commit_http_update_guarded(rt, key.clone(), new, Some(expected), guard)
+            .commit_http_update_guarded(rt, key.clone(), new, Some(expected), fence)
             .await
             .map_err(|e| ApiError::from_store(e, rt, &key.name))?;
         view["metadata"]["resourceVersion"] = stored["metadata"]["resourceVersion"].clone();
@@ -566,4 +611,16 @@ fn project(
         "spec": {"replicas": spec},
         "status": {"replicas": status, "selector": selector},
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::commit_fence_allowed;
+
+    #[test]
+    fn a_fence_is_refused_until_every_member_can_apply_it() {
+        assert!(!commit_fence_allowed(true, false));
+        assert!(commit_fence_allowed(true, true));
+        assert!(commit_fence_allowed(false, false));
+    }
 }

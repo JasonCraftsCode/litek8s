@@ -219,12 +219,17 @@ shortened (`LITEK8S_RAFT_HEARTBEAT_MS=100`); bench/HA.md measures both.
   authenticated (trusted with the cluster secret), so client certificates
   work against any server. Every server derives the same client CA from the
   shared service account key.
-- A Scale write can carry another object's resourceVersion (`Mutation.guard`)
-  so a CRD mapping change cannot commit underneath it. An older member
-  ignores that field and would apply a different result at the same log
-  index. Mixed-version clusters therefore omit the guard until every member
-  has advertised the new generation, which each server does the next time it
-  leads. Until then the leader still refuses the write when it can see that
-  the definition moved, and every member applies the log entry the same way.
-  No separate feature gate is required; finishing the rolling upgrade is the
-  migration.
+- A Scale write that depends on another object's resourceVersion, or on the
+  Raft term that decided it, carries that fence on the mutation (`guard`,
+  `guards`, and `term`). The state machine checks it when the entry is
+  applied, together with the target's own resourceVersion. An older member
+  ignores those fields and would apply a different result at the same index,
+  so the write is refused until every member has advertised the generation.
+  A joining server sends its own generation; the leader does not copy its
+  generation onto the learner. A member that is already in the cluster
+  advertises the next time it leads. An empty join is generation 0.
+  Finishing the rolling upgrade is the migration. An in-place downgrade does
+  not clear a generation that member advertised, and its `joined` marker
+  skips a new join, so remove the server from the cluster before starting
+  an older binary. Piece 14a encrypts object bytes only; these fence fields
+  stay on the mutation envelope.

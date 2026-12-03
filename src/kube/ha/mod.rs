@@ -135,6 +135,11 @@ struct MemberRequest {
     addr: String,
     #[serde(default)]
     raft: String,
+    /// The joiner's guard generation. Absent on an older binary, which
+    /// deserializes as 0. The leader records this value; it does not copy
+    /// its own generation onto the learner.
+    #[serde(default)]
+    mutation: u32,
 }
 
 /// One server, as `litek8s server list` shows it.
@@ -419,11 +424,21 @@ impl Cluster {
     /// Raft RPCs already). Retries until it is a voter.
     pub async fn join(&self, server: &str) -> Result<()> {
         let marker = self.raft_dir.join("joined");
+        // A restarted member does not join again, so it does not clear a
+        // generation it advertised while leading. Remove it from the cluster
+        // before starting an older binary; that binary would keep this marker
+        // and would ignore Mutation fences.
         if marker.exists() {
             return Ok(());
         }
         let addr = authority(server);
-        let req = MemberRequest { id: self.id, name: self.name.clone(), addr: self.addr.clone(), raft: self.raft_addr.clone() };
+        let req = MemberRequest {
+            id: self.id,
+            name: self.name.clone(),
+            addr: self.addr.clone(),
+            raft: self.raft_addr.clone(),
+            mutation: types::MUTATION_GUARD,
+        };
         let mut delay = Duration::from_secs(1);
         loop {
             match self.peers.call_json::<Value>(&addr, Method::POST, "/members", &req, Duration::from_secs(900)).await {
@@ -769,7 +784,11 @@ impl Cluster {
             self.raft.change_membership(ChangeMembers::RemoveVoters(stale.clone()), false).await?;
         }
         eprintln!("apiserver: adding server {} ({}) as a learner", req.name, req.addr);
-        self.raft.add_learner(req.id, ServerNode { name: req.name.clone(), addr: req.addr.clone(), raft: req.raft.clone(), mutation: types::MUTATION_GUARD }, true).await?;
+        // The learner's binary declares its generation. Stamping the leader's
+        // generation would count an older joiner as able to apply fences.
+        self.raft
+            .add_learner(req.id, ServerNode { name: req.name.clone(), addr: req.addr.clone(), raft: req.raft.clone(), mutation: req.mutation }, true)
+            .await?;
         self.raft.change_membership(ChangeMembers::AddVoterIds(BTreeSet::from([req.id])), false).await?;
         eprintln!("apiserver: server {} is a voter", req.name);
         Ok(())
@@ -1218,6 +1237,15 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_join_request_has_no_guard_generation() {
+        let old: MemberRequest = serde_json::from_str(r#"{"id":1,"name":"old","addr":"10.0.0.2:6443"}"#).unwrap();
+        assert_eq!(old.mutation, 0);
+        let recorded = types::ServerNode { name: old.name, addr: old.addr, raft: old.raft, mutation: old.mutation };
+        assert_eq!(recorded.mutation, 0);
+        assert!(!types::every_member_applies_guards([&recorded]));
+    }
 
     #[test]
     fn authorities() {

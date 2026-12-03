@@ -531,7 +531,11 @@ impl Controller {
                 _ => "the desired replica count is within the acceptable range",
             },
         );
-        let remote = api.scale_update_is_remote(&resource, namespace, target_name, scale);
+        let mut next_scale = scale.clone();
+        next_scale["spec"]["replicas"] = json!(desired);
+        // Match conditions see the scale that would be written. Comparing the
+        // current object with itself hides `object.spec.replicas > oldObject.spec.replicas`.
+        let remote = desired != current && api.scale_update_is_remote(&resource, namespace, target_name, scale, &next_scale);
         let scale_result = if desired != current && remote {
             let epoch = api.leader_epoch();
             let (state, rt, snap, autoscaler) = (api.clone(), resource.clone(), snapshot.clone(), hpa.clone());
