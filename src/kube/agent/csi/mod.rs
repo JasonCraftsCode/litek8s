@@ -65,6 +65,17 @@ struct Mount {
     inline: bool,
 }
 
+impl Mount {
+    fn same_publication(&self, other: &Self) -> bool {
+        self.pod == other.pod
+            && self.driver == other.driver
+            && self.id == other.id
+            && self.staging == other.staging
+            && self.inline == other.inline
+            && self.block_pv == other.block_pv
+    }
+}
+
 pub(super) fn ensure_unmounted_tree(path: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     subpath::ensure_unmounted_tree(path)?;
@@ -245,30 +256,11 @@ impl NodeVolumes {
             .context("CSI driver is not registered on this node")?;
         let _operation = self.operations.lock().await;
 
-        let [standard, alternate] =
+        let [standard, alternate, legacy_alternate] =
             self.persistent_targets(uid, pv_name, Some(pv_uid), driver_name, &id, block);
-        let journal = self.load()?;
-        // Keep the original publication for containers that still use it.
-        // Older journals cannot establish a PV UID for the standard path.
-        // Reuse a recorded alternate even if the standard path is now free.
-        let target = if journal.iter().any(|mount| Path::new(&mount.target) == alternate)
-            || journal.iter().any(|mount| {
-                Path::new(&mount.target) == standard
-                    && (mount.pv_uid.as_deref() != Some(pv_uid) || mount.driver != driver_name || mount.id != id)
-            })
-        {
-            alternate
-        } else {
-            standard
-        };
-        if !block {
-            checked_dir(&self.kubelet, &target)?;
-        }
+        let mut journal = self.load()?;
         let staging = self.staging_path(driver_name, &id, block);
-        if driver.stage {
-            checked_dir(&self.kubelet, &staging)?;
-        }
-        let intent = Mount {
+        let mut intent = Mount {
             pod: uid.into(),
             driver: driver_name.into(),
             id,
@@ -277,13 +269,55 @@ impl NodeVolumes {
             } else {
                 String::new()
             },
-            target: path_str(&target)?.into(),
+            target: String::new(),
             unpublished: false,
             block_pv: block.then(|| pv_name.to_owned()),
             pv_uid: Some(pv_uid.to_owned()),
             inline: false,
         };
-        self.record_mount(&intent)?;
+        // A UID-bearing record takes precedence over any ambiguous legacy entry.
+        // Keep a recorded alternate even after the standard path becomes free.
+        let recorded = [&alternate, &legacy_alternate, &standard]
+            .into_iter()
+            .find(|path| {
+                journal.iter().any(|mount| {
+                    Path::new(&mount.target) == *path
+                        && mount.pv_uid == intent.pv_uid
+                        && mount.driver == intent.driver
+                        && mount.id == intent.id
+                })
+            });
+        let target = if let Some(path) = recorded {
+            path.clone()
+        } else if let Some(legacy) = journal
+            .iter_mut()
+            .filter(|mount| {
+                let path = Path::new(&mount.target);
+                (path == legacy_alternate || path == standard)
+                    && !mount.unpublished
+                    && mount.pv_uid.is_none()
+                    && mount.same_publication(&intent)
+            })
+            // The old publisher preferred its recorded alternate too.
+            .min_by_key(|mount| Path::new(&mount.target) == standard)
+        {
+            // The legacy tuple identifies the publication, but cannot prove
+            // which PV incarnation created it. Preserve the path for live users.
+            legacy.pv_uid.clone_from(&intent.pv_uid);
+            PathBuf::from(&legacy.target)
+        } else if journal.iter().any(|mount| Path::new(&mount.target) == standard) {
+            alternate
+        } else {
+            standard
+        };
+        intent.target = path_str(&target)?.into();
+        if !block {
+            checked_dir(&self.kubelet, &target)?;
+        }
+        if driver.stage {
+            checked_dir(&self.kubelet, &staging)?;
+        }
+        self.record_mount(journal, &intent)?;
 
         if block {
             self.check_block_target(&target)?;
@@ -333,17 +367,10 @@ impl NodeVolumes {
     }
 
     /// Called under the operations lock, before making requests to the driver.
-    fn record_mount(&self, intent: &Mount) -> Result<()> {
-        let mut journal = self.load()?;
+    fn record_mount(&self, mut journal: Vec<Mount>, intent: &Mount) -> Result<()> {
         if let Some(old) = journal.iter_mut().find(|m| m.target == intent.target) {
             ensure!(
-                old.pod == intent.pod
-                    && old.driver == intent.driver
-                    && old.id == intent.id
-                    && old.staging == intent.staging
-                    && old.inline == intent.inline
-                    && old.block_pv == intent.block_pv
-                    && old.pv_uid == intent.pv_uid,
+                old.same_publication(intent) && old.pv_uid == intent.pv_uid,
                 "CSI mount path belongs to a different volume"
             );
             old.unpublished = false;
@@ -355,29 +382,35 @@ impl NodeVolumes {
 
     fn persistent_targets(
         &self, uid: &str, pv: &str, pv_uid: Option<&str>, driver: &str, id: &str, block: bool,
-    ) -> [PathBuf; 2] {
-        let mut identity = Sha256::new();
-        // The leading separator distinguishes the new digest from the
-        // legacy one, still used when replaying older journal entries.
-        if let Some(pv_uid) = pv_uid {
+    ) -> [PathBuf; 3] {
+        let alternate = |pv_uid: Option<&str>| {
+            let mut identity = Sha256::new();
+            // Distinguish the UID-aware digest from the legacy digest.
+            if let Some(pv_uid) = pv_uid {
+                identity.update([0]);
+                identity.update(pv_uid);
+                identity.update([0]);
+            }
+            // PV and driver names cannot contain the separators.
+            identity.update(pv);
             identity.update([0]);
-            identity.update(pv_uid);
+            identity.update(driver);
             identity.update([0]);
-        }
-        // PV and driver names cannot contain the separators.
-        identity.update(pv);
-        identity.update([0]);
-        identity.update(driver);
-        identity.update([0]);
-        identity.update(id);
-        let alternate = format!("pv~{}", hex::encode(identity.finalize()));
-        if block {
-            let root = self.kubelet.join("plugins/kubernetes.io/csi/volumeDevices/publish");
-            [root.join(pv).join(uid), root.join(alternate).join(uid)]
+            identity.update(id);
+            format!("pv~{}", hex::encode(identity.finalize()))
+        };
+        let (root, leaf) = if block {
+            (self.kubelet.join("plugins/kubernetes.io/csi/volumeDevices/publish"), uid)
         } else {
-            let root = self.kubelet.join("pods").join(uid).join("volumes/kubernetes.io~csi");
-            [root.join(pv).join("mount"), root.join(alternate).join("mount")]
-        }
+            (self.kubelet.join("pods").join(uid).join("volumes/kubernetes.io~csi"), "mount")
+        };
+        let legacy = alternate(None);
+        let current = pv_uid.map(|uid| alternate(Some(uid)));
+        [
+            root.join(pv).join(leaf),
+            root.join(current.as_deref().unwrap_or(&legacy)).join(leaf),
+            root.join(legacy).join(leaf),
+        ]
     }
 
     fn staging_path(&self, driver: &str, id: &str, block: bool) -> PathBuf {

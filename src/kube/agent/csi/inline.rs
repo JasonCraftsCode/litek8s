@@ -53,7 +53,7 @@ impl NodeVolumes {
             block_pv: None,
             pv_uid: None,
         };
-        self.record_mount(&intent)?;
+        self.record_mount(self.load()?, &intent)?;
 
         let mut context = string_map(source.get("volumeAttributes"));
         add_pod_context(&mut context, pod, inputs, "true");
