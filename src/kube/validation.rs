@@ -328,7 +328,7 @@ fn pod_spec(spec: Option<&Value>, path: &str, errs: &mut Vec<String>) {
         if driver.len() > 63 {
             errs.push(format!("{field}: Too long: may not be more than 63 bytes"));
         }
-        for msg in is_dns1123_subdomain(&driver.to_lowercase()) {
+        for msg in is_dns1123_subdomain(&kubernetes_driver_lower(driver)) {
             errs.push(format!("{field}: Invalid value: {}: {msg}", quote(driver)));
         }
     }
@@ -340,6 +340,23 @@ fn pod_spec(spec: Option<&Value>, path: &str, errs: &mut Vec<String>) {
             quote(other)
         )),
     }
+}
+
+/// `strings.ToLower` for CSI driver names. Rust's `to_lowercase` expands
+/// U+0130 (`İ`) into `i` plus a combining dot, so `İ.example` fails the
+/// DNS check. Go's simple lowercase of that character is ASCII `i`, which
+/// Kubernetes accepts. No other full-case expansion changes whether a
+/// name matches DNS1123.
+fn kubernetes_driver_lower(driver: &str) -> String {
+    let mut lowered = String::with_capacity(driver.len());
+    for ch in driver.chars() {
+        if ch == '\u{0130}' {
+            lowered.push('i');
+        } else {
+            lowered.extend(ch.to_lowercase());
+        }
+    }
+    lowered
 }
 
 fn port_number(port: i64, path: &str, errs: &mut Vec<String>) {
@@ -572,8 +589,13 @@ mod tests {
             let template = json!({"metadata": {"name": "sample"}, "template": {"spec": spec(driver)}});
             assert!(validate("", "PodTemplate", &template, None).iter().any(|err| err.starts_with("template.spec.volumes[0].csi.driver:")));
         }
-        let pod = json!({"metadata": {"name": "sample"}, "spec": spec(json!("Inline.Example"))});
-        assert!(validate("", "Pod", &pod, None).is_empty());
+        for driver in ["Inline.Example", "\u{0130}.example", "ex\u{0130}mple.test"] {
+            let pod = json!({"metadata": {"name": "sample"}, "spec": spec(json!(driver))});
+            assert!(validate("", "Pod", &pod, None).is_empty(), "{driver}: {:?}", validate("", "Pod", &pod, None));
+        }
+        // The Rust expansion of U+0130 is not itself a driver Go accepts.
+        let expanded = json!({"metadata": {"name": "sample"}, "spec": spec(json!("i\u{0307}.example"))});
+        assert!(validate("", "Pod", &expanded, None).iter().any(|err| err.starts_with("spec.volumes[0].csi.driver:")));
     }
 
     #[test]

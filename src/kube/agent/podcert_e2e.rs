@@ -19,13 +19,20 @@ use crate::kube::{ApiState, certificates, x509};
 /// Containers "run" forever; their specs are kept for the test to look at.
 #[derive(Default)]
 pub(super) struct FakeRuntime {
-    containers: Mutex<HashMap<String, ContainerSpec>>,
+    pub(super) containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
     pub(super) listed: Mutex<Vec<RuntimeContainer>>,
     pub(super) stopped: Mutex<Vec<String>>,
     pub(super) removed: Mutex<Vec<String>>,
     pub(super) volumes: Mutex<Vec<String>>,
     pub(super) ensured: Mutex<Vec<String>>,
+    /// 1-based `list` calls that fail once. Adopt and terminal release share
+    /// this counter, so a test can fail the release without failing adopt.
+    pub(super) fail_list_calls: Mutex<Vec<usize>>,
+    pub(super) list_calls: Mutex<usize>,
+    /// The next this many `stop` calls fail and leave the container running.
+    pub(super) stop_errors: Mutex<usize>,
+    pub(super) volume_queries: Mutex<Vec<String>>,
 }
 
 impl PodRuntime for FakeRuntime {
@@ -52,7 +59,8 @@ impl PodRuntime for FakeRuntime {
         self.volumes.lock().unwrap().retain(|volume| volume != name);
         Ok(())
     }
-    async fn list_volumes(&self, _: &str) -> Result<Vec<String>> {
+    async fn list_volumes(&self, label: &str) -> Result<Vec<String>> {
+        self.volume_queries.lock().unwrap().push(label.to_string());
         Ok(self.volumes.lock().unwrap().clone())
     }
     async fn run_sandbox(&self, spec: &SandboxSpec) -> Result<SandboxInfo> {
@@ -74,6 +82,18 @@ impl PodRuntime for FakeRuntime {
         Ok(known.then(|| ContainerInfo { running: true, started_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() }))
     }
     async fn stop(&self, id: &str, _: Duration) -> Result<()> {
+        let fail = {
+            let mut left = self.stop_errors.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                true
+            } else {
+                false
+            }
+        };
+        if fail {
+            bail!("runtime stop unavailable");
+        }
         self.stopped.lock().unwrap().push(id.to_string());
         for container in self.listed.lock().unwrap().iter_mut() {
             if container.id == id {
@@ -89,6 +109,14 @@ impl PodRuntime for FakeRuntime {
         Ok(())
     }
     async fn list(&self) -> Result<Vec<RuntimeContainer>> {
+        let call = {
+            let mut calls = self.list_calls.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        if self.fail_list_calls.lock().unwrap().contains(&call) {
+            bail!("runtime list unavailable");
+        }
         Ok(self.listed.lock().unwrap().clone())
     }
     async fn exec(&self, _: &str, _: Vec<String>, _: bool, _: bool) -> Result<ExecSession> {

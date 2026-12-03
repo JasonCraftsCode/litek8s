@@ -496,6 +496,19 @@ impl<R: PodRuntime> Agent<R> {
         self.link.subscribe()
     }
 
+    /// A connection that records outbound frames. Terminal-adoption tests use
+    /// it to see that a finished Pod's status is not reported again.
+    #[cfg(test)]
+    pub(crate) fn install_test_link(&self) -> mpsc::Receiver<Frame> {
+        let (tx, rx) = mpsc::channel(32);
+        self.link.send_replace(Some(Arc::new(Link {
+            tx,
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+        })));
+        rx
+    }
+
     pub(crate) fn api_endpoint(&self) -> Option<ApiEndpoint> {
         self.api.lock().unwrap().clone()
     }
