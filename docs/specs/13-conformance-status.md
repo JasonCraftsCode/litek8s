@@ -6,15 +6,15 @@ The fixed comparison revision is the final accepted Spec 12 `main` at `5e3332fc4
 
 | Piece | Status | Next evidence |
 | --- | --- | --- |
-| Runner and first baseline | Runner and VM profile integrated on the qualification branch | The stock and unchanged amd64 runs started. The version-only lab profile is provisioning on equivalent guests. |
+| Runner and first baseline | Runner and VM profile integrated on the qualification branch | Stock, unchanged litek8s, and the version-only lab are running the pinned suite on equivalent amd64 guests. |
 | API schemas and discovery | v1.37.3 schema refresh integrated at `514508b`. Focused protobuf and legacy WAL checks passed. | Run the complete integrated API/compatibility checks and compare performance with the fixed base. |
 | Existing controllers and Pod semantics | Namespace deletion and Pod generation integrated at `80d73f1` and `8598fa8`. | Run the upstream selection, including environment variables, Services, and EndpointSlices. |
 | In-place container resize | In implementation | All three resize conformance cases and applied Linux resource settings verified through an agent restart. |
-| MutatingAdmissionPolicy | Implementation candidate `8ffac0d` | Integrate with the v1.37.3 schemas and run all four upstream cases. |
-| Trust bundles and Pod certificates | In implementation | v1.37 CRUD, projection, and mTLS results alongside Spec 09 regressions. |
-| Image-backed volumes | Implementation candidate `45f415c` | Run the Linux conformance case and privileged mount lifecycle check. |
-| Additional stable API resources | DRA in implementation. `VolumeAttributesClass` and `StorageVersionMigration` passed initial HTTP checks. | Native DRA driver regression and the upstream stable resource cases. |
-| Small Linux hosts | Fixture integrated at `851e786`. Arm64 discovery is in progress. | Establish matched per-shape baselines on hardware-accelerated guests and repeat the historical 1 GiB amd64/KVM workload. |
+| MutatingAdmissionPolicy | Integrated at `9cac6ec` | Run all four upstream cases with the v1.37.3 schemas. |
+| Trust bundles and Pod certificates | Integrated at `d946ad0` | v1.37 CRUD, projection, and mTLS results alongside Spec 09 regressions. |
+| Image-backed volumes | Integrated at `9e63ee1` | Run the Linux conformance case and privileged mount lifecycle check. |
+| Additional stable API resources | DRA in implementation. `VolumeAttributesClass` and `StorageVersionMigration` passed HTTP checks at `cc8631c`. | Native DRA driver regression and the upstream stable resource cases. |
+| Small Linux hosts | Arm64 discovery passed both 512 MiB shapes. | Establish matched per-shape baselines on hardware-accelerated guests and repeat the historical 1 GiB amd64/KVM workload. |
 | Final PGO and release qualification | Pending implementation | Shipping `v1.37.3+litek8s` version bump, integrated standard build passes conformance, musl PGO training and go/no-go decision (`release.yml` parity), full final tests and resource benchmarks, and before-and-after graphs. |
 
 ## Initial baseline checks
@@ -23,6 +23,8 @@ The fixed comparison revision is the final accepted Spec 12 `main` at `5e3332fc4
 - The unchanged API server passed all 57 L0–L1 cases with both kubectl v1.33.13 and v1.37.3 on macOS arm64 with an isolated data directory and no node agent. The host test run on the base reported a Raft recovery test race while reading the first published metrics. All 1,451 host tests passed with nine skips after the test waited for the expected Raft log index on `3f9a31508e3fd24f557b36cc45a5b81ca5379ec2`. [Legacy kubectl](../../target/spec13/api-baseline.P0oIJU/corpus-1.33/summary.md) · [v1.37.3 kubectl](../../target/spec13/api-baseline.P0oIJU/corpus-1.37/summary.md) · [Initial host tests](../../target/spec13/host-baseline-nextest.log) · [Rerun](../../target/spec13/host-baseline-metrics-sync-nextest.log)
 - The v1.37.3 projected Pod certificate conformance fixtures request `ECDSAP256`. The current bundled `apiserver` CLI defaults to RBAC. Record the authorization mode when testing resize. [Upstream certificate fixture](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/auth/projected_podcertificate.go) · [CLI defaults](../../src/cli.rs)
 - The initial live fixtures use separate disposable three-node Linux amd64 clusters on QEMU TCG. Both bundled builds use the same Rust 1.90.0 GNU release flags and preserve their binary checksums. These runs provide functional evidence. Use hardware acceleration and the selected release build for the resource gates. [Reference fixture](../../bench/node/spec12-upstream/v1.37.3/README.md) · [Binary checksums](../../target/spec13/amd64-build.NUCtvW/SHA256SUMS) · [Reference run](../../target/spec13/reference.H2XKLf/conformance/run.json) · [Unchanged run](../../target/spec13/unchanged.sKf0ML/conformance/run.json)
+- The first integrated host run through the storage, admission, image volume, and Pod generation changes passed 1,477 tests with nine skips. A test-only retry fixed an occupied loopback port in the proxy fixture. [Host results](../../target/spec13/integration-status-and-proxy-nextest.log)
+- The 512 MiB ARM64/HVF discovery trials used the retained plain `5e3332f` GNU build and Ubuntu 24.04 with an attached ext4 disk. Each shape completed two workload cycles without OOM kills, including the PVC checksum after Pod replacement and service restart. At one and two vCPUs, idle orchestrator PSS was 31.5 and 31.9 MiB, and minimum sampled `MemAvailable` was 274.6 and 248.1 MiB. These trials used 20-second idle windows and supply discovery evidence for matched trials. [One vCPU](../../target/spec13/small-host-arm64/discovery-1cpu-backing/result.json) · [Two vCPUs](../../target/spec13/small-host-arm64/discovery-2cpu-backing/result.json)
 
 ## Evidence to retain
 
