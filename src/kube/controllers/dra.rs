@@ -16,7 +16,6 @@ pub(crate) const POD_PROTECTION: &str = "resource.litek8s.dev/dra-pod-cleanup";
 pub(crate) const NAMESPACE_PROTECTION: &str = "resource.litek8s.dev/dra-namespace-cleanup";
 const CLAIM_PROTECTION: &str = "resource.kubernetes.io/delete-protection";
 const MAX_CLAIM_RESULTS: usize = 32;
-const MAX_POD_RESULTS: usize = 128;
 const MAX_SEARCH_STEPS: usize = 10_000;
 
 fn list<'a>(v: &'a Value, path: &str) -> &'a [Value] {
@@ -530,9 +529,7 @@ impl Claims {
     pub fn load(api: &ApiState, pod: &Value) -> Result<Self, String> {
         let (ns, _) = util::ns_name(pod);
         let mut allocated = Vec::new();
-        let mut allocated_results: usize = 0;
         let mut pending = Vec::new();
-        let mut min_pending_results: usize = 0;
         let mut seen = BTreeSet::new();
         for entry in list(pod, "/spec/resourceClaims") {
             let name =
@@ -564,7 +561,6 @@ impl Claims {
                         "ResourceClaim {name:?} exceeds {MAX_CLAIM_RESULTS} allocated DRA devices"
                     ));
                 }
-                allocated_results = allocated_results.saturating_add(count);
                 allocated.push(claim);
                 continue;
             }
@@ -633,7 +629,6 @@ impl Claims {
                     "ResourceClaim {name:?} may allocate at most {MAX_CLAIM_RESULTS} DRA devices"
                 ));
             }
-            min_pending_results = min_pending_results.saturating_add(min_claim_results);
             config.extend(config_entries(
                 "FromClaim",
                 list(&claim, "/spec/devices/config"),
@@ -647,11 +642,6 @@ impl Claims {
         }
         if allocated.is_empty() && pending.is_empty() {
             return Err("Pod does not resolve to a ResourceClaim".into());
-        }
-        if allocated_results.saturating_add(min_pending_results) > MAX_POD_RESULTS {
-            return Err(format!(
-                "a Pod may allocate at most {MAX_POD_RESULTS} DRA devices"
-            ));
         }
         let (all_claims, slices) = if pending.is_empty() {
             (Vec::new(), Vec::new())
@@ -679,7 +669,6 @@ impl Claims {
             return Err("node does not have Dynamic Resource Allocation enabled".into());
         }
         let mut plan = self.allocated.clone();
-        let mut allocated_results: usize = 0;
         for claim in &plan {
             let selector = claim.pointer("/status/allocation/nodeSelector");
             if selector
@@ -693,12 +682,6 @@ impl Claims {
                     "a ResourceClaim may allocate at most {MAX_CLAIM_RESULTS} DRA devices"
                 ));
             }
-            allocated_results = allocated_results.saturating_add(count);
-        }
-        if allocated_results > MAX_POD_RESULTS {
-            return Err(format!(
-                "a Pod may allocate at most {MAX_POD_RESULTS} DRA devices"
-            ));
         }
         if self.pending.is_empty() {
             return Ok(plan);
@@ -714,7 +697,6 @@ impl Claims {
             })
             .collect();
         let mut candidates = Vec::new();
-        let mut total_results = allocated_results;
         for claim in &self.pending {
             let mut claim_results: usize = 0;
             for request in &claim.requests {
@@ -750,12 +732,6 @@ impl Claims {
                     ));
                 }
                 candidates.push((matches, count));
-            }
-            total_results = total_results.saturating_add(claim_results);
-            if total_results > MAX_POD_RESULTS {
-                return Err(format!(
-                    "a Pod may allocate at most {MAX_POD_RESULTS} DRA devices"
-                ));
             }
         }
         let mut selected = vec![Vec::new(); candidates.len()];
@@ -1389,21 +1365,21 @@ mod tests {
     }
 
     #[test]
-    fn dra_pod_limit_counts_reused_allocations() {
+    fn dra_pod_can_reuse_claims_with_more_than_128_devices_in_total() {
         let api = api(None);
         setup(&api);
         for name in ["a", "b", "c", "d"] {
             allocated_claim(&api, name, 32);
         }
-        pod_for(&api, "full", &["a", "b", "c", "d"]);
-        let bound = schedule(&api, "full");
-        assert_eq!(bound["spec"]["nodeName"], "node-b", "{}", message(&api, "full"));
-
         allocated_claim(&api, "extra", 1);
-        pod_for(&api, "over", &["a", "b", "c", "d", "extra"]);
-        schedule(&api, "over");
-        assert!(api.get_object("", "pods", "default", "over").unwrap()["spec"]["nodeName"].is_null());
-        assert!(message(&api, "over").contains("at most 128"), "{}", message(&api, "over"));
+        pod_for(&api, "consumer", &["a", "b", "c", "d", "extra"]);
+        let bound = schedule(&api, "consumer");
+        assert_eq!(
+            bound["spec"]["nodeName"],
+            "node-b",
+            "{}",
+            message(&api, "consumer")
+        );
     }
 
     #[test]
