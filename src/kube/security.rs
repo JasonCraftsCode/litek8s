@@ -116,20 +116,36 @@ impl Status {
     }
 
     pub(super) fn events(&self, api: &ApiState) {
+        Self::events_from(api, &api.local_security(), api.ha().is_none());
+    }
+
+    fn events_from(api: &ApiState, report: &serde_json::Value, complete: bool) {
         use super::store::{StoreError, resource_version};
         let ns = "kube-system";
         let Some(namespace) = api.get_object("", "namespaces", "", ns) else { return };
-        let current = api.local_security();
-        let Some(warnings) = current["warnings"].as_array() else { return };
-        let reasons: Vec<_> = warnings.iter().filter_map(|warning| warning["reason"].as_str()).collect();
+        let mut warnings = std::collections::BTreeMap::new();
+        let mut add = |view: &serde_json::Value| {
+            for warning in view["warnings"].as_array().into_iter().flatten() {
+                if let Some(reason) = warning["reason"].as_str() {
+                    warnings.insert(reason.to_owned(), warning.clone());
+                }
+            }
+        };
+        add(report);
+        for member in report["members"].as_array().into_iter().flatten() {
+            add(&member["status"]);
+        }
         let key = ObjectKey::new("internal.litek8s.dev", "securitywarnings", "", "api-server");
         let previous = api.store().get(&key);
+        let mut reasons: std::collections::BTreeSet<_> = warnings.keys().cloned().collect();
+        if !complete && let Some(previous) = &previous {
+            reasons.extend(previous["active"].as_array().into_iter().flatten().filter_map(|reason| reason.as_str().map(str::to_owned)));
+        }
         let active = serde_json::json!(reasons);
         if previous.as_ref().is_some_and(|previous| previous["active"] == active) || previous.is_none() && reasons.is_empty() {
             return;
         }
-        for warning in warnings {
-            let Some(reason) = warning["reason"].as_str() else { continue };
+        for (reason, warning) in &warnings {
             if previous.as_ref().and_then(|state| state["active"].as_array())
                 .is_some_and(|recorded| recorded.iter().any(|entry| entry == reason))
             {
@@ -150,7 +166,7 @@ impl Status {
                 }
             }
         }
-        let data = serde_json::json!({"active": active});
+        let data = serde_json::json!({"metadata": {}, "active": active});
         let write = match previous {
             Some(previous) => api.store().update(key, data, resource_version(&previous)),
             None => api.store().create(key, data),
@@ -165,7 +181,9 @@ impl Status {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            self.events(api);
+            let status = report(api).await;
+            let complete = status["members"].as_array().is_none_or(|members| members.iter().all(|m| m["available"] == true));
+            Self::events_from(api, &status, complete);
         }
     }
 

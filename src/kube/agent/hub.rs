@@ -1643,7 +1643,9 @@ fn lookup_for_session(
     }
     for _ in 0..3 {
         let revision = api.store().current_rv();
-        let mutates = matches!(resource, "podcertificaterequests/create" | "csi-inline-volume-context")
+        // Inline CSI may add its finalizer on the first attempt. Retry
+        // against the protected Pod before returning its credentials.
+        let mutates = resource == "podcertificaterequests/create"
             || resource == super::csi::expansion::RESOURCE && super::csi::expansion::is_report(name);
         let Some(fence) = session_fence(api, node, uid, credential_fence) else { return (None, true) };
         let result = lookup_fenced(api, node, resource, namespace, name, pod, &fence);

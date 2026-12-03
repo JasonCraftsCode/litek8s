@@ -292,12 +292,12 @@ fn bearer(req_auth: &str) -> &str {
 }
 
 /// Check a join/connect request's credentials for `node`.
-pub(crate) fn authorize(api: &ApiState, authorization: &str, node: &str, password: &str) -> Result<bool, ApiError> {
+pub(crate) fn authorize(api: &ApiState, authorization: &str, node: &str, password: &str) -> Result<(bool, Option<String>), ApiError> {
     use hyper::StatusCode;
     let presented = bearer(authorization);
     let kind = token_kind(api, presented);
     if kind == Some(TokenKind::WorkerPassword) {
-        return if worker_password_matches(api, node, password) { Ok(true) } else {
+        return if worker_password_matches(api, node, password) { Ok((true, None)) } else {
             Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "worker credential no longer matches its Node"))
         };
     }
@@ -314,9 +314,9 @@ pub(crate) fn authorize(api: &ApiState, authorization: &str, node: &str, passwor
     if let Some(enrollment) = &enrollment {
         consume_worker_enrollment(api, enrollment)?;
     }
-    check_node_password(api, node, password)
+    let pending = check_node_password(api, node, password)
         .map_err(|message| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", message))?;
-    Ok(enrollment.is_some())
+    Ok((enrollment.is_some(), pending))
 }
 
 /// Connections use the credential of an enrolled Node and retain its UID.
@@ -366,6 +366,7 @@ fn valid_node_name(name: &str) -> bool {
 
 const PASSWORD_NODE_UID: &str = "litek8s.dev/node-password-node-uid";
 const PASSWORD_AUTH: &str = "litek8s.dev/node-password-auth";
+const ENROLLMENT_OWNER: &str = "litek8s.dev/enrollment-owner";
 
 fn password_hash(password: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(Sha256::digest(password.as_bytes()))
@@ -390,10 +391,20 @@ fn credential_matches(api: &ApiState, node: &str, password: &str, scoped: bool) 
         && api.get_object("", "nodes", "", node).is_some_and(|current| {
             let uid = util::uid(&current);
             !util::is_deleting(&current) && api.get_object("", "secrets", "kube-system", &format!("{node}{PASSWORD_SUFFIX}"))
-                .is_some_and(|secret| password_matches(&secret, password, &uid) && (!scoped
+                .is_some_and(|secret| password_matches(&secret, password, &uid) && enrollment_owns_node(&secret, &current) && (!scoped
                     || secret["metadata"]["annotations"][PASSWORD_AUTH] == "true"
                         && secret["metadata"]["annotations"][PASSWORD_NODE_UID] == uid))
         })
+}
+
+fn pending_owner(credential: &Value) -> Option<String> {
+    (credential["metadata"]["annotations"][ENROLLMENT_OWNER] == "pending"
+        && credential["metadata"]["annotations"].get(PASSWORD_NODE_UID).is_none())
+        .then(|| util::uid(credential)).filter(|uid| !uid.is_empty())
+}
+
+fn enrollment_owns_node(credential: &Value, node: &Value) -> bool {
+    pending_owner(credential).is_none_or(|owner| node["metadata"]["annotations"][ENROLLMENT_OWNER] == owner)
 }
 
 /// Record the Node incarnation on first enrollment or on the first
@@ -408,7 +419,8 @@ fn bind_node_password(api: &ApiState, node: &str, password: &str, scoped: bool) 
     for _ in 0..5 {
         let current = api.store().get(&node_key).filter(|node| !util::is_deleting(node))?;
         let uid = util::uid(&current);
-        let mut secret = api.store().get(&credential).filter(|secret| password_matches(secret, password, &uid))?;
+        let mut secret = api.store().get(&credential).filter(|secret|
+            password_matches(secret, password, &uid) && enrollment_owns_node(secret, &current))?;
         if secret["metadata"]["annotations"].get(PASSWORD_NODE_UID).is_some()
             && (!scoped || secret["metadata"]["annotations"][PASSWORD_AUTH] == "true")
         {
@@ -434,15 +446,17 @@ fn bind_node_password(api: &ApiState, node: &str, password: &str, scoped: bool) 
 
 /// The first join of a node records its password; later ones must match,
 /// unless the Node was deleted in between (the name is free again).
-fn check_node_password(api: &ApiState, node: &str, password: &str) -> Result<(), String> {
+fn check_node_password(api: &ApiState, node: &str, password: &str) -> Result<Option<String>, String> {
     let name = format!("{node}{PASSWORD_SUFFIX}");
     let hash = password_hash(password);
     let stored = api.get_object("", "secrets", "kube-system", &name);
     let current = api.get_object("", "nodes", "", node);
     if let Some(secret) = &stored {
         let uid = current.as_ref().map(util::uid).unwrap_or_default();
-        if password_matches(secret, password, &uid) {
-            return Ok(());
+        if password_matches(secret, password, &uid)
+            && current.as_ref().is_none_or(|current| enrollment_owns_node(secret, current))
+        {
+            return Ok(pending_owner(secret));
         }
         if current.is_some() {
             return Err(format!(
@@ -456,15 +470,19 @@ fn check_node_password(api: &ApiState, node: &str, password: &str) -> Result<(),
             Err(error) => return Err(format!("cannot replace the old node enrollment: {error:?}")),
         }
     }
+    if current.is_some() {
+        return Err(format!("node {node} already exists without an enrollment credential"));
+    }
     let secret = json!({
         "apiVersion": "v1",
         "kind": "Secret",
-        "metadata": {"name": name, "namespace": "kube-system", "labels": {"litek8s.dev/node-password": node}},
+        "metadata": {"name": name, "namespace": "kube-system", "labels": {"litek8s.dev/node-password": node},
+            "annotations": {ENROLLMENT_OWNER: "pending"}},
         "type": "litek8s.dev/node-password",
         "data": {"hash": hash},
     });
     match api.create_object("", "secrets", Some("kube-system"), secret) {
-        Ok(_) => Ok(()),
+        Ok(secret) => Ok(pending_owner(&secret)),
         Err(e) if e.is_already_exists() => check_node_password(api, node, password),
         Err(e) => Err(e.to_string()),
     }
@@ -483,9 +501,21 @@ pub(crate) fn allocate_pod_cidrs(
     requested_v6: Option<&str>,
     provided_node_ip: Option<&str>,
 ) -> Result<Vec<String>, ApiError> {
+    allocate_pod_cidrs_for_enrollment(api, node, requested, requested_v6, provided_node_ip, None)
+}
+
+fn allocate_pod_cidrs_for_enrollment(
+    api: &ApiState, node: &str, requested: Option<&str>, requested_v6: Option<&str>, provided_node_ip: Option<&str>,
+    enrollment_owner: Option<&str>,
+) -> Result<Vec<String>, ApiError> {
     let _guard = api.join_lock().lock().unwrap();
     let net = api.cluster_network();
     let existing = api.get_object("", "nodes", "", node);
+    if let Some(owner) = enrollment_owner && let Some(current) = &existing
+        && current["metadata"]["annotations"][ENROLLMENT_OWNER] != owner
+    {
+        return Err(ApiError::new(hyper::StatusCode::FORBIDDEN, "Forbidden", "Node belongs to another registration"));
+    }
     let external_cloud = api.integrations().cloud_provider == crate::integrations::CloudProvider::External;
     let (nodes, _) = api.store().list("", "nodes", None);
     let cidrs_of = |n: &Value| -> Vec<Cidr> {
@@ -534,12 +564,15 @@ pub(crate) fn allocate_pod_cidrs(
             }
         }
         None => {
-            let obj = json!({
+            let mut obj = json!({
                 "apiVersion": "v1",
                 "kind": "Node",
                 "metadata": {"name": node, "labels": {"kubernetes.io/hostname": node}},
                 "spec": {"podCIDR": cidrs[0], "podCIDRs": pod_cidrs},
             });
+            if let Some(owner) = enrollment_owner {
+                obj["metadata"]["annotations"][ENROLLMENT_OWNER] = json!(owner);
+            }
             create_agent_node(api, obj, provided_node_ip)?;
         }
     }
@@ -697,9 +730,10 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     if request.service_dataplane != service_dataplane {
         return Err(ApiError::bad_request(format!("agent Service dataplane {} does not match cluster dataplane {}", request.service_dataplane.name(), service_dataplane.name())));
     }
-    let scoped = authorize(api, authorization, &request.node, password)?;
+    let (scoped, pending) = authorize(api, authorization, &request.node, password)?;
     let provided_node_ip = provided_node_ip_annotation(request.provided_node_ip, request.provided_node_ip_v6);
-    let cidrs = allocate_pod_cidrs(api, &request.node, request.pod_cidr.as_deref(), request.pod_cidr_v6.as_deref(), provided_node_ip.as_deref())?;
+    let cidrs = allocate_pod_cidrs_for_enrollment(api, &request.node, request.pod_cidr.as_deref(),
+        request.pod_cidr_v6.as_deref(), provided_node_ip.as_deref(), pending.as_deref())?;
     if bind_node_password(api, &request.node, password, scoped).is_none() {
         return Err(ApiError::new(hyper::StatusCode::FORBIDDEN, "Forbidden", "unable to pin the enrolled Node identity"));
     }
@@ -1191,6 +1225,10 @@ mod tests {
             &api, auth, password, &serde_json::to_vec(&json!({"node": node})).unwrap(),
         );
         assert!(join(&auth, "worker-b").is_err());
+        api.create_object("", "nodes", None, json!({"metadata": {"name": "local-control-plane"}}))
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        let legacy = format!("Bearer {}", api.agent_token());
+        assert!(join(&legacy, "local-control-plane").is_err());
         assert!(authorize_connection(&api, &auth, "worker-a", password).is_err());
         let response = join(&auth, "worker-a").map_err(|error| anyhow::anyhow!(error.message))?;
         assert_eq!(response["workerPasswordAuth"], true);

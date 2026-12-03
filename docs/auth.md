@@ -152,8 +152,8 @@ the cluster CA and can enroll that name once during its lifetime.
 After a successful enrollment, the worker uses its own password on verified
 TLS connections. Keep its node directory private and persistent. Deleting
 the Node or its password record invalidates the enrolled identity and
-closes existing sessions. To enroll a replacement, provision a fresh token
-and node directory. Issue a new token if enrollment was interrupted before
+closes existing sessions. Remove the old Node before provisioning a fresh
+token and node directory for a replacement. Issue a new token if enrollment was interrupted before
 the server committed the worker credential.
 
 ## Structured JWT authentication
