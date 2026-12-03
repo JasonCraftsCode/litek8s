@@ -83,7 +83,7 @@ pub(crate) fn foreground(api: &ApiState, ns: &str, encoded: &str) -> Result<supe
     let key = ObjectKey::new(group, resource, ns, name);
     let observed = if let Some(peer) = crate::kube::events::peer(&key) {
         let Some(owner) = api.event_gc_owner(key.clone(), peer)? else { return Ok(None) };
-        PropagationOwner::Event(owner)
+        PropagationOwner::Event(Box::new(owner))
     } else {
         let Some(owner) = api.store().get(&key) else { return Ok(None) };
         PropagationOwner::Ordinary(owner)
@@ -167,14 +167,14 @@ pub(crate) fn foreground(api: &ApiState, ns: &str, encoded: &str) -> Result<supe
 
 enum PropagationOwner {
     Ordinary(Value),
-    Event(EventGcOwner),
+    Event(Box<EventGcOwner>),
 }
 
 fn finish_propagation(
     api: &ApiState, key: &ObjectKey, owner: PropagationOwner, finalizer: &str,
 ) -> Result<super::Requeue, crate::kube::server::ApiError> {
     let result = match owner {
-        PropagationOwner::Event(event) => api.remove_event_finalizer(event, finalizer),
+        PropagationOwner::Event(event) => api.remove_event_finalizer(*event, finalizer),
         PropagationOwner::Ordinary(mut done) => {
             if let Some(f) = done.pointer_mut("/metadata/finalizers").and_then(Value::as_array_mut) {
                 f.retain(|x| x.as_str() != Some(finalizer));
