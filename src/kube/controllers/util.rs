@@ -393,18 +393,27 @@ pub(crate) fn record_event_counted(api: &ApiState, obj: &Value, type_: &str, rea
 }
 
 pub(crate) fn record_event(api: &ApiState, obj: &Value, type_: &str, reason: &str, message: &str, component: &str) {
-    let (ns, name) = ns_name(obj);
-    let ns = if ns.is_empty() { "default".to_string() } else { ns };
-    let now = rfc3339(now());
+    let ns = s(obj, "/metadata/namespace");
+    let ns = if ns.is_empty() { "default" } else { ns };
+    let event = event_object(obj, &event_name(obj), type_, reason, message, component);
+    let _ = api.create_object("", "events", Some(ns), event);
+}
+
+pub(crate) fn event_name(obj: &Value) -> String {
     let mut suffix = [0u8; 8];
     use rand_core::RngCore;
     rand_core::OsRng.fill_bytes(&mut suffix);
-    let event = json!({
+    format!("{}.{}", name(obj), hex::encode(suffix))
+}
+
+pub(crate) fn event_object(obj: &Value, event_name: &str, type_: &str, reason: &str, message: &str, component: &str) -> Value {
+    let now = rfc3339(now());
+    json!({
         "apiVersion": "v1",
         "kind": "Event",
-        "metadata": {"name": format!("{name}.{}", hex::encode(suffix))},
+        "metadata": {"name": event_name},
         "involvedObject": {
-            "apiVersion": s(obj, "/apiVersion"), "kind": s(obj, "/kind"), "name": name,
+            "apiVersion": s(obj, "/apiVersion"), "kind": s(obj, "/kind"), "name": name(obj),
             "namespace": s(obj, "/metadata/namespace"), "uid": uid(obj),
             "resourceVersion": s(obj, "/metadata/resourceVersion"),
         },
@@ -417,6 +426,5 @@ pub(crate) fn record_event(api: &ApiState, obj: &Value, type_: &str, reason: &st
         "firstTimestamp": now,
         "lastTimestamp": now,
         "count": 1,
-    });
-    let _ = api.create_object("", "events", Some(&ns), event);
+    })
 }

@@ -310,6 +310,20 @@ impl Multi {
         *self.active.borrow()
     }
 
+    #[cfg(test)]
+    pub(super) fn test_writer(term: i64) -> Result<Self> {
+        let tls = ServerTls::load_or_create(None, [0; 32])?;
+        Ok(Self {
+            address: "localhost:6443".into(),
+            endpoint: "127.0.0.1:6443".parse()?,
+            peers: Peers::new(tls.ca_pem(), "fixture")?,
+            record: b"fixture-writer".to_vec(),
+            active: watch::Sender::new(Some(term)),
+            bootstrapped: AtomicI64::new(term),
+            election: Mutex::new(true),
+        })
+    }
+
     pub(crate) fn mark_bootstrapped(&self, term: i64) {
         self.bootstrapped.store(term, Ordering::Release);
     }

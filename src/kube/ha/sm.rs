@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::log::SnapshotNotifier;
-use super::types::{Applied, Command, EVENT_GUARD_GENERATION, ServerNode, TypeConfig, required_guard_generation};
+use super::types::{Applied, Command, EVENT_GUARD_GENERATION, ServerNode, TypeConfig, event_guard_generation};
 use crate::kube::encryption::Encryption;
 use crate::kube::store::{self, ObjectKey, Store, StoreError};
 
@@ -62,6 +62,8 @@ struct Header {
     meta: SnapshotMeta<NodeId, ServerNode>,
     rv: u64,
     sessions: Sessions,
+    // Keep the Piece 14a wire field. This tracks Event guards independently
+    // of the Scale generations in membership and the retained log.
     #[serde(default)]
     guard_generation: Option<u32>,
     // Snapshots written before object counts were added omit this field.
@@ -334,10 +336,10 @@ impl StateMachine {
         self.sessions = snapshot.header.sessions;
     }
 
-    fn apply_command(&mut self, index: u64, cmd: Command) -> Result<Value, StoreError> {
-        // Even an entry rejected by its guard is incompatible history:
-        // an older learner would apply it during log catch-up.
-        self.guard_generation.fetch_max(required_guard_generation(&cmd.mutation), Ordering::Release);
+    fn apply_command(&mut self, index: u64, term: u64, cmd: Command) -> Result<Value, StoreError> {
+        // A rejected command still requires compatible replay until the
+        // log is compacted, and the Event history floor survives compaction.
+        self.guard_generation.fetch_max(event_guard_generation(&cmd.mutation), Ordering::Release);
         let session = self.sessions.0.entry(cmd.session).or_default();
         session.last_index = index;
         // Answered and acknowledged: the proposer stopped waiting long ago.
@@ -350,7 +352,14 @@ impl StateMachine {
                 .ok_or_else(|| StoreError::Unavailable("applied, but the result is no longer available".into())),
             Some(Outcome::Err(e)) => Err(e),
             None => {
-                let result = self.store.apply(&cmd.mutation);
+                // A decision captured in one term must not apply after this
+                // process commits it in a later term. The check is on the
+                // log entry, so every member reaches the same conflict.
+                let result = if cmd.mutation.term.is_some_and(|expected| expected != term) {
+                    Err(StoreError::Conflict)
+                } else {
+                    self.store.apply(&cmd.mutation)
+                };
                 let outcome = match &result {
                     Ok(obj) => Outcome::Ok { key: cmd.mutation.key.clone(), rv: store::resource_version(obj).unwrap_or(0) },
                     Err(e) => Outcome::Err(e.clone()),
@@ -433,7 +442,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     out.push(Applied(None));
                 }
                 EntryPayload::Normal(cmd) => {
-                    let result = self.apply_command(entry.log_id.index, cmd);
+                    let result = self.apply_command(entry.log_id.index, entry.log_id.leader_id.term, cmd);
                     out.push(Applied(Some(result)));
                 }
             }
@@ -484,10 +493,13 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let dir = self.dir.clone();
         let expected = meta.clone();
         let encryption = self.encryption.clone();
-        let restored = tokio::task::spawn_blocking(move || persist_received_snapshot(file, &dir, &expected, encryption.as_deref()))
-            .await
-            .map_err(|e| snap_err(ErrorVerb::Write, e))?
-            .map_err(|e| snap_err(ErrorVerb::Write, std::io::Error::other(format!("{e:#}"))))?;
+        let guard_generation = self.guard_generation.load(Ordering::Acquire);
+        let restored = tokio::task::spawn_blocking(move || {
+            persist_received_snapshot(file, &dir, &expected, encryption.as_deref(), guard_generation)
+        })
+        .await
+        .map_err(|e| snap_err(ErrorVerb::Write, e))?
+        .map_err(|e| snap_err(ErrorVerb::Write, std::io::Error::other(format!("{e:#}"))))?;
         self.restore_snapshot(restored);
         if let (Some(notifier), Some(id)) = (&self.snapshot_notifier, self.applied) {
             notifier.saved(id.index);
@@ -524,11 +536,17 @@ fn persist_received_snapshot(
     dir: &Path,
     meta: &SnapshotMeta<NodeId, ServerNode>,
     encryption: Option<&Encryption>,
+    guard_generation: u32,
 ) -> anyhow::Result<RestoredSnapshot> {
     let mut records = Vec::new();
     let mut header = read_snapshot(&mut file, encryption, |key, rv, obj| records.push((key, rv, obj)))?;
     ensure!(header.meta == *meta, "Raft snapshot header does not match transfer metadata");
     header.objects = Some(records.len());
+    // A snapshot from another member cannot erase a local Event history requirement.
+    let incoming_generation = header.required_guard_generation();
+    if guard_generation > incoming_generation {
+        header.guard_generation = Some(guard_generation);
+    }
     // Apply this member's write policy, even when the sender uses a
     // different first key during rotation or is still writing plaintext.
     write_snapshot(
@@ -569,6 +587,9 @@ mod tests {
                 precondition: None,
                 absent: None,
                 object,
+                guard: None,
+                guards: Vec::new(),
+                term: None,
             },
         }
     }
@@ -590,6 +611,14 @@ mod tests {
         assert_eq!(follower.guard_generation().load(Ordering::Acquire), 0);
         follower.install_snapshot(&snapshot.meta, snapshot.snapshot).await?;
         assert_eq!(follower.guard_generation().load(Ordering::Acquire), EVENT_GUARD_GENERATION);
+
+        // A newer snapshot with a lower reported requirement cannot erase
+        // a guarded command this member already applied.
+        let legacy_dir = tempfile::tempdir()?;
+        let mut legacy = StateMachine::open(legacy_dir.path(), Arc::new(Store::open(None)?))?;
+        legacy.apply(entries(vec![cmd(2, 1, MutationKind::Create, "ordinary", None, Some(1))], 2)).await?;
+        let snapshot = legacy.get_snapshot_builder().await.build_snapshot().await?;
+        follower.install_snapshot(&snapshot.meta, snapshot.snapshot).await?;
         drop(follower);
         let restarted = StateMachine::open(follower_dir.path(), store)?;
         assert_eq!(restarted.guard_generation().load(Ordering::Acquire), EVENT_GUARD_GENERATION);
@@ -876,5 +905,22 @@ mod tests {
         later.acked = 3;
         sm.apply(entries(vec![later], 5)).await.unwrap();
         assert_eq!(sm.sessions.0[&7].done.keys().copied().collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fenced_decision_conflicts_in_a_later_term() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(None).unwrap());
+        let mut sm = StateMachine::open(dir.path(), store.clone()).unwrap();
+        sm.apply(entries(vec![cmd(1, 1, MutationKind::Create, "a", None, Some(1))], 1)).await.unwrap();
+        let mut same_term = cmd(1, 2, MutationKind::Update, "a", Some(1), Some(2));
+        same_term.mutation.term = Some(1);
+        let ok = sm.apply(vec![Entry { log_id: LogId::new(CommittedLeaderId::new(1, 1), 2), payload: EntryPayload::Normal(same_term) }]).await.unwrap();
+        assert!(ok[0].0.as_ref().unwrap().is_ok());
+        let mut later = cmd(1, 3, MutationKind::Update, "a", None, Some(3));
+        later.mutation.term = Some(1);
+        let conflict = sm.apply(vec![Entry { log_id: LogId::new(CommittedLeaderId::new(9, 9), 3), payload: EntryPayload::Normal(later) }]).await.unwrap();
+        assert!(matches!(conflict[0].0, Some(Err(StoreError::Conflict))));
+        assert_eq!(store.get(&ObjectKey::new("", "configmaps", "default", "a")).unwrap()["data"]["v"], "2");
     }
 }

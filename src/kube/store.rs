@@ -119,10 +119,62 @@ pub enum MutationKind {
     Delete,
 }
 
+/// Another object's resourceVersion that must still match when this
+/// mutation is applied. A Scale write carries the CRD revision it read the
+/// replica path from, and may carry the deciding HPA revision in
+/// [`Mutation::guards`], so neither can commit underneath the write.
+///
+/// Older voters deserialize the log with these fields absent and ignore
+/// them. They would commit the object at an index where a current voter
+/// returns conflict. The leader proposes a fenced write only when every
+/// member has advertised support for the checks that write uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionGuard {
+    pub key: ObjectKey,
+    pub rv: u64,
+}
+
+/// Revisions and the captured writer term checked with the target's own
+/// resourceVersion when the mutation is applied.
+#[derive(Debug, Clone, Default)]
+pub struct CommitFence {
+    pub guard: Option<RevisionGuard>,
+    pub guards: Vec<RevisionGuard>,
+    pub term: Option<u64>,
+}
+
+impl CommitFence {
+    pub(crate) fn revisions(&self) -> impl Iterator<Item = &RevisionGuard> {
+        self.guard.iter().chain(self.guards.iter())
+    }
+}
+
+struct LocalPreconditions<'a> {
+    expected_rv: Option<u64>,
+    peer_revision: Option<&'a (ObjectKey, u64)>,
+    absent: Option<&'a ObjectKey>,
+}
+
 /// One store mutation, self-contained: its preconditions are checked when
 /// it is applied. In HA mode this is what the Raft log carries, so every
 /// server applies the same mutations in the same order and assigns the same
 /// resourceVersions.
+///
+/// Piece 14a encrypts selected object bytes. This envelope is the contract
+/// that encryption has to keep:
+/// - The operation, target, revision and absence checks, and writer term
+///   stay outside ciphertext. Encryption wraps only `object`. WAL records
+///   and snapshots describe state. A fence is checked once, at apply.
+/// - A field that changes that decision is written only after every member
+///   advertises a generation that applies it. An older decoder drops unknown
+///   fields and would commit a different object at the same index.
+/// - Encryption is a later generation with the same rule. A member that
+///   cannot decrypt fails the apply. It does not store the ciphertext as the
+///   object and it does not drop the wrapper.
+/// - Fence checks compare resourceVersions. They do not decrypt the guarded
+///   object, so a missing key does not change their outcome.
+/// - `term` identifies the writer. Raft compares it with the log entry's
+///   term and multi-server etcd with the writer key's modification revision.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mutation {
     pub kind: MutationKind,
@@ -131,18 +183,27 @@ pub struct Mutation {
     pub expected_rv: Option<u64>,
     /// A second object must remain at this revision when the mutation commits.
     /// Baseline `9957e58` ignores this field. Propose it only when every Raft
-    /// voter publishes that it enforces the field; otherwise the voters that
-    /// understand it can reject the entry while a baseline voter applies it
+    /// member publishes that it enforces the field. Members that
+    /// understand it can reject the entry while a baseline member applies it
     /// and advances the store revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precondition: Option<(ObjectKey, u64)>,
     /// This key must be absent when the mutation commits. Same compatibility
-    /// rule as `precondition`: baseline and the direct parent ignore it.
+    /// rule as `precondition`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absent: Option<ObjectKey>,
     /// The object to store (create/update), as compact JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object: Option<Box<serde_json::value::RawValue>>,
+    /// Checked under the same lock as `expected_rv`, before the write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<RevisionGuard>,
+    /// Further revisions checked with `guard`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guards: Vec<RevisionGuard>,
+    /// Writer term captured with the decision. Older Raft decoders ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<u64>,
 }
 
 impl Mutation {
@@ -150,14 +211,14 @@ impl Mutation {
         let object = object
             .map(|o| serde_json::value::to_raw_value(&o).map_err(|e| StoreError::Unavailable(format!("unencodable object: {e}"))))
             .transpose()?;
-        Ok(Self {
-            kind,
-            key,
-            expected_rv,
-            precondition: None,
-            absent: None,
-            object,
-        })
+        Ok(Self { kind, key, expected_rv, precondition: None, absent: None, object, guard: None, guards: Vec::new(), term: None })
+    }
+
+    pub(crate) fn with_fence(mut self, fence: CommitFence) -> Self {
+        self.guard = fence.guard;
+        self.guards = fence.guards;
+        self.term = fence.term;
+        self
     }
 }
 
@@ -729,9 +790,14 @@ impl Store {
     }
 
     pub fn create(&self, key: ObjectKey, object: Value) -> Result<Value, StoreError> {
-        self.create_checked(key, object, None)
+        self.create_fenced(key, object, CommitFence::default())
     }
 
+    pub(crate) fn create_fenced(&self, key: ObjectKey, object: Value, fence: CommitFence) -> Result<Value, StoreError> {
+        self.mutate_fenced(MutationKind::Create, key, Some(object), None, fence, None)
+    }
+
+    #[cfg(test)]
     pub(crate) fn create_checked(
         &self, key: ObjectKey, object: Value, precondition: Option<(ObjectKey, u64)>,
     ) -> Result<Value, StoreError> {
@@ -746,30 +812,71 @@ impl Store {
         object: Value,
         expected_rv: Option<u64>,
     ) -> Result<Value, StoreError> {
-        self.mutate(MutationKind::Update, key, Some(object), expected_rv, None)
+        self.update_fenced(key, object, expected_rv, CommitFence::default())
+    }
+
+    /// [`Self::update`] that also requires `guard` to still be at `guard.rv`.
+    pub fn update_guarded(
+        &self,
+        key: ObjectKey,
+        object: Value,
+        expected_rv: Option<u64>,
+        guard: RevisionGuard,
+    ) -> Result<Value, StoreError> {
+        self.update_fenced(key, object, expected_rv, CommitFence { guard: Some(guard), ..CommitFence::default() })
+    }
+
+    /// [`Self::update`] that checks every revision in `fence` at apply time.
+    /// The replicated backend enforces any captured writer term.
+    pub fn update_fenced(
+        &self,
+        key: ObjectKey,
+        object: Value,
+        expected_rv: Option<u64>,
+        fence: CommitFence,
+    ) -> Result<Value, StoreError> {
+        self.mutate_fenced(MutationKind::Update, key, Some(object), expected_rv, fence, None)
     }
 
     pub fn delete(&self, key: &ObjectKey, expected_rv: Option<u64>) -> Result<Value, StoreError> {
-        self.mutate(MutationKind::Delete, key.clone(), None, expected_rv, None)
+        self.delete_fenced(key, expected_rv, CommitFence::default())
+    }
+
+    pub(crate) fn delete_fenced(&self, key: &ObjectKey, expected_rv: Option<u64>, fence: CommitFence) -> Result<Value, StoreError> {
+        self.mutate_fenced(MutationKind::Delete, key.clone(), None, expected_rv, fence, None)
     }
 
     pub(crate) fn mutate(
         &self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>,
         precondition: Option<(ObjectKey, u64)>,
     ) -> Result<Value, StoreError> {
+        self.mutate_fenced(kind, key, object, expected_rv, CommitFence::default(), precondition)
+    }
+
+    fn mutate_fenced(
+        &self,
+        kind: MutationKind,
+        key: ObjectKey,
+        object: Option<Value>,
+        expected_rv: Option<u64>,
+        fence: CommitFence,
+        precondition: Option<(ObjectKey, u64)>,
+    ) -> Result<Value, StoreError> {
         match self.replicator.get() {
             Some(replicator) => {
-                let mut mutation = Mutation::new(kind, key, object, expected_rv)?;
+                let mut mutation = Mutation::new(kind, key, object, expected_rv)?.with_fence(fence);
                 mutation.precondition = precondition;
                 replicator.replicate(mutation)
             }
-            None => self.apply_local(kind, key, object, expected_rv, (precondition.as_ref(), None), true),
+            None => self.apply_local(kind, key, object, fence.revisions(), LocalPreconditions {
+                expected_rv,
+                peer_revision: precondition.as_ref(),
+                absent: None,
+            }, true),
         }
     }
 
-    /// Apply `mutation` locally or through the replicator, including an
-    /// absence check. Raft proposers must refuse the mutation first when a
-    /// voter would ignore `precondition` or `absent`.
+    /// Commit a prepared mutation with all of its checks.
     pub(crate) fn commit_mutation(&self, mutation: Mutation) -> Result<Value, StoreError> {
         match self.replicator.get() {
             Some(replicator) => replicator.replicate(mutation),
@@ -791,22 +898,28 @@ impl Store {
             None => None,
         };
         self.apply_local(
-            mutation.kind,
-            mutation.key.clone(),
-            object,
-            mutation.expected_rv,
-            (mutation.precondition.as_ref(), mutation.absent.as_ref()),
+            mutation.kind, mutation.key.clone(), object,
+            mutation.guard.iter().chain(&mutation.guards),
+            LocalPreconditions {
+                expected_rv: mutation.expected_rv,
+                peer_revision: mutation.precondition.as_ref(),
+                absent: mutation.absent.as_ref(),
+            },
             check_ports,
         )
     }
 
-    fn apply_local(
-        &self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>,
-        (precondition, absent): (Option<&(ObjectKey, u64)>, Option<&ObjectKey>),
+    fn apply_local<'a>(
+        &self,
+        kind: MutationKind,
+        key: ObjectKey,
+        object: Option<Value>,
+        guards: impl Iterator<Item = &'a RevisionGuard>,
+        LocalPreconditions { expected_rv, peer_revision, absent }: LocalPreconditions<'_>,
         check_ports: bool,
     ) -> Result<Value, StoreError> {
         let mut inner = self.inner.lock().unwrap();
-        if let Some((other, rv)) = precondition
+        if let Some((other, rv)) = peer_revision
             && inner.objects.get(other).map(|stored| stored.rv) != Some(*rv)
         {
             return Err(StoreError::Conflict);
@@ -821,6 +934,9 @@ impl Store {
                 if inner.objects.contains_key(&key) {
                     return Err(StoreError::AlreadyExists);
                 }
+                if !guards_hold(&inner, guards) {
+                    return Err(StoreError::Conflict);
+                }
                 if check_ports {
                     check_service_ports(&inner, &key, object.as_ref())?;
                 }
@@ -830,7 +946,7 @@ impl Store {
                 let Some(current) = inner.objects.get(&key) else {
                     return Err(StoreError::NotFound);
                 };
-                if expected_rv.is_some_and(|expected| current.rv != expected) {
+                if expected_rv.is_some_and(|expected| current.rv != expected) || !guards_hold(&inner, guards) {
                     return Err(StoreError::Conflict);
                 }
                 if kind == MutationKind::Update {
@@ -1506,6 +1622,10 @@ pub(crate) fn introduced_service_port_conflict(
     None
 }
 
+fn guards_hold<'a>(inner: &Inner, mut guards: impl Iterator<Item = &'a RevisionGuard>) -> bool {
+    guards.all(|guard| inner.objects.get(&guard.key).is_some_and(|current| current.rv == guard.rv))
+}
+
 fn check_service_ports(
     inner: &Inner,
     key: &ObjectKey,
@@ -1636,6 +1756,21 @@ mod tests {
         store.delete(&key("a"), None).unwrap();
         assert_eq!(store.get(&key("a")), None);
         assert_eq!(store.delete(&key("a"), None), Err(StoreError::NotFound));
+    }
+
+    #[test]
+    fn guarded_update_is_atomic_with_the_other_revision() {
+        let store = Store::open(None).unwrap();
+        let target = store.create(key("target"), cm("target")).unwrap();
+        let crd_key = ObjectKey::new("apiextensions.k8s.io", "customresourcedefinitions", "", "widgets.example");
+        let crd = store.create(crd_key.clone(), json!({"metadata": {"name": "widgets.example"}, "spec": {"path": ".spec.count"}})).unwrap();
+        let guard = RevisionGuard { key: crd_key.clone(), rv: resource_version(&crd).unwrap() };
+        let updated = store.update_guarded(key("target"), cm("target"), resource_version(&target), guard.clone()).unwrap();
+        assert_eq!(resource_version(&updated), Some(3));
+        store.update(crd_key, json!({"metadata": {"name": "widgets.example"}, "spec": {"path": ".spec.wanted"}}), None).unwrap();
+        let stale = store.update_guarded(key("target"), json!({"metadata": {"name": "target"}, "data": {"moved": "1"}}), resource_version(&updated), guard);
+        assert_eq!(stale, Err(StoreError::Conflict));
+        assert!(store.get(&key("target")).unwrap()["data"].is_null());
     }
 
     #[test]
@@ -2086,6 +2221,89 @@ mod tests {
         assert_eq!(health, StoreError::ServicePortInUse(30070, None));
     }
 
+    #[test]
+    fn an_old_decoder_drops_the_guard_and_commits_a_different_result() {
+        let store = Store::open(None).unwrap();
+        let crd_key = ObjectKey::new("apiextensions.k8s.io", "customresourcedefinitions", "", "widgets.example");
+        store.create(crd_key.clone(), json!({"metadata": {"name": "widgets.example"}})).unwrap();
+        let crd_rv = store.resource_version_of(&crd_key).unwrap();
+        store.create(key("widget"), cm("widget")).unwrap();
+        let widget_rv = store.resource_version_of(&key("widget")).unwrap();
+        let mut crd = store.get(&crd_key).unwrap();
+        crd["spec"] = json!({"changed": true});
+        store.update(crd_key.clone(), crd, Some(crd_rv)).unwrap();
+
+        let mut mutation = Mutation::new(MutationKind::Update, key("widget"), Some(cm("scaled")), Some(widget_rv)).unwrap();
+        mutation.guard = Some(RevisionGuard { key: crd_key, rv: crd_rv });
+        let bytes = serde_json::to_vec(&mutation).unwrap();
+        let rv_before = store.current_rv();
+        assert!(matches!(store.apply(&mutation), Err(StoreError::Conflict)));
+        assert_eq!(store.current_rv(), rv_before, "a rejected guard does not consume a resourceVersion");
+        assert_eq!(store.get(&key("widget")).unwrap()["metadata"]["name"], "widget");
+
+        // The previous binary's Mutation has no guard field. Serde drops it.
+        #[derive(serde::Deserialize)]
+        struct OldMutation {
+            kind: MutationKind,
+            key: ObjectKey,
+            #[serde(default)]
+            expected_rv: Option<u64>,
+            #[serde(default)]
+            object: Option<Box<serde_json::value::RawValue>>,
+        }
+        let old: OldMutation = serde_json::from_slice(&bytes).unwrap();
+        let ignored = Mutation { kind: old.kind, key: old.key, expected_rv: old.expected_rv, precondition: None, absent: None, object: old.object, guard: None, guards: Vec::new(), term: None };
+        let stored = store.apply(&ignored).unwrap();
+        assert_eq!(stored["metadata"]["name"], "scaled");
+        assert_ne!(store.current_rv(), rv_before);
+    }
+
+    #[test]
+    fn every_revision_fence_is_checked_before_the_write() {
+        let store = Store::open(None).unwrap();
+        let crd = ObjectKey::new("apiextensions.k8s.io", "customresourcedefinitions", "", "widgets.example");
+        let hpa = ObjectKey::new("autoscaling", "horizontalpodautoscalers", "default", "web");
+        store.create(crd.clone(), json!({"metadata": {"name": "widgets.example"}})).unwrap();
+        store.create(hpa.clone(), json!({"metadata": {"name": "web", "namespace": "default"}})).unwrap();
+        store.create(key("widget"), cm("widget")).unwrap();
+        let crd_rv = store.resource_version_of(&crd).unwrap();
+        let hpa_rv = store.resource_version_of(&hpa).unwrap();
+        let widget_rv = store.resource_version_of(&key("widget")).unwrap();
+        let mut moved = store.get(&hpa).unwrap();
+        moved["spec"] = json!({"maxReplicas": 4});
+        store.update(hpa.clone(), moved, Some(hpa_rv)).unwrap();
+
+        let rejected = store
+            .update_fenced(
+                key("widget"),
+                cm("scaled"),
+                Some(widget_rv),
+                CommitFence {
+                    guard: Some(RevisionGuard { key: crd.clone(), rv: crd_rv }),
+                    guards: vec![RevisionGuard { key: hpa.clone(), rv: hpa_rv }],
+                    term: Some(7),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(rejected, StoreError::Conflict));
+        assert_eq!(store.get(&key("widget")).unwrap()["metadata"]["name"], "widget");
+
+        let hpa_rv = store.resource_version_of(&hpa).unwrap();
+        let widget_rv = store.resource_version_of(&key("widget")).unwrap();
+        let updated = store
+            .update_fenced(
+                key("widget"),
+                cm("scaled"),
+                Some(widget_rv),
+                CommitFence {
+                    guard: Some(RevisionGuard { key: crd, rv: crd_rv }),
+                    guards: vec![RevisionGuard { key: hpa, rv: hpa_rv }],
+                    term: Some(7),
+                },
+            )
+            .unwrap();
+        assert_eq!(updated["metadata"]["name"], "scaled");
+    }
     #[test]
     fn wal_encryption_migrates_rotates_restores_and_rolls_back() {
         let dir = tempfile::tempdir().unwrap();

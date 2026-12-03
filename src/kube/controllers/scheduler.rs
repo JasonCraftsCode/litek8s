@@ -1803,8 +1803,8 @@ mod tests {
         assert!(api.store().list("", "persistentvolumes", None).0.is_empty());
     }
 
-    #[test]
-    fn unselected_static_backing_blocks_scheduling_and_preemption_until_pv_update() {
+    #[tokio::test]
+    async fn unselected_static_backing_blocks_scheduling_and_preemption_until_pv_update() {
         use crate::kube::store::ObjectKey;
 
         for cpu_full in [true, false] {
@@ -1840,7 +1840,7 @@ mod tests {
             high["containers"] = json!([container("500m", "1Mi")]);
             add_pod(&api, "high", high);
             let key = WorkKey::new(Kind::Schedule, "default", "high");
-            manager.reconcile(&key);
+            manager.reconcile(&key).await;
             assert_eq!(node_of(&api, "high"), "");
             assert!(events(&api, "Preempted").is_empty());
             assert_eq!(s(&get_pod(&api, "high").unwrap(), "/status/nominatedNodeName"), "");
@@ -1860,21 +1860,21 @@ mod tests {
             assert!(manager.queue.contains(&key));
 
             let rv = api.store().current_rv();
-            manager.process();
+            manager.process().await;
             if cpu_full {
                 assert!(evicted(&api, "low"));
                 assert_eq!(events(&api, "Preempted").len(), 1);
                 for event in api.store().subscribe(Some(rv)).unwrap().backlog {
                     manager.observe(&event);
                 }
-                manager.process();
+                manager.process().await;
             }
             assert_eq!(node_of(&api, "high"), "a");
         }
     }
 
-    #[test]
-    fn storage_class_creation_or_update_unblocks_preemption() {
+    #[tokio::test]
+    async fn storage_class_creation_or_update_unblocks_preemption() {
         for class_exists in [false, true] {
             let api = Arc::new(new_api());
             let mut manager = Manager::new(api.clone());
@@ -1897,7 +1897,7 @@ mod tests {
                 class = api.create_object("storage.k8s.io", "storageclasses", None, class).unwrap();
             }
             let key = WorkKey::new(Kind::Schedule, "default", "high");
-            assert!(manager.reconcile(&key).is_none());
+            assert!(manager.reconcile(&key).await.is_none());
             assert!(manager.unschedulable.contains(&("default".to_string(), "high".to_string())));
             let reason = if class_exists {
                 "0/1 nodes are available: node did not support local provisioning topology."
@@ -1933,13 +1933,13 @@ mod tests {
             observe_class_change(&mut manager, rv);
             assert!(manager.queue.contains(&key));
             let rv = api.store().current_rv();
-            manager.process();
+            manager.process().await;
             assert!(evicted(&api, "low"));
             assert_eq!(events(&api, "Preempted").len(), 1);
             for event in api.store().subscribe(Some(rv)).unwrap().backlog {
                 manager.observe(&event);
             }
-            manager.process();
+            manager.process().await;
             assert_eq!(node_of(&api, "high"), "a");
             let claim = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
             let pv = api.get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName")).unwrap();
@@ -1948,8 +1948,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn storage_class_update_requeues_a_topology_blocked_pod() {
+    #[tokio::test]
+    async fn storage_class_update_requeues_a_topology_blocked_pod() {
         let api = Arc::new(new_api());
         let mut manager = Manager::new(api.clone());
         for (name, zone) in [("a", "east"), ("b", "west")] {
@@ -1974,7 +1974,7 @@ mod tests {
         add_spread_pod(&api, "waiting", waiting);
 
         let key = WorkKey::new(Kind::Schedule, "default", "waiting");
-        assert!(manager.reconcile(&key).is_none());
+        assert!(manager.reconcile(&key).await.is_none());
         assert!(manager.topology_blocked.contains(&("default".into(), "waiting".into())), "{}", scheduled_message(&api, "waiting"));
         assert_eq!(node_of(&api, "waiting"), "");
 
@@ -1985,7 +1985,7 @@ mod tests {
         let [event] = changes.backlog.as_slice() else { panic!("expected only the StorageClass update") };
         manager.observe(event);
         assert!(manager.queue.contains(&key));
-        manager.process();
+        manager.process().await;
         assert_eq!(node_of(&api, "waiting"), "b");
         let claim = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
         let volume = api.get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName")).unwrap();

@@ -202,6 +202,7 @@ struct Loc {
     offset: u64,
     len: u32,
     log_id: LogId<NodeId>,
+    generation: u32,
 }
 
 /// An appended entry the flusher has not written yet: reads take it from here.
@@ -286,6 +287,14 @@ impl SnapshotNotifier {
 pub struct LogReader {
     inner: Arc<Mutex<Inner>>,
     encryption: Option<Arc<Encryption>>,
+}
+
+impl LogReader {
+    /// The last retained entry an older learner cannot replay.
+    pub fn last_incompatible(&self, generation: u32) -> Option<u64> {
+        self.inner.lock().unwrap().index.iter().rev()
+            .find_map(|(index, loc)| (loc.generation > generation).then_some(*index))
+    }
 }
 
 fn segment_path(dir: &Path, first: u64) -> PathBuf {
@@ -393,7 +402,13 @@ impl LogStore {
                 let entry = decode_entry(payload, encryption.as_deref())
                     .with_context(|| format!("read Raft log {} at byte {pos}", path.display()))?;
                 next_index = entry.log_id.index.saturating_add(1);
-                index.insert(entry.log_id.index, Loc { segment: first, offset: pos as u64, len: len as u32, log_id: entry.log_id });
+                index.insert(entry.log_id.index, Loc {
+                    segment: first,
+                    offset: pos as u64,
+                    len: len as u32,
+                    log_id: entry.log_id,
+                    generation: super::types::entry_generation(&entry),
+                });
                 pos += HEADER + len;
             }
             if !data[pos..].iter().all(|b| *b == 0) {
@@ -440,6 +455,13 @@ impl LogStore {
         SnapshotNotifier(self.flusher.clone())
     }
 
+    pub fn reader(&self) -> LogReader {
+        LogReader {
+            inner: self.inner.clone(),
+            encryption: self.encryption.clone(),
+        }
+    }
+
     /// Where to put the Raft this log is given to, once it is started.
     pub fn raft_slot(&self) -> Arc<std::sync::OnceLock<openraft::Raft<TypeConfig>>> {
         self.raft.clone()
@@ -453,14 +475,14 @@ impl LogStore {
             .map(|entry| -> anyhow::Result<_> {
                 let payload = encode_entry(&entry, self.encryption.as_deref())?;
                 let len = u32::try_from(payload.len()).context("Raft entry is too large")?;
-                Ok((entry.log_id, payload, len))
+                Ok((entry.log_id, super::types::entry_generation(&entry), payload, len))
             })
             .collect::<anyhow::Result<Vec<_>>>()
             .map_err(|e| log_err(io::Error::other(format!("{e:#}"))))?;
         let mut records = Vec::new();
         {
             let mut inner = self.inner.lock().unwrap();
-            for (log_id, payload, len) in entries {
+            for (log_id, generation, payload, len) in entries {
                 let first = inner.active(log_id.index, HEADER as u64 + u64::from(len));
                 let seg = inner.segments.get_mut(&first).unwrap();
                 let mut bytes = Vec::with_capacity(HEADER + payload.len());
@@ -472,6 +494,7 @@ impl LogStore {
                     offset: seg.len,
                     len,
                     log_id,
+                    generation,
                 };
                 seg.len += bytes.len() as u64;
                 inner.seq += 1;
@@ -778,10 +801,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn get_log_reader(&mut self) -> Self::LogReader {
-        LogReader {
-            inner: self.inner.clone(),
-            encryption: self.encryption.clone(),
-        }
+        self.reader()
     }
 
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
@@ -968,12 +988,14 @@ mod tests {
                 .unwrap(),
             }),
         };
-        let expected = vec![
+        let mut expected: Vec<Entry<TypeConfig>> = vec![
             cmd(1, "secrets", "legacy-visible"),
             cmd(2, "secrets", "old-confidential"),
             cmd(3, "secrets", "new-confidential"),
             cmd(4, "configmaps", "public-visible"),
         ];
+        let EntryPayload::Normal(command) = &mut expected[2].payload else { unreachable!() };
+        command.mutation.term = Some(2);
         for (policy, range) in [(None, 0..1), (Some(old.clone()), 1..2), (Some(rotated.clone()), 2..4)] {
             let mut log = LogStore::open_with_encryption(dir.path(), policy, None).unwrap();
             append(&mut log, expected[range].to_vec()).await;
@@ -1008,6 +1030,7 @@ mod tests {
         }
         let mut log = LogStore::open_with_encryption(dir.path(), Some(rotated), None).unwrap();
         let mut reader = log.get_log_reader().await;
+        assert_eq!(reader.last_incompatible(super::super::types::SINGLE_MUTATION_GUARD), Some(3));
         let got = reader.try_get_log_entries(..).await.unwrap();
         assert_eq!(serde_json::to_value(got).unwrap(), serde_json::to_value(expected).unwrap());
 

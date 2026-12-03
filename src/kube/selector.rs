@@ -1,7 +1,7 @@
 //! Label and field selectors, as accepted by `?labelSelector=` and
 //! `?fieldSelector=` on list and watch requests.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, fmt};
 
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -111,6 +111,29 @@ impl LabelSelector {
                 .and_then(|value| value.parse::<i64>().ok())
                 .is_some_and(|value| value.cmp(want) == *order),
         })
+    }
+}
+
+impl fmt::Display for LabelSelector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, requirement) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            match requirement {
+                LabelRequirement::Equals(k, v) => write!(f, "{k}={v}"),
+                LabelRequirement::NotEquals(k, v) => write!(f, "{k}!={v}"),
+                LabelRequirement::In(k, values) => write!(f, "{k} in ({})", values.join(",")),
+                LabelRequirement::NotIn(k, values) => write!(f, "{k} notin ({})", values.join(",")),
+                LabelRequirement::Exists(k) => f.write_str(k),
+                LabelRequirement::DoesNotExist(k) => write!(f, "!{k}"),
+                LabelRequirement::Compare(k, order, v) => {
+                    let op = if *order == Ordering::Greater { '>' } else { '<' };
+                    write!(f, "{k}{op}{v}")
+                }
+            }?;
+        }
+        Ok(())
     }
 }
 
