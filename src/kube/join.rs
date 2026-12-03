@@ -48,6 +48,10 @@ pub const NODE_HEADER: &str = "x-litek8s-node";
 const PASSWORD_SUFFIX: &str = ".node-password.litek8s";
 pub const SERVICE_CIDR: &str = "10.43.0.0/16";
 
+pub(crate) fn service_network_profile_key() -> super::store::ObjectKey {
+    super::store::ObjectKey::new(super::registry::INTERNAL_GROUP, "cluster-network", "", "service-network")
+}
+
 /// The cluster's pod network: each node gets one `/node_mask` of `cluster`.
 #[derive(Debug, Clone)]
 pub struct ClusterNetwork {

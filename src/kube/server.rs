@@ -445,7 +445,7 @@ impl ApiState {
         let key = ObjectKey::new("networking.k8s.io", "servicecidrs", "", "kubernetes");
         // This record is part of the WAL (or external store) and has no API
         // resource. The public ServiceCIDR is a projection of the configuration.
-        let profile_key = ObjectKey::new(super::registry::INTERNAL_GROUP, "cluster-network", "", "service-network");
+        let profile_key = join::service_network_profile_key();
         let profile = json!({
             "serviceCIDRs": cidrs,
             "podCIDR": self.network.cluster_cidr,
@@ -603,7 +603,8 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     config.integrations.validate(config.data_dir.as_deref(), ha_mode)?;
     config.network.validate(&config.node_integrations)?;
     let dual_stack = config.network.cluster_cidr_v6.is_some();
-    anyhow::ensure!(!dual_stack || !ha_mode, "the external dual-stack profile requires a single API server");
+    let multi_server = ha_mode || config.integrations.etcd_api_endpoint.is_some();
+    anyhow::ensure!(!dual_stack || !multi_server, "the external dual-stack profile requires a single API server");
     if config.run_node {
         anyhow::ensure!(dual_stack == config.node_ip_v6.is_some(), "set --node-ip-v6 exactly when the cluster uses dual stack");
     }
