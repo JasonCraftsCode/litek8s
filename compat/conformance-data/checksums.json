@@ -1,0 +1,30 @@
+{
+  "v1.33.13": {
+    "linux-amd64": {
+      "archive": "185aedf6bebf66e9eefdf2c377733228cef6af5bd4b7aeb7a3271251ef4f5cd9",
+      "kubectl": "316d712726d857c20744c57cb36aa47cfc79bc0af7e82cebf3780244b654c073"
+    },
+    "linux-arm64": {
+      "archive": "65147f2a7435304a2769f6605ff9e5dc795694bc6f8d389932388554d8b3d26d",
+      "kubectl": "9fe8aadd5aab9421978c7ac95de6fad304a3c4c0ce9dbf4127579779e0699080"
+    },
+    "darwin-arm64": {
+      "archive": "061185b98b27e253cf575576efae9cefb12e338d3061b7df10b0c30ddb935462",
+      "kubectl": "17e3d0a6d9908914c67370b329b6aa9489de7ca035ecd5b7773456cdbe318bbd"
+    }
+  },
+  "v1.37.3": {
+    "linux-amd64": {
+      "archive": "57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33",
+      "kubectl": "9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c"
+    },
+    "linux-arm64": {
+      "archive": "cf465aeedf7385879e94e57f512d08502ec4f51d6b41fe8e60502382517eb8da",
+      "kubectl": "da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f"
+    },
+    "darwin-arm64": {
+      "archive": "6aa1b1e3cefa45f8c685d1945c2add5e7d0be1b51c8a06bc681870a6f0fb62d8",
+      "kubectl": "7ac1234e7731e902e5ab2153e2ed29bbe7abddd7b0be5ffd94afb7df47da8f27"
+    }
+  }
+}
