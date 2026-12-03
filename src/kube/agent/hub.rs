@@ -377,7 +377,9 @@ fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool) 
                     }
                     for (k, v) in values {
                         let agent_annotation = field == "annotations" && k.starts_with("litek8s.dev/");
-                        if !external_cloud || agent_annotation || updated["metadata"][field].get(k).is_none() {
+                        let agent_label = field == "labels"
+                            && matches!(k.as_str(), "kubernetes.io/arch" | "kubernetes.io/os" | "beta.kubernetes.io/arch" | "beta.kubernetes.io/os");
+                        if !external_cloud || agent_annotation || agent_label || updated["metadata"][field].get(k).is_none() {
                             updated["metadata"][field][k] = v.clone();
                         }
                     }

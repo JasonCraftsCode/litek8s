@@ -1049,7 +1049,7 @@ pub async fn run() -> Result<()> {
             // Without a saved join the node cannot set up its pod network:
             // wait for the server.
             let joined = loop {
-                match client.join_with_network(&node_integrations).await {
+                match client.join_with_network(&node_integrations, node_ip).await {
                     Ok(j) => break j,
                     Err(e) if format!("{e:#}").contains("refused (") => return Err(e),
                     Err(e) => {

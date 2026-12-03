@@ -505,6 +505,52 @@ async fn patch_service(addr: &str, name: &str, subresource: &str, patch: Value) 
 }
 
 #[tokio::test]
+async fn namespace_deletion_waits_for_ccm_service_cleanup() -> Result<()> {
+    const NS: &str = "/api/v1/namespaces/cloud-cleanup";
+    const SERVICE: &str = "/api/v1/namespaces/cloud-cleanup/services/front";
+    const STATUS: &str = "/api/v1/namespaces/cloud-cleanup/services/front/status";
+    const FINALIZER: &str = "service.kubernetes.io/load-balancer-cleanup";
+
+    let addr = start_with_controllers().await?;
+    assert_eq!(post(&addr, "/api/v1/namespaces", json!({"metadata": {"name": "cloud-cleanup"}})).await?.0, 201);
+    let (code, original) = post(&addr, &format!("{NS}/services"), json!({
+        "metadata": {"name": "front", "finalizers": [FINALIZER]},
+        "spec": {"type": "LoadBalancer", "ports": [{"port": 80}]},
+    })).await?;
+    assert_eq!(code, 201, "{original}");
+    assert_eq!(post(&addr, &format!("{NS}/configmaps"), cm("ordinary", json!({}))).await?.0, 201);
+
+    let (code, terminating) = call(&addr, "DELETE", NS, "application/json", "").await?;
+    assert!(matches!(code, 200 | 202), "{terminating}");
+    let (code, namespace) = get(&addr, NS).await?;
+    assert_eq!(code, 200, "{namespace}");
+    assert_eq!(namespace["status"]["phase"], "Terminating");
+    assert_eq!(get(&addr, &format!("{NS}/configmaps/ordinary")).await?.0, 404);
+    let (code, held) = get(&addr, SERVICE).await?;
+    assert_eq!(code, 200, "{held}");
+    assert!(held["metadata"]["deletionTimestamp"].is_string());
+    assert_eq!(held["metadata"]["uid"], original["metadata"]["uid"]);
+    assert_eq!(held["metadata"]["finalizers"], json!([FINALIZER]));
+    assert_eq!(held["spec"], original["spec"]);
+
+    let remove = json!({"metadata": {"$deleteFromPrimitiveList/finalizers": [FINALIZER]}}).to_string();
+    let (code, preview) = call(&addr, "PATCH", &format!("{STATUS}?dryRun=All"), "application/strategic-merge-patch+json", &remove).await?;
+    assert_eq!(code, 200, "{preview}");
+    assert_eq!(preview["metadata"]["finalizers"], json!([]));
+    assert_eq!(get(&addr, SERVICE).await?.1["metadata"]["finalizers"], json!([FINALIZER]));
+    assert_eq!(get(&addr, NS).await?.0, 200);
+
+    let (code, result) = call(&addr, "PATCH", STATUS, "application/strategic-merge-patch+json", &remove).await?;
+    assert_eq!(code, 200, "{result}");
+    assert_eq!(get(&addr, SERVICE).await?.0, 404);
+    eventually("namespace to finish after CCM cleanup", || async {
+        let (code, result) = get(&addr, NS).await?;
+        Ok((code == 404).then_some(result))
+    }).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn ccm_finalizes_a_load_balancer_through_service_status() -> Result<()> {
     const SERVICES: &str = "/api/v1/namespaces/default/services";
     const FINALIZER: &str = "service.kubernetes.io/load-balancer-cleanup";
@@ -514,6 +560,15 @@ async fn ccm_finalizes_a_load_balancer_through_service_status() -> Result<()> {
         "spec": {"type": "LoadBalancer", "ports": [{"port": 80}]},
     })).await?;
     assert_eq!(code, 201, "{service}");
+    let invalid = r#"{"metadata":{"finalizers":["Bad.Prefix/name"]}}"#;
+    let path = format!("{SERVICES}/front");
+    for sub in ["", "/status"] {
+        let dry_run_path = format!("{path}{sub}?dryRun=All");
+        let (code, denied) = call(&addr, "PATCH", &dry_run_path, "application/merge-patch+json", invalid).await?;
+        assert_eq!(code, 422, "{denied}");
+        assert_eq!(denied["details"]["causes"][0]["field"], "metadata.finalizers");
+    }
+    assert_eq!(get(&addr, &path).await?.1, service);
     let patch = |body: Value| {
         let addr = &addr;
         async move {
@@ -528,7 +583,6 @@ async fn ccm_finalizes_a_load_balancer_through_service_status() -> Result<()> {
     assert_eq!(protected["spec"], service["spec"]);
     assert_eq!(protected["metadata"]["finalizers"], json!([FINALIZER]));
 
-    let path = format!("{SERVICES}/front");
     let (code, marked) = call(&addr, "DELETE", &path, "application/json", "").await?;
     assert_eq!(code, 200, "{marked}");
     let (code, held) = get(&addr, &path).await?;

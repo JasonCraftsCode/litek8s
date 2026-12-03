@@ -1031,7 +1031,9 @@ mod tests {
             if path.starts_with("/validate") {
                 return review(body, json!({"allowed": true}));
             }
-            let ops = if body.pointer("/request/subResource").and_then(Value::as_str) == Some("status") {
+            let ops = if body.pointer("/request/dryRun") == Some(&Value::Bool(true)) {
+                json!([{"op": "add", "path": "/metadata/finalizers", "value": ["bad/name/extra"]}])
+            } else if body.pointer("/request/subResource").and_then(Value::as_str) == Some("status") {
                 json!([{"op": "replace", "path": "/spec/ports/0/port", "value": 9000}])
             } else {
                 json!([
@@ -1060,11 +1062,18 @@ mod tests {
         let status = Attributes { sub: Some("status"), old: Some(&object), ..attrs(&rt, "UPDATE") };
         let updated = admit_write(&api, &status, object.clone(), &mut allocation).await.unwrap();
         assert_eq!(updated["spec"], object["spec"]);
+        let dry_run = Attributes { dry_run: true, ..status };
+        let mut dry_allocation = api.service_allocation(true);
+        let error = admit_write(&api, &dry_run, object.clone(), &mut dry_allocation).await.unwrap_err();
+        assert_eq!(error.code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(error.message.contains("metadata.finalizers"), "{error}");
         let seen = s.seen.lock().unwrap();
-        for (_, request) in seen.iter().filter(|(path, _)| path.starts_with("/validate")) {
+        let validated: Vec<_> = seen.iter().filter(|(path, _)| path.starts_with("/validate")).collect();
+        assert_eq!(validated.len(), 2, "the invalid mutation did not reach validating admission");
+        for (_, request) in validated {
             assert_eq!(request.pointer("/request/object/spec"), Some(&object["spec"]));
         }
-        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.len(), 5);
     }
 
     #[tokio::test]

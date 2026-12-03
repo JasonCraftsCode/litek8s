@@ -262,7 +262,7 @@ fn parse_cidr(cidr: &str) -> Option<(u32, u8)> {
 /// The pod CIDR of `node`: the one its Node already has, else `requested`
 /// when that is a free block of the cluster CIDR, else the lowest free block.
 /// The Node object is created (spec only) if it does not exist yet.
-pub(crate) fn allocate_pod_cidr(api: &ApiState, node: &str, requested: Option<&str>) -> Result<String, ApiError> {
+pub(crate) fn allocate_pod_cidr(api: &ApiState, node: &str, requested: Option<&str>, provided_node_ip: Option<std::net::IpAddr>) -> Result<String, ApiError> {
     let _guard = api.join_lock().lock().unwrap();
     let net = api.cluster_network().clone();
     let (base, prefix) = parse_cidr(&net.cluster_cidr).ok_or_else(|| ApiError::bad_request("invalid cluster CIDR"))?;
@@ -295,12 +295,17 @@ pub(crate) fn allocate_pod_cidr(api: &ApiState, node: &str, requested: Option<&s
             api.update_object("", "nodes", obj)?;
         }
         None => {
-            let obj = json!({
+            let mut obj = json!({
                 "apiVersion": "v1",
                 "kind": "Node",
                 "metadata": {"name": node, "labels": {"kubernetes.io/hostname": node}},
                 "spec": {"podCIDR": cidr, "podCIDRs": [cidr]},
             });
+            if api.integrations().cloud_provider == crate::integrations::CloudProvider::External
+                && let Some(ip) = provided_node_ip.filter(|ip| !ip.is_unspecified())
+            {
+                obj["metadata"]["annotations"]["alpha.kubernetes.io/provided-node-ip"] = json!(ip.to_string());
+            }
             create_agent_node(api, obj)?;
         }
     }
@@ -379,6 +384,8 @@ struct JoinRequest {
     pod_cidr: Option<String>,
     #[serde(default)]
     network_profile: Option<String>,
+    #[serde(rename = "providedNodeIP", default)]
+    provided_node_ip: Option<std::net::IpAddr>,
 }
 
 /// `POST /apis/agent.litek8s.dev/v1/join`.
@@ -390,7 +397,7 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     if desired != network_profile {
         return Err(ApiError::bad_request(format!("agent Pod network profile {desired} does not match cluster profile {network_profile}")));
     }
-    let pod_cidr = allocate_pod_cidr(api, &request.node, request.pod_cidr.as_deref())?;
+    let pod_cidr = allocate_pod_cidr(api, &request.node, request.pod_cidr.as_deref(), request.provided_node_ip)?;
     eprintln!("apiserver: node {} joined (pod CIDR {pod_cidr})", request.node);
     let response = JoinResponse {
         pod_cidr,
@@ -685,10 +692,10 @@ impl Client {
     /// result of an earlier join when the server is unreachable, so a node
     /// restarts without its control plane.
     pub async fn join(&mut self) -> Result<JoinResponse> {
-        self.join_with_network(&super::agent::NodeIntegrationOptions::default()).await
+        self.join_with_network(&super::agent::NodeIntegrationOptions::default(), None).await
     }
 
-    pub async fn join_with_network(&mut self, options: &super::agent::NodeIntegrationOptions) -> Result<JoinResponse> {
+    pub async fn join_with_network(&mut self, options: &super::agent::NodeIntegrationOptions, provided_node_ip: Option<std::net::IpAddr>) -> Result<JoinResponse> {
         let saved_path = self.dir.join("join.json");
         let saved: Option<JoinResponse> = std::fs::read(&saved_path).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let profile = options.network_profile();
@@ -696,7 +703,8 @@ impl Client {
             self.ensure_tls().await?;
             let io = self.dial(self.tls.as_ref()).await?;
             let body = json!({"node": self.node, "podCIDR": saved.as_ref().map(|s| s.pod_cidr.clone()),
-                "networkProfile": (profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(profile.as_str())});
+                "networkProfile": (profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(profile.as_str()),
+                "providedNodeIP": provided_node_ip});
             let headers = self.credentials();
             let (status, body) = request(io, &self.authority, "POST", "/apis/agent.litek8s.dev/v1/join", &headers, serde_json::to_vec(&body)?).await?;
             if status != 200 {
@@ -856,12 +864,12 @@ mod tests {
     #[test]
     fn allocates_distinct_node_cidrs_and_keeps_them() {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
-        let a = allocate_pod_cidr(&api, "a", None).unwrap();
-        let b = allocate_pod_cidr(&api, "b", Some("10.42.7.0/24")).unwrap();
-        let c = allocate_pod_cidr(&api, "c", Some("10.42.7.0/24")).unwrap();
-        let outside = allocate_pod_cidr(&api, "d", Some("192.168.0.0/24")).unwrap();
+        let a = allocate_pod_cidr(&api, "a", None, None).unwrap();
+        let b = allocate_pod_cidr(&api, "b", Some("10.42.7.0/24"), None).unwrap();
+        let c = allocate_pod_cidr(&api, "c", Some("10.42.7.0/24"), None).unwrap();
+        let outside = allocate_pod_cidr(&api, "d", Some("192.168.0.0/24"), None).unwrap();
         assert_eq!((a.as_str(), b.as_str(), c.as_str(), outside.as_str()), ("10.42.0.0/24", "10.42.7.0/24", "10.42.1.0/24", "10.42.2.0/24"));
-        assert_eq!(allocate_pod_cidr(&api, "a", Some("10.42.9.0/24")).unwrap(), a);
+        assert_eq!(allocate_pod_cidr(&api, "a", Some("10.42.9.0/24"), None).unwrap(), a);
     }
 
     #[test]
@@ -870,7 +878,7 @@ mod tests {
         let auth = format!("Bearer {}", api.join_secret());
         assert!(authorize(&api, "Bearer wrong", "n1", "0123456789abcdef0123").is_err());
         authorize(&api, &auth, "n1", "0123456789abcdef0123").unwrap();
-        allocate_pod_cidr(&api, "n1", None).unwrap();
+        allocate_pod_cidr(&api, "n1", None, None).unwrap();
         authorize(&api, &auth, "n1", "0123456789abcdef0123").unwrap();
         let taken = authorize(&api, &auth, "n1", "another-password-0000").unwrap_err();
         assert_eq!(taken.code, hyper::StatusCode::FORBIDDEN);

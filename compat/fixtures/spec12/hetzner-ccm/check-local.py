@@ -22,6 +22,8 @@ CCM = "deployment/hcloud-cloud-controller-manager"
 CCM_SELECTOR = "app=hcloud-cloud-controller-manager"
 UNIT = "spec12-hcloud-provider"
 UNINITIALIZED = "node.cloudprovider.kubernetes.io/uninitialized"
+PROVIDED_IP = "alpha.kubernetes.io/provided-node-ip"
+NAMESPACE = "namespace/spec12-hetzner-ccm"
 FINALIZER = "service.kubernetes.io/load-balancer-cleanup"
 LABELS = {
     "node.kubernetes.io/instance-type": INSTANCE,
@@ -105,6 +107,10 @@ def qualify(work, expected_uid, output, timeout, env):
         result = k("get", *args, "--ignore-not-found", "-o", "json")
         return json.loads(result) if result else None
 
+    def items(*args):
+        result = get(*args)
+        return [] if result is None else result["items"]
+
     def vm(*args):
         return run([str(BENCH / "vm.sh"), *args], env=env)
 
@@ -122,13 +128,16 @@ def qualify(work, expected_uid, output, timeout, env):
         output.joinpath(name + ".json").write_text(json.dumps(value, indent=2) + "\n")
 
     def nodes():
-        return {node["metadata"]["name"]: node for node in get("nodes")["items"]}
+        return {node["metadata"]["name"]: node for node in items("nodes")}
 
     def echo_pods():
-        return get(*WORKLOAD, "pods", "-l", "app=echo")["items"]
+        return items(*WORKLOAD, "pods", "-l", "app=echo")
 
     def service():
         return get(*WORKLOAD, "service/echo")
+
+    def namespace():
+        return get(NAMESPACE)
 
     def lease(name):
         return get("-n", "kube-node-lease", f"lease/{name}")["spec"]["renewTime"]
@@ -156,7 +165,7 @@ def qualify(work, expected_uid, output, timeout, env):
     require(all(integrations.get(key) == value for key, value in {
         "cloudProvider": "external", "loadBalancerOwner": "external", "podRoutesOwner": "bundled",
     }.items()), f"unexpected ownership settings: {integrations}")
-    for args in (("namespace/spec12-hetzner-ccm",), (*SYSTEM, CCM), (*SYSTEM, "secret/hcloud")):
+    for args in ((NAMESPACE,), (*SYSTEM, CCM), (*SYSTEM, "secret/hcloud")):
         require(get(*args) is None, f"existing fixture resource: {args[-1]}")
 
     before = nodes()
@@ -164,9 +173,10 @@ def qualify(work, expected_uid, output, timeout, env):
     for name, node in before.items():
         require(BOOTSTRAP_TAINT in node["spec"].get("taints", []) and not node["spec"].get("providerID")
                 and node["spec"].get("podCIDR") and condition(node, "Ready", "True")
-                and ("InternalIP", NODES[name][1]) in cloud_fields(node)["addresses"],
+                and ("InternalIP", NODES[name][1]) in cloud_fields(node)["addresses"]
+                and node["metadata"].get("annotations", {}).get(PROVIDED_IP) == NODES[name][1],
                 f"{name} is missing its fresh external-cloud bootstrap state")
-    record("nodes-before", {name: cloud_fields(node) for name, node in before.items()})
+    record("nodes-before", before)
 
     manifest = output / "ccm.yaml"
     manifest.write_text(run(["bash", str(HERE / "render.sh"), "--local"], env=env, timeout=90) + "\n")
@@ -243,15 +253,38 @@ def qualify(work, expected_uid, output, timeout, env):
         output.joinpath("ccm-before-restart.log").write_text(k(*SYSTEM, "logs", CCM) + "\n")
 
         k(*SYSTEM, "scale", CCM, "--replicas=0")
-        wait_for("CCM Pod exits", timeout, lambda: get(*SYSTEM, "pods", "-l", CCM_SELECTOR)["items"],
-                 lambda items: not items)
-        run([str(BENCH / "spec12-cluster.sh"), "agent", "lk2"], env=env, timeout=90)
+        ccm_pods = wait_for("CCM Pod exits", timeout, lambda: items(*SYSTEM, "pods", "-l", CCM_SELECTOR),
+                            lambda pods: not pods)
+        record("ccm-pods-stopped", ccm_pods)
+        route = {"type": "NetworkUnavailable", "status": "False", "reason": "RouteCreated",
+                 "message": "fixture route controller programmed the worker route",
+                 "lastTransitionTime": "2026-01-01T00:00:00Z"}
+        k("patch", "node/lk2", "--subresource=status", "--type=strategic",
+          "-p", json.dumps({"status": {"conditions": [route]}}))
+
+        def worker_route(node):
+            return next((entry for entry in node["status"]["conditions"]
+                         if entry["type"] == route["type"]), None)
+
+        require(worker_route(get("node/lk2")) == route, "worker is missing the route controller condition")
+        vm("ssh", "lk2", "sudo -n systemctl stop spec12-kube")
         before_lease = lease("lk2")
+        expired = wait_for("worker Lease expires with CCM stopped", timeout,
+                           lambda: get("node/lk2"), lambda node: condition(node, "Ready", "Unknown"))
+        require(lease("lk2") == before_lease and worker_route(expired) == route and
+                all(condition(expired, name, "Unknown") for name in ("MemoryPressure", "DiskPressure", "PIDPressure")),
+                "lease expiry changed route-controller state or left kubelet conditions current")
+        record("worker-lease-expired", expired)
+
+        vm("ssh", "lk2", "sudo -n systemctl start spec12-kube")
         observed = wait_for("worker rejoins and renews Lease with CCM stopped", timeout,
                             lambda: (lease("lk2"), get("node/lk2")),
                             lambda item: item[0] > before_lease and condition(item[1], "Ready", "True"))
-        require(cloud_fields(observed[1]) == cloud["lk2"], "worker cloud fields changed after restart")
-        record("worker-after-restart", {"renewTime": observed[0], "node": cloud_fields(observed[1])})
+        ready = wait_for("worker readiness taints clear", timeout, lambda: get("node/lk2"),
+                         lambda node: node["spec"].get("taints", []) == cloud["lk2"]["taints"])
+        require(cloud_fields(ready) == cloud["lk2"] and worker_route(ready) == route,
+                "worker cloud fields or route controller state changed after restart")
+        record("worker-after-restart", {"renewTime": observed[0], "node": ready})
         during = service()
         require(all(during[key] == live[key] for key in ("status", "spec")) and
                 during["metadata"]["uid"] == uid and FINALIZER in during["metadata"].get("finalizers", []),
@@ -259,21 +292,29 @@ def qualify(work, expected_uid, output, timeout, env):
         record("nodeport-ccm-stopped", verify_traffic("NodePort traffic survives CCM stop and worker restart"))
 
         provider("/fixture/delete-outage", {"enabled": True})
-        k(*WORKLOAD, "delete", "service/echo", "--wait=false")
-        held = service()
-        require(held and held["metadata"].get("deletionTimestamp") and
-                FINALIZER in held["metadata"].get("finalizers", []),
-                "Service should retain its CCM finalizer during deletion")
+        k("delete", NAMESPACE, "--wait=false")
+
+        def held_for_cleanup():
+            ns, svc = namespace(), service()
+            require(ns and svc, "namespace deletion removed the Service before CCM cleanup")
+            if ns["status"]["phase"] == "Terminating" and svc["metadata"].get("deletionTimestamp"):
+                require(svc["metadata"]["uid"] == uid and FINALIZER in svc["metadata"].get("finalizers", []),
+                        "terminating Service lost its UID or CCM cleanup finalizer")
+                return ns, svc
+            return None
+
+        held_ns, held = wait_for("namespace and Service wait for CCM cleanup", timeout, held_for_cleanup)
+        record("namespace-ccm-stopped", held_ns)
         record("service-ccm-stopped", held)
         k(*SYSTEM, "scale", CCM, "--replicas=1")
         blocked = wait_for("restarted CCM attempts provider deletion and receives 503", timeout,
                            lambda: provider("/fixture/state"),
                            lambda state: state["attempts"].get("delete_unavailable", 0) > 0)
-        held = service()
-        require(balancer(blocked) and held and held["metadata"].get("deletionTimestamp") and
-                FINALIZER in held["metadata"].get("finalizers", []),
-                "Service and provider Load Balancer must remain after the failed delete")
+        held_ns, held = wait_for("namespace and Service stay terminating after a failed delete",
+                                 timeout, held_for_cleanup)
+        require(balancer(blocked), "provider Load Balancer vanished after the failed delete")
         record("provider-delete-outage", blocked)
+        record("namespace-delete-outage", held_ns)
         record("service-delete-outage", held)
 
         provider("/fixture/delete-outage", {"enabled": False})
@@ -284,9 +325,7 @@ def qualify(work, expected_uid, output, timeout, env):
         record("provider-recovered", recovered)
         print("PASS provider Load Balancer removed", flush=True)
 
-        k("delete", "namespace/spec12-hetzner-ccm", "--wait=false")
-        wait_for("fixture namespace removed", timeout, lambda: get("namespace/spec12-hetzner-ccm"),
-                 lambda namespace: namespace is None)
+        wait_for("namespace finishes after provider recovery", timeout, namespace, lambda ns: ns is None)
         save_diagnostics()
         k("delete", "-f", str(manifest), "--wait=false")
         k(*SYSTEM, "delete", "secret/hcloud", "--wait=false")
