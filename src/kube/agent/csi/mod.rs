@@ -3,6 +3,7 @@
 
 mod block;
 pub(super) mod expansion;
+mod inline;
 pub(super) mod server;
 #[cfg(target_os = "linux")]
 mod subpath;
@@ -58,6 +59,21 @@ struct Mount {
     unpublished: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     block_pv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pv_uid: Option<String>,
+    #[serde(default)]
+    inline: bool,
+}
+
+impl Mount {
+    fn same_publication(&self, other: &Self) -> bool {
+        self.pod == other.pod
+            && self.driver == other.driver
+            && self.id == other.id
+            && self.staging == other.staging
+            && self.inline == other.inline
+            && self.block_pv == other.block_pv
+    }
 }
 
 pub(super) fn ensure_unmounted_tree(path: &Path) -> Result<()> {
@@ -221,10 +237,11 @@ impl NodeVolumes {
         let block = crate::kube::controllers::csi::volume_mode(pv) == "Block";
         let uid = s(pod, "/metadata/uid");
         let pv_name = s(pv, "/metadata/name");
+        let pv_uid = s(pv, "/metadata/uid");
         let driver_name = s(pv, "/spec/csi/driver");
         let id = s(pv, "/spec/csi/volumeHandle").to_owned();
         ensure!(
-            [uid, pv_name, driver_name]
+            [uid, pv_name, pv_uid, driver_name]
                 .iter()
                 .all(|part| safe_component(part))
                 && !id.is_empty(),
@@ -239,29 +256,11 @@ impl NodeVolumes {
             .context("CSI driver is not registered on this node")?;
         let _operation = self.operations.lock().await;
 
-        let (target, staging) = if block {
-            self.block_paths(uid, pv_name, driver_name, &id)
-        } else {
-            let target = self
-                .kubelet
-                .join("pods")
-                .join(uid)
-                .join("volumes/kubernetes.io~csi")
-                .join(pv_name)
-                .join("mount");
-            let staging = self
-                .kubelet
-                .join("plugins/kubernetes.io/csi")
-                .join(driver_name)
-                .join(hex::encode(Sha256::digest(id.as_bytes())))
-                .join("globalmount");
-            checked_dir(&self.kubelet, &target)?;
-            (target, staging)
-        };
-        if driver.stage {
-            checked_dir(&self.kubelet, &staging)?;
-        }
-        let intent = Mount {
+        let [standard, alternate, legacy_alternate] =
+            self.persistent_targets(uid, pv_name, Some(pv_uid), driver_name, &id, block);
+        let mut journal = self.load()?;
+        let staging = self.staging_path(driver_name, &id, block);
+        let mut intent = Mount {
             pod: uid.into(),
             driver: driver_name.into(),
             id,
@@ -270,24 +269,55 @@ impl NodeVolumes {
             } else {
                 String::new()
             },
-            target: path_str(&target)?.into(),
+            target: String::new(),
             unpublished: false,
             block_pv: block.then(|| pv_name.to_owned()),
+            pv_uid: Some(pv_uid.to_owned()),
+            inline: false,
         };
-        let mut journal = self.load()?;
-        if let Some(old) = journal.iter_mut().find(|m| m.target == intent.target) {
-            ensure!(
-                old.driver == intent.driver
-                    && old.id == intent.id
-                    && old.staging == intent.staging
-                    && old.block_pv == intent.block_pv,
-                "CSI mount path belongs to a different volume"
-            );
-            old.unpublished = false;
+        // A UID-bearing record takes precedence over any ambiguous legacy entry.
+        // Keep a recorded alternate even after the standard path becomes free.
+        let recorded = [&alternate, &legacy_alternate, &standard]
+            .into_iter()
+            .find(|path| {
+                journal.iter().any(|mount| {
+                    Path::new(&mount.target) == *path
+                        && mount.pv_uid == intent.pv_uid
+                        && mount.driver == intent.driver
+                        && mount.id == intent.id
+                })
+            });
+        let target = if let Some(path) = recorded {
+            path.clone()
+        } else if let Some(legacy) = journal
+            .iter_mut()
+            .filter(|mount| {
+                let path = Path::new(&mount.target);
+                (path == legacy_alternate || path == standard)
+                    && !mount.unpublished
+                    && mount.pv_uid.is_none()
+                    && mount.same_publication(&intent)
+            })
+            // The old publisher preferred its recorded alternate too.
+            .min_by_key(|mount| Path::new(&mount.target) == standard)
+        {
+            // The legacy tuple identifies the publication, but cannot prove
+            // which PV incarnation created it. Preserve the path for live users.
+            legacy.pv_uid.clone_from(&intent.pv_uid);
+            PathBuf::from(&legacy.target)
+        } else if journal.iter().any(|mount| Path::new(&mount.target) == standard) {
+            alternate
         } else {
-            journal.push(intent.clone());
+            standard
+        };
+        intent.target = path_str(&target)?.into();
+        if !block {
+            checked_dir(&self.kubelet, &target)?;
         }
-        self.save(&journal)?;
+        if driver.stage {
+            checked_dir(&self.kubelet, &staging)?;
+        }
+        self.record_mount(journal, &intent)?;
 
         if block {
             self.check_block_target(&target)?;
@@ -310,26 +340,9 @@ impl NodeVolumes {
             )
             .await?;
         }
-        if inputs.pointer("/podInfoOnMount").and_then(Value::as_bool) == Some(true) {
-            for (key, value) in [
-                ("csi.storage.k8s.io/pod.name", s(pod, "/metadata/name")),
-                (
-                    "csi.storage.k8s.io/pod.namespace",
-                    s(pod, "/metadata/namespace"),
-                ),
-                ("csi.storage.k8s.io/pod.uid", uid),
-                (
-                    "csi.storage.k8s.io/serviceAccount.name",
-                    s(pod, "/spec/serviceAccountName"),
-                ),
-                ("csi.storage.k8s.io/ephemeral", "false"),
-            ] {
-                context.insert(key.into(), value.into());
-            }
-        }
-        let _: wire::Empty = rpc(
-            &driver.client,
-            "/csi.v1.Node/NodePublishVolume",
+        add_pod_context(&mut context, pod, inputs, "false");
+        publish_mount(
+            &driver,
             wire::Publish {
                 id: intent.id,
                 publish_context,
@@ -353,14 +366,61 @@ impl NodeVolumes {
         Ok(target)
     }
 
-    fn block_paths(&self, uid: &str, pv: &str, driver: &str, id: &str) -> (PathBuf, PathBuf) {
-        let root = self.kubelet.join("plugins/kubernetes.io/csi/volumeDevices");
-        let target = root.join("publish").join(pv).join(uid);
-        let staging = root
-            .join("staging")
-            .join(driver)
-            .join(hex::encode(Sha256::digest(id.as_bytes())));
-        (target, staging)
+    /// Called under the operations lock, before making requests to the driver.
+    fn record_mount(&self, mut journal: Vec<Mount>, intent: &Mount) -> Result<()> {
+        if let Some(old) = journal.iter_mut().find(|m| m.target == intent.target) {
+            ensure!(
+                old.same_publication(intent) && old.pv_uid == intent.pv_uid,
+                "CSI mount path belongs to a different volume"
+            );
+            old.unpublished = false;
+        } else {
+            journal.push(intent.clone());
+        }
+        self.save(&journal)
+    }
+
+    fn persistent_targets(
+        &self, uid: &str, pv: &str, pv_uid: Option<&str>, driver: &str, id: &str, block: bool,
+    ) -> [PathBuf; 3] {
+        let alternate = |pv_uid: Option<&str>| {
+            let mut identity = Sha256::new();
+            // Distinguish the UID-aware digest from the legacy digest.
+            if let Some(pv_uid) = pv_uid {
+                identity.update([0]);
+                identity.update(pv_uid);
+                identity.update([0]);
+            }
+            // PV and driver names cannot contain the separators.
+            identity.update(pv);
+            identity.update([0]);
+            identity.update(driver);
+            identity.update([0]);
+            identity.update(id);
+            format!("pv~{}", hex::encode(identity.finalize()))
+        };
+        let (root, leaf) = if block {
+            (self.kubelet.join("plugins/kubernetes.io/csi/volumeDevices/publish"), uid)
+        } else {
+            (self.kubelet.join("pods").join(uid).join("volumes/kubernetes.io~csi"), "mount")
+        };
+        let legacy = alternate(None);
+        let current = pv_uid.map(|uid| alternate(Some(uid)));
+        [
+            root.join(pv).join(leaf),
+            root.join(current.as_deref().unwrap_or(&legacy)).join(leaf),
+            root.join(legacy).join(leaf),
+        ]
+    }
+
+    fn staging_path(&self, driver: &str, id: &str, block: bool) -> PathBuf {
+        let root = self.kubelet.join("plugins/kubernetes.io/csi");
+        let handle = hex::encode(Sha256::digest(id.as_bytes()));
+        if block {
+            root.join("volumeDevices/staging").join(driver).join(handle)
+        } else {
+            root.join(driver).join(handle).join("globalmount")
+        }
     }
 
     fn check_block_target(&self, target: &Path) -> Result<()> {
@@ -447,23 +507,19 @@ impl NodeVolumes {
                 .position(|m| m.target == target)
                 .context("CSI journal changed during cleanup")?;
             let mount = journal[index].clone();
-            let driver = self
-                .drivers
-                .read()
-                .await
-                .get(&mount.driver)
-                .cloned()
-                .context("CSI driver is not registered for cleanup")?;
             let block = if let Some(pv) = &mount.block_pv {
                 ensure!(
                     [uid, pv, &mount.driver].into_iter().all(safe_component),
                     "invalid CSI block identity in journal"
                 );
-                let (target, staging) = self.block_paths(uid, pv, &mount.driver, &mount.id);
+                let targets = self.persistent_targets(
+                    uid, pv, mount.pv_uid.as_deref(), &mount.driver, &mount.id, true,
+                );
+                let staging = self.staging_path(&mount.driver, &mount.id, true);
                 ensure!(
-                    target.as_os_str() == mount.target.as_str()
+                    targets.iter().any(|target| target == Path::new(&mount.target))
                         && (mount.staging.is_empty()
-                            || staging.as_os_str() == mount.staging.as_str()),
+                            || staging == Path::new(&mount.staging)),
                     "unexpected CSI block path in journal"
                 );
                 true
@@ -476,12 +532,21 @@ impl NodeVolumes {
                 );
                 false
             };
+            let shared = journal.iter().enumerate().any(|(i, other)| i != index && other.staging == mount.staging);
+            let pending_rpc = !mount.unpublished || (!mount.staging.is_empty() && !shared);
+            let driver = if pending_rpc {
+                Some(self.drivers.read().await.get(&mount.driver).cloned()
+                    .context("CSI driver is not registered for cleanup")?)
+            } else {
+                None
+            };
             if !mount.unpublished {
                 if block {
                     self.check_block_target(Path::new(&mount.target))?;
                     block::unpin(Path::new(&mount.target)).await?;
                 }
-                let _: wire::Empty = rpc(
+                let driver = driver.as_ref().context("CSI driver is not registered for cleanup")?;
+                let result = rpc::<wire::Empty>(
                     &driver.client,
                     "/csi.v1.Node/NodeUnpublishVolume",
                     wire::Unmount {
@@ -489,7 +554,15 @@ impl NodeVolumes {
                         path: mount.target.clone(),
                     },
                 )
-                .await?;
+                .await;
+                if let Err(error) = result
+                    && !(mount.inline
+                        && error
+                            .downcast_ref::<GrpcStatus>()
+                            .is_some_and(|s| s.code == 5))
+                {
+                    return Err(error);
+                }
                 ensure_unmounted_tree(Path::new(&mount.target))?;
                 if block {
                     remove_block_path(Path::new(&mount.target), std::fs::remove_file)?;
@@ -497,17 +570,17 @@ impl NodeVolumes {
                 journal[index].unpublished = true;
                 self.save(&journal)?;
                 self.clear_expansion_block(&mount, &journal);
-                if !block {
+                if !block && !mount.inline {
                     let _ = std::fs::remove_dir(&mount.target);
                 }
             } else {
                 ensure_unmounted_tree(Path::new(&mount.target))?;
             }
-            let shared = journal
-                .iter()
-                .enumerate()
-                .any(|(i, other)| i != index && other.staging == mount.staging);
+            if mount.inline {
+                inline::remove_target(Path::new(&mount.target))?;
+            }
             if !mount.staging.is_empty() && !shared {
+                let driver = driver.as_ref().context("CSI driver is not registered for cleanup")?;
                 if block {
                     checked_dir(&self.kubelet, Path::new(&mount.staging))?;
                 } else {
@@ -680,12 +753,48 @@ async fn rpc<T: prost::Message + Default>(
         .map_err(|error| {
             // Driver errors can contain mount options or credentials.
             if let Some(status) = error.downcast_ref::<GrpcStatus>() {
-                anyhow::anyhow!("{method}: CSI driver returned gRPC status {}", status.code)
+                let status = GrpcStatus {
+                    code: status.code,
+                    message: String::new(),
+                };
+                let description =
+                    format!("{method}: CSI driver returned gRPC status {}", status.code);
+                anyhow::Error::new(status).context(description)
             } else {
                 anyhow::anyhow!("{method}: CSI driver did not answer")
             }
         })?;
     Ok(T::decode(data)?)
+}
+
+async fn publish_mount(driver: &Driver, request: wire::Publish) -> Result<()> {
+    rpc::<wire::Empty>(&driver.client, "/csi.v1.Node/NodePublishVolume", request).await?;
+    Ok(())
+}
+
+fn add_pod_context(
+    context: &mut BTreeMap<String, String>,
+    pod: &Value,
+    inputs: &Value,
+    ephemeral: &str,
+) {
+    if inputs["podInfoOnMount"] == true {
+        for (key, value) in [
+            ("csi.storage.k8s.io/pod.name", s(pod, "/metadata/name")),
+            (
+                "csi.storage.k8s.io/pod.namespace",
+                s(pod, "/metadata/namespace"),
+            ),
+            ("csi.storage.k8s.io/pod.uid", s(pod, "/metadata/uid")),
+            (
+                "csi.storage.k8s.io/serviceAccount.name",
+                s(pod, "/spec/serviceAccountName"),
+            ),
+            ("csi.storage.k8s.io/ephemeral", ephemeral),
+        ] {
+            context.insert(key.into(), value.into());
+        }
+    }
 }
 
 fn safe_component(value: &str) -> bool {
@@ -791,6 +900,8 @@ mod tests {
                 target: "/var/lib/kubelet/pods/pod-1/volumes/kubernetes.io~csi/data/mount".into(),
                 unpublished: false,
                 block_pv: None,
+                pv_uid: None,
+                inline: false,
             }])
             .unwrap();
         assert_eq!(

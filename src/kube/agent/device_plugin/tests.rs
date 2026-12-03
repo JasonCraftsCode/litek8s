@@ -42,6 +42,7 @@ struct Calls {
     preferences: AtomicUsize,
     empty_preference: AtomicBool,
     fail_allocate: AtomicBool,
+    fail_pre_start: AtomicBool,
     allocate_delay_ms: AtomicU64,
     options_delay_ms: AtomicU64,
 }
@@ -206,7 +207,13 @@ async fn handle(
             calls.starts.fetch_add(1, Ordering::Relaxed);
             let request = api::PreStartContainerRequest::decode(bytes).unwrap();
             assert_eq!(request.devices_ids.len(), 1);
-            success(api::PreStartContainerResponse {})
+            if calls.fail_pre_start.load(Ordering::Relaxed) {
+                let trailers = [("grpc-status".parse().unwrap(), "13".parse().unwrap())]
+                    .into_iter().collect();
+                StreamBody::new(futures_util::stream::iter([Ok(Frame::trailers(trailers))])).boxed_unsync()
+            } else {
+                success(api::PreStartContainerResponse {})
+            }
         }
         other => panic!("unexpected method {other}"),
     };
@@ -1448,6 +1455,103 @@ async fn device_plugin_unknown_status_does_not_restart_until_the_exit_is_proven(
     .await
     .context("restart after unknown status became an exit")?;
     assert!(registration.manager.has_allocations("first-pod"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_plugin_cold_created_waits_for_checkpointed_devices_and_pre_start() -> Result<()> {
+    use crate::kube::agent::{
+        pod::{self, PodMsg},
+        protocol::{Frame as AgentFrame, Message as AgentMessage},
+        runtime::{LABEL_CONTAINER, LABEL_HASH, LABEL_POD_UID, LABEL_ROLE, RuntimeContainer, RuntimeContainerState},
+    };
+    use crate::kube::controllers::util::hash_of;
+    use tokio::sync::mpsc;
+
+    let f = Fixture::new();
+    let uid = "first-pod";
+    let id = "adopted";
+    let reg = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "original.sock");
+    f.register("v1beta1", RESOURCE, "original.sock").await?;
+    wait_resources(&reg, 2, 2).await;
+    assert_eq!(prepare(&reg, uid, "app", &[]).await?.env, ["DEVICE_ID=b"]);
+    drop(reg);
+    drop(plugin);
+
+    let reg = f.start().await;
+    let agent = device_agent(f.root.path(), reg);
+    let mut frames = agent.install_test_link();
+    let rt = agent.runtime();
+    rt.split_start.store(true, Ordering::Relaxed);
+    let mut pod = running_pod(uid);
+    pod["spec"]["restartPolicy"] = json!("Never");
+    rt.listed.lock().unwrap().extend([
+        RuntimeContainer {
+            id: "sandbox".into(),
+            state: RuntimeContainerState::Running,
+            labels: [(LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into())].into(),
+        },
+        RuntimeContainer {
+            id: id.into(),
+            state: RuntimeContainerState::Created,
+            labels: [
+                (LABEL_POD_UID.into(), uid.into()), (LABEL_CONTAINER.into(), "app".into()),
+                (LABEL_HASH.into(), hash_of(&pod["spec"]["containers"][0])),
+            ].into(),
+        },
+    ]);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let worker = tokio::spawn(pod::run(agent.clone(), pod, tx.clone(), rx));
+
+    async fn waiting(frames: &mut mpsc::Receiver<AgentFrame>, message: &str) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while let Some(frame) = frames.recv().await {
+                if let AgentFrame::Control(AgentMessage::PodStatus { status, .. }) = frame
+                    && status.pointer("/containerStatuses/0/state/waiting/message")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|actual| actual.contains(message))
+                {
+                    return;
+                }
+            }
+            panic!("agent status stream closed");
+        }).await.with_context(|| format!("waiting for {message}"))
+    }
+
+    waiting(&mut frames, "no registered device plugin").await?;
+    assert!(rt.start_calls.lock().unwrap().is_empty());
+
+    let replacement = TestPlugin::start(&f.dir, "replacement.sock");
+    replacement.health.send_replace(devices(true, false));
+    f.register("v1beta1", RESOURCE, "replacement.sock").await?;
+    let reg = agent.device_plugins.as_ref().unwrap();
+    wait_resources(reg, 2, 1).await;
+    tx.send(PodMsg::Died(id.into()))?;
+    waiting(&mut frames, "allocated devices are unavailable or unhealthy").await?;
+    assert!(rt.start_calls.lock().unwrap().is_empty());
+    assert_eq!(replacement.calls.starts.load(Ordering::Relaxed), 0);
+
+    replacement.calls.fail_pre_start.store(true, Ordering::Relaxed);
+    replacement.health.send_replace(devices(true, true));
+    wait_resources(reg, 2, 2).await;
+    tx.send(PodMsg::Died(id.into()))?;
+    waiting(&mut frames, "PreStartContainer").await?;
+    assert!(rt.start_calls.lock().unwrap().is_empty());
+
+    replacement.calls.fail_pre_start.store(false, Ordering::Relaxed);
+    tx.send(PodMsg::Died(id.into()))?;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while rt.start_calls.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await?;
+    assert_eq!(*rt.start_calls.lock().unwrap(), [id]);
+    assert!(rt.create_calls.lock().unwrap().is_empty());
+    assert_eq!(replacement.calls.allocations.load(Ordering::Relaxed), 0);
+    assert!(replacement.calls.starts.load(Ordering::Relaxed) >= 2);
+    tx.send(PodMsg::Delete { force: false })?;
+    worker.await?;
     Ok(())
 }
 

@@ -798,9 +798,7 @@ impl Engine {
             if let Some(netns) = &rec.state.netns {
                 let _ = dnet::ip_batch_in(PathBuf::from(netns), format!("link del {}\n", ep.interface));
             }
-            if let Ok(ipam) = dnet::ipam_for(&self.root, &net.id, &net.subnet) {
-                ipam.release(&rec.id);
-            }
+            dnet::ipam_for(&self.root, &net.id, &net.subnet)?.release(&rec.id)?;
         }
         self.update(&ctr, |r| r.endpoints.retain(|e| e.network_id != net.id));
         self.refresh_dns(&ctr);
@@ -1447,7 +1445,9 @@ impl Engine {
         let (n, i) = (PathBuf::from(&netns), PathBuf::from(&ipc));
         let result = tokio::task::spawn_blocking(move || sys::create_namespaces(Some(n), i, Some(batch), sysctls, Vec::new())).await?;
         if let Err(e) = result {
-            self.release_addresses(&rec.id);
+            if let Err(error) = self.release_addresses(&rec.id) {
+                eprintln!("docker: releasing addresses after network setup failed for {}: {error:#}", rec.id);
+            }
             return Err(e);
         }
         for (bridge, p) in &plans {
@@ -1460,17 +1460,17 @@ impl Engine {
         Ok(Some(netns))
     }
 
-    fn release_addresses(&self, id: &str) {
+    fn release_addresses(&self, id: &str) -> Result<()> {
         for net in self.networks() {
             if net.driver == "bridge" {
-                if let Ok(ipam) = dnet::ipam_for(&self.root, &net.id, &net.subnet) {
-                    ipam.release(id);
-                }
+                dnet::ipam_for(&self.root, &net.id, &net.subnet)?.release(id)
+                    .with_context(|| format!("release address for {id} on {}", net.name))?;
             }
         }
+        Ok(())
     }
 
-    fn network_down(&self, ctr: &Ctr) {
+    fn network_down(&self, ctr: &Ctr) -> Result<()> {
         let rec = ctr.record();
         self.dns.write().unwrap().remove(&rec.id);
         if !rec.network_mode().starts_with("container:") {
@@ -1479,7 +1479,7 @@ impl Engine {
             }
             sys::remove_ns_file(Path::new(&format!("{RUN_DIR}/ipc-{}", &rec.id[..12])));
         }
-        self.release_addresses(&rec.id);
+        self.release_addresses(&rec.id)
     }
 
     /// Bind the published ports and start relaying them.
@@ -1763,7 +1763,9 @@ impl Engine {
             Ok(p) => p,
             Err(e) => {
                 self.unpublish(ctr);
-                self.network_down(ctr);
+                if let Err(error) = self.network_down(ctr) {
+                    eprintln!("docker: releasing networking for {}: {error:#}", ctr.id);
+                }
                 sys::unmount(&dir.join("rootfs"));
                 self.update(ctr, |r| r.state.netns = None);
                 return Err(e);
@@ -1856,7 +1858,9 @@ impl Engine {
             h.abort();
         }
         self.unpublish(ctr);
-        self.network_down(ctr);
+        if let Err(error) = self.network_down(ctr) {
+            eprintln!("docker: releasing networking for {}: {error:#}", ctr.id);
+        }
         sys::unmount(&dir.join("rootfs"));
         let _ = std::fs::remove_dir(self.cgroup_dir(&ctr.record()));
         let (code, finished, oom, oom_local) = match exit {
@@ -2091,7 +2095,7 @@ impl Engine {
             });
         }
         self.unpublish(&ctr);
-        self.network_down(&ctr);
+        self.network_down(&ctr)?;
         let dir = self.container_dir(&ctr.id);
         sys::unmount(&dir.join("rootfs"));
         let _ = tokio::process::Command::new(&self.crun).arg("--root").arg(&self.crun_root).args(["delete", "-f", &ctr.id]).output().await;
@@ -2211,7 +2215,9 @@ impl Engine {
                     self.start_health(&ctr);
                 }
                 None => {
-                    self.network_down(&ctr);
+                    if let Err(error) = self.network_down(&ctr) {
+                        eprintln!("docker: releasing networking for {}: {error:#}", ctr.id);
+                    }
                     sys::unmount(&dir.join("rootfs"));
                     let (policy, _) = rec.restart_policy();
                     let restart = !rec.manually_stopped && matches!(policy.as_str(), "always" | "unless-stopped");

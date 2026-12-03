@@ -10,72 +10,110 @@ use std::convert::Infallible;
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
-#[tokio::test]
-async fn csi_block_cleanup_replays_the_journal_and_preserves_shared_stage() -> Result<()> {
-    let dir = tempfile::tempdir_in("/tmp")?;
-    let socket = dir.path().join("driver.sock");
-    let listener = UnixListener::bind(&socket)?;
-    let (tx, mut calls) = mpsc::unbounded_channel();
-    let driver_task = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                let service = service_fn(|request: Request<Incoming>| {
-                    let tx = tx.clone();
-                    async move {
-                        let method = request.uri().path().rsplit('/').next().unwrap().to_owned();
-                        let payload = request.into_body().collect().await.unwrap().to_bytes();
-                        let payload = payload.slice(5..);
-                        if method == "NodePublishVolume" {
-                            let request = wire::Publish::decode(payload.clone()).unwrap();
-                            // A successful RPC with a regular file must not grant a device.
-                            std::fs::write(request.target, "")?;
+struct TestDriver {
+    dir: tempfile::TempDir,
+    single_publication: Arc<Mutex<Option<(String, String)>>>,
+    calls: mpsc::UnboundedReceiver<(String, Bytes)>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TestDriver {
+    fn start() -> Result<Self> {
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let socket = dir.path().join("driver.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let (tx, calls) = mpsc::unbounded_channel();
+        let single_publication: Arc<Mutex<Option<(String, String)>>> = Arc::default();
+        let existing = Arc::clone(&single_publication);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let tx = tx.clone();
+                let existing = Arc::clone(&existing);
+                tokio::spawn(async move {
+                    let service = service_fn(|request: Request<Incoming>| {
+                        let tx = tx.clone();
+                        let existing = Arc::clone(&existing);
+                        async move {
+                            let method = request.uri().path().rsplit('/').next().unwrap().to_owned();
+                            let payload = request.into_body().collect().await.unwrap().to_bytes();
+                            let payload = payload.slice(5..);
+                            let mut status = "0";
+                            if method == "NodePublishVolume" {
+                                let request = wire::Publish::decode(payload.clone()).unwrap();
+                                if existing.lock().unwrap().as_ref().is_some_and(|(id, target)| {
+                                    request.id == *id && request.target != *target
+                                }) {
+                                    status = "9";
+                                } else if matches!(request.capability.unwrap().access_type, Some(wire::AccessType::Block(_)))
+                                    && !Path::new(&request.target).exists()
+                                {
+                                    // A successful RPC with a regular file must not grant a device.
+                                    std::fs::write(request.target, "")?;
+                                }
+                            }
+                            tx.send((method, payload)).unwrap();
+                            let mut trailers = HeaderMap::new();
+                            trailers.insert("grpc-status", status.parse().unwrap());
+                            let body = StreamBody::new(futures_util::stream::iter([
+                                Ok::<_, Infallible>(Frame::data(Bytes::from_static(&[0; 5]))),
+                                Ok(Frame::trailers(trailers)),
+                            ]));
+                            Ok::<_, std::io::Error>(
+                                Response::builder()
+                                    .header("content-type", "application/grpc")
+                                    .body(body)
+                                    .unwrap(),
+                            )
                         }
-                        tx.send((method, payload)).unwrap();
-                        let mut trailers = HeaderMap::new();
-                        trailers.insert("grpc-status", "0".parse().unwrap());
-                        let body = StreamBody::new(futures_util::stream::iter([
-                            Ok::<_, Infallible>(Frame::data(Bytes::from_static(&[0; 5]))),
-                            Ok(Frame::trailers(trailers)),
-                        ]));
-                        Ok::<_, std::io::Error>(
-                            Response::builder()
-                                .header("content-type", "application/grpc")
-                                .body(body)
-                                .unwrap(),
-                        )
-                    }
+                    });
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
                 });
-                let _ = http2::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            });
-        }
-    });
-    let open = || async {
-        let mut volumes = NodeVolumes::new(dir.path());
-        volumes.kubelet = dir.path().join("kubelet");
+            }
+        });
+        Ok(Self { dir, single_publication, calls, task })
+    }
+
+    fn open(&self) -> NodeVolumes {
+        self.open_with_stage(true)
+    }
+
+    fn open_with_stage(&self, stage: bool) -> NodeVolumes {
+        let mut volumes = NodeVolumes::new(self.dir.path());
+        volumes.kubelet = self.dir.path().join("kubelet");
         volumes.welcomed(true);
-        volumes.drivers.write().await.insert(
+        volumes.drivers.get_mut().insert(
             "test.csi".into(),
             Arc::new(Driver {
-                client: GrpcClient::unix(socket.clone()),
+                client: GrpcClient::unix(self.dir.path().join("driver.sock")),
                 report: DriverReport {
                     name: "test.csi".into(),
                     node_id: "node".into(),
                     max_volumes: 0,
                     topology: BTreeMap::new(),
                 },
-                stage: true,
+                stage,
                 expand: false,
                 single_node_modes: false,
             }),
         );
         volumes
-    };
-    let volumes = open().await;
+    }
+}
+
+impl Drop for TestDriver {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn csi_block_cleanup_replays_the_journal_and_preserves_shared_stage() -> Result<()> {
+    let mut driver = TestDriver::start()?;
+    let volumes = driver.open();
     let pv = json!({
-        "metadata": {"name": "disk"},
+        "metadata": {"name": "disk", "uid": "pv-uid"},
         "spec": {"volumeMode": "Block", "csi": {"driver": "test.csi", "volumeHandle": "a/b"}}
     });
     let mut targets = Vec::new();
@@ -87,14 +125,14 @@ async fn csi_block_cleanup_replays_the_journal_and_preserves_shared_stage() -> R
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not a block device"), "{err:#}");
-        let (method, payload) = calls.try_recv()?;
+        let (method, payload) = driver.calls.try_recv()?;
         assert_eq!(method, "NodeStageVolume");
         let stage = wire::Stage::decode(payload)?;
         assert!(matches!(
             stage.capability.unwrap().access_type,
             Some(wire::AccessType::Block(_))
         ));
-        let (method, payload) = calls.try_recv()?;
+        let (method, payload) = driver.calls.try_recv()?;
         assert_eq!(method, "NodePublishVolume");
         let publish = wire::Publish::decode(payload)?;
         assert!(matches!(
@@ -110,15 +148,15 @@ async fn csi_block_cleanup_replays_the_journal_and_preserves_shared_stage() -> R
     assert_ne!(targets[0], targets[1]);
     drop(volumes);
 
-    let volumes = open().await;
+    let volumes = driver.open();
     let publication = volumes.load()?.into_iter().find(|mount| mount.pod == "first").unwrap();
     // A prior filesystem publication for this driver and handle returned
     // FailedPrecondition while the block intents still held the volume.
     volumes.block_expansion(&publication);
     assert!(volumes.has_mounts("first"));
     volumes.cleanup_pod("first").await?;
-    assert_eq!(calls.try_recv()?.0, "NodeUnpublishVolume");
-    assert!(calls.try_recv().is_err());
+    assert_eq!(driver.calls.try_recv()?.0, "NodeUnpublishVolume");
+    assert!(driver.calls.try_recv().is_err());
     assert!(!Path::new(&targets[0]).exists());
     assert!(Path::new(&targets[1]).exists());
     assert!(Path::new(staged.as_deref().unwrap()).is_dir());
@@ -126,12 +164,250 @@ async fn csi_block_cleanup_replays_the_journal_and_preserves_shared_stage() -> R
 
     volumes.cleanup_pod("second").await?;
     assert!(!volumes.expansion_suppressed(&publication));
-    assert_eq!(calls.try_recv()?.0, "NodeUnpublishVolume");
-    assert_eq!(calls.try_recv()?.0, "NodeUnstageVolume");
+    assert_eq!(driver.calls.try_recv()?.0, "NodeUnpublishVolume");
+    assert_eq!(driver.calls.try_recv()?.0, "NodeUnstageVolume");
     assert!(!Path::new(&targets[1]).exists());
     assert!(!Path::new(staged.as_deref().unwrap()).exists());
-    NodeVolumes::verify_disabled(dir.path())?;
-    driver_task.abort();
+    NodeVolumes::verify_disabled(driver.dir.path())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn csi_same_name_pv_replacement_keeps_both_publications_through_restart() -> Result<()> {
+    for (mode, new_handle, legacy, old_staged) in [
+        ("Filesystem", "new/handle", false, true),
+        ("Block", "new/handle", false, true),
+        ("Filesystem", "old/handle", false, true),
+        ("Block", "old/handle", false, true),
+        ("Filesystem", "new/handle", true, true),
+        ("Block", "new/handle", true, true),
+        ("Filesystem", "old/handle", true, false),
+        ("Block", "old/handle", true, false),
+    ] {
+        let mut driver = TestDriver::start()?;
+        let pod = json!({"metadata": {"uid": "pod"}});
+        let pv = |uid: &str, handle: &str| json!({
+            "metadata": {"name": "disk", "uid": uid},
+            "spec": {"volumeMode": mode, "csi": {"driver": "test.csi", "volumeHandle": handle}}
+        });
+        let old_pv = pv("pv-before", "old/handle");
+        let new_pv = pv("pv-after", new_handle);
+        let next_publication = |driver: &mut TestDriver, staged: bool| -> Result<wire::Publish> {
+            let stage = if staged {
+                let (method, payload) = driver.calls.try_recv()?;
+                assert_eq!(method, "NodeStageVolume");
+                Some(wire::Stage::decode(payload)?)
+            } else {
+                None
+            };
+            let (method, payload) = driver.calls.try_recv()?;
+            assert_eq!(method, "NodePublishVolume");
+            let publish = wire::Publish::decode(payload)?;
+            if let Some(stage) = stage {
+                assert_eq!(publish.id, stage.id);
+                assert_eq!(publish.staging, stage.staging);
+            } else {
+                assert!(publish.staging.is_empty());
+            }
+            assert!(driver.calls.try_recv().is_err());
+            Ok(publish)
+        };
+        let check_publish = |result: Result<PathBuf>, publication: &wire::Publish| {
+            if mode == "Block" {
+                assert!(result.unwrap_err().to_string().contains("not a block device"));
+            } else if cfg!(target_os = "linux") {
+                // The mock driver reports success without mounting a filesystem.
+                assert!(result.unwrap_err().to_string().contains("mount is not visible"));
+            } else {
+                assert_eq!(result.unwrap(), Path::new(&publication.target));
+            }
+        };
+        let node = driver.open_with_stage(old_staged);
+        let result = node.publish(&pod, &old_pv, &json!({}), false).await;
+        let old = next_publication(&mut driver, old_staged)?;
+        check_publish(result, &old);
+        if legacy {
+            let mut journal = node.load()?;
+            journal[0].pv_uid = None;
+            node.save(&journal)?;
+            assert!(!std::fs::read_to_string(&node.journal)?.contains("pv_uid"));
+        }
+
+        // Model a sibling still using the old publication while the PVC
+        // points to a new PV object with the same name.
+        let held = if mode == "Block" {
+            PathBuf::from(&old.target)
+        } else {
+            Path::new(&old.target).join("held")
+        };
+        std::fs::write(&held, b"old publication")?;
+        drop(node);
+        let node = driver.open();
+        let result = node.publish(&pod, &new_pv, &json!({}), false).await;
+        let new = next_publication(&mut driver, true)?;
+        check_publish(result, &new);
+        assert_eq!(old.id, "old/handle");
+        assert_eq!(new.id, new_handle);
+        assert_ne!(old.target, new.target);
+        assert_eq!(old.staging == new.staging, old.id == new.id && old_staged);
+        assert_eq!(std::fs::read(&held)?, b"old publication");
+        drop(node);
+
+        let restarted = driver.open();
+        let result = restarted.publish(&pod, &new_pv, &json!({}), false).await;
+        let retried = next_publication(&mut driver, true)?;
+        check_publish(result, &retried);
+        assert_eq!(retried.target, new.target);
+        let journal = restarted.load()?;
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal[0].pv_uid.as_deref(), (!legacy).then_some("pv-before"));
+        assert_eq!(journal[1].pv_uid.as_deref(), Some("pv-after"));
+        assert_eq!(std::fs::read(&held)?, b"old publication");
+        if mode != "Block" {
+            std::fs::remove_file(held)?;
+        }
+
+        restarted.cleanup_pod("pod").await?;
+        let mut teardown = vec![("NodeUnpublishVolume", &old, &old.target)];
+        if old_staged && old.staging != new.staging {
+            teardown.push(("NodeUnstageVolume", &old, &old.staging));
+        }
+        teardown.extend([
+            ("NodeUnpublishVolume", &new, &new.target),
+            ("NodeUnstageVolume", &new, &new.staging),
+        ]);
+        for (expected_method, publication, expected_path) in teardown {
+            let (method, payload) = driver.calls.try_recv()?;
+            assert_eq!(method, expected_method);
+            let unmount = wire::Unmount::decode(payload)?;
+            assert_eq!(unmount.id, publication.id);
+            assert_eq!(&unmount.path, expected_path);
+            assert!(!Path::new(expected_path).exists());
+        }
+        assert!(driver.calls.try_recv().is_err());
+        NodeVolumes::verify_disabled(driver.dir.path())?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn csi_upgrade_reuses_the_legacy_target_for_a_single_writer() -> Result<()> {
+    let pod = json!({"metadata": {"uid": "pod"}});
+    let pv = json!({
+        "metadata": {"name": "disk", "uid": "pv-uid"},
+        "spec": {"csi": {"driver": "test.csi", "volumeHandle": "a/b"}}
+    });
+    for (block, alternate) in [(false, false), (false, true), (true, true)] {
+        // Set the publication in a pre-UID journal before the new node agent opens it.
+        let mut driver = TestDriver::start()?;
+        let node = driver.open();
+        let [standard, _, legacy_alternate] =
+            node.persistent_targets("pod", "disk", None, "test.csi", "a/b", block);
+        let target = if alternate { legacy_alternate } else { standard };
+        let staging = node.staging_path("test.csi", "a/b", block);
+        std::fs::create_dir_all(&staging)?;
+        let held = if block { target.clone() } else { target.join("held") };
+        std::fs::create_dir_all(held.parent().unwrap())?;
+        std::fs::write(&held, b"legacy publication")?;
+        let legacy = Mount {
+            pod: "pod".into(),
+            driver: "test.csi".into(),
+            id: "a/b".into(),
+            staging: path_str(&staging)?.into(),
+            target: path_str(&target)?.into(),
+            unpublished: false,
+            block_pv: block.then(|| "disk".into()),
+            pv_uid: None,
+            inline: false,
+        };
+        node.save(std::slice::from_ref(&legacy))?;
+        assert!(!std::fs::read_to_string(&node.journal)?.contains("pv_uid"));
+        *driver.single_publication.lock().unwrap() = Some((legacy.id.clone(), legacy.target.clone()));
+        drop(node);
+        let pv = if block {
+            let mut pv = pv.clone();
+            pv["spec"]["volumeMode"] = json!("Block");
+            pv
+        } else {
+            pv.clone()
+        };
+
+        for _ in 0..2 {
+            // Reopen the journal as on agent restart and retry the publish.
+            let node = driver.open();
+            let result = node.publish(&pod, &pv, &json!({}), false).await;
+            assert_eq!(driver.calls.try_recv()?.0, "NodeStageVolume");
+            let (method, payload) = driver.calls.try_recv()?;
+            assert_eq!(method, "NodePublishVolume");
+            let publish = wire::Publish::decode(payload)?;
+            assert_eq!(publish.target, legacy.target);
+            if block {
+                assert!(result.unwrap_err().to_string().contains("not a block device"));
+            } else if cfg!(target_os = "linux") {
+                assert!(result.unwrap_err().to_string().contains("mount is not visible"));
+            } else {
+                assert_eq!(result?, target);
+            }
+            assert!(driver.calls.try_recv().is_err());
+            assert_eq!(std::fs::read(&held)?, b"legacy publication");
+            let journal = node.load()?;
+            assert_eq!(journal.len(), 1);
+            assert_eq!(journal[0].pv_uid.as_deref(), Some("pv-uid"));
+            if !block {
+                let mount = node.expansion_mount("pod", &pv, &target)?;
+                assert_eq!(mount.staging, legacy.staging);
+                let mut replacement = pv.clone();
+                replacement["metadata"]["uid"] = json!("different-pv");
+                assert!(node.expansion_mount("pod", &replacement, &target).is_err());
+            }
+        }
+
+        if !block {
+            std::fs::remove_file(held)?;
+        }
+        driver.open().cleanup_pod("pod").await?;
+        let (method, payload) = driver.calls.try_recv()?;
+        assert_eq!(method, "NodeUnpublishVolume");
+        assert_eq!(wire::Unmount::decode(payload)?.path, legacy.target);
+        assert_eq!(driver.calls.try_recv()?.0, "NodeUnstageVolume");
+        assert!(driver.calls.try_recv().is_err());
+        assert!(!target.exists());
+        NodeVolumes::verify_disabled(driver.dir.path())?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn csi_block_cleanup_replays_a_legacy_alternate_target() -> Result<()> {
+    let mut driver = TestDriver::start()?;
+    let node = driver.open();
+    let suffix = hex::encode(Sha256::digest(b"disk\0test.csi\0old/handle"));
+    let target = node.kubelet.join("plugins/kubernetes.io/csi/volumeDevices/publish")
+        .join(format!("pv~{suffix}")).join("pod");
+    std::fs::create_dir_all(target.parent().unwrap())?;
+    std::fs::write(&target, b"legacy publication")?;
+    node.save(&[Mount {
+        pod: "pod".into(),
+        driver: "test.csi".into(),
+        id: "old/handle".into(),
+        staging: String::new(),
+        target: path_str(&target)?.into(),
+        unpublished: false,
+        block_pv: Some("disk".into()),
+        pv_uid: None,
+        inline: false,
+    }])?;
+    drop(node);
+
+    driver.open().cleanup_pod("pod").await?;
+    let (method, payload) = driver.calls.try_recv()?;
+    assert_eq!(method, "NodeUnpublishVolume");
+    let unmount = wire::Unmount::decode(payload)?;
+    assert_eq!(unmount.id, "old/handle");
+    assert_eq!(Path::new(&unmount.path), target);
+    assert!(!target.exists());
+    assert!(driver.calls.try_recv().is_err());
+    NodeVolumes::verify_disabled(driver.dir.path())?;
     Ok(())
 }
 

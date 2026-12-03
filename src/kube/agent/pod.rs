@@ -2,9 +2,9 @@
 //! containers), restarts containers per `restartPolicy` with back-off, runs
 //! probes, and reports status when it changes. It reacts to messages (pod
 //! updates, container exits from the runtime's event stream, probe results)
-//! and to its own back-off timers; it never polls the runtime.
+//! and to its own retry timers.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::Context;
 use base64::Engine;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -23,7 +24,7 @@ use super::probe::{self, ProbeKind, ProbeResult, ProbeTarget};
 use super::protocol::Message;
 use super::runtime::{
     ContainerInfo, ContainerSpec, LABEL_ATTEMPT, LABEL_CONTAINER, LABEL_HASH, LABEL_NODE, LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LABEL_ROLE,
-    MountSource, MountSpec, PodRuntime, Propagation, RuntimeContainer, SandboxInfo, SandboxSpec,
+    LABEL_SERVICE_ENV_HASH, LABEL_VOLUME_SOURCES_HASH, MountSource, MountSpec, PodRuntime, Propagation, RuntimeContainer, RuntimeContainerState, SandboxInfo, SandboxSpec,
 };
 use super::volumes::{self, Prepared};
 use super::{Agent, ImageError, ImagePull, ImagePullPolicy, PodView};
@@ -37,7 +38,7 @@ pub(crate) enum PodMsg {
     Probe(ProbeResult),
     /// Something the worker waits for happened (an image pull finished).
     Wake,
-    /// Refresh a projection or reconcile a pending CSI filesystem resize.
+    /// Refresh a projection or revisit a claim's binding or CSI resize.
     ObjectChanged { resource: String, namespace: String, name: String },
     /// The API feed restarted. Revisit mounted claims; a pod update does not.
     Resync,
@@ -46,13 +47,24 @@ pub(crate) enum PodMsg {
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const MIN_STOP_GRACE_SECONDS: u64 = 2;
 const CLEANUP_RETRY: Duration = Duration::from_secs(5);
+const TERMINAL_RELEASE_RETRY: Duration = Duration::from_secs(1);
+const EFFECTIVE_SERVICE_ENV: &str = "effective-v1:";
 const SA_MOUNT: &str = crate::kube::defaults::SA_MOUNT_PATH;
+
+fn runtime_attempt(container: &RuntimeContainer) -> u32 {
+    container.labels.get(LABEL_ATTEMPT).and_then(|a| a.parse().ok()).unwrap_or(0)
+}
+
+fn is_sandbox(container: &RuntimeContainer) -> bool {
+    container.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox")
+}
+
 
 #[derive(Debug, Clone)]
 enum State {
     Waiting { reason: String, message: Option<String> },
     Running { started_at: String },
-    Terminated { exit_code: i64, reason: String, message: Option<String>, started_at: String, finished_at: String, id: String },
+    Terminated { exit_code: i64, reason: String, message: Option<String>, started_at: Option<String>, finished_at: String, id: String },
 }
 
 struct Container {
@@ -79,6 +91,23 @@ struct Container {
     backoff: Duration,
     next_start: Option<Instant>,
     running_since: Option<Instant>,
+    pending_start: Option<PendingStart>,
+}
+
+#[derive(Clone, Copy)]
+enum PendingStart {
+    Adopted,
+    Launched,
+    Confirmed,
+    DiscardUnstarted,
+    Superseded { stop_confirmed: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartPreparation {
+    Observe,
+    Prepared,
+    Resume,
 }
 
 impl Container {
@@ -105,6 +134,7 @@ impl Container {
             backoff: Duration::ZERO,
             next_start: None,
             running_since: None,
+            pending_start: None,
         }
     }
 
@@ -132,7 +162,7 @@ impl Container {
     }
 
     fn due(&self) -> bool {
-        self.next_start.is_none_or(|t| t <= Instant::now())
+        self.pending_start.is_none() && self.next_start.is_none_or(|t| t <= Instant::now())
     }
 }
 
@@ -147,6 +177,9 @@ struct Worker<R: PodRuntime> {
     volumes: Option<HashMap<String, Prepared>>,
     sandbox: Option<SandboxInfo>,
     sandbox_stopped: bool,
+    terminal: bool,
+    pending_exits: HashSet<String>,
+    exit_retry_at: Option<Instant>,
     init: Vec<Container>,
     main: Vec<Container>,
     /// Set once every init container has completed.
@@ -165,9 +198,6 @@ struct Worker<R: PodRuntime> {
     pull_secrets: Option<Vec<Value>>,
     /// Device plugins allocated every container before the first start.
     devices_admitted: bool,
-    /// An exit arrived, but status or inspect could not prove the attempt stopped.
-    uncertain_exits: BTreeSet<String>,
-    retry_exits_at: Option<Instant>,
 }
 
 /// An init container waiting for its image shows `PodInitializing`, as
@@ -198,6 +228,7 @@ pub(crate) async fn run<R: PodRuntime>(
             .map(|cs| cs.iter().map(|c| Container::new(c, init)).collect())
             .unwrap_or_default()
     };
+    let finished = matches!(s(&pod, "/status/phase"), "Succeeded" | "Failed");
     let mut w = Worker {
         dir: agent.config().root_dir.join("pods").join(&uid),
         node: agent.config().node.clone(),
@@ -218,6 +249,9 @@ pub(crate) async fn run<R: PodRuntime>(
         volumes: None,
         sandbox: None,
         sandbox_stopped: false,
+        terminal: finished,
+        pending_exits: HashSet::new(),
+        exit_retry_at: None,
         failed: None,
         blocked: None,
         start_time: s(&pod, "/status/startTime").to_string(),
@@ -227,8 +261,6 @@ pub(crate) async fn run<R: PodRuntime>(
         certs_due_now: false,
         pull_secrets: None,
         devices_admitted: false,
-        uncertain_exits: BTreeSet::new(),
-        retry_exits_at: None,
         pod,
     };
     if w.start_time.is_empty() {
@@ -237,7 +269,6 @@ pub(crate) async fn run<R: PodRuntime>(
     if w.init.is_empty() {
         w.initialized = true;
     }
-    let finished = matches!(s(&w.pod, "/status/phase"), "Succeeded" | "Failed");
     let mut adopted = false;
     let mut resize_at = None;
     let mut resize_backoff = Duration::from_secs(2);
@@ -254,55 +285,69 @@ pub(crate) async fn run<R: PodRuntime>(
                 }
             }
         }
-        if adopted && w.retry_exits_at.is_some_and(|at| at <= Instant::now()) {
-            w.retry_exits_at = None;
-            for id in std::mem::take(&mut w.uncertain_exits) {
-                w.on_exit(&id).await;
-            }
-        }
         if adopted && deleting(&w.pod) {
             break (false, false);
         }
-        if adopted && finished {
-            // The terminal phase survived an agent restart. Finish cleanup
-            // without running the pod again or rewriting its status.
-            w.release_completed_devices().await;
-            w.release_completed_csi().await;
-        } else if adopted {
-            let had_volumes = w.volumes.is_some();
-            w.step().await;
-            if agent.csi.is_some() && !had_volumes && w.volumes.is_some() {
-                resize_at = Some(Instant::now());
-            }
-            w.refresh_certificates().await;
-            w.publish_view();
-            w.report().await;
-            if matches!(w.phase(), "Succeeded" | "Failed") {
-                w.release_completed_devices().await;
-                w.release_completed_csi().await;
-                resize_at = None;
+        if adopted && w.exit_retry_at.is_some_and(|at| at <= Instant::now()) {
+            w.exit_retry_at = None;
+            for id in std::mem::take(&mut w.pending_exits) {
+                w.on_exit(&id).await;
             }
         }
-        let wake = w.wake_at.take().into_iter().chain(w.retry_exits_at).min();
+        if adopted && !finished {
+            if !w.terminal {
+                let had_volumes = w.volumes.is_some();
+                w.step().await;
+                if agent.csi.is_some() && !had_volumes && w.volumes.is_some() {
+                    resize_at = Some(Instant::now());
+                }
+                if matches!(w.phase(), "Succeeded" | "Failed") {
+                    w.terminal = true;
+                    resize_at = None;
+                    for c in w.main.iter_mut().chain(w.init.iter_mut()) {
+                        c.stop_probes();
+                    }
+                } else {
+                    w.refresh_certificates().await;
+                }
+            }
+            w.publish_view();
+            w.report().await;
+        }
+        if adopted && w.terminal {
+            // Also finish release for Pods whose terminal phase survived an
+            // agent restart. Their recorded status is already authoritative.
+            w.release_terminal_sandbox().await;
+            if w.sandbox_stopped && w.release_devices(false).await {
+                w.release_completed_csi().await;
+            }
+        }
+        let wake = w.wake_at.take().into_iter().chain(w.exit_retry_at).min();
         tokio::select! {
             msg = rx.recv() => match msg {
                 None => break (false, false),
                 Some(PodMsg::Delete { force }) => break (true, force),
                 Some(PodMsg::Update(pod)) => w.update(pod).await,
                 Some(PodMsg::Died(id)) => w.on_exit(&id).await,
-                Some(PodMsg::Probe(result)) => w.on_probe(result).await,
+                Some(PodMsg::Probe(result)) if !w.terminal => w.on_probe(result).await,
+                Some(PodMsg::Probe(_)) => {}
                 Some(PodMsg::Wake) => {}
                 Some(PodMsg::Resync) => {
-                    if w.volumes.is_some() {
+                    if !w.terminal && w.volumes.is_some() {
                         resize_at.get_or_insert_with(Instant::now);
                     }
                 }
                 Some(PodMsg::ObjectChanged { resource, namespace, name }) => {
                     if resource == "persistentvolumeclaims" {
-                        if agent.csi.is_some() && namespace == w.ns && w.volumes.is_some()
+                        if !w.terminal && namespace == w.ns && w.volumes.is_some()
                             && crate::kube::controllers::csi::claims(&w.pod).any(|claim| claim == name)
                         {
-                            resize_at.get_or_insert_with(Instant::now);
+                            if !w.pending_exits.is_empty() {
+                                w.exit_retry_at = Some(Instant::now());
+                            }
+                            if agent.csi.is_some() {
+                                resize_at.get_or_insert_with(Instant::now);
+                            }
                         }
                         continue;
                     }
@@ -318,7 +363,7 @@ pub(crate) async fn run<R: PodRuntime>(
                         }
                         _ => namespace == w.ns && volumes::uses_object(&w.pod, &resource, &name),
                     };
-                    if relevant && w.volumes.is_some() {
+                    if relevant && !w.terminal && w.volumes.is_some() {
                         if let Ok(v) = w.agent.prepare_volumes(&w.pod, &w.dir, &w.node).await {
                             w.volumes = Some(v);
                         }
@@ -343,7 +388,7 @@ pub(crate) async fn run<R: PodRuntime>(
                 }
                 // Reconnected: send the full status again.
                 w.last_sent = None;
-                if agent.csi.is_some() && w.volumes.is_some() {
+                if !w.terminal && agent.csi.is_some() && w.volumes.is_some() {
                     resize_at = Some(Instant::now());
                 }
             }
@@ -431,10 +476,6 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
-    async fn release_completed_devices(&mut self) -> bool {
-        self.release_devices(false).await
-    }
-
     /// `remove` is the deleting-pod path: retry container removal, which
     /// escalates past a stuck stop, and only then drop exclusive devices.
     /// A container whose runtime state is unknown is still in the way.
@@ -447,11 +488,11 @@ impl<R: PodRuntime> Worker<R> {
             c.labels.get(LABEL_POD_UID) == Some(&self.uid)
                 && c.labels.get(LABEL_ROLE).is_none_or(|role| role != "sandbox")
         };
-        let pending = |c: &RuntimeContainer| ours(c) && (c.running || c.state_unknown);
+        let pending = |c: &RuntimeContainer| ours(c) && (c.state.is_active());
         let rt = self.agent.runtime();
         let result = async {
             let listed = rt.list().await?;
-            let ids: Vec<String> = listed.iter().filter(|c| ours(c) && (remove || c.running || c.state_unknown)).map(|c| c.id.clone()).collect();
+            let ids: Vec<String> = listed.iter().filter(|c| ours(c) && (remove || c.state.is_active())).map(|c| c.id.clone()).collect();
             if !ids.is_empty() {
                 for id in &ids {
                     if remove {
@@ -509,29 +550,159 @@ impl<R: PodRuntime> Worker<R> {
     }
 
     async fn release_completed_csi(&mut self) {
-        if !crate::kube::controllers::csi::pod_protected(&self.pod) {
+        if !self.sandbox_stopped || !crate::kube::controllers::csi::pod_protected(&self.pod) {
             return;
         }
-        let result = async {
-            if let Some(csi) = self.agent.csi.as_ref().filter(|csi| csi.has_mounts(&self.uid)) {
-                let rt = self.agent.runtime();
-                let running = |container: &super::runtime::RuntimeContainer| {
-                    (container.running || container.state_unknown) && container.labels.get(LABEL_POD_UID) == Some(&self.uid)
-                };
-                for container in rt.list().await?.iter().filter(|container| running(container)) {
-                    rt.stop(&container.id, Duration::from_secs(1)).await?;
-                }
-                anyhow::ensure!(!rt.list().await?.iter().any(running), "completed pod still has running containers");
-                csi.cleanup_pod(&self.uid).await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        }.await;
+        let result = if let Some(csi) = &self.agent.csi {
+            csi.cleanup_pod(&self.uid).await
+        } else {
+            Ok(())
+        };
         match result {
             Ok(()) => self.notify_stopped().await,
             Err(error) => eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid),
         }
         // Retry only until the API acknowledges cleanup by removing protection.
         self.wake_in(Duration::from_secs(5));
+    }
+
+    fn volumes_cover_mounts(&self) -> bool {
+        let Some(volumes) = &self.volumes else { return false };
+        volumes::mounted_volume_names(&self.pod).iter().all(|name| volumes.contains_key(name))
+    }
+
+    /// Retire Pods in process order. A runtime can report a sandbox as
+    /// stopped before its CNI/IPAM cleanup has succeeded. Keep retrying
+    /// that step and retain all exited workload containers for logs.
+    async fn release_terminal_sandbox(&mut self) {
+        if self.sandbox_stopped {
+            return;
+        }
+        let result = self.stop_runtime_sandboxes().await;
+        match result {
+            Ok(()) => {
+                self.sandbox_stopped = true;
+                self.agent.config().devices.release(&self.uid);
+            }
+            Err(error) => {
+                eprintln!("node-agent: stopping terminal pod {}/{}: {error:#}", self.ns, self.name);
+                self.wake_in(TERMINAL_RELEASE_RETRY);
+            }
+        }
+    }
+
+    async fn stop_runtime_sandboxes(&self) -> anyhow::Result<()> {
+        let runtime = self.agent.runtime();
+        let containers = runtime.list().await?;
+        if self.terminal {
+            self.publish_terminal_logs(&containers);
+        }
+        let ours = |container: &&RuntimeContainer| container.labels.get(LABEL_POD_UID) == Some(&self.uid);
+        let grace = Duration::from_secs(1);
+        for container in containers.iter().filter(ours).filter(|c| !is_sandbox(c) && (c.state.may_be_running())) {
+            runtime.stop(&container.id, grace).await?;
+        }
+        let stopped = runtime.list().await?;
+        for created in stopped.iter().filter(ours).filter(|c| !is_sandbox(c) && c.state == RuntimeContainerState::Created) {
+            runtime.stop(&created.id, grace).await?;
+            if let Some(info) = runtime.inspect(&created.id).await? {
+                match info.state {
+                    RuntimeContainerState::Created => {
+                        anyhow::ensure!(
+                            !self.main.iter().chain(&self.init).any(|c| c.id.as_ref() == Some(&created.id) && c.exit_code().is_some()),
+                            "runtime still lists an exited workload as Created"
+                        );
+                        runtime.remove(&created.id).await?;
+                    }
+                    RuntimeContainerState::Exited => {}
+                    _ => anyhow::bail!("Pod still has an active container"),
+                }
+            }
+        }
+        let confirmed = runtime.list().await?;
+        anyhow::ensure!(
+            !confirmed.iter().filter(ours).any(|c| !is_sandbox(c) && c.state.is_active()),
+            "Pod still has running containers"
+        );
+        if self.terminal {
+            self.publish_terminal_logs(&confirmed);
+        }
+        if let Some(policy) = self.agent.netpol() {
+            policy.unregister(&self.uid);
+        }
+        for sandbox in confirmed.iter().filter(ours).filter(|c| is_sandbox(c)) {
+            runtime.release_terminal_sandbox(&sandbox.id).await?;
+        }
+        // An already recorded sandbox may no longer appear in the runtime list.
+        if let Some(sandbox) = &self.sandbox
+            && !confirmed.iter().any(|c| c.id == sandbox.id)
+        {
+            runtime.release_terminal_sandbox(&sandbox.id).await?;
+        }
+        let remaining = runtime.list().await?;
+        anyhow::ensure!(
+            !remaining.iter().filter(ours).any(|c| c.state.is_active()),
+            "Pod sandbox teardown is still pending"
+        );
+        Ok(())
+    }
+
+    /// Rebuild current and previous logs from distinct attempts after restart.
+    fn publish_terminal_logs(&self, containers: &[RuntimeContainer]) {
+        let mut chosen: HashMap<&str, BTreeMap<u32, &RuntimeContainer>> = HashMap::new();
+        for container in containers {
+            if container.labels.get(LABEL_POD_UID) != Some(&self.uid) || is_sandbox(container)
+                || container.state == RuntimeContainerState::Created
+            {
+                continue;
+            }
+            let Some(name) = container.labels.get(LABEL_CONTAINER).filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let attempt = runtime_attempt(container);
+            chosen.entry(name).or_default().entry(attempt)
+                .and_modify(|current| {
+                    if (container.state == RuntimeContainerState::Running, &container.id)
+                        > (current.state == RuntimeContainerState::Running, &current.id) {
+                        *current = container;
+                    }
+                })
+                .or_insert(container);
+        }
+        let mut view = self.pod_view();
+        if let Some(previous) = self.agent.views.lock().unwrap().get(&self.uid).filter(|v| v.terminal) {
+            view.containers.clone_from(&previous.containers);
+        }
+        for (name, attempts) in chosen {
+            let mut attempts = attempts.into_values().rev();
+            let current = attempts.next().unwrap();
+            if let Some(slot) = self.main.iter().chain(&self.init).find(|c| c.name == *name)
+                && slot.id.is_some() && slot.exit_code().is_some()
+                && slot.attempts.saturating_sub(1) >= runtime_attempt(current)
+            {
+                view.containers.insert(name.to_string(), (slot.id.clone(), slot.previous_id.clone()));
+                continue;
+            }
+            let current = Some(current.id.clone());
+            let mut previous = attempts.next().map(|container| container.id.clone());
+            if previous.is_none()
+                && let Some((old_current, old_previous)) = view.containers.get(name)
+                && *old_current == current
+            {
+                previous.clone_from(old_previous);
+            }
+            view.containers.insert(name.to_string(), (current, previous));
+        }
+        for c in self.main.iter().chain(self.init.iter()) {
+            let (current, previous) = view.containers.entry(c.name.clone()).or_default();
+            if current.is_none() {
+                current.clone_from(&c.id);
+            }
+            if previous.is_none() && *current == c.id && *current != c.previous_id {
+                previous.clone_from(&c.previous_id);
+            }
+        }
+        self.agent.set_view(&self.uid, view);
     }
 
     fn wake_in(&mut self, delay: Duration) {
@@ -565,7 +736,7 @@ impl<R: PodRuntime> Worker<R> {
         self.pod.pointer("/metadata/deletionTimestamp").is_some_and(|value| !value.is_null())
     }
 
-    /// A live container whose spec hash is not the one this worker would start.
+    /// A container whose spec hash is not the one this worker would start.
     fn spec_hash_mismatch(&self, container: &RuntimeContainer) -> bool {
         let Some(name) = container.labels.get(LABEL_CONTAINER) else {
             return false;
@@ -575,18 +746,6 @@ impl<R: PodRuntime> Worker<R> {
             .iter()
             .chain(self.init.iter())
             .any(|slot| slot.name == *name && Self::container_hash(&slot.spec) != hash)
-    }
-
-    /// Status or inspect failed, or CRI still reports UNKNOWN. Keep the attempt
-    /// and look again; inventing an exit would start another one on the same device.
-    fn remember_uncertain_exit(&mut self, id: &str) {
-        let tracked = self.sandbox.as_ref().is_some_and(|sandbox| sandbox.id == id)
-            || self.main.iter().chain(self.init.iter()).any(|container| container.running() && container.id.as_deref() == Some(id));
-        if !tracked {
-            return;
-        }
-        self.uncertain_exits.insert(id.to_string());
-        self.retry_exits_at.get_or_insert_with(|| Instant::now() + Duration::from_millis(200));
     }
 
     fn container_name(&self, c: &Container) -> String {
@@ -602,29 +761,19 @@ impl<R: PodRuntime> Worker<R> {
         ])
     }
 
-    /// Pick up a sandbox and running containers left by a previous agent
+    /// Pick up a sandbox and container attempts left by a previous agent
     /// (the API server restarted with its pods intact).
     async fn adopt(&mut self) -> anyhow::Result<()> {
-        let runtime = self.agent.runtime();
-        let is_sandbox = |container: &super::runtime::RuntimeContainer| {
-            container.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox")
-        };
+        let runtime = self.agent.runtime().clone();
         let strict = runtime.reports_runtime_health();
         let mut mine: Vec<_> = runtime.list().await?.into_iter()
             .filter(|c| c.labels.get(LABEL_POD_UID) == Some(&self.uid))
             .collect();
-        if !self.deleting() {
-            let stale: BTreeSet<_> = mine.iter().filter(|c| self.spec_hash_mismatch(c)).map(|c| c.id.clone()).collect();
-            if !stale.is_empty() {
-                for id in &stale {
-                    runtime.remove(id).await.context("spec-hash-mismatched container is still present")?;
-                }
-                let current = runtime.list().await?;
-                anyhow::ensure!(!current.iter().any(|c| stale.contains(&c.id)), "spec-hash-mismatched container is still present");
-                mine.retain(|c| !stale.contains(&c.id));
-            }
+        if self.terminal {
+            self.publish_terminal_logs(&mine);
+            return Ok(());
         }
-        let sandbox = mine.iter().find(|c| is_sandbox(c) && c.running);
+        let sandbox = mine.iter().find(|c| is_sandbox(c) && c.state == RuntimeContainerState::Running);
         let mut adopted = None;
         if let Some(sandbox) = sandbox {
             let address = runtime.sandbox_ips(&sandbox.id).await;
@@ -636,58 +785,108 @@ impl<R: PodRuntime> Worker<R> {
                 runtime.runtime_health().await?;
             }
         }
-        let Some((sandbox, (ip, ip_v6))) = adopted else {
-            mine.sort_by_key(is_sandbox);
-            for container in &mine {
-                let result = runtime.remove(&container.id).await;
-                if strict {
-                    result?;
+        let mut stopped_exits = HashMap::new();
+        if let Some((sandbox, (ip, ip_v6))) = adopted {
+            let sandbox = SandboxInfo { id: sandbox.id.clone(), ip, ip_v6 };
+            if !self.deleting() {
+                let stale: BTreeSet<_> = mine.iter().filter(|c| c.state.is_active() && self.spec_hash_mismatch(c)).map(|c| c.id.clone()).collect();
+                for id in &stale {
+                    runtime.remove(id).await.context("spec-hash-mismatched container is still present")?;
+                }
+                if !stale.is_empty() {
+                    let current = runtime.list().await?;
+                    anyhow::ensure!(!current.iter().any(|c| stale.contains(&c.id)), "spec-hash-mismatched container is still present");
+                    mine.retain(|c| !stale.contains(&c.id));
                 }
             }
-            return Ok(());
-        };
-        if let (Some(np), Some(ip)) = (self.agent.netpol(), ip.as_deref()) {
-            if let Err(e) = np.register(&self.uid, ip).await {
+            if let (Some(np), Some(ip)) = (self.agent.netpol(), sandbox.ip.as_deref())
+                && let Err(e) = np.register(&self.uid, ip).await
+            {
                 eprintln!("node-agent: network policy of pod {}/{}: {e:#}", self.ns, self.name);
             }
+            self.agent.track_container(&sandbox.id, &self.uid);
+            self.sandbox = Some(sandbox);
+        } else if !mine.is_empty() {
+            if self.deleting() {
+                return Ok(());
+            }
+            // A list result can lag a Start or an exit. Inspect each workload
+            // before cleanup, and quiesce active attempts without deleting logs.
+            for c in mine.iter_mut().filter(|c| !is_sandbox(c)) {
+                let mut info = runtime.inspect(&c.id).await?;
+                if info.as_ref().is_some_and(|i| i.state.is_active()) {
+                    runtime.stop(&c.id, Duration::from_secs(MIN_STOP_GRACE_SECONDS)).await?;
+                    info = runtime.inspect(&c.id).await?;
+                }
+                if let Some(info) = info {
+                    anyhow::ensure!(!info.state.may_be_running(), "workload {} is still running", c.id);
+                    c.state = info.state;
+                    if info.state == RuntimeContainerState::Exited {
+                        stopped_exits.insert(c.id.clone(), info);
+                    }
+                }
+            }
+            if stopped_exits.is_empty() {
+                self.remove_runtime_objects(Duration::from_secs(MIN_STOP_GRACE_SECONDS)).await?;
+                return Ok(());
+            }
         }
-        self.agent.track_container(&sandbox.id, &self.uid);
-        self.sandbox = Some(SandboxInfo { id: sandbox.id.clone(), ip, ip_v6 });
-        for c in &mine {
-            if c.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox") {
+        let stopped = self.sandbox.is_none();
+        // An active process takes precedence over a stray Created attempt.
+        // Otherwise use the newest attempt, preferring its exit to a duplicate
+        // Created ID with the same attempt number.
+        mine.sort_unstable_by(|a, b| {
+            let key = |c: &RuntimeContainer| (
+                c.state.may_be_running(), runtime_attempt(c),
+                c.state == RuntimeContainerState::Exited,
+                c.state == RuntimeContainerState::Running,
+            );
+            key(b).cmp(&key(a)).then_with(|| a.id.cmp(&b.id))
+        });
+        let mut kept = HashSet::new();
+        for slot in self.main.iter_mut().chain(self.init.iter_mut()) {
+            let named = || mine.iter().filter(|c| !is_sandbox(c)
+                && c.labels.get(LABEL_CONTAINER) == Some(&slot.name));
+            let hash = Self::container_hash(&slot.spec);
+            let Some(current) = named().find(|c| {
+                if stopped { stopped_exits.contains_key(&c.id) } else { c.labels.get(LABEL_HASH) == Some(&hash) }
+            }) else {
+                continue;
+            };
+            if stopped && slot.id.as_ref() == Some(&current.id) && slot.exit_code().is_some() {
+                // Cleanup can retry without recording the same exit again.
                 continue;
             }
-            let cname = c.labels.get(LABEL_CONTAINER).cloned().unwrap_or_default();
-            let attempt: u32 = c.labels.get(LABEL_ATTEMPT).and_then(|a| a.parse().ok()).unwrap_or(0);
-            let hash = c.labels.get(LABEL_HASH).cloned().unwrap_or_default();
-            let slot = self.main.iter_mut().chain(self.init.iter_mut()).find(|x| x.name == cname);
-            match slot {
-                Some(slot) if (c.running || c.state_unknown) && Self::container_hash(&slot.spec) == hash && slot.id.is_none() => {
-                    slot.id = Some(c.id.clone());
-                    slot.attempts = attempt + 1;
-                    slot.state = State::Running { started_at: now_str() };
-                    slot.running_since = Some(Instant::now());
-                    self.agent.track_container(&c.id, &self.uid);
-                }
-                _ => {
-                    let _ = self.agent.runtime().remove(&c.id).await;
-                }
+            let attempt = runtime_attempt(current);
+            let previous = named().find(|c| c.state == RuntimeContainerState::Exited
+                && runtime_attempt(c) < attempt && (!stopped || stopped_exits.contains_key(&c.id)));
+            kept.insert(&current.id);
+            slot.id = Some(current.id.clone());
+            slot.attempts = attempt.saturating_add(1);
+            slot.pending_start = Some(PendingStart::Adopted);
+            self.agent.track_container(&current.id, &self.uid);
+            if let Some(previous) = previous {
+                kept.insert(&previous.id);
+                slot.previous_id = Some(previous.id.clone());
             }
         }
-        // Adoption of a later container proves that earlier plain init
-        // containers finished. They may have lent devices to this container.
-        let inits_completed_before = if self.main.iter().any(|c| c.id.is_some()) {
+        for c in mine.iter().filter(|c| !stopped && !is_sandbox(c) && !kept.contains(&c.id)) {
+            let _ = runtime.remove(&c.id).await;
+        }
+        // A later attempt proves that preceding plain init containers ran.
+        // Their allocations may already be shared with that attempt.
+        let inits_completed_before = if self.main.iter().any(|c| !c.ephemeral && c.id.is_some()) {
             self.initialized = true;
             self.init.len()
         } else {
-            self.init.iter().rposition(|c| c.running()).unwrap_or(0)
+            self.init.iter().rposition(|c| c.id.is_some()).unwrap_or(0)
         };
-        for c in self.init[..inits_completed_before].iter_mut().filter(|c| !c.sidecar && !c.running()) {
+        for c in self.init[..inits_completed_before].iter_mut().filter(|c| !c.sidecar && c.id.is_none() && c.exit_code().is_none()) {
             c.state = State::Terminated {
                 exit_code: 0,
                 reason: "Completed".into(),
                 message: None,
-                started_at: now_str(),
+                started_at: Some(now_str()),
                 finished_at: now_str(),
                 id: String::new(),
             };
@@ -696,42 +895,90 @@ impl<R: PodRuntime> Worker<R> {
             .main
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.running())
+            .filter(|(_, c)| c.pending_start.is_some())
             .map(|(i, _)| (false, i))
-            .chain(self.init.iter().enumerate().filter(|(_, c)| c.running()).map(|(i, _)| (true, i)))
+            .chain(self.init.iter().enumerate().filter(|(_, c)| c.pending_start.is_some()).map(|(i, _)| (true, i)))
             .collect();
         for (init, i) in indices {
-            if self.inspect_started_attempt(init, i).await {
-                self.start_probes(init, i);
+            let slot = if init { &self.init[i] } else { &self.main[i] };
+            if let Some(previous) = mine.iter().find(|c| Some(&c.id) == slot.previous_id.as_ref()) {
+                let info = if stopped {
+                    stopped_exits.remove(&previous.id)
+                } else {
+                    runtime.inspect(&previous.id).await.ok().flatten().filter(|info| info.state == RuntimeContainerState::Exited)
+                };
+                if let Some(info) = info {
+                    let state = self.terminated_state(slot, &previous.id, runtime_attempt(previous), info).await;
+                    let slot = if init { &mut self.init[i] } else { &mut self.main[i] };
+                    slot.last_state = Some(state);
+                }
+            }
+            if stopped {
+                let slot = if init { &mut self.init[i] } else { &mut self.main[i] };
+                let id = slot.id.clone().expect("adopted exit has an ID");
+                let info = stopped_exits.remove(&id).expect("adopted exit was inspected");
+                slot.image_id.clone_from(&info.image_id);
+                self.record_exit(&id, Some(info)).await;
+            } else {
+                self.reconcile_pending_start(init, i, StartPreparation::Observe).await;
+            }
+        }
+        if stopped && !mine.is_empty() {
+            if self.restart_policy() == "Never" {
+                if let Some(init) = self.init.iter().find(|c| !c.sidecar && c.exit_code().is_some_and(|code| code != 0)) {
+                    self.failed = Some(("Failed".into(), format!("init container {} failed", init.name)));
+                } else if !matches!(self.phase(), "Succeeded" | "Failed")
+                    && self.main.iter().any(|c| !c.ephemeral && c.exit_code().is_some())
+                {
+                    self.failed = Some(("PodSandboxLost".into(), "Pod sandbox stopped before all containers finished".into()));
+                }
+            }
+            if !matches!(self.phase(), "Succeeded" | "Failed") {
+                self.stop_runtime_sandboxes().await?;
             }
         }
         Ok(())
     }
 
     async fn update(&mut self, pod: Value) {
+        if self.terminal {
+            self.pod = pod;
+            self.publish_terminal_logs(&[]);
+            return;
+        }
         // Image changes are the one mutable part of a pod's containers.
-        let images = |p: &Value, field: &str| -> Vec<(String, String)> {
-            p.pointer(field)
-                .and_then(Value::as_array)
-                .map(|cs| cs.iter().map(|c| (s(c, "/name").to_string(), s(c, "/image").to_string())).collect())
-                .unwrap_or_default()
-        };
-        let new_images = images(&pod, "/spec/containers");
-        let new_specs: Vec<Value> = pod.pointer("/spec/containers").and_then(Value::as_array).cloned().unwrap_or_default();
-        for c in self.main.iter_mut() {
-            if let Some((_, image)) = new_images.iter().find(|(n, _)| *n == c.name) {
-                if image != c.image() {
-                    if let Some(spec) = new_specs.iter().find(|sp| s(sp, "/name") == c.name) {
-                        c.spec = spec.clone();
-                    }
-                    c.image_pull = None;
-                    if let Some(id) = c.id.clone() {
-                        let _ = self.agent.runtime().stop(&id, Duration::from_secs(10)).await;
-                    }
-                    c.next_start = None;
-                    c.backoff = Duration::ZERO;
+        let mut superseded = Vec::new();
+        for (containers, field) in [(&mut self.main, "/spec/containers"), (&mut self.init, "/spec/initContainers")] {
+            let Some(specs) = pod.pointer(field).and_then(Value::as_array) else { continue };
+            for c in containers.iter_mut().filter(|c| !c.ephemeral) {
+                // An init attempt that already started keeps its image.
+                // Update unstarted slots and reconcile pending starts below.
+                if c.init && c.pending_start.is_none() && (c.id.is_some() || matches!(c.state, State::Terminated { .. })) {
+                    continue;
                 }
+                let Some(spec) = specs.iter().find(|spec| s(spec, "/name") == c.name) else { continue };
+                if s(spec, "/image") == c.image() {
+                    continue;
+                }
+                c.spec = spec.clone();
+                c.image_pull = None;
+                if let Some(id) = &c.id {
+                    if let Some(pending) = c.pending_start {
+                        if !matches!(pending, PendingStart::Superseded { .. }) {
+                            c.pending_start = Some(PendingStart::Superseded { stop_confirmed: false });
+                        }
+                        c.state = State::Waiting { reason: "ContainerCreating".into(), message: None };
+                        superseded.push(id.clone());
+                    } else {
+                        let _ = self.agent.runtime().stop(id, Duration::from_secs(10)).await;
+                    }
+                }
+                c.next_start = None;
+                c.backoff = Duration::ZERO;
             }
+        }
+        for id in superseded {
+            self.retry_exit(&id);
         }
         for ec in pod.pointer("/spec/ephemeralContainers").and_then(Value::as_array).into_iter().flatten() {
             let name = s(ec, "/name");
@@ -760,27 +1007,12 @@ impl<R: PodRuntime> Worker<R> {
                 let left = deadline - (chrono::Utc::now() - started).num_seconds();
                 if left <= 0 {
                     self.failed = Some(("DeadlineExceeded".into(), format!("Pod was active on the node longer than the specified deadline")));
-                    let rt = self.agent.runtime().clone();
-                    for c in self.main.iter().chain(self.init.iter()).filter(|c| c.running()) {
-                        if let Some(id) = c.id.clone() {
-                            let rt = rt.clone();
-                            tokio::spawn(async move { rt.stop(&id, Duration::from_secs(2)).await });
-                        }
-                    }
                 } else {
                     self.wake_in(Duration::from_secs(left as u64));
                 }
             }
         }
         if matches!(self.phase(), "Succeeded" | "Failed") {
-            // Finished: free the sandbox (and its address); exited
-            // containers stay for `kubectl logs`.
-            if let Some(sb) = self.sandbox.as_ref().filter(|_| !self.sandbox_stopped) {
-                let id = sb.id.clone();
-                self.sandbox_stopped = true;
-                let rt = self.agent.runtime().clone();
-                tokio::spawn(async move { rt.stop(&id, Duration::from_secs(1)).await });
-            }
             return;
         }
         self.blocked = None;
@@ -813,7 +1045,7 @@ impl<R: PodRuntime> Worker<R> {
                 }
             }
         }
-        if self.volumes.is_none() {
+        if !self.volumes_cover_mounts() {
             match self.agent.prepare_volumes(&self.pod, &self.dir, &self.node).await {
                 Ok(v) => self.volumes = Some(v),
                 Err(e) => {
@@ -932,8 +1164,8 @@ impl<R: PodRuntime> Worker<R> {
 
     /// The message of a container that just exited: its termination message
     /// file, or with `FallbackToLogsOnError` the end of its log on failure.
-    async fn termination_message(&self, c: &Container, id: &str, exit_code: i64) -> Option<String> {
-        let path = self.dir.join("termination").join(format!("{}-{}", c.name, c.attempts.saturating_sub(1)));
+    async fn termination_message(&self, c: &Container, id: &str, attempt: u32, exit_code: i64) -> Option<String> {
+        let path = self.dir.join("termination").join(format!("{}-{attempt}", c.name));
         let bytes = std::fs::read(&path).unwrap_or_default();
         let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).to_string();
         if !text.is_empty() {
@@ -1051,14 +1283,16 @@ impl<R: PodRuntime> Worker<R> {
         }
         // The sandbox mounts the pod's runtime volumes to prepare them.
         let mut mounts = Vec::new();
-        let mut fresh: Vec<String> = Vec::new();
-        for (name, prepared) in self.volumes.iter().flatten() {
-            if let Prepared::Named { volume, fresh: is_fresh, claim } = prepared {
-                self.agent.verify_local_mount(prepared, &self.ns).await.map_err(anyhow::Error::msg)?;
+        let mut fresh = Vec::new();
+        for (name, prepared) in self.volumes.iter_mut().flatten() {
+            if matches!(prepared, Prepared::Named { claim: Some(_), .. }) {
+                self.agent.refresh_claim_mount(&self.pod, name, prepared).await.map_err(anyhow::Error::msg)?;
+            }
+            if let Prepared::Named { volume, fresh: is_fresh, claim, .. } = prepared {
                 let target = format!("/.litek8s/volumes/{name}");
                 mounts.push(MountSpec { source: MountSource::Volume { name: volume.clone(), subpath: None }, target: target.clone(), read_only: false, propagation: Propagation::Private });
                 if *is_fresh || claim.is_none() {
-                    fresh.push(target);
+                    fresh.push((target, volume.clone()));
                 }
             }
         }
@@ -1117,19 +1351,29 @@ impl<R: PodRuntime> Worker<R> {
         // emptyDir volumes are world-writable in Kubernetes, and fresh
         // persistent volumes start out that way too (like local-path).
         let mut subdirs = Vec::new();
-        for c in self.init.iter().chain(self.main.iter()) {
-            for m in c.spec.get("volumeMounts").and_then(Value::as_array).into_iter().flatten() {
-                let sub = m.get("subPath").and_then(Value::as_str).unwrap_or_default();
-                if sub.is_empty() || sub.contains("..") {
-                    continue;
-                }
-                if let Some(Prepared::Named { .. }) = self.volumes.as_ref().and_then(|v| v.get(s(m, "/name"))) {
-                    subdirs.push(format!("/.litek8s/volumes/{}/{}", s(m, "/name"), sub.trim_matches('/')));
+        // CRI prepares named subpaths from the container's mount sources.
+        if self.agent.runtime().scheme() != "containerd" {
+            for c in self.init.iter().chain(self.main.iter()) {
+                for m in c.spec.get("volumeMounts").and_then(Value::as_array).into_iter().flatten() {
+                    let sub = m.get("subPath").and_then(Value::as_str).unwrap_or_default();
+                    if sub.is_empty() || sub.contains("..") {
+                        continue;
+                    }
+                    if let Some(Prepared::Named { .. }) = self.volumes.as_ref().and_then(|v| v.get(s(m, "/name"))) {
+                        subdirs.push(format!("/.litek8s/volumes/{}/{}", s(m, "/name"), sub.trim_matches('/')));
+                    }
                 }
             }
         }
         if !fresh.is_empty() || !subdirs.is_empty() {
-            let _ = self.agent.runtime().prepare_sandbox_dirs(&sandbox.id, fresh, subdirs).await;
+            let result = self.agent.runtime().prepare_sandbox_dirs(&sandbox.id, fresh, subdirs).await;
+            if result.is_ok() && self.agent.runtime().scheme() == "containerd" {
+                for (_, prepared) in self.volumes.iter_mut().flatten() {
+                    if let Prepared::Named { fresh, .. } = prepared {
+                        *fresh = false;
+                    }
+                }
+            }
         }
         Ok(sandbox)
     }
@@ -1159,7 +1403,7 @@ impl<R: PodRuntime> Worker<R> {
         self.pull_secrets.as_deref().unwrap_or_default()
     }
 
-    /// Start (or restart) a container. Returns whether it is running.
+    /// Start (or restart) a container. Returns whether the runtime accepted an attempt.
     async fn start(&mut self, init: bool, i: usize) -> bool {
         let (image, policy, new_pull) = {
             let c = if init { &self.init[i] } else { &self.main[i] };
@@ -1212,7 +1456,10 @@ impl<R: PodRuntime> Worker<R> {
             self.wake_in(Duration::ZERO);
             return false;
         };
-        let spec = self.container_spec(init, i, &services).await;
+        let spec = match self.refresh_start_mounts(init, i).await {
+            Ok(()) => self.container_spec(init, i, self.service_env(&services)).await,
+            Err(message) => Err(message),
+        };
         if self.agent.service_generation() != service_generation {
             // A reconnect retired the snapshot while envFrom or env looked
             // up an object. Build the environment again with the new list.
@@ -1234,28 +1481,24 @@ impl<R: PodRuntime> Worker<R> {
         let c = if init { &mut self.init[i] } else { &mut self.main[i] };
         match result {
             Ok(id) => {
-                if let Some(old) = c.previous_id.take() {
+                if let Some(current) = c.id.take()
+                    && let Some(old) = c.previous_id.replace(current)
+                {
                     let rt = self.agent.runtime().clone();
                     self.agent.untrack_container(&old);
                     tokio::spawn(async move {
                         let _ = rt.remove(&old).await;
                     });
                 }
-                c.previous_id = c.id.take();
                 c.attempts += 1;
                 self.agent.track_container(&id, &uid);
                 c.id = Some(id.clone());
-                c.state = State::Running { started_at: now_str() };
-                c.running_since = Some(Instant::now());
+                c.state = State::Waiting { reason: "ContainerCreating".into(), message: None };
                 c.next_start = None;
                 c.ready = false;
                 c.started = false;
-                if self.inspect_started_attempt(init, i).await {
-                    self.start_probes(init, i);
-                    self.post_start(init, i);
-                } else {
-                    self.wake_in(Duration::ZERO);
-                }
+                c.pending_start = Some(PendingStart::Launched);
+                self.reconcile_pending_start(init, i, StartPreparation::Prepared).await;
                 true
             }
             Err(e) => {
@@ -1267,31 +1510,275 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
-    /// Reconcile an attempt after recording its ID for exit delivery. The
-    /// state can advance before the exit dispatcher finds the worker.
-    async fn inspect_started_attempt(&mut self, init: bool, index: usize) -> bool {
-        let slot = if init { &mut self.init[index] } else { &mut self.main[index] };
-        let Some(id) = slot.id.clone() else { return false };
-        match self.agent.runtime().inspect(&id).await {
-            Ok(Some(info)) => {
-                slot.image_id.clone_from(&info.image_id);
-                if let Some(started) = &info.started_at {
-                    slot.state = State::Running { started_at: normalize_time(started) };
+    /// Inspect and start only after the ID is registered for exit delivery.
+    /// A lost start reply leaves the same attempt pending for the next check.
+    async fn reconcile_pending_start(&mut self, init: bool, index: usize, preparation: StartPreparation) {
+        let slot = if init { &self.init[index] } else { &self.main[index] };
+        let (Some(id), Some(mut pending)) = (slot.id.clone(), slot.pending_start) else { return };
+        if let PendingStart::Superseded { stop_confirmed } = pending {
+            if !self.terminal {
+                self.retire_pending_start(init, index, &id, stop_confirmed).await;
+            }
+            return;
+        }
+        let runtime = self.agent.runtime().clone();
+        let mut result = runtime.inspect(&id).await;
+        if let Ok(Some(info)) = &result
+            && info.state == RuntimeContainerState::Created
+            && !matches!(pending, PendingStart::Confirmed)
+            && preparation != StartPreparation::Observe
+            && !self.terminal && !self.deleting()
+            && self.sandbox.is_some() && self.volumes_cover_mounts()
+            && self.agent.external_policy_ready()
+            && let Some((generation, services)) = self.agent.service_environment(&self.ns)
+        {
+            if let Err(message) = self.refresh_start_mounts(init, index).await {
+                self.start_waiting_for_config(init, index, &id, message);
+                return;
+            }
+            let slot = if init { &self.init[index] } else { &self.main[index] };
+            let stale = async {
+                let mounts_changed = self.created_volume_sources_changed(slot, info);
+                let Some(hash) = &info.unstarted_service_env_hash else {
+                    return if mounts_changed {
+                        Err("waiting for a previous start with a different PVC backing to resolve".into())
+                    } else {
+                        Ok(false)
+                    };
+                };
+                if matches!(pending, PendingStart::DiscardUnstarted) || mounts_changed {
+                    return Ok(true);
                 }
-                if info.state_unknown {
-                    self.remember_uncertain_exit(&id);
-                } else if !info.running {
-                    self.record_exit(&id, Some(info)).await;
+                let service_env = self.service_env(&services);
+                let current = if hash.starts_with(EFFECTIVE_SERVICE_ENV) {
+                    self.container_env(&slot.spec, service_env).await?.1
+                } else {
+                    // Older records captured the raw Service environment.
+                    service_env_hash(&service_env)
+                };
+                Ok::<_, String>(*hash != current)
+            }.await;
+            let stale = match stale {
+                Ok(stale) => stale,
+                Err(message) => {
+                    self.start_waiting_for_config(init, index, &id, message);
+                    return;
+                }
+            };
+            if self.agent.service_generation() != generation {
+                self.retry_exit(&id);
+                return;
+            }
+            if stale {
+                pending = PendingStart::DiscardUnstarted;
+                let slot = if init { &mut self.init[index] } else { &mut self.main[index] };
+                slot.pending_start = Some(pending);
+                let _ = runtime.remove_unstarted(&id).await;
+                result = runtime.inspect(&id).await;
+            } else if !matches!(pending, PendingStart::DiscardUnstarted) {
+                if preparation == StartPreparation::Resume
+                    && let Some(plugins) = &self.agent.device_plugins
+                    && let Err(error) = plugins.manager.resume(&self.uid, &slot.name, &slot.spec).await
+                {
+                    self.start_waiting_for_config(init, index, &id, format!("{error:#}"));
+                    return;
+                }
+                if self.agent.service_generation() != generation {
+                    self.retry_exit(&id);
+                    return;
+                }
+                let slot = if init { &mut self.init[index] } else { &mut self.main[index] };
+                slot.pending_start = Some(PendingStart::Launched);
+                if let Err(error) = runtime.start_created(&id).await {
+                    slot.state = State::Waiting { reason: "RunContainerError".into(), message: Some(format!("{error:#}")) };
+                    self.retry_exit(&id);
+                    return;
+                }
+                pending = PendingStart::Confirmed;
+                slot.pending_start = Some(pending);
+                self.post_start(init, index);
+                result = runtime.inspect(&id).await;
+            }
+        }
+
+        let slot = if init { &mut self.init[index] } else { &mut self.main[index] };
+        match result {
+            Ok(Some(info)) if info.state == RuntimeContainerState::Running => {
+                slot.image_id = info.image_id;
+                slot.state = State::Running { started_at: info.started_at.as_deref().map(normalize_time).unwrap_or_else(now_str) };
+                slot.running_since = Some(Instant::now());
+                slot.pending_start = None;
+                if !self.terminal {
+                    self.start_probes(init, index);
+                    if matches!(pending, PendingStart::Launched) {
+                        self.post_start(init, index);
+                    }
+                }
+            }
+            Ok(Some(info)) if info.state.is_active() => {
+                slot.image_id = info.image_id;
+                self.retry_exit(&id);
+            }
+            Ok(None) if matches!(pending, PendingStart::DiscardUnstarted) => {
+                self.agent.untrack_container(&id);
+                slot.id = None;
+                slot.attempts = slot.attempts.saturating_sub(1);
+                slot.pending_start = None;
+                slot.image_id.clear();
+                slot.state = State::Waiting { reason: "ContainerCreating".into(), message: None };
+                self.wake_in(Duration::ZERO);
+            }
+            Ok(info) => {
+                if let Some(info) = &info {
+                    slot.image_id.clone_from(&info.image_id);
+                }
+                self.record_exit(&id, info).await;
+                self.wake_in(Duration::ZERO);
+            }
+            Err(_) => self.retry_exit(&id),
+        }
+    }
+
+    fn start_waiting_for_config(&mut self, init: bool, index: usize, id: &str, message: String) {
+        let slot = if init { &mut self.init[index] } else { &mut self.main[index] };
+        slot.state = State::Waiting { reason: "CreateContainerConfigError".into(), message: Some(message) };
+        self.retry_exit(id);
+    }
+
+    /// Revalidate the bindings this attempt uses before comparing mount sources.
+    async fn refresh_start_mounts(&mut self, init: bool, index: usize) -> Result<(), String> {
+        let slot = if init { &self.init[index] } else { &self.main[index] };
+        let Some(volumes) = &mut self.volumes else { return Err("pod volumes are not prepared".into()) };
+        let used: BTreeSet<_> = ["volumeMounts", "volumeDevices"].into_iter()
+            .flat_map(|key| slot.spec[key].as_array().into_iter().flatten())
+            .map(|mount| s(mount, "/name"))
+            .collect();
+        for name in used {
+            let prepared = volumes.get_mut(name).ok_or_else(|| format!("volume {name:?} not found"))?;
+            self.agent.refresh_claim_mount(&self.pod, name, prepared).await?;
+            if self.agent.runtime().scheme() == "containerd"
+                && let Some(sandbox) = &self.sandbox
+                && let Prepared::Named { volume, fresh, .. } = prepared
+                && *fresh
+            {
+                // A Ready sandbox can outlive a claim's initial backing.
+                self.agent.runtime().prepare_sandbox_dirs(
+                    &sandbox.id, vec![(format!("/.litek8s/volumes/{name}"), volume.clone())], Vec::new(),
+                ).await.map_err(|e| format!("prepare volume {name:?}: {e:#}"))?;
+                *fresh = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Capture the backing source as well as the Pod's mount declaration.
+    /// A CSI subpath slot can have the same host path after a PVC rebind.
+    fn volume_sources_hash(&self, spec: &Value) -> String {
+        let mounted: BTreeSet<_> = ["volumeMounts", "volumeDevices"].into_iter()
+            .flat_map(|key| spec[key].as_array().into_iter().flatten())
+            .map(|mount| s(mount, "/name"))
+            .collect();
+        let sources: BTreeMap<_, _> = self.pod["spec"]["volumes"].as_array().into_iter().flatten()
+            .filter(|volume| volume.pointer("/persistentVolumeClaim/claimName").is_some())
+            .filter_map(|volume| {
+                let name = s(volume, "/name");
+                let prepared = self.volumes.as_ref()?.get(name)?;
+                if !mounted.contains(name) {
+                    return None;
+                }
+                let source = match prepared {
+                    Prepared::Named { volume, claim: Some(claim), .. } => json!(["named", volume, claim.read_only]),
+                    Prepared::Static { path, host_path_type, claim } => json!(["static", path, host_path_type, claim.read_only]),
+                    Prepared::Csi { path, read_only, .. } => json!(["csi", path.to_string_lossy(), read_only]),
+                    Prepared::CsiBlock { path, read_only, .. } => json!(["csi-block", path.to_string_lossy(), read_only]),
+                    _ => return None,
+                };
+                Some((name, source))
+            })
+            .collect();
+        hex::encode(Sha256::digest(serde_json::to_vec(&sources).expect("serialize PVC sources")))
+    }
+
+    fn created_volume_sources_changed(&self, slot: &Container, info: &ContainerInfo) -> bool {
+        if let Some(hash) = &info.volume_sources_hash {
+            return *hash != self.volume_sources_hash(&slot.spec);
+        }
+        // Older CRI records can still prove a mismatch when the runtime
+        // reports a direct mount from the previous PVC binding.
+        slot.spec["volumeMounts"].as_array().into_iter().flatten().any(|mount| {
+            let subpath = !s(mount, "/subPath").is_empty() || !s(mount, "/subPathExpr").is_empty();
+            let name = s(mount, "/name");
+            let Some(prepared) = self.volumes.as_ref().and_then(|volumes| volumes.get(name)) else {
+                return false;
+            };
+            let expected = match prepared {
+                Prepared::Static { path, .. } if !subpath => PathBuf::from(path),
+                Prepared::Named { volume, claim: Some(_), .. } => {
+                    let Some(path) = self.agent.runtime().volume_path(volume).and_then(|path| path.canonicalize().ok()) else {
+                        return false;
+                    };
+                    path
+                }
+                Prepared::Csi { path, .. } if !subpath => path.clone(),
+                _ => return false,
+            };
+            let mut sources = info.configured_mounts.iter().filter(|(target, _)| target == s(mount, "/mountPath"));
+            sources.next().is_some_and(|(_, source)| {
+                let path = Path::new(source);
+                if !path.is_absolute() {
                     return false;
                 }
+                if subpath {
+                    // CRI records the complete named-volume path. A sibling
+                    // root sharing a string prefix is still a different volume.
+                    !path.strip_prefix(&expected).is_ok_and(|relative| {
+                        relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+                    })
+                } else {
+                    path != expected
+                }
+            }) && sources.next().is_none()
+        })
+    }
+
+    /// StopContainer can leave a Created attempt intact. Keep it owned and
+    /// fenced from StartContainer until the runtime confirms its removal.
+    async fn retire_pending_start(&mut self, init: bool, index: usize, id: &str, mut stop_confirmed: bool) {
+        let runtime = self.agent.runtime();
+        let slot = if init { &mut self.init[index] } else { &mut self.main[index] };
+        let mut status = runtime.inspect(id).await;
+        if let Ok(Some(info)) = &status
+            && (info.state.is_active() || stop_confirmed)
+        {
+            if info.state.is_active() {
+                if runtime.stop(id, Duration::from_secs(10)).await.is_err() {
+                    self.retry_exit(id);
+                    return;
+                }
+                stop_confirmed = true;
+                slot.pending_start = Some(PendingStart::Superseded { stop_confirmed });
             }
-            Ok(None) => {
-                self.record_exit(&id, None).await;
-                return false;
-            }
-            Err(_) => self.remember_uncertain_exit(&id),
+            let _ = runtime.remove(id).await;
+            status = runtime.inspect(id).await;
         }
-        true
+        match status {
+            Ok(Some(info)) if !stop_confirmed && info.state == RuntimeContainerState::Exited => {
+                // Without a confirmed stop, the exit still follows restartPolicy.
+                slot.image_id.clone_from(&info.image_id);
+                self.record_exit(id, Some(info)).await;
+                self.wake_in(Duration::ZERO);
+                return;
+            }
+            Ok(Some(_)) | Err(_) => {
+                self.retry_exit(id);
+                return;
+            }
+            Ok(None) => {}
+        }
+        self.agent.untrack_container(id);
+        slot.id = None;
+        slot.image_id.clear();
+        slot.pending_start = None;
     }
 
     /// Where a container's hooks and probes connect.
@@ -1460,33 +1947,45 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
+    fn retry_exit(&mut self, id: &str) {
+        self.pending_exits.insert(id.to_string());
+        self.exit_retry_at.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+    }
+
     async fn on_exit(&mut self, id: &str) {
+        self.pending_exits.remove(id);
+        let starting = |c: &Container| c.id.as_deref() == Some(id) && c.pending_start.is_some();
+        if let Some(index) = self.main.iter().position(starting) {
+            self.reconcile_pending_start(false, index, StartPreparation::Resume).await;
+            return;
+        }
+        if let Some(index) = self.init.iter().position(starting) {
+            self.reconcile_pending_start(true, index, StartPreparation::Resume).await;
+            return;
+        }
+        if self.sandbox.as_ref().is_none_or(|s| s.id != id)
+            && !self.main.iter().chain(&self.init).any(|c| c.running() && c.id.as_deref() == Some(id))
+        {
+            return;
+        }
         let info = match self.agent.runtime().inspect(id).await {
+            Ok(Some(info)) if info.state == RuntimeContainerState::Running => return,
+            Ok(Some(info)) if info.state.is_active() => {
+                self.retry_exit(id);
+                return;
+            }
             Ok(info) => info,
             Err(_) => {
-                // An inspect error is not absence. Retry instead of exit 137,
-                // which would start another attempt on the same device.
-                self.remember_uncertain_exit(id);
+                self.retry_exit(id);
                 return;
             }
         };
-        // A live workload, or a CRI state that does not prove an exit, keeps
-        // its attempt. Inventing exit code 137 here would start another one
-        // on the same exclusive device.
-        if let Some(info) = info.as_ref() {
-            if info.running || info.state_unknown {
-                if info.state_unknown {
-                    self.remember_uncertain_exit(id);
-                }
-                return;
-            }
-        }
         self.record_exit(id, info).await;
     }
 
     async fn record_exit(&mut self, id: &str, info: Option<ContainerInfo>) {
         if self.sandbox.as_ref().is_some_and(|s| s.id == id) {
-            if self.sandbox_stopped {
+            if self.terminal {
                 return;
             }
             // The sandbox died: recreate it and every container in it.
@@ -1501,43 +2000,22 @@ impl<R: PodRuntime> Worker<R> {
             }
             return;
         }
+        let Some(index) = self.main.iter().chain(&self.init)
+            .position(|c| c.id.as_deref() == Some(id) && (c.running() || c.pending_start.is_some()))
+        else {
+            return;
+        };
+        let c = self.main.iter().chain(&self.init).nth(index).unwrap();
+        let terminated = self.terminated_state(c, id, c.attempts.saturating_sub(1), info.unwrap_or_default()).await;
         let policy = self.restart_policy().to_string();
-        let info = info.unwrap_or_default();
-        let exit_code = info.exit_code.unwrap_or(137);
-        let message = match self.main.iter().chain(self.init.iter()).find(|c| c.id.as_deref() == Some(id)) {
-            Some(c) if c.running() => self.termination_message(c, id, exit_code).await,
-            _ => None,
-        };
-        let Some(c) = self.main.iter_mut().chain(self.init.iter_mut()).find(|c| c.id.as_deref() == Some(id)) else {
-            return;
-        };
-        if !c.running() {
-            return;
-        }
-        let reason = if info.oom_killed {
-            "OOMKilled"
-        } else if exit_code == 0 {
-            "Completed"
-        } else {
-            "Error"
-        };
-        let started_at = match &c.state {
-            State::Running { started_at } => started_at.clone(),
-            _ => now_str(),
-        };
+        let c = self.main.iter_mut().chain(&mut self.init).nth(index).unwrap();
+        c.pending_start = None;
         c.stop_probes();
         c.ready = false;
         c.started = false;
-        let terminated = State::Terminated {
-            exit_code,
-            reason: reason.into(),
-            message: message.or_else(|| info.error.clone()),
-            started_at,
-            finished_at: info.finished_at.as_deref().map(normalize_time).unwrap_or_else(now_str),
-            id: id.to_string(),
-        };
         c.last_state = Some(terminated.clone());
         c.state = terminated;
+        let exit_code = c.exit_code().unwrap();
         let restarts = if c.init && !c.sidecar {
             exit_code != 0 && policy != "Never"
         } else if c.sidecar {
@@ -1558,18 +2036,32 @@ impl<R: PodRuntime> Worker<R> {
         c.running_since = None;
     }
 
-    /// Environment for a container: Kubernetes service variables, then
-    /// `envFrom`, then `env` (with `$(VAR)` expansion).
-    async fn container_env(&self, spec: &Value, services: &[Value]) -> Result<Vec<String>, String> {
-        let link = self.agent.link().ok_or("not connected to the API server")?;
-        let mut env: Vec<(String, String)> = Vec::new();
-        let set = |env: &mut Vec<(String, String)>, k: String, v: String| {
-            if let Some(slot) = env.iter_mut().find(|(n, _)| *n == k) {
-                slot.1 = v;
-            } else {
-                env.push((k, v));
-            }
+    async fn terminated_state(&self, c: &Container, id: &str, attempt: u32, info: ContainerInfo) -> State {
+        let exit_code = info.exit_code.unwrap_or(137);
+        let reason = if info.oom_killed {
+            "OOMKilled"
+        } else if exit_code == 0 {
+            "Completed"
+        } else {
+            "Error"
         };
+        let started_at = info.started_at.as_deref().map(normalize_time).or_else(|| match &c.state {
+            State::Running { started_at } => Some(started_at.clone()),
+            _ => None,
+        });
+        let message = self.termination_message(c, id, attempt, exit_code).await.or(info.error);
+        State::Terminated {
+            exit_code,
+            reason: reason.into(),
+            message,
+            started_at,
+            finished_at: info.finished_at.as_deref().map(normalize_time).unwrap_or_else(now_str),
+            id: id.to_string(),
+        }
+    }
+
+    fn service_env(&self, services: &[Value]) -> Vec<(String, String)> {
+        let mut env = Vec::new();
         if let Some(api) = self.agent.api_endpoint() {
             let (host, port) = if self.agent.config().service_dataplane.is_builtin() {
                 ("kubernetes.default.svc", api.port)
@@ -1587,7 +2079,7 @@ impl<R: PodRuntime> Worker<R> {
                 (&format!("KUBERNETES_PORT_{port}_TCP_PORT"), port.clone()),
                 (&format!("KUBERNETES_PORT_{port}_TCP_ADDR"), host.to_string()),
             ] {
-                set(&mut env, k.to_string(), v);
+                set_env(&mut env, k.to_string(), v);
             }
         }
         // Docker-link style variables for the namespace's Services.
@@ -1606,23 +2098,30 @@ impl<R: PodRuntime> Worker<R> {
                     "" => "tcp".to_string(),
                     other => other.to_lowercase(),
                 };
-                set(&mut env, format!("{prefix}_SERVICE_HOST"), ip.to_string());
-                set(&mut env, format!("{prefix}_SERVICE_PORT"), first_port.to_string());
-                set(&mut env, format!("{prefix}_PORT"), format!("{}://{ip}:{first_port}", proto_of(first)));
+                set_env(&mut env, format!("{prefix}_SERVICE_HOST"), ip.to_string());
+                set_env(&mut env, format!("{prefix}_SERVICE_PORT"), first_port.to_string());
+                set_env(&mut env, format!("{prefix}_PORT"), format!("{}://{ip}:{first_port}", proto_of(first)));
                 for p in &ports {
                     let port = p.get("port").and_then(Value::as_u64).unwrap_or(0);
                     let proto = proto_of(p);
                     if !s(p, "/name").is_empty() {
-                        set(&mut env, format!("{prefix}_SERVICE_PORT_{}", s(p, "/name").to_uppercase().replace('-', "_")), port.to_string());
+                        set_env(&mut env, format!("{prefix}_SERVICE_PORT_{}", s(p, "/name").to_uppercase().replace('-', "_")), port.to_string());
                     }
                     let base = format!("{prefix}_PORT_{port}_{}", proto.to_uppercase());
-                    set(&mut env, base.clone(), format!("{proto}://{ip}:{port}"));
-                    set(&mut env, format!("{base}_PROTO"), proto.clone());
-                    set(&mut env, format!("{base}_PORT"), port.to_string());
-                    set(&mut env, format!("{base}_ADDR"), ip.to_string());
+                    set_env(&mut env, base.clone(), format!("{proto}://{ip}:{port}"));
+                    set_env(&mut env, format!("{base}_PROTO"), proto.clone());
+                    set_env(&mut env, format!("{base}_PORT"), port.to_string());
+                    set_env(&mut env, format!("{base}_ADDR"), ip.to_string());
                 }
             }
         }
+        env
+    }
+
+    /// Resolve container overrides and track the final values that depend on Services.
+    async fn container_env(&self, spec: &Value, mut env: Vec<(String, String)>) -> Result<(Vec<String>, String), String> {
+        let mut service_keys: BTreeSet<_> = env.iter().map(|(key, _)| key.clone()).collect();
+        let link = self.agent.link().ok_or("not connected to the API server")?;
         let b64 = base64::engine::general_purpose::STANDARD;
         let decode = |v: &Value| -> String {
             let raw = v.as_str().unwrap_or_default();
@@ -1641,7 +2140,9 @@ impl<R: PodRuntime> Worker<R> {
                 Some(obj) => {
                     for (k, v) in obj.get("data").and_then(Value::as_object).into_iter().flatten() {
                         let value = if resource == "secrets" { decode(v) } else { v.as_str().unwrap_or_default().to_string() };
-                        set(&mut env, format!("{prefix}{k}"), value);
+                        let name = format!("{prefix}{k}");
+                        service_keys.remove(&name);
+                        set_env(&mut env, name, value);
                     }
                 }
                 None if optional => {}
@@ -1652,8 +2153,12 @@ impl<R: PodRuntime> Worker<R> {
         let host_ip = self.agent.config().node_ip.clone();
         for e in spec.get("env").and_then(Value::as_array).into_iter().flatten() {
             let name = s(e, "/name").to_string();
+            let mut uses_service = false;
             let value = if let Some(v) = e.get("value").and_then(Value::as_str) {
-                expand(v, &env)
+                expand_with(v, |key| {
+                    uses_service |= service_keys.contains(key);
+                    env_value(&env, key)
+                })
             } else if let Some(from) = e.get("valueFrom") {
                 if let Some(f) = from.pointer("/fieldRef/fieldPath").and_then(Value::as_str) {
                     volumes::field_ref(&self.pod, f, &pod_ip, &host_ip).unwrap_or_default()
@@ -1684,9 +2189,17 @@ impl<R: PodRuntime> Worker<R> {
             } else {
                 String::new()
             };
-            set(&mut env, name, value);
+            if uses_service {
+                service_keys.insert(name.clone());
+            } else {
+                service_keys.remove(&name);
+            }
+            set_env(&mut env, name, value);
         }
-        Ok(env.into_iter().map(|(k, v)| format!("{k}={v}")).collect())
+        let mut effective: Vec<_> = env.iter().filter(|(key, _)| service_keys.contains(key)).cloned().collect();
+        effective.sort_unstable();
+        let hash = format!("{EFFECTIVE_SERVICE_ENV}{}", service_env_hash(&effective));
+        Ok((env.into_iter().map(|(k, v)| format!("{k}={v}")).collect(), hash))
     }
 
     async fn admit_devices(&self) -> Result<(), String> {
@@ -1696,10 +2209,10 @@ impl<R: PodRuntime> Worker<R> {
         plugins.manager.admit(&self.uid, &init, &app).await.map_err(|err| format!("{err:#}"))
     }
 
-    async fn container_spec(&self, init: bool, i: usize, services: &[Value]) -> Result<ContainerSpec, String> {
+    async fn container_spec(&self, init: bool, i: usize, service_env: Vec<(String, String)>) -> Result<ContainerSpec, String> {
         let c = if init { &self.init[i] } else { &self.main[i] };
         let spec = &c.spec;
-        let pod_env = self.container_env(spec, services).await?;
+        let (pod_env, service_hash) = self.container_env(spec, service_env).await?;
         let mut device_spec = ContainerSpec {
             cdi_devices: self.cdi_devices(init, i)?,
             ..ContainerSpec::default()
@@ -1765,7 +2278,6 @@ impl<R: PodRuntime> Worker<R> {
                 }
                 sub.trim_matches('/').to_string()
             };
-            self.agent.verify_local_mount(prepared, &self.ns).await?;
             let source = match prepared {
                 Prepared::Dir(dir) => {
                     let path = if sub.is_empty() { dir.clone() } else { dir.join(&sub) };
@@ -1775,8 +2287,9 @@ impl<R: PodRuntime> Worker<R> {
                     MountSource::Bind(path.to_string_lossy().to_string())
                 }
                 Prepared::Named { volume, .. } => {
-                    // Expanded subpaths are only known now: create them.
-                    if from_expr.is_some() && !sub.is_empty() {
+                    // CRI prepares both forms when it builds the mount.
+                    // Other runtimes prepare expanded paths in the sandbox.
+                    if from_expr.is_some() && !sub.is_empty() && self.agent.runtime().scheme() != "containerd" {
                         if let Some(sb) = self.sandbox.as_ref() {
                             let _ = self.agent.runtime().prepare_sandbox_dirs(&sb.id, Vec::new(), vec![format!("/.litek8s/volumes/{vname}/{sub}")]).await;
                         }
@@ -1800,7 +2313,7 @@ impl<R: PodRuntime> Worker<R> {
                     }
                     MountSource::Bind(path.clone())
                 }
-                Prepared::Csi { path, read_only: source_read_only } => {
+                Prepared::Csi { path, read_only: source_read_only, .. } => {
                     let bound;
                     let path = if sub.is_empty() {
                         path
@@ -1819,8 +2332,8 @@ impl<R: PodRuntime> Worker<R> {
                 }
             };
             let read_only = read_only || (matches!(prepared, Prepared::Dir(_)) && target == SA_MOUNT)
-                || matches!(prepared, Prepared::Csi { read_only: true, .. })
-                || prepared.local_claim().is_some_and(|claim| claim.read_only);
+                || matches!(prepared, Prepared::Csi { read_only: true, .. } | Prepared::Named { read_only: true, .. })
+                || prepared.claim().is_some_and(|claim| claim.read_only);
             let propagation = Propagation::parse(s(m, "/mountPropagation"));
             mounts.push(MountSpec { source, target, read_only, propagation });
         }
@@ -1882,6 +2395,8 @@ impl<R: PodRuntime> Worker<R> {
         labels.insert(LABEL_CONTAINER.into(), c.name.clone());
         labels.insert(LABEL_ATTEMPT.into(), c.attempts.to_string());
         labels.insert(LABEL_HASH.into(), Self::container_hash(spec));
+        labels.insert(LABEL_SERVICE_ENV_HASH.into(), service_hash);
+        labels.insert(LABEL_VOLUME_SOURCES_HASH.into(), self.volume_sources_hash(spec));
         labels.insert(LABEL_ROLE.into(), if init { "init" } else { "container" }.into());
         if let Some(pod_labels) = self.pod.pointer("/metadata/labels").filter(|l| l.as_object().is_some_and(|o| !o.is_empty())) {
             labels.insert(crate::obs::logs::LABEL_POD_LABELS.into(), pod_labels.to_string());
@@ -1968,10 +2483,9 @@ impl<R: PodRuntime> Worker<R> {
         if mine.is_empty() {
             return Ok(Vec::new());
         }
-        let live = |uid: &str| self.agent.has_worker(uid);
         let mut held = std::collections::BTreeMap::new();
         for (kind, n) in cdi::pod_totals(&init_wants, &main_wants) {
-            let names = devices.allocate(&self.uid, &kind, n, &live).map_err(|e| format!("{e:#}"))?;
+            let names = devices.allocate(&self.uid, &kind, n).map_err(|e| format!("{e:#}"))?;
             held.insert(kind, names);
         }
         Ok(cdi::container_devices(&held, &main_wants, init, i, mine))
@@ -1994,11 +2508,9 @@ impl<R: PodRuntime> Worker<R> {
         if all_done {
             return if regular().all(|c| c.exit_code() == Some(0)) { "Succeeded" } else { "Failed" };
         }
-        // The kubelet publishes a new pod's status after its first sync,
-        // which pulls every image: while one is still being pulled for the
-        // first time, the pod is Pending even if others already started.
-        let first_pull = |c: &Container| c.attempts == 0 && matches!(&c.state, State::Waiting { reason, .. } if reason == "ContainerCreating");
-        if regular().any(first_pull) {
+        // A Created ID still counts as waiting. The kubelet treats a waiting
+        // container with a prior termination as stopped for phase calculation.
+        if regular().any(|c| matches!(c.state, State::Waiting { .. }) && c.last_state.is_none()) {
             return "Pending";
         }
         if regular().any(|c| c.running() || c.exit_code().is_some()) {
@@ -2020,7 +2532,10 @@ impl<R: PodRuntime> Worker<R> {
                 }
                 State::Running { started_at } => json!({"running": {"startedAt": started_at}}),
                 State::Terminated { exit_code, reason, message, started_at, finished_at, id } => {
-                    let mut t = json!({"exitCode": exit_code, "reason": reason, "startedAt": started_at, "finishedAt": finished_at});
+                    let mut t = json!({"exitCode": exit_code, "reason": reason, "finishedAt": finished_at});
+                    if let Some(started_at) = started_at {
+                        t["startedAt"] = json!(started_at);
+                    }
                     if !id.is_empty() {
                         t["containerID"] = json!(format!("{}://{id}", self.agent.runtime().scheme()));
                     }
@@ -2176,11 +2691,6 @@ impl<R: PodRuntime> Worker<R> {
 
     async fn report(&mut self) {
         let status = self.status();
-        // A finished pod runs nothing again, and the scheduler no longer
-        // counts its requests: its devices are free for the next one.
-        if matches!(status["phase"].as_str(), Some("Succeeded" | "Failed")) {
-            self.agent.config().devices.release(&self.uid);
-        }
         if self.last_sent.as_ref() == Some(&status) {
             return;
         }
@@ -2192,28 +2702,37 @@ impl<R: PodRuntime> Worker<R> {
     }
 
     fn publish_view(&self) {
-        let mut view = PodView {
+        if self.terminal {
+            self.publish_terminal_logs(&[]);
+            return;
+        }
+        let mut view = self.pod_view();
+        view.ip = Some(self.pod_ip()).filter(|ip| !ip.is_empty());
+        view.sandbox = self.sandbox.as_ref().map(|s| s.id.clone());
+        for c in self.main.iter().chain(self.init.iter()) {
+            view.containers.insert(c.name.clone(), (c.id.clone(), c.previous_id.clone()));
+        }
+        self.agent.set_view(&self.uid, view);
+    }
+
+    fn pod_view(&self) -> PodView {
+        PodView {
             namespace: self.ns.clone(),
             name: self.name.clone(),
-            ip: Some(self.pod_ip()).filter(|ip| !ip.is_empty()),
-            sandbox: self.sandbox.as_ref().map(|s| s.id.clone()),
-            containers: HashMap::new(),
+            terminal: self.terminal,
             labels: self
                 .pod
                 .pointer("/metadata/labels")
                 .and_then(Value::as_object)
                 .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
                 .unwrap_or_default(),
-            images: HashMap::new(),
-        };
-        for c in self.main.iter().chain(self.init.iter()) {
-            view.containers.insert(c.name.clone(), (c.id.clone(), c.previous_id.clone()));
-            view.images.insert(c.name.clone(), c.image().to_string());
+            images: self.main.iter().chain(self.init.iter())
+                .map(|c| (c.name.clone(), c.image().to_string()))
+                .collect(),
+            ..Default::default()
         }
-        self.agent.set_view(&self.uid, view);
     }
 
-    /// Stop and remove everything the pod had on this node.
     /// Pod certificates: renew the ones due (`podcert::ensure` asks for a
     /// new one from `beginRefreshAt` on and looks at pending requests),
     /// rewriting the volumes, and wake up for the next one.
@@ -2231,6 +2750,38 @@ impl<R: PodRuntime> Worker<R> {
         if let Some(due) = podcert::next_due(&self.dir) {
             self.wake_in(Duration::from_secs((due - now).clamp(1, 3600) as u64));
         }
+    }
+
+    /// Inventory can find objects missing from the slots after an agent restart.
+    /// Confirm removal before releasing devices or running CSI cleanup.
+    async fn remove_runtime_objects(&self, grace: Duration) -> anyhow::Result<()> {
+        let runtime = self.agent.runtime();
+        let ours = |container: &&RuntimeContainer| container.labels.get(LABEL_POD_UID) == Some(&self.uid);
+        let containers = runtime.list().await?;
+        for container in containers.iter().filter(ours).filter(|c| !is_sandbox(c)) {
+            if container.state.may_be_running() {
+                let _ = runtime.stop(&container.id, grace).await;
+            }
+            runtime.remove(&container.id).await?;
+        }
+        let confirmed = runtime.list().await?;
+        anyhow::ensure!(
+            confirmed.iter().filter(ours).all(is_sandbox),
+            "Pod still has workload containers"
+        );
+        for sandbox in confirmed.iter().filter(ours) {
+            runtime.remove(&sandbox.id).await?;
+        }
+        if let Some(sandbox) = &self.sandbox
+            && !confirmed.iter().any(|c| c.id == sandbox.id)
+        {
+            runtime.remove(&sandbox.id).await?;
+        }
+        anyhow::ensure!(
+            !runtime.list().await?.iter().any(|c| ours(&c)),
+            "Pod still has runtime objects"
+        );
+        Ok(())
     }
 
     async fn teardown(&mut self, force: bool, mut removed: bool, messages: &mut mpsc::UnboundedReceiver<PodMsg>) -> bool {
@@ -2298,16 +2849,14 @@ impl<R: PodRuntime> Worker<R> {
         }
         drop(main_stops);
         let drained = async {
-            let mut confirmed = true;
             for stop in stops {
-                confirmed &= stop.await.is_ok();
+                let _ = stop.await;
             }
-            confirmed
         };
         tokio::pin!(drained);
-        let mut removal_confirmed = loop {
+        loop {
             let message = tokio::select! {
-                confirmed = &mut drained => break confirmed,
+                () = &mut drained => break,
                 message = messages.recv() => message,
             };
             let next = match message {
@@ -2320,7 +2869,7 @@ impl<R: PodRuntime> Worker<R> {
                     self.pod = pod;
                     Some(next)
                 }
-                None => break drained.await,
+                None => { drained.await; break; },
                 _ => None,
             };
             if let Some(next) = next {
@@ -2340,28 +2889,22 @@ impl<R: PodRuntime> Worker<R> {
             // Before the address is released and given to another pod.
             np.unregister(&self.uid);
         }
+        let grace = Duration::from_secs(MIN_STOP_GRACE_SECONDS);
+        while let Err(error) = self.remove_runtime_objects(grace).await {
+            eprintln!("node-agent: removing pod {}/{}: {error:#}", self.ns, self.name);
+            tokio::time::sleep(TERMINAL_RELEASE_RETRY).await;
+        }
+        self.agent.config().devices.release(&self.uid);
         if let Some(sb) = self.sandbox.take() {
-            removal_confirmed &= rt.remove(&sb.id).await.is_ok();
             self.agent.untrack_container(&sb.id);
         }
         if let Some(csi) = &self.agent.csi {
             while csi.has_mounts(&self.uid) {
-                let result = async {
-                    // A runtime failure can leave a container using the
-                    // mount. Confirm removal before calling the driver.
-                    for container in rt.list().await?.into_iter().filter(|c| c.labels.get(super::runtime::LABEL_POD_UID) == Some(&self.uid)) {
-                        rt.remove(&container.id).await?;
-                    }
-                    csi.cleanup_pod(&self.uid).await
-                }.await;
-                match result {
-                    Ok(()) => {
-                        removal_confirmed = true;
-                        break;
-                    }
+                match csi.cleanup_pod(&self.uid).await {
+                    Ok(()) => break,
                     Err(e) => {
                         eprintln!("node-agent: CSI cleanup {}: {e:#}", self.uid);
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        tokio::time::sleep(CLEANUP_RETRY).await;
                     }
                 }
             }
@@ -2372,7 +2915,7 @@ impl<R: PodRuntime> Worker<R> {
             }
         }
         let check_mounts = super::pod_dir_overlaps_kubelet(&self.agent.config().root_dir);
-        let _ = super::remove_pod_dir(&self.dir, check_mounts, removal_confirmed);
+        let _ = super::remove_pod_dir(&self.dir, check_mounts, true);
         removed
     }
 }
@@ -2393,6 +2936,18 @@ fn env_value<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .rev()
         .find(|(key, _)| key == name)
         .map(|(_, value)| value.as_str())
+}
+
+fn set_env(env: &mut Vec<(String, String)>, name: String, value: String) {
+    if let Some(slot) = env.iter_mut().find(|(key, _)| *key == name) {
+        slot.1 = value;
+    } else {
+        env.push((name, value));
+    }
+}
+
+fn service_env_hash(env: &[(String, String)]) -> String {
+    hex::encode(Sha256::digest(serde_json::to_vec(env).expect("serialize Service environment")))
 }
 
 fn csi_subpath(mount: &Value, env: &[(String, String)]) -> anyhow::Result<String> {
@@ -2713,5 +3268,2153 @@ mod tests {
         ] {
             assert!(csi_subpath(&mount, &env).is_err(), "{mount}");
         }
+    }
+    #[tokio::test]
+    async fn never_restart_failure_retires_sandbox_and_releases_csi_protection() {
+        for init in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let runtime = super::super::podcert_e2e::FakeRuntime::default();
+            let agent = super::Agent::new(runtime, super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: Default::default(),
+                enable_csi: false,
+                service_dataplane: Default::default(),
+            });
+            let mut status = agent.install_test_link();
+            let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+            let mut pod = json!({
+                "metadata": {"uid": uid, "name": "job", "namespace": "demo",
+                    "finalizers": [crate::kube::controllers::csi::POD_PROTECTION]},
+                "spec": {"restartPolicy": "Never", "containers": [{"name": "app", "image": "cached:test"}]},
+            });
+            let failed = if init {
+                pod["spec"]["initContainers"] = json!([{"name": "init", "image": "cached:test"}]);
+                "init"
+            } else {
+                "app"
+            };
+            let (tx, rx) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+            let container_id = || {
+                agent.runtime().containers.lock().unwrap().iter().find_map(|(id, spec)| {
+                    (spec.labels.get(LABEL_CONTAINER).map(String::as_str) == Some(failed))
+                        .then(|| id.clone())
+                })
+            };
+            until("initial container start", || container_id().is_some()).await;
+            let id = container_id().unwrap();
+            agent.runtime().containers.lock().unwrap().remove(&id);
+            tx.send(PodMsg::Died(id)).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut failed = false;
+                while let Some(super::super::protocol::Frame::Control(msg)) = status.recv().await {
+                    match msg {
+                        Message::PodStatus { status, .. } => failed |= status["phase"] == "Failed",
+                        Message::PodTerminated { csi_released: true, .. } => {
+                            assert!(failed, "terminal status precedes CSI cleanup");
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                panic!("missing terminal cleanup acknowledgement");
+            }).await.unwrap();
+            assert!(agent.runtime().stopped.lock().unwrap().iter().any(|id| id.starts_with("sb-k8s_POD_job_")));
+            tx.send(PodMsg::Delete { force: false }).unwrap();
+            worker.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn adopted_terminal_pod_stops_sandbox_without_dropping_logs() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let root = tempfile::tempdir().unwrap();
+        let runtime = super::super::podcert_e2e::FakeRuntime::default();
+        let labels = |role: &str, name: &str| {
+            let mut labels = HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string()), (LABEL_ROLE.to_string(), role.to_string())]);
+            if !name.is_empty() {
+                labels.insert(LABEL_CONTAINER.to_string(), name.to_string());
+            }
+            labels
+        };
+        runtime.listed.lock().unwrap().extend([
+            super::super::runtime::RuntimeContainer { id: "sb-1".into(), state: RuntimeContainerState::Running, labels: labels("sandbox", "") },
+            super::super::runtime::RuntimeContainer { id: "app-done".into(), state: RuntimeContainerState::Exited, labels: labels("container", "app") },
+            super::super::runtime::RuntimeContainer { id: "app-live".into(), state: RuntimeContainerState::Running, labels: labels("container", "extra") },
+        ]);
+        let agent = super::Agent::new(runtime, super::super::AgentConfig {
+            node_name: "worker".into(),
+            root_dir: root.path().to_path_buf(),
+            node: json!({"metadata": {"name": "worker"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: Default::default(),
+            enable_csi: false,
+            service_dataplane: Default::default(),
+        });
+        let mut status = agent.install_test_link();
+        let pod = json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{"name": "app", "image": "busybox"}, {"name": "extra", "image": "busybox"}],
+            },
+            "status": {
+                "phase": "Succeeded",
+                "containerStatuses": [{"name": "app", "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}],
+            },
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+        let mut released = false;
+        for _ in 0..50 {
+            if agent.runtime().stopped.lock().unwrap().iter().any(|id| id == "sb-1") {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(released, "adopted terminal sandbox was left running");
+        let stopped = agent.runtime().stopped.lock().unwrap().clone();
+        let removed = agent.runtime().removed.lock().unwrap().clone();
+        assert!(stopped.iter().any(|id| id == "app-live"));
+        assert!(!removed.iter().any(|id| id == "app-done" || id == "app-live" || id == "sb-1"));
+        assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok("app-done"));
+        assert_eq!(agent.container_id(uid, "extra", false).as_deref(), Ok("app-live"));
+        assert_no_pod_status(&mut status);
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_adoption_stops_workloads_before_sandboxes_and_retains_logs() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let root = tempfile::tempdir().unwrap();
+        let runtime = super::super::podcert_e2e::FakeRuntime::default();
+        let labels = |role: &str, name: &str, attempt: &str| {
+            let mut labels = HashMap::from([
+                (LABEL_POD_UID.to_string(), uid.to_string()),
+                (LABEL_ROLE.to_string(), role.to_string()),
+            ]);
+            if !name.is_empty() {
+                labels.insert(LABEL_CONTAINER.to_string(), name.to_string());
+                labels.insert(LABEL_ATTEMPT.to_string(), attempt.to_string());
+            }
+            labels
+        };
+        runtime.cascade_sandbox_remove.store(true, std::sync::atomic::Ordering::Relaxed);
+        runtime.listed.lock().unwrap().extend([
+            RuntimeContainer { id: "sb-live".into(), state: RuntimeContainerState::Running, labels: labels("sandbox", "", "") },
+            super::super::runtime::RuntimeContainer {
+                id: "sb-dead".into(),
+                state: RuntimeContainerState::Exited,
+                labels: labels("sandbox", "", ""),
+            },
+            super::super::runtime::RuntimeContainer {
+                id: "app-old".into(),
+                state: RuntimeContainerState::Exited,
+                labels: labels("container", "app", "1"),
+            },
+            super::super::runtime::RuntimeContainer {
+                id: "app-new".into(),
+                state: RuntimeContainerState::Exited,
+                labels: labels("container", "app", "3"),
+            },
+            super::super::runtime::RuntimeContainer {
+                id: "extra-live".into(),
+                state: RuntimeContainerState::Unknown,
+                labels: labels("container", "extra", "0"),
+            },
+        ]);
+        let agent = super::Agent::new(
+            runtime,
+            super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: Default::default(),
+                enable_csi: false,
+                service_dataplane: Default::default(),
+            },
+        );
+        let mut status = agent.install_test_link();
+        let pod = json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{"name": "app", "image": "busybox"}, {"name": "extra", "image": "busybox"}],
+            },
+            "status": {"phase": "Failed"},
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+        until("the terminal sandboxes stop", || {
+            let stopped = agent.runtime().stopped.lock().unwrap();
+            stopped.iter().any(|id| id == "sb-live") && stopped.iter().any(|id| id == "sb-dead")
+        }).await;
+        let stopped = agent.runtime().stopped.lock().unwrap().clone();
+        assert_eq!(stopped[0], "extra-live");
+        let removed = agent.runtime().removed.lock().unwrap().clone();
+        assert!(
+            stopped.iter().any(|id| id == "sb-dead"),
+            "stopping the sandbox frees its address"
+        );
+        assert!(
+            !removed.iter().any(|id| id == "sb-dead"
+                || id == "app-old"
+                || id == "app-new"
+                || id == "extra-live")
+        );
+        let listed = agent.runtime().listed.lock().unwrap().clone();
+        assert!(
+            listed
+                .iter()
+                .any(|container| container.id == "app-old" && container.state == RuntimeContainerState::Exited)
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|container| container.id == "app-new" && container.state == RuntimeContainerState::Exited)
+        );
+        assert_eq!(
+            agent.container_id(uid, "app", false).as_deref(),
+            Ok("app-new")
+        );
+        assert_eq!(
+            agent.container_id(uid, "app", true).as_deref(),
+            Ok("app-old")
+        );
+        assert_eq!(
+            agent.container_id(uid, "extra", false).as_deref(),
+            Ok("extra-live")
+        );
+        assert!(
+            agent.container_id(uid, "extra", true).is_err(),
+            "a single attempt has no previous id"
+        );
+        assert_no_pod_status(&mut status);
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
+        assert!(agent.runtime().listed.lock().unwrap().is_empty());
+        let removal = agent.runtime().removed.lock().unwrap();
+        assert!(removal.iter().take(3).all(|id| !id.starts_with("sb-")));
+        assert!(removal.iter().any(|id| id == "sb-live"));
+        assert!(removal.iter().any(|id| id == "sb-dead"));
+    }
+
+    #[tokio::test]
+    async fn terminal_release_retries_unconfirmed_list_and_stop() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let root = tempfile::tempdir().unwrap();
+        let runtime = super::super::podcert_e2e::FakeRuntime::default();
+        let labels = |role: &str, name: &str| {
+            let mut labels = HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string()), (LABEL_ROLE.to_string(), role.to_string())]);
+            if !name.is_empty() {
+                labels.insert(LABEL_CONTAINER.to_string(), name.to_string());
+            }
+            labels
+        };
+        runtime.listed.lock().unwrap().extend([
+            super::super::runtime::RuntimeContainer { id: "app-live".into(), state: RuntimeContainerState::Running, labels: labels("container", "extra") },
+            super::super::runtime::RuntimeContainer { id: "sb-1".into(), state: RuntimeContainerState::Running, labels: labels("sandbox", "") },
+            super::super::runtime::RuntimeContainer { id: "app-done".into(), state: RuntimeContainerState::Exited, labels: labels("container", "app") },
+        ]);
+        // Call 1 is adopt. Call 2 is the first release list.
+        *runtime.fail_list_calls.lock().unwrap() = vec![2];
+        *runtime.stop_errors.lock().unwrap() = 1;
+        let agent = super::Agent::new(runtime, super::super::AgentConfig {
+            node_name: "worker".into(),
+            root_dir: root.path().to_path_buf(),
+            node: json!({"metadata": {"name": "worker"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: Default::default(),
+            enable_csi: false,
+            service_dataplane: Default::default(),
+        });
+        let mut status = agent.install_test_link();
+        let pod = json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{"name": "app", "image": "busybox"}, {"name": "extra", "image": "busybox"}],
+            },
+            "status": {"phase": "Succeeded"},
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+        until("both live containers stop after the failed list and stop", || {
+            let stopped = agent.runtime().stopped.lock().unwrap().clone();
+            stopped.iter().any(|id| id == "sb-1") && stopped.iter().any(|id| id == "app-live")
+        })
+        .await;
+        assert!(*agent.runtime().list_calls.lock().unwrap() >= 3, "a failed list must be retried");
+        assert_eq!(*agent.runtime().stop_errors.lock().unwrap(), 0);
+        let removed = agent.runtime().removed.lock().unwrap().clone();
+        assert!(!removed.iter().any(|id| id == "app-done" || id == "app-live" || id == "sb-1"));
+        assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok("app-done"));
+        assert_no_pod_status(&mut status);
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_release_retries_cleanup_when_the_sandbox_is_already_stopped() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let root = tempfile::tempdir().unwrap();
+        let runtime = super::super::podcert_e2e::FakeRuntime::default();
+        let labels = |role: &str, name: &str, attempt: &str| {
+            let mut labels = HashMap::from([
+                (LABEL_POD_UID.to_string(), uid.to_string()),
+                (LABEL_ROLE.to_string(), role.to_string()),
+            ]);
+            if !name.is_empty() {
+                labels.insert(LABEL_CONTAINER.to_string(), name.to_string());
+                labels.insert(LABEL_ATTEMPT.to_string(), attempt.to_string());
+            }
+            labels
+        };
+        runtime.listed.lock().unwrap().extend([
+            super::super::runtime::RuntimeContainer {
+                id: "sb-dead".into(),
+                state: RuntimeContainerState::Exited,
+                labels: labels("sandbox", "", ""),
+            },
+            super::super::runtime::RuntimeContainer {
+                id: "app-old".into(),
+                state: RuntimeContainerState::Exited,
+                labels: labels("container", "app", "1"),
+            },
+            super::super::runtime::RuntimeContainer {
+                id: "app-new".into(),
+                state: RuntimeContainerState::Exited,
+                labels: labels("container", "app", "3"),
+            },
+        ]);
+        // The sandbox is already down, and the first stop still fails.
+        // That failure must be retried; the containers must stay.
+        *runtime.stop_errors.lock().unwrap() = 1;
+        let agent = super::Agent::new(
+            runtime,
+            super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: Default::default(),
+                enable_csi: false,
+                service_dataplane: Default::default(),
+            },
+        );
+        let mut status = agent.install_test_link();
+        let pod = json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{"name": "app", "image": "busybox"}],
+            },
+            "status": {"phase": "Succeeded"},
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+        until("the failed sandbox stop is retried", || {
+            agent
+                .runtime()
+                .stop_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|id| id.as_str() == "sb-dead")
+                .count()
+                >= 2
+                && agent
+                    .runtime()
+                    .stopped
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|id| id == "sb-dead")
+        })
+        .await;
+        assert_eq!(*agent.runtime().stop_errors.lock().unwrap(), 0);
+        let removed = agent.runtime().removed.lock().unwrap().clone();
+        assert!(
+            removed.is_empty(),
+            "a failed cleanup must not fall back to RemovePodSandbox"
+        );
+        let listed = agent.runtime().listed.lock().unwrap().clone();
+        assert!(listed.iter().any(|container| container.id == "app-old"));
+        assert!(listed.iter().any(|container| container.id == "app-new"));
+        assert_eq!(
+            agent.container_id(uid, "app", false).as_deref(),
+            Ok("app-new")
+        );
+        assert_eq!(
+            agent.container_id(uid, "app", true).as_deref(),
+            Ok("app-old")
+        );
+        assert_no_pod_status(&mut status);
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
+    }
+
+    fn test_cdi_devices(root: &std::path::Path) -> Arc<cdi::Devices> {
+        let spec_dir = root.join("cdi");
+        std::fs::create_dir_all(&spec_dir).unwrap();
+        std::fs::write(
+            spec_dir.join("gpu.yaml"),
+            "cdiVersion: 0.6.0\nkind: example.com/gpu\ndevices:\n  - name: gpu0\n    containerEdits:\n      env:\n        - GPU=0\n",
+        )
+        .unwrap();
+        let reg = cdi::Registry::load(&[spec_dir]);
+        Arc::new(cdi::Devices::new(&reg, root.join("cdi-allocations.json")))
+    }
+
+    #[tokio::test]
+    async fn adoption_and_start_reconcile_exit_before_first_event() {
+        use super::super::podcert_e2e::FakeRuntime;
+        use super::super::protocol::Frame;
+
+        for (adopt, retry, exit_code) in [(true, false, Some(7)), (false, false, None), (false, true, Some(0))] {
+            let root = tempfile::tempdir().unwrap();
+            let uid = "test-pod";
+            let id = "c-k8s_app_job_demo_test-pod_0";
+            let spec = json!({"name": "app", "image": "cached:test"});
+            let runtime = FakeRuntime::default();
+            if adopt {
+                runtime.listed.lock().unwrap().extend([
+                    RuntimeContainer {
+                        id: "test-sandbox".into(),
+                        state: RuntimeContainerState::Running,
+                        labels: HashMap::from([
+                            (LABEL_POD_UID.into(), uid.into()),
+                            (LABEL_ROLE.into(), "sandbox".into()),
+                        ]),
+                    },
+                    RuntimeContainer {
+                        id: id.into(),
+                        state: RuntimeContainerState::Running,
+                        labels: HashMap::from([
+                            (LABEL_POD_UID.into(), uid.into()),
+                            (LABEL_CONTAINER.into(), "app".into()),
+                            (LABEL_HASH.into(), Worker::<FakeRuntime>::container_hash(&spec)),
+                        ]),
+                    },
+                ]);
+            }
+            let exit = exit_code.map(|code| ContainerInfo {
+                exit_code: Some(code),
+                started_at: Some("2026-01-01T00:00:00Z".into()),
+                finished_at: Some("2026-01-01T00:00:01Z".into()),
+                ..Default::default()
+            });
+            let mut observations = std::collections::VecDeque::new();
+            if retry {
+                observations.push_back(Err(anyhow::anyhow!("runtime unavailable")));
+                observations.push_back(Ok(Some(ContainerInfo { state: RuntimeContainerState::Unknown, ..Default::default() })));
+            }
+            observations.push_back(Ok(exit));
+            runtime.inspect_results.lock().unwrap().insert(id.into(), observations);
+            let agent = Agent::new(
+                runtime,
+                super::super::AgentConfig {
+                    node_name: "worker".into(),
+                    root_dir: root.path().to_path_buf(),
+                    node: json!({"metadata": {"name": "worker"}}),
+                    node_ip: "10.0.0.5".into(),
+                    devices: Default::default(),
+                    enable_csi: false,
+                    service_dataplane: Default::default(),
+                },
+            );
+            let mut status = agent.install_test_link();
+            let pod = json!({
+                "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+                "spec": {"restartPolicy": "Never", "containers": [spec]},
+            });
+            let (tx, rx) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+            let terminal = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(frame) = status.recv().await {
+                    if let Frame::Control(Message::PodStatus { status, .. }) = frame
+                        && matches!(s(&status, "/phase"), "Succeeded" | "Failed")
+                    {
+                        return status;
+                    }
+                }
+                panic!("the worker stopped reporting status");
+            }).await.unwrap_or_else(|error| panic!("expected exit with adopt={adopt}, retry={retry}: {error}"));
+            let container_status = &terminal["containerStatuses"][0];
+            assert_eq!(container_status["state"]["terminated"]["exitCode"], exit_code.unwrap_or(137));
+            assert_eq!(container_status["restartCount"], 0);
+            assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok(id));
+            assert_eq!(agent.runtime().containers.lock().unwrap().contains_key(id), !adopt);
+            tx.send(PodMsg::Delete { force: false }).unwrap();
+            worker.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_cri_starts_keep_the_same_id_through_adoption_and_timeout() {
+        use super::super::podcert_e2e::FakeRuntime;
+        use super::super::protocol::Frame;
+        use RuntimeContainerState::{Created, Exited, Running, Unknown};
+
+        for cold_state in [Some(Created), Some(Unknown), None] {
+            let root = tempfile::tempdir().unwrap();
+            let uid = "test-pod";
+            let id = "c-k8s_app_job_demo_test-pod_0";
+            let spec = json!({"name": "app", "image": "cached:test", "lifecycle": {"postStart": {"exec": {"command": ["hook"]}}}});
+            let runtime = FakeRuntime::default();
+            if let Some(state) = cold_state {
+                runtime.listed.lock().unwrap().extend([
+                    RuntimeContainer {
+                        id: "test-sandbox".into(),
+                        state: Running,
+                        labels: HashMap::from([(LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into())]),
+                    },
+                    RuntimeContainer {
+                        id: id.into(),
+                        state,
+                        labels: HashMap::from([
+                            (LABEL_POD_UID.into(), uid.into()),
+                            (LABEL_CONTAINER.into(), "app".into()),
+                            (LABEL_HASH.into(), Worker::<FakeRuntime>::container_hash(&spec)),
+                        ]),
+                    },
+                ]);
+            } else {
+                runtime.inspect_results.lock().unwrap().insert(id.into(), [
+                    Ok(Some(ContainerInfo { state: Created, ..Default::default() })),
+                ].into());
+                runtime.start_results.lock().unwrap().push_back(Err(anyhow::anyhow!("StartContainer deadline expired")));
+            }
+
+            let agent = Agent::new(runtime, super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: Default::default(),
+                enable_csi: false,
+                service_dataplane: Default::default(),
+            });
+            let mut frames = agent.install_test_link();
+            let pod = json!({
+                "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+                "spec": {"restartPolicy": "Never", "containers": [spec]},
+            });
+            let (tx, rx) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+            let container_id = format!("docker://{id}");
+            let waiting = test_attempt_status(&mut frames, &container_id, "Pending").await;
+            assert_eq!(waiting["state"], json!({"waiting": if cold_state.is_some() {
+                json!({"reason": "ContainerCreating"})
+            } else {
+                json!({"reason": "RunContainerError", "message": "StartContainer deadline expired"})
+            }}));
+            assert_eq!(waiting["started"], false);
+            assert_eq!(waiting["ready"], false);
+            assert_eq!(waiting["restartCount"], 0);
+            assert_eq!(agent.containers.lock().unwrap().get(id).map(String::as_str), Some(uid));
+            assert!(agent.runtime().exec_calls.lock().unwrap().is_empty());
+
+            if cold_state.is_some() {
+                agent.runtime().listed.lock().unwrap()[1].state = Created;
+                tx.send(PodMsg::Died(id.into())).unwrap();
+                until("the resumed attempt dispatches postStart", || !agent.runtime().exec_calls.lock().unwrap().is_empty()).await;
+
+                // Even a stale Created observation after the successful reply
+                // must leave the start and hook confirmed for this ID.
+                agent.runtime().listed.lock().unwrap()[1].state = Running;
+                agent.runtime().inspect_results.lock().unwrap().insert(id.into(), [
+                    Ok(Some(ContainerInfo { state: Created, ..Default::default() })),
+                ].into());
+                tx.send(PodMsg::Died(id.into())).unwrap();
+                tx.send(PodMsg::Died(id.into())).unwrap();
+                let running = test_attempt_status(&mut frames, &container_id, "Running").await;
+                assert_eq!(running["state"], json!({"running": {"startedAt": "2026-01-01T00:00:00Z"}}));
+                assert_eq!(running["restartCount"], 0);
+                assert!(agent.runtime().create_calls.lock().unwrap().is_empty());
+                assert!(agent.runtime().removed.lock().unwrap().is_empty());
+                assert_eq!(*agent.runtime().exec_calls.lock().unwrap(), [(id.to_string(), vec!["hook".to_string()])]);
+            } else {
+                agent.runtime().inspect_results.lock().unwrap().insert(id.into(), [
+                    Ok(Some(ContainerInfo {
+                        state: Exited,
+                        exit_code: Some(0),
+                        started_at: Some("2026-01-01T00:00:00Z".into()),
+                        finished_at: Some("2026-01-01T00:00:01Z".into()),
+                        ..Default::default()
+                    })),
+                ].into());
+                // There is no Running observation between the lost reply and the exit.
+                let exited = test_attempt_status(&mut frames, &container_id, "Succeeded").await;
+                assert_eq!(exited["state"]["terminated"]["exitCode"], 0);
+                assert_eq!(exited["state"]["terminated"]["startedAt"], "2026-01-01T00:00:00Z");
+                assert_eq!(exited["restartCount"], 0);
+                assert_eq!(*agent.runtime().create_calls.lock().unwrap(), [id]);
+                assert!(agent.runtime().exec_calls.lock().unwrap().is_empty());
+            }
+            assert_eq!(*agent.runtime().start_calls.lock().unwrap(), [id]);
+            assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok(id));
+            tx.send(PodMsg::Delete { force: false }).unwrap();
+            worker.await.unwrap();
+        }
+
+        async fn test_attempt_status(frames: &mut mpsc::Receiver<Frame>, id: &str, phase: &str) -> Value {
+            let status = wait_for_pod_status(frames, phase, |status| {
+                s(status, "/phase") == phase && s(status, "/containerStatuses/0/containerID") == id
+            }).await;
+            status["containerStatuses"][0].clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_cri_starts_use_effective_service_env_after_complete_sync() {
+        use super::super::{ServiceDataplane, external_welcome, service_link};
+        use super::super::protocol::Frame;
+
+        for (snapshots, overridden) in [(true, false), (false, false), (true, true), (false, true)] {
+            let new_ip = if overridden { "10.43.1.3" } else { "10.43.2.3" };
+            let root = tempfile::tempdir().unwrap();
+            let runtime = FakeRuntime::default();
+            runtime.split_start.store(true, std::sync::atomic::Ordering::Relaxed);
+            let agent = Agent::new(runtime, AgentConfig {
+                node_name: "test".into(),
+                root_dir: root.path().into(),
+                node: json!({"metadata": {"name": "test"}}),
+                node_ip: "10.0.0.1".into(),
+                devices: Default::default(),
+                enable_csi: false,
+                service_dataplane: ServiceDataplane::External,
+            });
+            let mut outgoing = agent.install_test_link();
+            let link = agent.link().unwrap();
+            let (status_tx, mut frames) = mpsc::channel(32);
+            let config_replies = tokio::spawn({
+                let link = link.clone();
+                async move {
+                    while let Some(frame) = outgoing.recv().await {
+                        if let Frame::Control(Message::Get { id, resource, namespace, name }) = frame {
+                            assert_eq!((resource.as_str(), namespace.as_str(), name.as_str()), ("configmaps", "app", "env"));
+                            let reply = link.pending.lock().unwrap().remove(&id).unwrap();
+                            let _ = reply.send(Some(json!({"data": {"DB_SERVICE_PORT_SQL": "9001"}})));
+                        } else if status_tx.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            let publish = |ip, more, renamed| {
+                let agent = &agent;
+                let link = &link;
+                async move {
+                    let mut service = service_link("db", ip);
+                    if renamed {
+                        service.service["spec"]["ports"][0]["name"] = json!("sql");
+                    }
+                    let msg = if snapshots {
+                        Message::ServiceSnapshot { services: vec![service], more }
+                    } else {
+                        Message::ServiceUpdate {
+                            namespace: service.namespace, name: service.name,
+                            service: Some(service.service), endpoints: None,
+                        }
+                    };
+                    agent.handle(link, msg).await;
+                    if !snapshots && !more {
+                        agent.handle(link, Message::SyncDone).await;
+                    }
+                }
+            };
+            let welcome = external_welcome(snapshots);
+            agent.handle(&link, welcome.clone()).await;
+            publish("10.43.1.3", false, false).await;
+            let mut pod = json!({
+                "metadata": {"uid": "pod-1", "name": "job", "namespace": "app"},
+                "spec": {"restartPolicy": "Always", "containers": [{"name": "app", "image": "cached:test"}]},
+            });
+            if overridden {
+                pod["spec"]["containers"][0]["env"] = json!([{"name": "DB_SERVICE_PORT_HTTP", "value": "9000"}]);
+                pod["spec"]["containers"][0]["envFrom"] = json!([{"configMapRef": {"name": "env"}}]);
+            }
+            agent.upsert(pod);
+            let tx = agent.workers.lock().unwrap()["pod-1"].clone();
+            wait_for_pod_status(&mut frames, "initial app to run", |status| status["phase"] == "Running").await;
+            let runtime = agent.runtime();
+            let first = runtime.start_calls.lock().unwrap()[0].clone();
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            *runtime.create_gate.lock().unwrap() = Some(gate.clone());
+            runtime.listed.lock().unwrap()[0].state = RuntimeContainerState::Exited;
+            runtime.inspect_results.lock().unwrap().insert(first.clone(), [Ok(Some(ContainerInfo {
+                state: RuntimeContainerState::Exited, exit_code: Some(7), ..Default::default()
+            }))].into());
+            tx.send(PodMsg::Died(first.clone())).unwrap();
+            until("the old Service env was captured by CreateContainer", || runtime.listed.lock().unwrap().len() == 2).await;
+            let stale = runtime.create_calls.lock().unwrap()[1].clone();
+
+            agent.handle(&link, welcome).await;
+            publish(new_ip, true, overridden).await;
+            *runtime.create_gate.lock().unwrap() = None;
+            gate.add_permits(1);
+            wait_for_pod_status(&mut frames, "the Created attempt to wait during sync", |status| {
+                s(status, "/containerStatuses/0/containerID") == format!("docker://{stale}")
+            }).await;
+            assert_eq!(*runtime.start_calls.lock().unwrap(), [first.clone()]);
+            assert!(runtime.removed.lock().unwrap().is_empty());
+
+            publish(new_ip, false, overridden).await;
+            let status = wait_for_pod_status(&mut frames, "replacement app to run", |status| {
+                status.pointer("/containerStatuses/0/state/running").is_some()
+            }).await;
+            let started = runtime.start_calls.lock().unwrap().clone();
+            if overridden {
+                assert_eq!(*runtime.create_calls.lock().unwrap(), [first.clone(), stale.clone()]);
+                assert_eq!(started, [first.clone(), stale.clone()]);
+                assert!(runtime.removed.lock().unwrap().is_empty());
+                for key in ["DB_SERVICE_PORT_HTTP=9000", "DB_SERVICE_PORT_SQL=9001"] {
+                    assert!(runtime.containers.lock().unwrap()[&stale].env.iter().any(|entry| entry == key));
+                }
+            } else {
+                let replacement = runtime.create_calls.lock().unwrap()[2].clone();
+                assert_eq!(started, [first.clone(), replacement.clone()]);
+                assert_eq!(*runtime.removed.lock().unwrap(), [stale]);
+                assert!(runtime.containers.lock().unwrap()[&replacement].env.contains(&"DB_SERVICE_HOST=10.43.2.3".into()));
+            }
+            assert_eq!(status["containerStatuses"][0]["restartCount"], 1);
+            assert_eq!(status["containerStatuses"][0]["lastState"]["terminated"]["exitCode"], 7);
+            assert_eq!(agent.container_id("pod-1", "app", true), Ok(first));
+            tx.send(PodMsg::Delete { force: false }).unwrap();
+            until("the worker to finish cleanup", || !agent.has_worker("pod-1")).await;
+            config_replies.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_cri_start_with_lost_reply_keeps_exit_after_service_sync() {
+        use super::super::{external_welcome, service_link};
+
+        let root = tempfile::tempdir().unwrap();
+        let runtime = FakeRuntime::default();
+        runtime.split_start.store(true, std::sync::atomic::Ordering::Relaxed);
+        runtime.start_results.lock().unwrap().push_back(Err(anyhow::anyhow!("StartContainer deadline expired")));
+        let agent = Agent::new(runtime, AgentConfig {
+            node_name: "test".into(),
+            root_dir: root.path().into(),
+            node: json!({"metadata": {"name": "test"}}),
+            node_ip: "10.0.0.1".into(),
+            devices: Default::default(),
+            enable_csi: false,
+            service_dataplane: super::super::ServiceDataplane::External,
+        });
+        let mut frames = agent.install_test_link();
+        let link = agent.link().unwrap();
+        let welcome = external_welcome(true);
+        agent.handle(&link, welcome.clone()).await;
+        agent.handle(&link, Message::ServiceSnapshot { services: vec![service_link("db", "10.43.1.3")], more: false }).await;
+        let pod = json!({
+            "metadata": {"uid": "pod-1", "name": "job", "namespace": "app"},
+            "spec": {"restartPolicy": "Never", "containers": [{"name": "app", "image": "cached:test"}]},
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+        wait_for_pod_status(&mut frames, "ambiguous start reply", |status| {
+            s(status, "/containerStatuses/0/state/waiting/reason") == "RunContainerError"
+        }).await;
+        let runtime = agent.runtime();
+        let id = runtime.start_calls.lock().unwrap()[0].clone();
+        agent.handle(&link, welcome).await;
+        agent.handle(&link, Message::ServiceSnapshot { services: vec![service_link("db", "10.43.2.3")], more: false }).await;
+
+        // A Created observation after a lost reply keeps the same ID,
+        // even with a completed snapshot different from its env.
+        runtime.start_results.lock().unwrap().push_back(Err(anyhow::anyhow!("StartContainer reply lost again")));
+        tx.send(PodMsg::Died(id.clone())).unwrap();
+        wait_for_pod_status(&mut frames, "retry of the original Created ID", |status| {
+            s(status, "/containerStatuses/0/state/waiting/message") == "StartContainer reply lost again"
+        }).await;
+        runtime.listed.lock().unwrap()[0].state = RuntimeContainerState::Exited;
+        runtime.inspect_results.lock().unwrap().insert(id.clone(), [Ok(Some(ContainerInfo {
+            state: RuntimeContainerState::Exited, exit_code: Some(9), ..Default::default()
+        }))].into());
+        tx.send(PodMsg::Died(id.clone())).unwrap();
+        let status = wait_for_pod_status(&mut frames, "Never pod to record its real exit", |status| status["phase"] == "Failed").await;
+        assert_eq!(status["containerStatuses"][0]["state"]["terminated"]["exitCode"], 9);
+        assert_eq!(status["containerStatuses"][0]["restartCount"], 0);
+        assert_eq!(*runtime.create_calls.lock().unwrap(), [id.clone()]);
+        assert_eq!(*runtime.start_calls.lock().unwrap(), [id.clone(), id.clone()]);
+        assert!(runtime.removed.lock().unwrap().is_empty());
+        assert_eq!(agent.container_id("pod-1", "app", false), Ok(id));
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cold_cri_adoption_preserves_exited_attempt_and_previous_logs() {
+        use RuntimeContainerState::{Created, Exited, Running};
+
+        for (latest_state, sandbox_state) in [(Exited, Running), (Exited, Exited), (Created, Running)] {
+            let uid = "pod-1";
+            let latest = "latest";
+            let older = "previous";
+            let root = tempfile::tempdir().unwrap();
+            let spec = json!({"name": "app", "image": "cached:test"});
+            let runtime = FakeRuntime::default();
+            runtime.split_start.store(true, std::sync::atomic::Ordering::Relaxed);
+            let labels = |attempt: &str| HashMap::from([
+                (LABEL_POD_UID.into(), uid.into()),
+                (LABEL_CONTAINER.into(), "app".into()),
+                (LABEL_ATTEMPT.into(), attempt.into()),
+                (LABEL_HASH.into(), Worker::<FakeRuntime>::container_hash(&spec)),
+            ]);
+            // An old agent sent Start and lost the reply before this worker adopted the pod.
+            runtime.listed.lock().unwrap().extend([
+                RuntimeContainer { id: "sandbox".into(), state: sandbox_state, labels: HashMap::from([
+                    (LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into()),
+                ]) },
+                RuntimeContainer { id: older.into(), state: Exited, labels: labels("9") },
+                RuntimeContainer { id: latest.into(), state: Created, labels: labels("10") },
+            ]);
+            if latest_state == Exited {
+                runtime.start_results.lock().unwrap().push_back(Err(anyhow::anyhow!("StartContainer reply lost")));
+                assert!(runtime.start_created(latest).await.is_err());
+                runtime.listed.lock().unwrap()[2].state = Exited;
+            }
+            let exit = |code| Ok(Some(ContainerInfo { state: Exited, exit_code: Some(code), ..Default::default() }));
+            runtime.inspect_results.lock().unwrap().insert(older.into(), [exit(7)].into());
+            if latest_state == Exited {
+                runtime.inspect_results.lock().unwrap().insert(latest.into(), [exit(9)].into());
+            }
+            let agent = Agent::new(runtime, AgentConfig {
+                node_name: "test".into(), root_dir: root.path().into(), node: json!({"metadata": {"name": "test"}}),
+                node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: false,
+                service_dataplane: Default::default(),
+            });
+            let mut frames = agent.install_test_link();
+            let pod = json!({
+                "metadata": {"uid": uid, "name": "job", "namespace": "app"},
+                "spec": {"restartPolicy": "Never", "containers": [spec]},
+            });
+            let (tx, rx) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+            let runtime = agent.runtime();
+            if latest_state == Created {
+                let status = wait_for_pod_status(&mut frames, "the adopted Created attempt to start", |status| {
+                    status.pointer("/containerStatuses/0/state/running").is_some()
+                }).await;
+                assert_eq!(status["containerStatuses"][0]["lastState"]["terminated"]["exitCode"], 7);
+                assert_eq!(agent.container_id(uid, "app", true).as_deref(), Ok(older));
+                runtime.listed.lock().unwrap()[2].state = Exited;
+                runtime.inspect_results.lock().unwrap().insert(latest.into(), [exit(9)].into());
+                tx.send(PodMsg::Died(latest.into())).unwrap();
+            }
+            let status = wait_for_pod_status(&mut frames, "the Never pod to retain the exit", |status| status["phase"] == "Failed").await;
+            assert_eq!(status["containerStatuses"][0]["state"]["terminated"]["exitCode"], 9);
+            assert_eq!(status["containerStatuses"][0]["restartCount"], 10);
+            assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok(latest));
+            assert_eq!(agent.container_id(uid, "app", true).as_deref(), Ok(older));
+            assert_eq!(*runtime.start_calls.lock().unwrap(), [latest]);
+            assert!(runtime.create_calls.lock().unwrap().is_empty());
+            assert!(runtime.removed.lock().unwrap().is_empty());
+            tx.send(PodMsg::Delete { force: false }).unwrap();
+            worker.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_stopped_sandbox_recovers_never_exits_with_created_siblings() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        use RuntimeContainerState::{Created, Exited};
+
+        let root = tempfile::tempdir()?;
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let devices = test_cdi_devices(root.path());
+        devices.allocate(uid, "example.com/gpu", 1)?;
+        let runtime = FakeRuntime::default();
+        runtime.split_start.store(true, Ordering::Relaxed);
+        runtime.cascade_sandbox_remove.store(true, Ordering::Relaxed);
+        runtime.removal_blocked.store(true, Ordering::Relaxed);
+        let spec = |name| json!({"name": name, "image": "cached:test"});
+        runtime.listed.lock().unwrap().push(RuntimeContainer {
+            id: "sandbox".into(), state: Exited,
+            labels: HashMap::from([(LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into())]),
+        });
+        for (id, name, attempt, state) in [
+            ("app-2", "app", "2", Exited),
+            ("app-1", "app", "1", Exited),
+            ("app-3", "app", "3", Created),
+            ("done-0", "done", "0", Exited),
+            ("queued-0", "queued", "0", Created),
+        ] {
+            runtime.listed.lock().unwrap().push(RuntimeContainer {
+                id: id.into(), state,
+                labels: HashMap::from([
+                    (LABEL_POD_UID.into(), uid.into()),
+                    (LABEL_CONTAINER.into(), name.into()),
+                    (LABEL_ATTEMPT.into(), attempt.into()),
+                    (LABEL_HASH.into(), Worker::<FakeRuntime>::container_hash(&spec(name))),
+                ]),
+            });
+        }
+        for (id, exit_code) in [("app-1", 3), ("app-2", 7), ("done-0", 0)] {
+            runtime.inspect_results.lock().unwrap().insert(id.into(), [Ok(Some(ContainerInfo {
+                state: Exited, exit_code: Some(exit_code), image_id: "recorded-image".into(), ..Default::default()
+            }))].into());
+        }
+        let agent = Agent::new(runtime, AgentConfig {
+            node_name: "worker".into(), root_dir: root.path().into(), node: json!({"metadata": {"name": "worker"}}),
+            node_ip: "10.0.0.1".into(), devices: devices.clone(), enable_csi: false,
+            service_dataplane: Default::default(),
+        });
+        let mut frames = agent.install_test_link();
+        let pod = json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "default"},
+            "spec": {"restartPolicy": "Never", "containers": [spec("app"), spec("done"), spec("queued")]},
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+        let status = wait_for_pod_status(&mut frames, "the confirmed exits to reach Failed", |status| status["phase"] == "Failed").await;
+        assert_eq!(status["containerStatuses"][0]["state"]["terminated"]["exitCode"], 7);
+        assert_eq!(status["containerStatuses"][0]["imageID"], "recorded-image");
+        assert_eq!(status["containerStatuses"][0]["restartCount"], 2);
+        assert_eq!(status["containerStatuses"][1]["state"]["terminated"]["exitCode"], 0);
+        assert!(status["containerStatuses"][2]["state"]["waiting"].is_object());
+        let runtime = agent.runtime();
+        until("Created removal to fail", || runtime.remove_attempts.load(Ordering::Relaxed) > 0).await;
+        assert!(devices.holds(uid));
+        assert!(!runtime.stopped.lock().unwrap().iter().any(|id| id == "sandbox"));
+
+        runtime.removal_blocked.store(false, Ordering::Relaxed);
+        tx.send(PodMsg::Wake)?;
+        until("sandbox cleanup to release devices", || !devices.holds(uid)).await;
+        assert!(runtime.start_calls.lock().unwrap().is_empty());
+        assert!(runtime.create_calls.lock().unwrap().is_empty());
+        assert_eq!(*runtime.removed.lock().unwrap(), ["app-3", "queued-0"]);
+        assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok("app-2"));
+        assert_eq!(agent.container_id(uid, "app", true).as_deref(), Ok("app-1"));
+        assert_eq!(agent.container_id(uid, "done", false).as_deref(), Ok("done-0"));
+
+        tx.send(PodMsg::Delete { force: false })?;
+        worker.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adopted_legacy_cri_subpaths_use_current_pvc_root_after_rebind() -> anyhow::Result<()> {
+        use crate::kube::{ApiState, controllers::util, store::ObjectKey};
+        use std::sync::atomic::Ordering;
+        use RuntimeContainerState::{Created, Exited, Running};
+
+        // The old root shares a string prefix with the new root. Cover both
+        // literal and expanded subpaths, and keep a previously issued start
+        // fenced until its real exit arrives.
+        for (rebind, notify, same_root, start_issued) in [
+            (false, false, true, false),
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (true, true, false, true),
+        ] {
+            let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+            let root = tempfile::tempdir()?;
+            let uid = "test-pod";
+            let id = "adopted-app";
+            let old_pv = "disk-old";
+            let new_pv = "disk";
+            let claim_key = ObjectKey::new("", "persistentvolumeclaims", "default", "data");
+            let mut claim = api.store().create(claim_key.clone(), json!({
+                "metadata": {"name": "data", "namespace": "default", "uid": "claim-uid",
+                    "annotations": {"pv.kubernetes.io/bind-completed": "yes"}},
+                "spec": {"volumeName": if rebind { old_pv } else { new_pv }, "storageClassName": "",
+                    "resources": {"requests": {"storage": "1Gi"}}},
+                "status": {"phase": "Bound"},
+            })).unwrap();
+            let mut runtime = FakeRuntime::default();
+            runtime.cri = true;
+            runtime.split_start.store(true, Ordering::Relaxed);
+            let recorded_pv = if same_root { new_pv } else { old_pv };
+            for pv in [old_pv, new_pv] {
+                let path = root.path().join(pv);
+                let dir = if pv == recorded_pv { path.join("nested/work") } else { path.clone() };
+                std::fs::create_dir_all(dir)?;
+                runtime.volume_paths.lock().unwrap().insert(volumes::pv_volume_name(pv), path.canonicalize()?);
+                let volume = api.create_object("", "persistentvolumes", None, json!({
+                    "metadata": {"name": pv},
+                    "spec": {"local": {"path": format!("/var/lib/litek8s/volumes/{pv}")},
+                        "claimRef": {"namespace": "default", "name": "data", "uid": util::uid(&claim)},
+                        "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                            {"key": "kubernetes.io/hostname", "operator": "In", "values": ["worker"]}
+                        ]}]}}}
+                }))?;
+                util::write_status(&api, "", "persistentvolumes", &volume, json!({"phase": "Bound"}))?;
+            }
+            let mount = if notify {
+                json!({"name": "data", "mountPath": "/data", "subPathExpr": "$(DIR)"})
+            } else {
+                json!({"name": "data", "mountPath": "/data", "subPath": "nested/work"})
+            };
+            let spec = json!({"name": "app", "image": "cached:test", "volumeMounts": [mount], "env": [{"name": "DIR", "value": "nested/work"}]});
+            let service_env = [
+                ("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc"),
+                ("KUBERNETES_SERVICE_PORT", "6443"),
+                ("KUBERNETES_SERVICE_PORT_HTTPS", "6443"),
+                ("KUBERNETES_PORT", "tcp://kubernetes.default.svc:6443"),
+                ("KUBERNETES_PORT_6443_TCP", "tcp://kubernetes.default.svc:6443"),
+                ("KUBERNETES_PORT_6443_TCP_PROTO", "tcp"),
+                ("KUBERNETES_PORT_6443_TCP_PORT", "6443"),
+                ("KUBERNETES_PORT_6443_TCP_ADDR", "kubernetes.default.svc"),
+            ].map(|(name, value)| (name.to_string(), value.to_string()));
+            runtime.listed.lock().unwrap().extend([
+                RuntimeContainer {
+                    id: "sandbox".into(), state: Running,
+                    labels: HashMap::from([(LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into())]),
+                },
+                RuntimeContainer {
+                    id: id.into(), state: Created,
+                    labels: HashMap::from([
+                        (LABEL_POD_UID.into(), uid.into()),
+                        (LABEL_CONTAINER.into(), "app".into()),
+                        (LABEL_HASH.into(), Worker::<FakeRuntime>::container_hash(&spec)),
+                        (LABEL_SERVICE_ENV_HASH.into(), service_env_hash(&service_env)),
+                    ]),
+                },
+            ]);
+            let source = root.path().join(recorded_pv).join("nested/work").canonicalize()?;
+            runtime.containers.lock().unwrap().insert(id.into(), ContainerSpec {
+                mounts: vec![MountSpec {
+                    source: MountSource::Bind(source.to_string_lossy().into_owned()),
+                    target: "/data".into(), read_only: false, propagation: Propagation::Private,
+                }],
+                ..Default::default()
+            });
+            if rebind {
+                runtime.state_unknown.store(true, Ordering::Relaxed);
+            }
+            if start_issued {
+                runtime.start_calls.lock().unwrap().push(id.into());
+            }
+            let agent = Agent::new(runtime, AgentConfig {
+                node_name: "worker".into(), root_dir: root.path().into(),
+                node: json!({"metadata": {"name": "worker", "labels": {"kubernetes.io/hostname": "worker"}}}), node_ip: "10.0.0.1".into(),
+                devices: Default::default(), enable_csi: false, service_dataplane: Default::default(),
+            });
+            let pod = json!({
+                "metadata": {"uid": uid, "name": "job", "namespace": "default"},
+                "spec": {"nodeName": "worker", "restartPolicy": "Never", "containers": [spec],
+                    "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]},
+            });
+            agent.upsert(pod);
+            let tx = agent.workers.lock().unwrap()[uid].clone();
+            let session = tokio::spawn(super::super::run_local(api.clone(), agent.clone(), 6443));
+            let runtime = agent.runtime();
+            if rebind {
+                let old_volume = volumes::pv_volume_name(old_pv);
+                until("the old PVC to be prepared", || runtime.ensured.lock().unwrap().contains(&old_volume)).await;
+                claim["spec"]["volumeName"] = json!(new_pv);
+                // Model an administrative rebind that bypasses PVC immutability.
+                api.store().update(claim_key, claim, None).unwrap();
+                runtime.state_unknown.store(false, Ordering::Relaxed);
+                if notify {
+                    tx.send(PodMsg::ObjectChanged {
+                        resource: "persistentvolumeclaims".into(), namespace: "default".into(), name: "data".into(),
+                    })?;
+                }
+            }
+            if start_issued {
+                let new_volume = volumes::pv_volume_name(new_pv);
+                until("the valid new backing to replace the cached one", || runtime.ensured.lock().unwrap().contains(&new_volume)).await;
+                runtime.listed.lock().unwrap()[1].state = Exited;
+                tx.send(PodMsg::Died(id.into()))?;
+                until("the ambiguous attempt to exit", || agent.views.lock().unwrap().get(uid).is_some_and(|v| v.terminal)).await;
+                assert_eq!(*runtime.start_calls.lock().unwrap(), [id]);
+                assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok(id));
+                assert!(runtime.removed.lock().unwrap().is_empty());
+                assert!(runtime.create_calls.lock().unwrap().is_empty());
+            } else {
+                until("a validated attempt to start", || !runtime.start_calls.lock().unwrap().is_empty()).await;
+                let started = runtime.start_calls.lock().unwrap()[0].clone();
+                assert_eq!(
+                    *runtime.prepared_volume_roots.lock().unwrap(),
+                    [("sandbox".into(), volumes::pv_volume_name(new_pv))],
+                );
+                if same_root {
+                    assert_eq!(started, id);
+                    assert!(runtime.removed.lock().unwrap().is_empty());
+                    assert!(runtime.create_calls.lock().unwrap().is_empty());
+                } else {
+                    assert_ne!(started, id);
+                    assert_eq!(*runtime.removed.lock().unwrap(), [id]);
+                    assert_eq!(*runtime.create_calls.lock().unwrap(), [started.clone()]);
+                    assert!(runtime.containers.lock().unwrap()[&started].mounts.iter().any(|mount| {
+                        mount.target == "/data" && matches!(&mount.source, MountSource::Volume { name, subpath }
+                            if name == &volumes::pv_volume_name(new_pv) && subpath.as_deref() == Some("nested/work"))
+                    }));
+                }
+            }
+            tx.send(PodMsg::Delete { force: false })?;
+            until("the worker to finish cleanup", || !agent.has_worker(uid)).await;
+            if rebind {
+                assert!(runtime.volumes.lock().unwrap().contains(&volumes::pv_volume_name(old_pv)));
+            }
+            session.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adopted_cri_created_waits_for_pv_affinity_and_observes_exit() -> anyhow::Result<()> {
+        use crate::kube::{ApiState, controllers::util};
+
+        for (old_source, start_issued, exited_while_blocked) in [
+            ("/volume-b", false, false),
+            ("/volume-b", false, true),
+            ("/volume-a", false, false),
+            ("/volume-a", true, false),
+        ] {
+            let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+            let root = tempfile::tempdir()?;
+            let uid = "test-pod";
+            let id = "adopted-app";
+            let spec = json!({"name": "app", "image": "cached:test", "volumeMounts": [{"name": "data", "mountPath": "/data"}]});
+            let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+                "metadata": {"name": "data", "annotations": {"pv.kubernetes.io/bind-completed": "yes"}},
+                "spec": {"volumeName": "disk", "storageClassName": "", "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}}}
+            }))?;
+            util::write_status(&api, "", "persistentvolumeclaims", &claim, json!({"phase": "Bound"}))?;
+            api.create_object("", "persistentvolumes", None, json!({"metadata": {"name": "disk"}, "spec": {
+                "hostPath": {"path": "/volume-b"}, "claimRef": {"namespace": "default", "name": "data", "uid": util::uid(&claim)},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [
+                    {"matchExpressions": [{"key": "zone", "operator": "In", "values": ["west"]}]}
+                ]}}
+            }}))?;
+            let runtime = FakeRuntime::default();
+            runtime.split_start.store(true, std::sync::atomic::Ordering::Relaxed);
+            runtime.listed.lock().unwrap().extend([
+                RuntimeContainer {
+                    id: "test-sandbox".into(),
+                    state: RuntimeContainerState::Running,
+                    labels: HashMap::from([(LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into())]),
+                },
+                RuntimeContainer {
+                    id: id.into(),
+                    state: RuntimeContainerState::Created,
+                    labels: HashMap::from([
+                        (LABEL_POD_UID.into(), uid.into()),
+                        (LABEL_CONTAINER.into(), "app".into()),
+                        (LABEL_HASH.into(), Worker::<FakeRuntime>::container_hash(&spec)),
+                    ]),
+                },
+            ]);
+            let runtime_spec = ContainerSpec {
+                mounts: vec![MountSpec {
+                    source: MountSource::Bind(old_source.into()),
+                    target: "/data".into(),
+                    read_only: false,
+                    propagation: Propagation::Private,
+                }],
+                ..Default::default()
+            };
+            runtime.containers.lock().unwrap().insert(id.into(), runtime_spec);
+            if old_source == "/volume-a" {
+                // This runtime record predates the PVC source hash. Its
+                // ContainerStatus still reports the original configured mount.
+                runtime.listed.lock().unwrap()[1].labels.insert(LABEL_SERVICE_ENV_HASH.into(), service_env_hash(&[]));
+            }
+            if start_issued {
+                runtime.start_calls.lock().unwrap().push(id.into());
+            }
+            let agent = Agent::new(runtime, AgentConfig {
+                node_name: "worker".into(), root_dir: root.path().into(),
+                node: json!({"metadata": {"name": "worker"}}), node_ip: "10.0.0.1".into(),
+                devices: Default::default(), enable_csi: false, service_dataplane: Default::default(),
+            });
+            let pod = json!({
+                "metadata": {"uid": uid, "name": "job", "namespace": "default"},
+                "spec": {"nodeName": "worker", "restartPolicy": "Never", "containers": [spec],
+                    "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]},
+            });
+            agent.upsert(pod);
+            let tx = agent.workers.lock().unwrap()[uid].clone();
+            let session = tokio::spawn(super::super::run_local(api.clone(), agent.clone(), 6443));
+            until("agent to connect", || agent.link().is_some()).await;
+            until("old attempt adopted", || agent.container_id(uid, "app", false).as_deref() == Ok(id)).await;
+
+            // Cover the timer path, not just initial adoption. Mount setup
+            // fails until the current Node matches the bound PV's affinity.
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert_eq!(agent.runtime().start_calls.lock().unwrap().len(), usize::from(start_issued));
+            if exited_while_blocked {
+                agent.runtime().listed.lock().unwrap()[1].state = RuntimeContainerState::Exited;
+                tx.send(PodMsg::Died(id.into())).unwrap();
+                until("genuine exit recorded while mounts are blocked", || {
+                    agent.views.lock().unwrap().get(uid).is_some_and(|view| view.terminal)
+                }).await;
+                assert!(agent.runtime().start_calls.lock().unwrap().is_empty());
+                assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok(id));
+            } else {
+                let mut node = api.get_object("", "nodes", "", "worker").unwrap();
+                node["metadata"]["labels"]["zone"] = json!("west");
+                api.update_object("", "nodes", node)?;
+                tx.send(PodMsg::Wake).unwrap();
+                let runtime = agent.runtime();
+                if start_issued {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    assert_eq!(*runtime.start_calls.lock().unwrap(), [id]);
+                    assert!(runtime.removed.lock().unwrap().is_empty());
+                    runtime.listed.lock().unwrap()[1].state = RuntimeContainerState::Exited;
+                    tx.send(PodMsg::Died(id.into())).unwrap();
+                    until("the ambiguous attempt's exit is retained", || {
+                        agent.views.lock().unwrap().get(uid).is_some_and(|view| view.terminal)
+                    }).await;
+                    assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok(id));
+                } else {
+                    until("an attempt starts after mount validation", || {
+                        !runtime.start_calls.lock().unwrap().is_empty()
+                    }).await;
+                    let started = runtime.start_calls.lock().unwrap()[0].clone();
+                    if old_source == "/volume-a" {
+                        assert_ne!(started, id);
+                        assert_eq!(*runtime.removed.lock().unwrap(), [id]);
+                        assert!(runtime.containers.lock().unwrap()[&started].mounts.iter().any(|mount| {
+                            mount.target == "/data" && matches!(&mount.source, MountSource::HostPath { path, .. } if path == "/volume-b")
+                        }));
+                    } else {
+                        assert_eq!(started, id);
+                    }
+                }
+            }
+            assert_eq!(agent.runtime().create_calls.lock().unwrap().len(), usize::from(old_source == "/volume-a" && !start_issued));
+            tx.send(PodMsg::Delete { force: false }).unwrap();
+            until("the worker to finish cleanup", || !agent.has_worker(uid)).await;
+            session.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn image_update_resolves_pending_cri_start_without_starting_old_image() {
+        use super::super::podcert_e2e::FakeRuntime;
+        use RuntimeContainerState::{Created, Exited};
+
+        let id = "c-k8s_app_job_demo_test-pod_0";
+        let replacement = "c-k8s_app_job_demo_test-pod_1";
+        for exited_before_update in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let uid = "test-pod";
+            let created = || ContainerInfo { state: Created, ..Default::default() };
+            let runtime = FakeRuntime::default();
+            runtime.inspect_results.lock().unwrap().insert(id.into(), [Ok(Some(created()))].into());
+            runtime.start_results.lock().unwrap().push_back(Err(anyhow::anyhow!("StartContainer deadline expired")));
+            let agent = Agent::new(runtime, super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: Default::default(),
+                enable_csi: false,
+                service_dataplane: Default::default(),
+            });
+            let mut frames = agent.install_test_link();
+            let mut pod = json!({
+                "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+                "spec": {"restartPolicy": "Never", "containers": [{"name": "app", "image": "cached:test"}]},
+            });
+            let (tx, rx) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+            wait_for_pod_status(&mut frames, "the old attempt to wait", |status| {
+                s(status, "/containerStatuses/0/state/waiting/reason") == "RunContainerError"
+            }).await;
+
+            let runtime = agent.runtime();
+            let labels = runtime.containers.lock().unwrap()[id].labels.clone();
+            runtime.listed.lock().unwrap().push(RuntimeContainer {
+                id: id.into(),
+                state: if exited_before_update { Exited } else { Created },
+                labels,
+            });
+            let unavailable = || Err(anyhow::anyhow!("ContainerStatus unavailable"));
+            runtime.inspect_results.lock().unwrap().insert(id.into(), if exited_before_update {
+                [Ok(Some(ContainerInfo {
+                    state: Exited,
+                    exit_code: Some(7),
+                    started_at: Some("2026-01-01T00:00:00Z".into()),
+                    ..Default::default()
+                }))].into()
+            } else {
+                *runtime.stop_errors.lock().unwrap() = 1;
+                *runtime.remove_errors.lock().unwrap() = usize::MAX;
+                [unavailable(), Ok(Some(created())), unavailable()].into()
+            });
+            pod["spec"]["containers"][0]["image"] = json!("updated:test");
+            tx.send(PodMsg::Update(pod.clone())).unwrap();
+            tx.send(PodMsg::Died(id.into())).unwrap();
+
+            if exited_before_update {
+                let status = wait_for_pod_status(&mut frames, "the real exit to reach Failed", |status| {
+                    status["phase"] == "Failed"
+                }).await;
+                assert_eq!(status["containerStatuses"][0]["state"]["terminated"]["exitCode"], 7);
+                assert_eq!(*runtime.create_calls.lock().unwrap(), [id]);
+                assert_eq!(*runtime.start_calls.lock().unwrap(), [id]);
+                assert!(runtime.removed.lock().unwrap().is_empty());
+            } else {
+                tx.send(PodMsg::Died(id.into())).unwrap();
+                tx.send(PodMsg::Died(id.into())).unwrap();
+                until("StopContainer to succeed while removal still fails", || {
+                    runtime.stopped.lock().unwrap().iter().any(|stopped| stopped == id)
+                }).await;
+                assert_eq!(runtime.listed.lock().unwrap()[0].state, Created);
+                assert_eq!(agent.containers.lock().unwrap().get(id).map(String::as_str), Some(uid));
+                assert_eq!(*runtime.start_calls.lock().unwrap(), [id]);
+                assert_eq!(*runtime.create_calls.lock().unwrap(), [id]);
+
+                // A second image update keeps the ID fenced and selects the latest image.
+                pod["spec"]["containers"][0]["image"] = json!("latest:test");
+                tx.send(PodMsg::Update(pod)).unwrap();
+                wait_for_pod_status(&mut frames, "the latest pending image", |status| {
+                    s(status, "/containerStatuses/0/image") == "latest:test"
+                }).await;
+                runtime.inspect_results.lock().unwrap().insert(replacement.into(), [Ok(Some(created()))].into());
+                *runtime.remove_errors.lock().unwrap() = 0;
+                tx.send(PodMsg::Died(id.into())).unwrap();
+                let status = wait_for_pod_status(&mut frames, "the replacement to run", |status| {
+                    status["phase"] == "Running"
+                }).await;
+                assert_eq!(status["containerStatuses"][0]["lastState"], json!({}));
+                assert_eq!(*runtime.create_calls.lock().unwrap(), [id, replacement]);
+                assert_eq!(*runtime.start_calls.lock().unwrap(), [id, replacement]);
+                assert_eq!(runtime.containers.lock().unwrap()[replacement].image, "latest:test");
+                assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok(replacement));
+                assert!(!agent.containers.lock().unwrap().contains_key(id));
+                assert_eq!(*runtime.removed.lock().unwrap(), [id]);
+            }
+            tx.send(PodMsg::Delete { force: false }).unwrap();
+            worker.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn superseded_running_attempt_distinguishes_real_exit_from_confirmed_stop() {
+        use super::super::podcert_e2e::FakeRuntime;
+        use RuntimeContainerState::{Created, Exited, Running};
+
+        let uid = "test-pod";
+        let id = "c-k8s_app_job_demo_test-pod_0";
+        let replacement = "c-k8s_app_job_demo_test-pod_1";
+        for stop_succeeds in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let runtime = FakeRuntime::default();
+            runtime.inspect_results.lock().unwrap().insert(id.into(), [Ok(Some(ContainerInfo { state: Created, ..Default::default() }))].into());
+            runtime.start_results.lock().unwrap().push_back(Err(anyhow::anyhow!("StartContainer deadline expired")));
+            let agent = Agent::new(runtime, super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: Default::default(),
+                enable_csi: false,
+                service_dataplane: Default::default(),
+            });
+            let mut frames = agent.install_test_link();
+            let mut pod = json!({
+                "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+                "spec": {"restartPolicy": "Never", "containers": [{"name": "app", "image": "cached:test"}]},
+            });
+            let (tx, rx) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+            wait_for_pod_status(&mut frames, "the ambiguous StartContainer reply", |status| {
+                s(status, "/containerStatuses/0/state/waiting/reason") == "RunContainerError"
+            }).await;
+
+            let runtime = agent.runtime();
+            let labels = runtime.containers.lock().unwrap()[id].labels.clone();
+            runtime.listed.lock().unwrap().push(RuntimeContainer { id: id.into(), state: Running, labels });
+            *runtime.stop_errors.lock().unwrap() = usize::from(!stop_succeeds);
+            *runtime.remove_errors.lock().unwrap() = usize::from(stop_succeeds);
+            runtime.inspect_results.lock().unwrap().insert(id.into(), [
+                Ok(Some(ContainerInfo { state: Running, ..Default::default() })),
+            ].into());
+            pod["spec"]["containers"][0]["image"] = json!("updated:test");
+            tx.send(PodMsg::Update(pod)).unwrap();
+            tx.send(PodMsg::Died(id.into())).unwrap();
+            until("the stop attempt to finish", || {
+                !runtime.stop_calls.lock().unwrap().is_empty()
+                    && *runtime.stop_errors.lock().unwrap() == 0
+                    && *runtime.remove_errors.lock().unwrap() == 0
+            }).await;
+            assert_eq!(*runtime.stop_calls.lock().unwrap(), [id]);
+            assert_eq!(runtime.stopped.lock().unwrap().iter().any(|stopped| stopped == id), stop_succeeds);
+            assert_eq!(runtime.listed.lock().unwrap()[0].state, if stop_succeeds { Exited } else { Running });
+            assert!(runtime.removed.lock().unwrap().is_empty());
+
+            // The failed stop left the process running. Its later failure
+            // follows Never, while a confirmed replacement can yield SIGTERM.
+            let exit_code = if stop_succeeds { 143 } else { 7 };
+            runtime.listed.lock().unwrap()[0].state = Exited;
+            runtime.inspect_results.lock().unwrap().insert(id.into(), [Ok(Some(ContainerInfo {
+                state: Exited,
+                exit_code: Some(exit_code),
+                started_at: Some("2026-01-01T00:00:00Z".into()),
+                ..Default::default()
+            }))].into());
+            if stop_succeeds {
+                runtime.inspect_results.lock().unwrap().insert(replacement.into(), [Ok(Some(ContainerInfo {
+                    state: Created,
+                    ..Default::default()
+                }))].into());
+            }
+            tx.send(PodMsg::Died(id.into())).unwrap();
+
+            if stop_succeeds {
+                let status = wait_for_pod_status(&mut frames, "the replacement to run after SIGTERM", |status| {
+                    status["phase"] == "Running"
+                }).await;
+                assert_eq!(status["containerStatuses"][0]["lastState"], json!({}));
+                assert_eq!(*runtime.create_calls.lock().unwrap(), [id, replacement]);
+                assert_eq!(*runtime.start_calls.lock().unwrap(), [id, replacement]);
+                assert_eq!(*runtime.removed.lock().unwrap(), [id]);
+            } else {
+                let status = wait_for_pod_status(&mut frames, "the old process's failure to reach Failed", |status| {
+                    status["phase"] == "Failed"
+                }).await;
+                assert_eq!(status["containerStatuses"][0]["state"]["terminated"]["exitCode"], exit_code);
+                assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok(id));
+                assert_eq!(*runtime.create_calls.lock().unwrap(), [id]);
+                assert_eq!(*runtime.start_calls.lock().unwrap(), [id]);
+                assert!(runtime.removed.lock().unwrap().is_empty());
+            }
+            tx.send(PodMsg::Delete { force: false }).unwrap();
+            worker.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn image_update_lets_running_plain_init_complete() {
+        use super::super::podcert_e2e::FakeRuntime;
+        use RuntimeContainerState::{Exited, Running};
+
+        let root = tempfile::tempdir().unwrap();
+        let uid = "test-pod";
+        let id = "c-k8s_init_job_demo_test-pod_0";
+        let next = "c-k8s_next_job_demo_test-pod_0";
+        let agent = Agent::new(FakeRuntime::default(), super::super::AgentConfig {
+            node_name: "worker".into(),
+            root_dir: root.path().to_path_buf(),
+            node: json!({"metadata": {"name": "worker"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: Default::default(),
+            enable_csi: false,
+            service_dataplane: Default::default(),
+        });
+        let mut frames = agent.install_test_link();
+        let mut pod = json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+            "spec": {
+                "restartPolicy": "Never",
+                "initContainers": [{"name": "init", "image": "cached:test"}, {"name": "next", "image": "cached:test"}],
+                "containers": [{"name": "app", "image": "cached:test"}],
+            },
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+        wait_for_pod_status(&mut frames, "the plain init container to run", |status| {
+            status.pointer("/initContainerStatuses/0/state/running").is_some()
+        }).await;
+        let runtime = agent.runtime();
+        let labels = runtime.containers.lock().unwrap()[id].labels.clone();
+        runtime.listed.lock().unwrap().push(RuntimeContainer { id: id.into(), state: Running, labels });
+
+        pod["spec"]["initContainers"][0]["image"] = json!("updated:test");
+        pod["spec"]["initContainers"][1]["image"] = json!("next-updated:test");
+        pod["metadata"]["labels"]["image-update"] = json!("applied");
+        tx.send(PodMsg::Update(pod)).unwrap();
+        until("the worker to apply the image update", || {
+            agent.views.lock().unwrap()[uid].labels.contains_key("image-update")
+        }).await;
+        assert!(runtime.stop_calls.lock().unwrap().is_empty());
+        assert_eq!(runtime.listed.lock().unwrap()[0].state, Running);
+
+        runtime.listed.lock().unwrap()[0].state = Exited;
+        runtime.inspect_results.lock().unwrap().insert(id.into(), [Ok(Some(ContainerInfo {
+            state: Exited,
+            exit_code: Some(0),
+            ..Default::default()
+        }))].into());
+        tx.send(PodMsg::Died(id.into())).unwrap();
+        let second = wait_for_pod_status(&mut frames, "the next init container to run", |status| {
+            status.pointer("/initContainerStatuses/1/state/running").is_some()
+        }).await;
+        assert_eq!(second["initContainerStatuses"][1]["image"], "next-updated:test");
+        runtime.inspect_results.lock().unwrap().insert(next.into(), [Ok(Some(ContainerInfo {
+            state: Exited,
+            exit_code: Some(0),
+            ..Default::default()
+        }))].into());
+        tx.send(PodMsg::Died(next.into())).unwrap();
+        let status = wait_for_pod_status(&mut frames, "the app to run after init completes", |status| {
+            status["phase"] == "Running"
+        }).await;
+        let init = &status["initContainerStatuses"][0];
+        assert_eq!(init["state"]["terminated"]["exitCode"], 0);
+        assert_eq!(init["image"], "cached:test");
+        assert_eq!(*runtime.create_calls.lock().unwrap(), [id, next, "c-k8s_app_job_demo_test-pod_0"]);
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adopted_completed_init_keeps_its_reported_image() {
+        use super::super::podcert_e2e::FakeRuntime;
+        use RuntimeContainerState::{Exited, Running};
+
+        let root = tempfile::tempdir().unwrap();
+        let uid = "test-pod";
+        let id = "c-k8s_app_job_demo_test-pod_0";
+        let app = json!({"name": "app", "image": "cached:test"});
+        let runtime = FakeRuntime::default();
+        runtime.listed.lock().unwrap().extend([
+            RuntimeContainer { id: "test-sandbox".into(), state: Running, labels: HashMap::from([
+                (LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into()),
+            ]) },
+            RuntimeContainer { id: id.into(), state: Running, labels: HashMap::from([
+                (LABEL_POD_UID.into(), uid.into()), (LABEL_CONTAINER.into(), "app".into()),
+                (LABEL_HASH.into(), Worker::<FakeRuntime>::container_hash(&app)),
+            ]) },
+        ]);
+        let agent = Agent::new(runtime, super::super::AgentConfig {
+            node_name: "worker".into(), root_dir: root.path().into(), node: json!({"metadata": {"name": "worker"}}),
+            node_ip: "10.0.0.5".into(), devices: Default::default(), enable_csi: false,
+            service_dataplane: Default::default(),
+        });
+        let mut frames = agent.install_test_link();
+        let mut pod = json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+            "spec": {"restartPolicy": "Never", "initContainers": [{"name": "init", "image": "old:test"}], "containers": [app]},
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+        let adopted = wait_for_pod_status(&mut frames, "the app to be adopted", |status| status["phase"] == "Running").await;
+        let prior = &adopted["initContainerStatuses"][0];
+        assert_eq!(prior["state"]["terminated"]["exitCode"], 0);
+        assert_eq!(prior["image"], "old:test");
+        pod["spec"]["initContainers"][0]["image"] = json!("new:test");
+        tx.send(PodMsg::Update(pod)).unwrap();
+        agent.runtime().inspect_results.lock().unwrap().insert(id.into(), [Ok(Some(ContainerInfo {
+            state: Exited, exit_code: Some(0), ..Default::default()
+        }))].into());
+        tx.send(PodMsg::Died(id.into())).unwrap();
+        let status = wait_for_pod_status(&mut frames, "the adopted app to finish", |status| status["phase"] == "Succeeded").await;
+        assert_eq!(&status["initContainerStatuses"][0], prior);
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pod_with_running_sibling_stays_pending_until_first_start_is_confirmed() {
+        use super::super::podcert_e2e::FakeRuntime;
+        use RuntimeContainerState::{Created, Exited};
+
+        let root = tempfile::tempdir().unwrap();
+        let id = "c-k8s_app_job_demo_test-pod_0";
+        let replacement = "c-k8s_app_job_demo_test-pod_1";
+        let runtime = FakeRuntime::default();
+        let created = || Ok(Some(ContainerInfo { state: Created, ..Default::default() }));
+        runtime.inspect_results.lock().unwrap().insert(id.into(), [created()].into());
+        let lost_reply = || Err(anyhow::anyhow!("StartContainer deadline expired"));
+        runtime.start_results.lock().unwrap().push_back(lost_reply());
+        let agent = Agent::new(runtime, super::super::AgentConfig {
+            node_name: "worker".into(),
+            root_dir: root.path().to_path_buf(),
+            node: json!({"metadata": {"name": "worker"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: Default::default(),
+            enable_csi: false,
+            service_dataplane: Default::default(),
+        });
+        let mut frames = agent.install_test_link();
+        let mut pod = json!({
+            "metadata": {"uid": "test-pod", "name": "job", "namespace": "demo"},
+            "spec": {"restartPolicy": "Always", "containers": [
+                {"name": "peer", "image": "cached:test"},
+                {"name": "app", "image": "cached:test"},
+            ]},
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+        let waiting_with_peer_running = |status: &Value| {
+            status.pointer("/containerStatuses/0/state/running").is_some()
+                && s(status, "/containerStatuses/1/state/waiting/reason") == "RunContainerError"
+        };
+        let status = wait_for_pod_status(&mut frames, "one Running and one first-start Waiting container", waiting_with_peer_running).await;
+        assert_eq!(status["phase"], "Pending");
+        assert_eq!(status["containerStatuses"][1]["lastState"], json!({}));
+
+        // A later inspect observes the start despite the lost reply.
+        tx.send(PodMsg::Died(id.into())).unwrap();
+        let status = wait_for_pod_status(&mut frames, "both containers to run", |status| {
+            status.pointer("/containerStatuses/1/state/running").is_some()
+        }).await;
+        assert_eq!(status["phase"], "Running");
+
+        let runtime = agent.runtime();
+        runtime.inspect_results.lock().unwrap().extend([
+            (id.into(), [Ok(Some(ContainerInfo { state: Exited, exit_code: Some(7), ..Default::default() }))].into()),
+            (replacement.into(), [created()].into()),
+        ]);
+        runtime.start_results.lock().unwrap().push_back(lost_reply());
+        tx.send(PodMsg::Died(id.into())).unwrap();
+        let status = wait_for_pod_status(&mut frames, "one Running and one restart Waiting container", waiting_with_peer_running).await;
+        assert_eq!(status["phase"], "Running");
+        assert_eq!(status["containerStatuses"][1]["lastState"]["terminated"]["exitCode"], 7);
+
+        let labels = runtime.containers.lock().unwrap()[replacement].labels.clone();
+        runtime.listed.lock().unwrap().push(RuntimeContainer { id: replacement.into(), state: Created, labels });
+        pod["spec"]["containers"][1]["image"] = json!("updated:test");
+        tx.send(PodMsg::Update(pod)).unwrap();
+        tx.send(PodMsg::Died(replacement.into())).unwrap();
+        wait_for_pod_status(&mut frames, "the updated app to run", |status| {
+            s(status, "/containerStatuses/1/image") == "updated:test"
+                && status.pointer("/containerStatuses/1/state/running").is_some()
+        }).await;
+        assert_eq!(agent.container_id("test-pod", "app", true).as_deref(), Ok(id));
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn port_forward_retry_requires_the_original_live_sandbox() {
+        use super::super::podcert_e2e::FakeRuntime;
+        use super::super::protocol::Frame;
+
+        for replacement in [Some("sb-new"), None] {
+            let root = tempfile::tempdir().unwrap();
+            let runtime = FakeRuntime::default();
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            *runtime.connect_gate.lock().unwrap() = Some(gate.clone());
+            let running = || Ok(Some(ContainerInfo { state: RuntimeContainerState::Running, ..Default::default() }));
+            runtime.inspect_results.lock().unwrap().insert("sb-old".into(), [running(), running(), Ok(None)].into());
+            let agent = Agent::new(
+                runtime,
+                super::super::AgentConfig {
+                    node_name: "worker".into(),
+                    root_dir: root.path().to_path_buf(),
+                    node: json!({"metadata": {"name": "worker"}}),
+                    node_ip: "10.0.0.5".into(),
+                    devices: Default::default(),
+                    enable_csi: false,
+                    service_dataplane: Default::default(),
+                },
+            );
+            let mut frames = agent.install_test_link();
+            let link = agent.link().unwrap();
+            let uid = "test-pod";
+            let view = |sandbox: &str| PodView {
+                sandbox: Some(sandbox.into()),
+                ip: Some("127.0.0.1".into()),
+                ..Default::default()
+            };
+            agent.set_view(uid, view("sb-old"));
+            agent.handle(&link, Message::PortForward { stream: 1, pod_uid: uid.into(), port: 8080 }).await;
+            until("the forward enters its first dial", || !agent.runtime().refused_connections.lock().unwrap().is_empty()).await;
+            if let Some(sandbox) = replacement {
+                agent.set_view(uid, view(sandbox));
+            }
+            gate.add_permits(1);
+            let error = tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(frame) = frames.recv().await {
+                    if let Frame::Control(Message::StreamDone { error, .. }) = frame {
+                        return error;
+                    }
+                }
+                panic!("port-forward stopped reporting frames");
+            }).await.unwrap();
+            assert_eq!(error.as_deref(), Some("pod sandbox is no longer active"));
+            assert_eq!(*agent.runtime().refused_connections.lock().unwrap(), ["sb-old"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertain_exit_inspection_keeps_the_attempt_until_confirmed() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let root = tempfile::tempdir().unwrap();
+        let agent = super::Agent::new(
+            super::super::podcert_e2e::FakeRuntime::default(),
+            super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: Default::default(),
+                enable_csi: false,
+                service_dataplane: Default::default(),
+            },
+        );
+        let mut status = agent.install_test_link();
+        let mut pod = json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{"name": "app", "image": "cached:test"}],
+            },
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+        until("the workload starts", || agent.container_id(uid, "app", false).is_ok()).await;
+        let id = agent.container_id(uid, "app", false).unwrap();
+        agent.runtime().listed.lock().unwrap().push(RuntimeContainer {
+            id: id.clone(),
+            state: RuntimeContainerState::Unknown,
+            labels: HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string())]),
+        });
+        tx.send(PodMsg::Died(id.clone())).unwrap();
+        pod["metadata"]["labels"]["worker-update"] = json!("after-exit-event");
+        tx.send(PodMsg::Update(pod)).unwrap();
+        until("the worker processes the update after the exit event", || {
+            agent.views.lock().unwrap().get(uid).is_some_and(|v| v.labels.contains_key("worker-update"))
+        }).await;
+        assert!(agent.stream_container_id(uid, "app", false, true).is_ok());
+
+        agent.runtime().listed.lock().unwrap()[0].state = RuntimeContainerState::Exited;
+        agent.runtime().containers.lock().unwrap().remove(&id);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = status.recv().await {
+                if let super::super::protocol::Frame::Control(Message::PodStatus { status, .. }) = frame
+                    && status["phase"] == "Failed"
+                {
+                    return;
+                }
+            }
+            panic!("the worker stopped reporting status");
+        }).await.unwrap();
+        assert!(agent.stream_container_id(uid, "app", false, true).is_err());
+        assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok(id.as_str()));
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_worker_retains_logs_only_view_across_wakes_and_retries() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let root = tempfile::tempdir().unwrap();
+        let runtime = super::super::podcert_e2e::FakeRuntime::default();
+        let agent = super::Agent::new(
+            runtime,
+            super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: Default::default(),
+                enable_csi: false,
+                service_dataplane: Default::default(),
+            },
+        );
+        let _status = agent.install_test_link();
+        let pod = json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+            "spec": {
+                "restartPolicy": "OnFailure",
+                "containers": [{"name": "app", "image": "cached:test", "imagePullPolicy": "IfNotPresent"}],
+            },
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+
+        // Wait for attempt 0 to start, then simulate a failed exit -> restart -> attempt 1.
+        until("first attempt starts", || {
+            agent.container_id(uid, "app", false).is_ok()
+        })
+        .await;
+        let first_id = agent.container_id(uid, "app", false).unwrap();
+        assert!(agent.views.lock().unwrap().get(uid).unwrap().sandbox.is_some());
+
+        // Mark attempt 0 exited non-zero so OnFailure restarts it, and record it in listed.
+        agent.runtime().listed.lock().unwrap().push(RuntimeContainer {
+            id: first_id.clone(),
+            state: RuntimeContainerState::Exited,
+            labels: HashMap::from([
+                (LABEL_POD_UID.to_string(), uid.to_string()),
+                (LABEL_ROLE.to_string(), "container".to_string()),
+                (LABEL_CONTAINER.to_string(), "app".to_string()),
+                (LABEL_ATTEMPT.to_string(), "0".to_string()),
+            ]),
+        });
+        agent.runtime().containers.lock().unwrap().remove(&first_id);
+        tx.send(PodMsg::Died(first_id.clone())).unwrap();
+
+        until("second attempt starts with previous_id preserved", || {
+            agent.container_id(uid, "app", true).as_deref() == Ok(first_id.as_str())
+                && agent.container_id(uid, "app", false).is_ok_and(|id| id != first_id)
+        })
+        .await;
+        let second_id = agent.container_id(uid, "app", false).unwrap();
+        let sandbox_id = agent.views.lock().unwrap().get(uid).unwrap().sandbox.clone().unwrap();
+        agent.runtime().listed.lock().unwrap().extend([
+            RuntimeContainer {
+                id: sandbox_id.clone(),
+                state: RuntimeContainerState::Running,
+                labels: HashMap::from([
+                    (LABEL_POD_UID.to_string(), uid.to_string()),
+                    (LABEL_ROLE.to_string(), "sandbox".to_string()),
+                ]),
+            },
+            RuntimeContainer {
+                id: second_id.clone(),
+                state: RuntimeContainerState::Running,
+                labels: HashMap::from([
+                    (LABEL_POD_UID.to_string(), uid.to_string()),
+                    (LABEL_ROLE.to_string(), "container".to_string()),
+                    (LABEL_CONTAINER.to_string(), "app".to_string()),
+                    (LABEL_ATTEMPT.to_string(), "1".to_string()),
+                ]),
+            },
+        ]);
+
+        *agent.runtime().stop_errors.lock().unwrap() = 1;
+        let mut deadline_pod = pod.clone();
+        deadline_pod["spec"]["activeDeadlineSeconds"] = json!(0);
+        tx.send(PodMsg::Update(deadline_pod.clone())).unwrap();
+
+        until("the first workload stop is attempted", || {
+            agent.runtime().stop_calls.lock().unwrap().contains(&second_id)
+        }).await;
+        assert!(agent.stream_container_id(uid, "app", false, true).is_err());
+        assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok(second_id.as_str()));
+        assert_eq!(agent.container_id(uid, "app", true).as_deref(), Ok(first_id.as_str()));
+
+        until("terminal sandbox is retired", || {
+            agent.runtime().stopped.lock().unwrap().iter().any(|id| id == &sandbox_id)
+        })
+        .await;
+
+        // Trigger subsequent wakes and updates after sandbox retirement.
+        tx.send(PodMsg::Wake).unwrap();
+        deadline_pod["metadata"]["labels"]["worker-update"] = json!("after-retirement");
+        tx.send(PodMsg::Update(deadline_pod)).unwrap();
+        until("the worker publishes the new label after retirement", || {
+            agent.views.lock().unwrap().get(uid).is_some_and(|v| v.labels.contains_key("worker-update"))
+        }).await;
+
+        let view = agent.views.lock().unwrap().get(uid).cloned().expect("terminal view must remain present");
+        assert!(view.sandbox.is_none(), "port-forward sandbox must remain absent after retirement");
+        assert!(view.ip.is_none(), "port-forward IP must remain absent after retirement");
+        assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok(second_id.as_str()));
+        assert_eq!(agent.container_id(uid, "app", true).as_deref(), Ok(first_id.as_str()));
+
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_deadline_keeps_cdi_ownership_until_shutdown_is_confirmed() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let root = tempfile::tempdir().unwrap();
+        let devices = test_cdi_devices(root.path());
+        let runtime = super::super::podcert_e2e::FakeRuntime::default();
+        let agent = super::Agent::new(
+            runtime,
+            super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: devices.clone(),
+                enable_csi: false,
+                service_dataplane: Default::default(),
+            },
+        );
+        let mut status = agent.install_test_link();
+        let pod = json!({
+            "metadata": {"uid": uid, "name": "gpu-job", "namespace": "demo"},
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{
+                    "name": "app",
+                    "image": "cached:test",
+                    "imagePullPolicy": "IfNotPresent",
+                    "resources": {"limits": {"example.com/gpu": "1"}},
+                }],
+            },
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+
+        until("container starts with CDI device", || {
+            agent.container_id(uid, "app", false).is_ok() && devices.holds(uid)
+        })
+        .await;
+        let ctr_id = agent.container_id(uid, "app", false).unwrap();
+        let sb_id = agent.views.lock().unwrap().get(uid).unwrap().sandbox.clone().unwrap();
+        agent.runtime().listed.lock().unwrap().extend([
+            RuntimeContainer {
+                id: sb_id.clone(),
+                state: RuntimeContainerState::Running,
+                labels: HashMap::from([
+                    (LABEL_POD_UID.to_string(), uid.to_string()),
+                    (LABEL_ROLE.to_string(), "sandbox".to_string()),
+                ]),
+            },
+            RuntimeContainer {
+                id: ctr_id.clone(),
+                state: RuntimeContainerState::Running,
+                labels: HashMap::from([
+                    (LABEL_POD_UID.to_string(), uid.to_string()),
+                    (LABEL_ROLE.to_string(), "container".to_string()),
+                    (LABEL_CONTAINER.to_string(), "app".to_string()),
+                    (LABEL_ATTEMPT.to_string(), "0".to_string()),
+                ]),
+            },
+        ]);
+        // Keep stop failing so shutdown is not yet confirmed when DeadlineExceeded is reported.
+        *agent.runtime().stop_errors.lock().unwrap() = 100;
+
+        let mut deadline_pod = pod.clone();
+        deadline_pod["spec"]["activeDeadlineSeconds"] = json!(0);
+        tx.send(PodMsg::Update(deadline_pod)).unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let msg = tokio::time::timeout_at(deadline, status.recv()).await.unwrap().unwrap();
+            if let super::super::protocol::Frame::Control(Message::PodStatus { status: body, .. }) = msg
+                && body["phase"] == "Failed"
+                && body["reason"] == "DeadlineExceeded"
+            {
+                break;
+            }
+        }
+        // Even though Failed/DeadlineExceeded was reported, shutdown is NOT confirmed yet.
+        assert!(devices.holds(uid), "CDI ownership must not be released before confirmed shutdown");
+        assert!(
+            devices.allocate("other-pod", "example.com/gpu", 1).is_err(),
+            "exclusive CDI device must stay fenced while workload is still running"
+        );
+
+        // Allow stop to succeed and wake the worker; CDI ownership should now be released.
+        *agent.runtime().stop_errors.lock().unwrap() = 0;
+        tx.send(PodMsg::Wake).unwrap();
+        until("CDI ownership is released after confirmed shutdown", || !devices.holds(uid)).await;
+        assert!(agent.runtime().stopped.lock().unwrap().iter().any(|id| id == &ctr_id));
+        assert!(agent.runtime().stopped.lock().unwrap().iter().any(|id| id == &sb_id));
+        assert!(devices.allocate("other-pod", "example.com/gpu", 1).is_ok());
+
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_adoption_keeps_cdi_ownership_until_shutdown_is_confirmed() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let root = tempfile::tempdir().unwrap();
+        let devices = test_cdi_devices(root.path());
+        // Pre-allocate CDI device as if persisted across an agent restart.
+        devices.allocate(uid, "example.com/gpu", 1).unwrap();
+        assert!(devices.holds(uid));
+
+        let runtime = super::super::podcert_e2e::FakeRuntime::default();
+        runtime.listed.lock().unwrap().extend([
+            RuntimeContainer {
+                id: "sb-1".into(),
+                state: RuntimeContainerState::Running,
+                labels: HashMap::from([
+                    (LABEL_POD_UID.to_string(), uid.to_string()),
+                    (LABEL_ROLE.to_string(), "sandbox".to_string()),
+                ]),
+            },
+            RuntimeContainer {
+                id: "app-live".into(),
+                state: RuntimeContainerState::Unknown,
+                labels: HashMap::from([
+                    (LABEL_POD_UID.to_string(), uid.to_string()),
+                    (LABEL_ROLE.to_string(), "container".to_string()),
+                    (LABEL_CONTAINER.to_string(), "app".to_string()),
+                    (LABEL_ATTEMPT.to_string(), "0".to_string()),
+                ]),
+            },
+        ]);
+        *runtime.stop_errors.lock().unwrap() = 100;
+
+        let agent = super::Agent::new(
+            runtime,
+            super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: devices.clone(),
+                enable_csi: false,
+                service_dataplane: Default::default(),
+            },
+        );
+        let _status = agent.install_test_link();
+        let pod = json!({
+            "metadata": {"uid": uid, "name": "gpu-job", "namespace": "demo"},
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{
+                    "name": "app",
+                    "image": "busybox",
+                    "resources": {"limits": {"example.com/gpu": "1"}},
+                }],
+            },
+            "status": {"phase": "Failed"},
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+
+        until("adopted terminal pod attempts to stop workload", || {
+            agent.runtime().stop_calls.lock().unwrap().iter().any(|id| id == "app-live")
+        })
+        .await;
+        assert!(devices.holds(uid), "CDI ownership must remain held while adopted terminal workload is running");
+
+        *agent.runtime().stop_errors.lock().unwrap() = 0;
+        tx.send(PodMsg::Wake).unwrap();
+        until("CDI ownership is released after adopted terminal shutdown", || !devices.holds(uid)).await;
+        assert!(agent.runtime().stopped.lock().unwrap().iter().any(|id| id == "app-live"));
+        assert!(agent.runtime().stopped.lock().unwrap().iter().any(|id| id == "sb-1"));
+
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn orphan_cdi_allocation_is_held_until_runtime_cleanup_is_confirmed() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let root = tempfile::tempdir().unwrap();
+        let devices = test_cdi_devices(root.path());
+        devices.allocate(uid, "example.com/gpu", 1).unwrap();
+        let runtime = super::super::podcert_e2e::FakeRuntime::default();
+        runtime.listed.lock().unwrap().push(RuntimeContainer {
+            id: "orphan".into(),
+            state: RuntimeContainerState::Unknown,
+            labels: HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string())]),
+        });
+        *runtime.fail_list_calls.lock().unwrap() = vec![2];
+        let agent = super::Agent::new(runtime, super::super::AgentConfig {
+            node_name: "worker".into(),
+            root_dir: root.path().to_path_buf(),
+            node: json!({"metadata": {"name": "worker"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: devices.clone(),
+            enable_csi: false,
+            service_dataplane: Default::default(),
+        });
+
+        agent.cleanup_orphans().await;
+        assert!(devices.allocate("new-pod", "example.com/gpu", 1).is_err());
+        agent.cleanup_orphans().await;
+        assert!(devices.allocate("new-pod", "example.com/gpu", 1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn legacy_inline_scratch_mount_keeps_source_read_only() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let legacy = super::super::volumes::empty_dir_volume(uid, "data");
+        let scratch = super::super::volumes::empty_dir_volume(uid, "scratch");
+        let root = tempfile::tempdir().unwrap();
+        let runtime = super::super::podcert_e2e::FakeRuntime::default();
+        runtime.volumes.lock().unwrap().push(legacy.clone());
+        let agent = super::Agent::new(runtime, super::super::AgentConfig {
+            node_name: "worker".into(),
+            root_dir: root.path().to_path_buf(),
+            node: json!({"metadata": {"name": "worker"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: Default::default(),
+            enable_csi: true,
+            service_dataplane: Default::default(),
+        });
+        // container env is built only while the agent is connected.
+        let _status = agent.install_test_link();
+        let pod = json!({
+            "metadata": {"uid": uid, "name": "kept", "namespace": "demo"},
+            "spec": {
+                "restartPolicy": "Always",
+                "containers": [{
+                    "name": "app", "image": "busybox", "imagePullPolicy": "IfNotPresent",
+                    "volumeMounts": [
+                        {"name": "data", "mountPath": "/data"},
+                        {"name": "scratch", "mountPath": "/scratch"},
+                    ],
+                }],
+                "ephemeralContainers": [{
+                    "name": "debug", "image": "busybox", "imagePullPolicy": "IfNotPresent",
+                    "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+                }],
+                "volumes": [
+                    {"name": "data", "csi": {"driver": "inline.test.csi", "readOnly": true}},
+                    {"name": "scratch", "emptyDir": {}},
+                ],
+            },
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+        until("both containers mount the legacy volume", || {
+            let specs = agent.runtime().containers.lock().unwrap();
+            specs.len() >= 2 && specs.values().all(|spec| spec.mounts.iter().any(|mount| mount.target == "/data"))
+        })
+        .await;
+        let specs: Vec<_> = agent.runtime().containers.lock().unwrap().values().cloned().collect();
+        assert!(specs.iter().any(|spec| spec.labels.get(LABEL_CONTAINER).map(String::as_str) == Some("app")));
+        assert!(specs.iter().any(|spec| spec.labels.get(LABEL_CONTAINER).map(String::as_str) == Some("debug")));
+        for spec in &specs {
+            let data = spec.mounts.iter().find(|mount| mount.target == "/data").unwrap();
+            assert!(data.read_only, "{} mounted the read-only source writable", spec.name);
+            match &data.source {
+                MountSource::Volume { name, .. } => assert_eq!(name.as_str(), legacy.as_str()),
+                other => panic!("legacy scratch was not the mount source: {other:?}"),
+            }
+        }
+        let app = specs.iter().find(|spec| spec.labels.get(LABEL_CONTAINER).map(String::as_str) == Some("app")).unwrap();
+        let scratch_mount = app.mounts.iter().find(|mount| mount.target == "/scratch").unwrap();
+        assert!(!scratch_mount.read_only);
+        match &scratch_mount.source {
+            MountSource::Volume { name, .. } => assert_eq!(name.as_str(), scratch.as_str()),
+            other => panic!("emptyDir mount changed: {other:?}"),
+        }
+        let queries = agent.runtime().volume_queries.lock().unwrap().clone();
+        assert!(queries.iter().any(|query| query == &format!("{LABEL_POD_UID}={uid}")));
+        assert!(!agent.runtime().ensured.lock().unwrap().iter().any(|name| name == &legacy));
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
+    }
+
+    fn assert_no_pod_status(rx: &mut mpsc::Receiver<super::super::protocol::Frame>) {
+        while let Ok(frame) = rx.try_recv() {
+            if let super::super::protocol::Frame::Control(Message::PodStatus { .. }) = frame {
+                panic!("terminal adoption rewrote the recorded pod status");
+            }
+        }
+    }
+
+    async fn wait_for_pod_status(
+        frames: &mut mpsc::Receiver<super::super::protocol::Frame>,
+        what: &str,
+        check: impl Fn(&Value) -> bool,
+    ) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = frames.recv().await {
+                if let super::super::protocol::Frame::Control(Message::PodStatus { status, .. }) = frame
+                    && check(&status)
+                {
+                    return status;
+                }
+            }
+            panic!("the worker stopped reporting status");
+        }).await.unwrap_or_else(|error| panic!("timed out waiting for {what}: {error}"))
+    }
+
+    async fn until(what: &str, mut check: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for {what}");
     }
 }

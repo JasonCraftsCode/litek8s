@@ -111,13 +111,27 @@ impl Ipam {
     }
 
     /// Release every address `owner` holds.
-    pub fn release(&self, owner: &str) {
-        for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.parse::<Ipv4Addr>().is_ok() && std::fs::read_to_string(e.path()).is_ok_and(|o| o == owner) {
-                let _ = std::fs::remove_file(e.path());
+    pub fn release(&self, owner: &str) -> Result<()> {
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().parse::<Ipv4Addr>().is_err() {
+                continue;
+            }
+            let entry = entry.path();
+            let held = match std::fs::read_to_string(&entry) {
+                Ok(held) => held,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if held == owner {
+                match std::fs::remove_file(entry) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
+        Ok(())
     }
 
     /// Release addresses whose owner is not in `live`.
@@ -292,7 +306,7 @@ mod tests {
         let a = ipam.allocate("pod-a").unwrap();
         let b = ipam.allocate("pod-b").unwrap();
         assert_eq!((a, b), (Ipv4Addr::new(10, 42, 0, 2), Ipv4Addr::new(10, 42, 0, 3)));
-        ipam.release("pod-a");
+        ipam.release("pod-a").unwrap();
         // Not reused right away.
         assert_eq!(ipam.allocate("pod-c").unwrap(), Ipv4Addr::new(10, 42, 0, 4));
         let reopened = Ipam::open(tmp.path(), ipam.subnet).unwrap();

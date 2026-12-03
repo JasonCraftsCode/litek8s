@@ -1024,15 +1024,13 @@ async fn feed_pods(
                     Message::Peers { peers: peers.0.clone(), relay: peers.1 }
                 }
                 ("", resource @ ("configmaps" | "secrets" | "persistentvolumeclaims"))
-                    if event.event != EventType::Deleted
-                        && (resource != "persistentvolumeclaims"
-                            || (csi && super::csi::expansion::node_resize_requested(&event.object))) =>
+                    if resource == "persistentvolumeclaims" || event.event != EventType::Deleted =>
                 {
                     let ns = &event.key.namespace;
                     let owns_namespace = namespaces.get(ns).is_some_and(|count| *count > 0);
                     // A reconnect can have running workers whose ordinary Pod
                     // upserts are held by Service replay. Use the current
-                    // assignment to deliver resize events to those workers.
+                    // assignment to deliver claim events to those workers.
                     let has_held_consumer = !owns_namespace && links_pending && resource == "persistentvolumeclaims"
                         && api.store().list("", "pods", Some(ns)).0.iter().any(|pod| {
                             util::s(pod, "/spec/nodeName") == node && util::is_active(pod)
@@ -1204,6 +1202,7 @@ fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &st
     match resource {
         "csi-volume-context" if api.integrations().enable_csi => super::csi::server::volume_context(api, node, namespace, name),
         super::csi::expansion::RESOURCE if api.integrations().enable_csi => super::csi::expansion::handle(api, node, namespace, name),
+        "csi-inline-volume-context" if api.integrations().enable_csi => super::csi::server::inline_volume_context(api, node, namespace, name),
         // `name`: a `clusterTrustBundle` projection (JSON).
         "clustertrustbundles" => Some(trust_bundles(api, &serde_json::from_str(name).ok()?)),
         "podcertificaterequests" => {
@@ -1739,6 +1738,13 @@ mod tests {
         assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::PodUpsert { pod })
             if util::uid(&pod) == "already-terminating" && util::is_deleting(&pod)));
         assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::Resync)));
+        assert!(rx.is_empty());
+
+        pvc["metadata"]["annotations"]["example.com/binding-change"] = json!("1");
+        pvc = api.store().update(claim_key.clone(), pvc, None).unwrap();
+        assert!(futures_util::poll!(&mut feed).is_pending());
+        assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::ObjectChanged { resource, namespace, name })
+            if resource == "persistentvolumeclaims" && namespace == "mounted" && name == "data"));
         assert!(rx.is_empty());
 
         pvc["status"]["allocatedResourceStatuses"]["storage"] = json!("NodeResizePending");

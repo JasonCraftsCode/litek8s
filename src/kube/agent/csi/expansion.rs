@@ -317,6 +317,7 @@ pub(in crate::kube::agent) async fn reconcile<R: PodRuntime>(
         let Some(Prepared::Csi {
             path,
             read_only: false,
+            ..
         }) = volumes.get(s(volume, "/name"))
         else {
             continue;
@@ -378,6 +379,30 @@ impl NodeVolumes {
         }
     }
 
+    pub(super) fn expansion_mount(&self, uid: &str, pv: &Value, path: &Path) -> Result<super::Mount> {
+        let driver = csi::driver(pv);
+        let handle = s(pv, "/spec/csi/volumeHandle");
+        let pv_uid = s(pv, "/metadata/uid");
+        let targets = self.persistent_targets(uid, s(pv, "/metadata/name"), Some(pv_uid), driver, handle, false);
+        ensure!(
+            targets.iter().any(|target| target == path),
+            "CSI claim no longer refers to the published volume"
+        );
+        self.load()?
+            .into_iter()
+            .find(|mount| {
+                mount.pod == uid
+                    && Path::new(&mount.target) == path
+                    && !mount.unpublished
+                    && !mount.inline
+                    && mount.block_pv.is_none()
+                    && mount.driver == driver
+                    && mount.id == handle
+                    && mount.pv_uid.as_deref() == Some(pv_uid)
+            })
+            .context("CSI publish record for expansion is unavailable")
+    }
+
     async fn expand<R: PodRuntime>(
         &self,
         agent: &Agent<R>,
@@ -408,37 +433,18 @@ impl NodeVolumes {
         let Some(plan) = serde_json::from_value::<Option<Plan>>(response)? else {
             return Ok(Attempt::Settled);
         };
-        let driver_name = csi::driver(&plan.pv);
-        ensure!(
-            path.parent()
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str())
-                == Some(s(&plan.pv, "/metadata/name")),
-            "CSI claim no longer refers to the published volume"
-        );
+        let mount = self.expansion_mount(request.consumer.uid, &plan.pv, path)?;
         let driver = self
             .drivers
             .read()
             .await
-            .get(driver_name)
+            .get(&mount.driver)
             .cloned()
             .context("CSI driver is not registered on this node")?;
         ensure!(
             driver.expand,
             "CSI driver does not advertise node expansion"
         );
-        let journal = self.load()?;
-        let mount = journal
-            .iter()
-            .find(|m| {
-                m.pod == request.consumer.uid
-                    && Path::new(&m.target) == path
-                    && !m.unpublished
-                    && m.driver == driver_name
-                    && m.id == s(&plan.pv, "/spec/csi/volumeHandle")
-            })
-            .cloned()
-            .context("CSI publish record for expansion is unavailable")?;
         if self.expansion_suppressed(&mount) {
             return Ok(Attempt::Settled);
         }
@@ -849,6 +855,8 @@ mod tests {
             target: "/var/lib/kubelet/pods/pod/volumes/kubernetes.io~csi/disk/mount".into(),
             unpublished: false,
             block_pv: None,
+            pv_uid: Some("pv-uid".into()),
+            inline: false,
         };
         let mut other = super::super::Mount { pod: "other".into(),
             target: "/var/lib/kubelet/pods/other/volumes/kubernetes.io~csi/disk/mount".into(),

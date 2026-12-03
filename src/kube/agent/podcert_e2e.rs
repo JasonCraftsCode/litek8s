@@ -3,7 +3,7 @@
 //! records what it would run and a test signer issuing the requests
 //! through `/status` (docs/specs/09-pod-certificates.md).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,9 +17,13 @@ use super::runtime::*;
 use super::{Agent, AgentConfig};
 use crate::kube::{ApiState, certificates, x509};
 
+type ScriptedInspections = HashMap<String, VecDeque<Result<Option<ContainerInfo>>>>;
+
 /// Containers "run" forever; their specs are kept for the test to look at.
 #[derive(Default)]
 pub(super) struct FakeRuntime {
+    pub(super) cri: bool,
+    pub(super) prepared_volume_roots: Mutex<Vec<(String, String)>>,
     pub(super) containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
     pub(super) stops: Mutex<Vec<(String, Duration)>>,
@@ -39,6 +43,31 @@ pub(super) struct FakeRuntime {
     pub(super) force_exited: std::sync::atomic::AtomicBool,
     /// Test hook for the runtime exit stream. Filled when `exits` is taken.
     pub(super) exit_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+    pub(super) create_calls: Mutex<Vec<String>>,
+    pub(super) create_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    pub(super) split_start: std::sync::atomic::AtomicBool,
+    pub(super) start_calls: Mutex<Vec<String>>,
+    pub(super) start_results: Mutex<VecDeque<Result<()>>>,
+    pub(super) exec_calls: Mutex<Vec<(String, Vec<String>)>>,
+    pub(super) listed: Mutex<Vec<RuntimeContainer>>,
+    pub(super) stopped: Mutex<Vec<String>>,
+    pub(super) cascade_sandbox_remove: std::sync::atomic::AtomicBool,
+    pub(super) stop_calls: Mutex<Vec<String>>,
+    pub(super) removed: Mutex<Vec<String>>,
+    pub(super) volumes: Mutex<Vec<String>>,
+    pub(super) volume_paths: Mutex<HashMap<String, std::path::PathBuf>>,
+    pub(super) ensured: Mutex<Vec<String>>,
+    /// 1-based `list` calls that fail once. Adopt and terminal release share
+    /// this counter, so a test can fail the release without failing adopt.
+    pub(super) fail_list_calls: Mutex<Vec<usize>>,
+    pub(super) list_calls: Mutex<usize>,
+    /// The next this many `stop` calls fail and leave the container running.
+    pub(super) stop_errors: Mutex<usize>,
+    pub(super) remove_errors: Mutex<usize>,
+    pub(super) volume_queries: Mutex<Vec<String>>,
+    pub(super) inspect_results: Mutex<ScriptedInspections>,
+    pub(super) refused_connections: Mutex<Vec<String>>,
+    pub(super) connect_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 impl FakeRuntime {
@@ -48,6 +77,9 @@ impl FakeRuntime {
 }
 
 impl PodRuntime for FakeRuntime {
+    fn scheme(&self) -> &'static str {
+        if self.cri { "containerd" } else { "docker" }
+    }
     async fn machine(&self) -> Result<MachineInfo> {
         Ok(MachineInfo { cpus: 2, memory: 4 << 30, arch: "amd64".into(), os: "linux".into(), ..Default::default() })
     }
@@ -58,14 +90,25 @@ impl PodRuntime for FakeRuntime {
         self.image_pulls.lock().unwrap().push(always);
         Ok(())
     }
-    async fn ensure_volume(&self, _: &str, _: HashMap<String, String>) -> Result<bool> {
-        Ok(true)
+    async fn ensure_volume(&self, name: &str, _: HashMap<String, String>) -> Result<bool> {
+        self.ensured.lock().unwrap().push(name.to_string());
+        let mut volumes = self.volumes.lock().unwrap();
+        let fresh = !volumes.iter().any(|volume| volume == name);
+        if fresh {
+            volumes.push(name.to_string());
+        }
+        Ok(fresh)
     }
-    async fn remove_volume(&self, _: &str) -> Result<()> {
+    fn volume_path(&self, name: &str) -> Option<std::path::PathBuf> {
+        self.volume_paths.lock().unwrap().get(name).cloned()
+    }
+    async fn remove_volume(&self, name: &str) -> Result<()> {
+        self.volumes.lock().unwrap().retain(|volume| volume != name);
         Ok(())
     }
-    async fn list_volumes(&self, _: &str) -> Result<Vec<String>> {
-        Ok(Vec::new())
+    async fn list_volumes(&self, label: &str) -> Result<Vec<String>> {
+        self.volume_queries.lock().unwrap().push(label.to_string());
+        Ok(self.volumes.lock().unwrap().clone())
     }
     async fn run_sandbox(&self, spec: &SandboxSpec) -> Result<SandboxInfo> {
         Ok(SandboxInfo { id: format!("sb-{}", spec.name), ip: Some("10.42.0.2".into()), ip_v6: None })
@@ -73,35 +116,96 @@ impl PodRuntime for FakeRuntime {
     async fn sandbox_ip(&self, _: &str) -> Result<Option<String>> {
         Ok(Some("10.42.0.2".into()))
     }
-    async fn prepare_sandbox_dirs(&self, _: &str, _: Vec<String>, _: Vec<String>) -> Result<()> {
+    async fn prepare_sandbox_dirs(&self, sandbox: &str, roots: Vec<(String, String)>, _: Vec<String>) -> Result<()> {
+        self.prepared_volume_roots.lock().unwrap().extend(
+            roots.into_iter().map(|(_, volume)| (sandbox.to_owned(), volume)),
+        );
         Ok(())
     }
     async fn run_container(&self, _: &str, spec: &ContainerSpec) -> Result<String> {
-        let id = format!("c-{}", spec.name);
+        let split = self.split_start.load(std::sync::atomic::Ordering::Relaxed);
+        let id = {
+            let mut calls = self.create_calls.lock().unwrap();
+            let id = if split { format!("c-{}-{}", spec.name, calls.len()) } else { format!("c-{}", spec.name) };
+            calls.push(id.clone());
+            id
+        };
         self.started.lock().unwrap().push((id.clone(), spec.env.clone()));
         self.containers.lock().unwrap().insert(id.clone(), spec.clone());
+        if split {
+            self.listed.lock().unwrap().push(RuntimeContainer {
+                id: id.clone(),
+                labels: spec.labels.clone(),
+                state: RuntimeContainerState::Created,
+            });
+        }
+        let gate = self.create_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
         Ok(id)
     }
+    async fn start_created(&self, id: &str) -> Result<()> {
+        self.start_calls.lock().unwrap().push(id.to_string());
+        self.start_results.lock().unwrap().pop_front().unwrap_or(Ok(()))?;
+        if self.split_start.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(container) = self.listed.lock().unwrap().iter_mut().find(|container| container.id == id)
+        {
+            container.state = RuntimeContainerState::Running;
+        }
+        Ok(())
+    }
     async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
+        if let Some(result) = self.inspect_results.lock().unwrap().get_mut(id).and_then(VecDeque::pop_front) {
+            return result;
+        }
         if self.inspect_fails.load(std::sync::atomic::Ordering::Relaxed) {
             bail!("container status unavailable");
         }
-        let known = self.containers.lock().unwrap().contains_key(id);
-        if !known {
-            return Ok(None);
-        }
+        let listed = self.listed.lock().unwrap().iter().find(|c| c.id == id).cloned();
+        let mut state = match &listed {
+            Some(container) => container.state,
+            None if self.containers.lock().unwrap().contains_key(id) => RuntimeContainerState::Running,
+            None => return Ok(None),
+        };
         if self.force_exited.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return Ok(Some(ContainerInfo {
-                running: false,
+                state: RuntimeContainerState::Exited,
                 exit_code: Some(1),
                 finished_at: Some("2026-01-01T00:00:01Z".into()),
                 ..Default::default()
             }));
         }
         if self.state_unknown.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(Some(ContainerInfo { running: false, state_unknown: true, ..Default::default() }));
+            state = RuntimeContainerState::Unknown;
         }
-        Ok(Some(ContainerInfo { running: true, started_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() }))
+        let labels = listed.map(|container| container.labels).unwrap_or_default();
+        let unstarted = self.split_start.load(std::sync::atomic::Ordering::Relaxed)
+            && state == RuntimeContainerState::Created
+            && !self.start_calls.lock().unwrap().iter().any(|started| started == id);
+        let configured_mounts = self.containers.lock().unwrap().get(id).into_iter()
+            .flat_map(|spec| &spec.mounts)
+            .filter_map(|mount| match &mount.source {
+                MountSource::Bind(path) => Some((mount.target.clone(), path.clone())),
+                _ => None,
+            })
+            .collect();
+        Ok(Some(ContainerInfo {
+            state,
+            unstarted_service_env_hash: labels.get(LABEL_SERVICE_ENV_HASH).cloned().filter(|_| unstarted),
+            volume_sources_hash: labels.get(LABEL_VOLUME_SOURCES_HASH).cloned(),
+            configured_mounts,
+            started_at: (state == RuntimeContainerState::Running).then(|| "2026-01-01T00:00:00Z".into()),
+            ..Default::default()
+        }))
+    }
+    async fn connect(&self, sandbox: &str, _: u16) -> std::io::Result<Option<tokio::net::TcpStream>> {
+        self.refused_connections.lock().unwrap().push(sandbox.into());
+        let gate = self.connect_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        Err(std::io::ErrorKind::ConnectionRefused.into())
     }
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
         self.stops.lock().unwrap().push((id.to_string(), grace));
@@ -109,29 +213,119 @@ impl PodRuntime for FakeRuntime {
         if self.stop_fails.load(std::sync::atomic::Ordering::Relaxed) {
             bail!("container still has live processes");
         }
+        self.stop_calls.lock().unwrap().push(id.to_string());
+        let fail = {
+            let mut left = self.stop_errors.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                true
+            } else {
+                false
+            }
+        };
+        if fail {
+            bail!("runtime stop unavailable");
+        }
+        self.stopped.lock().unwrap().push(id.to_string());
+        for container in self.listed.lock().unwrap().iter_mut() {
+            if container.id == id && container.state != RuntimeContainerState::Created {
+                container.state = RuntimeContainerState::Exited;
+            }
+        }
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
         self.remove_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         anyhow::ensure!(!self.removal_blocked.load(std::sync::atomic::Ordering::Relaxed), "runtime teardown failed");
         anyhow::ensure!(!self.state_unknown.load(std::sync::atomic::Ordering::Relaxed), "container state is unknown");
-        if !self.removal_is_unconfirmed.load(std::sync::atomic::Ordering::Relaxed) {
-            self.containers.lock().unwrap().remove(id);
+        if self.removal_is_unconfirmed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
         }
+        {
+            let mut left = self.remove_errors.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                bail!("runtime remove unavailable");
+            }
+        }
+        // CRI RemovePodSandbox removes the sandbox and every container that
+        // was retained in it. RemoveContainer removes only that container.
+        let mut gone = vec![id.to_string()];
+        if self.cascade_sandbox_remove.load(std::sync::atomic::Ordering::Relaxed) {
+            let listed = self.listed.lock().unwrap();
+            if let Some(uid) = listed
+                .iter()
+                .find(|container| {
+                    container.id == id
+                        && container.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox")
+                })
+                .and_then(|container| container.labels.get(LABEL_POD_UID).cloned())
+            {
+                gone.extend(
+                    listed
+                        .iter()
+                        .filter(|container| {
+                            container.id != id && container.labels.get(LABEL_POD_UID) == Some(&uid)
+                        })
+                        .map(|container| container.id.clone()),
+                );
+            }
+        }
+        self.removed.lock().unwrap().extend(gone.iter().cloned());
+        {
+            let mut containers = self.containers.lock().unwrap();
+            for id in &gone {
+                containers.remove(id);
+            }
+        }
+        self.listed
+            .lock()
+            .unwrap()
+            .retain(|container| !gone.iter().any(|id| id == &container.id));
         Ok(())
     }
-    async fn list(&self) -> Result<Vec<RuntimeContainer>> {
-        let unknown = self.state_unknown.load(std::sync::atomic::Ordering::Relaxed);
-        Ok(self.containers.lock().unwrap().iter().map(|(id, spec)| {
-            let state_unknown = unknown && spec.labels.get(LABEL_ROLE).is_none_or(|role| role != "sandbox");
-            RuntimeContainer { id: id.clone(), running: !state_unknown, state_unknown, labels: spec.labels.clone() }
-        }).collect())
+    async fn remove_unstarted(&self, id: &str) -> Result<()> {
+        let Some(info) = self.inspect(id).await? else { return Ok(()) };
+        anyhow::ensure!(info.unstarted_service_env_hash.is_some(), "container is no longer confirmed unstarted");
+        self.remove(id).await
     }
-    async fn exec(&self, _: &str, _: Vec<String>, _: bool, _: bool) -> Result<ExecSession> {
-        bail!("no exec in the fake runtime")
+    async fn list(&self) -> Result<Vec<RuntimeContainer>> {
+        let call = {
+            let mut calls = self.list_calls.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        if self.fail_list_calls.lock().unwrap().contains(&call) {
+            bail!("runtime list unavailable");
+        }
+        let mut listed = self.listed.lock().unwrap().clone();
+        let stopped = self.stopped.lock().unwrap();
+        let unknown = self.state_unknown.load(std::sync::atomic::Ordering::Relaxed);
+        for (id, spec) in self.containers.lock().unwrap().iter() {
+            if listed.iter().any(|container| container.id == *id) {
+                continue;
+            }
+            let state = if unknown && spec.labels.get(LABEL_ROLE).is_none_or(|role| role != "sandbox") {
+                RuntimeContainerState::Unknown
+            } else if stopped.contains(id) {
+                RuntimeContainerState::Exited
+            } else {
+                RuntimeContainerState::Running
+            };
+            listed.push(RuntimeContainer { id: id.clone(), labels: spec.labels.clone(), state });
+        }
+        Ok(listed)
+    }
+    async fn exec(&self, id: &str, command: Vec<String>, _: bool, _: bool) -> Result<ExecSession> {
+        self.exec_calls.lock().unwrap().push((id.to_string(), command));
+        Ok(ExecSession {
+            id: "test-exec".into(),
+            output: futures_util::stream::empty().boxed(),
+            input: Box::pin(tokio::io::sink()),
+        })
     }
     async fn exec_exit_code(&self, _: &str) -> Result<Option<i64>> {
-        Ok(None)
+        Ok(Some(0))
     }
     async fn resize_exec(&self, _: &str, _: u16, _: u16) -> Result<()> {
         Ok(())
