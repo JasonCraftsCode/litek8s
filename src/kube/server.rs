@@ -6999,9 +6999,14 @@ impl ApiState {
             // needs to surface as a conflict without replaying the mutation.
             let (source, peer) = self.store.event_pair(&source_key, &key);
             if source.is_some_and(|(current, _)| current == revision)
-                && peer.is_some_and(|(_, current)| events::is_mirror(&current, stored))
+                && let Some((peer_revision, current)) = peer
+                && peer_revision > revision
             {
-                return Ok(());
+                let mut exact = events::convert(other_group, stored.clone());
+                events::mark_mirror(&mut exact, revision);
+                if same_content(&current, &exact) {
+                    return Ok(());
+                }
             }
         }
         result.map(|_| ())
@@ -10278,8 +10283,21 @@ mod tests {
         let mut newer = api.store.get(&alternate).unwrap();
         let revision = resource_version(&newer);
         newer["metadata"]["finalizers"] = json!(["fixture.test/hold", "fixture.test/new"]);
-        api.store.update(alternate, newer, revision).unwrap();
+        api.store.update(alternate.clone(), newer, revision).unwrap();
         assert_eq!(api.mirror_event("", &stored, Some(&peer)), Err(StoreError::Conflict));
+
+        let mut source = api.store.get(&alternate).unwrap();
+        source["deprecatedSource"] = json!({"host":"node1"});
+        source["reportingController"] = json!("fixture.test/controller");
+        let revision = resource_version(&source);
+        let source = api.store.update(alternate.clone(), source, revision).unwrap();
+        let peer = api.observe_event_peer(&alternate, &source).unwrap().unwrap();
+        let mut lossy = events::convert("", source.clone());
+        lossy["source"].as_object_mut().unwrap().remove("host");
+        events::mark_mirror(&mut lossy, resource_version(&source).unwrap());
+        let test_peer = api.store.update(core, lossy, peer.revision).unwrap();
+        assert!(events::is_mirror(&test_peer, &source), "the legacy read still accepts the older shape");
+        assert_eq!(api.mirror_event(&alternate.group, &source, Some(&peer)), Err(StoreError::Conflict));
         Ok(())
     }
 
