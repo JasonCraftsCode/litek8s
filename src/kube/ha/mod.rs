@@ -308,7 +308,7 @@ impl Cluster {
         // interrupted WAL import can replace its seed.
         let mut state_machine = sm::StateMachine::open_with_encryption(&snap_dir, store.clone(), encryption.clone())?;
         let log =
-            log::LogStore::open_with_encryption(&raft_dir.join("log"), encryption.clone(), Some(state_machine.snapshot_index()))?;
+            log::LogStore::recover(&raft_dir.join("log"), encryption.clone(), Some(state_machine.snapshot_index()))?;
         let wal = opts.data_dir.join("objects.wal");
         let mut migrated = false;
         if fresh && opts.cluster_init && wal.exists() {
@@ -320,9 +320,12 @@ impl Cluster {
             std::fs::rename(&wal, opts.data_dir.join("objects.wal.pre-ha"))?;
             migrated = true;
         }
+        let peers = Arc::new(Peers::new(ca_pem, secret)?);
+        let config = Arc::new(raft_config()?);
+        sm::clean_abandoned_staging(&snap_dir).context("clean abandoned Raft snapshot staging files")?;
+        let log = log.start()?;
         let raft_slot = log.raft_slot();
         state_machine.set_snapshot_notifier(log.snapshot_notifier());
-        let peers = Arc::new(Peers::new(ca_pem, secret)?);
         // Raft runs on threads of its own: a burst of API work (a chart's
         // CRDs, admission) on a 2-core server must not delay heartbeats
         // into elections.
@@ -347,7 +350,6 @@ impl Cluster {
             let _guard = Guard(Some(runtime));
             std::future::pending::<()>().await
         });
-        let config = Arc::new(raft_config()?);
         let network = Network { peers: peers.clone() };
         let raft = handle
             .spawn(async move { Raft::new(id, config, network, log, state_machine).await })

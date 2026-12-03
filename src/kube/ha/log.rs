@@ -90,6 +90,55 @@ fn decode_entry(payload: &[u8], encryption: Option<&Encryption>) -> anyhow::Resu
     Ok(entry)
 }
 
+/// A torn append leaves a recognized, incomplete JSON payload followed by
+/// EOF or the segment's zero fill. A complete payload with a bad CRC, an
+/// unrecognizable prefix, or any bytes beyond the frame are ambiguous.
+fn is_torn_frame(tail: &[u8], offset: usize, expected_index: u64) -> bool {
+    let Some((header, payload)) = tail.split_at_checked(HEADER) else {
+        return false;
+    };
+    let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+    if offset != 0 && offset as u64 + HEADER as u64 + len as u64 > SEGMENT_BYTES {
+        return false;
+    }
+    let Some(last_byte) = payload.iter().rposition(|&b| b != 0) else {
+        return false;
+    };
+    let written = &payload[..=last_byte];
+    // JSON has no raw NULs. In particular, a corrupt length cannot hide a
+    // later frame inside this prefix: a following frame's length is smaller
+    // than a segment and contains a NUL byte.
+    if written.len() >= len || written.contains(&0) {
+        return false;
+    }
+    match written.first() {
+        Some(b'{') => {
+            let Some(fields) = written.strip_prefix(b"{\"log_id\":") else {
+                return false;
+            };
+            let mut ids = serde_json::Deserializer::from_slice(fields).into_iter::<LogId<NodeId>>();
+            ids.next().is_some_and(|id| id.is_ok_and(|id| id.index == expected_index))
+                && fields[ids.byte_offset()..].starts_with(b",\"payload\":")
+                && serde_json::from_slice::<Entry<TypeConfig>>(written).is_err_and(|e| e.is_eof())
+        }
+        Some(&encryption::MARKER) => {
+            let Some((id, envelope)) = written
+                .strip_prefix(SEALED_ENTRY_V1)
+                .and_then(|bytes| bytes.iter().position(|&b| b == b'\n').map(|end| (&bytes[..end], &bytes[end + 1..])))
+            else {
+                return false;
+            };
+            let Some(json) = envelope.strip_prefix(encryption::V1) else {
+                return false;
+            };
+            serde_json::from_slice::<LogId<NodeId>>(id).is_ok_and(|id| id.index == expected_index)
+                && json.starts_with(b"{")
+                && serde_json::from_slice::<serde::de::IgnoredAny>(json).is_err_and(|e| e.is_eof())
+        }
+        _ => false,
+    }
+}
+
 /// CRC-32 (IEEE), for torn or corrupt records.
 pub(crate) fn crc32(data: &[u8]) -> u32 {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
@@ -243,37 +292,55 @@ fn segment_path(dir: &Path, first: u64) -> PathBuf {
     dir.join(format!("log-{first:020}.seg"))
 }
 
+pub(super) struct RecoveredLog {
+    inner: Inner,
+    encryption: Option<Arc<Encryption>>,
+    durable_snapshot: Option<u64>,
+}
+
 impl LogStore {
     /// Open (or create) the log in `dir`, dropping a torn tail.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
-        Self::open_with_encryption(dir, None, None)
+        Self::recover(dir, None, None)?.start()
     }
 
-    pub(super) fn open_with_encryption(
+    #[cfg(test)]
+    fn open_with_encryption(
         dir: &Path,
         encryption: Option<Arc<Encryption>>,
         durable_snapshot: Option<u64>,
     ) -> anyhow::Result<Self> {
+        Self::recover(dir, encryption, durable_snapshot)?.start()
+    }
+
+    pub(super) fn recover(
+        dir: &Path,
+        encryption: Option<Arc<Encryption>>,
+        durable_snapshot: Option<u64>,
+    ) -> anyhow::Result<RecoveredLog> {
         std::fs::create_dir_all(dir)?;
         let last_purged: Option<LogId<NodeId>> = read_json(&dir.join("purged.json"))?;
         let vote: Option<Vote<NodeId>> = read_json(&dir.join("vote.json"))?;
         let committed: Option<LogId<NodeId>> = read_json(&dir.join("committed.json"))?;
-        let mut firsts: Vec<u64> = std::fs::read_dir(dir)?
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
+        let mut firsts: Vec<u64> = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            if let Some(first) = name.to_str().and_then(|name| {
                 name.strip_prefix("log-")?.strip_suffix(".seg")?.parse().ok()
-            })
-            .collect();
+            }) {
+                firsts.push(first);
+            }
+        }
         firsts.sort_unstable();
         let mut segments = BTreeMap::new();
         let mut index = BTreeMap::new();
         for (segment_number, &first) in firsts.iter().enumerate() {
             let path = segment_path(dir, first);
-            let file = File::open(&path)?;
+            let file = OpenOptions::new().read(true).write(true).open(&path)?;
             let mut data = Vec::new();
             (&file).read_to_end(&mut data)?;
             let mut pos = 0usize;
+            let mut next_index = first;
             while pos + HEADER <= data.len() {
                 let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
                 let crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
@@ -289,15 +356,17 @@ impl LogStore {
                 // a startup failure, including when the policy or key is wrong.
                 let entry = decode_entry(payload, encryption.as_deref())
                     .with_context(|| format!("read Raft log {} at byte {pos}", path.display()))?;
+                next_index = entry.log_id.index.saturating_add(1);
                 index.insert(entry.log_id.index, Loc { segment: first, offset: pos as u64, len: len as u32, log_id: entry.log_id });
                 pos += HEADER + len;
             }
-            let file = OpenOptions::new().read(true).write(true).open(&path)?;
             if !data[pos..].iter().all(|b| *b == 0) {
                 let recoverable = index.last_key_value().map_or(0, |(i, _)| *i).max(durable_snapshot.unwrap_or(0));
                 ensure!(
-                    segment_number + 1 == firsts.len() && committed.is_none_or(|c| c.index <= recoverable),
-                    "Raft log damage at byte {pos} of {} precedes retained or committed entries",
+                    segment_number + 1 == firsts.len()
+                        && committed.is_none_or(|c| c.index <= recoverable)
+                        && is_torn_frame(&data[pos..], pos, next_index),
+                    "Raft log damage at byte {pos} of {} falls outside automatic torn-tail repair",
                     path.display()
                 );
                 eprintln!(
@@ -313,7 +382,7 @@ impl LogStore {
         if let Some(purged) = last_purged {
             index.retain(|i, _| *i > purged.index);
         }
-        let inner = Arc::new(Mutex::new(Inner {
+        let inner = Inner {
             dir: dir.to_path_buf(),
             segments,
             index,
@@ -323,18 +392,8 @@ impl LogStore {
             vote,
             committed,
             committed_saved: None,
-        }));
-        let (tx, rx) = mpsc::channel::<Job>();
-        let shared = inner.clone();
-        std::thread::Builder::new()
-            .name("raft-log-flush".into())
-            .spawn(move || flusher(rx, shared, durable_snapshot))?;
-        Ok(Self {
-            inner,
-            flusher: tx,
-            raft: Arc::default(),
-            encryption,
-        })
+        };
+        Ok(RecoveredLog { inner, encryption, durable_snapshot })
     }
 
     pub(super) fn snapshot_notifier(&self) -> SnapshotNotifier {
@@ -399,6 +458,24 @@ impl LogStore {
 
     fn send(&self, job: Job) -> Result<(), StorageError<NodeId>> {
         self.flusher.send(job).map_err(|_| log_err(io::Error::other("raft log flusher stopped")))
+    }
+}
+
+impl RecoveredLog {
+    pub(super) fn start(self) -> anyhow::Result<LogStore> {
+        let Self { inner, encryption, durable_snapshot } = self;
+        let inner = Arc::new(Mutex::new(inner));
+        let (tx, rx) = mpsc::channel::<Job>();
+        let shared = inner.clone();
+        std::thread::Builder::new()
+            .name("raft-log-flush".into())
+            .spawn(move || flusher(rx, shared, durable_snapshot))?;
+        Ok(LogStore {
+            inner,
+            flusher: tx,
+            raft: Arc::default(),
+            encryption,
+        })
     }
 }
 
@@ -980,22 +1057,78 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn torn_tail_is_dropped() {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let mut log = LogStore::open(dir.path()).unwrap();
-            append(&mut log, (1..=3).map(|i| entry(1, i)).collect()).await;
+        let mut third = entry(1, 3);
+        third.payload = EntryPayload::Normal(Command {
+            session: 1,
+            seq: 1,
+            acked: 0,
+            mutation: Mutation::new(
+                MutationKind::Create,
+                ObjectKey::new("", "secrets", "default", "fixture"),
+                Some(json!({"data": {"value": "test"}})),
+                None,
+            )
+            .unwrap(),
+        });
+        for policy in [None, Some(test_encryption(&[("local", 1)], false))] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || LogStore::open_with_encryption(dir.path(), policy.clone(), None);
+            {
+                let mut log = open().unwrap();
+                append(&mut log, vec![entry(1, 1), entry(1, 2), third.clone()]).await;
+            }
+            // Simulate a short write of the third frame over the zero fill.
+            let segment = segment_path(dir.path(), 1);
+            let end = log_end(&segment);
+            let file = OpenOptions::new().write(true).open(&segment).unwrap();
+            file.write_all_at(&[0; 3], end - 3).unwrap();
+            let before = std::fs::read(&segment).unwrap();
+            let committed = dir.path().join("committed.json");
+            write_json_atomic(&committed, &third.log_id, true).unwrap();
+            assert!(open().is_err());
+            assert_eq!(std::fs::read(&segment).unwrap(), before);
+            std::fs::remove_file(committed).unwrap();
+            let mut log = open().unwrap();
+            assert_eq!(log.get_log_state().await.unwrap().last_log_id.map(|l| l.index), Some(2));
+            append(&mut log, vec![third.clone()]).await;
+            drop(log);
+            let mut log = open().unwrap();
+            assert_eq!(log.try_get_log_entries(..).await.unwrap().len(), 3);
         }
-        // Tear the third record: garbage where its last bytes were.
-        let seg = segment_path(dir.path(), 1);
-        let end = log_end(&seg);
-        let f = OpenOptions::new().write(true).open(&seg).unwrap();
-        f.write_all_at(&[0xff; 3], end - 3).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn raft_encryption_log_preserves_ambiguous_damage_with_stale_committed_hint() {
+        let dir = tempfile::tempdir().unwrap();
         let mut log = LogStore::open(dir.path()).unwrap();
-        assert_eq!(log.get_log_state().await.unwrap().last_log_id.map(|l| l.index), Some(2));
-        append(&mut log, vec![entry(1, 3)]).await;
+        append(&mut log, (1..=3).map(|i| entry(1, i)).collect()).await;
+        let locations = log.inner.lock().unwrap().index.clone();
         drop(log);
-        let mut log = LogStore::open(dir.path()).unwrap();
-        assert_eq!(log.try_get_log_entries(..).await.unwrap().len(), 3);
+        write_json_atomic(&dir.path().join("committed.json"), &entry(1, 1).log_id, true).unwrap();
+
+        let segment = segment_path(dir.path(), 1);
+        let original = std::fs::read(&segment).unwrap();
+        let second = locations[&2];
+        let third = locations[&3];
+        let file = OpenOptions::new().write(true).open(&segment).unwrap();
+        let crc_fault = |loc: Loc| {
+            let at = (loc.offset + 4) as usize;
+            (at as u64, vec![original[at] ^ 1])
+        };
+        for (offset, replacement) in [
+            crc_fault(second),
+            // A corrupt length can also make the damaged frame appear to
+            // cover the later intact frame.
+            (second.offset, (second.len + HEADER as u32 + third.len + 10).to_le_bytes().to_vec()),
+            crc_fault(third),
+        ] {
+            std::fs::write(&segment, &original).unwrap();
+            file.write_all_at(&replacement, offset).unwrap();
+            let damaged = std::fs::read(&segment).unwrap();
+            let error = LogStore::open(dir.path()).err().unwrap();
+            assert!(error.to_string().contains("torn-tail repair"), "{error:#}");
+            assert_eq!(std::fs::read(&segment).unwrap(), damaged);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

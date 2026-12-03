@@ -8,10 +8,10 @@
 //! died after committing) is applied once.
 //!
 //! Snapshots replace the single-server store's WAL compaction: a file with a
-//! header line (Raft metadata, resourceVersion, sessions) followed by one
-//! WAL record per object, in `snapshots/snap-<index>-<term>.snap`. The state
-//! machine itself is not persisted: on start it loads the newest snapshot
-//! and Raft replays the log after it.
+//! header line (Raft metadata, resourceVersion, sessions, object count)
+//! followed by one WAL record per object, in `snapshots/snap-<index>-<term>.snap`.
+//! The state machine itself is not persisted: on start it loads the newest
+//! snapshot and Raft replays the log after it.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -36,6 +36,11 @@ type NodeId = u64;
 /// restarted server's old session).
 const SESSION_TTL: u64 = 1_000_000;
 
+const WRITE_STAGE: &str = "snap-write-";
+const RECEIVE_STAGE: &str = "snap-receive-";
+const STAGE_SUFFIX: &str = ".tmp";
+const STAGE_RANDOM_LEN: usize = 6;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 enum Outcome {
     Ok { key: ObjectKey, rv: u64 },
@@ -56,6 +61,7 @@ struct Header {
     meta: SnapshotMeta<NodeId, ServerNode>,
     rv: u64,
     sessions: Sessions,
+    // Snapshots written before object counts were added omit this field.
     #[serde(skip_serializing_if = "Option::is_none")]
     objects: Option<usize>,
 }
@@ -151,11 +157,58 @@ pub(super) fn validate_snapshot(
     Ok(())
 }
 
+fn staging_file(dir: &Path, prefix: &str) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(STAGE_SUFFIX)
+        .rand_bytes(STAGE_RANDOM_LEN)
+        .tempfile_in(dir)
+}
+
+fn is_staging_name(name: &str) -> bool {
+    let random_name = |part: &str| part.len() == STAGE_RANDOM_LEN && part.bytes().all(|b| b.is_ascii_alphanumeric());
+    [WRITE_STAGE, RECEIVE_STAGE].iter().any(|prefix| {
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(STAGE_SUFFIX))
+            .is_some_and(random_name)
+    }) || name.strip_prefix(".tmp").is_some_and(random_name)
+        || name
+            .strip_prefix("incoming-")
+            .and_then(|rest| rest.strip_suffix(".snap"))
+            .is_some_and(|id| (1..=16).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        || name
+            .strip_prefix("snap-")
+            .and_then(|rest| rest.strip_suffix(".snap.tmp"))
+            .and_then(|ids| ids.split_once('-'))
+            .is_some_and(|(index, term)| {
+                index.len() == 20
+                    && (10..=20).contains(&term.len())
+                    && index.bytes().chain(term.bytes()).all(|b| b.is_ascii_digit())
+            })
+}
+
+/// Run after validating durable startup state, before snapshot workers can
+/// create another staging file. This directory belongs to one server.
+pub(super) fn clean_abandoned_staging(dir: &Path) -> std::io::Result<()> {
+    let mut removed = false;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(is_staging_name) && entry.file_type()?.is_file() {
+            std::fs::remove_file(entry.path())?;
+            removed = true;
+        }
+    }
+    if removed {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Write a snapshot file atomically and drop older ones.
 fn write_snapshot(dir: &Path, header: &Header, records: impl Iterator<Item = anyhow::Result<Vec<u8>>>) -> anyhow::Result<File> {
     std::fs::create_dir_all(dir)?;
     let name = snapshot_name(&header.meta);
-    let tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let tmp = staging_file(dir, WRITE_STAGE)?;
     {
         let mut out = BufWriter::new(tmp.as_file());
         serde_json::to_writer(&mut out, header)?;
@@ -231,7 +284,7 @@ impl StateMachine {
             meta: SnapshotMeta { last_log_id: None, last_membership: membership, snapshot_id: "seed".into() },
             rv,
             sessions: Sessions::default(),
-            objects: encryption.map(|_| objects.len()),
+            objects: Some(objects.len()),
         };
         write_snapshot(
             dir,
@@ -375,7 +428,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 meta: SnapshotMeta { last_log_id: self.applied, last_membership: self.membership.clone(), snapshot_id: id },
                 rv,
                 sessions: self.sessions.clone(),
-                objects: self.encryption.as_ref().map(|_| objects.len()),
+                objects: Some(objects.len()),
             },
             objects,
             encryption: self.encryption.clone(),
@@ -385,10 +438,16 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
 
     async fn begin_receiving_snapshot(&mut self) -> Result<Box<tokio::fs::File>, StorageError<NodeId>> {
         let dir = self.dir.clone();
-        let file = tokio::task::spawn_blocking(move || tempfile::tempfile_in(dir))
-            .await
-            .map_err(|e| snap_err(ErrorVerb::Write, e))?
-            .map_err(|e| snap_err(ErrorVerb::Write, e))?;
+        // Unlink before receiving any bytes. The recognizable name covers
+        // the brief window between creating the file and unlinking it.
+        let file = tokio::task::spawn_blocking(move || {
+            let (file, path) = staging_file(&dir, RECEIVE_STAGE)?.into_parts();
+            path.close()?;
+            Ok::<_, std::io::Error>(file)
+        })
+        .await
+        .map_err(|e| snap_err(ErrorVerb::Write, e))?
+        .map_err(|e| snap_err(ErrorVerb::Write, e))?;
         Ok(Box::new(tokio::fs::File::from_std(file)))
     }
 
@@ -441,7 +500,7 @@ fn persist_received_snapshot(
     let mut records = Vec::new();
     let mut header = read_snapshot(&mut file, encryption, |key, rv, obj| records.push((key, rv, obj)))?;
     ensure!(header.meta == *meta, "Raft snapshot header does not match transfer metadata");
-    header.objects = encryption.map(|_| records.len());
+    header.objects = Some(records.len());
     // Apply this member's write policy, even when the sender uses a
     // different first key during rotation or is still writing plaintext.
     write_snapshot(
@@ -628,6 +687,98 @@ mod tests {
         c.apply(retry).await.unwrap();
         assert_eq!(a.sessions, c.sessions);
         assert_eq!(fingerprint(&source), fingerprint(&reopened));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn raft_encryption_plaintext_snapshot_rejects_missing_object_before_install() {
+        let leader = tempfile::tempdir().unwrap();
+        let follower = tempfile::tempdir().unwrap();
+        let source = Arc::new(Store::open(None).unwrap());
+        let replica = Arc::new(Store::open(None).unwrap());
+        let policy = test_encryption(&[("local", 1)], true);
+        let mut a = StateMachine::open(leader.path(), source.clone()).unwrap();
+        let mut b = StateMachine::open_with_encryption(follower.path(), replica.clone(), Some(policy.clone())).unwrap();
+        let mut secret = cmd(7, 1, MutationKind::Create, "private", None, Some(1234567));
+        secret.mutation.key.resource = "secrets".into();
+        let all = entries(vec![cmd(7, 0, MutationKind::Create, "public", None, Some(7654321)), secret], 1);
+        a.apply(all.clone()).await.unwrap();
+        b.apply(all[..1].to_vec()).await.unwrap();
+        let old = b.get_snapshot_builder().await.build_snapshot().await.unwrap();
+        let before = fingerprint(&replica);
+        let before_state = b.applied_state().await.unwrap();
+        let before_sessions = b.sessions.clone();
+        let old_path = follower.path().join(snapshot_name(&old.meta));
+        let old_bytes = std::fs::read(&old_path).unwrap();
+
+        let snapshot = a.get_snapshot_builder().await.build_snapshot().await.unwrap();
+        let path = leader.path().join(snapshot_name(&snapshot.meta));
+        let sent = std::fs::read(path).unwrap();
+        let mut header = read_header(&mut BufReader::new(sent.as_slice())).unwrap();
+        assert_eq!(header.objects, Some(2));
+        header.objects = None;
+        let header_end = sent.iter().position(|&byte| byte == b'\n').unwrap();
+        let mut legacy = tempfile::tempfile().unwrap();
+        serde_json::to_writer(&mut legacy, &header).unwrap();
+        legacy.write_all(&sent[header_end..]).unwrap();
+        validate_snapshot(&mut legacy, &snapshot.meta, Some(&policy)).unwrap();
+        assert!(sent.windows(b"1234567".len()).any(|window| window == b"1234567"));
+        let last_line = sent[..sent.len() - 1].iter().rposition(|&byte| byte == b'\n').unwrap() + 1;
+        let mut incoming = tempfile::tempfile().unwrap();
+        incoming.write_all(&sent[..last_line]).unwrap();
+        let invalid = validate_snapshot(&mut incoming, &snapshot.meta, Some(&policy)).unwrap_err();
+        assert!(invalid.to_string().contains("object count"));
+        let invalid = b.install_snapshot(&snapshot.meta, Box::new(tokio::fs::File::from_std(incoming))).await.unwrap_err();
+        assert!(invalid.to_string().contains("object count"));
+        assert_eq!(newest_snapshot(follower.path()).unwrap(), Some(old_path.clone()));
+        assert_eq!(std::fs::read(&old_path).unwrap(), old_bytes);
+        assert_eq!(fingerprint(&replica), before);
+        assert_eq!(b.applied_state().await.unwrap(), before_state);
+        assert_eq!(b.sessions, before_sessions);
+
+        let mut incoming = tempfile::tempfile().unwrap();
+        incoming.write_all(&sent).unwrap();
+        validate_snapshot(&mut incoming, &snapshot.meta, Some(&policy)).unwrap();
+        b.install_snapshot(&snapshot.meta, Box::new(tokio::fs::File::from_std(incoming))).await.unwrap();
+        assert!(!old_path.exists());
+        let installed = std::fs::read(follower.path().join(snapshot_name(&snapshot.meta))).unwrap();
+        assert!(installed.windows(b"\"name\":\"local\"".len()).any(|window| window == b"\"name\":\"local\""));
+        assert!(!installed.windows(b"1234567".len()).any(|window| window == b"1234567"));
+        let reopened = Arc::new(Store::open(None).unwrap());
+        let mut c = StateMachine::open_with_encryption(follower.path(), reopened.clone(), Some(test_encryption(&[("local", 1)], false))).unwrap();
+        assert_eq!(c.applied_state().await.unwrap(), a.applied_state().await.unwrap());
+        assert_eq!(fingerprint(&reopened), fingerprint(&source));
+        assert_eq!(c.sessions, a.sessions);
+    }
+
+    #[test]
+    fn raft_encryption_startup_removes_only_recognized_snapshot_staging_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = [
+            "snap-write-A1b2C3.tmp",
+            "snap-receive-x1Yz90.tmp",
+            ".tmpABC123",
+            "incoming-12abc.snap",
+            "snap-00000000000000000001-0000000001.snap.tmp",
+        ];
+        let other = [
+            "snap-00000000000000000001-0000000001.snap",
+            "incoming-backup.snap",
+            ".tmp-backup",
+            "snap-write-copy.tmp",
+        ];
+        for name in valid.into_iter().chain(other) {
+            std::fs::write(dir.path().join(name), b"fixture").unwrap();
+        }
+        let staging_dir = dir.path().join("snap-write-DIRECT.tmp");
+        std::fs::create_dir(&staging_dir).unwrap();
+        let symlink = dir.path().join("snap-write-SYMLNK.tmp");
+        std::os::unix::fs::symlink(dir.path().join(other[0]), &symlink).unwrap();
+
+        clean_abandoned_staging(dir.path()).unwrap();
+        assert!(valid.iter().all(|name| !dir.path().join(name).exists()));
+        assert!(other.iter().all(|name| dir.path().join(name).is_file()));
+        assert!(staging_dir.is_dir());
+        assert!(symlink.is_symlink());
     }
 
     struct SuiteBuilder;

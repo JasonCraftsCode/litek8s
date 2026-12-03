@@ -20,7 +20,7 @@ use crate::integrations::StorageBackend;
 // The leading byte makes older UTF-8 WAL readers fail before they can skip
 // encrypted records and compact the WAL. Each record can be versioned.
 pub(super) const MARKER: u8 = 0xff;
-const V1: &[u8] = b"\xfflitek8s:wal:aesgcm:v1:";
+pub(super) const V1: &[u8] = b"\xfflitek8s:wal:aesgcm:v1:";
 const NONCE_LEN: usize = 12;
 
 pub(crate) fn validate_backend(

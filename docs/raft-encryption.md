@@ -19,14 +19,27 @@ entries, and commands for unselected objects, use the existing JSON encoding.
 The leader sends mutations over the authenticated TLS Raft connection.
 
 Snapshots carry the Raft header and one WAL-format record per live object.
-Configured writers include an object count to catch a truncated record set.
-The receiver authenticates a complete transfer before submitting it to Raft,
-then writes an atomic snapshot with its own active write keys. It syncs the
-snapshot and directory before publishing state or allowing the covered log
-segments to be removed from disk. Snapshot metadata, object keys, resource
-versions, key names, and sizes are visible. Use normal access controls for
-the entire data directory, including temporary files, and keep policy backups
-separate from data backups.
+Every new snapshot includes an object count, including plaintext snapshots
+and initial snapshots seeded from the standalone WAL. The count catches
+transfers cut short at a record boundary. Older snapshots without a count
+remain readable. Their records are checked individually, and completeness at
+a record boundary depends on the sender delivering the full file.
+
+The receiver validates the transfer before submitting it to Raft and writes
+an atomic snapshot with its local write policy. It syncs the snapshot and
+directory before publishing state or allowing the covered log segments to be
+removed from disk. Snapshot metadata, object keys, resource versions, key
+names, and sizes are visible. Use normal access controls for the entire data
+directory, including temporary files, and keep policy backups separate from
+data backups. On startup, the server checks the retained snapshot and log
+before removing abandoned snapshot staging files in the snapshot directory.
+
+Raft log recovery repairs only a recognizable incomplete frame at the end
+of the final segment, and only when verified entries or a durable snapshot
+cover the recorded commit index. It stops and preserves the segment when
+the frame boundary is ambiguous, when a complete frame fails validation,
+or when later bytes indicate another frame. The commit index file can lag
+and is insufficient by itself to authorize repair.
 
 ## Enable and rotate
 
@@ -118,13 +131,15 @@ later fails when reading a value.
 
 Build release binaries independently at all three revisions with identical
 toolchain, target, profile, linker and PGO state. Provide their absolute paths
-to the native fixture, which starts three loopback-only, no-node processes
-with its own `LITEK8S_HOME` and kubeconfigs. Keep the run directories private.
+to the native fixture. It starts three loopback-only, no-node processes and
+later joins a fresh fourth member. It uses an isolated `LITEK8S_HOME` and
+kubeconfigs. Keep the run directories private.
 They retain fixture secrets and policies for inspection. The fixture uses the
 same object bytes, API operations, rotation restarts, leader kill, lagging
 member outage and restart schedule on every arm. Before retirement, the
 treatment also checks rejected configurations on the stopped replica and
-compares that replica's durable file hashes.
+compares that replica's durable file hashes, including abandoned staging
+files. It verifies staging cleanup at the next successful startup.
 
 ```sh
 python3 bench/raft-encryption-workload.py "$FIXED_BIN" "$RUNS/fixed-1"
@@ -148,8 +163,12 @@ for the remaining Linux footprint and workload measurements.
 
 The native evidence is complete when all members agree on the Secret's value
 and revision, the post-failover write is acknowledged, the stopped voter
-installs a snapshot beyond its last log index, and all three restart after old
-key retirement. Record the absence of the selected marker and presence of the
+installs a snapshot beyond its last log index, and all three original members
+restart after old key retirement. The fresh learner joins after compaction,
+installs a snapshot, catches up to the latest revision, and becomes a voter.
+During treatment its installed snapshot uses its local first key, which
+differs from the sender's. The fixture removes the fourth member before the
+original members retire the old key. Record the absence of the selected marker and presence of the
 unselected marker in the qualifying treatment snapshot and log evidence. On
 the controls the selected marker is visible on disk. Treat the focused Rust
 tests, native trials, pinned stock runs, and broader Spec 12 gates as separate

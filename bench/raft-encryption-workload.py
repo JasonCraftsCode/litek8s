@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import struct
 import subprocess
@@ -22,6 +23,10 @@ PUBLIC = "spec12-raft-public-value"
 SEALED_LOG = b"\xfflitek8s:raft:entry:v1:"
 SEALED_VALUE = b"\xfflitek8s:wal:aesgcm:v1:"
 PATCHES = 20_050  # cross the production snapshot threshold with a voter stopped
+SNAPSHOT_STAGING = re.compile(
+    r"(?:snap-(?:write|receive)-[A-Za-z0-9]{6}\.tmp|\.tmp[A-Za-z0-9]{6}|"
+    r"incoming-[0-9a-f]{1,16}\.snap|snap-[0-9]{20}-[0-9]{10,20}\.snap\.tmp)"
+)
 
 
 def ports(count):
@@ -89,11 +94,12 @@ def log_payloads(path):
     assert cursor == len(data), path
 
 
-def inspect_disk(dirs, encrypted, snapshots):
+def inspect_disk(dirs, encrypted, snapshots, snapshot_key="new"):
     evidence = {}
     for data in dirs:
         logs = sorted((data / "raft/log").glob("log-*.seg"))
-        snaps = sorted((data / "raft/snapshots").glob("snap-*.snap"))
+        snap_dir = data / "raft/snapshots"
+        snaps = sorted(snap_dir.glob("snap-*.snap"))
         assert logs and (snaps or not snapshots), data
         evidence[data.name] = {}
         for path in logs + snaps:
@@ -118,11 +124,25 @@ def inspect_disk(dirs, encrypted, snapshots):
                 "plaintext_secret_markers": private_count, "plaintext_control_markers": public_count,
             }
         by_file = evidence[data.name]
+        for path in sorted(snap_dir.iterdir()):
+            if not SNAPSHOT_STAGING.fullmatch(path.name) or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                staged = path.read_bytes()
+            except FileNotFoundError:
+                continue  # a live snapshot worker finished with this name
+            by_file[path.name] = {
+                "staging": True, "bytes": len(staged),
+                "plaintext_secret_markers": staged.count(PRIVATE.encode()),
+                "plaintext_control_markers": staged.count(PUBLIC.encode()),
+            }
+            if encrypted:
+                assert not by_file[path.name]["plaintext_secret_markers"], path
         if snapshots:
             snap = by_file[snaps[-1].name]
             assert snap["plaintext_control_markers"] == 1, data
             if encrypted:
-                assert snap["key_names"] == ["new"], data
+                assert snap["key_names"] == [snapshot_key], data
             else:
                 assert snap["plaintext_secret_markers"] == 1, data
         else:
@@ -140,8 +160,10 @@ def durable_hashes(path):
 
 
 def run(binary, root, encrypted):
-    member_ports = ports(6)
-    dirs = [root / f"s{i + 1}" for i in range(3)]
+    dirs = [root / f"s{i + 1}" for i in range(4)]
+    member_ports = ports(2 * len(dirs))
+    voters = dirs[:3]
+    learner = len(voters)
     processes = {}
     env = {**os.environ, "LITEK8S_HOME": str(root / "home"), "KUBECONFIG": str(root / "s1.kubeconfig"),
            "LITEK8S_RAFT_HEARTBEAT_MS": "100"}
@@ -156,22 +178,23 @@ def run(binary, root, encrypted):
         for name, keys in configs.items():
             policy(root / (name + ".json"), keys)
 
+    def join_env():
+        return {**env, "LITEK8S_TOKEN": (dirs[0] / "join-token").read_text().strip()}
+
     def start(i, config, *, init=False, join=False):
         command = [str(binary), "apiserver", "--no-node", "--no-cluster-dns", "--in-cluster-port", "0",
                    "--authorization-mode", "AlwaysAllow", "--node-name", dirs[i].name,
-                   "--listen", f"127.0.0.1:{member_ports[i]}", "--raft-port", str(member_ports[i + 3]),
+                   "--listen", f"127.0.0.1:{member_ports[i]}", "--raft-port", str(member_ports[i + len(dirs)]),
                    "--advertise-address", "127.0.0.1", "--data-dir", str(dirs[i]),
                    "--kubeconfig", str(root / (dirs[i].name + ".kubeconfig"))]
         if encrypted and config:
             command += ["--encryption-provider-config", str(root / (config + ".json"))]
-        child_env = env.copy()
         if init:
             command += ["--cluster-init"]
         if join:
             command += ["--server", f"https://127.0.0.1:{member_ports[0]}"]
-            child_env["LITEK8S_TOKEN"] = (dirs[0] / "join-token").read_text().strip()
         with (root / (dirs[i].name + ".log")).open("ab") as output:
-            processes[i] = subprocess.Popen(command, env=child_env, stdout=output, stderr=output)
+            processes[i] = subprocess.Popen(command, env=join_env() if join else env, stdout=output, stderr=output)
 
     def stop(i, crash=False):
         process = processes.pop(i)
@@ -247,7 +270,7 @@ def run(binary, root, encrypted):
         assert len(read_everywhere(initial)) == 1
         for i in range(3):
             assert get(i, CONFIGMAP + "/plain-probe")["data"]["marker"] == PUBLIC
-        results["initial_disk"] = inspect_disk(dirs, encrypted, snapshots=False)
+        results["initial_disk"] = inspect_disk(voters, encrypted, snapshots=False)
 
         (leader,), _ = until("leader before staging keys", lambda: current_leader(set(processes)))
         for i in sorted(range(3), key=lambda i: i == leader):
@@ -296,11 +319,19 @@ def run(binary, root, encrypted):
         until("lagging member persists its new purge point", lambda: purged_index(lagger) > lag_point)
         if encrypted:
             until("lagging member removes its covered segments", lambda: not any(path.exists() for path in lagger_segments))
-        until("all members have snapshots", lambda: all(any((data / "raft/snapshots").glob("snap-*.snap")) for data in dirs))
+        until("all members have snapshots", lambda: all(any((data / "raft/snapshots").glob("snap-*.snap")) for data in voters))
         # Pause the lagger to make rejection tests and disk checks repeatable.
         stop(lagger)
         outcomes = {}
+        abandoned = []
         if encrypted:
+            # A failed startup must leave these for inspection. A successful
+            # startup should remove both the old and current naming schemes.
+            for name in (".tmpOld123", "incoming-fa11.snap", "snap-00000000000000000001-0000000001.snap.tmp",
+                         "snap-write-New123.tmp", "snap-receive-New123.tmp"):
+                path = dirs[lagger] / "raft/snapshots" / name
+                path.write_bytes(b"abandoned snapshot staging fixture\n")
+                abandoned.append(path)
             before = durable_hashes(dirs[lagger])
             for cfg, error in [(None, "requires --encryption-provider-config"), ("unknown", "missing decryption key"), ("wrong", "failed authentication")]:
                 log = root / (dirs[lagger].name + ".log")
@@ -312,7 +343,50 @@ def run(binary, root, encrypted):
                 outcomes[str(cfg)] = status
                 stop(lagger)
         results["rejected_starts"] = outcomes
-        results["final_disk"] = inspect_disk(dirs, encrypted, snapshots=True)
+        results["final_disk"] = inspect_disk(voters, encrypted, snapshots=True)
+        assert all(results["final_disk"][dirs[lagger].name][path.name]["staging"] for path in abandoned)
+        start(lagger, "new")
+        ready(lagger)
+        assert not any(path.exists() for path in abandoned), abandoned
+
+        def compacted_leader():
+            leader = current_leader(set(processes))
+            if leader and purged_index(leader[0]) > lag_point:
+                return purged_index(leader[0])
+            return None
+
+        compacted, _ = until("current leader has compacted before the fresh join", compacted_leader)
+        assert not dirs[learner].exists(), dirs[learner]
+        start(learner, "stage", join=True)  # write with old; the sender writes with new
+        learner_ready = ready(learner)
+        until("new learner is promoted",
+              lambda: (dirs[learner] / "raft/joined").is_file()
+              and any(s["name"] == dirs[learner].name and s["voter"] for s in get(0, SERVERS)["servers"]))
+        assert read_everywhere(latest["data"]["marker"]) == {latest["metadata"]["resourceVersion"]}
+        assert get(learner, CONFIGMAP + "/plain-probe")["data"]["marker"] == PUBLIC
+        learner_log = (root / (dirs[learner].name + ".log")).read_bytes()
+        assert any(f"adding server {dirs[learner].name} (".encode() in (root / (data.name + ".log")).read_bytes()
+                   for data in voters)
+        learner_snap = max((dirs[learner] / "raft/snapshots").glob("snap-*.snap"))
+        with learner_snap.open("rb") as snapshot_file:
+            installed_index = json.loads(snapshot_file.readline())["meta"]["last_log_id"]["index"]
+        assert installed_index >= compacted > lag_point, (installed_index, compacted, lag_point)
+        assert f"installing a snapshot up to log index Some({installed_index})".encode() in learner_log
+        results["learner"] = {
+            "start_to_ready_s": learner_ready, "promoted": True,
+            "snapshot_index": installed_index, "source_purged_index": compacted,
+            "resource_version": latest["metadata"]["resourceVersion"],
+            "disk": inspect_disk([dirs[learner]], encrypted, snapshots=True, snapshot_key="old"),
+        }
+        subprocess.run(
+            [str(binary), "server", "remove", dirs[learner].name, "--server", f"https://127.0.0.1:{member_ports[0]}"],
+            env=join_env(), check=True, timeout=70,
+        )
+        stop(learner)
+        until("three original voters after learner removal",
+              lambda: {s["name"] for s in get(0, SERVERS)["servers"] if s["voter"]} == {data.name for data in voters})
+        stop(lagger)
+
         # The workload rotates whole segments and catches the last voter up by
         # snapshot, so no member should still require the old key.
         start(lagger, "retired")
