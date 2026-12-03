@@ -1174,12 +1174,7 @@ fn current_allocations(object: &Value, key: &ObjectKey) -> Vec<String> {
             .into_iter()
             .collect();
     }
-    let ips = object
-        .pointer("/spec/clusterIP")
-        .and_then(Value::as_str)
-        .filter(|ip| !ip.is_empty() && *ip != "None")
-        .map(str::to_owned);
-    let mut claims: Vec<String> = ips.into_iter().collect();
+    let mut claims: Vec<String> = super::ip::service_ips(object).map(|ip| ip.to_string()).collect();
     if key.resource == "services" {
         let mut ports: Vec<String> = super::store::service_port_uses(object)
             .into_iter()
@@ -1254,7 +1249,8 @@ mod tests {
         store
             .create(ObjectKey::new("", "services", "default", "taken"), json!({
                 "metadata": {"name": "taken", "namespace": "default"},
-                "spec": {"clusterIP": "10.43.0.2", "healthCheckNodePort": 30050, "ports": [{"port": 80, "nodePort": 30080}]}
+                "spec": {"clusterIP": "10.43.0.2", "clusterIPs": ["10.43.0.2", "fd43:43:43::2"],
+                    "healthCheckNodePort": 30050, "ports": [{"port": 80, "nodePort": 30080}]}
             }))
             .unwrap();
         let key = ObjectKey::new("", "services", "default", "other");
@@ -1285,6 +1281,17 @@ mod tests {
             &key,
             &address,
             &current_allocations(&address, &key),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error, StoreError::Conflict);
+        let secondary = json!({"spec": {"clusterIP": "fd43:43:43:0::2",
+            "clusterIPs": ["fd43:43:43:0::2", "10.43.0.9"], "ports": [{"port": 82, "nodePort": 30083}]}});
+        let error = check_allocations(
+            &store,
+            &key,
+            &secondary,
+            &current_allocations(&secondary, &key),
             None,
         )
         .unwrap_err();

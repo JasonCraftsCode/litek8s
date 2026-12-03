@@ -31,3 +31,66 @@ On two disposable Ubuntu guests on the same LAN, run `BENCH_WORK=/path/to/fixtur
 The fixture passed on two Ubuntu 24.04.5 arm64 guests with Linux 6.8.0-147 and crun 1.14.1. NGINX 1.28.0-alpine passed HTTP readiness, DNS, ClusterIP, NodePort, LoadBalancer and HostPort checks. BusyBox 1.36.1 clients verified ingress denial and selective allowance over the BGP-learned route. Stopping kube-router made the worker unready, and restarting it restored both readiness and policy enforcement. Both nodes reclaimed their Pod IP allocations after cleanup.
 
 See the upstream [kube-router user guide](https://www.kube-router.io/docs/user-guide/) and [controller health checks](https://www.kube-router.io/docs/health/).
+
+## External dual-stack profile
+
+A fresh, single-server litek8s cluster can use the same direct CNI chain with
+both IPv4 and IPv6. Use crun, CNI plugins **v1.8.0**, kube-router **v2.10.0**
+for BGP and NetworkPolicy, and stock kube-proxy **v1.33.13** in iptables mode
+for Service forwarding. Configure IPv4 and IPv6 on the node LAN, allow BGP
+between the nodes, and enable forwarding and bridge netfilter for both
+families. Each host-local configuration needs one range for each assigned
+Node Pod CIDR and default routes for both families.
+
+Use the profile flags above on the server and agents, adding
+`--service-dataplane=external` and each node's `--node-ip-v6`. The server
+also takes both `--cluster-cidr-v6` and `--service-cidr-v6`. IPv4 remains
+the primary Node and Pod family.
+
+```bash
+--node-ip=192.168.77.41 --node-ip-v6=fd77:77:77::41 \
+  --cluster-cidr=10.42.0.0/16 --node-cidr-mask-size=24 \
+  --cluster-cidr-v6=fd42:42:42::/56 --node-cidr-mask-size-v6=64 \
+  --service-cidr-v6=fd43:43:43::/112 --service-dataplane=external \
+  --cluster-dns=192.168.77.41:53
+```
+
+Use `--enable-ipv6=true` on kube-router and pass
+`--service-cluster-ip-range=10.43.0.0/16,fd43:43:43::/112`. Keep its Service
+proxy disabled. Use `--cluster-cidr=10.42.0.0/16,fd42:42:42::/56` on
+kube-proxy. Allow both IP families through host firewalls as required by the
+workload. Runtime mode, Pod CIDRs and Service CIDRs are fixed for the life of
+this profile. Provision a fresh cluster and move workloads to switch back
+to bundled networking.
+
+Services default to IPv4 `SingleStack`. Use `PreferDualStack` or
+`RequireDualStack` to request both families and `ipFamilies` to choose the
+Service's primary family. The legacy Endpoints object follows that primary
+family. EndpointSlices partition backends by address type. The built-in
+resolver serves A and AAAA answers for ClusterIP and headless Services over
+the configured DNS socket. The bootstrap API Service and DNS transport use
+IPv4 in this profile.
+
+Run the same workload on separate pairs of fresh Ubuntu 24.04 Linux guests
+on a private LAN with outbound access to the pinned component and image
+registries. The script uses the guests already present in `BENCH_WORK`. It
+expects `duala` and `dualb` with IPv4 addresses `192.168.77.41` and
+`192.168.77.42` by default. Override `NODE_A`, `NODE_B`, `A_IP`, and
+`B_IP` to match the prepared pair. Use an unoccupied IPv6 LAN prefix
+`fd77:77:77::/64`. The script provisions system services and host routes,
+then deletes the workload namespace. Dispose of the guests after collecting
+logs and measurements.
+
+```bash
+BENCH_WORK=/path/to/litek8s-guests bench/spec12-dual-stack-e2e.sh external /path/to/linux/litek8s
+BENCH_WORK=/path/to/upstream-guests bench/spec12-dual-stack-e2e.sh upstream
+```
+
+Both targets check cross-node Pod IPs, IPv4 and IPv6 ClusterIPs and NodePorts,
+A and AAAA records for VIPs and headless endpoints, NetworkPolicy deny and
+allow, kube-proxy's forwarding rules, and the default IPv4 Service path.
+The upstream target provisions kubeadm and kubelet v1.33.13 with the same
+CNI and policy profile. Linux and performance qualification are pending.
+
+- [kube-router v2.10.0 dual-stack configuration](https://github.com/cloudnativelabs/kube-router/blob/v2.10.0/docs/ipv6.md)
+- [Kubernetes v1.33.13 Service allocation](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/registry/core/service/storage/alloc.go)

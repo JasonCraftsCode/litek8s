@@ -6,12 +6,16 @@ use serde_json::{Value, json};
 use super::Requeue;
 use super::util::{self, s};
 use crate::kube::defaults::ROOT_CA_CONFIGMAP;
+use crate::kube::ip::{Family, pod_ips};
 use crate::kube::selector::LabelSelector;
 use crate::kube::server::{ApiError, ApiState};
 
 const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 const MANAGED_BY: &str = "endpoints.kubernetes.io/managed-by";
 const ENDPOINTS_MANAGER: &str = "endpoint-controller";
+const SLICE_MANAGER: &str = "endpointslice-controller.k8s.io";
+const MIRROR_MANAGER: &str = "endpointslicemirroring-controller.k8s.io";
+const SLICE_MANAGER_PATH: &str = "/metadata/labels/endpointslice.kubernetes.io~1managed-by";
 
 /// The address of the first ready node, which LoadBalancer Services get as
 /// their ingress (like k3s's servicelb): its ExternalIP when it has one
@@ -64,6 +68,9 @@ pub(crate) fn reconcile_service(api: &ApiState, ns: &str, name: &str) -> Result<
     }
     let selector = svc.pointer("/spec/selector").and_then(Value::as_object).filter(|m| !m.is_empty());
     let Some(selector) = selector else {
+        if api.get_object("", "endpoints", ns, name).is_some_and(|e| s(&e, "/metadata/labels/endpoints.kubernetes.io~1managed-by") == ENDPOINTS_MANAGER) {
+            api.delete_named("", "endpoints", ns, name)?;
+        }
         mirror_endpoints(api, &svc)?;
         return Ok(None);
     };
@@ -71,7 +78,7 @@ pub(crate) fn reconcile_service(api: &ApiState, ns: &str, name: &str) -> Result<
     let (pods, _) = api.store().list("", "pods", Some(ns));
     let pods: Vec<&Value> = pods
         .iter()
-        .filter(|p| selector.matches(p) && util::is_active(p) && !s(p, "/status/podIP").is_empty())
+        .filter(|p| selector.matches(p) && !util::is_terminal(p) && pod_ips(p).next().is_some())
         .collect();
     sync_endpoints(api, &svc, &pods)?;
     Ok(None)
@@ -130,33 +137,41 @@ fn sync_endpoints(api: &ApiState, svc: &Value, pods: &[&Value]) -> Result<(), Ap
             None => groups.push((ps, vec![pod])),
         }
     }
-    let address = |p: &Value| {
+    let families: Vec<_> = Family::BOTH.into_iter().filter(|family| {
+        svc.pointer("/spec/ipFamilies").and_then(Value::as_array)
+            .map_or(*family == Family::V4, |values| values.iter().any(|v| v == family.name()))
+    }).collect();
+    let primary = if s(svc, "/spec/ipFamilies/0") == "IPv6" { Family::V6 } else { Family::V4 };
+    let address = |p: &Value, ip: std::net::IpAddr| {
         let mut a = json!({
-            "ip": s(p, "/status/podIP"),
+            "ip": ip.to_string(),
             "nodeName": s(p, "/spec/nodeName"),
             "targetRef": {"kind": "Pod", "namespace": ns, "name": util::name(p), "uid": util::uid(p)},
         });
-        // Pods that name this Service as their subdomain get DNS records.
         if s(p, "/spec/subdomain") == name && !s(p, "/spec/hostname").is_empty() {
             a["hostname"] = json!(s(p, "/spec/hostname"));
         }
         a
     };
-    let subsets: Vec<Value> = groups
-        .iter()
-        .map(|(ps, members)| {
-            let ready: Vec<Value> = members.iter().filter(|p| util::is_ready(p)).map(|p| address(p)).collect();
-            let not_ready: Vec<Value> = members.iter().filter(|p| !util::is_ready(p)).map(|p| address(p)).collect();
-            let mut subset = json!({"ports": ps});
-            if !ready.is_empty() {
-                subset["addresses"] = json!(ready);
+    let publish_not_ready = svc["spec"]["publishNotReadyAddresses"] == true;
+    // The legacy Endpoints API publishes the primary family.
+    let subsets: Vec<Value> = groups.iter().filter_map(|(ps, members)| {
+        let mut addresses = Vec::new();
+        let mut not_ready = Vec::new();
+        for p in members.iter().filter(|p| publish_not_ready || !util::is_deleting(p)) {
+            if let Some(ip) = pod_ips(p).find(|ip| Family::of(*ip) == primary) {
+                let bucket = if publish_not_ready || util::is_ready(p) { &mut addresses } else { &mut not_ready };
+                bucket.push(address(p, ip));
             }
-            if !not_ready.is_empty() {
-                subset["notReadyAddresses"] = json!(not_ready);
-            }
-            subset
-        })
-        .collect();
+        }
+        if addresses.is_empty() && not_ready.is_empty() {
+            return None;
+        }
+        let mut subset = json!({"ports": ps});
+        if !addresses.is_empty() { subset["addresses"] = json!(addresses); }
+        if !not_ready.is_empty() { subset["notReadyAddresses"] = json!(not_ready); }
+        Some(subset)
+    }).collect();
     let subsets = json!(subsets);
     let mut labels = svc.pointer("/metadata/labels").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
     labels[MANAGED_BY] = json!(ENDPOINTS_MANAGER);
@@ -179,57 +194,57 @@ fn sync_endpoints(api: &ApiState, svc: &Value, pods: &[&Value]) -> Result<(), Ap
         }
     }
 
-    // The EndpointSlice view of the same data: one slice per port group
-    // (one empty slice when there are no endpoints).
-    if groups.is_empty() {
-        groups.push((Vec::new(), Vec::new()));
-    }
-    let (slices, _) = api.store().list("discovery.k8s.io", "endpointslices", Some(&ns));
-    let mut mine: Vec<Value> = slices
-        .into_iter()
-        .filter(|sl| {
-            util::labels_of(sl).get(SERVICE_NAME_LABEL).and_then(Value::as_str) == Some(name.as_str())
-                && util::controlled_by(sl, &util::uid(svc))
-        })
-        .collect();
-    for (ps, members) in &groups {
-        // EndpointSlice ports always carry a name (kubectl relies on it).
-        let ps: Vec<Value> = ps
-            .iter()
-            .map(|p| {
-                let mut p = p.clone();
-                if p.get("name").is_none() {
-                    p["name"] = json!("");
-                }
+    let mut wanted = Vec::new();
+    for family in families {
+        let start = wanted.len();
+        for (ps, members) in &groups {
+            let endpoints: Vec<_> = members.iter().filter_map(|p| {
+                let ip = pod_ips(p).find(|ip| Family::of(*ip) == family)?;
+                let mut e = address(p, ip);
+                e.as_object_mut().unwrap().remove("ip");
+                e["addresses"] = json!([ip.to_string()]);
+                let serving = util::condition_true(p, "Ready");
+                let terminating = util::is_deleting(p);
+                let ready = publish_not_ready || (serving && !terminating);
+                e["conditions"] = json!({"ready": ready, "serving": serving, "terminating": terminating});
+                Some(e)
+            }).collect();
+            if endpoints.is_empty() { continue; }
+            let ports: Vec<Value> = ps.iter().cloned().map(|mut p| {
+                if p.get("name").is_none() { p["name"] = json!(""); }
                 p
-            })
-            .collect();
-        let ps = &ps;
-        let endpoints: Vec<Value> = members
-            .iter()
-            .map(|p| {
-                let ready = util::is_ready(p);
-                let mut e = json!({
-                    "addresses": [s(p, "/status/podIP")],
-                    "conditions": {"ready": ready, "serving": ready, "terminating": false},
-                    "nodeName": s(p, "/spec/nodeName"),
-                    "targetRef": {"kind": "Pod", "namespace": ns, "name": util::name(p), "uid": util::uid(p)},
-                });
-                if s(p, "/spec/subdomain") == name && !s(p, "/spec/hostname").is_empty() {
-                    e["hostname"] = json!(s(p, "/spec/hostname"));
-                }
-                e
-            })
-            .collect();
-        // Reuse the slice with the same ports, else any spare one.
-        let pos = mine.iter().position(|sl| sl.get("ports") == Some(&json!(ps))).or(if mine.is_empty() { None } else { Some(0) });
-        match pos.map(|i| mine.remove(i)) {
-            Some(slice) => {
-                if slice.get("endpoints") != Some(&json!(endpoints)) || slice.get("ports") != Some(&json!(ps)) {
-                    let mut updated = slice.clone();
-                    updated["endpoints"] = json!(endpoints);
-                    updated["ports"] = json!(ps);
-                    api.update_object("discovery.k8s.io", "endpointslices", updated)?;
+            }).collect();
+            wanted.push((family, json!(endpoints), json!(ports)));
+        }
+        if wanted.len() == start {
+            wanted.push((family, json!([]), json!([])));
+        }
+    }
+    sync_slices(api, svc, SLICE_MANAGER, wanted)
+}
+
+/// Reuse a slice only for the same address family. addressType is immutable.
+fn sync_slices(
+    api: &ApiState, svc: &Value, manager: &str, wanted: Vec<(Family, Value, Value)>,
+) -> Result<(), ApiError> {
+    let (ns, name) = util::ns_name(svc);
+    let uid = util::uid(svc);
+    let (slices, _) = api.store().list("discovery.k8s.io", "endpointslices", Some(&ns));
+    let mut mine: Vec<Value> = slices.into_iter().filter(|sl| {
+        s(sl, "/metadata/labels/kubernetes.io~1service-name") == name
+            && matches!(s(sl, SLICE_MANAGER_PATH), SLICE_MANAGER | MIRROR_MANAGER)
+            && util::controlled_by(sl, &uid)
+    }).collect();
+    for (family, endpoints, ports) in wanted {
+        let candidates = || mine.iter().enumerate().filter(|(_, sl)| sl["addressType"] == family.name() && s(sl, SLICE_MANAGER_PATH) == manager);
+        let pos = candidates().find(|(_, sl)| sl["ports"] == ports).or_else(|| candidates().next()).map(|(i, _)| i);
+        match pos {
+            Some(i) => {
+                let mut slice = mine.remove(i);
+                if slice["endpoints"] != endpoints || slice["ports"] != ports {
+                    slice["endpoints"] = endpoints;
+                    slice["ports"] = ports;
+                    api.update_object("discovery.k8s.io", "endpointslices", slice)?;
                 }
             }
             None => {
@@ -238,12 +253,12 @@ fn sync_endpoints(api: &ApiState, svc: &Value, pods: &[&Value]) -> Result<(), Ap
                     "kind": "EndpointSlice",
                     "metadata": {
                         "generateName": format!("{name}-"),
-                        "labels": {SERVICE_NAME_LABEL: name, "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io"},
+                        "labels": {SERVICE_NAME_LABEL: name, "endpointslice.kubernetes.io/managed-by": manager},
                         "ownerReferences": [util::owner_ref(svc)],
                     },
-                    "addressType": "IPv4",
+                    "addressType": family.name(),
                     "endpoints": endpoints,
-                    "ports": ps,
+                    "ports": ports,
                 });
                 api.create_object("discovery.k8s.io", "endpointslices", Some(&ns), slice)?;
             }
@@ -344,69 +359,33 @@ pub(crate) fn reconcile_quota(api: &ApiState, ns: &str, name: &str) -> Result<Re
 /// EndpointSlice mirroring: a selector-less Service's hand-written
 /// Endpoints get matching EndpointSlices.
 fn mirror_endpoints(api: &ApiState, svc: &Value) -> Result<(), ApiError> {
-    const MANAGER: &str = "endpointslicemirroring-controller.k8s.io";
     let (ns, name) = util::ns_name(svc);
     let ep = api.get_object("", "endpoints", &ns, &name);
     let skip = ep.as_ref().is_some_and(|e| util::labels_of(e).get("endpointslice.kubernetes.io/skip-mirror").and_then(Value::as_str) == Some("true"));
-    let mut wanted: Vec<(Value, Value)> = Vec::new();
+    let mut wanted = Vec::new();
     if !skip {
         for subset in ep.as_ref().and_then(|e| e.get("subsets")).and_then(Value::as_array).into_iter().flatten() {
-            let mut endpoints = Vec::new();
+            let mut v4 = Vec::new();
+            let mut v6 = Vec::new();
             for (field, ready) in [("addresses", true), ("notReadyAddresses", false)] {
                 for a in subset.get(field).and_then(Value::as_array).into_iter().flatten() {
-                    let mut e = json!({"addresses": [s(a, "/ip")], "conditions": {"ready": ready}});
+                    let Ok(ip) = s(a, "/ip").parse::<std::net::IpAddr>() else { continue; };
+                    let mut e = json!({"addresses": [ip.to_string()], "conditions": {"ready": ready}});
                     for k in ["hostname", "nodeName", "targetRef"] {
-                        if let Some(v) = a.get(k) {
-                            e[k] = v.clone();
-                        }
+                        if let Some(v) = a.get(k) { e[k] = v.clone(); }
                     }
-                    endpoints.push(e);
+                    if ip.is_ipv4() { v4.push(e); } else { v6.push(e); }
                 }
             }
             let ports = subset.get("ports").cloned().unwrap_or_else(|| json!([]));
-            wanted.push((json!(endpoints), ports));
-        }
-    }
-    let (slices, _) = api.store().list("discovery.k8s.io", "endpointslices", Some(&ns));
-    let mut mine: Vec<Value> = slices
-        .into_iter()
-        .filter(|sl| {
-            let labels = util::labels_of(sl);
-            labels.get(SERVICE_NAME_LABEL).and_then(Value::as_str) == Some(name.as_str())
-                && labels.get("endpointslice.kubernetes.io/managed-by").and_then(Value::as_str) == Some(MANAGER)
-        })
-        .collect();
-    for (endpoints, ports) in wanted {
-        match (!mine.is_empty()).then(|| mine.remove(0)) {
-            Some(slice) => {
-                if slice.get("endpoints") != Some(&endpoints) || slice.get("ports") != Some(&ports) {
-                    let mut updated = slice.clone();
-                    updated["endpoints"] = endpoints;
-                    updated["ports"] = ports;
-                    api.update_object("discovery.k8s.io", "endpointslices", updated)?;
+            for (family, endpoints) in [(Family::V4, v4), (Family::V6, v6)] {
+                if !endpoints.is_empty() {
+                    wanted.push((family, json!(endpoints), ports.clone()));
                 }
             }
-            None => {
-                let slice = json!({
-                    "apiVersion": "discovery.k8s.io/v1",
-                    "kind": "EndpointSlice",
-                    "metadata": {
-                        "generateName": format!("{name}-"),
-                        "labels": {SERVICE_NAME_LABEL: name, "endpointslice.kubernetes.io/managed-by": MANAGER},
-                        "ownerReferences": [util::owner_ref(svc)],
-                    },
-                    "addressType": "IPv4",
-                    "endpoints": endpoints,
-                    "ports": ports,
-                });
-                api.create_object("discovery.k8s.io", "endpointslices", Some(&ns), slice)?;
-            }
         }
     }
-    for stale in mine {
-        let _ = api.delete_named("discovery.k8s.io", "endpointslices", &ns, &util::name(&stale));
-    }
-    Ok(())
+    sync_slices(api, svc, MIRROR_MANAGER, wanted)
 }
 
 /// PodDisruptionBudget status: how many matching pods are healthy and how
@@ -558,6 +537,74 @@ mod tests {
         reconcile_service(&api, "default", "web").unwrap();
         assert_eq!(s(&slices(&api, "web")[0], "/metadata/resourceVersion"), rv);
         assert_eq!(s(&endpoints(&api, "web").unwrap(), "/metadata/resourceVersion"), ep_rv);
+    }
+
+    #[test]
+    fn dual_stack_reconciliation_keeps_families_separate_on_downgrade() {
+        let mut api = api();
+        api.network.service_cidr_v6 = Some("fd43:43:43::/112".into());
+        service(&api, "web", json!({
+            "selector": {"app": "web"}, "ports": [{"port": 80}],
+            "ipFamilies": ["IPv6", "IPv4"], "ipFamilyPolicy": "RequireDualStack",
+        }));
+        let pod = web_pod(&api, "a", "10.42.0.2", true);
+        let mut status = pod["status"].clone();
+        status["podIPs"] = json!([{"ip": "10.42.0.2"}, {"ip": "fd42::2"}]);
+        util::write_status(&api, "", "pods", &pod, status).unwrap();
+        reconcile_service(&api, "default", "web").unwrap();
+        let all = slices(&api, "web");
+        assert_eq!(all.len(), 2);
+        for (family, ip) in [("IPv4", "10.42.0.2"), ("IPv6", "fd42::2")] {
+            let slice = all.iter().find(|s| s["addressType"] == family).unwrap();
+            assert_eq!(slice_ips(slice), [ip]);
+        }
+        let v6 = all.into_iter().find(|s| s["addressType"] == "IPv6").unwrap();
+        assert_eq!(ips(&endpoints(&api, "web").unwrap()["subsets"][0]["addresses"]), ["fd42::2"]);
+        let mut svc = api.get_object("", "services", "default", "web").unwrap();
+        svc["spec"]["ipFamilyPolicy"] = json!("SingleStack");
+        api.update_object("", "services", svc).unwrap();
+        reconcile_service(&api, "default", "web").unwrap();
+        assert_eq!(slices(&api, "web"), [v6]);
+    }
+
+    #[test]
+    fn dual_stack_slices_keep_serving_and_terminating_conditions_independent() {
+        let mut api = api();
+        api.network.service_cidr_v6 = Some("fd43:43:43::/112".into());
+        let mut svc = service(&api, "web", json!({
+            "selector": {"app": "web"}, "ports": [{"port": 80}], "ipFamilyPolicy": "RequireDualStack",
+        }));
+        for (name, ip, ready) in [("draining", 2, true), ("unready", 3, false)] {
+            let key = ObjectKey::new("", "pods", "default", name);
+            let mut pod = web_pod(&api, name, &format!("10.42.0.{ip}"), ready);
+            pod["status"]["podIPs"] = json!([{"ip": format!("10.42.0.{ip}")}, {"ip": format!("fd42::{ip}")}]);
+            if ready {
+                pod["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+            }
+            api.store().update(key, pod, None).unwrap();
+        }
+        for publish in [false, true] {
+            svc["spec"]["publishNotReadyAddresses"] = json!(publish);
+            svc = api.update_object("", "services", svc).unwrap();
+            reconcile_service(&api, "default", "web").unwrap();
+            let all = slices(&api, "web");
+            assert_eq!(all.len(), 2);
+            for (family, ips) in [("IPv4", ["10.42.0.2", "10.42.0.3"]), ("IPv6", ["fd42::2", "fd42::3"])] {
+                let slice = all.iter().find(|s| s["addressType"] == family).unwrap();
+                assert_eq!(slice_ips(slice), ips);
+                assert_eq!(slice["endpoints"][0]["conditions"], json!({"ready": publish, "serving": true, "terminating": true}));
+                assert_eq!(slice["endpoints"][1]["conditions"], json!({"ready": publish, "serving": false, "terminating": false}));
+            }
+            let ep = endpoints(&api, "web").unwrap();
+            let subset = &ep["subsets"][0];
+            if publish {
+                assert_eq!(ips(&subset["addresses"]), ["10.42.0.2", "10.42.0.3"]);
+                assert!(subset.get("notReadyAddresses").is_none());
+            } else {
+                assert!(subset.get("addresses").is_none());
+                assert_eq!(ips(&subset["notReadyAddresses"]), ["10.42.0.3"]);
+            }
+        }
     }
 
     #[test]

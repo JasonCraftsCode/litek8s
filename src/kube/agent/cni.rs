@@ -2,7 +2,7 @@
 //! and the attempted chain prefix before invoking each plugin so DEL can
 //! recover after a partial ADD or a killed agent.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::crun::net::Subnet;
+use crate::kube::ip::Cidr;
 use super::runtime::{LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, SandboxSpec};
 
 const IFNAME: &str = "eth0";
@@ -35,6 +36,7 @@ pub(super) struct Network {
     config: Config,
     bin_dir: PathBuf,
     subnet: Subnet,
+    subnet_v6: Option<Cidr>,
     host_ip: String,
 }
 
@@ -56,6 +58,7 @@ impl Network {
         config: &Path,
         bin_dir: &Path,
         subnet: Subnet,
+        subnet_v6: Option<Cidr>,
         host_ip: String,
     ) -> Result<Self> {
         let config = admin_path(config)?;
@@ -80,6 +83,7 @@ impl Network {
             config,
             bin_dir,
             subnet,
+            subnet_v6,
             host_ip,
         };
         network.health()?;
@@ -118,6 +122,10 @@ impl Network {
             "kube-router requires the kube-bridge bridge, host-local IPAM and portmap CNI chain"
         );
         Ok(())
+    }
+
+    pub fn dual_stack(&self) -> bool {
+        self.subnet_v6.is_some()
     }
 
     pub fn host_ip(&self) -> &str {
@@ -159,7 +167,7 @@ impl Network {
         &self,
         attachment: &mut Attachment,
         mut persist: impl FnMut(&Attachment) -> Result<()> + Send,
-    ) -> Result<Ipv4Addr> {
+    ) -> Result<(Ipv4Addr, Option<Ipv6Addr>)> {
         let mut assigned_ports = false;
         for index in 0..attachment.config.plugins.len() {
             let plugin = &attachment.config.plugins[index];
@@ -183,17 +191,18 @@ impl Network {
             assigned_ports || attachment.port_mappings.is_empty(),
             "CNI configuration has no plugin with the portMappings capability"
         );
-        let address = assigned_ip(
+        let addresses = assigned_ips(
             attachment
                 .result
                 .as_ref()
                 .context("CNI chain returned no result")?,
             &attachment.netns,
             self.subnet,
+            self.subnet_v6,
         )?;
         attachment.complete = true;
         persist(attachment)?;
-        Ok(address)
+        Ok(addresses)
     }
 }
 
@@ -262,8 +271,9 @@ impl Attachment {
     }
 }
 
-fn assigned_ip(result: &Value, namespace: &Path, subnet: Subnet) -> Result<Ipv4Addr> {
-    let mut ip = None;
+fn assigned_ips(result: &Value, namespace: &Path, subnet: Subnet, subnet_v6: Option<Cidr>) -> Result<(Ipv4Addr, Option<Ipv6Addr>)> {
+    let mut v4 = None;
+    let mut v6 = None;
     let interfaces = result["interfaces"]
         .as_array()
         .context("CNI result has no network interfaces")?;
@@ -287,20 +297,20 @@ fn assigned_ip(result: &Value, namespace: &Path, subnet: Subnet) -> Result<Ipv4A
             .and_then(|text| text.split_once('/'))
             .context("invalid CNI address")?
             .0;
-        let address: Ipv4Addr = address
-            .parse()
-            .context("CNI supports only IPv4 Pod addresses")?;
-        ensure!(
-            subnet.contains(address),
-            "CNI assigned Pod IP {address} outside the node Pod CIDR {}",
-            subnet.cidr()
-        );
-        ensure!(
-            ip.replace(address).is_none(),
-            "CNI assigned more than one Pod IP"
-        );
+        match address.parse::<IpAddr>().context("invalid CNI Pod IP")? {
+            IpAddr::V4(address) => {
+                ensure!(subnet.contains(address), "CNI assigned Pod IP {address} outside the node Pod CIDR {}", subnet.cidr());
+                ensure!(v4.replace(address).is_none(), "CNI assigned more than one IPv4 Pod IP");
+            }
+            IpAddr::V6(address) => {
+                let subnet = subnet_v6.context("CNI returned an IPv6 address on a single-stack node")?;
+                ensure!(subnet.contains(address.into()), "CNI assigned Pod IP {address} outside the node Pod CIDR {subnet}");
+                ensure!(v6.replace(address).is_none(), "CNI assigned more than one IPv6 Pod IP");
+            }
+        }
     }
-    ip.context("CNI result lacks an IP for the Pod interface")
+    ensure!(v6.is_some() == subnet_v6.is_some(), "CNI result lacks an IPv6 Pod IP");
+    Ok((v4.context("CNI result lacks an IPv4 address for the Pod interface")?, v6))
 }
 
 fn valid_name(name: &str) -> bool {
@@ -451,11 +461,32 @@ mod tests {
             "ips": [{"address":"10.42.3.1/24","interface":0},{"address":"10.42.3.4/24","interface":1}]
         });
         assert_eq!(
-            assigned_ip(&result, path, subnet).unwrap(),
-            Ipv4Addr::new(10, 42, 3, 4)
+            assigned_ips(&result, path, subnet, None).unwrap(),
+            (Ipv4Addr::new(10, 42, 3, 4), None)
         );
         result["ips"][1]["address"] = json!("10.42.4.4/24");
-        assert!(assigned_ip(&result, path, subnet).is_err());
-        assert!(assigned_ip(&result, Path::new("/run/netns/other"), subnet).is_err());
+        assert!(assigned_ips(&result, path, subnet, None).is_err());
+        assert!(assigned_ips(&result, Path::new("/run/netns/other"), subnet, None).is_err());
+    }
+
+    #[test]
+    fn dual_stack_cni_checks_each_family_and_the_pod_interface() {
+        let path = Path::new("/run/netns/pod");
+        let v4 = Subnet::parse("10.42.3.0/24").unwrap();
+        let v6 = Some("fd42:42:42:3::/64".parse().unwrap());
+        let mut result = json!({
+            "interfaces": [{"name":"cni0"},{"name":"eth0","sandbox":path}],
+            "ips": [
+                {"address":"fd42:42:42:3::1/64","interface":0},
+                {"address":"fd42:42:42:3::2/64","interface":1},
+                {"address":"10.42.3.2/24","interface":1}
+            ]
+        });
+        assert_eq!(assigned_ips(&result, path, v4, v6).unwrap(), ("10.42.3.2".parse().unwrap(), Some("fd42:42:42:3::2".parse().unwrap())));
+        assert!(assigned_ips(&result, path, v4, None).is_err());
+        result["ips"][1]["address"] = json!("fd42:42:42:2::2/64");
+        assert!(assigned_ips(&result, path, v4, v6).is_err());
+        result["ips"][1]["interface"] = json!(0);
+        assert!(assigned_ips(&result, path, v4, v6).is_err());
     }
 }

@@ -22,6 +22,8 @@ pub mod fields;
 pub(crate) mod grpc;
 pub mod ha;
 pub mod join;
+mod ip;
+mod service_ips;
 pub mod managed;
 pub mod metrics;
 pub mod netpol;
