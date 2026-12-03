@@ -359,6 +359,7 @@ impl Link {
 pub(crate) struct PodView {
     pub namespace: String,
     pub name: String,
+    pub terminal: bool,
     pub ip: Option<String>,
     /// The pod sandbox's runtime id; it owns the pod's network namespace.
     pub sandbox: Option<String>,
@@ -690,6 +691,19 @@ impl<R: PodRuntime> Agent<R> {
         self.link.subscribe()
     }
 
+    /// A connection that records outbound frames. Terminal-adoption tests use
+    /// it to see that a finished Pod's status is not reported again.
+    #[cfg(test)]
+    pub(crate) fn install_test_link(&self) -> mpsc::Receiver<Frame> {
+        let (tx, rx) = mpsc::channel(32);
+        self.link.send_replace(Some(Arc::new(Link {
+            tx,
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+        })));
+        rx
+    }
+
     pub(crate) fn api_endpoint(&self) -> Option<ApiEndpoint> {
         self.api.lock().unwrap().clone()
     }
@@ -746,7 +760,7 @@ impl<R: PodRuntime> Agent<R> {
         &self.rt
     }
 
-    /// Whether a worker runs the pod with this uid.
+    #[cfg(test)]
     pub(crate) fn has_worker(&self, uid: &str) -> bool {
         self.workers.lock().unwrap().contains_key(uid)
     }
@@ -873,7 +887,6 @@ impl<R: PodRuntime> Agent<R> {
         tokio::spawn(async move {
             pod::run(agent.clone(), pod_obj, tx, rx).await;
             agent.workers.lock().unwrap().remove(&uid);
-            agent.config.devices.release(&uid);
             agent.views.lock().unwrap().remove(&uid);
             agent.claims.lock().unwrap().remove(&uid);
         });
@@ -883,6 +896,7 @@ impl<R: PodRuntime> Agent<R> {
     async fn cleanup_orphans(self: &Arc<Self>) {
         // List first: a pod worker started after the listing is known below,
         // so its new containers are never taken for orphans.
+        let device_owners = self.config.devices.owners();
         let Ok(containers) = self.rt.list().await else { return };
         let known: HashSet<String> = self.workers.lock().unwrap().keys().cloned().collect();
         let node = self.config.node_name.clone();
@@ -901,14 +915,27 @@ impl<R: PodRuntime> Agent<R> {
         // state the runtime cannot confirm. Keep its devices until a relist
         // shows it stopped.
         let Ok(remaining) = self.rt.list().await else { return };
-        for c in remaining {
+        for c in &remaining {
             if c.labels.get(runtime::LABEL_NODE).is_some_and(|n| *n != node) {
                 continue;
             }
-            if c.running || c.state_unknown {
+            if c.state.is_active() {
                 let uid = c.labels.get(runtime::LABEL_POD_UID).cloned().unwrap_or_default();
                 if !known.contains(&uid) {
                     live.insert(uid);
+                }
+            }
+        }
+        {
+            let workers = self.workers.lock().unwrap();
+            for uid in device_owners {
+                if !live.contains(&uid) && !workers.contains_key(&uid)
+                    && !remaining.iter().any(|c| {
+                        c.labels.get(runtime::LABEL_POD_UID) == Some(&uid)
+                            && c.labels.get(runtime::LABEL_NODE).is_none_or(|n| *n == node)
+                    })
+                {
+                    self.config.devices.release(&uid);
                 }
             }
         }
@@ -1220,7 +1247,7 @@ impl<R: PodRuntime> Agent<R> {
                 }
             }
             Message::Exec { stream, pod_uid, container, command, stdin, tty } => {
-                let target = self.container_id(&pod_uid, &container, false);
+                let target = self.stream_container_id(&pod_uid, &container, false, true);
                 self.spawn_stream(link, stream, move |agent, link, input| {
                     exec_stream(agent, link, stream, target, command, stdin, tty, input)
                 });
@@ -1239,11 +1266,8 @@ impl<R: PodRuntime> Agent<R> {
                 self.spawn_stream(link, stream, move |agent, link, _input| obs::machine_report(agent, link, stream, what));
             }
             Message::PortForward { stream, pod_uid, port } => {
-                let (ip, sandbox) = self.views.lock().unwrap().get(&pod_uid).map(|v| (v.ip.clone(), v.sandbox.clone())).unwrap_or_default();
-                let host_network = sandbox.is_some() && ip.as_deref() == Some(self.config.node_ip.as_str());
-                // A hostNetwork pod's sandbox shares the node's (or Docker VM's) network.
-                let ip = if host_network { Some("127.0.0.1".to_string()) } else { ip };
-                self.spawn_stream(link, stream, move |agent, link, input| port_forward_stream(agent, link, stream, ip, sandbox, port, input));
+                let target = self.views.lock().unwrap().get(&pod_uid).and_then(|v| Some((v.sandbox.clone()?, v.ip.clone())));
+                self.spawn_stream(link, stream, move |agent, link, input| port_forward_stream(agent, link, stream, pod_uid, target, port, input));
             }
             Message::Resize { stream, width, height } => self.stream_input(stream, StreamInput::Resize(width, height)),
             Message::Cancel { stream } => {
@@ -1258,8 +1282,15 @@ impl<R: PodRuntime> Agent<R> {
     /// Resolve a pod container to a runtime container id, or the reason
     /// there is none (as the API server words it).
     fn container_id(&self, uid: &str, container: &str, previous: bool) -> Result<String, String> {
+        self.stream_container_id(uid, container, previous, false)
+    }
+
+    fn stream_container_id(&self, uid: &str, container: &str, previous: bool, exec: bool) -> Result<String, String> {
         let views = self.views.lock().unwrap();
         let view = views.get(uid).ok_or_else(|| "pod is not running on this node".to_string())?;
+        if exec && view.terminal {
+            return Err("pod is not running on this node".to_string());
+        }
         let name = if container.is_empty() {
             view.containers.keys().next().cloned().unwrap_or_default()
         } else {
@@ -1584,37 +1615,62 @@ async fn logs_stream<R: PodRuntime>(
     finish(&link, stream, None, None).await;
 }
 
+async fn check_port_forward_sandbox<R: PodRuntime>(agent: &Agent<R>, uid: &str, sandbox: &str) -> std::io::Result<()> {
+    let current = || {
+        agent.views.lock().unwrap().get(uid)
+            .is_some_and(|view| !view.terminal && view.sandbox.as_deref() == Some(sandbox))
+    };
+    let unavailable = |message| std::io::Error::new(std::io::ErrorKind::NotConnected, message);
+    if !current() {
+        return Err(unavailable("pod sandbox is no longer active".to_string()));
+    }
+    let info = agent.rt.inspect(sandbox).await.map_err(|error| unavailable(format!("cannot verify pod sandbox: {error:#}")))?;
+    if !current() || !info.is_some_and(|info| info.state == runtime::RuntimeContainerState::Running) {
+        return Err(unavailable("pod sandbox is no longer active".to_string()));
+    }
+    Ok(())
+}
+
 async fn port_forward_stream<R: PodRuntime>(
     agent: Arc<Agent<R>>,
     link: Arc<Link>,
     stream: u32,
-    ip: Option<String>,
-    sandbox: Option<String>,
+    pod_uid: String,
+    target: Option<(String, Option<String>)>,
     port: u16,
     input: mpsc::UnboundedReceiver<StreamInput>,
 ) {
-    if let Some(sandbox) = sandbox.as_deref() {
-        match agent.rt.forward(sandbox, port).await {
-            Ok(Some(session)) => return relay_runtime_stream(&agent, &link, stream, session, input).await,
-            Ok(None) => {}
-            Err(error) => return finish(&link, stream, None, Some(format!("{error:#}"))).await,
+    let Some((sandbox, ip)) = target else {
+        return finish(&link, stream, None, Some("pod has no active sandbox".into())).await;
+    };
+    let check = || check_port_forward_sandbox(&agent, &pod_uid, &sandbox);
+    if let Err(error) = check().await {
+        return finish(&link, stream, None, Some(error.to_string())).await;
+    }
+    match agent.rt.forward(&sandbox, port).await {
+        Ok(Some(session)) => {
+            if let Err(error) = check().await {
+                return finish(&link, stream, None, Some(error.to_string())).await;
+            }
+            return relay_runtime_stream(&agent, &link, stream, session, input).await;
         }
+        Ok(None) => {}
+        Err(error) => return finish(&link, stream, None, Some(format!("{error:#}"))).await,
     }
     let Some(ip) = ip else {
         return finish(&link, stream, None, Some("pod has no IP address yet".into())).await;
     };
+    // A hostNetwork pod's sandbox shares the node's (or Docker VM's) network.
+    let ip = if ip == agent.config.node_ip { "127.0.0.1" } else { ip.as_str() };
     // Dial inside the pod's network namespace when the runtime can (that also
     // reaches listeners bound to the pod's loopback), else the pod's address.
-    let dial = || {
-        let (agent, sandbox, ip) = (agent.clone(), sandbox.clone(), ip.clone());
-        async move {
-            if let Some(sb) = &sandbox {
-                if let Some(conn) = agent.rt.connect(sb, port).await? {
-                    return Ok(conn);
-                }
-            }
-            tokio::net::TcpStream::connect((ip.as_str(), port)).await
+    let dial = || async {
+        check().await?;
+        if let Some(conn) = agent.rt.connect(&sandbox, port).await? {
+            return Ok(conn);
         }
+        check().await?;
+        tokio::net::TcpStream::connect((ip, port)).await
     };
     // A container counts as started before its process listens: retry
     // refused connections briefly instead of failing the client's stream
@@ -1632,14 +1688,18 @@ async fn port_forward_stream<R: PodRuntime>(
             Ok(Err(e)) if retry && e.kind() == std::io::ErrorKind::ConnectionRefused => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            _ if sandbox.is_some() && !agent.rt.reaches_pods_directly() => break None,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotConnected => return finish(&link, stream, None, Some(e.to_string())).await,
+            _ if !agent.rt.reaches_pods_directly() => break None,
             Ok(Err(e)) => return finish(&link, stream, None, Some(format!("failed to connect to {ip}:{port}: {e}"))).await,
             Err(_) => return finish(&link, stream, None, Some(format!("timed out connecting to {ip}:{port}"))).await,
         }
     };
+    if let Err(error) = check().await {
+        return finish(&link, stream, None, Some(error.to_string())).await;
+    }
     let Some(conn) = conn else {
         let command = vec!["nc".to_string(), "127.0.0.1".to_string(), port.to_string()];
-        return exec_stream(agent, link, stream, Ok(sandbox.unwrap_or_default()), command, true, false, input).await;
+        return exec_stream(agent, link, stream, Ok(sandbox), command, true, false, input).await;
     };
     let mut input = input;
     let _ = conn.set_nodelay(true);

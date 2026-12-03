@@ -11,7 +11,7 @@
 //!   bind-mounted read-only.
 //! - `hostPath` and static local persistent volumes are bind mounts.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,10 @@ pub(crate) enum Prepared {
     /// Files on the node, bind-mounted.
     Dir(PathBuf),
     /// A runtime volume; `fresh` when just created (needs `chmod 0777`).
-    Named { volume: String, fresh: bool, claim: Option<ClaimMount> },
+    /// `read_only` is the inline CSI source flag kept for a legacy scratch
+    /// volume. The container mount honors it; the sandbox mount stays
+    /// writable so the directory can still be prepared.
+    Named { volume: String, fresh: bool, claim: Option<ClaimMount>, read_only: bool },
     HostPath(String),
     Static { path: String, host_path_type: Option<String>, claim: ClaimMount },
     Csi {
@@ -109,6 +112,24 @@ pub(crate) fn pv_volume_name(pv: &str) -> String {
 
 pub(crate) fn empty_dir_volume(uid: &str, name: &str) -> String {
     format!("litek8s-ed-{}-{name}", &uid[..8.min(uid.len())])
+}
+
+/// Filesystems and block devices requested by init, app, or ephemeral containers.
+pub(crate) fn mounted_volume_names(pod: &Value) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for field in ["/spec/initContainers", "/spec/containers", "/spec/ephemeralContainers"] {
+        for container in pod.pointer(field).and_then(Value::as_array).into_iter().flatten() {
+            for mount in ["volumeMounts", "volumeDevices"].into_iter()
+                .filter_map(|field| container.get(field).and_then(Value::as_array))
+                .flatten()
+            {
+                if let Some(name) = mount.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+    }
+    names
 }
 
 fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
@@ -343,15 +364,36 @@ impl<R: PodRuntime> Agent<R> {
         }
     }
 
+    /// The named scratch volume inline CSI used before publication existed.
+    async fn legacy_inline_scratch(&self, uid: &str, volume: &str) -> Result<Option<String>, String> {
+        let expected = empty_dir_volume(uid, volume);
+        let names = match self.runtime().list_volumes(&format!("{LABEL_POD_UID}={uid}")).await {
+            Ok(names) => names,
+            Err(error) if error.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)) => Vec::new(),
+            Err(error) => return Err(format!("{error:#}")),
+        };
+        Ok(names.into_iter().find(|name| name == &expected))
+    }
+
     /// Make every volume of `pod` available; errors read like the kubelet's
     /// (they end up in the pod's waiting reason).
     pub(crate) async fn prepare_volumes(&self, pod: &Value, pod_dir: &Path, node: &Value) -> Result<HashMap<String, Prepared>, String> {
         let ns = s(pod, "/metadata/namespace");
         let uid = s(pod, "/metadata/uid");
         let fs_group = pod.pointer("/spec/securityContext/fsGroup").and_then(Value::as_u64).map(|g| g as u32);
+        let mounted = mounted_volume_names(pod);
+        let defined = pod.pointer("/spec/volumes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+        if let Some(name) = mounted.iter().find(|name| !defined.iter().any(|volume| s(volume, "/name") == name.as_str())) {
+            return Err(format!("volume \"{name}\" not found"));
+        }
         let mut out = HashMap::new();
-        for volume in pod.pointer("/spec/volumes").and_then(Value::as_array).into_iter().flatten() {
+        for volume in defined {
             let name = s(volume, "/name").to_string();
+            // The kubelet does not publish a volume no container mounts, so an
+            // unused inline volume cannot block the Pod on the driver.
+            if volume.get("csi").is_some_and(|source| !source.is_null()) && !mounted.contains(&name) {
+                continue;
+            }
             let dir = pod_dir.join("volumes").join(&name);
             let default_mode = |src: &Value| src.get("defaultMode").and_then(Value::as_u64).map(|m| m as u32).unwrap_or(0o644);
             let prepared = if let Some(ed) = volume.get("emptyDir") {
@@ -366,7 +408,7 @@ impl<R: PodRuntime> Agent<R> {
                         .ensure_volume(&v, labels)
                         .await
                         .map_err(|e| format!("{e:#}"))?;
-                    Prepared::Named { volume: v, fresh, claim: None }
+                    Prepared::Named { volume: v, fresh, claim: None, read_only: false }
                 }
             } else if let Some(claim) = volume.pointer("/persistentVolumeClaim/claimName").and_then(Value::as_str) {
                 let (pvc, pv_obj) = self.claim_volume(ns, claim).await?;
@@ -429,12 +471,12 @@ impl<R: PodRuntime> Agent<R> {
                         let fresh = self.runtime().ensure_volume(&v, HashMap::from([("litek8s.pv".to_string(), pv.to_string())]))
                             .await.map_err(|e| format!("{e:#}"))?;
                         let data = self.runtime().volume_path(&v);
-                        (Prepared::Named { volume: v, fresh, claim: Some(binding) }, data)
+                        (Prepared::Named { volume: v, fresh, claim: Some(binding), read_only: false }, data)
                     }
                     Backing::LegacyRuntime => {
                         let v = pv_volume_name(pv);
                         let data = self.existing_legacy_volume(pv, &v).await?;
-                        (Prepared::Named { volume: v, fresh: false, claim: Some(binding) }, data)
+                        (Prepared::Named { volume: v, fresh: false, claim: Some(binding), read_only: false }, data)
                     }
                     Backing::UnselectedLocal => unreachable!("local_mount_source rejects unselected backing"),
                     Backing::Path { path, host_path_type } => {
@@ -454,6 +496,27 @@ impl<R: PodRuntime> Agent<R> {
                     self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(), path, capacity: capacity.map(|c| c as u64) });
                 }
                 prepared
+            } else if let Some(source) = volume.get("csi").filter(|source| !source.is_null()) {
+                // A Pod that already has the pre-publication scratch volume keeps
+                // that one store until teardown. Publishing beside it would split
+                // the same UID onto new storage at the next container start.
+                // `fsGroup` is not applied: the driver owns CSI mount contents,
+                // the same limit as persistent volumes.
+                if let Some(volume) = self.legacy_inline_scratch(uid, &name).await? {
+                    // The lookup above is the Pod UID label plus the legacy
+                    // name. Carry the source readOnly into the same store so
+                    // a later container does not mount it writable.
+                    let read_only = source.get("readOnly").and_then(Value::as_bool) == Some(true);
+                    Prepared::Named { volume, fresh: false, claim: None, read_only }
+                } else {
+                    let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
+                    let request = serde_json::json!({"pod": s(pod, "/metadata/name"), "uid": uid, "volume": name});
+                    let inputs = self.lookup("csi-inline-volume-context", ns, &request.to_string()).await?
+                        .ok_or("inline CSI volume is unavailable for this Pod")?;
+                    let path = csi.publish_inline(pod, &name, source, &inputs).await.map_err(|e| e.to_string())?;
+                    let read_only = source.get("readOnly").and_then(Value::as_bool) == Some(true);
+                    Prepared::Csi { path, read_only }
+                }
             } else if let Some(path) = volume.pointer("/hostPath/path").and_then(Value::as_str) {
                 // Where containers see this host's files (crun): the
                 // kubelet's type checks, and DirectoryOrCreate/FileOrCreate.
@@ -499,14 +562,14 @@ impl<R: PodRuntime> Agent<R> {
                 publish(&dir, &stage, fs_group)?;
                 Prepared::Dir(dir)
             } else {
-                // csi, ephemeral and the rest: scratch space.
+                // Generic ephemeral and the remaining sources use scratch space.
                 let v = empty_dir_volume(uid, &name);
                 let fresh = self
                     .runtime()
                     .ensure_volume(&v, HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string()), (super::runtime::LABEL_NODE.to_string(), self.config().node_name.clone())]))
                     .await
                     .map_err(|e| format!("{e:#}"))?;
-                Prepared::Named { volume: v, fresh, claim: None }
+                Prepared::Named { volume: v, fresh, claim: None, read_only: false }
             };
             out.insert(name, prepared);
         }
@@ -972,6 +1035,117 @@ mod tests {
         assert_eq!(resource_ref(&pod, "c", "limits.memory", None, &node), (64 * 1024 * 1024).to_string());
         assert_eq!(resource_ref(&pod, "c", "limits.memory", Some(&json!("1Mi")), &node), "64");
         assert_eq!(resource_ref(&pod, "c", "requests.cpu", Some(&json!("1m")), &node), "4000");
+    }
+
+    #[test]
+    fn volume_coverage_includes_filesystems_and_block_devices() {
+        let pod = json!({"spec": {
+            "initContainers": [{"volumeDevices": [{"name": "raw", "devicePath": "/dev/data"}]}],
+            "containers": [{"volumeMounts": [{"name": "inline", "mountPath": "/data"}]}],
+            "ephemeralContainers": [{"volumeMounts": [{"name": "debug", "mountPath": "/debug"}]}],
+            "volumes": [{"name": "unused", "csi": {"driver": "inline.test.csi"}}],
+        }});
+        assert_eq!(mounted_volume_names(&pod), BTreeSet::from(["debug".into(), "inline".into(), "raw".into()]));
+    }
+
+    #[tokio::test]
+    async fn inline_csi_keeps_legacy_scratch_and_skips_unreferenced_volumes() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let legacy = empty_dir_volume(uid, "data");
+        let root = tempfile::tempdir().unwrap();
+        let runtime = super::super::podcert_e2e::FakeRuntime::default();
+        runtime.volumes.lock().unwrap().push(legacy.clone());
+        let agent = agent_with(runtime, &root);
+        let scratch = json!({
+            "metadata": {"uid": uid, "name": "kept", "namespace": "demo"},
+            "spec": {
+                "initContainers": [{"name": "init", "image": "busybox"}],
+                "containers": [{
+                    "name": "app", "image": "busybox",
+                    "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+                }],
+                "ephemeralContainers": [{
+                    "name": "debug", "image": "busybox",
+                    "volumeMounts": [{"name": "notes", "mountPath": "/notes"}],
+                }],
+                "volumes": [
+                    {"name": "data", "csi": {"driver": "inline.test.csi"}},
+                    {"name": "notes", "emptyDir": {}},
+                    {"name": "spare", "csi": {"driver": "inline.test.csi"}},
+                ],
+            },
+        });
+        let prepared = agent.prepare_volumes(&scratch, root.path(), &json!({})).await.unwrap();
+        match prepared.get("data") {
+            Some(Prepared::Named { volume, fresh: false, claim: None, read_only: false }) => assert_eq!(volume.as_str(), legacy),
+            other => panic!("legacy scratch was replaced: {other:?}"),
+        }
+        assert!(prepared.contains_key("notes"));
+        assert!(!prepared.contains_key("spare"), "an unmounted inline volume must not publish");
+        assert!(!agent.runtime().ensured.lock().unwrap().iter().any(|name| name == &legacy), "keeping the scratch volume must not create another one");
+        let queries = agent.runtime().volume_queries.lock().unwrap().clone();
+        assert!(queries.iter().any(|query| query == &format!("{LABEL_POD_UID}={uid}")), "legacy lookup must use the full Pod UID, got {queries:?}");
+        let again = agent.prepare_volumes(&scratch, root.path(), &json!({})).await.unwrap();
+        assert!(matches!(again.get("data"), Some(Prepared::Named { volume, .. }) if volume.as_str() == legacy));
+
+        let fresh = json!({
+            "metadata": {"uid": "fd197ab1-3162-46be-96c5-2536c6103de0", "name": "new", "namespace": "demo"},
+            "spec": {
+                "containers": [{
+                    "name": "app", "image": "busybox",
+                    "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+                }],
+                "volumes": [{"name": "data", "csi": {"driver": "inline.test.csi"}}],
+            },
+        });
+        let error = agent.prepare_volumes(&fresh, root.path(), &json!({})).await.unwrap_err();
+        assert!(error.contains("not connected"), "{error}");
+        let created = empty_dir_volume("fd197ab1-3162-46be-96c5-2536c6103de0", "data");
+        assert!(!agent.runtime().ensured.lock().unwrap().iter().any(|name| name == &created));
+
+        for (field, container) in [("initContainers", "init"), ("ephemeralContainers", "debug")] {
+            let pod = json!({
+                "metadata": {"uid": format!("pod-{field}"), "name": "use", "namespace": "demo"},
+                "spec": {
+                    "containers": [{"name": "app", "image": "busybox"}],
+                    field: [{
+                        "name": container, "image": "busybox",
+                        "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+                    }],
+                    "volumes": [{"name": "data", "csi": {"driver": "inline.test.csi"}}],
+                },
+            });
+            let error = agent.prepare_volumes(&pod, root.path(), &json!({})).await.unwrap_err();
+            assert!(error.contains("not connected"), "{field}: {error}");
+        }
+
+        let readonly = json!({
+            "metadata": {"uid": uid, "name": "kept", "namespace": "demo"},
+            "spec": {
+                "containers": [{
+                    "name": "app", "image": "busybox",
+                    "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+                }],
+                "volumes": [{"name": "data", "csi": {"driver": "inline.test.csi", "readOnly": true}}],
+            },
+        });
+        match agent.prepare_volumes(&readonly, root.path(), &json!({})).await.unwrap().get("data") {
+            Some(Prepared::Named { volume, fresh: false, claim: None, read_only: true }) => assert_eq!(volume.as_str(), legacy),
+            other => panic!("source readOnly was dropped: {other:?}"),
+        }
+        assert!(!agent.runtime().ensured.lock().unwrap().iter().any(|name| name == &legacy));
+    }
+
+    fn agent_with(runtime: super::super::podcert_e2e::FakeRuntime, root: &tempfile::TempDir) -> std::sync::Arc<super::Agent<super::super::podcert_e2e::FakeRuntime>> {
+        super::Agent::new(runtime, super::super::AgentConfig {
+            node_name: "worker".into(),
+            root_dir: root.path().to_path_buf(),
+            node: json!({"metadata": {"name": "worker"}}),
+            node_ip: "10.0.0.1".into(),
+            devices: Default::default(),
+            enable_csi: true,
+            service_dataplane: Default::default(),
+        })
     }
 }
 

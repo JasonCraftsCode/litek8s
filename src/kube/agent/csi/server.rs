@@ -208,9 +208,73 @@ pub(in crate::kube::agent) fn volume_context(
     Some(result)
 }
 
+pub(in crate::kube::agent) fn inline_volume_context(
+    api: &ApiState,
+    node: &str,
+    namespace: &str,
+    query: &str,
+) -> Option<Value> {
+    let query: Value = serde_json::from_str(query).ok()?;
+    let pod = api.get_object("", "pods", namespace, s(&query, "/pod"))?;
+    if util::uid(&pod) != s(&query, "/uid")
+        || s(&pod, "/spec/nodeName") != node
+        || !util::is_active(&pod)
+    {
+        return None;
+    }
+    let volume_name = s(&query, "/volume");
+    let source = pod
+        .pointer("/spec/volumes")?
+        .as_array()?
+        .iter()
+        .find(|v| s(v, "/name") == volume_name)?
+        .get("csi")?
+        .as_object()?;
+    let driver = source.get("driver")?.as_str()?;
+    let driver = api.get_object(csi::GROUP, "csidrivers", "", driver);
+    let ephemeral = driver_allows_ephemeral(driver.as_ref());
+    if !ephemeral {
+        return Some(
+            json!({"error": "CSI driver has not opted into the Ephemeral volume lifecycle"}),
+        );
+    }
+    let mut result = json!({
+        "source": source,
+        "podInfoOnMount": driver.as_ref().and_then(|d| d.pointer("/spec/podInfoOnMount")).and_then(Value::as_bool).unwrap_or(false),
+    });
+    if let Some(reference) = source.get("nodePublishSecretRef") {
+        let Some(data) = secret_data(api, namespace, s(reference, "/name")) else {
+            return Some(json!({"error": "referenced CSI node secret is unavailable or invalid"}));
+        };
+        result["publishSecrets"] = Value::Object(data);
+    }
+    // There is no PV reconciler for this volume. Fence the Pod before the
+    // agent can publish; the resourceVersion check makes a racing delete win
+    // or observe the finalizer. The agent releases it after journal cleanup.
+    if csi::protect(api, "pods", pod.clone(), csi::POD_PROTECTION, true)
+        .is_ok_and(|protected| csi::pod_protected(&protected) && protected["spec"] == pod["spec"])
+    {
+        Some(result)
+    } else {
+        Some(json!({"error": "waiting for CSI pod mount protection"}))
+    }
+}
+
+/// Ephemeral inline volumes require an explicit lifecycle mode. An omitted
+/// list means Persistent, including when Persistent is also advertised.
+fn driver_allows_ephemeral(driver: Option<&Value>) -> bool {
+    driver
+        .filter(|driver| !util::is_deleting(driver))
+        .and_then(|driver| driver.pointer("/spec/volumeLifecycleModes"))
+        .and_then(Value::as_array)
+        .is_some_and(|modes| modes.iter().any(|mode| mode == "Ephemeral"))
+}
+
 pub(super) fn secret(api: &ApiState, reference: &Value) -> Option<Map<String, Value>> {
-    let namespace = s(reference, "/namespace");
-    let name = s(reference, "/name");
+    secret_data(api, s(reference, "/namespace"), s(reference, "/name"))
+}
+
+fn secret_data(api: &ApiState, namespace: &str, name: &str) -> Option<Map<String, Value>> {
     if namespace.is_empty() || name.is_empty() {
         return None;
     }
@@ -268,6 +332,107 @@ mod tests {
             stale[field] = json!("old-generation");
             assert!(context(&stale)["error"].as_str().unwrap().contains("identity has changed"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ephemeral_lifecycle_requires_an_explicit_mode() {
+        assert!(!driver_allows_ephemeral(None));
+        assert!(!driver_allows_ephemeral(Some(&json!({"spec": {}}))));
+        assert!(!driver_allows_ephemeral(Some(&json!({"spec": {"volumeLifecycleModes": ["Persistent"]}}))));
+        assert!(driver_allows_ephemeral(Some(&json!({"spec": {"volumeLifecycleModes": ["Ephemeral"]}}))));
+        assert!(driver_allows_ephemeral(Some(&json!({"spec": {"volumeLifecycleModes": ["Persistent", "Ephemeral"]}}))));
+        assert!(!driver_allows_ephemeral(Some(&json!({
+            "metadata": {"deletionTimestamp": "2026-01-01T00:00:00Z"},
+            "spec": {"volumeLifecycleModes": ["Ephemeral"]},
+        }))));
+    }
+
+    #[test]
+    fn inline_csi_context_checks_opt_in_scope_and_cleanup_fence() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let driver = "inline.test.csi";
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "writer"},
+            "spec": {
+                "nodeName": "worker",
+                "containers": [{"name": "test", "image": "busybox"}],
+                "volumes": [{
+                    "name": "data",
+                    "csi": {"driver": driver, "nodePublishSecretRef": {"name": "credentials", "namespace": "kube-system"}}
+                }],
+            },
+        }))?;
+        let uid = util::uid(&pod);
+        let query = |uid: &str, volume: &str| {
+            json!({"pod": "writer", "uid": uid, "volume": volume}).to_string()
+        };
+        let request = query(&uid, "data");
+        let context = || inline_volume_context(&api, "worker", "default", &request).unwrap();
+        let get = || api.get_object("", "pods", "default", "writer").unwrap();
+
+        assert!(context()["error"].as_str().unwrap().contains("Ephemeral"));
+        api.create_object(
+            csi::GROUP,
+            "csidrivers",
+            None,
+            json!({
+                "metadata": {"name": driver},
+                "spec": {"volumeLifecycleModes": ["Persistent"]},
+            }),
+        )?;
+        assert!(context()["error"].as_str().unwrap().contains("Ephemeral"));
+        assert!(!csi::pod_protected(&get()));
+        api.delete_named(csi::GROUP, "csidrivers", "", driver)?;
+        api.create_object(csi::GROUP, "csidrivers", None, json!({
+            "metadata": {"name": driver},
+            "spec": {"attachRequired": true, "podInfoOnMount": true, "volumeLifecycleModes": ["Ephemeral"]},
+        }))?;
+        for (node, ns, request) in [
+            ("another-node", "default", request.clone()),
+            ("worker", "kube-system", request.clone()),
+            ("worker", "default", query("old-uid", "data")),
+            ("worker", "default", query(&uid, "another-volume")),
+        ] {
+            assert!(inline_volume_context(&api, node, ns, &request).is_none());
+        }
+        for (ns, value) in [("kube-system", "b3RoZXI="), ("default", "c2NvcGVk")] {
+            api.create_object(
+                "",
+                "secrets",
+                Some(ns),
+                json!({
+                    "metadata": {"name": "credentials"},
+                    "data": {"key": value},
+                }),
+            )?;
+            if ns == "kube-system" {
+                assert!(context()["error"].as_str().unwrap().contains("secret"));
+                assert!(!csi::pod_protected(&get()));
+            }
+        }
+        let mounted = context();
+        assert_eq!(mounted["source"]["driver"], driver);
+        assert_eq!(mounted["publishSecrets"]["key"], "scoped");
+        assert_eq!(mounted["podInfoOnMount"], true);
+        assert!(mounted.get("publishContext").is_none());
+        assert!(
+            api.store()
+                .list(csi::GROUP, "volumeattachments", None)
+                .0
+                .is_empty()
+        );
+        assert!(csi::pod_protected(&get()));
+        assert!(csi::verify_disabled(api.store()).is_err());
+
+        api.delete_named("", "pods", "default", "writer")?;
+        assert!(util::is_deleting(&get()));
+        assert!(inline_volume_context(&api, "worker", "default", &request).is_none());
+        api.finish_pod_deletion("worker", "default", "writer", &uid, false);
+        assert!(csi::pod_protected(&get()));
+        api.finish_pod_deletion("worker", "default", "writer", &uid, true);
+        assert!(api.get_object("", "pods", "default", "writer").is_none());
+        csi::verify_disabled(api.store())?;
         Ok(())
     }
 }

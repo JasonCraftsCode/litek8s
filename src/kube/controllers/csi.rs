@@ -751,7 +751,7 @@ fn update_if_changed(
     }
 }
 
-pub(super) fn protect(
+pub(crate) fn protect(
     api: &ApiState,
     resource: &str,
     mut object: Value,

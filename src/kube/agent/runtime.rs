@@ -293,11 +293,28 @@ pub(crate) fn linux_machine_info(runtime_version: String) -> MachineInfo {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuntimeContainerState {
+    Created,
+    Running,
+    #[default]
+    Exited,
+    Unknown,
+}
+
+impl RuntimeContainerState {
+    pub(crate) fn is_active(self) -> bool {
+        self != Self::Exited
+    }
+
+    pub(crate) fn may_be_running(self) -> bool {
+        matches!(self, Self::Running | Self::Unknown)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ContainerInfo {
-    pub running: bool,
-    /// The runtime still has the container, but could not prove it had stopped.
-    pub state_unknown: bool,
+    pub state: RuntimeContainerState,
     pub exit_code: Option<i64>,
     pub oom_killed: bool,
     pub started_at: Option<String>,
@@ -310,10 +327,7 @@ pub struct ContainerInfo {
 pub struct RuntimeContainer {
     pub id: String,
     pub labels: HashMap<String, String>,
-    pub running: bool,
-    /// The runtime could not say whether the workload had stopped.
-    /// Teardown must not treat that as an exit.
-    pub state_unknown: bool,
+    pub state: RuntimeContainerState,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -365,10 +379,19 @@ pub trait PodRuntime: Send + Sync + 'static {
     /// `SandboxSpec::mounts`, optionally with a sub path) world-writable,
     /// creating them as needed.
     fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<String>, subdirs: Vec<String>) -> impl Future<Output = Result<()>> + Send;
-    /// Create and start a container in a sandbox's namespaces.
+    /// Create a container, starting it on runtimes that combine both operations.
     fn run_container(&self, sandbox: &str, spec: &ContainerSpec) -> impl Future<Output = Result<String>> + Send;
     fn inspect(&self, id: &str) -> impl Future<Output = Result<Option<ContainerInfo>>> + Send;
+    /// Start an attempt already registered for exit delivery and observed as Created.
+    fn start_created(&self, _id: &str) -> impl Future<Output = Result<()>> + Send {
+        async { bail!("runtime cannot resume a created container") }
+    }
     fn stop(&self, id: &str, grace: Duration) -> impl Future<Output = Result<()>> + Send;
+    /// Release a terminal Pod sandbox after its workload containers stop.
+    /// Runtimes with cascading sandbox removal must retain the sandbox for logs.
+    fn release_terminal_sandbox(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
+        self.stop(id, Duration::from_secs(1))
+    }
     fn remove(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
     /// Containers carrying the pod label (sandboxes and pod containers).
     fn list(&self) -> impl Future<Output = Result<Vec<RuntimeContainer>>> + Send;
@@ -1061,8 +1084,11 @@ impl PodRuntime for DockerPods {
         let state = details.state.unwrap_or_default();
         let clean = |t: Option<String>| t.filter(|t| !t.starts_with("0001-"));
         Ok(Some(ContainerInfo {
-            running: state.running.unwrap_or(false),
-            state_unknown: false,
+            state: match (state.running, state.paused) {
+                (Some(true), _) | (_, Some(true)) => RuntimeContainerState::Running,
+                (None, _) => RuntimeContainerState::Unknown,
+                _ => RuntimeContainerState::Exited,
+            },
             exit_code: state.exit_code,
             oom_killed: state.oom_killed.unwrap_or(false),
             started_at: clean(state.started_at),
@@ -1073,18 +1099,34 @@ impl PodRuntime for DockerPods {
     }
 
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
-        let _ = self
-            .docker
-            .kill_container(id, Some(KillContainerOptions { signal: "SIGTERM" }))
-            .await;
+        let term = Some(KillContainerOptions { signal: "SIGTERM" });
+        if self.docker.kill_container(id, term.clone()).await.is_err() {
+            match self.docker.inspect_container(id, None::<InspectContainerOptions>).await {
+                Ok(container) if container.state.as_ref().is_some_and(|state| state.paused == Some(true)) => {
+                    self.docker.unpause_container(id).await?;
+                    let _ = self.docker.kill_container(id, term).await;
+                }
+                Ok(_) => {}
+                Err(error) if not_found(&error) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
         let deadline = tokio::time::Instant::now() + grace;
         while tokio::time::Instant::now() < deadline {
             match self.inspect(id).await {
-                Ok(Some(info)) if info.running => tokio::time::sleep(Duration::from_millis(100)).await,
+                Ok(Some(info)) if info.state == RuntimeContainerState::Running => tokio::time::sleep(Duration::from_millis(100)).await,
                 _ => return Ok(()),
             }
         }
         let _ = self.docker.kill_container(id, Some(KillContainerOptions { signal: "SIGKILL" })).await;
+        Ok(())
+    }
+
+    async fn release_terminal_sandbox(&self, id: &str) -> Result<()> {
+        // Docker preserves the network endpoint of a stopped container.
+        // Its workload containers are independent and keep their logs.
+        self.remove(id).await?;
+        anyhow::ensure!(self.inspect(id).await?.is_none(), "Docker sandbox {id} still holds networking");
         Ok(())
     }
 
@@ -1118,8 +1160,11 @@ impl PodRuntime for DockerPods {
             .map(|c| RuntimeContainer {
                 id: c.id.unwrap_or_default(),
                 labels: c.labels.unwrap_or_default(),
-                running: c.state.as_deref() == Some("running"),
-                state_unknown: false,
+                state: match c.state.as_deref() {
+                    Some("running" | "paused" | "restarting") => RuntimeContainerState::Running,
+                    None | Some("removing") => RuntimeContainerState::Unknown,
+                    _ => RuntimeContainerState::Exited,
+                },
             })
             .collect())
     }
@@ -1408,8 +1453,14 @@ impl PodRuntime for NodeRuntime {
     async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
         each!(self, rt => rt.inspect(id).await)
     }
+    async fn start_created(&self, id: &str) -> Result<()> {
+        each!(self, rt => rt.start_created(id).await)
+    }
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
         each!(self, rt => rt.stop(id, grace).await)
+    }
+    async fn release_terminal_sandbox(&self, id: &str) -> Result<()> {
+        each!(self, rt => rt.release_terminal_sandbox(id).await)
     }
     async fn remove(&self, id: &str) -> Result<()> {
         each!(self, rt => rt.remove(id).await)

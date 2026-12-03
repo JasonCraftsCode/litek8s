@@ -849,6 +849,7 @@ mod tests {
             target: "/var/lib/kubelet/pods/pod/volumes/kubernetes.io~csi/disk/mount".into(),
             unpublished: false,
             block_pv: None,
+            inline: false,
         };
         let mut other = super::super::Mount { pod: "other".into(),
             target: "/var/lib/kubelet/pods/other/volumes/kubernetes.io~csi/disk/mount".into(),
