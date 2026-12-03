@@ -323,6 +323,7 @@ pub(crate) async fn adapter_metrics(
             "MetricValueList"
         };
         let bytes = read_metrics(state, api, request, Some(user)).await?;
+        let bytes = super::quantity_json::ADAPTER_METRICS.preserve(&bytes)?;
         let mut list: Value = serde_json::from_slice(&bytes)?;
         if list["kind"] != kind {
             bail!("expected {kind} from the metric adapter");

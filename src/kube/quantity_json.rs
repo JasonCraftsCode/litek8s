@@ -92,6 +92,11 @@ pub(super) const POD_METRICS: Fields = Object(&[(
     )])),
 )]);
 
+pub(super) const ADAPTER_METRICS: Fields = Object(&[(
+    "items",
+    Array(&Object(&[("value", TYPED_QUANTITY)])),
+)]);
+
 pub(super) fn resource_body<'a>(
     bytes: &'a [u8],
     rt: &ResourceType,
@@ -524,6 +529,11 @@ mod tests {
                     POD_METRICS,
                     r#"{"items":[{"containers":[{"usage":{"cpu":TOKEN}}]}]}"#,
                     "/items/0/containers/0/usage/cpu",
+                ),
+                (
+                    ADAPTER_METRICS,
+                    r#"{"items":[{"value":TOKEN}]}"#,
+                    "/items/0/value",
                 ),
                 (
                     HPA_V1_METRICS,
