@@ -2550,11 +2550,7 @@ mod tests {
             },
         );
         let (tx, _messages) = mpsc::channel(32);
-        agent.link.send_replace(Some(Arc::new(Link {
-            tx,
-            pending: Default::default(),
-            next_id: Default::default(),
-        })));
+        agent.link.send_replace(Some(Arc::new(Link::new(tx))));
         for (force, sidecars, shorten) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
             let grace = if shorten { 60 } else { 4 };
             let mut pod = json!({

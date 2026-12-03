@@ -3,7 +3,8 @@
 //! records what it would run and a test signer issuing the requests
 //! through `/status` (docs/specs/09-pod-certificates.md).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +23,9 @@ use crate::kube::{ApiState, certificates, x509};
 pub(super) struct FakeRuntime {
     pub(super) containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
+    pub(super) service_rules: Mutex<FakeIptables>,
+    pub(super) peer_rules: Mutex<FakeIptables>,
+    pod_cidr: Option<String>,
     pub(super) stops: Mutex<Vec<(String, Duration)>>,
     pub(super) started: Mutex<Vec<(String, Vec<String>)>>,
     exits: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
@@ -44,6 +48,75 @@ pub(super) struct FakeRuntime {
 impl FakeRuntime {
     pub(super) fn with_exits(rx: mpsc::UnboundedReceiver<String>) -> Self {
         Self { exits: Mutex::new(Some(rx)), ..Self::default() }
+    }
+}
+
+impl FakeRuntime {
+    pub(super) fn with_bundled_pods(cidr: &str) -> Self {
+        Self { pod_cidr: Some(cidr.into()), ..Self::default() }
+    }
+}
+
+/// Models the proxy's iptables-restore --noflush operations and the
+/// iptables-save output passed back to its next reconciliation.
+#[derive(Default)]
+pub(super) struct FakeIptables {
+    tables: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    pub(super) applications: usize,
+}
+
+impl FakeIptables {
+    pub(super) fn restore(&mut self, input: &str) {
+        let mut table = None;
+        for line in input.lines() {
+            if let Some(name) = line.strip_prefix('*') {
+                table = Some(self.tables.entry(name.into()).or_default());
+            } else if line == "COMMIT" {
+                table = None;
+            } else {
+                let chains = table.as_deref_mut().unwrap();
+                if let Some(declaration) = line.strip_prefix(':') {
+                    let (chain, _) = declaration.split_once(' ').unwrap();
+                    chains.entry(chain.into()).or_default().clear();
+                    continue;
+                }
+                let (command, rule) = line.split_once(' ').unwrap();
+                let (chain, args) = rule.split_once(' ').unwrap();
+                let rules = chains.entry(chain.into()).or_default();
+                match command {
+                    "-A" => rules.push(args.into()),
+                    "-I" => rules.insert(0, args.into()),
+                    "-D" => {
+                        let index = rules.iter().position(|old| old == args).unwrap();
+                        rules.remove(index);
+                    }
+                    _ => panic!("unexpected iptables-restore command {command}"),
+                }
+            }
+        }
+        self.applications += 1;
+    }
+
+    pub(super) fn save(&self) -> String {
+        let mut output = String::new();
+        for (name, chains) in &self.tables {
+            let _ = writeln!(output, "*{name}");
+            for chain in chains.keys() {
+                let _ = writeln!(output, ":{chain} - [0:0]");
+            }
+            for (chain, rules) in chains {
+                for rule in rules {
+                    let _ = writeln!(output, "-A {chain} {rule}");
+                }
+            }
+            output.push_str("COMMIT\n");
+        }
+        output
+    }
+
+    fn apply(&mut self, update: RuleUpdate<'_>) -> Result<()> {
+        self.restore(&update.restore_input(&self.save()));
+        Ok(())
     }
 }
 
@@ -142,8 +215,14 @@ impl PodRuntime for FakeRuntime {
     async fn stats(&self, _: &str) -> Result<Option<(u64, u64)>> {
         Ok(None)
     }
-    async fn apply_service_rules(&self, _: &str) -> Result<()> {
-        Ok(())
+    async fn apply_service_rules(&self, update: RuleUpdate<'_>) -> Result<()> {
+        self.service_rules.lock().unwrap().apply(update)
+    }
+    async fn apply_peer_node_port_rules(&self, update: RuleUpdate<'_>) -> Result<()> {
+        self.peer_rules.lock().unwrap().apply(update)
+    }
+    fn bundled_pod_cidr(&self) -> Option<String> {
+        self.pod_cidr.clone()
     }
     async fn host_gateway_ip(&self) -> Result<String> {
         Ok("10.42.0.1".into())

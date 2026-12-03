@@ -185,24 +185,91 @@ These listeners are part of the bundled Service dataplane. See
 [external Service forwarding](kubernetes-integrations.md#external-service-forwarding)
 for the kube-proxy profile.
 
-A LoadBalancer Service's status points at a node's `InternalIP`, and every
-server and node listens on the Service's own ports (TCP), not only on its
-NodePorts, like k3s's servicelb: an ingress controller's Service on 80 and
-443 answers on every machine's 80 and 443, so a DNS record or the
-`ExternalIP` of any node reaches it. Open those ports in the VM's security
-group. A port the machine already uses (sshd's 22, the API's 6443) stays
-with its owner and the node agent logs it; the NodePort still answers, and
-the port is tried again whenever the Services change. Two Services on one
-port: the first by namespace and name gets it. `--disable-loadbalancer-ports`
-on `apiserver` and `agent` keeps only the NodePorts (k3s's
-`--disable=servicelb`). Dev clusters publish both on the host's loopback
-instead ([dev.md](dev.md)).
+The bundled controller owns classless `type: LoadBalancer` Services by
+default. It publishes a node address in `.status.loadBalancer`, preferring
+a ready node and its `ExternalIP` when available. Agents listen on the
+Service's TCP ports. Dev clusters publish those ports on the host's
+loopback. Open these ports in the VM's security group when exposing them
+publicly. A port already in use stays with its owner, and the agent logs
+the bind failure and retries when Services change. When two bundled
+Services request the same port, the first by namespace and name gets it.
+NodePorts and health check ports take precedence.
+
+Set `spec.loadBalancerClass` to the class of an external controller to
+use it alongside bundled classless Services. Use a Kubernetes qualified
+name such as `example.net/frontend`. The API accepts a class on creation
+or when changing another Service type to `LoadBalancer`. It rejects
+adding, changing or removing a class while the type stays `LoadBalancer`.
+Changing away from `LoadBalancer` drops the inherited class and clears
+the load balancer status. The external controller manages its own
+frontend, status and cleanup finalizers. litek8s leaves external status
+alone, including when the external controller is unavailable.
+Bundled Service-port listeners close when deletion starts. NodePorts and
+health checks remain available until Service deletion completes.
+
+For a provider that watches classless Services, set
+`--loadbalancer-owner=external` on every API server. In a dev cluster,
+set `integrations.loadBalancerOwner: external` in `config.yaml` and
+restart the cluster. Agents learn the setting on connection. Upgrade all
+servers and agents before using mixed ownership or switching the owner.
+The API server logs a warning if an older agent connects in external mode.
+Check the setting at `/litek8s/v1/integrations`. Existing classless
+Services retain their last published status during the switch until the
+new owner updates it. For migration with overlapping frontends, create a
+second Service, confirm its new address and health, switch traffic, then
+delete the old Service and let its owner finish cleanup. Before returning
+classless ownership to bundled, have the external controller clean up
+its classless frontends and stop it from managing those Services.
+
+ClusterIP, DNS, Endpoints, EndpointSlices, TCP NodePorts and health check
+ports are available under either ownership mode. The API allocates data
+NodePorts by default. `allocateLoadBalancerNodePorts: false` skips new
+automatic allocation and keeps explicit or existing NodePorts until
+they are removed from `spec.ports[].nodePort`. Use it for a provider
+that routes directly to Pods. The bundled frontend can relay directly
+from the Service port when automatic NodePorts are disabled.
+
+For a LoadBalancer with `externalTrafficPolicy: Local`, the API allocates
+`healthCheckNodePort` from the same range as NodePorts even when data
+NodePort allocation is off. An HTTP request to that port on each node
+returns 200 when the node has a ready local endpoint and its Service
+rules are current. A rule update that has been failing for 60 seconds or
+an empty local endpoint set returns 503. External connections to Local
+NodePorts use ready endpoints on the receiving node. Connections made
+from that node's host network can also reach ready endpoints on other
+nodes. For runtime-owned Pod addresses, a host client using its own Local
+NodePort reaches the selected Service endpoint directly. Across WireGuard,
+the endpoint sees the originating node's advertised IP on direct and
+relayed routes once the destination agent confirms that it installed the
+origin's source mapping. Until then, the proxy uses its ordinary connection
+to the selected endpoint. On the bundled Linux Pod bridge, a Pod can also
+reach cluster-wide endpoints through another node's Local TCP NodePort. The proxy uses
+`TPROXY` and policy routing on the bridge to preserve the destination
+seen by egress NetworkPolicy. For those Pod clients, the backend sees the
+source address of the proxy's connection. A bundled status address can
+point at a node without a local
+endpoint. Use `Cluster` traffic policy for the bundled frontend if Pods
+may run on different nodes. With Local policy and an external frontend,
+configure the provider to probe the health check port on each node.
+
+`--disable-loadbalancer-ports` on a server or agent suppresses the
+bundled Service-port listeners on that node. It is a node setting.
+Use the owner setting for a cluster-wide handoff.
 
 A server with LoadBalancer ports leaves 443 to them: its API server opens no
 extra in-cluster port (`--in-cluster-port`, 443 otherwise), and pods reach it
 through the `kubernetes` Service's ClusterIP, which forwards to its own port
 (6443). `--in-cluster-port 443` brings the extra port back; a LoadBalancer
 Service on 443 then answers on the other nodes only.
+
+The [Piece 11 acceptance case](../compat/cases/S11-loadbalancer.sh)
+uses a disposable two-node IPv4 cluster. Run it with
+`SPEC12_LB_MODE=bundled`, `external`, or `reference` and the corresponding
+isolated kubeconfig using `compat/run.sh --tiers S11`. The reference
+cluster runs stock kubeadm Kubernetes v1.33.13 with kube-proxy. The case
+uses a status write to stand in for the external controller. Set
+`SPEC12_RESTART_HOOK` to an executable that restarts the test API server
+when called with `server` to check status and node listeners across restart.
 
 ## NetworkPolicies
 

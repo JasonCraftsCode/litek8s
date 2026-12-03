@@ -903,6 +903,176 @@ async fn concurrent_service_creates_get_distinct_addresses() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn dry_run_and_rejected_services_release_their_allocations() -> Result<()> {
+    const PATH: &str = "/api/v1/namespaces/default/services";
+    let addr = start().await?;
+    let service = |name, port| json!({
+        "metadata": {"name": name},
+        "spec": {
+            "type": "LoadBalancer", "externalTrafficPolicy": "Local",
+            "ports": [{"port": port}],
+        },
+    });
+    let (code, dry) = post(&addr, &format!("{PATH}?dryRun=All"), service("dry", 80)).await?;
+    assert_eq!(code, 201, "{dry}");
+    let (code, invalid) = post(&addr, PATH, service("invalid", 0)).await?;
+    assert_eq!(code, 422, "{invalid}");
+    let (code, stored) = post(&addr, PATH, service("actual", 80)).await?;
+    assert_eq!(code, 201, "{stored}");
+    for field in ["/spec/clusterIP", "/spec/ports/0/nodePort", "/spec/healthCheckNodePort"] {
+        assert!(dry.pointer(field).is_some(), "{dry}");
+        assert_eq!(dry.pointer(field), stored.pointer(field), "{field}");
+    }
+    Ok(())
+}
+
+async fn patch_service(addr: &str, name: &str, subresource: &str, patch: Value) -> Result<(u16, Value)> {
+    call(addr, "PATCH", &format!("/api/v1/namespaces/default/services/{name}{subresource}"), "application/merge-patch+json", &patch.to_string()).await
+}
+
+#[tokio::test]
+async fn load_balancer_class_follows_service_type_transitions() -> Result<()> {
+    let addr = start().await?;
+    let base = "/api/v1/namespaces/default/services";
+    let create = |kind, class: Value| json!({"metadata": {"name": "front"}, "spec": {
+        "type": kind, "loadBalancerClass": class, "ports": [{"port": 80}]
+    }});
+    for (kind, class) in [("ClusterIP", json!("example.net/front")), ("LoadBalancer", json!("")), ("LoadBalancer", json!("Bad.Prefix/front")), ("LoadBalancer", json!(42))] {
+        let (code, result) = post(&addr, base, create(kind, class)).await?;
+        assert_eq!(code, 422, "{result}");
+        assert_eq!(result["details"]["causes"][0]["field"], "spec.loadBalancerClass");
+    }
+    let (code, svc) = post(&addr, base, create("LoadBalancer", Value::Null)).await?;
+    assert_eq!(code, 201, "{svc}");
+    assert!(svc["spec"].get("loadBalancerClass").is_none());
+    let class = "example.net/Front_1";
+    let (code, result) = patch_service(&addr, "front", "", json!({"spec": {"loadBalancerClass": class}})).await?;
+    assert_eq!(code, 422, "{result}");
+    assert_eq!(patch_service(&addr, "front", "", json!({"spec": {"type": "ClusterIP"}})).await?.0, 200);
+    let (code, svc) = patch_service(&addr, "front", "", json!({"spec": {"type": "LoadBalancer", "loadBalancerClass": class}})).await?;
+    assert_eq!(code, 200, "{svc}");
+    assert_eq!(svc["spec"]["loadBalancerClass"], class);
+    for new_class in [Value::Null, json!("other"), json!("")] {
+        let (code, result) = patch_service(&addr, "front", "", json!({"spec": {"loadBalancerClass": new_class}})).await?;
+        assert_eq!(code, 422, "{result}");
+        assert_eq!(result["details"]["causes"][0]["field"], "spec.loadBalancerClass");
+    }
+    let status = json!({"loadBalancer": {"ingress": [{"hostname": "front.example.net"}]}});
+    assert_eq!(patch_service(&addr, "front", "/status", json!({"status": status})).await?.0, 200);
+    let (code, result) = patch_service(&addr, "front", "", json!({"spec": {"type": "NodePort", "loadBalancerClass": "other"}})).await?;
+    assert_eq!(code, 422, "{result}");
+    let (code, svc) = patch_service(&addr, "front", "", json!({"spec": {"type": "NodePort"}})).await?;
+    assert_eq!(code, 200, "{svc}");
+    assert!(svc["spec"].get("loadBalancerClass").is_none());
+    assert_eq!(svc["status"]["loadBalancer"], json!({}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_load_balancer_node_ports_and_health_checks_allocate_independently() -> Result<()> {
+    let addr = start().await?;
+    let base = "/api/v1/namespaces/default/services";
+    let manifest = json!({"metadata": {"name": "external"}, "spec": {
+        "type": "LoadBalancer", "loadBalancerClass": "example.net/front", "externalTrafficPolicy": "Local",
+        "allocateLoadBalancerNodePorts": false, "ports": [{"port": 80}]
+    }});
+    let (code, external) = post(&addr, base, manifest.clone()).await?;
+    assert_eq!(code, 201, "{external}");
+    assert!(external["spec"]["ports"][0].get("nodePort").is_none());
+    let health = external["spec"]["healthCheckNodePort"].as_i64().context("missing health check port")?;
+    let (code, replaced) = call(
+        &addr,
+        "PUT",
+        &format!("{base}/external"),
+        "application/json",
+        &manifest.to_string(),
+    )
+    .await?;
+    assert_eq!(code, 200, "{replaced}");
+    assert_eq!(replaced["spec"]["healthCheckNodePort"], health);
+    let node_port = |name, np| json!({"metadata": {"name": name}, "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": np}]}});
+    let (code, result) = post(&addr, base, node_port("collision", health)).await?;
+    assert_eq!(code, 422, "{result}");
+    let (code, with_node_port) = patch_service(&addr, "external", "", json!({"spec": {"ports": [{"port": 80, "nodePort": 32080}]}})).await?;
+    assert_eq!(code, 200, "{with_node_port}");
+    assert_eq!(with_node_port["spec"]["ports"][0]["nodePort"], 32080);
+    assert_eq!(with_node_port["spec"]["healthCheckNodePort"], health);
+    let (code, result) = patch_service(&addr, "external", "", json!({"spec": {"healthCheckNodePort": 32081}})).await?;
+    assert_eq!(code, 422, "{result}");
+    let (code, cluster) = patch_service(&addr, "external", "", json!({"spec": {"externalTrafficPolicy": "Cluster", "ports": [{"port": 80}]}})).await?;
+    assert_eq!(code, 200, "{cluster}");
+    assert!(cluster["spec"].get("healthCheckNodePort").is_none());
+    assert!(cluster["spec"]["ports"][0].get("nodePort").is_none());
+    assert_eq!(post(&addr, base, node_port("reused", health)).await?.0, 201);
+    assert_eq!(post(&addr, base, node_port("reused-data-port", 32080)).await?.0, 201);
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_node_ports_survive_replacement_and_mixed_protocols_share_one() -> Result<()> {
+    let addr = start().await?;
+    let base = "/api/v1/namespaces/default/services";
+    let web = format!("{base}/web");
+    let replace = |body: Value| {
+        let addr = addr.clone();
+        let web = web.clone();
+        async move { call(&addr, "PUT", &web, "application/json", &body.to_string()).await }
+    };
+    let created = json!({"metadata": {"name": "web"}, "spec": {"type": "NodePort", "ports": [
+        {"name": "http", "port": 80, "protocol": "TCP"}
+    ]}});
+    let (code, svc) = post(&addr, base, created).await?;
+    assert_eq!(code, 201, "{svc}");
+    let node_port = svc["spec"]["ports"][0]["nodePort"].as_i64().context("allocated nodePort")?;
+    let put = |port, protocol, name| json!({"metadata": {"name": "web"}, "spec": {"type": "NodePort", "ports": [
+        {"name": name, "port": port, "protocol": protocol}
+    ]}});
+    let (code, renamed_port) = replace(put(81, "TCP", "http")).await?;
+    assert_eq!(code, 200, "{renamed_port}");
+    assert_eq!(renamed_port["spec"]["ports"][0]["nodePort"], node_port);
+    let (code, renamed_protocol) = replace(put(81, "UDP", "http")).await?;
+    assert_eq!(code, 200, "{renamed_protocol}");
+    assert_eq!(renamed_protocol["spec"]["ports"][0]["nodePort"], node_port);
+    let (code, renamed) = replace(put(81, "UDP", "https")).await?;
+    assert_eq!(code, 200, "{renamed}");
+    assert_ne!(renamed["spec"]["ports"][0]["nodePort"], node_port);
+
+    let mixed = json!({"metadata": {"name": "dns"}, "spec": {"type": "NodePort", "ports": [
+        {"name": "dns-tcp", "port": 53, "protocol": "TCP"},
+        {"name": "dns-udp", "port": 53, "protocol": "UDP"}
+    ]}});
+    let (code, dns) = post(&addr, base, mixed).await?;
+    assert_eq!(code, 201, "{dns}");
+    let shared = dns["spec"]["ports"][0]["nodePort"].as_i64().context("tcp nodePort")?;
+    assert_eq!(dns["spec"]["ports"][1]["nodePort"], shared);
+    assert_ne!(shared, renamed["spec"]["ports"][0]["nodePort"]);
+    let moved = json!({"metadata": {"name": "dns"}, "spec": {"type": "NodePort", "ports": [
+        {"name": "dns-tcp", "port": 54, "protocol": "TCP"},
+        {"name": "dns-udp", "port": 53, "protocol": "UDP"}
+    ]}});
+    let (code, kept) = call(&addr, "PUT", &format!("{base}/dns"), "application/json", &moved.to_string()).await?;
+    assert_eq!(code, 200, "{kept}");
+    assert_eq!(kept["spec"]["ports"][0]["nodePort"], shared);
+    assert_eq!(kept["spec"]["ports"][1]["nodePort"], shared);
+    let hinted = json!({"metadata": {"name": "hinted"}, "spec": {"type": "NodePort", "ports": [
+        {"name": "dns-udp", "port": 53, "protocol": "UDP"},
+        {"name": "dns-tcp", "port": 53, "protocol": "TCP", "nodePort": 30153}
+    ]}});
+    let (code, hinted) = post(&addr, base, hinted).await?;
+    assert_eq!(code, 201, "{hinted}");
+    assert_eq!(hinted["spec"]["ports"][0]["nodePort"], 30153);
+    assert_eq!(hinted["spec"]["ports"][1]["nodePort"], 30153);
+    let split = json!({"metadata": {"name": "split"}, "spec": {"type": "NodePort", "ports": [
+        {"name": "http", "port": 80, "protocol": "TCP"},
+        {"name": "https", "port": 443, "protocol": "TCP"}
+    ]}});
+    let (code, split) = post(&addr, base, split).await?;
+    assert_eq!(code, 201, "{split}");
+    assert_ne!(split["spec"]["ports"][0]["nodePort"], split["spec"]["ports"][1]["nodePort"]);
+    Ok(())
+}
+
 /// An API server with the built-in observability store and the aggregator's
 /// availability loop, and the store to feed node samples into.
 async fn start_with_metrics() -> Result<(String, Arc<litek8s::obs::server::Obs>)> {

@@ -206,6 +206,9 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
 /// Mutating webhooks only. Pod matchLabelKeys expansion runs after this and
 /// before [`validate`].
 pub(crate) async fn mutate(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
+    if defaults_service(a) {
+        ApiState::default_service_fields(a.rt, obj)?;
+    }
     webhooks(api, a, obj, true).await
 }
 
@@ -218,6 +221,11 @@ pub(crate) async fn validate(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut 
     }
     validating_policies(api, a, obj)?;
     Ok(())
+}
+
+fn defaults_service(a: &Attributes<'_>) -> bool {
+    a.rt.group.is_empty() && a.rt.plural == "services" && a.sub.is_none()
+        && matches!(a.operation, "CREATE" | "UPDATE")
 }
 
 async fn webhooks(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value, mutating_pass: bool) -> Result<(), ApiError> {
@@ -283,6 +291,9 @@ async fn webhooks(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value, muta
                                             format!("admission webhook \"{hook_name}\" returned an invalid patch: {error}"),
                                         )
                                     })?;
+                                }
+                                if defaults_service(a) {
+                                    ApiState::default_service_fields(a.rt, obj)?;
                                 }
                             }
                         }
@@ -1411,6 +1422,203 @@ pub(super) mod tests {
                     assert_eq!(stored["status"], body["status"]);
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn service_allocations_follow_mutation_and_status_preserves_the_spec() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|path: &str, body: &Value| {
+            if path.starts_with("/validate") {
+                return review(body, json!({"allowed": true}));
+            }
+            let ops = if body.pointer("/request/subResource").and_then(Value::as_str) == Some("status") {
+                json!([{"op": "replace", "path": "/spec/ports/0/port", "value": 9000}])
+            } else {
+                json!([
+                    {"op": "replace", "path": "/spec/type", "value": "LoadBalancer"},
+                    {"op": "add", "path": "/spec/externalTrafficPolicy", "value": "Local"},
+                ])
+            };
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(ops)}))
+        })).await;
+        let rules = json!([{
+            "operations": ["CREATE", "UPDATE"], "apiGroups": [""], "apiVersions": ["v1"],
+            "resources": ["services", "services/status"],
+        }]);
+        webhook_config(&api, true, "mutate", json!([url_hook("mutate.example.com", &s, "/mutate", json!({"rules": rules}))]));
+        webhook_config(&api, false, "validate", json!([url_hook("validate.example.com", &s, "/validate", json!({"rules": rules}))]));
+        let rt = api.resource("", "services").unwrap();
+        let object = json!({
+            "metadata": {"name": "svc", "namespace": "default"},
+            "spec": {"type": "ClusterIP", "ports": [{"port": 80}]},
+        });
+        let mut allocation = api.service_allocation(false);
+        let object = api.admit_write(&attrs(&rt, "CREATE"), object, &mut allocation).await.unwrap();
+        assert_eq!(object["spec"]["type"], "LoadBalancer");
+        assert!(object["spec"]["healthCheckNodePort"].is_number(), "{object}");
+        assert!(object["spec"]["ports"][0]["nodePort"].is_number(), "{object}");
+        let status = Attributes { sub: Some("status"), old: Some(&object), ..attrs(&rt, "UPDATE") };
+        let updated = api.admit_write(&status, object.clone(), &mut allocation).await.unwrap();
+        assert_eq!(updated["spec"], object["spec"]);
+        let seen = s.seen.lock().unwrap();
+        for (_, request) in seen.iter().filter(|(path, _)| path.starts_with("/validate")) {
+            assert_eq!(request.pointer("/request/object/spec"), Some(&object["spec"]));
+        }
+        assert_eq!(seen.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn mutating_webhooks_see_load_balancer_defaults_before_allocation() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|_: &str, body: &Value| review(body, json!({"allowed": true})))).await;
+        let rules = json!([{
+            "operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["services"],
+        }]);
+        webhook_config(&api, true, "mutate", json!([url_hook("mutate.example.com", &s, "/mutate", json!({"rules": rules}))]));
+        webhook_config(&api, false, "validate", json!([url_hook("validate.example.com", &s, "/validate", json!({"rules": rules}))]));
+        let rt = api.resource("", "services").unwrap();
+        let object = json!({
+            "metadata": {"name": "svc", "namespace": "default"},
+            "spec": {"type": "LoadBalancer", "ports": [{"port": 80}]},
+        });
+        let mut allocation = api.service_allocation(false);
+        let stored = api.admit_write(&attrs(&rt, "CREATE"), object, &mut allocation).await.unwrap();
+        assert!(stored["spec"]["ports"][0]["nodePort"].is_number(), "{stored}");
+        assert_eq!(stored["spec"]["allocateLoadBalancerNodePorts"], true);
+        assert_eq!(stored["spec"]["externalTrafficPolicy"], "Cluster");
+        let seen = s.seen.lock().unwrap();
+        let mutate = seen.iter().find(|(path, _)| path.starts_with("/mutate")).unwrap();
+        let spec = &mutate.1["request"]["object"]["spec"];
+        assert_eq!(spec["allocateLoadBalancerNodePorts"], true);
+        assert_eq!(spec["externalTrafficPolicy"], "Cluster");
+        assert!(spec["ports"][0].get("nodePort").is_none(), "allocation follows mutation: {spec}");
+        let validate = seen.iter().find(|(path, _)| path.starts_with("/validate")).unwrap();
+        assert_eq!(validate.1["request"]["object"]["spec"], stored["spec"]);
+    }
+
+    #[tokio::test]
+    async fn each_webhook_sees_service_defaults_and_ports_are_reserved_after_mutation() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|path: &str, body: &Value| {
+            if path.starts_with("/second") {
+                return review(body, json!({"allowed": true}));
+            }
+            let ops = json!([{"op": "replace", "path": "/spec/type", "value": "LoadBalancer"}]);
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(ops)}))
+        }))
+        .await;
+        let rules = json!([{
+            "operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["services"],
+        }]);
+        webhook_config(&api, true, "a-first", json!([url_hook("first.example.com", &s, "/first", json!({"rules": rules.clone()}))]));
+        webhook_config(&api, true, "b-second", json!([url_hook("second.example.com", &s, "/second", json!({"rules": rules}))]));
+        let rt = api.resource("", "services").unwrap();
+        let object = json!({
+            "metadata": {"name": "svc", "namespace": "default"},
+            "spec": {"ports": [{"port": 80}]},
+        });
+        let mut allocation = api.service_allocation(false);
+        let stored = api.admit_write(&attrs(&rt, "CREATE"), object, &mut allocation).await.unwrap();
+        let node_port = stored["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+        assert_eq!(stored["spec"]["type"], "LoadBalancer");
+        assert_eq!(stored["spec"]["sessionAffinity"], "None");
+        assert_eq!(stored["spec"]["allocateLoadBalancerNodePorts"], true);
+        assert_eq!(stored["spec"]["externalTrafficPolicy"], "Cluster");
+        let (first, second) = {
+            let seen = s.seen.lock().unwrap();
+            let first = seen.iter().find(|(path, _)| path.starts_with("/first")).unwrap().1["request"]["object"]["spec"].clone();
+            let second = seen.iter().find(|(path, _)| path.starts_with("/second")).unwrap().1["request"]["object"]["spec"].clone();
+            (first, second)
+        };
+        assert_eq!(first["type"], "ClusterIP");
+        assert_eq!(first["sessionAffinity"], "None");
+        assert!(first.get("allocateLoadBalancerNodePorts").is_none(), "{first}");
+        assert!(first.get("externalTrafficPolicy").is_none(), "{first}");
+        assert!(first["ports"][0].get("nodePort").is_none(), "{first}");
+        assert_eq!(second["type"], "LoadBalancer");
+        assert_eq!(second["sessionAffinity"], "None");
+        assert_eq!(second["allocateLoadBalancerNodePorts"], true);
+        assert_eq!(second["externalTrafficPolicy"], "Cluster");
+        assert!(second["ports"][0].get("nodePort").is_none(), "allocation follows every webhook: {second}");
+        let clash = json!({
+            "metadata": {"name": "other", "namespace": "default"},
+            "spec": {"type": "NodePort", "ports": [{"port": 81, "nodePort": node_port}]},
+        });
+        let mut other = api.service_allocation(false);
+        let err = api.admit_write(&Attributes { name: "other", ..attrs(&rt, "CREATE") }, clash, &mut other).await.unwrap_err();
+        assert!(err.message.contains(&node_port.to_string()), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn client_ip_timeout_and_empty_protocol_are_defaulted_between_webhooks() {
+        let api = api();
+        let s = server(Duration::ZERO, Box::new(|path: &str, body: &Value| {
+            if path.starts_with("/third") {
+                return review(body, json!({"allowed": true}));
+            }
+            if path.starts_with("/second") && body["request"]["name"] == "switch-affinity" {
+                let ops = json!([{"op": "replace", "path": "/spec/sessionAffinity", "value": "None"}]);
+                return review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(ops)}));
+            }
+            if path.starts_with("/second") {
+                return review(body, json!({"allowed": true}));
+            }
+            let ops = json!([
+                {"op": "replace", "path": "/spec/type", "value": "LoadBalancer"},
+                {"op": "replace", "path": "/spec/sessionAffinity", "value": "ClientIP"},
+                {"op": "replace", "path": "/spec/ports/0/protocol", "value": ""},
+                {"op": "add", "path": "/spec/ports/-", "value": {"name": "dns", "port": 53, "protocol": "UDP"}}
+            ]);
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(ops)}))
+        }))
+        .await;
+        let rules = json!([{
+            "operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["services"],
+        }]);
+        webhook_config(&api, true, "a-first", json!([url_hook("first.example.com", &s, "/first", json!({"rules": rules.clone()}))]));
+        webhook_config(&api, true, "b-second", json!([url_hook("second.example.com", &s, "/second", json!({"rules": rules.clone()}))]));
+        webhook_config(&api, true, "c-third", json!([url_hook("third.example.com", &s, "/third", json!({"rules": rules}))]));
+        let rt = api.resource("", "services").unwrap();
+        let object = json!({
+            "metadata": {"name": "svc", "namespace": "default"},
+            "spec": {"ports": [{"name": "http", "port": 80, "protocol": ""}]},
+        });
+        let mut allocation = api.service_allocation(false);
+        let stored = api.admit_write(&attrs(&rt, "CREATE"), object, &mut allocation).await.unwrap();
+        assert_eq!(stored["spec"]["sessionAffinity"], "ClientIP");
+        assert_eq!(stored["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"], 10800);
+        assert_eq!(stored["spec"]["ports"][0]["protocol"], "TCP");
+        assert_eq!(stored["spec"]["ports"][1]["protocol"], "UDP");
+        assert!(stored["spec"]["ports"][0]["nodePort"].is_number(), "{stored}");
+        let (first, second) = {
+            let seen = s.seen.lock().unwrap();
+            let first = seen.iter().find(|(path, _)| path.starts_with("/first")).unwrap().1["request"]["object"]["spec"].clone();
+            let second = seen.iter().find(|(path, _)| path.starts_with("/second")).unwrap().1["request"]["object"]["spec"].clone();
+            (first, second)
+        };
+        assert_eq!(first["ports"][0]["protocol"], "TCP");
+        assert!(first.get("sessionAffinityConfig").is_none(), "{first}");
+        assert_eq!(second["sessionAffinity"], "ClientIP");
+        assert_eq!(second["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"], 10800);
+        assert_eq!(second["ports"][0]["protocol"], "TCP");
+        assert_eq!(second["ports"][1]["protocol"], "UDP");
+        assert_eq!(second["externalTrafficPolicy"], "Cluster");
+        assert_eq!(second["allocateLoadBalancerNodePorts"], true);
+        assert!(second["ports"][0].get("nodePort").is_none(), "allocation follows every webhook: {second}");
+        let switched = json!({
+            "metadata": {"name": "switch-affinity", "namespace": "default"},
+            "spec": {"ports": [{"name": "http", "port": 81, "protocol": ""}]},
+        });
+        let mut allocation = api.service_allocation(false);
+        let stored = api.admit_write(&Attributes { name: "switch-affinity", ..attrs(&rt, "CREATE") }, switched, &mut allocation)
+            .await.unwrap();
+        let seen = s.seen.lock().unwrap();
+        let third = &seen.iter().find(|(path, value)| path.starts_with("/third") && value["request"]["name"] == "switch-affinity")
+            .unwrap().1["request"]["object"]["spec"];
+        for spec in [third, &stored["spec"]] {
+            assert_eq!(spec["sessionAffinity"], "None");
+            assert!(spec.get("sessionAffinityConfig").is_none(), "{spec}");
         }
     }
 

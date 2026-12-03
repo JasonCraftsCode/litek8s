@@ -2668,18 +2668,51 @@ fn service_health_port(spec: &Value) -> Option<i64> {
     spec.get("healthCheckNodePort").and_then(Value::as_i64).filter(|port| *port != 0)
 }
 
+fn service_health_port_unset(spec: &Value) -> bool {
+    spec.get("healthCheckNodePort").is_none_or(|v| v.is_null() || v.as_i64() == Some(0))
+}
+
 fn settle_service_health_port(spec: &mut Value, old: Option<&Value>) {
     let Some(old) = old.map(|old| &old["spec"]).filter(|old| service_needs_health_port(old)) else {
         return;
     };
     let prior = service_health_port(old);
-    let port = service_health_port(spec);
     if service_needs_health_port(spec) {
-        if port.is_none() && let Some(prior) = prior {
+        if service_health_port_unset(spec) && let Some(prior) = prior {
             spec["healthCheckNodePort"] = json!(prior);
         }
-    } else if port == prior && let Some(spec) = spec.as_object_mut() {
+    } else if spec.get("healthCheckNodePort") == old.get("healthCheckNodePort")
+        && let Some(spec) = spec.as_object_mut()
+    {
         spec.remove("healthCheckNodePort");
+    }
+}
+
+const CLIENT_IP_AFFINITY_SECONDS: i64 = 10800;
+
+/// Fill a missing ClientIP timeout. An explicit timeout, including one a
+/// webhook just wrote, stays as it is.
+fn default_client_ip_timeout(spec: &mut serde_json::Map<String, Value>) {
+    match spec.get("sessionAffinity").and_then(Value::as_str) {
+        Some("ClientIP") => {}
+        Some("None") => {
+            spec.remove("sessionAffinityConfig");
+            return;
+        }
+        _ => return,
+    }
+    let config = spec.entry("sessionAffinityConfig").or_insert_with(|| json!({}));
+    if config.is_null() {
+        *config = json!({});
+    }
+    let Some(config) = config.as_object_mut() else { return };
+    let client = config.entry("clientIP").or_insert_with(|| json!({}));
+    if client.is_null() {
+        *client = json!({});
+    }
+    let Some(client) = client.as_object_mut() else { return };
+    if client.get("timeoutSeconds").is_none_or(|value| value.is_null()) {
+        client.insert("timeoutSeconds".into(), json!(CLIENT_IP_AFFINITY_SECONDS));
     }
 }
 
@@ -2819,6 +2852,7 @@ pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Op
             "enableCsi": state.integrations.enable_csi,
             "hpaController": state.integrations.hpa_controller,
             "scheduler": state.integrations.scheduler,
+            "loadBalancerOwner": state.integrations.loadbalancer_owner,
             "enableRolloutPolicy": state.integrations.enable_rollout_policy,
         }))),
         ["version"] if get => Ok(json_response(StatusCode::OK, &discovery::version())),
@@ -5963,6 +5997,11 @@ impl ApiState {
             .map_err(|error| ApiError::from_store(error, rt, name))
     }
 
+    pub(super) fn default_service_fields(rt: &ResourceType, obj: &mut Value) -> Result<(), ApiError> {
+        let name = name_of(obj);
+        Self::default_service_spec(obj).map(|_| ()).map_err(|e| ApiError::invalid(rt, &name, e))
+    }
+
     fn default_service_spec(obj: &mut Value) -> Result<&mut Value, String> {
         let object = obj.as_object_mut().ok_or("the Service must be an object")?;
         let spec = object.entry("spec").or_insert_with(|| json!({}));
@@ -5975,7 +6014,7 @@ impl ApiState {
             Value::String(_) => {}
             _ => return Err("spec.type must be a string".into()),
         }
-        if spec["type"] != "ExternalName" && spec.get("sessionAffinity").is_none() {
+        if spec.get("sessionAffinity").is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
             spec["sessionAffinity"] = json!("None");
         }
         if let Some(ports) = spec.get_mut("ports") {
@@ -5984,7 +6023,7 @@ impl ApiState {
                 if !port.is_object() {
                     return Err("spec.ports must contain objects".into());
                 }
-                if port.get("protocol").is_none() {
+                if port.get("protocol").is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
                     port["protocol"] = json!("TCP");
                 }
                 // Unset, 0 or "" (protobuf clients always send one) means the port.
@@ -5992,6 +6031,18 @@ impl ApiState {
                     port["targetPort"] = port.get("port").cloned().unwrap_or(Value::Null);
                 }
             }
+        }
+        let spec_fields = spec.as_object_mut().unwrap();
+        default_client_ip_timeout(spec_fields);
+        if spec["type"] == "LoadBalancer"
+            && spec.get("allocateLoadBalancerNodePorts").is_none_or(Value::is_null)
+        {
+            spec["allocateLoadBalancerNodePorts"] = json!(true);
+        }
+        if super::service::externally_accessible_spec(spec)
+            && spec.get("externalTrafficPolicy").is_none_or(|p| p.is_null() || p.as_str() == Some(""))
+        {
+            spec["externalTrafficPolicy"] = json!("Cluster");
         }
         Ok(spec)
     }
@@ -6004,9 +6055,30 @@ impl ApiState {
         allocation: &mut ServiceAllocation<'_>,
     ) -> Result<(), ApiError> {
         let name = name_of(obj);
-        let spec = Self::default_service_spec(obj).map_err(|error| ApiError::invalid(rt, &name, error))?;
+        Self::default_service_fields(rt, obj)?;
+        let load_balancer = super::service::is_load_balancer(obj);
+        let externally_accessible = super::service::externally_accessible(obj);
+        obj["status"] = old.and_then(|old| old.get("status")).cloned()
+            .unwrap_or_else(|| json!({"loadBalancer": {}}));
+        if !load_balancer && let Some(status) = obj["status"].as_object_mut() {
+            status.insert("loadBalancer".into(), json!({}));
+        }
+        let spec = &mut obj["spec"];
+        if !load_balancer && old.is_some_and(super::service::is_load_balancer) {
+            for field in ["loadBalancerClass", "allocateLoadBalancerNodePorts"] {
+                if spec.get(field) == old.and_then(|o| o["spec"].get(field)) {
+                    spec.as_object_mut().unwrap().remove(field);
+                }
+            }
+        }
+        if !externally_accessible && old.is_some_and(super::service::externally_accessible)
+            && spec.get("externalTrafficPolicy") == old.and_then(|o| o["spec"].get("externalTrafficPolicy"))
+        {
+            spec.as_object_mut().unwrap().remove("externalTrafficPolicy");
+        }
         let svc_type = spec["type"].as_str().unwrap();
         let uses_node_ports = matches!(svc_type, "NodePort" | "LoadBalancer");
+        let auto = !load_balancer || spec.get("allocateLoadBalancerNodePorts").and_then(Value::as_bool) != Some(false);
         settle_service_health_port(spec, old);
         // Drop fields that are unused by the effective Service type.
         if !uses_node_ports {
@@ -6016,9 +6088,6 @@ impl ApiState {
                         m.remove("nodePort");
                     }
                 }
-            }
-            if let Some(m) = spec.as_object_mut() {
-                m.remove("healthCheckNodePort");
             }
         }
         if spec["type"] == "ExternalName" {
@@ -6033,6 +6102,9 @@ impl ApiState {
             .map_err(|error| ApiError::invalid(rt, &name, error))?;
         if uses_node_ports {
             let old_ports: Vec<Value> = old
+                .filter(|old| super::service::has_node_ports(old)
+                    && (!super::service::is_load_balancer(old)
+                        || old.pointer("/spec/allocateLoadBalancerNodePorts").and_then(Value::as_bool) != Some(false)))
                 .and_then(|o| o.pointer("/spec/ports"))
                 .and_then(Value::as_array)
                 .cloned()
@@ -6089,7 +6161,7 @@ impl ApiState {
                 }
                 reserve_service_port(*dry_run, &old_numbers, &mut pool, reserved, &mut used, port);
             }
-            if old.is_none() {
+            if auto && old.is_none() {
                 let mut hinted: HashMap<i64, i64> = HashMap::new();
                 if let Some(ports) = spec.get("ports").and_then(Value::as_array) {
                     for port in ports {
@@ -6131,7 +6203,7 @@ impl ApiState {
                         chosen.insert(number, np);
                     }
                 }
-            } else if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
+            } else if auto && let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
                 // The last stored port of a name keeps that NodePort, including "".
                 let mut by_name: HashMap<String, i64> = HashMap::new();
                 for old_port in &old_ports {
@@ -6173,7 +6245,7 @@ impl ApiState {
                     port["nodePort"] = json!(np);
                 }
             }
-            if service_needs_health_port(spec) && requested_health.is_none() {
+            if service_needs_health_port(spec) && service_health_port_unset(spec) {
                 spec["healthCheckNodePort"] = json!(allocate_service_port(
                     offset,
                     *dry_run,
@@ -6184,13 +6256,10 @@ impl ApiState {
                 )?);
             }
         }
-        if old.is_none() {
-            obj["status"] = json!({"loadBalancer": {}});
-        }
         Ok(())
     }
 
-    fn service_allocation(&self, dry_run: bool) -> ServiceAllocation<'_> {
+    pub(super) fn service_allocation(&self, dry_run: bool) -> ServiceAllocation<'_> {
         ServiceAllocation {
             pool: &self.allocated,
             reserved: Vec::new(),
@@ -6962,7 +7031,7 @@ impl ApiState {
     }
 
     /// Run built-in write rules between mutating and validating admission.
-    async fn admit_write(
+    pub(super) async fn admit_write(
         self: &Arc<Self>, attrs: &admission::Attributes<'_>, mut obj: Value, allocation: &mut ServiceAllocation<'_>,
     ) -> Result<Value, ApiError> {
         admission::mutate(self, attrs, &mut obj).await?;
@@ -8029,7 +8098,7 @@ mod tests {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
         api.create_object("", "services", Some("default"), json!({
             "metadata": {"name": "held"},
-            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30050, "ports": [{"port": 80, "nodePort": 30080}]}
+            "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "healthCheckNodePort": 30050, "ports": [{"port": 80, "nodePort": 30080}]}
         }))
         .unwrap();
         let auto = api
@@ -8053,7 +8122,7 @@ mod tests {
         let health = api
             .create_object("", "services", Some("default"), json!({
                 "metadata": {"name": "health"},
-                "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30080, "ports": [{"port": 83, "nodePort": 30081}]}
+                "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "healthCheckNodePort": 30080, "ports": [{"port": 83, "nodePort": 30081}]}
             }))
             .unwrap_err();
         assert!(
@@ -8077,12 +8146,12 @@ mod tests {
         );
         api.create_object("", "services", Some("default"), json!({
             "metadata": {"name": "health-udp"},
-            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30111, "ports": [{"name": "dns", "port": 53, "protocol": "UDP", "nodePort": 30110}]}
+            "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "healthCheckNodePort": 30111, "ports": [{"name": "dns", "port": 53, "protocol": "UDP", "nodePort": 30110}]}
         }))
         .unwrap();
         let health_on_udp = api.create_object("", "services", Some("default"), json!({
             "metadata": {"name": "health-on-udp"},
-            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30110, "ports": [{"name": "dns", "port": 54, "protocol": "UDP", "nodePort": 30113}]}
+            "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "healthCheckNodePort": 30110, "ports": [{"name": "dns", "port": 54, "protocol": "UDP", "nodePort": 30113}]}
         }))
         .unwrap_err();
         assert!(
@@ -8094,7 +8163,7 @@ mod tests {
         );
         let matched = api.create_object("", "services", Some("default"), json!({
             "metadata": {"name": "matched"},
-            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30111, "ports": [{"port": 84, "protocol": "TCP", "nodePort": 30112}]}
+            "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "healthCheckNodePort": 30111, "ports": [{"port": 84, "protocol": "TCP", "nodePort": 30112}]}
         }))
         .unwrap_err();
         assert!(matched.message.contains("spec.healthCheckNodePort: Invalid value: 30111: provided port is already allocated"), "{}", matched.message);
@@ -10176,5 +10245,56 @@ mod tests {
         assert!(csi::reconcile_namespace(&api, "localns").unwrap().is_none());
         assert!(api.get_object("", "namespaces", "", "localns").is_none());
         assert!(api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, "localns", "backup").is_none());
+    }
+    #[test]
+    fn service_defaults_fill_client_ip_timeout_and_empty_protocol_before_allocation() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let rt = api.resource("", "services").unwrap();
+        let mut plain = json!({
+            "metadata": {"name": "plain", "namespace": "default"},
+            "spec": {"ports": [{"name": "http", "port": 80, "protocol": ""}]},
+        });
+        ApiState::default_service_fields(&rt, &mut plain).unwrap();
+        assert_eq!(plain["spec"]["sessionAffinity"], "None");
+        assert!(plain["spec"].get("sessionAffinityConfig").is_none(), "{}", plain["spec"]);
+        assert_eq!(plain["spec"]["ports"][0]["protocol"], "TCP");
+        assert!(plain["spec"].get("externalTrafficPolicy").is_none(), "{}", plain["spec"]);
+        assert!(plain["spec"]["ports"][0].get("nodePort").is_none(), "{}", plain["spec"]);
+
+        let mut obj = json!({
+            "metadata": {"name": "svc", "namespace": "default"},
+            "spec": {
+                "type": "LoadBalancer",
+                "sessionAffinity": "ClientIP",
+                "sessionAffinityConfig": {"clientIP": {"timeoutSeconds": null}},
+                "ports": [
+                    {"name": "http", "port": 80, "protocol": ""},
+                    {"name": "dns", "port": 53, "protocol": "UDP"}
+                ]
+            }
+        });
+        ApiState::default_service_fields(&rt, &mut obj).unwrap();
+        assert_eq!(obj["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"], 10800);
+        assert_eq!(obj["spec"]["ports"][0]["protocol"], "TCP");
+        assert_eq!(obj["spec"]["ports"][1]["protocol"], "UDP");
+        assert_eq!(obj["spec"]["externalTrafficPolicy"], "Cluster");
+        assert_eq!(obj["spec"]["allocateLoadBalancerNodePorts"], true);
+        assert!(obj["spec"]["ports"][0].get("nodePort").is_none(), "allocation stays later: {}", obj["spec"]);
+
+        obj["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"] = json!(30);
+        obj["spec"]["ports"][0]["protocol"] = json!("");
+        ApiState::default_service_fields(&rt, &mut obj).unwrap();
+        assert_eq!(obj["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"], 30);
+        assert_eq!(obj["spec"]["ports"][0]["protocol"], "TCP");
+
+        let mut allocation = api.service_allocation(false);
+        api.default_service(&rt, &mut obj, None, &mut allocation).unwrap();
+        let node_port = obj["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+        let dns_port = obj["spec"]["ports"][1]["nodePort"].as_i64().unwrap();
+        assert!((30000..=32767).contains(&node_port) && (30000..=32767).contains(&dns_port) && node_port != dns_port);
+        assert_eq!(obj["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"], 30);
+        assert_eq!(obj["spec"]["ports"][0]["protocol"], "TCP");
+        assert_eq!(obj["spec"]["ports"][1]["protocol"], "UDP");
+        assert!(obj["spec"]["clusterIP"].as_str().unwrap().starts_with("10.43."));
     }
 }

@@ -100,6 +100,8 @@ pub struct Cluster {
     session: u64,
     seq: AtomicU64,
     inflight: Mutex<BTreeSet<u64>>,
+    store: std::sync::Weak<Store>,
+    service_writes: tokio::sync::Mutex<()>,
     reads: ReadBatcher,
     leader: watch::Receiver<bool>,
     /// One membership change at a time.
@@ -390,6 +392,8 @@ impl Cluster {
             session: sm::rand_u64(),
             seq: AtomicU64::new(0),
             inflight: Mutex::default(),
+            store: Arc::downgrade(&store),
+            service_writes: Default::default(),
             reads: ReadBatcher::default(),
             leader: leader_rx,
             membership_lock: Default::default(),
@@ -571,7 +575,28 @@ impl Cluster {
         }
     }
 
-    async fn propose(&self, mutation: Mutation, leader_only: bool) -> Result<Value, StoreError> {
+    async fn propose_with_service_ports(&self, mutation: Mutation, object: Value) -> Result<Value, StoreError> {
+        // The whole HTTP request already runs on the leader. Serialize the
+        // allocation check and proposal there. Every replica, including older
+        // versions, can then apply the same legacy mutation.
+        let _guard = self.service_writes.lock().await;
+        let unavailable = |why: &str| StoreError::Unavailable(why.into());
+        let metrics = self.raft.metrics();
+        let term = metrics.borrow().current_term;
+        let index = tokio::time::timeout(READ_TIMEOUT, self.leader_read_index()).await
+            .map_err(|_| unavailable("timed out confirming the Service writer"))?
+            .map_err(StoreError::Unavailable)?;
+        // A prior proposal could have outlived its HTTP request. Include all
+        // entries already in the local log in the allocation check.
+        if !self.wait_applied(index, READ_TIMEOUT).await {
+            return Err(unavailable("timed out waiting for pending Service writes"));
+        }
+        let store = self.store.upgrade().ok_or_else(|| unavailable("this server is shutting down"))?;
+        store.check_service_ports(&mutation.key, &object)?;
+        self.propose(mutation, true, Some(term)).await
+    }
+
+    async fn propose(&self, mutation: Mutation, leader_only: bool, expected_term: Option<u64>) -> Result<Value, StoreError> {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let acked = {
             let mut inflight = self.inflight.lock().unwrap();
@@ -579,12 +604,12 @@ impl Cluster {
             *inflight.first().unwrap()
         };
         let cmd = Command { session: self.session, seq, acked, mutation };
-        let result = self.propose_command(cmd, leader_only).await;
+        let result = self.propose_command(cmd, leader_only, expected_term).await;
         self.inflight.lock().unwrap().remove(&seq);
         result
     }
 
-    async fn propose_command(&self, cmd: Command, leader_only: bool) -> Result<Value, StoreError> {
+    async fn propose_command(&self, cmd: Command, leader_only: bool, expected_term: Option<u64>) -> Result<Value, StoreError> {
         let deadline = tokio::time::Instant::now() + PROPOSE_TIMEOUT;
         let mut last_error = String::from("no leader");
         loop {
@@ -593,6 +618,13 @@ impl Cluster {
                 return Err(StoreError::Unavailable(format!("timed out: {last_error}")));
             }
             let remaining = deadline - now;
+            if let Some(term) = expected_term {
+                let metrics = self.raft.metrics();
+                let metrics = metrics.borrow();
+                if metrics.current_term != term || metrics.current_leader != Some(self.id) {
+                    return Err(StoreError::Unavailable("Service allocation leadership changed, retry the request".into()));
+                }
+            }
             let leader = self.leader_id();
             if leader == Some(self.id) {
                 match tokio::time::timeout(remaining, self.raft.client_write(cmd.clone())).await {
@@ -810,7 +842,16 @@ impl Replicator for Cluster {
         let leader_only = LEADER_ONLY.try_with(|_| ()).is_ok();
         let shutting_down = || StoreError::Unavailable("this server is shutting down".into());
         let Some(me) = self.me.upgrade() else { return Err(shutting_down()) };
-        wait_for(async move { me.propose(mutation, leader_only).await }).unwrap_or_else(|| Err(shutting_down()))
+        wait_for(async move {
+            if mutation.key.group.is_empty() && mutation.key.resource == "services"
+                && let Some(object) = mutation.object.as_ref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+                && super::service::allocated_ports(&object).next().is_some()
+            {
+                return me.propose_with_service_ports(mutation, object).await;
+            }
+            me.propose(mutation, leader_only, None).await
+        }).unwrap_or_else(|| Err(shutting_down()))
     }
 }
 

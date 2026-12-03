@@ -39,6 +39,14 @@ pub enum Scheduler {
     External,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum LoadBalancerOwner {
+    #[default]
+    Bundled,
+    External,
+}
+
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServerIntegrations {
@@ -73,6 +81,9 @@ pub struct ServerIntegrations {
     /// Owner of the default-scheduler profile.
     #[arg(long, value_enum, default_value = "builtin")]
     pub scheduler: Scheduler,
+    /// Controller for LoadBalancer Services without a loadBalancerClass.
+    #[arg(long, value_enum, default_value = "bundled")]
+    pub loadbalancer_owner: LoadBalancerOwner,
     /// Allow Deployments to opt into rollout policies.
     #[arg(long)]
     pub enable_rollout_policy: bool,
@@ -147,6 +158,9 @@ pub struct DevIntegrations {
     pub hpa_controller: HpaController,
     #[arg(long, value_enum, default_value = "builtin")]
     pub scheduler: Scheduler,
+    #[arg(long, value_enum, default_value = "bundled")]
+    #[serde(alias = "loadBalancerOwner")]
+    pub loadbalancer_owner: LoadBalancerOwner,
     #[arg(long)]
     pub enable_rollout_policy: bool,
 }
@@ -168,6 +182,9 @@ impl DevIntegrations {
         if self.scheduler == Scheduler::External {
             args.push("--scheduler=external".into());
         }
+        if self.loadbalancer_owner == LoadBalancerOwner::External {
+            args.push("--loadbalancer-owner=external".into());
+        }
         if self.enable_rollout_policy {
             args.push("--enable-rollout-policy".into());
         }
@@ -181,6 +198,7 @@ impl From<DevIntegrations> for ServerIntegrations {
             local_provisioner: settings.local_provisioner,
             hpa_controller: settings.hpa_controller,
             scheduler: settings.scheduler,
+            loadbalancer_owner: settings.loadbalancer_owner,
             enable_rollout_policy: settings.enable_rollout_policy,
             ..Default::default()
         }

@@ -659,11 +659,7 @@ async fn device_plugin_retries_teardown_before_acknowledging_pod_deletion() -> R
     let container = runtime.run_container("sandbox", &spec).await?;
     runtime.removal_blocked.store(true, Ordering::Relaxed);
     let (tx, mut frames) = tokio::sync::mpsc::channel(8);
-    agent.link.send_replace(Some(Arc::new(Link {
-        tx,
-        pending: Default::default(),
-        next_id: Default::default(),
-    })));
+    agent.link.send_replace(Some(Arc::new(Link::new(tx))));
     agent.upsert(json!({
         "metadata": {
             "uid": "first-pod", "namespace": "default", "name": "first",
@@ -1078,11 +1074,7 @@ async fn device_plugin_keeps_devices_while_runtime_state_is_unknown() -> Result<
     runtime.run_container("sandbox", &spec).await?;
     runtime.state_unknown.store(true, Ordering::Relaxed);
     let (tx, mut frames) = tokio::sync::mpsc::channel(8);
-    agent.link.send_replace(Some(Arc::new(Link {
-        tx,
-        pending: Default::default(),
-        next_id: Default::default(),
-    })));
+    agent.link.send_replace(Some(Arc::new(Link::new(tx))));
     agent.upsert(json!({
         "metadata": {
             "uid": "first-pod", "namespace": "default", "name": "first",
@@ -1295,11 +1287,7 @@ async fn device_plugin_forced_removal_follows_a_failed_stop() -> Result<()> {
     // Keep the container listed so deletion cannot finish in adopt().
     runtime.removal_blocked.store(true, Ordering::Relaxed);
     let (tx, mut frames) = tokio::sync::mpsc::channel(8);
-    agent.link.send_replace(Some(Arc::new(Link {
-        tx,
-        pending: Default::default(),
-        next_id: Default::default(),
-    })));
+    agent.link.send_replace(Some(Arc::new(Link::new(tx))));
     agent.upsert(json!({
         "metadata": {
             "uid": "first-pod", "namespace": "default", "name": "first",
@@ -1334,7 +1322,7 @@ async fn device_plugin_forced_removal_follows_a_failed_stop() -> Result<()> {
 fn hold_link() -> Arc<crate::kube::agent::Link> {
     let (tx, mut frames) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move { while frames.recv().await.is_some() {} });
-    Arc::new(crate::kube::agent::Link { tx, pending: Default::default(), next_id: Default::default() })
+    Arc::new(crate::kube::agent::Link::new(tx))
 }
 
 fn running_pod(uid: &str) -> serde_json::Value {

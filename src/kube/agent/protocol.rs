@@ -42,6 +42,8 @@ pub const SERVICE_SNAPSHOT_BATCHES_FEATURE: &str = "service-snapshot-batches";
 pub const VOLUME_RECLAIM_FEATURE: &str = "local-volume-reclaim";
 /// The agent honors the backing choice on static local PVs.
 pub const LOCAL_BACKING_FEATURE: &str = "local-volume-backing";
+/// The agent respects the cluster's LoadBalancer owner.
+pub const LOAD_BALANCER_OWNER_FEATURE: &str = "load-balancer-owner";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -88,6 +90,8 @@ pub enum Message {
     /// `crate::kube::agent::relay`), sent when it changes and after each
     /// (re)connection, only to servers whose `Welcome` asked for it.
     OverlayStatus { peers: super::relay::Reports },
+    /// The exact origin mappings successfully installed on this destination.
+    HostSourcesApplied { sources: std::collections::BTreeMap<String, super::overlay::HostSourceMapping> },
     /// An event about one of this node's pods only the node sees (a probe
     /// failed, a container is killed for it), recorded by the server as the
     /// kubelet's. Only to servers whose `Welcome` asked for them.
@@ -130,6 +134,9 @@ pub enum Message {
         /// Send `OverlayStatus` reports (the agent announced `overlay-status`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         overlay_status: bool,
+        /// This server accepts HostSourcesApplied.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        host_source_ack: bool,
         /// `NetPolicy` messages follow (the agent announced `network-policy`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         network_policy: bool,
@@ -144,6 +151,9 @@ pub enum Message {
         service_snapshot: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         device_plugin_reports: bool,
+        /// Cluster-wide owner of classless LoadBalancers. Absent on older servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loadbalancer_owner: Option<crate::integrations::LoadBalancerOwner>,
     },
     HeartbeatAck,
     /// The other nodes of the pod overlay (all of them, each time), with
@@ -153,6 +163,9 @@ pub enum Message {
         peers: Vec<super::overlay::NodePeer>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         relay: bool,
+        /// The full Service list follows and is committed by SyncDone.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        service_sync: bool,
     },
     /// The server lost track of this node for a while (its pods were marked
     /// not ready): report every pod's status again.

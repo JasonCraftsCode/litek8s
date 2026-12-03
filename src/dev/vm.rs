@@ -29,6 +29,7 @@
 //! it, `dev up` runs an ad-hoc signed copy.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::io::{BufRead, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -557,16 +558,12 @@ impl VmHandle {
         Ok(tokio::net::UnixStream::from_std(std)?)
     }
 
-    /// A stream to 127.0.0.1:`tcp_port` inside the VM, or inside a
-    /// cluster's cell.
-    async fn dial(self, tcp_port: u16, cell: Option<&str>) -> Result<tokio::net::UnixStream> {
+    /// A stream to `tcp_port` inside the VM, or inside a cluster's cell.
+    /// `source` is a remote peer the guest should present to the listener.
+    async fn dial(self, tcp_port: u16, cell: Option<&str>, source: Option<IpAddr>) -> Result<tokio::net::UnixStream> {
         use tokio::io::AsyncWriteExt;
         let mut stream = self.stream().await?;
-        let line = match cell {
-            Some(c) => format!("tcp {tcp_port} {c}\n"),
-            None => format!("tcp {tcp_port}\n"),
-        };
-        stream.write_all(line.as_bytes()).await?;
+        stream.write_all(super::guest::vsock_forward_line(tcp_port, cell, source).as_bytes()).await?;
         Ok(stream)
     }
 
@@ -591,7 +588,7 @@ impl VmHandle {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
             let attempt = async {
-                let mut stream = self.dial(CELLS_PORT, None).await?;
+                let mut stream = self.dial(CELLS_PORT, None, None).await?;
                 let mut line = serde_json::to_vec(req)?;
                 line.push(b'\n');
                 stream.write_all(&line).await?;
@@ -712,8 +709,8 @@ impl Shared {
         let cell: Arc<str> = Arc::from(name);
         listener.set_nonblocking(true).ok();
         let tasks = vec![
-            tokio::spawn(forward_accepts(listener, vm, Some(cell.clone()), CELL_API_PORT)),
-            tokio::spawn(expose_services(vm, cell.clone(), port, self.publish)),
+            tokio::spawn(forward_accepts(listener, vm, Some(cell.clone()), CELL_API_PORT, false)),
+            tokio::spawn(expose_services(vm, cell.clone(), port, self.publish, integrations.loadbalancer_owner)),
             tokio::spawn(serve_docker_socket(socket.clone(), vm, cell.clone())),
             tokio::spawn(expose_docker_ports(vm, cell.clone(), self.publish)),
             tokio::spawn(forward_fs_events(vm, cell.clone())),
@@ -1008,14 +1005,21 @@ fn dynamic_memory() -> bool {
 
 /// Relay connections on a localhost listener to `port` inside the VM or a
 /// cluster's cell.
-async fn forward_accepts(listener: std::net::TcpListener, vm: VmHandle, cell: Option<Arc<str>>, port: u16) {
+async fn forward_accepts(listener: std::net::TcpListener, vm: VmHandle, cell: Option<Arc<str>>, port: u16, preserve_peer: bool) {
     let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
     loop {
-        let Ok((mut client, _)) = listener.accept().await else { continue };
+        let Ok((mut client, peer)) = listener.accept().await else { continue };
         let cell = cell.clone();
+        // Service listeners keep a LAN peer. API and Docker forwards stay
+        // loopback dials: those protocols are not classified by source.
+        let source = if preserve_peer {
+            client.local_addr().ok().and_then(|local| super::guest::published_peer_source(peer.ip(), local.ip()))
+        } else {
+            None
+        };
         tokio::spawn(async move {
             let _ = client.set_nodelay(true);
-            match vm.dial(port, cell.as_deref()).await {
+            match vm.dial(port, cell.as_deref(), source).await {
                 Ok(mut upstream) => {
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                 }
@@ -1050,7 +1054,7 @@ async fn serve_docker_socket(path: PathBuf, vm: VmHandle, cell: Arc<str>) {
         let Ok((mut client, _)) = listener.accept().await else { continue };
         let cell = cell.clone();
         tokio::spawn(async move {
-            match vm.dial(crate::docker::GUEST_PORT, Some(&cell)).await {
+            match vm.dial(crate::docker::GUEST_PORT, Some(&cell), None).await {
                 Ok(mut upstream) => {
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                 }
@@ -1077,7 +1081,7 @@ async fn expose_docker_ports(vm: VmHandle, cell: Arc<str>, publish: super::confi
     let listeners: Arc<Mutex<HashMap<u16, Vec<Task>>>> = Arc::default();
     loop {
         let result = async {
-            let stream = vm.dial(crate::docker::GUEST_PORT, Some(&cell)).await?;
+            let stream = vm.dial(crate::docker::GUEST_PORT, Some(&cell), None).await?;
             let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
             tokio::spawn(async move {
                 let _ = conn.await;
@@ -1105,7 +1109,7 @@ async fn expose_docker_ports(vm: VmHandle, cell: Arc<str>, publish: super::confi
                             match std::net::TcpListener::bind(addr) {
                                 Ok(l) => {
                                     l.set_nonblocking(true).ok();
-                                    tasks.push(Task(tokio::spawn(forward_accepts(l, vm, Some(cell.clone()), port))));
+                                    tasks.push(Task(tokio::spawn(forward_accepts(l, vm, Some(cell.clone()), port, false))));
                                 }
                                 Err(e) if addr.is_ipv4() => eprintln!("dev-vm: localhost:{port} not exposed: {e}"),
                                 Err(_) => {}
@@ -1129,7 +1133,7 @@ async fn expose_docker_ports(vm: VmHandle, cell: Arc<str>, publish: super::confi
 
 /// One request to the Docker engine in the VM; the response body.
 async fn docker_request(vm: VmHandle, cell: &str, method: hyper::Method, path: &str, body: Vec<u8>) -> Result<hyper::Response<hyper::body::Incoming>> {
-    let stream = vm.dial(crate::docker::GUEST_PORT, Some(cell)).await?;
+    let stream = vm.dial(crate::docker::GUEST_PORT, Some(cell), None).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
     tokio::spawn(async move {
         let _ = conn.await;
@@ -1202,51 +1206,40 @@ async fn forward_fs_events(vm: VmHandle, cell: Arc<str>) {
     }
 }
 
-/// (host port, node port) for every NodePort and LoadBalancer port.
-fn wanted_ports(services: &Value) -> Vec<(u16, u16)> {
-    let mut out = Vec::new();
-    for svc in services["items"].as_array().into_iter().flatten() {
-        let kind = svc.pointer("/spec/type").and_then(Value::as_str).unwrap_or_default();
-        if !matches!(kind, "NodePort" | "LoadBalancer") {
-            continue;
-        }
-        for p in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
-            if !matches!(p["protocol"].as_str(), None | Some("TCP")) {
-                continue;
-            }
-            let Some(np) = p["nodePort"].as_u64() else { continue };
-            out.push((np as u16, np as u16));
-            if kind == "LoadBalancer" {
-                if let Some(port) = p["port"].as_u64().filter(|port| *port != np) {
-                    out.push((port as u16, np as u16));
-                }
-            }
-        }
-    }
-    out.sort();
-    out.dedup_by_key(|(h, _)| *h);
-    out
+/// Forward the same port inside the cell, where the agent resolves the current
+/// target. The API and Docker listeners are reserved for the cell itself.
+fn wanted_ports(services: &Value, owner: crate::integrations::LoadBalancerOwner) -> Vec<u16> {
+    crate::kube::service::listener_ports(services["items"].as_array().into_iter().flatten(), owner, true)
+        .into_keys()
+        .filter(|port| !matches!(*port, CELL_API_PORT | crate::docker::GUEST_PORT))
+        .collect()
 }
 
 /// Keep a localhost listener for every NodePort / LoadBalancer port,
 /// following the Services through a watch.
-async fn expose_services(vm: VmHandle, cell: Arc<str>, api_port: u16, publish: super::config::Publish) {
+async fn expose_services(
+    vm: VmHandle,
+    cell: Arc<str>,
+    api_port: u16,
+    publish: super::config::Publish,
+    owner: crate::integrations::LoadBalancerOwner,
+) {
     let api = format!("127.0.0.1:{api_port}");
     let listeners: Arc<Mutex<HashMap<u16, Task>>> = Arc::default();
     loop {
         let list = get(&api, "/api/v1/services").await;
         if let Ok(list) = &list {
-            let wanted = wanted_ports(list);
+            let wanted = wanted_ports(list, owner);
             let mut current = listeners.lock().unwrap();
-            current.retain(|port, _| wanted.iter().any(|(h, _)| h == port));
-            for (host, node) in wanted {
+            current.retain(|port, task| wanted.contains(port) && !task.0.is_finished());
+            for host in wanted {
                 if current.contains_key(&host) {
                     continue;
                 }
                 match std::net::TcpListener::bind((publish.ipv4(), host)) {
                     Ok(l) => {
                         l.set_nonblocking(true).ok();
-                        current.insert(host, Task(tokio::spawn(forward_accepts(l, vm, Some(cell.clone()), node))));
+                        current.insert(host, Task(tokio::spawn(forward_accepts(l, vm, Some(cell.clone()), host, true))));
                     }
                     Err(e) => eprintln!("dev-vm: localhost:{host} not exposed: {e}"),
                 }
@@ -1296,12 +1289,21 @@ mod tests {
 
     #[test]
     fn exposes_node_and_load_balancer_ports() {
+        use crate::integrations::LoadBalancerOwner::{Bundled, External};
+
         let list = serde_json::json!({"items": [
             {"spec": {"type": "ClusterIP", "ports": [{"port": 80}]}},
             {"spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 30080, "protocol": "TCP"}, {"port": 53, "nodePort": 30053, "protocol": "UDP"}]}},
-            {"spec": {"type": "LoadBalancer", "ports": [{"port": 8080, "nodePort": 31000}]}},
+            {"spec": {"type": "LoadBalancer", "allocateLoadBalancerNodePorts": false, "ports": [{"port": 8080}]}},
+            {"spec": {"type": "LoadBalancer", "loadBalancerClass": "example.net/front", "externalTrafficPolicy": "Local",
+                "healthCheckNodePort": 32000, "ports": [{"port": 8081, "nodePort": 31000}]}},
+            {"metadata": {"deletionTimestamp": "2026-12-02T00:00:00Z"},
+                "spec": {"type": "LoadBalancer", "ports": [{"port": 8082}]}},
+            {"spec": {"type": "LoadBalancer", "ports": [{"port": CELL_API_PORT}, {"port": crate::docker::GUEST_PORT}]}},
         ]});
-        assert_eq!(wanted_ports(&list), vec![(8080, 31000), (30080, 30080), (31000, 31000)]);
+        assert_eq!(wanted_ports(&list, Bundled), vec![8080, 30080, 31000, 32000]);
+        assert_eq!(wanted_ports(&list, External), vec![30080, 31000, 32000]);
+        assert!(wanted_ports(&serde_json::json!({"items": []}), Bundled).is_empty());
     }
 
     #[test]

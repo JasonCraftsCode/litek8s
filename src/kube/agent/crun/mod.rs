@@ -1425,8 +1425,12 @@ impl PodRuntime for CrunPods {
         Ok(Some((usage_usec * 1000, current.saturating_sub(inactive))))
     }
 
-    async fn apply_service_rules(&self, rules: &str) -> Result<()> {
-        super::runtime::apply_rules_on_host(rules, self.inner.cni.as_ref().map(|_| self.inner.subnet)).await
+    async fn apply_service_rules(&self, update: super::runtime::RuleUpdate<'_>) -> Result<()> {
+        super::runtime::apply_rules_on_host(update, self.inner.cni.as_ref().map(|_| self.inner.subnet)).await
+    }
+
+    fn bundled_pod_cidr(&self) -> Option<String> {
+        self.inner.cni.is_none().then(|| self.inner.subnet.cidr())
     }
 
     async fn host_gateway_ip(&self) -> Result<String> {
