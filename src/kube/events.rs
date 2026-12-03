@@ -1,0 +1,168 @@
+//! The two stored Event representations share a resourceVersion at the API.
+
+use serde_json::Value;
+
+use super::defaults::{event_to_core, event_to_v1};
+use super::store::{ObjectKey, resource_version};
+
+pub(crate) const GROUPS: [&str; 2] = ["", "events.k8s.io"];
+
+pub(crate) const WATCH_RESOURCE: &str = "litek8s-internal/logical-events";
+
+// Storage provenance for a converted copy. API writes strip it before
+// committing. The reference is usable only while the source revision and
+// identity still match, including when restoring older archives.
+const MIRRORED_FROM: &str = "litek8sEventMirroredFrom";
+
+pub(crate) fn other_group(group: &str, resource: &str) -> Option<&'static str> {
+    match (group, resource) {
+        ("", "events") => Some(GROUPS[1]),
+        ("events.k8s.io", "events") => Some(GROUPS[0]),
+        _ => None,
+    }
+}
+
+pub(crate) fn peer(key: &ObjectKey) -> Option<ObjectKey> {
+    other_group(&key.group, &key.resource)
+        .map(|group| ObjectKey::new(group, "events", &key.namespace, &key.name))
+}
+
+pub(crate) fn same_identity(a: &Value, b: &Value) -> bool {
+    let uid = a.pointer("/metadata/uid").and_then(Value::as_str);
+    uid.is_some_and(|uid| {
+        !uid.is_empty() && b.pointer("/metadata/uid").and_then(Value::as_str) == Some(uid)
+    })
+}
+
+pub(crate) fn strip_provenance(object: &mut Value) {
+    if let Some(fields) = object.as_object_mut() {
+        fields.remove(MIRRORED_FROM);
+    }
+}
+
+pub(crate) fn convert(group: &str, mut object: Value) -> Value {
+    strip_provenance(&mut object);
+    match (
+        group.is_empty(),
+        object.get("apiVersion").and_then(Value::as_str),
+    ) {
+        (true, Some("v1")) | (false, Some("events.k8s.io/v1")) => object,
+        (true, _) => event_to_core(&object),
+        (false, _) => event_to_v1(&object),
+    }
+}
+
+pub(crate) fn mark_mirror(object: &mut Value, source_rv: u64) {
+    object[MIRRORED_FROM] = source_rv.into();
+}
+
+pub(crate) fn is_mirror(mirror: &Value, source: &Value) -> bool {
+    let source_rv = resource_version(source);
+    if !same_identity(mirror, source)
+        || source_rv.is_none()
+        || mirror.get(MIRRORED_FROM).and_then(Value::as_u64) != source_rv
+        || resource_version(mirror) <= source_rv
+    {
+        return false;
+    }
+    // A physical update that inherited a provenance field cannot use it to
+    // disguise a content change. This also checks records loaded from disk.
+    let group = if mirror["apiVersion"] == "v1" {
+        GROUPS[0]
+    } else {
+        GROUPS[1]
+    };
+    let mut expected = convert(group, source.clone());
+    let mut actual = mirror.clone();
+    strip_provenance(&mut actual);
+    expected["metadata"]["resourceVersion"] = actual["metadata"]["resourceVersion"].clone();
+    if actual == expected {
+        return true;
+    }
+    // Earlier conversion to core replaced a host-only source when it
+    // defaulted the component. Keep its source authoritative after upgrade.
+    if group.is_empty()
+        && source.pointer("/deprecatedSource/component").is_none()
+        && let Some(component) = source.get("reportingController").filter(|v| !v.is_null())
+    {
+        expected["source"] = serde_json::json!({"component": component});
+        return actual == expected;
+    }
+    false
+}
+
+/// Pick the newest physical copy, unless it is a mirror of the other copy.
+/// Legacy records have no provenance and retain their physical ordering.
+/// Distinct UIDs occupying the same name stay in their respective groups.
+pub(crate) fn logical(group: &str, own: Option<&Value>, peer: Option<&Value>) -> Option<Value> {
+    let (source, other) = if use_peer(group, own, peer) {
+        (peer?, own)
+    } else {
+        (own?, peer)
+    };
+    let mut object = convert(group, source.clone());
+    if let Some(other) = other.filter(|other| same_identity(source, other))
+        && !super::controllers::util::is_deleting(source)
+        && super::controllers::util::is_deleting(other)
+    {
+        for field in ["deletionTimestamp", "deletionGracePeriodSeconds"] {
+            if let Some(value) = other["metadata"].get(field) {
+                object["metadata"][field] = value.clone();
+            }
+        }
+    }
+    Some(object)
+}
+
+pub(crate) fn pending_delete(event: &Value) -> bool {
+    super::controllers::util::is_deleting(event)
+        && event
+            .pointer("/metadata/finalizers")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+}
+
+pub(crate) fn use_peer(group: &str, own: Option<&Value>, peer: Option<&Value>) -> bool {
+    match (own, peer) {
+        (Some(a), Some(b)) if same_identity(a, b) => {
+            is_mirror(a, b)
+                || (!is_mirror(b, a)
+                    && (resource_version(b) > resource_version(a)
+                        || (resource_version(b) == resource_version(a) && !group.is_empty())))
+        }
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn list(group: &str, own: Vec<Value>, peer: Vec<Value>) -> Vec<Value> {
+    use std::collections::BTreeMap;
+
+    let mut keys: BTreeMap<(String, String), (Option<Value>, Option<Value>)> = BTreeMap::new();
+    let key = |event: &Value| {
+        let field = |name| {
+            event["metadata"][name]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        (field("namespace"), field("name"))
+    };
+    for event in own {
+        let entry = keys.entry(key(&event)).or_default();
+        entry.0 = Some(event);
+    }
+    for event in peer {
+        let entry = keys.entry(key(&event)).or_default();
+        entry.1 = Some(event);
+    }
+    keys.into_values()
+        .filter_map(|(own, peer)| logical(group, own.as_ref(), peer.as_ref()))
+        .collect()
+}
+
+/// Logical watch entries share the ordinary history and cursor, but have a
+/// distinct key so controllers continue to consume physical storage events.
+pub(crate) fn watch_key(group: &str, namespace: &str, name: &str) -> ObjectKey {
+    ObjectKey::new(group, WATCH_RESOURCE, namespace, name)
+}

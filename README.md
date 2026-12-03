@@ -157,6 +157,7 @@ Feedback and issues are very welcome.
   [platforms](https://litek8s.dev/docs/platforms/), [multi-node and HA](https://litek8s.dev/docs/multi-node/),
   [CRDs](https://litek8s.dev/docs/crds/)
 - [Opt-in Kubernetes integrations](docs/kubernetes-integrations.md)
+- [API object encryption in the standalone WAL](docs/wal-encryption.md)
 - [Contributing](https://github.com/jairoFernandez/litek8s/blob/main/CONTRIBUTING.md) · [Security](https://github.com/jairoFernandez/litek8s/blob/main/SECURITY.md)
 
 ## History

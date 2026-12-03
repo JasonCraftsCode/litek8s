@@ -13,7 +13,8 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -21,6 +22,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::broadcast;
+
+use super::encryption::{self, Encryption};
 
 /// How many past events a watch can resume from before getting `410 Gone`
 /// (clients then relist). History keeps each version as compact JSON bytes,
@@ -59,11 +62,13 @@ impl ObjectKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventType {
     Added,
     Modified,
     Deleted,
+    /// A logical Event identity changed without two usable watch cursors.
+    Invalidated,
 }
 
 impl EventType {
@@ -72,6 +77,7 @@ impl EventType {
             EventType::Added => "ADDED",
             EventType::Modified => "MODIFIED",
             EventType::Deleted => "DELETED",
+            EventType::Invalidated => "ERROR",
         }
     }
 }
@@ -81,6 +87,8 @@ pub struct WatchEvent {
     pub rv: u64,
     pub key: ObjectKey,
     pub event: EventType,
+    /// An Invalidated entry carries the old and new logical objects as an
+    /// array. They are serialized and charged to history like other entries.
     pub object: Value,
 }
 
@@ -121,6 +129,17 @@ pub struct Mutation {
     pub key: ObjectKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_rv: Option<u64>,
+    /// A second object must remain at this revision when the mutation commits.
+    /// Baseline `9957e58` ignores this field. Propose it only when every Raft
+    /// voter publishes that it enforces the field; otherwise the voters that
+    /// understand it can reject the entry while a baseline voter applies it
+    /// and advances the store revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precondition: Option<(ObjectKey, u64)>,
+    /// This key must be absent when the mutation commits. Same compatibility
+    /// rule as `precondition`: baseline and the direct parent ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absent: Option<ObjectKey>,
     /// The object to store (create/update), as compact JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object: Option<Box<serde_json::value::RawValue>>,
@@ -131,7 +150,14 @@ impl Mutation {
         let object = object
             .map(|o| serde_json::value::to_raw_value(&o).map_err(|e| StoreError::Unavailable(format!("unencodable object: {e}"))))
             .transpose()?;
-        Ok(Self { kind, key, expected_rv, object })
+        Ok(Self {
+            kind,
+            key,
+            expected_rv,
+            precondition: None,
+            absent: None,
+            object,
+        })
     }
 }
 
@@ -153,8 +179,10 @@ struct HistoryEntry {
 }
 
 impl HistoryEntry {
-    fn at(history: &VecDeque<Self>, rv: u64) -> Option<&Self> {
-        history.binary_search_by_key(&rv, |entry| entry.rv).ok().and_then(|i| history.get(i))
+    fn at<'a>(history: &'a VecDeque<Self>, key: &ObjectKey, rv: u64) -> Option<&'a Self> {
+        let first = history.partition_point(|entry| entry.rv < rv);
+        history.iter().skip(first).take_while(|entry| entry.rv == rv)
+            .find(|entry| &entry.key == key)
     }
 
     fn to_event(&self) -> Arc<WatchEvent> {
@@ -167,23 +195,33 @@ impl HistoryEntry {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// Unversioned plaintext WAL record. Baseline decoders accept an omitted
+/// `obj` as a tombstone and ignore unknown fields; versioned archives do
+/// their own checks.
+#[derive(Deserialize)]
 struct WalRecord {
     rv: u64,
     key: ObjectKey,
-    /// `None` is a delete.
+    /// `None`, JSON null, or omitted: a delete.
+    #[serde(default)]
     obj: Option<Value>,
 }
 
 struct Wal {
     path: PathBuf,
-    writer: BufWriter<File>,
+    writer: File,
+    encryption: Option<Arc<Encryption>>,
+    write_fenced: bool,
+    #[cfg(test)]
+    read_only_at: Option<u64>,
     records: usize,
     bytes: u64,
     /// Size right after the last compaction.
     base_bytes: u64,
     /// A compaction writing its snapshot on another thread.
     compacting: Option<Compaction>,
+    /// Keep the data directory exclusively owned across WAL replacement.
+    lock: File,
 }
 
 /// A WAL compaction in progress. The snapshot is written and synced without
@@ -192,7 +230,7 @@ struct Wal {
 /// stays complete until the snapshot replaces it, and are also kept here to
 /// be appended to the snapshot when it is done.
 struct Compaction {
-    writer: std::thread::JoinHandle<std::io::Result<u64>>,
+    writer: std::thread::JoinHandle<Result<File>>,
     /// Lines appended since the snapshot was taken.
     tail: Vec<u8>,
     tail_records: usize,
@@ -347,38 +385,45 @@ pub struct Subscription {
 impl Store {
     /// Open a store. `None` keeps everything in memory only.
     pub fn open(data_dir: Option<&Path>) -> Result<Self> {
-        let mut objects = BTreeMap::new();
-        let mut rv = 0;
-        let wal = match data_dir {
-            None => None,
+        Self::open_with_encryption(data_dir, None)
+    }
+
+    /// Load the WAL policy once and compact the existing log under that policy.
+    pub fn open_encrypted(data_dir: &Path, config_path: &Path) -> Result<Self> {
+        Self::open_with_encryption(
+            Some(data_dir),
+            Some(Arc::new(Encryption::load(config_path)?)),
+        )
+    }
+
+    fn open_with_encryption(
+        data_dir: Option<&Path>,
+        encryption: Option<Arc<Encryption>>,
+    ) -> Result<Self> {
+        let (objects, rv, wal) = match data_dir {
+            None => (BTreeMap::new(), 0, None),
             Some(dir) => {
                 std::fs::create_dir_all(dir)
                     .with_context(|| format!("failed to create {}", dir.display()))?;
                 let path = dir.join("objects.wal");
-                if path.exists() {
-                    let file = File::open(&path)
-                        .with_context(|| format!("failed to open {}", path.display()))?;
-                    for (n, line) in BufReader::new(file).lines().enumerate() {
-                        let line = line?;
-                        if line.trim().is_empty() {
-                            continue;
-                        }
-                        // A torn final line (crash mid-append) is dropped.
-                        let Ok(record) = serde_json::from_str::<WalRecord>(&line) else {
-                            eprintln!("apiserver: ignoring unreadable WAL record at line {}", n + 1);
-                            continue;
-                        };
-                        rv = rv.max(record.rv);
-                        match record.obj {
-                            Some(obj) => {
-                                let stored = Stored::new(&record.key, &obj);
-                                objects.insert(record.key, stored)
-                            }
-                            None => objects.remove(&record.key),
-                        };
+                let lock = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .open(path.with_extension("wal.lock"))?;
+                lock.try_lock()
+                    .with_context(|| format!("lock WAL in {}", dir.display()))?;
+                let (objects, rv) = match File::open(&path) {
+                    Ok(file) => replay_wal(file, &path, encryption.as_deref())?,
+                    Err(error) if error.kind() == ErrorKind::NotFound => (BTreeMap::new(), 0),
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("failed to open {}", path.display()));
                     }
-                }
-                Some(write_compacted(&path, &objects, rv)?)
+                };
+                let wal = write_compacted(path, &objects, rv, encryption, lock)?;
+                (objects, rv, Some(wal))
             }
         };
         let (events, _) = broadcast::channel(FEED_CAPACITY);
@@ -413,18 +458,9 @@ impl Store {
     /// single-server store), for moving a single server to HA.
     pub fn read_wal(path: &Path) -> Result<(Vec<(ObjectKey, Value)>, u64)> {
         let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-        let mut objects = BTreeMap::new();
-        let mut rv = 0;
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            let Ok(record) = serde_json::from_str::<WalRecord>(&line) else { continue };
-            rv = rv.max(record.rv);
-            match record.obj {
-                Some(obj) => objects.insert(record.key, obj),
-                None => objects.remove(&record.key),
-            };
-        }
-        Ok((objects.into_iter().collect(), rv))
+        let (objects, rv) = replay_wal(file, path, None)
+            .context("WAL conversion requires a plaintext source; rewrite encrypted data in standalone mode first")?;
+        Ok((objects.into_iter().map(|(k, o)| (k, o.value())).collect(), rv))
     }
 
     pub fn stats(&self) -> StoreStats {
@@ -439,6 +475,22 @@ impl Store {
             history_bytes: inner.history_bytes,
             feed_receivers: inner.events.receiver_count(),
         }
+    }
+
+    pub(super) fn write_ready(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.wal.as_ref().is_none_or(|wal| !wal.write_fenced)
+    }
+
+    #[cfg(test)]
+    pub(super) fn make_wal_appender_read_only(&self) {
+        self.make_wal_appender_read_only_at(self.current_rv() + 1);
+    }
+
+    #[cfg(test)]
+    pub(super) fn make_wal_appender_read_only_at(&self, rv: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.wal.as_mut().unwrap().read_only_at = Some(rv);
     }
 
     pub fn current_rv(&self) -> u64 {
@@ -463,6 +515,41 @@ impl Store {
         json.map(|j| serde_json::from_slice(&j).unwrap_or(Value::Null))
     }
 
+    /// Read both Event keys at one store revision. The envelope revision
+    /// lets callers detect a legacy object with missing metadata.
+    pub(crate) fn event_pair(
+        &self,
+        key: &ObjectKey,
+        peer: &ObjectKey,
+    ) -> (Option<(u64, Value)>, Option<(u64, Value)>) {
+        let (own, other) = {
+            let inner = self.inner.lock().unwrap();
+            let entry = |key| inner.objects.get(key).map(|entry| (entry.rv, entry.json.clone()));
+            (entry(key), entry(peer))
+        };
+        let decode = |entry: Option<(u64, Arc<[u8]>)>| {
+            entry.map(|(rv, json)| (rv, serde_json::from_slice(&json).unwrap_or(Value::Null)))
+        };
+        (decode(own), decode(other))
+    }
+
+    pub(crate) fn list_events(&self, group: &str, namespace: Option<&str>) -> (Vec<Value>, u64) {
+        let (own, peer, rv) = {
+            let inner = self.inner.lock().unwrap();
+            let entries = |group: &str| {
+                inner.objects.range(range_start(group, "events", namespace)..)
+                    .take_while(|(k, _)| k.group == group && k.resource == "events" && namespace.is_none_or(|ns| k.namespace == ns))
+                    .map(|(_, entry)| entry.json.clone())
+                    .collect::<Vec<_>>()
+            };
+            let other = super::events::other_group(group, "events").unwrap();
+            (entries(group), entries(other), inner.rv)
+        };
+        let decode = |entries: Vec<Arc<[u8]>>| entries.into_iter()
+            .map(|json| serde_json::from_slice(&json).unwrap_or(Value::Null)).collect();
+        (super::events::list(group, decode(own), decode(peer)), rv)
+    }
+
     /// The version of `key` written at `rv`, while the object or the history
     /// still has it (a deduplicated retry's answer).
     pub fn lookup_version(&self, key: &ObjectKey, rv: u64) -> Option<Value> {
@@ -471,7 +558,7 @@ impl Store {
             if let Some(stored) = inner.objects.get(key).filter(|s| s.rv == rv) {
                 Some(stored.json.clone())
             } else {
-                HistoryEntry::at(&inner.history, rv).filter(|entry| &entry.key == key).map(|entry| entry.object.clone())
+                HistoryEntry::at(&inner.history, key, rv).map(|entry| entry.object.clone())
             }
         };
         json.map(|j| serde_json::from_slice(&j).unwrap_or(Value::Null))
@@ -481,8 +568,8 @@ impl Store {
     pub(crate) fn previous_object(&self, event: &WatchEvent) -> Option<Value> {
         let json = {
             let inner = self.inner.lock().unwrap();
-            let entry = HistoryEntry::at(&inner.history, event.rv).filter(|entry| entry.key == event.key)?;
-            HistoryEntry::at(&inner.history, entry.previous_rv?)?.object.clone()
+            let entry = HistoryEntry::at(&inner.history, &event.key, event.rv)?;
+            HistoryEntry::at(&inner.history, &event.key, entry.previous_rv?)?.object.clone()
         };
         serde_json::from_slice(&json).ok()
     }
@@ -623,7 +710,13 @@ impl Store {
     }
 
     pub fn create(&self, key: ObjectKey, object: Value) -> Result<Value, StoreError> {
-        self.mutate(MutationKind::Create, key, Some(object), None)
+        self.create_checked(key, object, None)
+    }
+
+    pub(crate) fn create_checked(
+        &self, key: ObjectKey, object: Value, precondition: Option<(ObjectKey, u64)>,
+    ) -> Result<Value, StoreError> {
+        self.mutate(MutationKind::Create, key, Some(object), None, precondition)
     }
 
     /// Replace an object. `expected_rv` is the caller's resourceVersion
@@ -634,17 +727,34 @@ impl Store {
         object: Value,
         expected_rv: Option<u64>,
     ) -> Result<Value, StoreError> {
-        self.mutate(MutationKind::Update, key, Some(object), expected_rv)
+        self.mutate(MutationKind::Update, key, Some(object), expected_rv, None)
     }
 
     pub fn delete(&self, key: &ObjectKey, expected_rv: Option<u64>) -> Result<Value, StoreError> {
-        self.mutate(MutationKind::Delete, key.clone(), None, expected_rv)
+        self.mutate(MutationKind::Delete, key.clone(), None, expected_rv, None)
     }
 
-    fn mutate(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>) -> Result<Value, StoreError> {
+    pub(crate) fn mutate(
+        &self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>,
+        precondition: Option<(ObjectKey, u64)>,
+    ) -> Result<Value, StoreError> {
         match self.replicator.get() {
-            Some(replicator) => replicator.replicate(Mutation::new(kind, key, object, expected_rv)?),
-            None => self.apply_local(kind, key, object, expected_rv, true),
+            Some(replicator) => {
+                let mut mutation = Mutation::new(kind, key, object, expected_rv)?;
+                mutation.precondition = precondition;
+                replicator.replicate(mutation)
+            }
+            None => self.apply_local(kind, key, object, expected_rv, (precondition.as_ref(), None), true),
+        }
+    }
+
+    /// Apply `mutation` locally or through the replicator, including an
+    /// absence check. Raft proposers must refuse the mutation first when a
+    /// voter would ignore `precondition` or `absent`.
+    pub(crate) fn commit_mutation(&self, mutation: Mutation) -> Result<Value, StoreError> {
+        match self.replicator.get() {
+            Some(replicator) => replicator.replicate(mutation),
+            None => self.apply_mutation(&mutation, true),
         }
     }
 
@@ -652,17 +762,41 @@ impl Store {
     /// [`Replicator`]). Deterministic: the same mutations in the same order
     /// give the same objects and resourceVersions on every server.
     pub fn apply(&self, mutation: &Mutation) -> Result<Value, StoreError> {
+        // Raft replay keeps ports a committed record already stored.
+        self.apply_mutation(mutation, false)
+    }
+
+    fn apply_mutation(&self, mutation: &Mutation, check_ports: bool) -> Result<Value, StoreError> {
         let object = match &mutation.object {
             Some(raw) => Some(serde_json::from_str(raw.get()).unwrap_or(Value::Null)),
             None => None,
         };
-        // Replay keeps the ports a committed record already stored. Live
-        // writes check under the lock so two WAL commits cannot share one.
-        self.apply_local(mutation.kind, mutation.key.clone(), object, mutation.expected_rv, false)
+        self.apply_local(
+            mutation.kind,
+            mutation.key.clone(),
+            object,
+            mutation.expected_rv,
+            (mutation.precondition.as_ref(), mutation.absent.as_ref()),
+            check_ports,
+        )
     }
 
-    fn apply_local(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>, check_ports: bool) -> Result<Value, StoreError> {
+    fn apply_local(
+        &self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>,
+        (precondition, absent): (Option<&(ObjectKey, u64)>, Option<&ObjectKey>),
+        check_ports: bool,
+    ) -> Result<Value, StoreError> {
         let mut inner = self.inner.lock().unwrap();
+        if let Some((other, rv)) = precondition
+            && inner.objects.get(other).map(|stored| stored.rv) != Some(*rv)
+        {
+            return Err(StoreError::Conflict);
+        }
+        if let Some(absent) = absent
+            && inner.objects.contains_key(absent)
+        {
+            return Err(StoreError::Conflict);
+        }
         let result = match kind {
             MutationKind::Create => {
                 if inner.objects.contains_key(&key) {
@@ -689,7 +823,7 @@ impl Store {
                     self.commit(&mut inner, key, None, EventType::Deleted)
                 }
             }
-        };
+        }?;
         drop(inner);
         self.committed.notify_waiters();
         Ok(result)
@@ -777,33 +911,70 @@ impl Store {
         key: ObjectKey,
         object: Option<Value>,
         event: EventType,
-    ) -> Value {
-        inner.rv += 1;
-        let rv = inner.rv;
-        self.commit_at(inner, key, object, event, rv)
+    ) -> Result<Value, StoreError> {
+        let rv = inner.rv + 1;
+        let event_before = super::events::peer(&key).map(|peer| {
+            let before = Self::event_rows(inner, &key, &peer);
+            (peer, before)
+        });
+        let stored = self.commit_at(inner, key.clone(), object, event, rv)?;
+        if let Some((peer, before)) = event_before {
+            let after = Self::event_rows(inner, &key, &peer);
+            Self::publish_logical_events(inner, rv, Self::logical_event_changes(&key, before, after, rv));
+        }
+        Self::trim_history(inner);
+        Ok(stored)
     }
 
-    /// Feed one ordered external object change into the indexed read view.
-    /// Only the external watch calls this, after the write has committed.
-    pub(crate) fn apply_external(&self, key: ObjectKey, object: Option<Value>, rv: u64) {
+    /// Apply ordered external watch changes. Several keys can change at the
+    /// same revision. Publish the entire batch before readers can observe it.
+    pub(crate) fn apply_external(&self, changes: Vec<(ObjectKey, Option<Value>, u64)>) {
         let mut inner = self.inner.lock().unwrap();
-        if rv <= inner.rv {
-            return;
+        let before = inner.rv;
+        let mut changes = changes.into_iter().filter(|(_, _, rv)| *rv > before).peekable();
+        while let Some((_, _, revision)) = changes.peek() {
+            let revision = *revision;
+            let mut event_rows = BTreeMap::new();
+            while let Some((key, object, rv)) = changes.next_if(|(_, _, rv)| *rv == revision) {
+                if let Some(peer) = super::events::peer(&key) {
+                    // Use the core key to capture this pair only once per revision.
+                    let (core, alternate) = if key.group.is_empty() {
+                        (key.clone(), peer)
+                    } else {
+                        (peer, key.clone())
+                    };
+                    event_rows.entry((core, alternate)).or_insert_with_key(|(core, alternate)| {
+                        Self::event_rows(&inner, core, alternate)
+                    });
+                }
+                let event = if object.is_none() {
+                    EventType::Deleted
+                } else if inner.objects.contains_key(&key) {
+                    EventType::Modified
+                } else {
+                    EventType::Added
+                };
+                if key.group == "apiextensions.k8s.io" && key.resource == "customresourcedefinitions" {
+                    inner.external_crds_rv = rv;
+                }
+                self.commit_at(&mut inner, key, object, event, rv).expect("external read view has no WAL");
+            }
+            let mut logical = Vec::new();
+            for ((core, alternate), before) in event_rows {
+                let after = Self::event_rows(&inner, &core, &alternate);
+                logical.extend(Self::logical_event_changes(&core, before, after, revision));
+            }
+            // A client must receive the relist signal before any other Event
+            // in its watch can advertise this batch's revision.
+            logical.sort_by_key(|(_, event, _)| *event != EventType::Invalidated);
+            Self::publish_logical_events(&mut inner, revision, logical);
+            Self::trim_history(&mut inner);
         }
-        let event = if object.is_none() {
-            EventType::Deleted
-        } else if inner.objects.contains_key(&key) {
-            EventType::Modified
-        } else {
-            EventType::Added
-        };
-        inner.rv = rv;
-        if key.group == "apiextensions.k8s.io" && key.resource == "customresourcedefinitions" {
-            inner.external_crds_rv = rv;
-        }
-        self.commit_at(&mut inner, key, object, event, rv);
+        let advanced = inner.rv > before;
         drop(inner);
-        self.committed.notify_waiters();
+        if advanced {
+            self.committed.notify_waiters();
+        }
     }
 
     /// A watch progress response certifies that unseen revisions in this
@@ -817,44 +988,33 @@ impl Store {
         }
     }
 
-    fn commit_at(&self, inner: &mut Inner, key: ObjectKey, object: Option<Value>, event: EventType, rv: u64) -> Value {
+    fn commit_at(&self, inner: &mut Inner, key: ObjectKey, object: Option<Value>, event: EventType, rv: u64) -> Result<Value, StoreError> {
         let mut stored = match object {
             Some(obj) => obj,
-            None => inner.objects.remove(&key).map(|s| s.value()).unwrap_or(Value::Null),
+            None => inner.objects.get(&key).map(Stored::value).unwrap_or(Value::Null),
         };
         if let Some(meta) = stored.get_mut("metadata").and_then(Value::as_object_mut) {
             meta.insert("resourceVersion".into(), Value::String(rv.to_string()));
         }
         // Serialized once: the object map, the history and the WAL share it.
         let json: Arc<[u8]> = serde_json::to_vec(&stored).unwrap_or_default().into();
-        let previous_rv = if event != EventType::Deleted {
-            inner.objects.insert(key.clone(), Stored::with_json(&key, &stored, rv, json.clone())).map(|old| old.rv)
-        } else {
+        if let Some(wal) = inner.wal.as_mut() {
+            wal.append(rv, &key, (event != EventType::Deleted).then_some(&json[..]))?;
+        }
+        inner.rv = rv;
+        let previous_rv = if event == EventType::Deleted {
+            inner.objects.remove(&key);
             None
+        } else {
+            inner.objects.insert(key.clone(), Stored::with_json(&key, &stored, rv, json.clone())).map(|old| old.rv)
         };
-
         if key.group == super::apf::GROUP {
             self.apf_changes.send_modify(|generation| *generation += 1);
         }
 
         let object_count = inner.objects.len();
-        let snapshot_rv = inner.rv;
         if let Some(wal) = inner.wal.as_mut() {
-            let line = wal_line(rv, &key, (event != EventType::Deleted).then_some(&json[..]));
-            let appended = wal
-                .writer
-                .write_all(&line)
-                .and_then(|_| wal.writer.write_all(b"\n"))
-                .and_then(|_| wal.writer.flush());
-            if let Err(error) = appended {
-                eprintln!("apiserver: failed to append to WAL: {error}");
-            }
-            wal.records += 1;
-            wal.bytes += line.len() as u64 + 1;
-            if let Some(compaction) = wal.compacting.as_mut() {
-                compaction.tail.extend_from_slice(&line);
-                compaction.tail.push(b'\n');
-                compaction.tail_records += 1;
+            if let Some(compaction) = wal.compacting.as_ref() {
                 if compaction.writer.is_finished() && wal.finish_compaction() {
                     inner.compactions += 1;
                 }
@@ -864,9 +1024,10 @@ impl Store {
                 let entries: Vec<(ObjectKey, u64, Arc<[u8]>)> =
                     inner.objects.iter().map(|(k, v)| (k.clone(), v.rv, v.json.clone())).collect();
                 let tmp = wal.path.with_extension("wal.tmp");
+                let encryption = wal.encryption.clone();
                 let snapshot_records = entries.len();
                 let spawned = std::thread::Builder::new().name("wal-compact".into()).spawn(move || {
-                    write_snapshot(&tmp, entries.iter().map(|(k, rv, json)| (k, *rv, &json[..])), snapshot_rv)
+                    write_snapshot(&tmp, entries.iter().map(|(k, rv, json)| (k, *rv, &json[..])), rv, encryption.as_deref())
                 });
                 match spawned {
                     Ok(writer) => wal.compacting = Some(Compaction { writer, tail: Vec::new(), tail_records: 0, snapshot_records }),
@@ -875,29 +1036,80 @@ impl Store {
             }
         }
 
-        let event = Arc::new(WatchEvent {
-            rv,
-            key,
-            event,
-            object: stored.clone(),
-        });
-        inner.history_bytes += json.len();
-        inner.history.push_back(HistoryEntry {
-            rv,
-            key: event.key.clone(),
-            event: event.event,
-            previous_rv,
-            object: json,
-        });
-        while inner.history.len() > HISTORY_CAPACITY || (inner.history_bytes > HISTORY_MAX_BYTES && inner.history.len() > 1) {
+        Self::publish(inner, key, event, rv, previous_rv, &stored, json);
+        Ok(stored)
+    }
+
+    fn trim_history(inner: &mut Inner) {
+        while inner.history.len() > HISTORY_CAPACITY || inner.history_bytes > HISTORY_MAX_BYTES {
             let Some(old) = inner.history.pop_front() else { break };
             inner.history_bytes -= old.object.len();
             inner.history_floor = old.rv;
         }
-        // No receivers is fine; watchers come and go.
-        let _ = inner.events.send(event);
-        stored
     }
+
+    fn publish(inner: &mut Inner, key: ObjectKey, event: EventType, rv: u64, previous_rv: Option<u64>, object: &Value, json: Arc<[u8]>) {
+        inner.history_bytes += json.len();
+        inner.history.push_back(HistoryEntry { rv, key: key.clone(), event, previous_rv, object: json });
+        let _ = inner.events.send(Arc::new(WatchEvent { rv, key, event, object: object.clone() }));
+    }
+
+    fn event_rows(inner: &Inner, key: &ObjectKey, peer: &ObjectKey) -> (Option<Value>, Option<Value>) {
+        let get = |key| inner.objects.get(key).map(Stored::value);
+        (get(key), get(peer))
+    }
+
+    fn logical_event_changes(
+        key: &ObjectKey,
+        before: (Option<Value>, Option<Value>),
+        after: (Option<Value>, Option<Value>),
+        rv: u64,
+    ) -> impl Iterator<Item = (ObjectKey, EventType, Value)> + '_ {
+        use super::events;
+        let only_removed = (before.0.is_some() && after.0.is_none() && before.1 == after.1)
+            || (before.1.is_some() && after.1.is_none() && before.0 == after.0);
+        events::GROUPS.into_iter().filter_map(move |group| {
+            let view = |(own, peer): &(Option<Value>, Option<Value>)| {
+                if group == key.group {
+                    events::logical(group, own.as_ref(), peer.as_ref())
+                } else {
+                    events::logical(group, peer.as_ref(), own.as_ref())
+                }
+            };
+            let before = view(&before);
+            let after = view(&after);
+            if before == after {
+                return None;
+            }
+            let (event, mut object) = match (before, after) {
+                (Some(before), Some(after)) if !events::same_identity(&before, &after) => {
+                    // DELETED and ADDED would share the commit cursor, while
+                    // the survivor can still carry a pre-commit write RV.
+                    (EventType::Invalidated, Value::Array(vec![before, after]))
+                }
+                // Removing one copy leaves a same-UID Event intact. A
+                // no-finalizer marker is for recovery of the physical deletes.
+                (Some(_), Some(after)) if !only_removed && !events::pending_delete(&after) => {
+                    (EventType::Modified, after)
+                }
+                (None, Some(object)) => (EventType::Added, object),
+                (Some(object), None) => (EventType::Deleted, object),
+                _ => return None,
+            };
+            if event == EventType::Deleted {
+                object["metadata"]["resourceVersion"] = Value::String(rv.to_string());
+            }
+            Some((events::watch_key(group, &key.namespace, &key.name), event, object))
+        })
+    }
+
+    fn publish_logical_events(inner: &mut Inner, rv: u64, changes: impl IntoIterator<Item = (ObjectKey, EventType, Value)>) {
+        for (key, event, object) in changes {
+            let json = serde_json::to_vec(&object).unwrap_or_default().into();
+            Self::publish(inner, key, event, rv, None, &object, json);
+        }
+    }
+
 }
 
 fn range_start(group: &str, resource: &str, namespace: Option<&str>) -> ObjectKey {
@@ -928,38 +1140,153 @@ pub(crate) fn wal_line(rv: u64, key: &ObjectKey, obj: Option<&[u8]>) -> Vec<u8> 
 /// A WAL (or snapshot) line: key, resourceVersion and the object (`None`:
 /// a delete, or the record that only carries the store's resourceVersion).
 pub(crate) fn parse_wal_line(line: &str) -> Option<(ObjectKey, u64, Option<Value>)> {
-    let record: WalRecord = serde_json::from_str(line).ok()?;
-    Some((record.key, record.rv, record.obj))
+    decode_wal_line(line.as_bytes(), None).ok()
+}
+
+fn decode_wal_line(
+    line: &[u8],
+    encryption: Option<&Encryption>,
+) -> Result<(ObjectKey, u64, Option<Value>)> {
+    if line.first() == Some(&encryption::MARKER) {
+        return Encryption::open_record(encryption, line);
+    }
+    let WalRecord { rv, key, obj } =
+        serde_json::from_slice(line).context("invalid plaintext WAL record")?;
+    if let Some(encryption) = encryption {
+        encryption.check_plaintext(&key)?;
+    }
+    Ok((key, rv, obj.filter(|obj| !obj.is_null())))
+}
+
+fn replay_wal(
+    file: File,
+    path: &Path,
+    encryption: Option<&Encryption>,
+) -> Result<(BTreeMap<ObjectKey, Stored>, u64)> {
+    let mut reader = BufReader::new(file);
+    let mut objects = BTreeMap::new();
+    let mut rv = 0;
+    let mut line = Vec::new();
+    for index in 1.. {
+        if !read_complete_wal_line(&mut reader, &mut line, index)? {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let (key, record_rv, obj) = decode_wal_line(&line, encryption)
+            .with_context(|| format!("failed to replay {} at line {index}", path.display()))?;
+        rv = rv.max(record_rv);
+        match obj {
+            Some(obj) => {
+                let stored = Stored::new(&key, &obj);
+                objects.insert(key, stored)
+            }
+            None => objects.remove(&key),
+        };
+    }
+    Ok((objects, rv))
+}
+
+/// Read a complete, newline-terminated WAL record. A crash can leave a JSON
+/// value without its delimiter, so an unterminated tail is always discarded.
+pub(crate) fn read_complete_wal_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    index: usize,
+) -> std::io::Result<bool> {
+    line.clear();
+    if reader.read_until(b'\n', line)? == 0 {
+        return Ok(false);
+    }
+    if line.last() != Some(&b'\n') {
+        eprintln!("apiserver: ignoring incomplete WAL tail at line {index}");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn encode_wal_line(
+    rv: u64,
+    key: &ObjectKey,
+    obj: Option<&[u8]>,
+    encryption: Option<&Encryption>,
+) -> Result<Vec<u8>> {
+    if let Some(encryption) = encryption
+        && let Some(line) = encryption.seal(rv, key, obj)?
+    {
+        return Ok(line);
+    }
+    Ok(wal_line(rv, key, obj))
 }
 
 /// Rewrite the WAL as one record per live object (via a temp file + rename)
 /// and return an appender positioned at its end.
-fn write_compacted(path: &Path, objects: &BTreeMap<ObjectKey, Stored>, rv: u64) -> Result<Wal> {
+fn write_compacted(
+    path: PathBuf,
+    objects: &BTreeMap<ObjectKey, Stored>,
+    rv: u64,
+    encryption: Option<Arc<Encryption>>,
+    lock: File,
+) -> Result<Wal> {
     let tmp = path.with_extension("wal.tmp");
-    write_snapshot(&tmp, objects.iter().map(|(k, o)| (k, o.rv, &o.json[..])), rv)
+    // A stopped compaction can leave its staging file. Only objects.wal is authoritative.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("remove stale {}", tmp.display())),
+    }
+    let snapshot = (|| -> Result<_> {
+        let file = write_snapshot(
+            &tmp,
+            objects.iter().map(|(k, o)| (k, o.rv, &o.json[..])),
+            rv,
+            encryption.as_deref(),
+        )
         .with_context(|| format!("failed to write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("failed to replace {}", path.display()))?;
-    let file = OpenOptions::new().append(true).open(path)?;
-    let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let bytes = file.metadata()?.len();
+        replace_wal(&tmp, &path)?
+            .sync_all()
+            .with_context(|| format!("sync directory after replacing {}", path.display()))?;
+        Ok((file, bytes))
+    })();
+    let (writer, bytes) = snapshot.inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
     Ok(Wal {
-        path: path.to_path_buf(),
-        writer: BufWriter::new(file),
+        path,
+        writer,
+        encryption,
+        write_fenced: false,
+        #[cfg(test)]
+        read_only_at: None,
         records: objects.len(),
         bytes,
         base_bytes: bytes,
         compacting: None,
+        lock,
     })
 }
 
-/// Write the objects as of `rv` to `tmp` and sync it. Returns its size.
-fn write_snapshot<'a>(tmp: &Path, objects: impl Iterator<Item = (&'a ObjectKey, u64, &'a [u8])>, rv: u64) -> std::io::Result<u64> {
-    let mut out = BufWriter::new(File::create(tmp)?);
+/// Write and sync an owner-only snapshot. The returned file can accept appends.
+fn write_snapshot<'a>(
+    tmp: &Path,
+    objects: impl Iterator<Item = (&'a ObjectKey, u64, &'a [u8])>,
+    rv: u64,
+    encryption: Option<&Encryption>,
+) -> Result<File> {
+    let mut out = BufWriter::new(
+        OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(tmp)?,
+    );
     let mut newest = None;
     for (key, obj_rv, json) in objects {
         let record_rv = if obj_rv > 0 { obj_rv } else { rv };
         newest = newest.max(Some(obj_rv));
-        out.write_all(&wal_line(record_rv, key, Some(json)))?;
+        out.write_all(&encode_wal_line(record_rv, key, Some(json), encryption)?)?;
         out.write_all(b"\n")?;
     }
     // Keep the counter even when the newest change was a delete.
@@ -968,8 +1295,15 @@ fn write_snapshot<'a>(tmp: &Path, objects: impl Iterator<Item = (&'a ObjectKey, 
         out.write_all(b"\n")?;
     }
     out.flush()?;
-    out.get_ref().sync_all()?;
-    out.get_ref().metadata().map(|m| m.len())
+    let file = out.into_inner()?;
+    file.sync_all()?;
+    Ok(file)
+}
+
+fn replace_wal(tmp: &Path, path: &Path) -> Result<File> {
+    let dir = File::open(path.parent().context("WAL path has no parent")?)?;
+    std::fs::rename(tmp, path).with_context(|| format!("failed to replace {}", path.display()))?;
+    Ok(dir)
 }
 
 impl Store {
@@ -984,25 +1318,76 @@ impl Store {
 }
 
 impl Wal {
+    fn append(
+        &mut self,
+        rv: u64,
+        key: &ObjectKey,
+        object: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
+        if self.write_fenced {
+            return Err(StoreError::Unavailable(
+                "WAL I/O previously failed; restart to recover the log".into(),
+            ));
+        }
+        let mut line =
+            encode_wal_line(rv, key, object, self.encryption.as_deref()).map_err(|error| {
+                StoreError::Unavailable(format!("failed to encode WAL record: {error}"))
+            })?;
+        line.push(b'\n');
+        #[cfg(test)]
+        if self.read_only_at == Some(rv) {
+            self.writer = File::open(&self.path).unwrap();
+        }
+        if let Err(error) = self.writer.write_all(&line) {
+            // A partial write can leave an unterminated tail. Keep it at EOF
+            // so startup can safely discard it before accepting new writes.
+            self.write_fenced = true;
+            return Err(StoreError::Unavailable(format!(
+                "failed to append to WAL: {error}"
+            )));
+        }
+        self.records += 1;
+        self.bytes += line.len() as u64;
+        if let Some(compaction) = self.compacting.as_mut() {
+            compaction.tail.extend_from_slice(&line);
+            compaction.tail_records += 1;
+        }
+        Ok(())
+    }
+
     /// Swap in the snapshot of a compaction whose writer is done: append
     /// the lines written meanwhile and rename it over the WAL. On failure
     /// the old WAL, still complete, stays. Returns whether it was swapped.
     fn finish_compaction(&mut self) -> bool {
-        let Some(compaction) = self.compacting.take() else { return false };
+        let Some(compaction) = self.compacting.take() else {
+            return false;
+        };
         let tmp = self.path.with_extension("wal.tmp");
-        let swapped = (|| -> Result<(u64, File)> {
-            let snapshot_bytes = compaction.writer.join().map_err(|_| anyhow::anyhow!("the compaction thread panicked"))??;
-            let mut file = OpenOptions::new().append(true).open(&tmp)?;
+        let swapped = (|| -> Result<(u64, File, File)> {
+            let mut file = compaction
+                .writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("the compaction thread panicked"))??;
+            let snapshot_bytes = file.metadata()?.len();
             file.write_all(&compaction.tail)?;
-            std::fs::rename(&tmp, &self.path).with_context(|| format!("failed to replace {}", self.path.display()))?;
-            Ok((snapshot_bytes, file))
+            file.sync_all()?;
+            let dir = replace_wal(&tmp, &self.path)?;
+            Ok((snapshot_bytes, file, dir))
         })();
         match swapped {
-            Ok((snapshot_bytes, file)) => {
+            Ok((snapshot_bytes, file, dir)) => {
                 self.records = compaction.snapshot_records + compaction.tail_records;
                 self.bytes = snapshot_bytes + compaction.tail.len() as u64;
                 self.base_bytes = snapshot_bytes;
-                self.writer = BufWriter::new(file);
+                self.writer = file;
+                // Appending to the original inode is unsafe after rename.
+                if let Err(error) = dir.sync_all() {
+                    self.write_fenced = true;
+                    eprintln!(
+                        "apiserver: failed to sync directory after replacing {}: {error}",
+                        self.path.display()
+                    );
+                }
                 true
             }
             Err(error) => {
@@ -1152,10 +1537,62 @@ fn check_service_ports(
     Ok(())
 }
 
+impl Drop for Wal {
+    fn drop(&mut self) {
+        // Finish using the staging path before releasing the directory lock.
+        if let Some(compaction) = self.compacting.take() {
+            let _ = compaction.writer.join();
+            let _ = std::fs::remove_file(self.path.with_extension("wal.tmp"));
+        }
+        // A concurrent fork can briefly inherit the descriptor until exec.
+        // Release the lock after the last WAL operation in this process.
+        let _ = self.lock.unlock();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn encryption_config(
+        keys: &[(&str, u8)],
+        identity_first: bool,
+        identity: bool,
+    ) -> Arc<Encryption> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let aes = json!({ "aesgcm": { "keys": keys.iter().map(|(name, byte)| {
+            json!({ "name": name, "secret": STANDARD.encode([*byte; 32]) })
+        }).collect::<Vec<_>>() } });
+        let providers = if identity_first {
+            vec![json!({"identity": {}}), aes]
+        } else if identity {
+            vec![aes, json!({"identity": {}})]
+        } else {
+            vec![aes]
+        };
+        let policy = json!({
+            "apiVersion": "apiserver.config.k8s.io/v1", "kind": "EncryptionConfiguration",
+            "resources": [{"resources": ["secrets"], "providers": providers}],
+        });
+        Arc::new(Encryption::parse(policy.to_string().as_bytes()).unwrap())
+    }
+
+    fn secret(name: &str) -> (ObjectKey, Value) {
+        let key = ObjectKey::new("", "secrets", "default", name);
+        let obj = json!({
+            "apiVersion": "v1", "kind": "Secret",
+            "metadata": {"name": name, "namespace": "default", "annotations": {"wal-proof": "secret-wal-marker"}},
+            "data": {"password": "c2VjcmV0Cg=="}
+        });
+        (key, obj)
+    }
+
+    fn bytes_contain(bytes: &[u8], needle: &str) -> bool {
+        bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    }
 
     fn cm(name: &str) -> Value {
         json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "namespace": "default"}})
@@ -1211,22 +1648,123 @@ mod tests {
     }
 
     #[test]
+    fn event_collision_history_bounds_both_objects() {
+        let store = Store::open(None).unwrap();
+        let key = ObjectKey::new("", "events", "default", "collision");
+        let start = store.current_rv() + 1;
+        let message = "x".repeat(1 << 20);
+        for rv in start..=start + 5 {
+            store.apply_external(vec![(key.clone(), Some(json!({
+                "apiVersion":"v1", "kind":"Event", "message":message,
+                "metadata":{"name":"collision", "namespace":"default", "uid":rv.to_string()}
+            })), rv)]);
+        }
+
+        let stats = store.stats();
+        assert!(stats.history_bytes <= HISTORY_MAX_BYTES);
+        assert!(matches!(store.subscribe(Some(start)), Err(StoreError::Gone)));
+        let watch_key = super::super::events::watch_key("", "default", "collision");
+        let revision = start + 5;
+        let sub = store.subscribe_for(Some(revision - 1), |key| *key == watch_key).unwrap();
+        assert_eq!(sub.backlog.len(), 1);
+        let collision = &sub.backlog[0];
+        assert_eq!(collision.event, EventType::Invalidated);
+        for (object, rv) in collision.object.as_array().unwrap().iter().zip([revision - 1, revision]) {
+            assert_eq!(object["metadata"]["uid"], rv.to_string());
+            assert_eq!(object["message"], message);
+        }
+        let (_, listed_rv) = store.list_events("", Some("default"));
+        assert_eq!(listed_rv, revision);
+        assert!(store.subscribe(Some(listed_rv)).unwrap().backlog.is_empty());
+    }
+
+    #[test]
+    fn oversized_event_collision_expires_older_cursors_without_retaining_history() {
+        let store = Store::open(None).unwrap();
+        let key = ObjectKey::new("", "events", "default", "collision");
+        let start = store.current_rv() + 1;
+        let message = "x".repeat(9 << 20);
+        for rv in start..=start + 1 {
+            store.apply_external(vec![(key.clone(), Some(json!({
+                "apiVersion":"v1", "kind":"Event", "message":message,
+                "metadata":{"name":"collision", "namespace":"default", "uid":rv.to_string()}
+            })), rv)]);
+        }
+
+        assert_eq!(store.stats().history_bytes, 0);
+        assert!(matches!(store.subscribe(Some(start)), Err(StoreError::Gone)));
+        let (_, listed_rv) = store.list_events("", Some("default"));
+        assert_eq!(listed_rv, start + 1);
+        assert!(store.subscribe(Some(listed_rv)).unwrap().backlog.is_empty());
+    }
+
+    #[test]
     fn external_progress_preserves_cursors_across_unrelated_revisions() {
         let store = Store::open(None).unwrap();
         store.restore(Vec::new(), 20);
         store.external_progress(28);
-        store.apply_external(key("added"), Some(cm("added")), 33);
+        store.apply_external(vec![(key("added"), Some(cm("added")), 33)]);
         let events = store.subscribe(Some(20)).unwrap().backlog;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].rv, 33);
         assert_eq!(resource_version(&events[0].object), Some(33));
-        store.apply_external(key("added"), None, 41);
+        store.apply_external(vec![(key("added"), None, 41)]);
         let deleted = store.subscribe(Some(33)).unwrap().backlog;
         assert_eq!(deleted[0].event, EventType::Deleted);
         assert_eq!(resource_version(&deleted[0].object), Some(41));
         store.restore(Vec::new(), 55);
         assert!(matches!(store.subscribe(Some(41)), Err(StoreError::Gone)));
         assert!(store.subscribe(Some(55)).is_ok());
+    }
+
+    #[test]
+    fn external_transaction_keeps_each_deletion_at_the_same_revision() {
+        let store = Store::open(None).unwrap();
+        let core = key("core");
+        let mirror = key("mirror");
+        store.apply_external(vec![(core.clone(), Some(cm("core")), 3), (mirror.clone(), Some(cm("mirror")), 4)]);
+        store.apply_external(vec![(core.clone(), None, 5), (mirror.clone(), None, 5)]);
+        assert!(store.get(&core).is_none() && store.get(&mirror).is_none());
+        assert_eq!(store.deletion_revision(&core, 4, 5), Some(5));
+        assert_eq!(store.deletion_revision(&mirror, 4, 5), Some(5));
+        assert_eq!(store.subscribe(Some(4)).unwrap().backlog.len(), 2);
+    }
+
+    #[test]
+    fn external_revision_history_finds_each_objects_previous_version() {
+        let store = Store::open(None).unwrap();
+        let first = key("first");
+        let second = key("second");
+        store.apply_external(vec![
+            (first.clone(), Some(cm("first")), 3),
+            (second.clone(), Some(cm("second")), 3),
+        ]);
+        store.apply_external(vec![
+            (first, Some(cm("first")), 4),
+            (second, Some(cm("second")), 4),
+        ]);
+
+        for event in store.subscribe(Some(3)).unwrap().backlog {
+            let old = store.previous_object(&event).unwrap();
+            assert_eq!(old["metadata"]["name"], event.key.name);
+            assert_eq!(resource_version(&old), Some(3));
+            assert_eq!(store.lookup_version(&event.key, 3), Some(old));
+        }
+    }
+
+    #[test]
+    fn bookmark_stays_open_until_the_same_revision_batch_is_consumed() {
+        let store = Store::open(None).unwrap();
+        store.restore(Vec::new(), 4);
+        let mut sub = store.subscribe(Some(4)).unwrap();
+        let first = key("first");
+        let second = key("second");
+        store.apply_external(vec![(first, Some(cm("first")), 5), (second, Some(cm("second")), 5)]);
+        assert_eq!(store.bookmark_progress(&sub.live), Ok(None));
+        assert_eq!(sub.live.try_recv().unwrap().key.name, "first");
+        assert_eq!(store.bookmark_progress(&sub.live), Ok(None));
+        assert_eq!(sub.live.try_recv().unwrap().key.name, "second");
+        assert_eq!(store.bookmark_progress(&sub.live), Ok(Some(5)));
     }
 
     #[test]
@@ -1488,14 +2026,14 @@ mod tests {
                 )
                 .unwrap();
         }
+        let keys = ["tcp", "udp", "legacy"].map(service_key);
+        let restored = {
+            let store = Store::open(Some(dir.path())).unwrap();
+            keys.each_ref().map(|key| store.get(key).unwrap())
+        };
         let store = Store::open(Some(dir.path())).unwrap();
-        let again = Store::open(Some(dir.path())).unwrap();
-        for name in ["tcp", "udp", "legacy"] {
-            assert_eq!(
-                store.get(&service_key(name)),
-                again.get(&service_key(name)),
-                "{name}"
-            );
+        for (key, object) in keys.iter().zip(restored) {
+            assert_eq!(store.get(key), Some(object), "{}", key.name);
         }
         let mut kept = store.get(&service_key("tcp")).unwrap();
         let rv = resource_version(&kept);
@@ -1527,6 +2065,276 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(health, StoreError::ServicePortInUse(30070, None));
+    }
+
+    #[test]
+    fn wal_encryption_migrates_rotates_restores_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("objects.wal");
+        let (k, obj) = secret("kept");
+        let (deleted, deleted_obj) = secret("deleted");
+        let before = {
+            let store = Store::open(Some(dir.path())).unwrap();
+            store.create(key("plain"), cm("plain")).unwrap();
+            let before = store.create(k.clone(), obj).unwrap();
+            store.create(deleted.clone(), deleted_obj).unwrap();
+            store.delete(&deleted, None).unwrap();
+            before
+        };
+        let plaintext = std::fs::read(&path).unwrap();
+        assert!(bytes_contain(&plaintext, "secret-wal-marker"));
+        // Only an explicit identity provider accepts a legacy selected record.
+        let strict = encryption_config(&[("old", 1)], false, false);
+        let open = |encryption| Store::open_with_encryption(Some(dir.path()), Some(encryption));
+        assert!(format!("{:#}", open(strict.clone()).err().unwrap()).contains("identity provider"));
+        assert_eq!(std::fs::read(&path).unwrap(), plaintext);
+
+        let tmp = path.with_extension("wal.tmp");
+        std::fs::write(&tmp, &plaintext).unwrap();
+        let old = encryption_config(&[("old", 1)], false, true);
+        {
+            let store = open(old).unwrap();
+            assert_eq!(store.get(&k), Some(before.clone()));
+            assert!(store.get(&deleted).is_none());
+            assert_eq!(store.current_rv(), 4);
+        }
+        assert!(!tmp.exists());
+        let backup = std::fs::read(&path).unwrap();
+        assert!(!bytes_contain(&backup, "secret-wal-marker"));
+        assert!(!bytes_contain(&backup, "c2VjcmV0Cg=="));
+        assert!(bytes_contain(&backup, "\"name\":\"old\""));
+        assert!(bytes_contain(&backup, "\"kind\":\"ConfigMap\""));
+        // An older binary's UTF-8 reader stops before it gets to compaction.
+        assert!(std::str::from_utf8(&backup).is_err());
+        assert!(Store::read_wal(&path).is_err()); // standalone-to-Raft source reader
+
+        let new = encryption_config(&[("new", 2)], false, false);
+        let wrong = encryption_config(&[("old", 3)], false, false);
+        for (config, error) in [
+            (None, "requires --encryption-provider-config"),
+            (Some(new.clone()), "missing decryption key"),
+            (Some(wrong), "failed authentication"),
+        ] {
+            assert!(
+                format!(
+                    "{:#}",
+                    Store::open_with_encryption(Some(dir.path()), config)
+                        .err()
+                        .unwrap()
+                )
+                .contains(error)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), backup);
+        }
+        let rotate = encryption_config(&[("new", 2), ("old", 1)], false, false);
+        drop(open(rotate).unwrap());
+        let rotated = std::fs::read(&path).unwrap();
+        assert!(bytes_contain(&rotated, "\"name\":\"new\""));
+        assert!(!bytes_contain(&rotated, "\"name\":\"old\""));
+        {
+            let store = open(new.clone()).unwrap();
+            assert_eq!(store.get(&k), Some(before.clone()));
+            assert_eq!(store.current_rv(), 4);
+        }
+        let restore_dir = tempfile::tempdir().unwrap();
+        std::fs::write(restore_dir.path().join("objects.wal"), backup).unwrap();
+        let restored = Store::open_with_encryption(Some(restore_dir.path()), Some(strict)).unwrap();
+        assert_eq!(restored.get(&k), Some(before.clone()));
+        assert_eq!(restored.current_rv(), 4);
+
+        let rollback = encryption_config(&[("new", 2)], true, false);
+        drop(open(rollback).unwrap());
+        let store = Store::open(Some(dir.path())).unwrap();
+        assert_eq!(store.get(&k), Some(before));
+        assert_eq!(store.current_rv(), 4);
+        assert!(bytes_contain(
+            &std::fs::read(path).unwrap(),
+            "secret-wal-marker"
+        ));
+    }
+
+    #[test]
+    fn wal_encryption_authenticates_records_and_recovers_torn_tail() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("objects.wal");
+        let config = encryption_config(&[("key", 3)], false, false);
+        let open = || Store::open_with_encryption(Some(dir.path()), Some(config.clone()));
+        let (key, obj) = secret("record");
+        let (before, appended) = {
+            let store = open().unwrap();
+            let before = store.create(key.clone(), obj.clone()).unwrap();
+            let appended = store.update(key.clone(), obj, None).unwrap();
+            (before, appended)
+        };
+        let valid = std::fs::read(&path).unwrap();
+        let lines: Vec<_> = valid
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .collect();
+        let offset = lines[0].iter().position(|byte| *byte == b'{').unwrap();
+        let envelope: Value = serde_json::from_slice(&lines[0][offset..]).unwrap();
+        let envelope2: Value = serde_json::from_slice(&lines[1][offset..]).unwrap();
+        let sealed = STANDARD.decode(envelope["data"].as_str().unwrap()).unwrap();
+        let sealed2 = STANDARD
+            .decode(envelope2["data"].as_str().unwrap())
+            .unwrap();
+        assert_ne!(&sealed[..12], &sealed2[..12]);
+
+        let mut bad_ciphertext = sealed;
+        *bad_ciphertext.last_mut().unwrap() ^= 1;
+        for (pointer, new_value) in [
+            ("/rv", json!(100)),
+            ("/key/namespace", json!("different")),
+            ("/data", json!(STANDARD.encode(bad_ciphertext))),
+        ] {
+            let mut bad = envelope.clone();
+            *bad.pointer_mut(pointer).unwrap() = new_value;
+            let mut damaged = lines[0][..offset].to_vec();
+            serde_json::to_writer(&mut damaged, &bad).unwrap();
+            damaged.push(b'\n');
+            std::fs::write(&path, &damaged).unwrap();
+            assert!(format!("{:#}", open().err().unwrap()).contains("failed authentication"));
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        }
+        let mut unknown_version = valid.clone();
+        let version = unknown_version
+            .iter()
+            .position(|byte| *byte == b'1')
+            .unwrap();
+        unknown_version[version] = b'9';
+        std::fs::write(&path, &unknown_version).unwrap();
+        assert!(
+            format!("{:#}", open().err().unwrap())
+                .contains("unsupported WAL encryption record version")
+        );
+
+        let mut torn = lines[0].to_vec();
+        torn.push(b'\n');
+        torn.extend_from_slice(&lines[1][..offset]);
+        std::fs::write(&path, &torn).unwrap();
+        let store = open().unwrap();
+        assert_eq!(store.current_rv(), 1);
+        assert_eq!(resource_version(&appended), Some(2));
+        assert_eq!(store.get(&key), Some(before));
+    }
+
+    #[test]
+    fn wal_encryption_protects_compaction_and_failed_appends_are_unpublished() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("objects.wal");
+        let config = encryption_config(&[("key", 1)], false, false);
+        let open = || Store::open_with_encryption(Some(dir.path()), Some(config.clone()));
+        let (a, a_obj) = secret("a");
+        let (b, b_obj) = secret("b");
+        let (c, c_obj) = secret("c");
+        {
+            let store = open().unwrap();
+            assert!(open().is_err()); // exclusive even while replacing the WAL
+            store.inner.lock().unwrap().wal.as_mut().unwrap().records = WAL_COMPACT_SLACK + 1;
+            store.create(a.clone(), a_obj).unwrap(); // slow path snapshot
+            store.create(b.clone(), b_obj).unwrap(); // appends to the compaction tail
+            store.delete(&a, None).unwrap();
+            store.settle_compaction();
+            assert_eq!(store.stats().compactions, 1);
+            let mut watch = store.subscribe(None).unwrap();
+            store.make_wal_appender_read_only();
+            assert!(matches!(
+                store.delete(&b, None),
+                Err(StoreError::Unavailable(_))
+            ));
+            assert!(matches!(
+                store.create(c.clone(), c_obj),
+                Err(StoreError::Unavailable(_))
+            ));
+            assert_eq!(store.current_rv(), 3);
+            assert!(store.get(&b).is_some());
+            assert!(store.get(&c).is_none());
+            assert!(matches!(
+                watch.live.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes_contain(&bytes, "secret-wal-marker"));
+        assert_eq!(
+            bytes
+                .iter()
+                .filter(|byte| **byte == encryption::MARKER)
+                .count(),
+            3
+        );
+        let store = open().unwrap();
+        assert_eq!(store.current_rv(), 3);
+        assert!(store.get(&a).is_none());
+        assert!(store.get(&b).is_some());
+    }
+
+    #[test]
+    fn plaintext_wal_keeps_baseline_tombstones_and_unknown_fields() {
+        let key = r#"{"group":"","resource":"configmaps","namespace":"default","name":"a"}"#;
+        let omitted =
+            parse_wal_line(&format!(r#"{{"rv":4,"key":{key},"note":"legacy"}}"#)).unwrap();
+        assert_eq!(omitted.1, 4);
+        assert!(omitted.2.is_none(), "an omitted obj is a tombstone");
+        let null_obj =
+            parse_wal_line(&format!(r#"{{"rv":5,"key":{key},"obj":null,"extra":1}}"#)).unwrap();
+        assert!(null_obj.2.is_none());
+        let present = parse_wal_line(&format!(
+            r#"{{"rv":6,"key":{key},"obj":{{"metadata":{{"name":"a"}}}},"future":true}}"#
+        ))
+        .unwrap();
+        assert_eq!(present.2.unwrap()["metadata"]["name"], "a");
+    }
+
+    #[test]
+    fn peer_precondition_and_absence_do_not_commit_on_conflict() {
+        let store = Store::open(None).unwrap();
+        let primary = ObjectKey::new("", "configmaps", "default", "primary");
+        let peer = ObjectKey::new("", "configmaps", "default", "peer");
+        let object = |name: &str| json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":name,"namespace":"default","uid":name}});
+        store.create(primary.clone(), object("primary")).unwrap();
+        let peer_rv =
+            resource_version(&store.create(peer.clone(), object("peer")).unwrap()).unwrap();
+        let primary_rv = resource_version(&store.get(&primary).unwrap()).unwrap();
+        store
+            .update(peer.clone(), object("peer-next"), Some(peer_rv))
+            .unwrap();
+        let before = store.current_rv();
+        let mut mutation = Mutation::new(
+            MutationKind::Delete,
+            primary.clone(),
+            None,
+            Some(primary_rv),
+        )
+        .unwrap();
+        mutation.precondition = Some((peer.clone(), peer_rv));
+        assert_eq!(store.apply(&mutation).unwrap_err(), StoreError::Conflict);
+        assert_eq!(store.current_rv(), before);
+        assert!(store.get(&primary).is_some());
+
+        let mut absent = Mutation::new(
+            MutationKind::Delete,
+            primary.clone(),
+            None,
+            Some(primary_rv),
+        )
+        .unwrap();
+        absent.absent = Some(peer.clone());
+        assert_eq!(store.apply(&absent).unwrap_err(), StoreError::Conflict);
+        assert!(store.get(&primary).is_some());
+        store.delete(&peer, None).unwrap();
+        let primary_rv = resource_version(&store.get(&primary).unwrap()).unwrap();
+        let mut absent = Mutation::new(
+            MutationKind::Delete,
+            primary.clone(),
+            None,
+            Some(primary_rv),
+        )
+        .unwrap();
+        absent.absent = Some(peer);
+        assert!(store.apply(&absent).is_ok());
+        assert!(store.get(&primary).is_none());
     }
 }
 
