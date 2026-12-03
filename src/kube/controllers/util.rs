@@ -383,16 +383,25 @@ pub(crate) fn record_event_counted(api: &ApiState, obj: &Value, type_: &str, rea
 }
 
 pub(crate) fn record_event(api: &ApiState, obj: &Value, type_: &str, reason: &str, message: &str, component: &str) {
-    let (ns, name) = ns_name(obj);
-    let ns = if ns.is_empty() { "default".to_string() } else { ns };
-    let now = rfc3339(now());
+    let _ = record_named_event(api, obj, &event_name(obj), type_, reason, message, component);
+}
+
+pub(crate) fn event_name(obj: &Value) -> String {
     let mut suffix = [0u8; 8];
     use rand_core::RngCore;
     rand_core::OsRng.fill_bytes(&mut suffix);
+    format!("{}.{}", name(obj), hex::encode(suffix))
+}
+
+/// The caller can retry with the same name if the result of creation is uncertain.
+pub(crate) fn record_named_event(api: &ApiState, obj: &Value, event_name: &str, type_: &str, reason: &str, message: &str, component: &str) -> Result<(), ApiError> {
+    let (ns, name) = ns_name(obj);
+    let ns = if ns.is_empty() { "default".to_string() } else { ns };
+    let now = rfc3339(now());
     let event = json!({
         "apiVersion": "v1",
         "kind": "Event",
-        "metadata": {"name": format!("{name}.{}", hex::encode(suffix))},
+        "metadata": {"name": event_name},
         "involvedObject": {
             "apiVersion": s(obj, "/apiVersion"), "kind": s(obj, "/kind"), "name": name,
             "namespace": s(obj, "/metadata/namespace"), "uid": uid(obj),
@@ -408,5 +417,5 @@ pub(crate) fn record_event(api: &ApiState, obj: &Value, type_: &str, reason: &st
         "lastTimestamp": now,
         "count": 1,
     });
-    let _ = api.create_object("", "events", Some(&ns), event);
+    api.create_object("", "events", Some(&ns), event).map(|_| ())
 }

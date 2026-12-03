@@ -41,8 +41,7 @@ struct Request {
 struct ScaleSelection {
     hpa_uid: String,
     hpa_generation: Option<i64>,
-    api_version: String,
-    kind: String,
+    hpa_spec: Value,
     target_name: String,
     group: String,
     version: String,
@@ -55,8 +54,7 @@ impl ScaleSelection {
         Self {
             hpa_uid: util::uid(hpa),
             hpa_generation: util::i(hpa, "/metadata/generation"),
-            api_version: reference["apiVersion"].as_str().unwrap_or("").into(),
-            kind: reference["kind"].as_str().unwrap_or("").into(),
+            hpa_spec: hpa["spec"].clone(),
             target_name: reference["name"].as_str().unwrap_or("").into(),
             group: resource.group.clone(),
             version: resource.version.clone(),
@@ -78,10 +76,48 @@ struct ScaleWrite {
     selection: ScaleSelection,
     hpa_rv: Option<u64>,
     target_uid: String,
-    task: Option<JoinHandle<Result<(), ApiError>>>,
+    task: Option<JoinHandle<Result<Status, ApiError>>>,
     from: i64,
     desired: i64,
     reason: String,
+}
+
+struct CompletedScale {
+    selection: ScaleSelection,
+    target_uid: String,
+    status: Value,
+    status_saved: bool,
+    event_name: String,
+    message: String,
+}
+
+impl CompletedScale {
+    /// Check the storage identity without running a conversion webhook.
+    fn live_hpa(&self, api: &ApiState, namespace: &str, name: &str) -> Option<Value> {
+        let hpa = api::canonical(api.get_object(GROUP, PLURAL, namespace, name)?);
+        let reference = &hpa["spec"]["scaleTargetRef"];
+        let resource = api.hpa_scale_resource(reference)?;
+        if util::is_deleting(&hpa) || ScaleSelection::new(api, &hpa, reference, &resource) != self.selection {
+            return None;
+        }
+        let target = api.get_object(&resource.group, &resource.plural, namespace, &self.selection.target_name)?;
+        (!util::is_deleting(&target) && util::uid(&target) == self.target_uid).then_some(hpa)
+    }
+
+    /// Returns false if this rescale no longer belongs to the live objects.
+    fn save(&mut self, api: &ApiState, namespace: &str, name: &str) -> Result<bool, ApiError> {
+        let Some(hpa) = self.live_hpa(api, namespace, name) else { return Ok(false) };
+        if !self.status_saved {
+            util::write_status(api, GROUP, PLURAL, &hpa, self.status.clone())?;
+            self.status_saved = true;
+        }
+        let Some(hpa) = self.live_hpa(api, namespace, name) else { return Ok(false) };
+        match util::record_named_event(api, &hpa, &self.event_name, "Normal", "SuccessfulRescale", &self.message, COMPONENT) {
+            Ok(()) => Ok(true),
+            Err(error) if error.is_already_exists() => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl Drop for Request {
@@ -123,6 +159,7 @@ pub(crate) struct Controller {
     /// shared controller loop.
     scale_reads: HashMap<(String, String), ScaleRead>,
     scale_writes: HashMap<(String, String), ScaleWrite>,
+    completed_scales: HashMap<(String, String), CompletedScale>,
 }
 
 impl Controller {
@@ -132,6 +169,7 @@ impl Controller {
         self.requests.remove(&key);
         self.scale_reads.remove(&key);
         self.scale_writes.remove(&key);
+        self.completed_scales.remove(&key);
     }
 
     /// Drop async scale work that belongs to a different HPA or target.
@@ -157,7 +195,7 @@ impl Controller {
         selection: &ScaleSelection,
         target_uid: &str,
         hpa_rv: Option<u64>,
-    ) -> Option<(Result<(), ApiError>, i64, i64, String)> {
+    ) -> Option<(Result<Status, ApiError>, ScaleWrite)> {
         let matches = self.scale_writes.get(key).is_some_and(|write| &write.selection == selection && write.target_uid == target_uid);
         if !matches {
             if self.scale_writes.contains_key(key) {
@@ -182,7 +220,45 @@ impl Controller {
             }
             return None;
         }
-        Some((result, write.from, write.desired, std::mem::take(&mut write.reason)))
+        Some((result, write))
+    }
+
+    fn save_completed_scale(&mut self, api: &ApiState, key: &(String, String)) -> Result<Requeue, ApiError> {
+        let completion = self.completed_scales.get_mut(key).unwrap();
+        let saved = match completion.save(api, &key.0, &key.1) {
+            Ok(saved) => saved,
+            Err(error) if error.is_not_found() => return Ok(Some(AGGREGATE_POLL)),
+            Err(error) => return Err(error),
+        };
+        self.completed_scales.remove(key);
+        Ok(Some(if saved { INTERVAL } else { AGGREGATE_POLL }))
+    }
+
+    fn complete_scale(
+        &mut self,
+        key: (String, String),
+        write: ScaleWrite,
+        mut status: Status,
+        api: &ApiState,
+        hpa: &Value,
+    ) -> Result<Requeue, ApiError> {
+        let now = tsdb::now_ms();
+        self.history.entry(key.clone()).or_insert_with(|| Entry {
+            uid: write.selection.hpa_uid.clone(),
+            target_uid: write.target_uid.clone(),
+            history: History::start(hpa, now, write.from),
+            sampled_at: None,
+        }).history.record_scale(now, write.desired - write.from);
+        status.rescaled();
+        self.completed_scales.insert(key.clone(), CompletedScale {
+            selection: write.selection.clone(),
+            target_uid: write.target_uid.clone(),
+            status: status.object(hpa, write.desired),
+            status_saved: false,
+            event_name: util::event_name(hpa),
+            message: format!("New size: {}; reason: {}", write.desired, write.reason),
+        });
+        self.save_completed_scale(api, &key)
     }
 
     fn samples(
@@ -254,6 +330,9 @@ impl Controller {
         let hpa = api::canonical(hpa);
         let mut status = Status::new(&hpa);
         let key = (namespace.to_string(), name.to_string());
+        if self.completed_scales.contains_key(&key) {
+            return self.save_completed_scale(api, &key);
+        }
         let reference = &hpa["spec"]["scaleTargetRef"];
         let target_name = reference["name"].as_str().unwrap_or_default();
         let Some(resource) = api.hpa_scale_resource(reference) else {
@@ -270,6 +349,28 @@ impl Controller {
         self.retain_scale_work(&key, &selection, hpa_rv);
         if self.scale_busy(&key) {
             return Ok(Some(AGGREGATE_POLL));
+        }
+        // A completed write needs only the stored target identity. Record
+        // it even if conversion, metrics, or selector checks now fail.
+        if self.scale_writes.contains_key(&key) {
+            let uid = api.get_object(&resource.group, &resource.plural, namespace, target_name)
+                .filter(|object| !util::is_deleting(object)).as_ref().map(util::uid).unwrap_or_default();
+            if let Some((result, write)) = self.take_finished_write(&key, &selection, &uid, hpa_rv).await {
+                match result {
+                    Ok(status) => return self.complete_scale(key, write, status, api, &hpa),
+                    Err(error) if error.is_conflict() => {
+                        if let Some(entry) = self.history.get_mut(&key) {
+                            entry.sampled_at = None;
+                        }
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        status.current = write.from;
+                        status.warning(api, &hpa, "AbleToScale", "FailedRescale", &error.to_string());
+                        return status.write(api, &hpa, write.from);
+                    }
+                }
+            }
         }
         let snapshot = if api.scale_read_needs_webhook(&resource, Some(namespace), target_name) {
             if let Some(mut read) = self.scale_reads.remove(&key) {
@@ -406,26 +507,6 @@ impl Controller {
             history: History::start(&hpa, now, current),
             sampled_at: None,
         });
-        // A webhook write can finish while metrics are still missing. Record
-        // it before those exits so status and history show the success.
-        let mut accepted = None;
-        if let Some((result, from, written, written_reason)) = self.take_finished_write(&key, &selection, target_uid, hpa_rv).await {
-            match result {
-                Ok(()) => {
-                    self.history.get_mut(&key).unwrap().history.record_scale(now, written - from);
-                    status.rescaled(written, &written_reason);
-                    accepted = Some(written);
-                }
-                Err(error) if error.is_conflict() => {
-                    self.history.get_mut(&key).unwrap().sampled_at = None;
-                    return Err(error);
-                }
-                Err(error) => {
-                    status.warning(api, &hpa, "AbleToScale", "FailedRescale", &error.to_string());
-                    return status.write(api, &hpa, current);
-                }
-            }
-        }
         let update = current.clamp(min, max);
         let (desired, reason) = if update != current {
             // Explicit replica bounds take precedence over metric decisions.
@@ -463,21 +544,15 @@ impl Controller {
                     "DesiredWithinRange",
                     "replicas are unchanged",
                 );
-                return status.write(api, &hpa, accepted.unwrap_or(current));
+                return status.write(api, &hpa, current);
             };
             if let Some(previous) = self.history.get(&key).and_then(|entry| entry.sampled_at) {
                 let remaining = INTERVAL.saturating_sub(previous.elapsed());
                 if !remaining.is_zero() {
-                    if let Some(written) = accepted {
-                        return status.write(api, &hpa, written);
-                    }
                     return Ok(Some(remaining));
                 }
             }
             let Some(samples) = self.samples(api, namespace, name) else {
-                if let Some(written) = accepted {
-                    return status.write(api, &hpa, written);
-                }
                 return Ok(Some(AGGREGATE_POLL));
             };
             let entry = self.history.get_mut(&key).unwrap();
@@ -502,7 +577,7 @@ impl Controller {
                         "DesiredWithinRange",
                         "replicas are unchanged",
                     );
-                    return status.write(api, &hpa, accepted.unwrap_or(current));
+                    return status.write(api, &hpa, current);
                 }
             };
             status.condition(
@@ -539,56 +614,44 @@ impl Controller {
                 _ => "the desired replica count is within the acceptable range",
             },
         );
-        if let Some(written) = accepted {
-            // Persist this completion before starting another scale write.
-            return status.write(api, &hpa, written);
+        if desired == current {
+            return status.write(api, &hpa, current);
         }
         let mut next_scale = scale.clone();
         next_scale["spec"]["replicas"] = json!(desired);
         // Match conditions see the scale that would be written. Comparing the
         // current object with itself hides `object.spec.replicas > oldObject.spec.replicas`.
-        let remote = desired != current && api.scale_update_is_remote(&resource, namespace, target_name, scale, &next_scale);
-        let scale_result = if desired != current && remote {
-            let epoch = api.leader_epoch();
-            let (state, rt, snap, autoscaler) = (api.clone(), resource.clone(), snapshot.clone(), hpa.clone());
-            let task = crate::kube::ha::spawn_as_leader(async move {
-                state.update_hpa_scale(&rt, &snap, &autoscaler, desired, epoch).await
-            });
-            self.scale_writes.insert(
-                key,
-                ScaleWrite {
-                    selection,
-                    hpa_rv,
-                    target_uid: target_uid.into(),
-                    task: Some(task),
-                    from: current,
-                    desired,
-                    reason: reason.to_string(),
-                },
-            );
-            return Ok(Some(AGGREGATE_POLL));
-        } else if desired != current {
-            Some((api.update_hpa_scale(&resource, &snapshot, &hpa, desired, api.leader_epoch()).await, current, desired, reason.to_string()))
-        } else {
-            None
+        let remote = api.scale_update_is_remote(&resource, namespace, target_name, scale, &next_scale);
+        let epoch = api.leader_epoch();
+        let mut write = ScaleWrite {
+            selection,
+            hpa_rv,
+            target_uid: target_uid.into(),
+            task: None,
+            from: current,
+            desired,
+            reason: reason.into(),
         };
-        if let Some((result, from, written, written_reason)) = scale_result {
-            match result {
-                Ok(()) => {
-                    self.history.get_mut(&key).unwrap().history.record_scale(now, written - from);
-                    status.rescaled(written, &written_reason);
-                }
-                Err(error) if error.is_conflict() => {
-                    self.history.get_mut(&key).unwrap().sampled_at = None;
-                    return Err(error);
-                }
-                Err(error) => {
-                    status.warning(api, &hpa, "AbleToScale", "FailedRescale", &error.to_string());
-                    return status.write(api, &hpa, current);
-                }
+        if remote {
+            let (state, rt, autoscaler) = (api.clone(), resource, hpa);
+            write.task = Some(crate::kube::ha::spawn_as_leader(async move {
+                state.update_hpa_scale(&rt, &snapshot, &autoscaler, desired, epoch).await?;
+                Ok(status)
+            }));
+            self.scale_writes.insert(key, write);
+            return Ok(Some(AGGREGATE_POLL));
+        }
+        match api.update_hpa_scale(&resource, &snapshot, &hpa, desired, epoch).await {
+            Ok(()) => self.complete_scale(key, write, status, api, &hpa),
+            Err(error) if error.is_conflict() => {
+                self.history.get_mut(&key).unwrap().sampled_at = None;
+                Err(error)
+            }
+            Err(error) => {
+                status.warning(api, &hpa, "AbleToScale", "FailedRescale", &error.to_string());
+                status.write(api, &hpa, current)
             }
         }
-        status.write(api, &hpa, desired)
     }
 }
 
@@ -605,7 +668,6 @@ struct Status {
     conditions: Vec<Value>,
     metrics: Vec<Value>,
     last_scale_time: Option<Value>,
-    rescale_message: Option<String>,
 }
 
 impl Status {
@@ -615,7 +677,6 @@ impl Status {
             conditions: util::conditions_of(hpa),
             metrics: Vec::new(),
             last_scale_time: hpa.pointer("/status/lastScaleTime").cloned(),
-            rescale_message: None,
         }
     }
 
@@ -623,9 +684,8 @@ impl Status {
         util::set_condition(&mut self.conditions, kind, status, reason, message);
     }
 
-    fn rescaled(&mut self, replicas: i64, reason: &str) {
+    fn rescaled(&mut self) {
         self.last_scale_time = Some(json!(util::rfc3339(util::now())));
-        self.rescale_message = Some(format!("New size: {replicas}; reason: {reason}"));
         self.condition("AbleToScale", "True", "SucceededRescale", "the target scale was updated");
     }
 
@@ -709,7 +769,7 @@ impl Status {
         }
     }
 
-    fn write(mut self, api: &ApiState, hpa: &Value, desired: i64) -> Result<Requeue, ApiError> {
+    fn object(mut self, hpa: &Value, desired: i64) -> Value {
         for condition in &mut self.conditions {
             if let Some(c) = condition.as_object_mut() {
                 c.remove("lastUpdateTime");
@@ -727,34 +787,11 @@ impl Status {
         if let Some(time) = self.last_scale_time {
             status["lastScaleTime"] = time;
         }
-        if let Some(message) = self.rescale_message {
-            let namespace = util::s(hpa, "/metadata/namespace");
-            let name = util::name(hpa);
-            // The scale write already committed. Use the latest HPA
-            // revision if its identity and spec still match this action.
-            for attempt in 0..64 {
-                let Some(live) = api.get_object(GROUP, PLURAL, namespace, &name).map(api::canonical) else {
-                    return Ok(None);
-                };
-                if util::is_deleting(&live)
-                    || live["metadata"]["uid"] != hpa["metadata"]["uid"]
-                    || live["metadata"]["generation"] != hpa["metadata"]["generation"]
-                    || live["spec"] != hpa["spec"]
-                {
-                    return Ok(Some(AGGREGATE_POLL));
-                }
-                match util::write_status(api, GROUP, PLURAL, &live, status.clone()) {
-                    Ok(()) => {
-                        util::record_event(api, &live, "Normal", "SuccessfulRescale", &message, COMPONENT);
-                        return Ok(Some(INTERVAL));
-                    }
-                    Err(error) if error.is_conflict() && attempt < 63 => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-        } else {
-            util::write_status(api, GROUP, PLURAL, hpa, status)?;
-        }
+        status
+    }
+
+    fn write(self, api: &ApiState, hpa: &Value, desired: i64) -> Result<Requeue, ApiError> {
+        util::write_status(api, GROUP, PLURAL, hpa, self.object(hpa, desired))?;
         Ok(Some(INTERVAL))
     }
 }
@@ -1173,7 +1210,10 @@ mod tests {
         let hpa_rv = crate::kube::store::resource_version(&hpa);
         let state = api.clone();
         let task = crate::kube::ha::spawn_as_leader(async move {
-            state.update_hpa_scale(&resource, &snapshot, &hpa, 3, None).await
+            state.update_hpa_scale(&resource, &snapshot, &hpa, 3, None).await?;
+            let mut status = Status::new(&hpa);
+            status.current = 1;
+            Ok(status)
         });
         let key = ("default".to_string(), "web".to_string());
         let mut controller = Controller::default();
@@ -1218,6 +1258,104 @@ mod tests {
         Ok(())
     }
 
+    struct FailCompletionWrites {
+        api: std::sync::Weak<ApiState>,
+        status: std::sync::atomic::AtomicBool,
+        event: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::kube::store::Replicator for FailCompletionWrites {
+        fn replicate(&self, mutation: crate::kube::store::Mutation) -> Result<Value, crate::kube::store::StoreError> {
+            use crate::kube::store::StoreError;
+            use std::sync::atomic::Ordering::Relaxed;
+
+            let api = self.api.upgrade().unwrap();
+            if mutation.key.resource == PLURAL && self.status.swap(false, Relaxed) {
+                return Err(StoreError::Unavailable("temporary HPA status failure".into()));
+            }
+            let result = api.store().apply(&mutation)?;
+            if mutation.key.resource == "events" && self.event.swap(false, Relaxed) {
+                return Err(StoreError::Unavailable("temporary event acknowledgement failure".into()));
+            }
+            Ok(result)
+        }
+    }
+
+    #[tokio::test]
+    async fn committed_scale_survives_status_and_event_failures() -> anyhow::Result<()> {
+        for remote in [false, true] {
+            let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+            deployment(&api, "web")?;
+            let mut hpa = autoscaler(&api, "web")?;
+            let mut controller = if remote {
+                completed_scale(&api).await?
+            } else {
+                hpa["spec"]["minReplicas"] = json!(3);
+                api.update_object(GROUP, PLURAL, hpa)?;
+                Controller::default()
+            };
+            api.store().set_replicator(Arc::new(FailCompletionWrites {
+                api: Arc::downgrade(&api),
+                status: true.into(),
+                event: true.into(),
+            }));
+
+            assert!(controller.reconcile(&api, "default", "web").await.is_err());
+            assert_eq!(controller.completed_scales.len(), 1);
+            let mut live = api.get_object(GROUP, PLURAL, "default", "web").unwrap();
+            assert!(live["status"]["lastScaleTime"].is_null());
+            live["metadata"]["annotations"]["test.example/note"] = json!("edit during retry");
+            api.update_object(GROUP, PLURAL, live)?;
+            let target = api.get_object("apps", "deployments", "default", "web").unwrap();
+            assert_eq!(target["spec"]["replicas"], 3);
+
+            assert!(controller.reconcile(&api, "default", "web").await.is_err());
+            let live = api.get_object(GROUP, PLURAL, "default", "web").unwrap();
+            assert!(live["status"]["lastScaleTime"].is_string());
+            assert_eq!(live["status"]["desiredReplicas"], 3);
+            assert_eq!(live["metadata"]["annotations"]["test.example/note"], "edit during retry");
+            assert_eq!(controller.completed_scales.len(), 1);
+
+            assert_eq!(controller.reconcile(&api, "default", "web").await?, Some(INTERVAL));
+            assert!(controller.completed_scales.is_empty());
+            assert_eq!(api.get_object("apps", "deployments", "default", "web").unwrap(), target);
+            assert_eq!(api.get_object(GROUP, PLURAL, "default", "web").unwrap(), live);
+            assert_eq!(api.store().list("", "events", Some("default")).0.iter()
+                .filter(|event| event["reason"] == "SuccessfulRescale").count(), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scale_completion_retry_checks_both_object_identities() -> anyhow::Result<()> {
+        for replace_hpa in [false, true] {
+            let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+            deployment(&api, "web")?;
+            autoscaler(&api, "web")?;
+            let mut controller = completed_scale(&api).await?;
+            api.store().set_replicator(Arc::new(FailCompletionWrites {
+                api: Arc::downgrade(&api),
+                status: true.into(),
+                event: false.into(),
+            }));
+            assert!(controller.reconcile(&api, "default", "web").await.is_err());
+            if replace_hpa {
+                api.delete_named(GROUP, PLURAL, "default", "web")?;
+                autoscaler(&api, "web")?;
+            } else {
+                api.delete_named("apps", "deployments", "default", "web")?;
+                deployment(&api, "web")?;
+            }
+            assert_eq!(controller.reconcile(&api, "default", "web").await?, Some(AGGREGATE_POLL));
+            assert!(controller.completed_scales.is_empty());
+            let live = api.get_object(GROUP, PLURAL, "default", "web").unwrap();
+            assert!(live["status"]["lastScaleTime"].is_null());
+            assert!(api.store().list("", "events", Some("default")).0.iter()
+                .all(|event| event["reason"] != "SuccessfulRescale"));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn retarget_and_replacement_do_not_replay_a_finished_scale() -> anyhow::Result<()> {
         for replace_hpa in [false, true] {
@@ -1252,7 +1390,7 @@ mod tests {
         let task = crate::kube::ha::spawn_as_leader(async move {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let _ = send.send(());
-            Ok::<(), ApiError>(())
+            Ok::<Status, ApiError>(Status::new(&Value::Null))
         });
         let mut controller = Controller::default();
         controller.scale_writes.insert(
@@ -1261,8 +1399,7 @@ mod tests {
                 selection: ScaleSelection {
                     hpa_uid: String::new(),
                     hpa_generation: None,
-                    api_version: String::new(),
-                    kind: String::new(),
+                    hpa_spec: Value::Null,
                     target_name: String::new(),
                     group: String::new(),
                     version: String::new(),
