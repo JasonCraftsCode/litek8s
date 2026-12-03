@@ -211,8 +211,8 @@ pub struct ApiState {
     service_write: tokio::sync::Mutex<()>,
     /// Serialize Pod creation against namespace isolation changes on the API writer.
     isolation_write: tokio::sync::Mutex<()>,
-    /// One namespace cascade at a time, including controller retries.
-    namespace_cleanup: std::sync::Mutex<()>,
+    /// Prevent competing cleanup for the same namespace, including controller retries.
+    namespace_cleanup: std::sync::Mutex<HashSet<String>>,
     pub(crate) network: join::ClusterNetwork,
     /// Where NodePort allocation starts in 30000-32767 (several local dev
     /// clusters share the host's ports: each starts somewhere else).
@@ -2059,6 +2059,8 @@ async fn handle_http(
     };
     let mut etcd_writer = None;
     let access = async {
+        let has_bearer = headers.get(hyper::header::AUTHORIZATION).and_then(|value| value.to_str().ok())
+            .and_then(super::authn::bearer_token).is_some();
         // Storage-independent probes can be answered anonymously even when
         // a probe's TLS connection happens to carry a client certificate.
         let probe = ["/healthz", "/livez"].iter().any(|prefix| {
@@ -2074,7 +2076,8 @@ async fn handle_http(
         // so they need the same current view as the ensuing handler.
         if let Some(backend) = &state.etcd
             && !anonymous_probe
-            && (conn.cert_user.is_some() || !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations"))
+            && (has_bearer || conn.cert_user.is_some()
+                || !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations"))
         {
             let minimum = query.get("resourceVersion").and_then(|rv| rv.parse().ok());
             let current = async {
@@ -2101,8 +2104,6 @@ async fn handle_http(
         let uses_rbac = path == super::security::PATH || (state.authz.mode != super::rbac::Mode::AlwaysAllow
             && !super::authn::is_agent_rpc(method, path)
             && (!super::authn::is_public(method, path) || headers.contains_key("impersonate-user")));
-        let has_bearer = headers.get(hyper::header::AUTHORIZATION).and_then(|value| value.to_str().ok())
-            .and_then(super::authn::bearer_token).is_some();
         if let Some(cluster) = state.ha() && (uses_rbac || has_bearer || conn.cert_user.is_some() || super::authn::is_agent_rpc(method, path)) {
             cluster.read_barrier().await.map_err(|error| ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", format!("cannot confirm authorization state: {error}"),
@@ -5341,7 +5342,19 @@ impl ApiState {
 
     fn delete_namespace(&self, key: &ObjectKey, old: Value, expected: Option<u64>) -> Result<Value, StoreError> {
         use super::controllers::{csi, dra, local_volume};
-        let _cascade = self.namespace_cleanup.try_lock().map_err(|_| StoreError::Conflict)?;
+        struct Cascade<'a> {
+            active: &'a std::sync::Mutex<HashSet<String>>,
+            name: &'a str,
+        }
+        impl Drop for Cascade<'_> {
+            fn drop(&mut self) {
+                self.active.lock().unwrap().remove(self.name);
+            }
+        }
+        if !self.namespace_cleanup.lock().unwrap().insert(key.name.clone()) {
+            return Err(StoreError::Conflict);
+        }
+        let _cascade = Cascade { active: &self.namespace_cleanup, name: &key.name };
         let current = self.store.resource_version_of(key).ok_or(StoreError::NotFound)?;
         if expected.or_else(|| resource_version(&old)) != Some(current) {
             return Err(StoreError::Conflict);
@@ -14395,6 +14408,20 @@ mod tests {
             ).await.unwrap_err();
             assert_eq!(conflict.code, StatusCode::CONFLICT);
         }
+    }
+
+    #[test]
+    fn independent_namespace_cascades_do_not_conflict() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        for name in ["first", "second"] {
+            api.create_object("", "namespaces", None, json!({"metadata": {"name": name}})).unwrap();
+        }
+        api.namespace_cleanup.lock().unwrap().insert("first".into());
+        assert!(api.delete_named("", "namespaces", "", "first").unwrap_err().is_conflict());
+        api.delete_named("", "namespaces", "", "second").unwrap();
+        assert!(api.get_object("", "namespaces", "", "second").is_none());
+        api.namespace_cleanup.lock().unwrap().remove("first");
+        api.delete_named("", "namespaces", "", "first").unwrap();
     }
 
     #[test]
