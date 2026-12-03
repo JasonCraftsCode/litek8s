@@ -34,13 +34,18 @@ sets the claim phase to `Lost` and keeps its `spec.volumeName`.
   litek8s mounts it using the existing claim UID and declared path.
 
 Static path mounts use a single source with an absolute path below the
-host root, no `..` components, and `Filesystem` volume mode. Docker,
-containerd, and crun can mount an existing ordinary file or directory
-selected by `subPath`. That path must stay inside the source. crun also
+host root, no `..` components, and `Filesystem` volume mode. A static
+`hostPath` source can select an existing ordinary file or directory with
+`subPath` when the runtime pins that object on the mount host before the
+handoff. crun does this with a descriptor bind. A local Linux Docker or
+containerd daemon can mount that same pinned directory. A remote daemon
+does not share the mount namespace: `subPath` is unsupported there, no
+daemon path is written, and the volume data is left unchanged. crun also
 creates a missing directory `subPath` and keeps a filesystem already
-mounted inside the selected directory. Static mount options, filesystem
-formatting, and block devices are unsupported. Use `Retain` for static
-backing. litek8s manages cleanup of bundled runtime volumes.
+mounted inside the selected directory. A static `local` source
+(`spec.local.path`) does not accept `subPath`. Static mount options,
+filesystem formatting, and block devices are unsupported. Use `Retain`
+for static backing. litek8s manages cleanup of bundled runtime volumes.
 
 ### Upgrading existing static local PVs
 
@@ -80,9 +85,13 @@ before resuming writers. Keep the legacy data until the migration is verified.
   finish. In a Raft cluster the API server holding the worker's connection
   delivers the committed reclaim request, including across a leader change.
   A claim completed before the PV UID was recorded still protects that
-  volume, including when `claimRef` is empty. Reclaim waits until the claim
-  is gone or the controller records the same PV UID. A scheduled Pod that
-  still names the claim also waits.
+  volume, including when `claimRef` is empty, while the claim stays Bound.
+  A Lost claim that never recorded a PV UID does not identify a replacement
+  that reused the name. Reclaim waits until an active claim is gone or the
+  controller records the same PV UID. A scheduled Pod that still names the
+  claim also waits. A reclaim request already stored by an older leader is
+  checked again against those holders before its data is removed, including
+  when a follower delivers it after a leader change.
 
 A terminating bundled PV can still switch from `Delete` to `Retain` while
 `kubernetes.io/pv-protection` is present. Once the controller removes that

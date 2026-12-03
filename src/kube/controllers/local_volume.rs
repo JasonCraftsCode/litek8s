@@ -316,6 +316,63 @@ fn reclaim_policy(pv: &Value) -> &str {
     s(pv, "/spec/persistentVolumeReclaimPolicy")
 }
 
+/// The deleting branch's holds: an active claim, a UID-matched claim, a
+/// pre-upgrade binding that is not Lost, or a scheduled Pod.
+pub(crate) fn reclaim_blocked(api: &ApiState, pv: &Value) -> bool {
+    let name = s(pv, "/metadata/name");
+    let ns = s(pv, "/spec/claimRef/namespace");
+    let claim_name = s(pv, "/spec/claimRef/name");
+    let uid = s(pv, "/spec/claimRef/uid");
+    let current = if claim_name.is_empty() {
+        None
+    } else {
+        api.get_object("", "persistentvolumeclaims", ns, claim_name)
+    };
+    if current
+        .as_ref()
+        .is_some_and(|claim| active_volume_claim(claim, name, uid))
+    {
+        return true;
+    }
+    if has_reverse_binding(api, pv) || legacy_completed_claim(api, pv) {
+        return true;
+    }
+    pod_still_mounted(api, pv, ns, claim_name, current.as_ref())
+}
+
+pub(crate) fn persisted_reclaim_is_safe(api: &ApiState, node: &str, pv: &Value) -> bool {
+    reclaim_requested(pv, node) && !reclaim_blocked(api, pv)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReclaimAction {
+    Send,
+    Wait,
+    Drop,
+}
+
+pub(crate) fn reclaim_action(
+    api: &ApiState,
+    node: &str,
+    pv: Option<&Value>,
+    uid: &str,
+) -> ReclaimAction {
+    match pv {
+        Some(pv) if s(pv, "/metadata/uid") == uid && persisted_reclaim_is_safe(api, node, pv) => {
+            ReclaimAction::Send
+        }
+        Some(pv) if s(pv, "/metadata/uid") == uid && reclaim_requested(pv, node) => {
+            ReclaimAction::Wait
+        }
+        _ => ReclaimAction::Drop,
+    }
+}
+
+pub(crate) fn authorized_reclaim(api: &ApiState, node: &str, name: &str) -> Option<Value> {
+    let pv = api.get_object("", "persistentvolumes", "", name)?;
+    persisted_reclaim_is_safe(api, node, &pv).then_some(pv)
+}
+
 pub(crate) fn reclaim_requested(pv: &Value, node: &str) -> bool {
     managed_node(pv) == Some(node)
         && reclaim_policy(pv) == "Delete"
@@ -381,8 +438,28 @@ fn has_reverse_binding(api: &ApiState, pv: &Value) -> bool {
             .any(|claim| s(claim, "/spec/volumeName") == name && recorded_volume_uid(claim) == uid)
 }
 
+fn claim_is_lost(claim: &Value) -> bool {
+    s(claim, "/status/phase") == "Lost"
+}
+
+/// A pre-upgrade binding that still owns this volume. A Lost claim has no
+/// recorded PV UID, so it does not identify a replacement that reused the name.
+fn legacy_active_holder(claim: &Value, pv_name: &str) -> bool {
+    s(claim, "/spec/volumeName") == pv_name
+        && recorded_volume_uid(claim).is_empty()
+        && !claim_is_lost(claim)
+        && binding_completed(claim)
+}
+
+fn active_volume_claim(claim: &Value, pv_name: &str, claim_ref_uid: &str) -> bool {
+    s(claim, "/spec/volumeName") == pv_name
+        && !claim_is_lost(claim)
+        && (!claim_ref_uid.is_empty() || binding_completed(claim))
+}
+
 /// A completed pre-upgrade binding names this volume but has not recorded its
 /// UID. Reclaim stays held until that claim is gone or adoption records the UID.
+/// A stale Lost claim is not an active holder.
 fn legacy_completed_claim(api: &ApiState, pv: &Value) -> bool {
     let name = s(pv, "/metadata/name");
     let uid = s(pv, "/metadata/uid");
@@ -393,11 +470,7 @@ fn legacy_completed_claim(api: &ApiState, pv: &Value) -> bool {
             .list("", "persistentvolumeclaims", None)
             .0
             .iter()
-            .any(|claim| {
-                s(claim, "/spec/volumeName") == name
-                    && recorded_volume_uid(claim).is_empty()
-                    && binding_completed(claim)
-            })
+            .any(|claim| legacy_active_holder(claim, name))
 }
 
 /// Scheduled Pods still reference the reserved claim. An empty claimRef has
@@ -410,7 +483,8 @@ fn pod_still_mounted(
     current_claim: Option<&Value>,
 ) -> bool {
     if !claim_name.is_empty() {
-        return current_claim.is_none() && claim_in_use(api, ns, claim_name);
+        let lost = current_claim.is_some_and(claim_is_lost);
+        return (current_claim.is_none() || lost) && claim_in_use(api, ns, claim_name);
     }
     let name = s(pv, "/metadata/name");
     let uid = s(pv, "/metadata/uid");
@@ -424,8 +498,8 @@ fn pod_still_mounted(
                 && (recorded.is_empty() || recorded == uid)
                 && claim_in_use(
                     api,
-                    &s(claim, "/metadata/namespace"),
-                    &s(claim, "/metadata/name"),
+                    s(claim, "/metadata/namespace"),
+                    s(claim, "/metadata/name"),
                 )
         })
 }
@@ -800,9 +874,10 @@ pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
 
     // A name-only reservation normally represents a prebind. A claim
     // already marked bound can also be waiting for repair of an older PV.
-    if claim.as_ref().is_some_and(|claim| {
-        s(claim, "/spec/volumeName") == name && (!uid.is_empty() || binding_completed(claim))
-    }) {
+    if claim
+        .as_ref()
+        .is_some_and(|claim| active_volume_claim(claim, name, &uid))
+    {
         return Ok(None);
     }
     if !is_local(&pv) {
@@ -1248,7 +1323,10 @@ mod tests {
             reconcile_volume(&api, "original").unwrap();
             assert!(reclaim_requested(&get_pv(&api, "original"), "worker"));
             complete_reclaim(&api, "worker", "original", &uid).unwrap();
-            assert!(api.get_object("", "persistentvolumes", "", "original").is_none());
+            assert!(
+                api.get_object("", "persistentvolumes", "", "original")
+                    .is_none()
+            );
         }
     }
 
@@ -1268,7 +1346,8 @@ mod tests {
         let mut replacement = volume(&api, "original", "Delete");
         assert_ne!(util::uid(&replacement), util::uid(&original));
         replacement["spec"]["claimRef"] = reference;
-        api.update_object("", "persistentvolumes", replacement).unwrap();
+        api.update_object("", "persistentvolumes", replacement)
+            .unwrap();
         reconcile_claim(&api, "default", "data").unwrap();
         let lost = get_claim(&api);
         assert_eq!(s(&lost, "/status/phase"), "Lost");
@@ -1463,5 +1542,103 @@ mod tests {
         api.delete_named("", "pods", "default", "consumer").unwrap();
         reconcile_volume(&api, "original").unwrap();
         assert!(reclaim_requested(&get_pv(&api, "original"), "worker"));
+    }
+
+    fn clear_protection(api: &ApiState, name: &str) {
+        protect(
+            api,
+            "persistentvolumes",
+            get_pv(api, name),
+            VOLUME_PROTECTION,
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_lost_claim_does_not_hold_a_replacement() {
+        let api = open(None);
+        let original = volume(&api, "original", "Delete");
+        let original_uid = util::uid(&original).to_string();
+        legacy_bound_claim(&api);
+        api.store()
+            .delete(
+                &crate::kube::store::ObjectKey::new("", "persistentvolumes", "", "original"),
+                None,
+            )
+            .unwrap();
+        let replacement = volume(&api, "original", "Delete");
+        let replacement_uid = util::uid(&replacement).to_string();
+        assert_ne!(replacement_uid, original_uid);
+        let mut lost = get_claim(&api);
+        lost["status"]["phase"] = json!("Lost");
+        api.update_status("", "persistentvolumeclaims", lost)
+            .unwrap();
+        assert!(recorded_volume_uid(&get_claim(&api)).is_empty());
+        assert!(claim_is_lost(&get_claim(&api)));
+
+        api.delete_named("", "persistentvolumes", "", "original")
+            .unwrap();
+        consumer(&api, "Running");
+        assert!(reconcile_volume(&api, "original").unwrap().is_some());
+        assert!(!reclaim_requested(&get_pv(&api, "original"), "worker"));
+
+        api.delete_named("", "pods", "default", "consumer").unwrap();
+        reconcile_volume(&api, "original").unwrap();
+        let deleting = get_pv(&api, "original");
+        assert!(reclaim_requested(&deleting, "worker"));
+        assert_eq!(
+            reclaim_action(&api, "worker", Some(&deleting), &replacement_uid),
+            ReclaimAction::Send
+        );
+        assert!(authorized_reclaim(&api, "worker", "original").is_some());
+    }
+
+    #[test]
+    fn persisted_reclaim_waits_for_live_holders_on_either_side_of_the_write() {
+        let api = open(None);
+        let mut pv = volume(&api, "original", "Delete");
+        pv["spec"]["claimRef"] = Value::Null;
+        api.update_object("", "persistentvolumes", pv).unwrap();
+        legacy_bound_claim(&api);
+        consumer(&api, "Running");
+        let uid = util::uid(&get_pv(&api, "original")).to_string();
+
+        api.delete_named("", "persistentvolumes", "", "original")
+            .unwrap();
+        assert!(reconcile_volume(&api, "original").unwrap().is_none());
+        let before = get_pv(&api, "original");
+        assert!(has_finalizer(&before, VOLUME_PROTECTION));
+        assert!(!reclaim_requested(&before, "worker"));
+        assert!(matches!(
+            reclaim_action(&api, "worker", Some(&before), &uid),
+            ReclaimAction::Drop
+        ));
+        assert!(authorized_reclaim(&api, "worker", "original").is_none());
+
+        clear_protection(&api, "original");
+        let persisted = get_pv(&api, "original");
+        assert!(reclaim_requested(&persisted, "worker"));
+        assert!(reclaim_blocked(&api, &persisted));
+        assert!(matches!(
+            reclaim_action(&api, "worker", Some(&persisted), &uid),
+            ReclaimAction::Wait
+        ));
+        assert!(authorized_reclaim(&api, "worker", "original").is_none());
+
+        api.delete_named("", "pods", "default", "consumer").unwrap();
+        api.delete_named("", "persistentvolumeclaims", "default", "data")
+            .unwrap();
+        reconcile_claim(&api, "default", "data").unwrap();
+        let released = get_pv(&api, "original");
+        assert!(persisted_reclaim_is_safe(&api, "worker", &released));
+        assert!(matches!(
+            reclaim_action(&api, "worker", Some(&released), &uid),
+            ReclaimAction::Send
+        ));
+        assert_eq!(
+            util::uid(&authorized_reclaim(&api, "worker", "original").unwrap()),
+            uid
+        );
     }
 }

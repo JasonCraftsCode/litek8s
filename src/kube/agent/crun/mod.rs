@@ -24,7 +24,7 @@ pub(crate) mod logs;
 pub(crate) mod net;
 pub(crate) mod shim;
 pub(crate) mod spec;
-mod subpath;
+pub(crate) mod subpath;
 pub(crate) mod sys;
 
 use std::collections::{HashMap, HashSet, VecDeque};

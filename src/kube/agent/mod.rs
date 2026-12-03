@@ -836,7 +836,7 @@ impl<R: PodRuntime> Agent<R> {
     async fn reclaim_volume(&self, link: &Arc<Link>, name: &str, uid: &str) -> Result<()> {
         use crate::kube::controllers::local_volume;
         let Ok(_guard) = self.volume_reclaim.try_lock() else { return Ok(()) };
-        let Some(pv) = link.get("persistentvolumes", "", name).await? else { return Ok(()) };
+        let Some(pv) = link.get("local-volume-reclaim", "", name).await? else { return Ok(()) };
         if !self.link().is_some_and(|current| Arc::ptr_eq(&current, link))
             || pv.pointer("/metadata/uid").and_then(Value::as_str) != Some(uid)
             || !local_volume::reclaim_requested(&pv, &self.config.node_name)

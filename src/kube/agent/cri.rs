@@ -388,16 +388,21 @@ impl CriPods {
 
     fn mount(&self, mount: &MountSpec) -> Result<api::Mount> {
         let host_path = match &mount.source {
-            MountSource::Bind(path) | MountSource::HostPath { path, subpath: None, .. } => {
+            MountSource::Bind(path)
+            | MountSource::HostPath {
+                path,
+                subpath: None,
+                ..
+            } => {
                 ensure!(
                     Path::new(path).is_absolute(),
                     "CRI mounts need an absolute host path"
                 );
                 path.clone()
             }
-            MountSource::HostPath { path, subpath: Some(subpath), .. } => {
-                runtime::ordinary_host_subpath(Path::new(path), subpath)?.to_string_lossy().into_owned()
-            }
+            MountSource::HostPath {
+                subpath: Some(_), ..
+            } => bail!(runtime::UNSTAGED_SUBPATH_LIMIT),
             MountSource::Volume { name, subpath } => {
                 let path = self.volume_dir(name)?.canonicalize()?;
                 checked_subpath(&path, subpath.as_deref().unwrap_or_default())?
@@ -988,6 +993,41 @@ impl PodRuntime for CriPods {
             self.remove(&container.id).await?;
         }
         let security = self.container_security(spec, &sandbox_config).await?;
+        let pod_uid = spec
+            .labels
+            .get(LABEL_POD_UID)
+            .map(String::as_str)
+            .unwrap_or(sandbox);
+        let stage_root = self
+            .inner
+            .root
+            .join("hostpath-subpaths")
+            .join(component(pod_uid)?)
+            .join(component(name)?);
+        let mut prepared_mounts = spec.mounts.clone();
+        let needs_subpath = prepared_mounts.iter().any(|mount| {
+            matches!(
+                mount.source,
+                MountSource::HostPath {
+                    subpath: Some(_),
+                    ..
+                }
+            )
+        });
+        if needs_subpath && !runtime::cri_can_pin_host_subpath() {
+            bail!(runtime::REMOTE_SUBPATH_LIMIT);
+        }
+        if needs_subpath {
+            let _ = super::crun::subpath::cleanup_stage(&stage_root);
+            let _ = std::fs::remove_dir_all(&stage_root);
+            if let Err(error) =
+                runtime::prepare_pinned_subpaths(&mut prepared_mounts, true, &stage_root)
+            {
+                let _ = super::crun::subpath::cleanup_stage(&stage_root);
+                let _ = std::fs::remove_dir_all(&stage_root);
+                return Err(error);
+            }
+        }
         let config = api::ContainerConfig {
             metadata: Some(api::ContainerMetadata {
                 name: name.into(),
@@ -1007,8 +1047,7 @@ impl PodRuntime for CriPods {
                     })
                 })
                 .collect(),
-            mounts: spec
-                .mounts
+            mounts: prepared_mounts
                 .iter()
                 .map(|mount| self.mount(mount))
                 .collect::<Result<_>>()?,
@@ -1038,10 +1077,25 @@ impl PodRuntime for CriPods {
                 },
                 START_TIMEOUT,
             )
-            .await?;
+            .await
+            .inspect_err(|_| {
+                if needs_subpath {
+                    let _ = super::crun::subpath::cleanup_stage(&stage_root);
+                    let _ = std::fs::remove_dir_all(&stage_root);
+                }
+            })?;
         let id = response.container_id;
-        ensure!(!id.is_empty(), "CRI returned an empty container ID");
-        self.start_container(&id, labels).await?;
+        if id.is_empty() {
+            if needs_subpath {
+                let _ = super::crun::subpath::cleanup_stage(&stage_root);
+                let _ = std::fs::remove_dir_all(&stage_root);
+            }
+            bail!("CRI returned an empty container ID");
+        }
+        if let Err(error) = self.start_container(&id, labels).await {
+            let _ = self.remove(&id).await;
+            return Err(error);
+        }
         Ok(id)
     }
 
@@ -1107,6 +1161,24 @@ impl PodRuntime for CriPods {
                         START_TIMEOUT,
                     )
                     .await?;
+                if let Some(status) = &status
+                    && let (Some(uid), Some(container)) = (
+                        status.labels.get(LABEL_POD_UID),
+                        status.labels.get(LABEL_CONTAINER),
+                    )
+                    && let Ok(stage) = component(uid).and_then(|uid| {
+                        component(container).map(|container| {
+                            self.inner
+                                .root
+                                .join("hostpath-subpaths")
+                                .join(uid)
+                                .join(container)
+                        })
+                    })
+                {
+                    let _ = super::crun::subpath::cleanup_stage(&stage);
+                    let _ = std::fs::remove_dir_all(stage);
+                }
                 if let Some(status) = status
                     && let Some(path) = status.labels.get(LOG_PATH).map(PathBuf::from)
                     && path.starts_with(self.inner.root.join("logs"))

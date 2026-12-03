@@ -575,17 +575,40 @@ async fn wait_gone(ep: &Endpoint, path: &str, what: &str) -> Result<()> {
     }
 }
 
-async fn wait_released(ep: &Endpoint, path: &str, uid: &str) -> Result<Value> {
+fn original_claim_held(pv: &Value, pv_uid: &str, ns: &str, name: &str, claim_uid: &str) -> bool {
+    s(pv, "/metadata/uid") == pv_uid
+        && s(pv, "/spec/persistentVolumeReclaimPolicy") == "Retain"
+        && !util::is_deleting(pv)
+        && s(pv, "/spec/claimRef/namespace") == ns
+        && s(pv, "/spec/claimRef/name") == name
+        && s(pv, "/spec/claimRef/uid") == claim_uid
+}
+
+fn released_for_original_claim(
+    pv: &Value,
+    pv_uid: &str,
+    ns: &str,
+    name: &str,
+    claim_uid: &str,
+) -> bool {
+    original_claim_held(pv, pv_uid, ns, name, claim_uid) && s(pv, "/status/phase") == "Released"
+}
+
+async fn wait_released(
+    ep: &Endpoint,
+    path: &str,
+    pv_uid: &str,
+    ns: &str,
+    name: &str,
+    claim_uid: &str,
+) -> Result<Value> {
     let start = Instant::now();
     loop {
         let pv = ep.json(Method::GET, path, None).await?;
-        if s(&pv, "/metadata/uid") != uid
-            || s(&pv, "/spec/persistentVolumeReclaimPolicy") != "Retain"
-            || util::is_deleting(&pv)
-        {
+        if !original_claim_held(&pv, pv_uid, ns, name, claim_uid) {
             bail!("the old volume changed or is being deleted");
         }
-        if s(&pv, "/status/phase") == "Released" {
+        if released_for_original_claim(&pv, pv_uid, ns, name, claim_uid) {
             return Ok(pv);
         }
         if start.elapsed() > Duration::from_secs(120) {
@@ -616,61 +639,149 @@ async fn require_no_pods(ep: &Endpoint, ns: &str, claim: &str) -> Result<()> {
     Ok(())
 }
 
+fn controlling_owner<'a>(obj: &'a Value, what: &str) -> Result<&'a Value> {
+    obj.pointer("/metadata/ownerReferences")
+        .and_then(Value::as_array)
+        .and_then(|references| {
+            references.iter().find(|reference| {
+                reference.get("controller").and_then(Value::as_bool) == Some(true)
+            })
+        })
+        .with_context(|| {
+            format!(
+                "{what} has no controlling owner: stop it yourself, then run again without --scale"
+            )
+        })
+}
+
+fn require_same_object(reference: &Value, object: &Value, kind: &str) -> Result<()> {
+    let expected = s(reference, "/uid");
+    let actual = s(object, "/metadata/uid");
+    let name = s(reference, "/name");
+    if expected.is_empty() || actual != expected || s(object, "/metadata/name") != name {
+        bail!(
+            "{kind} {name} uid is {actual:?}, expected controlling ownerReference {expected:?}: leaving its replica count unchanged"
+        );
+    }
+    Ok(())
+}
+
+fn owner_from(kind: &'static str, reference: &Value, object: &Value) -> Result<Owner> {
+    require_same_object(reference, object, kind)?;
+    Ok(Owner {
+        kind,
+        name: s(reference, "/name").to_string(),
+        uid: s(object, "/metadata/uid").to_string(),
+        replicas: observed_replicas(object),
+    })
+}
+
+/// Pod → ReplicaSet → Deployment, both controlling UIDs required.
+fn deployment_from_chain(pod: &Value, replicaset: &Value, deployment: &Value) -> Result<Owner> {
+    let pod_name = s(pod, "/metadata/name");
+    let replicaset_ref = controlling_owner(pod, &format!("pod {pod_name}"))?;
+    if s(replicaset_ref, "/kind") != "ReplicaSet" {
+        bail!(
+            "pod {pod_name} belongs to a {}: stop it yourself, then run again without --scale",
+            s(replicaset_ref, "/kind")
+        );
+    }
+    require_same_object(replicaset_ref, replicaset, "ReplicaSet")?;
+    let deployment_ref = controlling_owner(
+        replicaset,
+        &format!("ReplicaSet {}", s(replicaset_ref, "/name")),
+    )?;
+    if s(deployment_ref, "/kind") != "Deployment" {
+        bail!("pod {pod_name}: its ReplicaSet has no Deployment; stop it yourself");
+    }
+    owner_from("Deployment", deployment_ref, deployment)
+}
+
+fn statefulset_from_pod(pod: &Value, statefulset: &Value) -> Result<Owner> {
+    let pod_name = s(pod, "/metadata/name");
+    let reference = controlling_owner(pod, &format!("pod {pod_name}"))?;
+    if s(reference, "/kind") != "StatefulSet" {
+        bail!(
+            "pod {pod_name} belongs to a {}: stop it yourself, then run again without --scale",
+            s(reference, "/kind")
+        );
+    }
+    owner_from("StatefulSet", reference, statefulset)
+}
+
 /// The StatefulSets and Deployments behind `pods` (a ReplicaSet's owner).
 async fn owners_of(ep: &Endpoint, ns: &str, pods: &[&Value]) -> Result<Vec<Owner>> {
     let mut out: Vec<Owner> = Vec::new();
-    for p in pods {
-        let pname = s(p, "/metadata/name");
-        let Some(o) = p.pointer("/metadata/ownerReferences/0") else {
-            bail!("pod {pname} has no owner: stop it yourself, then run again without --scale");
-        };
-        let (kind, name) = match s(o, "/kind") {
-            "StatefulSet" => ("StatefulSet", s(o, "/name").to_string()),
+    for pod in pods {
+        let pod_name = s(pod, "/metadata/name");
+        let reference = controlling_owner(pod, &format!("pod {pod_name}"))?;
+        let owner = match s(reference, "/kind") {
+            "StatefulSet" => {
+                let object = ep
+                    .json(
+                        Method::GET,
+                        &format!(
+                            "/apis/apps/v1/namespaces/{}/statefulsets/{}",
+                            enc(ns),
+                            enc(s(reference, "/name"))
+                        ),
+                        None,
+                    )
+                    .await?;
+                statefulset_from_pod(pod, &object)?
+            }
             "ReplicaSet" => {
-                let rs = ep
+                let replicaset = ep
                     .json(
                         Method::GET,
                         &format!(
                             "/apis/apps/v1/namespaces/{}/replicasets/{}",
                             enc(ns),
-                            enc(s(o, "/name"))
+                            enc(s(reference, "/name"))
                         ),
                         None,
                     )
                     .await?;
-                match rs.pointer("/metadata/ownerReferences/0") {
-                    Some(d) if s(d, "/kind") == "Deployment" => {
-                        ("Deployment", s(d, "/name").to_string())
-                    }
-                    _ => bail!("pod {pname}: its ReplicaSet has no Deployment; stop it yourself"),
+                require_same_object(reference, &replicaset, "ReplicaSet")?;
+                let deployment_ref = controlling_owner(
+                    &replicaset,
+                    &format!("ReplicaSet {}", s(reference, "/name")),
+                )?;
+                if s(deployment_ref, "/kind") != "Deployment" {
+                    bail!("pod {pod_name}: its ReplicaSet has no Deployment; stop it yourself");
                 }
+                let deployment = ep
+                    .json(
+                        Method::GET,
+                        &format!(
+                            "/apis/apps/v1/namespaces/{}/deployments/{}",
+                            enc(ns),
+                            enc(s(deployment_ref, "/name"))
+                        ),
+                        None,
+                    )
+                    .await?;
+                deployment_from_chain(pod, &replicaset, &deployment)?
             }
-            k => bail!(
-                "pod {pname} belongs to a {k}: stop it yourself, then run again without --scale"
+            kind => bail!(
+                "pod {pod_name} belongs to a {kind}: stop it yourself, then run again without --scale"
             ),
         };
-        if out.iter().any(|x| x.kind == kind && x.name == name) {
+        if out
+            .iter()
+            .any(|existing| existing.kind == owner.kind && existing.uid == owner.uid)
+        {
             continue;
         }
-        let mut owner = Owner {
-            kind,
-            name,
-            uid: String::new(),
-            replicas: 0,
-        };
-        let obj = ep.json(Method::GET, &owner.path(ns), None).await?;
-        owner.uid = s(&obj, "/metadata/uid").to_string();
-        if owner.uid.is_empty() {
-            bail!("{} {} has no uid", owner.kind, owner.name);
-        }
-        owner.replicas = observed_replicas(&obj);
         out.push(owner);
     }
     Ok(out)
 }
 
 fn observed_replicas(obj: &Value) -> i64 {
-    obj.pointer("/spec/replicas").and_then(Value::as_i64).unwrap_or(1)
+    obj.pointer("/spec/replicas")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
 }
 
 /// Pause or resume only while this is still the recorded owner in the replica
@@ -680,7 +791,9 @@ fn scale_change(owner: &Owner, current: &Value, to_zero: bool) -> Result<Option<
     if owner.uid.is_empty() || uid != owner.uid {
         bail!(
             "{} {} uid is {uid:?}, expected {}: leaving its replica count unchanged",
-            owner.kind, owner.name, owner.uid
+            owner.kind,
+            owner.name,
+            owner.uid
         );
     }
     let observed = observed_replicas(current);
@@ -688,7 +801,8 @@ fn scale_change(owner: &Owner, current: &Value, to_zero: bool) -> Result<Option<
     if observed != expected {
         bail!(
             "{} {} has {observed} replicas, expected {expected}: leaving its replica count unchanged",
-            owner.kind, owner.name
+            owner.kind,
+            owner.name
         );
     }
     let desired = if to_zero { 0 } else { owner.replicas };
@@ -705,19 +819,69 @@ fn scale_change(owner: &Owner, current: &Value, to_zero: bool) -> Result<Option<
     Ok(Some(Value::Array(ops)))
 }
 
-async fn scale(ep: &Endpoint, ns: &str, owners: &[Owner], to_zero: bool) -> Result<()> {
-    for o in owners {
-        let current = ep.json(Method::GET, &o.path(ns), None).await.with_context(|| format!("reading {} {}", o.kind, o.name))?;
-        let Some(patch) = scale_change(o, &current, to_zero)? else {
-            continue;
-        };
-        let replicas = if to_zero { 0 } else { o.replicas };
-        ep.json_typed(Method::PATCH, &o.path(ns), "application/json-patch+json", Some(&patch))
-            .await
-            .with_context(|| format!("scaling {} {} to {replicas} while its uid and replica count still match", o.kind, o.name))?;
-        println!("  {} {} → {replicas}", o.kind, o.name);
+struct ScaleReport {
+    changed: Vec<Owner>,
+    errors: Vec<String>,
+}
+
+async fn scale_owner(ep: &Endpoint, ns: &str, owner: &Owner, to_zero: bool) -> Result<bool> {
+    let current = ep
+        .json(Method::GET, &owner.path(ns), None)
+        .await
+        .with_context(|| format!("reading {} {}", owner.kind, owner.name))?;
+    let Some(patch) = scale_change(owner, &current, to_zero)? else {
+        return Ok(false);
+    };
+    let replicas = if to_zero { 0 } else { owner.replicas };
+    ep.json_typed(
+        Method::PATCH,
+        &owner.path(ns),
+        "application/json-patch+json",
+        Some(&patch),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "scaling {} {} to {replicas} while its uid and replica count still match",
+            owner.kind, owner.name
+        )
+    })?;
+    println!("  {} {} → {replicas}", owner.kind, owner.name);
+    Ok(true)
+}
+
+/// Pause stops after the first failure. Resume and other compensations try
+/// every selected owner even when one of them fails.
+async fn scale_each(
+    ep: &Endpoint,
+    ns: &str,
+    owners: &[Owner],
+    to_zero: bool,
+    stop_on_error: bool,
+) -> ScaleReport {
+    let mut changed = Vec::new();
+    let mut errors = Vec::new();
+    for owner in owners {
+        match scale_owner(ep, ns, owner, to_zero).await {
+            Ok(true) => changed.push(owner.clone()),
+            Ok(false) => {}
+            Err(error) => {
+                errors.push(format!("{:#}", error));
+                if stop_on_error {
+                    break;
+                }
+            }
+        }
     }
-    Ok(())
+    ScaleReport { changed, errors }
+}
+
+fn scale_error(errors: &[String]) -> Result<()> {
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!("{}", errors.join("; "))
+    }
 }
 
 async fn wait_no_pods(ep: &Endpoint, ns: &str, claim: &str) -> Result<()> {
@@ -883,8 +1047,11 @@ pub async fn run(args: MoveArgs) -> Result<()> {
         .write_all(&manifest)?;
     println!("  saved the original PV and claim in {}", saved.display());
 
+    let mut paused = Vec::new();
     let copied = async {
-        scale(&ep, ns, &owners, true).await?;
+        let pause = scale_each(&ep, ns, &owners, true, true).await;
+        paused = pause.changed;
+        scale_error(&pause.errors)?;
         wait_no_pods(&ep, ns, claim).await?;
         verify_node(&ep, &from_node).await?;
         verify_node(&ep, &to_node).await?;
@@ -923,7 +1090,8 @@ pub async fn run(args: MoveArgs) -> Result<()> {
                     bail!("the source volume and claim are no longer bound");
                 }
                 verify_node(&ep, &from_node).await?;
-                scale(&ep, ns, &owners, false).await
+                let resume = scale_each(&ep, ns, &paused, false, false).await;
+                scale_error(&resume.errors)
             }
             .await;
             return match recovery {
@@ -971,7 +1139,10 @@ pub async fn run(args: MoveArgs) -> Result<()> {
             &checksum(&from_ssh, &dir).await?,
             "retained source after claim drain",
         )?;
-        let retained = wait_released(&ep, &pv_path, original.pv_uid).await?;
+        let retained = wait_released(&ep, &pv_path, original.pv_uid, ns, claim, original.claim_uid).await?;
+        if !released_for_original_claim(&retained, original.pv_uid, ns, claim, original.claim_uid) {
+            bail!("the old volume no longer belongs to the original claim");
+        }
         ep.json(
             Method::DELETE,
             &pv_path,
@@ -1052,7 +1223,8 @@ pub async fn run(args: MoveArgs) -> Result<()> {
         )
     })?;
 
-    scale(&ep, ns, &owners, false).await.with_context(|| {
+    let resume = scale_each(&ep, ns, &paused, false, false).await;
+    scale_error(&resume.errors).with_context(|| {
         format!(
             "resuming workloads on {}; the source was kept and original manifests are in {}",
             args.to,
@@ -1378,10 +1550,19 @@ printf archive
 
     #[test]
     fn scale_change_leaves_a_replacement_owner_unchanged() {
-        let owner = Owner { kind: "Deployment", name: "web".into(), uid: "deploy-1".into(), replicas: 3 };
+        let owner = Owner {
+            kind: "Deployment",
+            name: "web".into(),
+            uid: "deploy-1".into(),
+            replicas: 3,
+        };
         let replacement = json!({"metadata": {"uid": "deploy-2"}, "spec": {"replicas": 1}});
         let error = scale_change(&owner, &replacement, false).unwrap_err();
-        assert!(error.to_string().contains("leaving its replica count unchanged"));
+        assert!(
+            error
+                .to_string()
+                .contains("leaving its replica count unchanged")
+        );
         assert!(scale_change(&owner, &replacement, true).is_err());
 
         let running = json!({"metadata": {"uid": "deploy-1"}, "spec": {"replicas": 3}});
@@ -1401,6 +1582,106 @@ printf archive
         assert!(scale_change(&owner, &running, false).is_err());
         let drifted = json!({"metadata": {"uid": "deploy-1"}, "spec": {"replicas": 2}});
         assert!(scale_change(&owner, &drifted, true).is_err());
+    }
+
+    #[test]
+    fn owner_chain_checks_both_controlling_uids() {
+        let pod = json!({"metadata": {"name": "web-0", "ownerReferences": [
+            {"kind": "ReplicaSet", "name": "web-rs", "uid": "rs-1", "controller": true}
+        ]}});
+        let replicaset = json!({"metadata": {"name": "web-rs", "uid": "rs-1", "ownerReferences": [
+            {"kind": "Deployment", "name": "web", "uid": "deploy-1", "controller": true}
+        ]}});
+        let deployment =
+            json!({"metadata": {"name": "web", "uid": "deploy-1"}, "spec": {"replicas": 3}});
+        let owner = deployment_from_chain(&pod, &replicaset, &deployment).unwrap();
+        assert_eq!(owner.uid, "deploy-1");
+        assert_eq!(owner.replicas, 3);
+
+        let replaced_rs = json!({"metadata": {"name": "web-rs", "uid": "rs-2", "ownerReferences": [
+            {"kind": "Deployment", "name": "web", "uid": "deploy-1", "controller": true}
+        ]}});
+        assert!(deployment_from_chain(&pod, &replaced_rs, &deployment).is_err());
+        let replaced_deploy =
+            json!({"metadata": {"name": "web", "uid": "deploy-2"}, "spec": {"replicas": 3}});
+        assert!(deployment_from_chain(&pod, &replicaset, &replaced_deploy).is_err());
+
+        let set_pod = json!({"metadata": {"name": "db-0", "ownerReferences": [
+            {"kind": "StatefulSet", "name": "db", "uid": "sts-1", "controller": true}
+        ]}});
+        let set = json!({"metadata": {"name": "db", "uid": "sts-1"}, "spec": {"replicas": 2}});
+        assert_eq!(statefulset_from_pod(&set_pod, &set).unwrap().uid, "sts-1");
+        let other = json!({"metadata": {"name": "db", "uid": "sts-2"}, "spec": {"replicas": 2}});
+        assert!(statefulset_from_pod(&set_pod, &other).is_err());
+    }
+
+    #[test]
+    fn rollback_stays_limited_to_successful_pauses() {
+        let web = Owner {
+            kind: "Deployment",
+            name: "web".into(),
+            uid: "deploy-1".into(),
+            replicas: 3,
+        };
+        let api = Owner {
+            kind: "Deployment",
+            name: "api".into(),
+            uid: "deploy-2".into(),
+            replicas: 2,
+        };
+        let already_zero = json!({"metadata": {"uid": "deploy-1"}, "spec": {"replicas": 0}});
+        assert!(scale_change(&web, &already_zero, true).is_err());
+        let mut paused = Vec::new();
+        let running = json!({"metadata": {"uid": "deploy-2"}, "spec": {"replicas": 2}});
+        if scale_change(&api, &running, true).unwrap().is_some() {
+            paused.push(api.clone());
+        }
+        assert_eq!(
+            paused
+                .iter()
+                .map(|owner| owner.uid.as_str())
+                .collect::<Vec<_>>(),
+            vec!["deploy-2"]
+        );
+        assert!(paused.iter().all(|owner| owner.uid != web.uid));
+    }
+
+    #[test]
+    fn released_cutover_keeps_the_original_claim() {
+        let pv = json!({
+            "metadata": {"uid": "pv-1"},
+            "spec": {
+                "persistentVolumeReclaimPolicy": "Retain",
+                "claimRef": {"namespace": "default", "name": "data", "uid": "claim-1"}
+            },
+            "status": {"phase": "Released"}
+        });
+        assert!(released_for_original_claim(
+            &pv, "pv-1", "default", "data", "claim-1"
+        ));
+        let mut other = pv.clone();
+        other["spec"]["claimRef"]["uid"] = json!("claim-2");
+        assert!(!released_for_original_claim(
+            &other, "pv-1", "default", "data", "claim-1"
+        ));
+        other = pv.clone();
+        other["spec"]["claimRef"]["name"] = json!("other");
+        assert!(!released_for_original_claim(
+            &other, "pv-1", "default", "data", "claim-1"
+        ));
+        other = pv.clone();
+        other["spec"]["claimRef"]["namespace"] = json!("other");
+        assert!(!released_for_original_claim(
+            &other, "pv-1", "default", "data", "claim-1"
+        ));
+        other = pv.clone();
+        other["status"]["phase"] = json!("Bound");
+        assert!(!released_for_original_claim(
+            &other, "pv-1", "default", "data", "claim-1"
+        ));
+        assert!(original_claim_held(
+            &other, "pv-1", "default", "data", "claim-1"
+        ));
     }
 
     #[test]

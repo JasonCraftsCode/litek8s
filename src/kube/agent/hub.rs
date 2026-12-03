@@ -682,6 +682,22 @@ impl ReclaimFeed {
         self.due = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
         Message::VolumeReclaim { name, uid }
     }
+
+    fn front(&self) -> Option<(&str, &str)> {
+        self.pending.front().map(|(name, uid)| (name.as_str(), uid.as_str()))
+    }
+
+    fn defer_front(&mut self) {
+        if let Some(item) = self.pending.pop_front() {
+            self.pending.push_back(item);
+        }
+        self.due = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+    }
+
+    fn discard_front(&mut self) {
+        self.pending.pop_front();
+        self.due = if self.pending.is_empty() { None } else { Some(tokio::time::Instant::now()) };
+    }
 }
 
 /// Push the node's pods: a full sync, then every relevant change.
@@ -771,8 +787,18 @@ async fn feed_pods(
                     continue;
                 }
                 _ = async { tokio::time::sleep_until(reclaim_due.unwrap()).await }, if reclaim_due.is_some() => {
-                    if tx.send(Frame::Control(reclaim.next_attempt())).await.is_err() {
-                        return;
+                    let Some((name, uid)) = reclaim.front().map(|(name, uid)| (name.to_string(), uid.to_string())) else {
+                        continue;
+                    };
+                    let pv = api.get_object("", "persistentvolumes", "", &name);
+                    match local_volume::reclaim_action(&api, &node, pv.as_ref(), &uid) {
+                        local_volume::ReclaimAction::Send => {
+                            if tx.send(Frame::Control(reclaim.next_attempt())).await.is_err() {
+                                return;
+                            }
+                        }
+                        local_volume::ReclaimAction::Wait => reclaim.defer_front(),
+                        local_volume::ReclaimAction::Drop => reclaim.discard_front(),
                     }
                     continue;
                 }
@@ -948,6 +974,7 @@ async fn handle_message(
             // An agent needs current Node labels for mount affinity. A reclaim
             // lookup also needs current state before the agent can remove data.
             if ((resource == "nodes" && namespace.is_empty() && name == node)
+                || resource == "local-volume-reclaim"
                 || (resource == "persistentvolumes"
                     && object.as_ref().is_some_and(|pv| local_volume::reclaim_requested(pv, node))))
                 && let Some(cluster) = api.ha()
@@ -1001,6 +1028,7 @@ fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &st
         "configmaps" | "secrets" | "persistentvolumeclaims" | "serviceaccounts" => {
             api.get_object("", resource, namespace, name)
         }
+        "local-volume-reclaim" if namespace.is_empty() => local_volume::authorized_reclaim(api, node, name),
         "persistentvolumes" => api.get_object("", resource, "", name),
         "nodes" if namespace.is_empty() && name == node => api.get_object("", resource, "", node),
         "runtimeclasses" => api.get_object("node.k8s.io", resource, "", name),
