@@ -42,6 +42,11 @@ dev/cargo build                      # debug
 dev/cargo build --release            # release profile
 ```
 
+Linux release, benchmark, and guest builds use `pgo/<Rust target>.profdata`
+when present in the checkout. Train the profile with the same revision,
+target, and Rust toolchain as the release. See the [PGO guide](bench/PGO.md)
+for training and comparing resource usage across revisions.
+
 On macOS, `litek8s dev up` also needs the dev VM's guest (a static Linux
 build of litek8s plus an Alpine kernel and userland):
 
