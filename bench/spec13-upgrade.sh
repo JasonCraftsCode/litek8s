@@ -303,6 +303,12 @@ main() {
     export BENCH_VM_ARCH=${BENCH_VM_ARCH:-$([[ "$(uname -m)" == x86_64 ]] && echo amd64 || echo arm64)}
     [[ "$BENCH_VM_ARCH" == amd64 || "$BENCH_VM_ARCH" == arm64 ]] || fail "BENCH_VM_ARCH must be amd64 or arm64"
     [[ -z "${BENCH_IMAGE_SHA256:-}" ]] || is_sha256 "$BENCH_IMAGE_SHA256" || fail "invalid BENCH_IMAGE_SHA256"
+    local pinned_image=${SPEC13_UPGRADE_VM_IMAGE:-}
+    if [[ -n "$pinned_image" ]]; then
+        [[ "$pinned_image" == /* && -f "$pinned_image" && -n "${BENCH_IMAGE_SHA256:-}" ]] ||
+            fail "SPEC13_UPGRADE_VM_IMAGE requires an absolute file path and BENCH_IMAGE_SHA256"
+        expect "$(digest "$pinned_image")" "$BENCH_IMAGE_SHA256" "pinned VM image SHA-256"
+    fi
     export SPEC12_API_PORT=${SPEC12_API_PORT:-27453} SPEC12_SSH_BASE=${SPEC12_SSH_BASE:-3450} BENCH_LAN_PORT=${BENCH_LAN_PORT:-48860}
     for port in "$SPEC12_API_PORT" "$SPEC12_SSH_BASE" "$BENCH_LAN_PORT"; do
         if [[ ! "$port" =~ ^[1-9][0-9]{3,4}$ ]] || ((port < 1024 || port > 65450)); then fail "invalid fixture port $port"; fi
@@ -318,6 +324,10 @@ main() {
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    if [[ -n "$pinned_image" ]]; then
+        mkdir -p "$work/images"
+        ln -s "$pinned_image" "$work/images/ubuntu-24.04-server-cloudimg-$BENCH_VM_ARCH.img"
+    fi
     install -m 0700 -- "$starting" "$LITEK8S_BIN"
     install -m 0700 -- "$candidate" "$work/candidate"
     expect "$(digest "$LITEK8S_BIN")" "$starting_hash" "staged baseline SHA-256"
