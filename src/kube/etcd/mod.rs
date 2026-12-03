@@ -602,12 +602,17 @@ impl Backend {
     }
 
     pub(crate) async fn write(&self, mutation: Mutation) -> Result<Value, StoreError> {
-        self.write_in_term(mutation, multi::current_term()).await
+        self.write_in_term(mutation, None, multi::current_term()).await
+    }
+
+    pub(crate) async fn delete_event(&self, mutation: Mutation, mirror: super::server::EventDeleteFence) -> Result<Value, StoreError> {
+        self.write_in_term(mutation, Some(mirror), multi::current_term()).await
     }
 
     async fn write_in_term(
         &self,
         mutation: Mutation,
+        mirror: Option<super::server::EventDeleteFence>,
         term: Option<i64>,
     ) -> Result<Value, StoreError> {
         let unavailable = |e: anyhow::Error| StoreError::Unavailable(e.to_string());
@@ -642,6 +647,20 @@ impl Backend {
             .ok_or_else(|| StoreError::Unavailable("etcd read view is closed".into()))?;
         let key = self.keys.object(&mutation.key);
         let before = store.current_rv();
+        let revisions = mutation.precondition.iter().map(|(key, rv)| (key, *rv))
+            .chain(mutation.guard.iter().chain(&mutation.guards).map(|guard| (&guard.key, guard.rv)));
+        for (key, rv) in revisions {
+            if store.resource_version_of(key) != Some(rv) {
+                return Err(StoreError::Conflict);
+            }
+            compare.push(modification(&self.keys.object(key), self.etcd_rv(rv).map_err(|_| StoreError::Conflict)?));
+        }
+        if let Some(absent) = &mutation.absent {
+            if store.resource_version_of(absent).is_some() {
+                return Err(StoreError::Conflict);
+            }
+            compare.push(version(&self.keys.object(absent), 0));
+        }
         let current = store.get(&mutation.key);
         let (precondition, op, mut object) = match mutation.kind {
             MutationKind::Create => {
@@ -735,13 +754,31 @@ impl Backend {
         if mutation.kind != MutationKind::Delete {
             ops.push(put(&self.keys.receipt, nonce.clone(), 0));
         }
-        for guard in mutation.guard.iter().chain(&mutation.guards) {
-            if store.resource_version_of(&guard.key) != Some(guard.rv) {
-                return Err(StoreError::Conflict);
+        // The finalizer decision already observed this peer. A newer object
+        // fails the revision compare; it is not a new delete target. The
+        // transaction stays delete-only so a NOSPACE alarm can still free space.
+        let mirror = if let Some(mirror) = mirror {
+            let mirror_key = self.keys.object(&mirror.key);
+            match mirror.action {
+                super::server::EventDeleteAction::DeleteAt(rv) => {
+                    compare.push(modification(&mirror_key, self.etcd_rv(rv).map_err(unavailable)?));
+                    ops.push(wire::Op {
+                        request: Some(wire::op::Request::Delete(wire::Delete { key: mirror_key.clone() })),
+                    });
+                    Some((mirror.key, mirror_key))
+                }
+                super::server::EventDeleteAction::Leave(Some(rv)) => {
+                    compare.push(modification(&mirror_key, self.etcd_rv(rv).map_err(unavailable)?));
+                    None
+                }
+                super::server::EventDeleteAction::Leave(None) => {
+                    compare.push(version(&mirror_key, 0));
+                    None
+                }
             }
-            let revision = self.etcd_rv(guard.rv).map_err(|_| StoreError::Conflict)?;
-            compare.push(modification(&self.keys.object(&guard.key), revision));
-        }
+        } else {
+            None
+        };
         let committed = match self.client.txn(compare, ops).await {
             Ok(result) => {
                 let revision = self.revision(result.header).map_err(unavailable)?;
@@ -758,7 +795,9 @@ impl Backend {
                         return Err(error);
                     }
                     let exists = mutation.kind == MutationKind::Create
-                        && (claims.is_empty() || store.get(&mutation.key).is_some());
+                        && ((claims.is_empty() && mutation.precondition.is_none() && mutation.absent.is_none()
+                            && mutation.guard.is_none() && mutation.guards.is_empty())
+                            || store.resource_version_of(&mutation.key).is_some());
                     return Err(if exists {
                         StoreError::AlreadyExists
                     } else {
@@ -792,14 +831,27 @@ impl Backend {
                 if !response.kvs.is_empty() {
                     return Err(indeterminate());
                 }
+                if let Some((_, key)) = &mirror {
+                    let response = self.client.range(point(key)).await.map_err(|_| indeterminate())?;
+                    self.revision(response.header).map_err(|_| indeterminate())?;
+                    if !response.kvs.is_empty() {
+                        return Err(indeterminate());
+                    }
+                }
                 self.progress.notify_one();
                 if !store.wait_for_rv(through, DEADLINE).await {
                     self.watch_restart.notify_one();
                     return Err(indeterminate());
                 }
-                store
+                let deleted = store
                     .deletion_revision(&mutation.key, before, through)
-                    .ok_or_else(indeterminate)?
+                    .ok_or_else(indeterminate)?;
+                if let Some((mirror, _)) = &mirror
+                    && store.deletion_revision(mirror, before, through) != Some(deleted)
+                {
+                    return Err(indeterminate());
+                }
+                deleted
             }
             Err(_) => {
                 // The write might have committed. The receipt is written in
@@ -833,10 +885,12 @@ impl Backend {
         stamp(&mut object, committed).map_err(unavailable)?;
         Ok(object)
     }
-}
 
-impl Replicator for Backend {
-    fn replicate(&self, mutation: Mutation) -> Result<Value, StoreError> {
+    pub(crate) fn delete_event_blocking(&self, mutation: Mutation, mirror: super::server::EventDeleteFence) -> Result<Value, StoreError> {
+        self.write_blocking(mutation, Some(mirror))
+    }
+
+    fn write_blocking(&self, mutation: Mutation, mirror: Option<super::server::EventDeleteFence>) -> Result<Value, StoreError> {
         let backend = self
             .me
             .upgrade()
@@ -844,13 +898,19 @@ impl Replicator for Backend {
         let term = multi::current_term();
         let task = self
             .runtime
-            .spawn(async move { backend.write_in_term(mutation, term).await });
+            .spawn(async move { backend.write_in_term(mutation, mirror, term).await });
         let result = if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::block_in_place(|| self.runtime.block_on(task))
         } else {
             self.runtime.block_on(task)
         };
         result.map_err(|_| StoreError::Unavailable("etcd writer stopped".into()))?
+    }
+}
+
+impl Replicator for Backend {
+    fn replicate(&self, mutation: Mutation) -> Result<Value, StoreError> {
+        self.write_blocking(mutation, None)
     }
 }
 
@@ -883,6 +943,7 @@ async fn maintain_lease(backend: Weak<Backend>) {
 }
 
 async fn watch(backend: Weak<Backend>, mut stream: super::grpc::GrpcStream) {
+    let mut fragments = Vec::new();
     loop {
         let Some(active) = backend.upgrade() else {
             return;
@@ -899,8 +960,7 @@ async fn watch(backend: Weak<Backend>, mut stream: super::grpc::GrpcStream) {
             }
             _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
         };
-        let result =
-            received.and_then(|data| apply_watch(&active, wire::WatchResponse::decode(data)?));
+        let result = received.and_then(|data| apply_watch(&active, wire::WatchResponse::decode(data)?, &mut fragments));
         match &result {
             Ok(false) => continue,
             Ok(true) => {
@@ -908,6 +968,7 @@ async fn watch(backend: Weak<Backend>, mut stream: super::grpc::GrpcStream) {
             }
             Err(error) => eprintln!("apiserver: etcd watch disconnected: {error:#}"),
         }
+        fragments.clear();
         active.watch_ready.store(false, Ordering::Release);
         active.client.rotate();
         let mut rebuild = result.unwrap_or(false);
@@ -959,7 +1020,7 @@ async fn watch(backend: Weak<Backend>, mut stream: super::grpc::GrpcStream) {
     }
 }
 
-fn apply_watch(backend: &Backend, response: wire::WatchResponse) -> Result<bool> {
+fn apply_watch(backend: &Backend, mut response: wire::WatchResponse, fragments: &mut Vec<wire::Event>) -> Result<bool> {
     if response.compact_revision != 0 {
         // etcd can cancel a historical watch with a zero header revision.
         // The replacement snapshot must still verify the cluster identity.
@@ -971,14 +1032,19 @@ fn apply_watch(backend: &Backend, response: wire::WatchResponse) -> Result<bool>
         response.cancel_reason
     );
     let revision = backend.revision(response.header)?;
+    if response.fragment {
+        fragments.append(&mut response.events);
+        return Ok(false);
+    }
     let store = backend
         .store
         .upgrade()
         .context("etcd read view is closed")?;
-    if response.events.is_empty() && !response.created {
+    if fragments.is_empty() && response.events.is_empty() && !response.created {
         store.external_progress(backend.kubernetes_rv(revision)?);
+        return Ok(false);
     }
-    for event in response.events {
+    let events = fragments.drain(..).chain(response.events).map(|event| {
         let kv = event.kv.context("etcd watch event has no object key")?;
         let key = backend.keys.object_key(&kv.key)?;
         let object = match event.kind {
@@ -986,8 +1052,9 @@ fn apply_watch(backend: &Backend, response: wire::WatchResponse) -> Result<bool>
             1 => None,
             _ => bail!("unrecognized etcd watch event"),
         };
-        store.apply_external(key, object, backend.kubernetes_rv(kv.mod_revision)?);
-    }
+        Ok((key, object, backend.kubernetes_rv(kv.mod_revision)?))
+    }).collect::<Result<Vec<_>>>()?;
+    store.apply_external(events);
     Ok(false)
 }
 
@@ -1198,16 +1265,19 @@ mod tests {
         let event = ObjectKey::new("", "events", "default", "web.rescaled");
         let view = json!({"metadata": {}});
         for (key, rv) in [(&crd, 108), (&target, 109), (&hpa, 110)] {
-            store.apply_external(key.clone(), Some(view.clone()), rv);
+            store.apply_external(vec![(key.clone(), Some(view.clone()), rv)]);
         }
         let multi = multi::Multi::test_writer(term)?;
         let mut writer = vec![modification(&keys.writer, term), value(&keys.writer, multi.record.clone())];
         let mut expected_status = writer.clone();
         expected_status.extend([
-            modification(&keys.object(&hpa), 10),
             modification(&keys.object(&target), 9),
             modification(&keys.object(&crd), 8),
+            modification(&keys.object(&hpa), 10),
         ]);
+        let event_peer = ObjectKey::new("events.k8s.io", "events", "default", "web.rescaled");
+        writer.push(modification(&keys.object(&hpa), 111 - offset as i64));
+        writer.push(version(&keys.object(&event_peer), 0));
         writer.push(version(&keys.object(&event), 0));
         let expected_event = writer;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1235,7 +1305,7 @@ mod tests {
                         panic!("expected a put");
                     };
                     assert_eq!(put.key, keys.object(&key));
-                    store.apply_external(key, Some(serde_json::from_slice(&put.value).unwrap()), rv);
+                    store.apply_external(vec![(key, Some(serde_json::from_slice(&put.value).unwrap()), rv)]);
                     let payload = wire::TxnResponse {
                         header: Some(wire::Header { cluster_id: 1, revision: (rv - offset) as i64 }),
                         succeeded: true,
@@ -1276,11 +1346,13 @@ mod tests {
         assert_eq!(multi::in_term(term, backend.write(stale)).await.unwrap_err(), StoreError::Conflict);
         store.set_replicator(backend.clone());
         let fence = CommitFence { guard: status.guard, guards: status.guards, term: status.term };
-        let written = multi::in_term(term, async { store.update_fenced(hpa, payload, Some(110), fence) }).await.unwrap();
+        let written = multi::in_term(term, async { store.update_fenced(hpa.clone(), payload, Some(110), fence) }).await.unwrap();
         assert_eq!(written["metadata"]["resourceVersion"], "111");
 
         let mut create = Mutation::new(MutationKind::Create, event, Some(view), None).unwrap();
         create.term = Some(term as u64);
+        create.precondition = Some((hpa, 111));
+        create.absent = Some(event_peer);
         assert_eq!(backend.write(create.clone()).await.unwrap_err(), StoreError::Fenced);
         let task = multi::in_term_sync(term, || {
             super::super::ha::spawn_as_leader(async move { backend.write(create).await })

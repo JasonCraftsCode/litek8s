@@ -429,6 +429,8 @@ enum Command {
         listen: std::net::SocketAddr,
         #[arg(long, help = "Directory for the object log; omit to keep objects in memory only")]
         data_dir: Option<PathBuf>,
+        #[arg(long, value_name = "FILE", help = "Kubernetes EncryptionConfiguration for standalone WAL objects; read at startup")]
+        encryption_provider_config: Option<PathBuf>,
         #[arg(long, help = "Write a kubeconfig that points at this server to this path")]
         kubeconfig: Option<PathBuf>,
         #[arg(long, help = "Log one line per HTTP request to stderr")]
@@ -772,8 +774,14 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
     use crate::kube::agent::{PodNetworkMode, RuntimeChoice};
     let crun = |r| matches!(r, RuntimeChoice::Auto | RuntimeChoice::Crun);
     Ok(match cli.command {
-        Command::Apiserver { listen, data_dir, kubeconfig, no_node, node_name, node_dir, runtime, node_ip, advertise_address, no_wireguard, cluster_init, server, raft_port, integrations, node_integrations, .. } => {
+        Command::Apiserver { listen, data_dir, encryption_provider_config, kubeconfig, no_node, node_name, node_dir, runtime, node_ip, advertise_address, no_wireguard, cluster_init, server, raft_port, integrations, node_integrations, .. } => {
             ensure!(data_dir.is_some(), "a server installed as a service needs --data-dir");
+            crate::kube::encryption::validate_backend(
+                encryption_provider_config.as_deref(),
+                data_dir.as_deref(),
+                integrations.storage_backend,
+                cluster_init || server.is_some(),
+            )?;
             integrations.validate(data_dir.as_deref(), cluster_init || server.is_some())?;
             ensure!(no_node || integrations.etcd_api_endpoint.is_none(), "multi-server etcd requires --no-node; run node agents separately");
             crate::kube::etcd::validate_data_dir(data_dir.as_deref(), &integrations)?;
@@ -882,6 +890,7 @@ pub async fn run() -> Result<()> {
         Command::Apiserver {
             listen,
             data_dir,
+            encryption_provider_config,
             kubeconfig,
             log_requests,
             no_node,
@@ -920,6 +929,12 @@ pub async fn run() -> Result<()> {
             obs,
         } => {
             integrations.enable_csi = node_integrations.enable_csi;
+            crate::kube::encryption::validate_backend(
+                encryption_provider_config.as_deref(),
+                data_dir.as_deref(),
+                integrations.storage_backend,
+                cluster_init || server.is_some(),
+            )?;
             integrations.validate(data_dir.as_deref(), cluster_init || server.is_some())?;
             if !no_node {
                 node_integrations.validate(runtime)?;
@@ -948,6 +963,7 @@ pub async fn run() -> Result<()> {
             crate::kube::serve(crate::kube::ApiServerConfig {
                 listen,
                 data_dir,
+                encryption_provider_config,
                 kubeconfig_out: kubeconfig,
                 log_requests,
                 run_node: !no_node,

@@ -1344,8 +1344,12 @@ mod tests {
         let event = &mut controller.events.pending[0];
         tokio::time::timeout(Duration::from_secs(2), &mut event.task).await??;
         let events = api.store().list("", "events", Some("default")).0;
-        assert_eq!(events.iter().filter(|event| event["reason"] == "SuccessfulRescale"
-            && event["involvedObject"]["uid"] == hpa["metadata"]["uid"]).count(), 1);
+        let completed: Vec<_> = events.iter().filter(|event| event["reason"] == "SuccessfulRescale"
+            && event["involvedObject"]["uid"] == hpa["metadata"]["uid"]).collect();
+        assert_eq!(completed.len(), 1);
+        let mirror = api.get_object("events.k8s.io", "events", "default", &util::name(completed[0])).unwrap();
+        assert_eq!(mirror["metadata"]["uid"], completed[0]["metadata"]["uid"]);
+        assert_eq!(mirror["regarding"]["uid"], hpa["metadata"]["uid"]);
         Ok(())
     }
 

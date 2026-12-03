@@ -93,6 +93,113 @@ async fn discovery_and_default_objects() -> Result<()> {
 }
 
 #[tokio::test]
+async fn standalone_wal_encrypts_api_secret_writes_and_replays_after_restart() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let root = tempfile::tempdir()?;
+    let data = root.path().join("state");
+    let policy = root.path().join("encryption.yaml");
+    let kubeconfig = root.path().join("kubeconfig");
+    std::fs::write(
+        &policy,
+        format!(
+            "apiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\n\
+             resources:\n- resources: [secrets]\n  providers:\n  - aesgcm:\n      keys:\n      - name: api-test\n        secret: {}\n",
+            STANDARD.encode([42; 32]),
+        ),
+    )?;
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_litek8s"));
+        cmd.kill_on_drop(true)
+            .env("LITEK8S_HOME", root.path().join("home"))
+            .args([
+                "apiserver",
+                "--listen",
+                "127.0.0.1:0",
+                "--no-node",
+                "--no-cluster-dns",
+                "--no-observability",
+                "--in-cluster-port",
+                "0",
+                "--authorization-mode",
+                "AlwaysAllow",
+            ])
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("--kubeconfig")
+            .arg(&kubeconfig)
+            .stdout(Stdio::null());
+        cmd
+    };
+    let wait_ready = || async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(content) = std::fs::read(&kubeconfig)
+                    && let Ok(config) = serde_yaml::from_slice::<Value>(&content)
+                    && let Some(addr) = config
+                        .pointer("/clusters/0/cluster/server")
+                        .and_then(Value::as_str)
+                    && let Some(addr) = addr.strip_prefix("https://")
+                    && matches!(get(addr, "/readyz").await, Ok((200, _)))
+                {
+                    return addr.to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("encrypted WAL API server did not become ready")
+    };
+
+    let mut first = command()
+        .arg("--encryption-provider-config")
+        .arg(&policy)
+        .spawn()?;
+    let addr = wait_ready().await?;
+    let secret = json!({
+        "apiVersion": "v1", "kind": "Secret", "metadata": {"name": "wal-secret"},
+        "data": {"password": "YXBpLXRlc3Qtc2VjcmV0"}
+    });
+    let resource = "/api/v1/namespaces/default/secrets";
+    let (status, created) = post(&addr, resource, secret).await?;
+    assert_eq!(status, 201, "{created}");
+    first.kill().await?;
+
+    let wal = data.join("objects.wal");
+    let bytes = std::fs::read(&wal)?;
+    let inspection = String::from_utf8_lossy(&bytes);
+    assert!(inspection.contains("litek8s:wal:aesgcm:v1:"));
+    assert!(!inspection.contains("YXBpLXRlc3Qtc2VjcmV0"));
+    assert!(inspection.contains("\"kind\":\"Namespace\""));
+    std::fs::remove_file(&kubeconfig)?;
+
+    let missing = tokio::time::timeout(Duration::from_secs(5), command().output()).await??;
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr)
+            .contains("encrypted WAL requires --encryption-provider-config")
+    );
+    assert_eq!(std::fs::read(&wal)?, bytes);
+
+    let mut restarted = command()
+        .arg("--encryption-provider-config")
+        .arg(&policy)
+        .spawn()?;
+    let addr = wait_ready().await?;
+    let (status, read) = get(&addr, &format!("{resource}/wal-secret")).await?;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["data"], created["data"]);
+    assert_eq!(
+        read["metadata"]["resourceVersion"],
+        created["metadata"]["resourceVersion"]
+    );
+    restarted.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn reports_where_its_nodes_memory_goes() -> Result<()> {
     let addr = start().await?;
     let (code, mem) = get(&addr, "/litek8s/v1/memory").await?;
@@ -207,16 +314,27 @@ async fn watch_resumes_from_resource_version() -> Result<()> {
 async fn watch_from_an_expired_resource_version_ends_with_an_error_event() -> Result<()> {
     // A restarted server has no event history: older versions are expired.
     let dir = tempfile::tempdir()?;
-    let addr = {
+    let (addr, server, state_ref) = {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?.to_string();
         let state = Arc::new(ApiState::open(Some(dir.path()), addr.clone(), false)?);
-        tokio::spawn(serve_listener(state, listener));
-        addr
+        let state_ref = Arc::downgrade(&state);
+        let server = tokio::spawn(serve_listener(state, listener));
+        (addr, server, state_ref)
     };
     let base = "/api/v1/namespaces/default/configmaps";
     post(&addr, base, cm("a", json!({}))).await?;
     post(&addr, base, cm("b", json!({}))).await?;
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    // Connection tasks can outlive the listener. Wait for them to release the WAL.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state_ref.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("original API server did not release the WAL")?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let restarted = listener.local_addr()?.to_string();
     let state = Arc::new(ApiState::open(Some(dir.path()), restarted.clone(), false)?);
@@ -233,7 +351,11 @@ async fn watch_from_an_expired_resource_version_ends_with_an_error_event() -> Re
 
 #[tokio::test]
 async fn crds_serve_custom_resources() -> Result<()> {
-    let addr = start().await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let state = Arc::new(ApiState::open(None, addr.clone(), false)?);
+    tokio::spawn(litek8s::kube::controllers::run(state.clone()));
+    tokio::spawn(serve_listener(state, listener));
     let crd = json!({
         "apiVersion": "apiextensions.k8s.io/v1",
         "kind": "CustomResourceDefinition",
@@ -259,9 +381,46 @@ async fn crds_serve_custom_resources() -> Result<()> {
     let (code, _) = call(&addr, "PATCH", &format!("{path}/w"), "application/strategic-merge-patch+json", "{}").await?;
     assert_eq!(code, 415, "strategic merge patch is rejected for custom resources");
 
-    call(&addr, "DELETE", "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.example.dev", "application/json", "").await?;
-    let (code, _) = get(&addr, &format!("{path}/w")).await?;
-    assert_eq!(code, 404);
+    let instance = format!("{path}/w");
+    let patch_type = "application/merge-patch+json";
+    assert_eq!(call(&addr, "PATCH", &instance, patch_type, r#"{"metadata":{"finalizers":["example.dev/hold"]}}"#).await?.0, 200);
+    let definition = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.example.dev";
+    let (code, pending) = call(&addr, "DELETE", definition, "application/json", "").await?;
+    assert_eq!(code, 200, "{pending}");
+    assert!(pending["metadata"]["deletionTimestamp"].is_string());
+    assert_eq!(pending["metadata"]["finalizers"], json!(["customresourcecleanup.apiextensions.k8s.io"]));
+    assert_eq!(post(&addr, path, json!({"metadata":{"name":"late"}})).await?.0, 405);
+    assert_eq!(call(&addr, "PATCH", &format!("{path}/late?fieldManager=test"), "application/apply-patch+yaml",
+        r#"{"apiVersion":"example.dev/v1","kind":"Widget","metadata":{"name":"late"}}"#).await?.0, 405);
+    let (code, _) = call(&addr, "PATCH", definition, patch_type, r#"{"metadata":{"finalizers":[]}}"#).await?;
+    assert_eq!(code, 409);
+    let dry_run = format!("{definition}?dryRun=All");
+    assert_eq!(call(&addr, "PATCH", &dry_run, patch_type, r#"{"metadata":{"finalizers":[]}}"#).await?.0, 409);
+    let mut finalizer_removal = get(&addr, definition).await?.1;
+    finalizer_removal["metadata"].as_object_mut().unwrap().remove("resourceVersion");
+    finalizer_removal["metadata"]["finalizers"] = json!([]);
+    assert_eq!(call(&addr, "PUT", &dry_run, "application/json", &finalizer_removal.to_string()).await?.0, 409);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (code, child) = get(&addr, &instance).await?;
+            assert_eq!(code, 200, "{child}");
+            if child["metadata"]["deletionTimestamp"].is_string() {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await??;
+    assert_eq!(get(&addr, definition).await?.0, 200);
+    assert_eq!(call(&addr, "PATCH", &instance, patch_type, r#"{"metadata":{"finalizers":[]}}"#).await?.0, 200);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if get(&addr, definition).await?.0 == 404 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await??;
+    assert_eq!(get(&addr, &instance).await?.0, 404);
     Ok(())
 }
 

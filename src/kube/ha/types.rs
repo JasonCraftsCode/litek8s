@@ -10,6 +10,9 @@ use crate::kube::store::{Mutation, StoreError};
 pub const SINGLE_MUTATION_GUARD: u32 = 1;
 pub const MULTI_MUTATION_GUARD: u32 = 2;
 
+/// Generation of the separately advertised precondition/absence format.
+pub(super) const EVENT_GUARD_GENERATION: u32 = 1;
+
 pub fn mutation_generation(mutation: &Mutation) -> u32 {
     if !mutation.guards.is_empty() || mutation.term.is_some() {
         MULTI_MUTATION_GUARD
@@ -24,6 +27,14 @@ pub fn entry_generation(entry: &Entry<TypeConfig>) -> u32 {
     match &entry.payload {
         EntryPayload::Normal(command) => mutation_generation(&command.mutation),
         _ => 0,
+    }
+}
+
+pub(super) fn event_guard_generation(mutation: &Mutation) -> u32 {
+    if mutation.precondition.is_some() || mutation.absent.is_some() {
+        EVENT_GUARD_GENERATION
+    } else {
+        0
     }
 }
 
@@ -44,6 +55,10 @@ pub struct ServerNode {
     /// A generation 1 joiner explicitly declared its own capability.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub single_guard_declared: bool,
+    /// Supports the precondition and absence fields introduced separately
+    /// from the Scale guard generations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforces_precondition: bool,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -51,9 +66,12 @@ fn is_zero(value: &u32) -> bool {
 }
 
 /// Check all members, including learners, before proposing a guarded entry.
-pub fn every_member_applies<'a>(nodes: impl IntoIterator<Item = &'a ServerNode>, required: u32) -> bool {
+pub(super) fn every_member_applies<'a>(
+    nodes: impl IntoIterator<Item = &'a ServerNode>, required: u32, needs_precondition: bool,
+) -> bool {
     let mut nodes = nodes.into_iter().peekable();
-    nodes.peek().is_some() && nodes.all(|node| node.guard_generation() >= required)
+    nodes.peek().is_some()
+        && nodes.all(|node| node.guard_generation() >= required && (!needs_precondition || node.enforces_precondition))
 }
 
 #[cfg(test)]
@@ -73,17 +91,29 @@ mod tests {
         let stamped: ServerNode = serde_json::from_str(r#"{"name":"stamped","addr":"10.0.0.4:6443","mutation":1}"#).unwrap();
         let current = ServerNode { mutation: MULTI_MUTATION_GUARD, ..Default::default() };
         let old: ServerNode = serde_json::from_str(r#"{"name":"old","addr":"10.0.0.3:6443"}"#).unwrap();
-        assert!(every_member_applies([&current, &single], mutation_generation(&mutation)));
-        assert!(!every_member_applies([&current, &stamped], mutation_generation(&mutation)));
-        assert!(!every_member_applies([&current, &old], mutation_generation(&mutation)));
+        assert!(every_member_applies([&current, &single], mutation_generation(&mutation), false));
+        assert!(!every_member_applies([&current, &stamped], mutation_generation(&mutation), false));
+        assert!(!every_member_applies([&current, &old], mutation_generation(&mutation), false));
         mutation.term = Some(4);
         assert_eq!(mutation_generation(&mutation), MULTI_MUTATION_GUARD);
-        assert!(!every_member_applies([&current, &single], mutation_generation(&mutation)));
-        assert!(every_member_applies([&current], mutation_generation(&mutation)));
+        assert!(!every_member_applies([&current, &single], mutation_generation(&mutation), false));
+        assert!(every_member_applies([&current], mutation_generation(&mutation), false));
         mutation.term = None;
         mutation.guards.push(guard);
         assert_eq!(mutation_generation(&mutation), MULTI_MUTATION_GUARD);
-        assert!(!every_member_applies(std::iter::empty(), mutation_generation(&mutation)));
+        assert!(!every_member_applies(std::iter::empty(), mutation_generation(&mutation), false));
+    }
+
+    #[test]
+    fn parent_capabilities_are_independent() {
+        let event_only = ServerNode { enforces_precondition: true, ..Default::default() };
+        let scale_only = ServerNode { mutation: MULTI_MUTATION_GUARD, ..Default::default() };
+        let both = ServerNode { enforces_precondition: true, ..scale_only.clone() };
+        assert!(!every_member_applies([], 0, true));
+        assert!(every_member_applies([&event_only, &both], 0, true));
+        assert!(!every_member_applies([&scale_only, &both], 0, true));
+        assert!(!every_member_applies([&event_only, &both], MULTI_MUTATION_GUARD, true));
+        assert!(every_member_applies([&both], MULTI_MUTATION_GUARD, true));
     }
 }
 

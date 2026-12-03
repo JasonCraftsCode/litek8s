@@ -369,7 +369,7 @@ impl ApiState {
         } else {
             new["spec"]["replicas"] = json!(replicas);
         }
-        let mut new = self.prepare_update(rt, old, new, None, &key.name)?;
+        let mut new = self.prepare_update(rt, old, new, None, &key.name)?.object;
         if rt.custom && !rt.has_status && current["spec"]["replicas"] != replicas {
             let generation = meta(old)
                 .get("generation")
@@ -462,7 +462,7 @@ impl ApiState {
             fence.term = epoch;
         }
         let stored = self
-            .commit_http_update_guarded(rt, key.clone(), new, Some(expected), fence)
+            .commit_http_update_guarded(rt, key.clone(), new, Some(expected), None, fence)
             .await
             .map_err(|e| ApiError::from_store(e, rt, &key.name))?;
         view["metadata"]["resourceVersion"] = stored["metadata"]["resourceVersion"].clone();
