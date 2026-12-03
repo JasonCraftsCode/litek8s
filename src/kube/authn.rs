@@ -12,21 +12,27 @@
 //!   a joined node's name and password (`system:node:<name>` in
 //!   `system:nodes`); what none of them knows goes to the token webhook
 //!   when one is configured (`token_auth`);
-//! - a TLS client certificate signed by the client CA (CN user, O groups);
+//! - a TLS client certificate signed by the client CA (CN user, O groups,
+//!   and `user.uid` from OID `1.3.6.1.4.1.57683.2` when that attribute is
+//!   one non-empty string);
 //! - else anonymous, which only reaches the public paths ([`is_public`]).
 //!
 //! Kubernetes authentication gives client certificates precedence and
-//! shares the bearer chain with TokenReview.
+//! shares the bearer chain with TokenReview. A certificate whose UID
+//! cannot be read does not skip a later bearer authenticator. If that
+//! bearer is absent or rejected, the certificate error remains an
+//! authentication failure instead of an anonymous request.
 //!
 //! Then `Impersonate-*` headers, checked with the `impersonate` verb, and
 //! RBAC (`rbac`) per `--authorization-mode`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use hyper::{HeaderMap, Method, StatusCode};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use super::join::{self, TokenKind};
 use super::rbac::{self, Attributes, Mode, UserInfo};
@@ -46,15 +52,42 @@ pub const NODES: &str = "system:nodes";
 #[derive(Debug, Clone, Default)]
 pub struct Conn {
     pub cert_user: Option<UserInfo>,
+    pub has_client_cert: bool,
+    /// A presented certificate whose UID attribute is not a single non-empty string.
+    pub cert_error: Option<String>,
 }
 
 impl Conn {
     /// From the verified certificate chain of a TLS connection.
     pub fn from_certificates(certs: Option<&[rustls::pki_types::CertificateDer<'_>]>) -> Self {
-        let cert_user = certs.and_then(|c| c.first()).and_then(|c| super::tls::certificate_subject(c)).map(|(user, groups)| {
-            UserInfo { username: user, groups, ..Default::default() }.authenticated()
-        });
-        Self { cert_user }
+        let leaf = certs.and_then(|c| c.first());
+        let (cert_user, cert_error) = match leaf {
+            Some(c) => match super::tls::certificate_identity(c.as_ref()) {
+                Ok(Some(identity)) => {
+                    let mut extra = BTreeMap::new();
+                    extra.insert(
+                        "authentication.kubernetes.io/credential-id".into(),
+                        vec![format!("X509SHA256={}", hex::encode(Sha256::digest(c.as_ref())))],
+                    );
+                    (
+                        Some(
+                            UserInfo {
+                                username: identity.user,
+                                uid: identity.uid,
+                                groups: identity.groups,
+                                extra,
+                            }
+                            .authenticated(),
+                        ),
+                        None,
+                    )
+                }
+                Ok(None) => (None, None),
+                Err(error) => (None, Some(error.to_string())),
+            },
+            None => (None, None),
+        };
+        Self { cert_user, has_client_cert: leaf.is_some(), cert_error }
     }
 }
 
@@ -124,17 +157,33 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
     let authorization = header("authorization");
     let node_credentials = Some((header(join::NODE_HEADER), header(join::PASSWORD_HEADER)));
     if state.authz.tokens.kubernetes_authentication {
+        // A parsed certificate wins. A UID parse error continues to bearer,
+        // matching the Kubernetes authenticator chain, and stays an error
+        // when bearer does not succeed.
         if let Some(user) = &conn.cert_user {
             return Ok(Some(user.clone()));
         }
-        return match bearer_token(authorization) {
-            Some(token) => authenticate_bearer(state, token, &super::sa_token::DEFAULT_AUDIENCES, node_credentials)
-                .await.map(|identity| Some(identity.user)),
-            None => Ok(None),
-        };
+        if let Some(token) = bearer_token(authorization) {
+            match authenticate_bearer(state, token, &super::sa_token::DEFAULT_AUDIENCES, node_credentials).await {
+                Ok(identity) => return Ok(Some(identity.user)),
+                Err(error) => {
+                    if let Some(cert_error) = &conn.cert_error {
+                        return Err(cert_error.clone());
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(error) = &conn.cert_error {
+            return Err(error.clone());
+        }
+        return Ok(None);
     }
     if let Some(token) = authorization.strip_prefix("Bearer ").or_else(|| authorization.strip_prefix("bearer ")) {
         return authenticate_legacy_bearer(state, token.trim(), node_credentials).await.map(Some);
+    }
+    if let Some(error) = &conn.cert_error {
+        return Err(error.clone());
     }
     if !authorization.is_empty() {
         return Err("unsupported authorization scheme (bearer tokens and client certificates only)".into());
@@ -238,7 +287,15 @@ pub(crate) async fn authenticate_bearer(
 
 /// Authenticate and authorize a request. `Ok(user)`: go ahead, as `user`
 /// (`None`: no credentials under AlwaysAllow, the old unrestricted mode).
-pub(crate) async fn check(state: &Arc<ApiState>, method: &Method, path: &str, query: &HashMap<String, String>, headers: &HeaderMap, conn: &Conn) -> Result<Option<UserInfo>, ApiError> {
+pub(crate) async fn check(
+    state: &Arc<ApiState>,
+    method: &Method,
+    path: &str,
+    query: &HashMap<String, String>,
+    headers: &HeaderMap,
+    conn: &Conn,
+    mut audit: Option<&mut super::audit::RequestAudit>,
+) -> Result<Option<UserInfo>, ApiError> {
     let kubernetes = state.authz.tokens.kubernetes_authentication;
     if kubernetes && is_agent_rpc(method, path) {
         return Ok(None);
@@ -251,6 +308,10 @@ pub(crate) async fn check(state: &Arc<ApiState>, method: &Method, path: &str, qu
         Err(reason) => match mode {
             Mode::Rbac if kubernetes || !public => {
                 log_once(state, format!("401 {reason} {method} {path}"), || format!("apiserver: authentication failed ({reason}): {method} {path}"));
+                if let Some(audit) = audit {
+                    let failure = authentication_attempt(headers, query, conn);
+                    Box::pin(audit.begin(method.as_str(), path, query, None, Some(failure))).await;
+                }
                 return Err(unauthorized());
             }
             Mode::RbacAudit if !public => {
@@ -260,22 +321,52 @@ pub(crate) async fn check(state: &Arc<ApiState>, method: &Method, path: &str, qu
             _ => None,
         },
     };
+    if let Some(audit) = &mut audit {
+        let missing_credentials = user.is_none() && mode == Mode::Rbac && !public;
+        let anonymous = UserInfo::anonymous();
+        let actor = user.as_ref().or_else(|| (!missing_credentials).then_some(&anonymous));
+        let failure = missing_credentials.then(|| authentication_attempt(headers, query, conn));
+        if !Box::pin(audit.begin(method.as_str(), path, query, actor, failure)).await {
+            return Err(super::audit::unavailable());
+        }
+    }
     let user = match user {
-        Some(u) => Some(impersonate(state, u, headers)?),
+        Some(u) => {
+            let effective = impersonate(state, u, headers)?;
+            if let Some(audit) = &mut audit
+                && headers.get("impersonate-user").and_then(|v| v.to_str().ok()).is_some_and(|name| !name.is_empty())
+            {
+                audit.impersonated(&effective);
+            }
+            Some(effective)
+        }
         None => None,
     };
     if mode == Mode::AlwaysAllow || public {
+        if let Some(audit) = &mut audit {
+            audit.authorize("allow", if public { "public API path" } else { "AlwaysAllow" });
+        }
         return Ok(user);
     }
     let Some(user) = user else {
         if mode == Mode::Rbac {
             return Err(unauthorized());
         }
+        if let Some(audit) = &mut audit {
+            audit.authorize("allow", "RBAC-audit: missing credentials");
+        }
         log_once(state, format!("anon {method} {path}"), || format!("apiserver: RBAC-audit: would reject an anonymous request: {method} {path}"));
         return Ok(Some(UserInfo::anonymous()));
     };
     let attrs = rbac::attributes_of(method.as_str(), path, query);
     let decision = state.rbac.policy(state).authorize(&user, &attrs);
+    if let Some(audit) = audit {
+        if !decision.allowed && mode == Mode::RbacAudit {
+            audit.authorize("allow", "RBAC-audit: would deny");
+        } else {
+            audit.authorize(if decision.allowed { "allow" } else { "forbid" }, &decision.reason);
+        }
+    }
     if decision.allowed {
         if mode == Mode::RbacAudit && !user.is_master() {
             let key = format!("allow {} {}", user.username, attrs_key(&attrs));
@@ -294,6 +385,34 @@ pub(crate) async fn check(state: &Arc<ApiState>, method: &Method, path: &str, qu
             });
             Err(forbidden(&user, &attrs))
         }
+    }
+}
+
+/// Audit the category of credentials attempted without recording their
+/// values or the errors returned by authenticators.
+fn authentication_attempt(headers: &HeaderMap, query: &HashMap<String, String>, conn: &Conn) -> String {
+    let mut methods = Vec::new();
+    let authorization = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().trim();
+    if let Some((scheme, value)) = authorization.split_once(' ') {
+        if scheme.eq_ignore_ascii_case("basic")
+            && base64::engine::general_purpose::STANDARD.decode(value).is_ok_and(|v| v.contains(&b':'))
+        {
+            methods.push("basic");
+        }
+        if scheme.eq_ignore_ascii_case("bearer") {
+            methods.push("bearer");
+        }
+    }
+    if query.get("access_token").is_some_and(|token| !token.trim().is_empty()) {
+        methods.push("access_token");
+    }
+    if conn.has_client_cert || conn.cert_user.is_some() {
+        methods.push("x509");
+    }
+    if methods.is_empty() {
+        "Authentication failed, no credentials provided".into()
+    } else {
+        format!("Authentication failed, attempted: {}", methods.join(", "))
     }
 }
 
@@ -430,5 +549,116 @@ mod tests {
     fn decodes_extra_keys() {
         assert_eq!(percent_decode("example.com%2fscope"), "example.com/scope");
         assert_eq!(percent_decode("plain"), "plain");
+    }
+
+    #[test]
+    fn client_certificate_sets_credential_id_and_tracks_presentation() {
+        let ca = super::super::tls::ClientCa::derive([7u8; 32]).unwrap();
+        let (cert_pem, _) = ca.issue("jane", Some("devs")).unwrap();
+        let b64: String = cert_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let expected_id = format!("X509SHA256={}", hex::encode(Sha256::digest(&der)));
+        let certs = [rustls::pki_types::CertificateDer::from(der)];
+        let conn = Conn::from_certificates(Some(&certs));
+        assert!(conn.has_client_cert);
+        let user = conn.cert_user.as_ref().unwrap();
+        assert_eq!(user.username, "jane");
+        assert!(user.groups.contains(&"devs".to_string()));
+        assert!(user.groups.contains(&rbac::AUTHENTICATED.to_string()));
+        assert_eq!(
+            user.extra.get("authentication.kubernetes.io/credential-id"),
+            Some(&vec![expected_id])
+        );
+        assert_eq!(
+            authentication_attempt(
+                &HeaderMap::new(),
+                &HashMap::new(),
+                &Conn { cert_user: None, has_client_cert: true, cert_error: None },
+            ),
+            "Authentication failed, attempted: x509"
+        );
+        assert!(user.uid.is_empty());
+
+        let (uid_pem, _) = ca.issue_with_uid("jane", Some("devs"), Some("uid-1")).unwrap();
+        let b64: String = uid_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let uid_conn = Conn::from_certificates(Some(&[rustls::pki_types::CertificateDer::from(der)]));
+        let uid_user = uid_conn.cert_user.as_ref().unwrap();
+        assert_eq!(uid_user.uid, "uid-1");
+        assert!(uid_conn.cert_error.is_none());
+
+        let (empty_pem, _) = ca.issue_with_uid("jane", None, Some("")).unwrap();
+        let b64: String = empty_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let rejected = Conn::from_certificates(Some(&[rustls::pki_types::CertificateDer::from(der)]));
+        assert!(rejected.cert_user.is_none());
+        assert!(rejected.has_client_cert);
+        assert_eq!(rejected.cert_error.as_deref(), Some("UID cannot be an empty string"));
+    }
+
+    #[test]
+    fn authentication_attempt_records_categories_without_secret_values() {
+        let mut headers = HeaderMap::new();
+        let basic = base64::engine::general_purpose::STANDARD.encode("user:synthetic-password");
+        headers.insert(hyper::header::AUTHORIZATION, format!("Basic {basic}").parse().unwrap());
+        let query = HashMap::from([("access_token".into(), "synthetic-access-token".into())]);
+        let message = authentication_attempt(&headers, &query, &Conn::default());
+        assert_eq!(message, "Authentication failed, attempted: basic, access_token");
+        assert!(!message.contains("synthetic-password"));
+        assert!(!message.contains("synthetic-access-token"));
+        assert!(!message.contains(&basic));
+    }
+
+    #[tokio::test]
+    async fn certificate_uid_error_still_tries_a_valid_bearer() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens.csv");
+        std::fs::write(&tokens, "static-1,ops,9,ops\n").unwrap();
+        let mut state = super::super::server::ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let config = |kubernetes_authentication| super::super::token_auth::TokenAuthConfig {
+            kubernetes_authentication,
+            token_file: Some(tokens.clone()),
+            ..Default::default()
+        };
+        state.configure_token_auth(&config(true)).unwrap();
+        let broken = Conn {
+            cert_user: None,
+            has_client_cert: true,
+            cert_error: Some("UID cannot be an empty string".into()),
+        };
+        let bearer = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(hyper::header::AUTHORIZATION, value.parse().unwrap());
+            headers
+        };
+        let user = authenticate(&state, &bearer("Bearer static-1"), &broken).await.unwrap().unwrap();
+        assert_eq!(user.username, "ops");
+        assert_eq!(
+            authenticate(&state, &HeaderMap::new(), &broken).await.unwrap_err(),
+            "UID cannot be an empty string"
+        );
+        assert!(authenticate(&state, &bearer("Bearer not-a-token"), &broken).await.is_err());
+
+        let certificate = Conn {
+            cert_user: Some(UserInfo { username: "jane".into(), ..Default::default() }.authenticated()),
+            has_client_cert: true,
+            cert_error: None,
+        };
+        let user = authenticate(&state, &bearer("Bearer static-1"), &certificate).await.unwrap().unwrap();
+        assert_eq!(user.username, "jane");
+
+        let ca = super::super::tls::ClientCa::derive([7u8; 32]).unwrap();
+        let (uid_pem, _) = ca.issue_with_uid("jane", Some("devs"), Some("uid-1")).unwrap();
+        let b64: String = uid_pem.lines().filter(|line| !line.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let uid_conn = Conn::from_certificates(Some(&[rustls::pki_types::CertificateDer::from(der)]));
+        let user = authenticate(&state, &bearer("Bearer static-1"), &uid_conn).await.unwrap().unwrap();
+        assert_eq!(user.username, "jane");
+        assert_eq!(user.uid, "uid-1");
+
+        state.configure_token_auth(&config(false)).unwrap();
+        let user = authenticate(&state, &bearer("Bearer static-1"), &broken).await.unwrap().unwrap();
+        assert_eq!(user.username, "ops");
+        assert!(authenticate(&state, &HeaderMap::new(), &broken).await.is_err());
     }
 }

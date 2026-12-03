@@ -17,6 +17,9 @@ unchanged: they stay open (`AlwaysAllow`) on 127.0.0.1.
 | `RBAC-audit` | allowed, logged as `RBAC-audit: would reject ...` / `RBAC-audit: DENY ...` | finding the RBAC a cluster's charts lack before enforcing |
 | `AlwaysAllow` | allowed, nothing checked | the old behavior; dev clusters |
 
+For policy-controlled Kubernetes audit events, use the
+[API request audit log](audit.md). It works with each authorization mode.
+
 ## Opt into Kubernetes v1.33 token behavior
 
 Servers use litek8s's existing authentication behavior by default. Add

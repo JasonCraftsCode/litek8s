@@ -7,8 +7,9 @@
 //! on the same port as plain HTTP, telling them apart by the first byte.
 //! Clients may present a certificate signed by the cluster's client CA
 //! ([`ClientCa`], derived from the service account key so that every HA
-//! server has the same one); its CN is the user and its O entries the
-//! groups. Presenting none is fine at the TLS level (bearer tokens,
+//! server has the same one); its CN is the user, its O entries the
+//! groups, and a single subject UID `1.3.6.1.4.1.57683.2` is `user.uid`.
+//! Presenting none is fine at the TLS level (bearer tokens,
 //! anonymous requests); `authn` decides what the request may do.
 //!
 //! rustls sends its whole first flight (ServerHello, Certificate,
@@ -226,11 +227,19 @@ impl ClientCa {
     /// for ten years. (rcgen writes one entry per attribute type, so one
     /// group; certificates made elsewhere may name several.)
     pub fn issue(&self, user: &str, group: Option<&str>) -> Result<(String, String)> {
+        self.issue_with_uid(user, group, None)
+    }
+
+    /// [`issue`] plus the Kubernetes v1.33.13 certificate UID attribute.
+    pub fn issue_with_uid(&self, user: &str, group: Option<&str>, uid: Option<&str>) -> Result<(String, String)> {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.distinguished_name.push(DnType::CommonName, user);
         if let Some(g) = group {
             params.distinguished_name.push(DnType::OrganizationName, g);
+        }
+        if let Some(uid) = uid {
+            params.distinguished_name.push(DnType::from_oid(&[1, 3, 6, 1, 4, 1, 57683, 2]), uid);
         }
         params.use_authority_key_identifier_extension = true;
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
@@ -269,9 +278,57 @@ fn hex_bytes(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or_default()).collect()
 }
 
-/// The user (CN) and groups (O) a client certificate names: DER walked by
-/// hand (TBSCertificate → subject Name), the chain was verified by rustls.
+/// Subject UID OID read by Kubernetes v1.33.13 (`AllowParsingUserUIDFromCertAuth` defaults on).
+const KUBE_UID_OID: &str = "1.3.6.1.4.1.57683.2";
+
+/// The user (CN), groups (O), and certificate UID a client certificate names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateIdentity {
+    pub user: String,
+    pub groups: Vec<String>,
+    pub uid: String,
+}
+
+/// The user (CN), groups (O), and certificate UID a client certificate names.
+///
+/// `Ok(None)` when the certificate has no common name: stock
+/// `CommonNameUserConversion` returns before it looks at the UID. `Err` when
+/// a common name is present and the UID attribute is empty, not a string, or
+/// repeated. DER is walked by hand (TBSCertificate → subject Name); rustls
+/// already verified the chain.
+pub fn certificate_identity(der: &[u8]) -> Result<Option<CertificateIdentity>, &'static str> {
+    let Some(subject) = read_subject(der) else {
+        return Ok(None);
+    };
+    let Some(user) = subject.user.filter(|user| !user.is_empty()) else {
+        return Ok(None);
+    };
+    let uid = match subject.uids.as_slice() {
+        [] => String::new(),
+        [Ok(uid)] if !uid.is_empty() => uid.clone(),
+        [Ok(_)] => return Err("UID cannot be an empty string"),
+        [Err(())] => return Err("unable to parse UID into a string"),
+        _ => return Err("expected 1 UID, but found multiple"),
+    };
+    Ok(Some(CertificateIdentity { user, groups: subject.groups, uid }))
+}
+
+/// The user (CN) and groups (O) a client certificate names.
 pub fn certificate_subject(der: &[u8]) -> Option<(String, Vec<String>)> {
+    match certificate_identity(der) {
+        Ok(Some(identity)) => Some((identity.user, identity.groups)),
+        _ => None,
+    }
+}
+
+struct SubjectAttributes {
+    user: Option<String>,
+    groups: Vec<String>,
+    /// `Ok` is a directory string. `Err` is a UID value that is not one.
+    uids: Vec<Result<String, ()>>,
+}
+
+fn read_subject(der: &[u8]) -> Option<SubjectAttributes> {
     // (tag, content, rest)
     fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
         let tag = *b.first()?;
@@ -304,7 +361,7 @@ pub fn certificate_subject(der: &[u8]) -> Option<(String, Vec<String>)> {
     let (_, mut name, _) = tlv(tbs)?;
     const CN: &[u8] = &[0x55, 0x04, 0x03];
     const O: &[u8] = &[0x55, 0x04, 0x0a];
-    let (mut user, mut groups) = (None, Vec::new());
+    let mut subject = SubjectAttributes { user: None, groups: Vec::new(), uids: Vec::new() };
     while !name.is_empty() {
         let (_, mut rdn, rest) = tlv(name)?;
         name = rest;
@@ -312,16 +369,100 @@ pub fn certificate_subject(der: &[u8]) -> Option<(String, Vec<String>)> {
             let (_, attr, rest) = tlv(rdn)?;
             rdn = rest;
             let (_, oid, value) = tlv(attr)?;
-            let (_, value, _) = tlv(value)?;
-            let value = String::from_utf8_lossy(value).to_string();
+            let (tag, value, _) = tlv(value)?;
+            let text = String::from_utf8_lossy(value).to_string();
             if oid == CN {
-                user = Some(value);
+                subject.user = Some(text);
             } else if oid == O {
-                groups.push(value);
+                subject.groups.push(text);
+            } else if oid_text(oid) == KUBE_UID_OID {
+                subject.uids.push(directory_string(tag, value).ok_or(()));
             }
         }
     }
-    Some((user?, groups))
+    Some(subject)
+}
+
+fn directory_string(tag: u8, value: &[u8]) -> Option<String> {
+    // Go 1.25.11 `parseASN1String`. A value outside the string's repertoire
+    // is not a UID string, so a later authenticator can still run.
+    match tag {
+        // UTF8String.
+        0x0c => String::from_utf8(value.to_vec()).ok(),
+        // NumericString.
+        0x12 => value
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || *byte == b' ')
+            .then(|| String::from_utf8(value.to_vec()).unwrap()),
+        // PrintableString.
+        0x13 => value
+            .iter()
+            .all(|byte| is_printable(*byte))
+            .then(|| String::from_utf8(value.to_vec()).unwrap()),
+        // T61String / TeletexString. Decoded as Latin-1.
+        0x14 => Some(value.iter().copied().map(char::from).collect()),
+        // IA5String. ASCII only; a byte above 127 is not a UID string.
+        0x16 => value
+            .iter()
+            .all(|byte| *byte <= 127)
+            .then(|| String::from_utf8(value.to_vec()).unwrap()),
+        // BMPString. One trailing NUL is stripped before the empty-UID check.
+        0x1e => decode_bmp_string(value),
+        _ => None,
+    }
+}
+
+/// Go 1.25.11 `isPrintable`, including the extra `*` and `&` it allows.
+fn is_printable(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || (b'\''..=b')').contains(&byte)
+        || (b'+'..=b'/').contains(&byte)
+        || matches!(byte, b' ' | b':' | b'=' | b'?' | b'*' | b'&')
+}
+
+fn decode_bmp_string(mut value: &[u8]) -> Option<String> {
+    if !value.len().is_multiple_of(2) {
+        return None;
+    }
+    if value.len() >= 2 && value[value.len() - 2] == 0 && value[value.len() - 1] == 0 {
+        value = &value[..value.len() - 2];
+    }
+    let mut units = Vec::with_capacity(value.len() / 2);
+    let mut rest = value;
+    while !rest.is_empty() {
+        let point = u16::from_be_bytes([rest[0], rest[1]]);
+        // Noncharacters and UTF-16 surrogates. Go rejects these before decoding,
+        // so a surrogate pair does not become one character.
+        if point == 0xfffe
+            || point == 0xffff
+            || (0xfdd0..=0xfdef).contains(&point)
+            || (0xd800..=0xdfff).contains(&point)
+        {
+            return None;
+        }
+        units.push(point);
+        rest = &rest[2..];
+    }
+    String::from_utf16(&units).ok()
+}
+
+fn oid_text(bytes: &[u8]) -> String {
+    let mut parts = Vec::new();
+    let mut acc: u64 = 0;
+    for &b in bytes {
+        acc = (acc << 7) | (b & 0x7f) as u64;
+        if b & 0x80 == 0 {
+            if parts.is_empty() {
+                let (a, b) = if acc < 40 { (0, acc) } else if acc < 80 { (1, acc - 40) } else { (2, acc - 80) };
+                parts.push(a);
+                parts.push(b);
+            } else {
+                parts.push(acc);
+            }
+            acc = 0;
+        }
+    }
+    parts.iter().map(u64::to_string).collect::<Vec<_>>().join(".")
 }
 
 fn generate() -> Result<Stored> {
@@ -553,6 +694,122 @@ mod tests {
         let cert = tlv(0x30, &[&tbs, &empty, &tlv(0x03, &[&[0]])]);
         assert_eq!(certificate_subject(&cert), Some(("jane".into(), vec!["devs".into(), "ops".into()])));
         assert_eq!(certificate_subject(&cert[..cert.len() - 4]), None);
+    }
+
+    #[test]
+    fn certificate_uid_follows_the_v133_oid() {
+        let ca = ClientCa::derive([7u8; 32]).unwrap();
+        let (cert_pem, _) = ca.issue_with_uid("jane", Some("devs"), Some("uid-1")).unwrap();
+        let b64: String = cert_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        assert_eq!(
+            certificate_identity(&der).unwrap(),
+            Some(CertificateIdentity { user: "jane".into(), groups: vec!["devs".into()], uid: "uid-1".into() })
+        );
+        let (plain, _) = ca.issue("jane", Some("devs")).unwrap();
+        let b64: String = plain.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        assert_eq!(
+            certificate_identity(&der).unwrap(),
+            Some(CertificateIdentity { user: "jane".into(), groups: vec!["devs".into()], uid: String::new() })
+        );
+
+        fn tlv(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+            let body = parts.concat();
+            let mut out = vec![tag];
+            if body.len() < 128 {
+                out.push(body.len() as u8);
+            } else {
+                out.extend([0x81, body.len() as u8]);
+            }
+            out.extend(body);
+            out
+        }
+        let uid_oid: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xc2, 0x53, 0x02];
+        let attr = |oid: &[u8], value: &[u8]| tlv(0x31, &[&tlv(0x30, &[&tlv(0x06, &[oid]), value])]);
+        let utf8 = |v: &str| tlv(0x0c, &[v.as_bytes()]);
+        let cn = attr(&[0x55, 0x04, 0x03], &utf8("jane"));
+        let wrap = |subject: &[u8]| {
+            let empty = tlv(0x30, &[]);
+            let tbs = tlv(0x30, &[&tlv(0xa0, &[&tlv(0x02, &[&[2]])]), &tlv(0x02, &[&[1]]), &empty, &empty, &empty, subject]);
+            tlv(0x30, &[&tbs, &empty, &tlv(0x03, &[&[0]])])
+        };
+        let subject = |parts: &[&[u8]]| tlv(0x30, parts);
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &utf8(""))]))),
+            Err("UID cannot be an empty string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x04, &[b"x"]))]))),
+            Err("unable to parse UID into a string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &utf8("one")), &attr(uid_oid, &utf8("two"))]))),
+            Err("expected 1 UID, but found multiple")
+        );
+        let (empty_pem, _) = ca.issue_with_uid("jane", None, Some("")).unwrap();
+        let b64: String = empty_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        assert_eq!(certificate_identity(&der), Err("UID cannot be an empty string"));
+        // Latin-1 é (0xE9) is not UTF-8. Go accepts it as a T61String UID.
+        let t61 = tlv(0x14, &[&[b'c', b'a', b'f', 0xe9]]);
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &t61)]))).unwrap(),
+            Some(CertificateIdentity { user: "jane".into(), groups: Vec::new(), uid: "café".into() })
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x0c, &[&[0xe9]]))]))),
+            Err("unable to parse UID into a string")
+        );
+        // BMP trailing NUL is stripped before the empty check. A terminator
+        // alone is an empty UID, not a one-character identity.
+        let bmp = |units: &[u8]| tlv(0x1e, &[units]);
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &bmp(&[0, 0]))]))),
+            Err("UID cannot be an empty string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &bmp(&[0, b'a', 0, b'b', 0, 0]))])))
+                .unwrap(),
+            Some(CertificateIdentity { user: "jane".into(), groups: Vec::new(), uid: "ab".into() })
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &bmp(&[0xd8, 0x00]))]))),
+            Err("unable to parse UID into a string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &bmp(&[0x00]))]))),
+            Err("unable to parse UID into a string")
+        );
+        // Characters outside each string's repertoire are not UIDs.
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x13, &[b"uid@1"]))]))),
+            Err("unable to parse UID into a string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x12, &[b"12a"]))]))),
+            Err("unable to parse UID into a string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x16, &[&[0x80]]))]))),
+            Err("unable to parse UID into a string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x13, &[b"uid-1"]))]))).unwrap(),
+            Some(CertificateIdentity { user: "jane".into(), groups: Vec::new(), uid: "uid-1".into() })
+        );
+        let printable = wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x13, &[b"uid-1"]))]));
+        let conn = crate::kube::authn::Conn::from_certificates(Some(&[
+            rustls::pki_types::CertificateDer::from(printable),
+        ]));
+        assert_eq!(conn.cert_user.unwrap().uid, "uid-1");
+        assert!(conn.cert_error.is_none());
+        let terminator = wrap(&subject(&[&cn, &attr(uid_oid, &bmp(&[0, 0]))]));
+        let conn = crate::kube::authn::Conn::from_certificates(Some(&[
+            rustls::pki_types::CertificateDer::from(terminator),
+        ]));
+        assert!(conn.cert_user.is_none());
+        assert_eq!(conn.cert_error.as_deref(), Some("UID cannot be an empty string"));
     }
 
     #[test]

@@ -71,6 +71,12 @@ impl Params {
         self.0.iter().find(|(key, v)| key == k && !v.is_empty()).map(|(_, v)| v.as_str())
     }
 
+    /// Builtin log follow. The first nonempty `follow` value decides, so a
+    /// repeated parameter agrees with request audit.
+    pub(crate) fn is_follow(&self) -> bool {
+        matches!(self.get("follow"), Some("true" | "1"))
+    }
+
     fn all(&self, k: &str) -> Vec<&str> {
         self.0.iter().filter(|(key, _)| key == k).map(|(_, v)| v.as_str()).collect()
     }
@@ -317,7 +323,7 @@ pub async fn logs(api: &Arc<ApiState>, p: &Params) -> Response<Body> {
         (Ok(s), Ok(u)) => (s, u),
         (Err(e), _) | (_, Err(e)) => return error(StatusCode::BAD_REQUEST, "bad_data", format!("{e:#}")),
     };
-    let follow = matches!(p.get("follow"), Some("true" | "1"));
+    let follow = p.is_follow();
     let query = LogQuery {
         namespace: p.get("namespace").map(str::to_string),
         selector: p.get("selector").or(p.get("labelSelector")).map(str::to_string),
@@ -500,5 +506,14 @@ mod tests {
         assert_eq!(percent_decode("a+b%20c%"), "a b c%");
         assert_eq!(time_param(&p, "start", 0), Ok(1000));
         assert_eq!(duration_param("1m"), Ok(60_000));
+    }
+
+    #[test]
+    fn follow_uses_the_first_nonempty_value() {
+        assert!(Params::parse("follow=true&follow=false", b"", "").is_follow());
+        assert!(!Params::parse("follow=false&follow=true", b"", "").is_follow());
+        assert!(Params::parse("follow=&follow=1", b"", "").is_follow());
+        assert!(Params::parse("follow=", b"follow=true", "application/x-www-form-urlencoded").is_follow());
+        assert!(!Params::parse("follow=", b"", "").is_follow());
     }
 }

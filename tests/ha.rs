@@ -47,6 +47,16 @@ impl Server {
         let raft_listener = bind(raft_port);
         let addr = listener.local_addr().unwrap().to_string();
         let raft_port = raft_listener.local_addr().unwrap().port();
+        let audit_policy = dir.join("audit-policy.yaml");
+        let audit = if audit_policy.is_file() {
+            litek8s::kube::audit::Options {
+                audit_policy_file: Some(audit_policy),
+                audit_log_path: Some(dir.join("audit.jsonl")),
+                ..Default::default()
+            }
+        } else {
+            Default::default()
+        };
         let config = ApiServerConfig {
             integrations,
             node_integrations: Default::default(),
@@ -81,6 +91,7 @@ impl Server {
             raft_listener: Some(raft_listener),
             authorization_mode: litek8s::kube::rbac::Mode::AlwaysAllow,
             token_auth: Default::default(),
+            audit,
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let label = name.to_string();
@@ -211,6 +222,46 @@ async fn create(addr: &str, base: &str, obj: &Value) {
 
 fn cm(name: &str, data: Value) -> Value {
     json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}, "data": data})
+}
+
+#[tokio::test]
+async fn forwarded_json_patch_uses_the_media_type_for_audit_capture() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["s1", "s2", "s3"] {
+        let state = dir.path().join(name);
+        std::fs::create_dir(&state).unwrap();
+        std::fs::write(state.join("audit-policy.yaml"),
+            "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n- level: Request\n  verbs: [patch]\n",
+        ).unwrap();
+    }
+    let all = cluster(dir.path()).await;
+    let leader = leader_name(&all[0].addr).await.unwrap();
+    let follower = all.iter().find(|server| server.name != leader).unwrap();
+    let pods = "/api/v1/namespaces/default/pods";
+    create(&follower.addr, pods, &json!({
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "audit-quantities"},
+        "spec": {"containers": [{"name": "main", "image": "pause"}]},
+    })).await;
+    let payload = r#"{"spec":{"containers":[{"name":"main","image":"pause","resources":{"requests":{"cpu":0.0010000000000000001025}}}]}}"#;
+    let request = format!(
+        "PATCH {pods}/audit-quantities HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAudit-ID: forwarded-quantity\r\nContent-Type: application/merge-patch+json; profile=\"yaml\"\r\nContent-Length: {}\r\n\r\n{payload}",
+        follower.addr, payload.len(),
+    );
+    let response = tokio::time::timeout(T, async {
+        let mut stream = tokio::net::TcpStream::connect(&follower.addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.contains(&format!("x-litek8s-served-by: {leader} leader")), "{response}");
+    let log = std::fs::read_to_string(follower.dir.join("audit.jsonl")).unwrap();
+    let completed = log.lines().find(|line| {
+        line.contains(r#""auditID":"forwarded-quantity""#) && line.contains(r#""stage":"ResponseComplete""#)
+    }).expect("forwarded patch audit event");
+    assert!(completed.contains(r#""requestObject":"#) && completed.contains("0.0010000000000000001025"), "{completed}");
 }
 
 /// Follow a watch from `rv`, appending (type, name, rv) and returning the

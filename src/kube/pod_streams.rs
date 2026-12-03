@@ -73,7 +73,8 @@ pub(crate) async fn log(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req) 
     let uid = util::uid(&pod);
     let truthy = |k: &str| matches!(req.q(k), Some("true" | "1"));
     let num = |k: &str| req.q(k).and_then(|v| v.parse::<i64>().ok());
-    let (follow, previous, timestamps) = (truthy("follow"), truthy("previous"), truthy("timestamps"));
+    let follow = super::server::first_query_bool(req.raw_query(), "follow");
+    let (previous, timestamps) = (truthy("previous"), truthy("timestamps"));
     let (tail_lines, since_seconds, limit_bytes) = (num("tailLines"), num("sinceSeconds"), num("limitBytes"));
     let mut handle = state
         .hub
@@ -108,13 +109,19 @@ pub(crate) async fn log(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req) 
         let key = req.header("sec-websocket-key").to_string();
         let on_upgrade = req.take_upgrade().ok_or_else(|| ApiError::bad_request("connection cannot be upgraded"))?;
         tokio::spawn(async move {
-            let Ok(upgraded) = on_upgrade.await else { return };
-            let (_reader, mut writer) = ws::split(TokioIo::new(upgraded));
+            let Ok((upgraded, _audit)) = on_upgrade.wait().await else { return };
+            let (mut reader, mut writer) = ws::split(TokioIo::new(upgraded));
+            let mut client_closed = tokio::spawn(async move {
+                let _ = reader.read_until_close().await;
+            });
             let mut pending = first;
             loop {
                 let event = match pending.take() {
                     Some(e) => Some(e),
-                    None => handle.events.recv().await,
+                    None => tokio::select! {
+                        event = handle.events.recv() => event,
+                        _ = &mut client_closed => break,
+                    },
                 };
                 let Some(StreamEvent::Data { bytes, .. }) = event else { break };
                 let sent = if base64 {
@@ -127,6 +134,7 @@ pub(crate) async fn log(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req) 
                     break;
                 }
             }
+            client_closed.abort();
             let _ = writer.close().await;
         });
         let mut resp = Response::new(super::server::full(Bytes::new()));
@@ -198,7 +206,7 @@ pub(crate) async fn exec(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req,
     let v5 = protocol == "v5.channel.k8s.io";
     let v1 = protocol == "channel.k8s.io";
     tokio::spawn(async move {
-        let Ok(upgraded) = on_upgrade.await else { return };
+        let Ok((upgraded, _audit)) = on_upgrade.wait().await else { return };
         bridge(TokioIo::new(upgraded), handle, v5, v1).await;
     });
     let mut resp = Response::new(super::server::full(Bytes::new()));
@@ -238,7 +246,7 @@ async fn exec_spdy(state: &Arc<ApiState>, pod: Value, node: String, container: S
         .map_err(open_error)?;
     let json_status = protocol == "v4.channel.k8s.io";
     tokio::spawn(async move {
-        let Ok(upgraded) = on_upgrade.await else { return };
+        let Ok((upgraded, _audit)) = on_upgrade.wait().await else { return };
         let _ = super::spdy::serve_exec(TokioIo::new(upgraded), handle, want, json_status).await;
     });
     let mut resp = Response::new(super::server::full(Bytes::new()));
@@ -366,7 +374,7 @@ pub(crate) async fn port_forward(state: &Arc<ApiState>, ns: &str, name: &str, re
         h.insert("sec-websocket-accept", HeaderValue::from_str(&ws::accept_key(key)).unwrap());
         h.insert("sec-websocket-protocol", HeaderValue::from_static(TUNNEL));
         tokio::spawn(async move {
-            let Ok(upgraded) = on_upgrade.await else { return };
+            let Ok((upgraded, _audit)) = on_upgrade.wait().await else { return };
             let (mut reader, mut writer) = ws::split(TokioIo::new(upgraded));
             // The SPDY byte stream is carried in binary messages.
             let (spdy_side, tunnel_side) = tokio::io::duplex(256 * 1024);
@@ -405,7 +413,7 @@ pub(crate) async fn port_forward(state: &Arc<ApiState>, ns: &str, name: &str, re
         h.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
         h.insert("x-stream-protocol-version", HeaderValue::from_static("portforward.k8s.io"));
         tokio::spawn(async move {
-            let Ok(upgraded) = on_upgrade.await else { return };
+            let Ok((upgraded, _audit)) = on_upgrade.wait().await else { return };
             let _ = super::spdy::serve(TokioIo::new(upgraded), open).await;
         });
     } else {

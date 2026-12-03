@@ -177,7 +177,8 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
     }
     let mut a = Attributes { resource_request: true, api_group: group.into(), api_version: version.into(), ..Default::default() };
     let mut verb = verb_of_method.to_string();
-    if rest[0] == "watch" {
+    let legacy_watch = rest[0] == "watch";
+    if legacy_watch {
         verb = "watch".into();
         rest = &rest[1..];
     }
@@ -206,15 +207,24 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
     if matches!(method, "GET" | "HEAD") && verb == "list" && watch_query_enabled(query) {
         verb = "watch".into();
     }
-    if matches!(verb.as_str(), "list" | "watch") && a.name.is_empty() {
-        // A list or watch of one object by name may be granted by name.
-        if let Some(sel) = query.get("fieldSelector") {
-            let terms: Vec<&str> = sel.split(',').collect();
-            if let [one] = terms.as_slice()
-                && let Some(n) = one.strip_prefix("metadata.name==").or_else(|| one.strip_prefix("metadata.name="))
-            {
-                a.name = n.to_string();
-            }
+    if !legacy_watch
+        && matches!(verb.as_str(), "list" | "watch")
+        && a.name.is_empty()
+        && let Some(selector) = query.get("fieldSelector")
+    {
+        // RequestInfo sets a selector-derived name only for decoded list
+        // options on the collection path.
+        let valid_sizes = ["timeoutSeconds", "limit"].iter().all(|key| {
+            query.get(*key).is_none_or(|value| value.parse::<i64>().is_ok())
+        });
+        let valid_labels = query.get("labelSelector")
+            .is_none_or(|selector| super::selector::LabelSelector::parse(selector).is_ok());
+        if valid_sizes && valid_labels
+            && let Ok(fields) = super::selector::FieldSelector::parse(selector)
+            && let Some(name) = fields.exact_name()
+            && name != "." && name != ".." && !name.contains(['/', '%'])
+        {
+            a.name = name.to_owned();
         }
     }
     if a.resource.is_empty() {
