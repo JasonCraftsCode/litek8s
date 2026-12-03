@@ -719,6 +719,13 @@ impl Store {
         (jsons.iter().map(|j| serde_json::from_slice(j).unwrap_or(Value::Null)).collect(), rv)
     }
 
+    pub(super) fn has_resource_in_namespace(&self, group: &str, resource: &str, namespace: &str) -> bool {
+        self.inner.lock().unwrap().objects
+            .range(range_start(group, resource, Some(namespace))..)
+            .next()
+            .is_some_and(|(key, _)| key.group == group && key.resource == resource && key.namespace == namespace)
+    }
+
     /// Like [`Store::list`], without parsing: each object's key and its
     /// stored compact JSON, for callers that send the bytes on as they are.
     pub fn list_raw(&self, group: &str, resource: &str, namespace: Option<&str>) -> (Vec<(ObjectKey, Arc<[u8]>)>, u64) {

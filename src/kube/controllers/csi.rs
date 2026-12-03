@@ -153,6 +153,9 @@ pub(crate) fn reconcile_namespace(
     {
         return Ok(None);
     }
+    if api.store().has_resource_in_namespace("", "pods", namespace) {
+        return super::misc::reconcile_namespace(api, namespace);
+    }
     let mut children = protected_children(api, namespace);
     // Snapshot controller v8.2.0 will not drop a snapshot finalizer while a
     // Pending restore claim still names the snapshot. Those claims join the

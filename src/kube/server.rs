@@ -5135,7 +5135,7 @@ impl ApiState {
     }
 
     fn delete_namespace(&self, key: &ObjectKey, old: Value, expected: Option<u64>) -> Result<Value, StoreError> {
-        use super::controllers::{csi, dra, local_volume};
+        use super::controllers::{csi, dra, local_volume, util};
         let _cascade = self.namespace_cleanup.try_lock().map_err(|_| StoreError::Conflict)?;
         let current = self.store.resource_version_of(key).ok_or(StoreError::NotFound)?;
         if expected.or_else(|| resource_version(&old)) != Some(current) {
@@ -5151,6 +5151,36 @@ impl ApiState {
             // contents. New requests cannot create in the terminating namespace.
             marked = self.store.update(key.clone(), marked, Some(current))?;
         }
+        // The regular Pod delete path preserves grace periods and finalizers.
+        // Keep the resources those Pods can still use until every Pod is gone.
+        let pod_type = self.builtin("", "pods");
+        let (pods, _) = self.store.list("", "pods", Some(&key.name));
+        for pod in pods {
+            let pod_key = ObjectKey::new("", "pods", &key.name, &name_of(&pod));
+            let observed = resource_version(&pod);
+            match self.delete_object(&pod_type, &pod_key, pod, observed) {
+                Ok(_) | Err(StoreError::Conflict | StoreError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if self.store.has_resource_in_namespace("", "pods", &key.name) {
+            const CONTENT_FAILURE: &str = "NamespaceDeletionContentFailure";
+            let mut conditions = util::conditions_of(&marked);
+            util::set_condition(&mut conditions, CONTENT_FAILURE, "False", "ContentDeleted",
+                "All content successfully deleted, may be waiting on finalization");
+            if let Some(fields) = conditions.iter_mut().find(|condition| condition["type"] == CONTENT_FAILURE)
+                .and_then(Value::as_object_mut)
+            {
+                fields.remove("lastUpdateTime");
+            }
+            let conditions = json!(conditions);
+            if marked.pointer("/status/conditions") != Some(&conditions) {
+                let observed = resource_version(&marked);
+                marked["status"]["conditions"] = conditions;
+                marked = self.store.update(key.clone(), marked, observed)?;
+            }
+            return Ok(marked);
+        }
         let services = self.builtin("", "services");
         let claims = self.builtin("", "persistentvolumeclaims");
         let mut protected = false;
@@ -5158,8 +5188,7 @@ impl ApiState {
         let mut children = Vec::new();
         for (child, object) in self.store.objects_in_namespace(&key.name) {
             if child.group.is_empty() && child.resource == "persistentvolumeclaims" {
-                // Mark the claim before deleting its consumers. Use the
-                // ordinary DELETE path to adopt legacy claims as well.
+                // Use the ordinary DELETE path to adopt legacy claims.
                 match self.delete_object(&claims, &child, object, None) {
                     Ok(claim) => protected |= has_finalizers(&claim),
                     Err(StoreError::NotFound) => {}
@@ -12017,6 +12046,34 @@ mod tests {
         let gone = api.delete_namespace(&key, marked, None).expect("delete the current namespace");
         assert_eq!(gone["status"]["phase"], "Terminating");
         assert!(api.get_object("", "configmaps", "work", "inside").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn namespace_deletion_keeps_other_objects_until_pod_finalization() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.create_object("", "namespaces", None, json!({"metadata": {"name": "work"}}))?;
+        api.create_object("", "configmaps", Some("work"), json!({"metadata": {"name": "config"}}))?;
+        api.create_object("", "pods", Some("work"), json!({
+            "metadata": {"name": "app", "finalizers": ["example.dev/cleanup"]},
+            "spec": {"containers": [{"name": "app", "image": "busybox"}]}
+        }))?;
+
+        let namespace = api.delete_named("", "namespaces", "", "work")?;
+        assert_eq!(namespace["status"]["phase"], "Terminating");
+        assert!(api.get_object("", "configmaps", "work", "config").is_some());
+        let mut pod = api.get_object("", "pods", "work", "app").unwrap();
+        assert!(pod["metadata"]["deletionTimestamp"].is_string());
+        let condition = super::super::controllers::util::condition(&namespace, "NamespaceDeletionContentFailure").unwrap();
+        assert_eq!(condition["status"], "False");
+        assert!(api.resume_namespace_deletion(namespace.clone())?);
+        assert!(api.get_object("", "configmaps", "work", "config").is_some());
+
+        pod["metadata"]["finalizers"] = json!([]);
+        api.update_object("", "pods", pod)?;
+        assert!(api.get_object("", "pods", "work", "app").is_none());
+        assert!(!api.resume_namespace_deletion(namespace)?);
+        assert!(api.get_object("", "configmaps", "work", "config").is_none());
         Ok(())
     }
 

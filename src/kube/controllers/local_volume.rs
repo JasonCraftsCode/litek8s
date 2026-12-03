@@ -1089,18 +1089,23 @@ mod tests {
                 assert!(has_finalizer(&pending, CLAIM_PROTECTION));
                 assert!(!is_managed_claim(&pending));
             }
-            consumer(&api, "Running");
+            let node = api.create_object("", "nodes", None, json!({"metadata": {"name": "worker"}})).unwrap();
+            util::write_status(&api, "", "nodes", &node, json!({"conditions": [{"type": "Ready", "status": "True"}]})).unwrap();
+            let pod = consumer(&api, "Running");
             let namespace = api.delete_named("", "namespaces", "", "default").unwrap();
             assert!(util::is_deleting(&namespace));
-            assert!(has_finalizer(&namespace, NAMESPACE_PROTECTION));
-            reconcile_claim(&api, "default", "data").unwrap();
+            let stopping = api.get_object("", "pods", "default", "consumer").unwrap();
+            assert!(util::is_deleting(&stopping));
+            assert!(!util::is_deleting(&get_claim(&api)));
+
+            super::super::csi::reconcile_namespace(&api, "default").unwrap();
+            assert!(!util::is_deleting(&get_claim(&api)));
+            api.finish_pod_deletion("worker", "default", "consumer", &util::uid(&pod), false, false);
+            assert!(api.get_object("", "pods", "default", "consumer").is_none());
+            super::super::csi::reconcile_namespace(&api, "default").unwrap();
             let held = get_claim(&api);
             assert!(util::is_deleting(&held));
             assert!(has_finalizer(&held, CLAIM_PROTECTION));
-            assert!(api.get_object("", "pods", "default", "consumer").is_some());
-
-            super::super::csi::reconcile_namespace(&api, "default").unwrap();
-            assert!(api.get_object("", "pods", "default", "consumer").is_none());
             reconcile_claim(&api, "default", "data").unwrap();
             assert!(
                 api.get_object("", "persistentvolumeclaims", "default", "data")

@@ -1317,13 +1317,13 @@ mod tests {
         let bound = schedule(&api, "holder");
         api.delete_named("", "namespaces", "", "default").unwrap();
         let namespace = api.get_object("", "namespaces", "", "default").unwrap();
-        assert!(has_finalizer(&namespace, NAMESPACE_PROTECTION));
+        assert!(util::is_deleting(&namespace));
         super::super::csi::reconcile_namespace(&api, "default").unwrap();
         assert!(util::is_deleting(
             &api.get_object("", "pods", "default", "holder").unwrap()
         ));
         reconcile_claim(&api, "default", "live").unwrap();
-        assert!(api.get_object(GROUP, CLAIMS, "default", "live").is_some());
+        assert!(!util::is_deleting(&api.get_object(GROUP, CLAIMS, "default", "live").unwrap()));
         api.finish_pod_deletion(
             "node-b",
             "default",
@@ -1332,6 +1332,7 @@ mod tests {
             false,
             true,
         );
+        super::super::csi::reconcile_namespace(&api, "default").unwrap();
         reconcile_claim(&api, "default", "live").unwrap();
         super::super::csi::reconcile_namespace(&api, "default").unwrap();
         assert!(api.get_object("", "namespaces", "", "default").is_none());
