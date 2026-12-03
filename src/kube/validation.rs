@@ -317,6 +317,21 @@ fn pod_spec(spec: Option<&Value>, path: &str, errs: &mut Vec<String>) {
             }
         }
     }
+    for (i, volume) in list("volumes").iter().enumerate() {
+        let Some(csi) = volume.get("csi").filter(|source| !source.is_null()) else { continue };
+        let field = format!("{path}.volumes[{i}].csi.driver");
+        let driver = csi.get("driver").and_then(Value::as_str).unwrap_or_default();
+        if driver.is_empty() {
+            errs.push(format!("{field}: Required value"));
+            continue;
+        }
+        if driver.len() > 63 {
+            errs.push(format!("{field}: Too long: may not be more than 63 bytes"));
+        }
+        for msg in is_dns1123_subdomain(&driver.to_lowercase()) {
+            errs.push(format!("{field}: Invalid value: {}: {msg}", quote(driver)));
+        }
+    }
     match spec.and_then(|s| s.get("restartPolicy")).and_then(Value::as_str) {
         // Unset or empty is defaulted, or left to the Job's own check.
         None | Some("" | "Always" | "OnFailure" | "Never") => {}
@@ -544,6 +559,22 @@ pub fn default_requests_to_limits(resources: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pod_and_template_validate_inline_csi_driver() {
+        let spec = |driver: Value| json!({
+            "containers": [{"name": "app", "image": "busybox"}],
+            "volumes": [{"name": "data", "csi": {"driver": driver}}]
+        });
+        for driver in [json!(null), json!(""), json!("invalid/driver"), json!("a".repeat(64))] {
+            let pod = json!({"metadata": {"name": "sample"}, "spec": spec(driver.clone())});
+            assert!(validate("", "Pod", &pod, None).iter().any(|err| err.starts_with("spec.volumes[0].csi.driver:")));
+            let template = json!({"metadata": {"name": "sample"}, "template": {"spec": spec(driver)}});
+            assert!(validate("", "PodTemplate", &template, None).iter().any(|err| err.starts_with("template.spec.volumes[0].csi.driver:")));
+        }
+        let pod = json!({"metadata": {"name": "sample"}, "spec": spec(json!("Inline.Example"))});
+        assert!(validate("", "Pod", &pod, None).is_empty());
+    }
 
     #[test]
     fn mount_propagation() {
