@@ -232,7 +232,7 @@ impl<'a> DeviceId<'a> {
     }
 }
 
-fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> BTreeMap<DeviceId<'a>, &'a Value> {
+fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> Vec<(DeviceId<'a>, &'a Value)> {
     let mut by_pool: BTreeMap<_, (i64, Vec<&Value>)> = BTreeMap::new();
     for slice in slices {
         let pool = (s(slice, "/spec/driver"), s(slice, "/spec/pool/name"));
@@ -252,7 +252,7 @@ fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> BTreeMap<DeviceId<
     }
 
     let node_name = util::name(node);
-    let mut devices = BTreeMap::new();
+    let mut devices = Vec::new();
     for ((driver, pool), (generation, slices)) in by_pool {
         let complete = generation >= 0
             && !driver.is_empty()
@@ -296,14 +296,14 @@ fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> BTreeMap<DeviceId<
             {
                 continue;
             }
-            devices.insert(
+            devices.push((
                 DeviceId {
                     driver,
                     pool,
                     device: s(device, "/name"),
                 },
                 device,
-            );
+            ));
         }
     }
     devices
@@ -372,7 +372,7 @@ fn attribute_value(key: &str, value: &Value) -> Result<Option<Val>, String> {
     Ok(None)
 }
 
-fn device_env(id: DeviceId<'_>, device: &Value) -> Result<cel::Env, String> {
+fn device_env(id: DeviceId<'_>, device: &Value) -> Result<cel::Env<'static>, String> {
     let attributes = qualified(device.pointer("/basic/attributes"), id.driver, attribute_value)?;
     let capacity = qualified(device.pointer("/basic/capacity"), id.driver, |_key, value| {
         Ok(value
@@ -751,7 +751,7 @@ impl Claims {
         if self.pending.is_empty() {
             return Ok(plan);
         }
-        let inventory: Vec<_> = eligible_devices(&self.slices, node).into_iter().collect();
+        let inventory = eligible_devices(&self.slices, node);
         let mut used: BTreeSet<_> = self
             .all_claims
             .iter()
@@ -1632,15 +1632,15 @@ mod tests {
         let api = api(None);
         setup(&api);
         create(&api, GROUP, "resourceslices", None, slice_with("gpus", vec![
-            device("a-good", json!({"capacity": {"memory": {"value": "80Gi"}}})),
-            device("z-later", json!({"attributes": {"driverVersion": {"version": "v1.2.0"}}})),
+            device("z-good", json!({"capacity": {"memory": {"value": "80Gi"}}})),
+            device("a-later", json!({"attributes": {"driverVersion": {"version": "v1.2.0"}}})),
         ]));
         claim(&api, "gpu", claim_spec());
         pod_for(&api, "consumer", &["gpu"]);
         let bound = schedule(&api, "consumer");
         assert_eq!(bound["spec"]["nodeName"], "node-b");
         let claim = api.get_object(GROUP, CLAIMS, "default", "gpu").unwrap();
-        assert_eq!(claim["status"]["allocation"]["devices"]["results"][0]["device"], "a-good");
+        assert_eq!(claim["status"]["allocation"]["devices"]["results"][0]["device"], "z-good");
     }
 
     #[test]
@@ -1659,6 +1659,7 @@ mod tests {
             ("deviceclasses", None, json!({"selectors": {}}), "spec.selectors"),
             ("resourceslices", None, json!({"devices": [{"basic": {"capacity": []}}]}), "spec.devices[0].basic.capacity"),
             (CLAIMS, Some("default"), json!({"devices": {"requests": [false]}}), "spec.devices.requests[0]"),
+            (CLAIMS, Some("default"), json!({"devices": {"config": [{"requests": [{"name": "gpu"}]}]}}), "spec.devices.config[0].requests[0]"),
             ("resourceclaimtemplates", Some("default"), json!({"spec": {"devices": {"requests": {}}}}), "spec.spec.devices.requests"),
         ] {
             let error = api.create_object(GROUP, plural, namespace, json!({"metadata": {"name": "wrong-shape"}, "spec": spec})).unwrap_err();

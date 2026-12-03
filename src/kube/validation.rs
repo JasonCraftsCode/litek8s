@@ -70,7 +70,7 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
             for (i, hook) in obj.get("webhooks").and_then(Value::as_array).into_iter().flatten().enumerate() {
                 for (j, cond) in hook.get("matchConditions").and_then(Value::as_array).into_iter().flatten().enumerate() {
                     let expr = cond.get("expression").and_then(Value::as_str).unwrap_or_default();
-                    if let Err(e) = admission_expression(expr, stored.iter().any(|old| *old == expr), super::cel::AdmissionResult::Bool, false, None) {
+                    if let Err(e) = admission_expression(expr, stored.contains(&expr), super::cel::AdmissionResult::Bool, false, None) {
                         errs.push(format!("webhooks[{i}].matchConditions[{j}].expression: Invalid value: \"{expr}\": compilation failed: {e}"));
                     }
                 }
@@ -818,6 +818,21 @@ mod tests {
             ("validations[0].messageExpression", "authorizer"),
         ] {
             assert!(errors.iter().any(|e| e.contains(path) && e.contains(problem)), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn admission_rejects_dynamic_results_at_typed_sites() {
+        let policy = json!({
+            "metadata": {"name": "p"},
+            "spec": {
+                "matchConditions": [{"name": "condition", "expression": "object.metadata.labels.enabled"}],
+                "validations": [{"expression": "object.metadata.labels.valid", "messageExpression": "object.metadata.name"}]
+            }
+        });
+        let errors = validate("admissionregistration.k8s.io", "ValidatingAdmissionPolicy", &policy, None);
+        for (path, ty) in [("matchConditions[0].expression", "bool"), ("validations[0].expression", "bool"), ("validations[0].messageExpression", "string")] {
+            assert!(errors.iter().any(|e| e.contains(path) && e.contains(&format!("must evaluate to {ty} but got dyn"))), "{errors:?}");
         }
     }
 

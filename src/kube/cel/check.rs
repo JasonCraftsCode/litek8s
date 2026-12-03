@@ -39,6 +39,7 @@ pub enum Ty {
     Ip,
     Cidr,
     Format,
+    Authz(super::authz::Kind),
 }
 
 impl Ty {
@@ -65,6 +66,7 @@ impl Ty {
             Ty::Ip => "net.IP".into(),
             Ty::Cidr => "net.CIDR".into(),
             Ty::Format => "kubernetes.NamedFormat".into(),
+            Ty::Authz(kind) => kind.name(),
         }
     }
 
@@ -87,6 +89,7 @@ pub fn assignable(a: &Ty, b: &Ty) -> bool {
         (Ty::Map(k1, v1), Ty::Map(k2, v2)) => assignable(k1, k2) && assignable(v1, v2),
         (Ty::Opt(x), Ty::Opt(y)) => assignable(x, y),
         (Ty::Type(_), Ty::Type(_)) => true,
+        (Ty::Authz(x), Ty::Authz(y)) => x == y,
         (Ty::Obj(x), Ty::Obj(y)) => Rc::ptr_eq(x, y) || x.name == y.name,
         (Ty::Null, Ty::Obj(_) | Ty::Opt(_) | Ty::Null) | (Ty::Obj(_) | Ty::Opt(_), Ty::Null) => true,
         (x, y) => x.same_kind(y) && !matches!(x, Ty::List(_) | Ty::Map(..) | Ty::Opt(_) | Ty::Obj(_) | Ty::Type(_)),
@@ -378,6 +381,8 @@ const FUNCTIONS: &[&str] = &[
     "optional.ofNonZeroValue", "hasValue", "value", "orValue", "or", "duration", "timestamp", "getHours", "getMinutes", "getSeconds",
     "getMilliseconds", "getFullYear", "getMonth", "getDayOfYear", "getDayOfMonth", "getDate", "getDayOfWeek", "string", "bytes", "int",
     "uint", "double", "bool", "dyn", "type",
+    "path", "group", "serviceAccount", "resource", "subresource", "namespace", "name", "fieldSelector", "labelSelector",
+    "check", "allowed", "reason", "errored", "error",
 ];
 
 fn is_num(t: &Ty) -> bool {
@@ -463,6 +468,11 @@ impl Checker<'_> {
                     b => (b, false),
                 };
                 let ft = match &base {
+                    Ty::Authz(super::authz::Kind::Authorizer)
+                        if field == "requestResource" && matches!(&operand.kind, Kind::Ident(name) if name == "authorizer") =>
+                    {
+                        Ty::Authz(super::authz::Kind::ResourceCheck)
+                    }
                     Ty::Obj(d) => match d.field(field) {
                         Some(fd) => {
                             if !optional && !opt_base {
@@ -828,6 +838,9 @@ fn binary_type(op: &str, a: &Ty, b: &Ty) -> Option<Ty> {
 /// fits.
 pub fn call_type(recv: Option<&Ty>, func: &str, args: &[Ty]) -> Option<Ty> {
     use Ty::*;
+    if let Some(Authz(kind)) = recv {
+        return super::authz::result(*kind, func, args);
+    }
     let s = |t: &Ty| fits(t, &Str);
     let int = |t: &Ty| fits(t, &Int) && !matches!(t, Uint | Double);
     let is = |t: &Ty, want: &Ty| t.is_dyn() || t.same_kind(want);

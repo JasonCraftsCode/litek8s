@@ -17,6 +17,7 @@
 //! - [`cost`]: cel-go's static cost estimate with the Kubernetes size
 //!   estimator, which decides whether a CRD rule is admitted.
 
+pub(super) mod authz;
 pub mod check;
 pub mod cost;
 pub mod eval;
@@ -54,6 +55,7 @@ pub enum Val {
     DefaultMap(BTreeMap<String, Val>, Box<Val>),
     /// Lazily evaluated admission policy fields supplied by the environment.
     Variables,
+    Authz(Box<authz::Value>),
     /// Nanoseconds.
     Duration(i64),
     Timestamp(chrono::DateTime<chrono::Utc>),
@@ -104,6 +106,7 @@ impl Val {
             Val::List(_) => "list".into(),
             Val::Map(_) | Val::DefaultMap(..) => "map".into(),
             Val::Variables => "variables".into(),
+            Val::Authz(value) => value.kind().name(),
             Val::Duration(_) => "google.protobuf.Duration".into(),
             Val::Timestamp(_) => "google.protobuf.Timestamp".into(),
             Val::Optional(_) => "optional_type".into(),
@@ -149,6 +152,7 @@ impl fmt::Display for Val {
                 write!(f, "}}")
             }
             Val::Variables => write!(f, "variables"),
+            Val::Authz(value) => write!(f, "{}", value.kind().name()),
             Val::Duration(d) => write!(f, "{}", eval::duration_string(*d)),
             Val::Timestamp(t) => write!(f, "{}", eval::timestamp_string(t)),
             Val::Optional(None) => write!(f, "optional.none()"),
@@ -251,7 +255,7 @@ pub fn compile_admission(src: &str, semver: check::SemverLib, result: AdmissionR
         vars.insert(name.into(), Var { ty: Ty::Dyn, decl: None });
     }
     if !matches!(result, AdmissionResult::String) {
-        vars.insert("authorizer".into(), Var { ty: Ty::Dyn, decl: None });
+        vars.insert("authorizer".into(), Var { ty: Ty::Authz(authz::Kind::Authorizer), decl: None });
     }
     if env.params {
         vars.insert("params".into(), Var { ty: Ty::Dyn, decl: None });
@@ -264,8 +268,8 @@ pub fn compile_admission(src: &str, semver: check::SemverLib, result: AdmissionR
     let checked = check::check_with(&program, &vars, semver)?;
     let ok = match result {
         AdmissionResult::Any => true,
-        AdmissionResult::Bool => matches!(checked.result, check::Ty::Bool | check::Ty::Dyn),
-        AdmissionResult::String => matches!(checked.result, check::Ty::Str | check::Ty::Dyn),
+        AdmissionResult::Bool => matches!(checked.result, Ty::Bool),
+        AdmissionResult::String => matches!(checked.result, Ty::Str),
     };
     if !ok {
         let want = match result {

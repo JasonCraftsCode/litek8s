@@ -277,14 +277,31 @@ fn walk_collections(v: &Value, old: Option<&Value>, desc: &MessageDescriptor, pa
                 out.push(format!("{at}: Invalid value: must be an array"));
                 continue;
             };
-            if let Some(message) = message {
-                for (i, item) in items.iter().enumerate() {
-                    walk_collections(item, old_child.and_then(|o| o.get(i)), &message, &format!("{at}[{i}]"), out);
+            for (i, item) in items.iter().enumerate() {
+                let previous = old_child.and_then(|o| o.get(i));
+                if let Some(message) = &message {
+                    walk_collections(item, previous, message, &format!("{at}[{i}]"), out);
+                } else if previous != Some(item) && !scalar_matches(item, field.kind()) {
+                    out.push(format!("{at}[{i}]: Invalid value: must match the field's scalar type"));
                 }
             }
         } else if let Some(message) = message {
             walk_collections(child, old_child, &message, &at, out);
         }
+    }
+}
+
+fn scalar_matches(v: &Value, kind: prost_reflect::Kind) -> bool {
+    use prost_reflect::Kind::*;
+    match kind {
+        String | Bytes | Enum(_) => v.is_string(),
+        Bool => v.is_boolean(),
+        Double | Float => v.is_number(),
+        Int32 | Sint32 | Sfixed32 => v.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
+        Uint32 | Fixed32 => v.as_u64().is_some_and(|n| u32::try_from(n).is_ok()),
+        Int64 | Sint64 | Sfixed64 => v.as_i64().is_some(),
+        Uint64 | Fixed64 => v.as_u64().is_some(),
+        Message(_) => false,
     }
 }
 

@@ -777,6 +777,20 @@ pub fn decode(obj: &Value) -> Vec<Entry> {
         .collect()
 }
 
+/// Whether admission left managedFields in a decodable wire format.
+pub(super) fn valid_fields(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(entries)) => entries.iter().all(|entry| {
+            matches!(entry.get("operation").and_then(Value::as_str), Some("Apply" | "Update"))
+                && entry.get("apiVersion").and_then(Value::as_str).is_some_and(|version| !version.is_empty())
+                && entry.get("fieldsType").and_then(Value::as_str) == Some("FieldsV1")
+                && entry.get("fieldsV1").is_none_or(|fields| fields.is_null() || Set::from_fields_v1(fields).is_some())
+        }),
+        Some(_) => false,
+    }
+}
+
 /// At most this many Update entries; older ones merge into
 /// `ancient-changes`.
 const MAX_UPDATE_MANAGERS: usize = 10;
@@ -936,42 +950,6 @@ impl Conflicts {
 pub enum ApplyError {
     Conflicts(Conflicts),
     Invalid(String),
-}
-
-/// Reconcile the tentative apply ownership with the object after admission.
-pub fn finish_apply(
-    old: Option<&Value>,
-    new: &Value,
-    mut entries: Vec<Entry>,
-    manager: &str,
-    subresource: &str,
-    ty: Ty,
-) -> Vec<Entry> {
-    let Ok(fields) = to_set(new, ty) else { return entries };
-    for entry in &mut entries {
-        entry.set = entry.set.intersection(&fields);
-    }
-    if let Some(old) = old {
-        // Admission can restore the value of a field that the tentative
-        // apply changed. Its previous managers still own that value.
-        let cmp = compare(old, new, ty);
-        let unchanged = fields.difference(&cmp.added).difference(&cmp.modified);
-        for mut prior in decode(old) {
-            if prior.manager == manager && prior.operation == "Apply" && prior.subresource == subresource {
-                continue;
-            }
-            prior.set = prior.set.intersection(&unchanged);
-            if prior.set.is_empty() {
-                continue;
-            }
-            match entries.iter_mut().find(|entry| entry.same_identity(&prior)) {
-                Some(entry) => entry.set = entry.set.union(&prior.set),
-                None => entries.push(prior),
-            }
-        }
-    }
-    entries.retain(|entry| !entry.set.is_empty());
-    entries
 }
 
 /// Server-side apply of `config` onto `live` (`None` creates): the merged

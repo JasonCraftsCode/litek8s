@@ -53,9 +53,22 @@ fn expression_budget_is_shared_and_cost_cancellation_is_terminal() {
     assert_eq!(env.eval_budgeted(&rule, &mut remaining), Ok(Val::Bool(true)));
     assert_eq!(env.eval_budgeted(&rule, &mut remaining), Ok(Val::Bool(true)));
     let rule = compile("object + 1 == 4 || true").unwrap();
-    assert_eq!(env.eval_budgeted(&rule, &mut remaining).unwrap_err(), eval::COST_EXCEEDED);
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining).unwrap_err(), eval::BUDGET_EXCEEDED);
     assert_eq!(remaining, 0);
-    assert_eq!(env.eval_budgeted(&compile("true").unwrap(), &mut remaining).unwrap_err(), eval::COST_EXCEEDED);
+    assert_eq!(env.eval_budgeted(&compile("true").unwrap(), &mut remaining), Ok(Val::Bool(true)));
+}
+
+#[test]
+fn replace_runtime_cost_uses_the_input_rune_count() {
+    let mut env = Env::default();
+    env.vars.insert("input".into(), Val::Str("é".repeat(26)));
+    let rule = compile("input.replace('é', 'longer replacement')").unwrap();
+    // v1.33.13 charges one identifier lookup and ceil(26 * 0.2).
+    let mut remaining = 7;
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining), Ok(Val::Str("longer replacement".repeat(26))));
+    assert_eq!(remaining, 0);
+    let mut remaining = 6;
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining).unwrap_err(), eval::BUDGET_EXCEEDED);
 }
 
 #[test]
@@ -68,7 +81,7 @@ fn composed_variables_have_their_own_call_limit_and_share_the_total() {
 
     env.reset_variables();
     let mut remaining = 4;
-    assert_eq!(env.eval_budgeted(&rule, &mut remaining).unwrap_err(), eval::COST_EXCEEDED);
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining).unwrap_err(), eval::BUDGET_EXCEEDED);
     assert_eq!(remaining, 0);
 }
 

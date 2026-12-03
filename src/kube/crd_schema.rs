@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde_json::Value;
 
 use super::cel::{self, Val, check, cost};
-use super::cel::eval::{COST_EXCEEDED, MAX_MESSAGE_BYTES, PER_CALL_LIMIT, RUNTIME_BUDGET};
+use super::cel::eval::{BUDGET_EXCEEDED, COST_EXCEEDED, MAX_MESSAGE_BYTES, RUNTIME_BUDGET};
 
 const PER_RULE_COST_LIMIT: u64 = 10_000_000;
 const PER_CRD_COST_LIMIT: u64 = 100_000_000;
@@ -929,10 +929,18 @@ fn run_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_roo
     }
     let Some(decl) = check::Decl::from_schema(s, resource_root, "selfType") else { return };
     let ty = if flag(s, "x-kubernetes-int-or-string") { "" } else { str_of(s, "type") };
+    if budget.remaining == 0 {
+        budget.stopped = true;
+        out.push(format!("{}: Invalid value: {}: validation failed due to running out of cost budget, no further validation rules will be run", err_path(path), go_quote(ty)));
+        return;
+    }
     let self_val = typed(v, s, resource_root);
-    let old_val = old.map(|o| typed(o, s, resource_root));
+    let old_val = old.filter(|v| !v.is_null()).map(|o| typed(o, s, resource_root));
     for r in rules {
         let src = str_of(r, "rule");
+        if src.trim().is_empty() {
+            continue;
+        }
         let program = match parse_cached(src) {
             Ok(program) => program,
             Err(error) => {
@@ -940,21 +948,18 @@ fn run_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_roo
                 continue;
             }
         };
+        let at = err_path(path);
         let transition = uses_old_self(&program.root);
         let optional_old = flag(r, "optionalOldSelf");
-        if transition && old_val.is_none() && !optional_old {
-            continue;
-        }
-        if !transition && old == Some(v) {
-            // Ratcheting: an unchanged value is not re-validated.
-            continue;
-        }
-        let at = err_path(path);
         let vars = rule_vars(&decl, optional_old);
         if let Err(error) = check_stored_rule(&program, &vars, check::Ty::Bool) {
             out.push(format!("{at}: Invalid value: {}: rule compilation failed: {error}", go_quote(ty)));
             continue;
         }
+        if transition && old_val.is_none() && !optional_old {
+            continue;
+        }
+        let ratchet = !transition && old == Some(v);
         let mut env = cel::Env::default();
         env.vars.insert("self".into(), self_val.clone());
         let old_binding = match (&old_val, optional_old) {
@@ -966,11 +971,12 @@ fn run_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_roo
         env.vars.insert("oldSelf".into(), old_binding);
         let message = str_of(r, "message").trim();
         let rule_str = if message.is_empty() { src.trim() } else { message };
-        let limit = budget.remaining;
         let result = env.eval_budgeted(&program, &mut budget.remaining);
-        if result.as_ref().err().map(String::as_str) == Some(COST_EXCEEDED) {
+        if let Err(error) = &result
+            && matches!(error.as_str(), COST_EXCEEDED | BUDGET_EXCEEDED)
+        {
             budget.stopped = true;
-            if limit <= PER_CALL_LIMIT {
+            if error == BUDGET_EXCEEDED {
                 out.push(format!("{at}: Invalid value: {}: validation failed due to running out of cost budget, no further validation rules will be run", go_quote(ty)));
             } else {
                 out.push(format!(
@@ -988,7 +994,6 @@ fn run_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_roo
                 let fp = str_of(r, "fieldPath");
                 let target = if fp.is_empty() { at.clone() } else { err_path(&with_field_path(path, fp)) };
                 if let Some(me) = r.get("messageExpression").and_then(Value::as_str).filter(|m| !m.trim().is_empty()) {
-                    let limit = budget.remaining;
                     let result = parse_cached(me).and_then(|p| {
                         check_stored_rule(&p, &vars, check::Ty::Str)?;
                         env.eval_budgeted(&p, &mut budget.remaining)
@@ -997,9 +1002,9 @@ fn run_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_roo
                         Ok(Val::Str(m)) if !m.trim().is_empty() && !m.trim().contains(['\r', '\n']) && m.len() <= MAX_MESSAGE_BYTES => {
                             msg = m.trim().to_string();
                         }
-                        Err(e) if e == COST_EXCEEDED => {
+                        Err(e) if e == COST_EXCEEDED || e == BUDGET_EXCEEDED => {
                             budget.stopped = true;
-                            let detail = if limit <= PER_CALL_LIMIT {
+                            let detail = if e == BUDGET_EXCEEDED {
                                 "messageExpression evaluation failed due to running out of cost budget, no further validation rules will be run".to_string()
                             } else {
                                 format!("no further validation rules will be run due to call cost exceeds limit for messageExpression: {}", go_quote(me))
@@ -1010,12 +1015,14 @@ fn run_rules(v: &Value, old: Option<&Value>, s: &Value, path: &str, resource_roo
                         _ => {}
                     }
                 }
-                out.push(match str_of(r, "reason") {
-                    "FieldValueForbidden" => format!("{target}: Forbidden: {msg}"),
-                    "FieldValueRequired" => format!("{target}: Required value: {msg}"),
-                    "FieldValueDuplicate" => format!("{target}: Duplicate value: {}", go_quote(ty)),
-                    _ => format!("{target}: Invalid value: {}: {msg}", go_quote(ty)),
-                });
+                if !ratchet {
+                    out.push(match str_of(r, "reason") {
+                        "FieldValueForbidden" => format!("{target}: Forbidden: {msg}"),
+                        "FieldValueRequired" => format!("{target}: Required value: {msg}"),
+                        "FieldValueDuplicate" => format!("{target}: Duplicate value: {}", go_quote(ty)),
+                        _ => format!("{target}: Invalid value: {}: {msg}", go_quote(ty)),
+                    });
+                }
             }
             Ok(other) => out.push(format!("{at}: Invalid value: {}: rule did not evaluate to a bool (got {}) evaluating rule: {rule_str}", go_quote(ty), other.type_name())),
             Err(e) if e.starts_with("no such overload") => out.push(format!(
@@ -1316,6 +1323,35 @@ mod runtime_cost_tests {
         let schema = json!({"type": "string", "x-kubernetes-validations": [{"rule": "true || unavailable"}]});
         run_rules(&value, None, &schema, "spec.value", false, &mut budget, &mut errors);
         assert!(errors.iter().any(|error| error.contains("rule compilation failed") && error.contains("unavailable")), "{errors:?}");
+    }
+
+    #[test]
+    fn stored_rules_check_before_skipping_and_charge_unchanged_values() {
+        let value = json!("a");
+        let schema = json!({"type": "string", "x-kubernetes-validations": [
+            {"rule": "self == unknown"},
+            {"rule": "oldSelf == unknown"}
+        ]});
+        for old in [None, Some(&value)] {
+            let mut budget = Budget { remaining: 10, stopped: false };
+            let mut errors = Vec::new();
+            run_rules(&value, old, &schema, "spec.value", false, &mut budget, &mut errors);
+            assert_eq!(errors.len(), 2, "{errors:?}");
+            assert!(errors.iter().all(|error| error.contains("rule compilation failed")));
+        }
+
+        let schema = json!({"type": "string", "x-kubernetes-validations": [
+            {"rule": "self == 'b'"},
+            {"rule": "self == 'b'"}
+        ]});
+        for (remaining, exhausted) in [(4, false), (3, true)] {
+            let mut budget = Budget { remaining, stopped: false };
+            let mut errors = Vec::new();
+            run_rules(&value, Some(&value), &schema, "spec.value", false, &mut budget, &mut errors);
+            assert_eq!(budget.stopped, exhausted, "{errors:?}");
+            assert_eq!(errors.len(), usize::from(exhausted), "{errors:?}");
+            assert_eq!(budget.remaining, 0);
+        }
     }
 
     #[test]
