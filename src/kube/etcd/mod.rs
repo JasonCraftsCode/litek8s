@@ -680,6 +680,14 @@ impl Backend {
         let mut claims = Vec::new();
         if self.multi.is_some()
             && mutation.kind != MutationKind::Delete
+            && mutation.key.group.is_empty()
+            && mutation.key.resource == "services"
+            && let Some(error) = super::store::own_service_port_conflict(&object)
+        {
+            return Err(error);
+        }
+        if self.multi.is_some()
+            && mutation.kind != MutationKind::Delete
             && allocation_resource(&mutation.key)
         {
             claims = current_allocations(&object, &mutation.key);
@@ -718,19 +726,24 @@ impl Backend {
             Ok(result) => {
                 let revision = self.revision(result.header).map_err(unavailable)?;
                 if !result.succeeded {
+                    let through = self.kubernetes_rv(revision).map_err(unavailable)?;
+                    self.wait_view(through, None).await.map_err(unavailable)?;
                     let writer = self.barrier(None).await.map_err(unavailable)?;
                     if self.multi.is_some() && writer.map(|writer| writer.term) != term {
                         return Err(StoreError::Fenced);
                     }
-                    return Err(
-                        if mutation.kind == MutationKind::Create
-                            && (claims.is_empty() || store.get(&mutation.key).is_some())
-                        {
-                            StoreError::AlreadyExists
-                        } else {
-                            StoreError::Conflict
-                        },
-                    );
+                    if let Err(error @ StoreError::ServicePortInUse(_, _)) =
+                        check_allocations(&store, &mutation.key, &object, &claims)
+                    {
+                        return Err(error);
+                    }
+                    let exists = mutation.kind == MutationKind::Create
+                        && (claims.is_empty() || store.get(&mutation.key).is_some());
+                    return Err(if exists {
+                        StoreError::AlreadyExists
+                    } else {
+                        StoreError::Conflict
+                    });
                 }
                 self.kubernetes_rv(revision).map_err(unavailable)?
             }
@@ -1083,34 +1096,55 @@ fn current_allocations(object: &Value, key: &ObjectKey) -> Vec<String> {
         .and_then(Value::as_str)
         .filter(|ip| !ip.is_empty() && *ip != "None")
         .map(str::to_owned);
-    let ports = super::server::service_allocated_ports(object).into_iter().map(|(port, _)| port.to_string());
+    let ports = super::store::service_port_uses(object)
+        .into_iter()
+        .map(|use_| super::store::service_port_claim(&use_.protocol, use_.port));
     ips.into_iter().chain(ports).collect()
 }
 
-fn check_allocations(store: &Store, key: &ObjectKey, object: &Value, requested: &[String]) -> Result<(), StoreError> {
+fn check_allocations(
+    store: &Store,
+    key: &ObjectKey,
+    object: &Value,
+    requested: &[String],
+) -> Result<(), StoreError> {
+    if key.group.is_empty()
+        && key.resource == "services"
+        && let Some(error) = super::store::own_service_port_conflict(object)
+    {
+        return Err(error);
+    }
     for existing in store.list("", &key.resource, None).0 {
         let name = existing.pointer("/metadata/name").and_then(Value::as_str);
-        let ns = existing.pointer("/metadata/namespace").and_then(Value::as_str).unwrap_or_default();
+        let ns = existing
+            .pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if name == Some(&key.name) && ns == key.namespace {
             continue;
         }
         let held = current_allocations(&existing, key);
-        if let Some(claim) = requested.iter().find(|claim| held.iter().any(|have| have == *claim)) {
-            if key.group.is_empty() && key.resource == "services" {
-                if let Some(error) = service_port_conflict(object, claim) {
-                    return Err(error);
-                }
-            }
-            return Err(StoreError::Conflict);
-        }
+        let Some(claim) = requested
+            .iter()
+            .find(|claim| held.iter().any(|have| have == *claim))
+        else {
+            continue;
+        };
+        return Err(service_port_conflict(key, object, claim).unwrap_or(StoreError::Conflict));
     }
     Ok(())
 }
 
-fn service_port_conflict(object: &Value, claim: &str) -> Option<StoreError> {
-    let port = claim.parse::<i64>().ok()?;
-    let (_, index) = super::server::service_allocated_ports(object).into_iter().find(|(number, _)| *number == port)?;
-    Some(StoreError::ServicePortInUse(port, index))
+fn service_port_conflict(key: &ObjectKey, object: &Value, claim: &str) -> Option<StoreError> {
+    if !key.group.is_empty() || key.resource != "services" {
+        return None;
+    }
+    let (protocol, port) = claim.split_once(':')?;
+    let port = port.parse().ok()?;
+    let use_ = super::store::service_port_uses(object)
+        .into_iter()
+        .find(|use_| use_.protocol.eq_ignore_ascii_case(protocol) && use_.port == port)?;
+    Some(StoreError::ServicePortInUse(port, use_.index))
 }
 
 fn indeterminate() -> StoreError {
@@ -1135,13 +1169,28 @@ mod tests {
             .unwrap();
         let key = ObjectKey::new("", "services", "default", "other");
         let incoming = json!({"spec": {"clusterIP": "10.43.0.9", "ports": [{"port": 80, "nodePort": 30050}], "healthCheckNodePort": 30081}});
-        let error = check_allocations(&store, &key, &incoming, &current_allocations(&incoming, &key)).unwrap_err();
+        let error = check_allocations(
+            &store,
+            &key,
+            &incoming,
+            &current_allocations(&incoming, &key),
+        )
+        .unwrap_err();
         assert_eq!(error, StoreError::ServicePortInUse(30050, Some(0)));
         let health = json!({"spec": {"clusterIP": "10.43.0.10", "ports": [{"port": 81, "nodePort": 30082}], "healthCheckNodePort": 30080}});
-        let error = check_allocations(&store, &key, &health, &current_allocations(&health, &key)).unwrap_err();
+        let error = check_allocations(&store, &key, &health, &current_allocations(&health, &key))
+            .unwrap_err();
         assert_eq!(error, StoreError::ServicePortInUse(30080, None));
-        let address = json!({"spec": {"clusterIP": "10.43.0.2", "ports": [{"port": 82, "nodePort": 30083}]}});
-        let error = check_allocations(&store, &key, &address, &current_allocations(&address, &key)).unwrap_err();
+        let address =
+            json!({"spec": {"clusterIP": "10.43.0.2", "ports": [{"port": 82, "nodePort": 30083}]}});
+        let error = check_allocations(&store, &key, &address, &current_allocations(&address, &key))
+            .unwrap_err();
         assert_eq!(error, StoreError::Conflict);
+        let udp = json!({"spec": {"clusterIP": "10.43.0.11", "ports": [{"port": 83, "protocol": "UDP", "nodePort": 30080}]}});
+        assert!(check_allocations(&store, &key, &udp, &current_allocations(&udp, &key)).is_ok());
+        let matched = json!({"spec": {"clusterIP": "10.43.0.12", "ports": [{"port": 84, "nodePort": 30090}], "healthCheckNodePort": 30090}});
+        let error = check_allocations(&store, &key, &matched, &current_allocations(&matched, &key))
+            .unwrap_err();
+        assert_eq!(error, StoreError::ServicePortInUse(30090, None));
     }
 }

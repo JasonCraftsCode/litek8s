@@ -555,7 +555,7 @@ impl Store {
     fn mutate(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>) -> Result<Value, StoreError> {
         match self.replicator.get() {
             Some(replicator) => replicator.replicate(Mutation::new(kind, key, object, expected_rv)?),
-            None => self.apply_local(kind, key, object, expected_rv),
+            None => self.apply_local(kind, key, object, expected_rv, true),
         }
     }
 
@@ -567,15 +567,20 @@ impl Store {
             Some(raw) => Some(serde_json::from_str(raw.get()).unwrap_or(Value::Null)),
             None => None,
         };
-        self.apply_local(mutation.kind, mutation.key.clone(), object, mutation.expected_rv)
+        // Replay keeps the ports a committed record already stored. Live
+        // writes check under the lock so two WAL commits cannot share one.
+        self.apply_local(mutation.kind, mutation.key.clone(), object, mutation.expected_rv, false)
     }
 
-    fn apply_local(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>) -> Result<Value, StoreError> {
+    fn apply_local(&self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>, check_ports: bool) -> Result<Value, StoreError> {
         let mut inner = self.inner.lock().unwrap();
         let result = match kind {
             MutationKind::Create => {
                 if inner.objects.contains_key(&key) {
                     return Err(StoreError::AlreadyExists);
+                }
+                if check_ports {
+                    check_service_ports(&inner, &key, object.as_ref())?;
                 }
                 self.commit(&mut inner, key, Some(object.unwrap_or(Value::Null)), EventType::Added)
             }
@@ -587,6 +592,9 @@ impl Store {
                     return Err(StoreError::Conflict);
                 }
                 if kind == MutationKind::Update {
+                    if check_ports {
+                        check_service_ports(&inner, &key, object.as_ref())?;
+                    }
                     self.commit(&mut inner, key, Some(object.unwrap_or(Value::Null)), EventType::Modified)
                 } else {
                     self.commit(&mut inner, key, None, EventType::Deleted)
@@ -906,6 +914,86 @@ impl Wal {
     }
 }
 
+/// One NodePort or health-check port a Service reserves.
+/// Health checks are TCP, so `index` is `None` for `spec.healthCheckNodePort`.
+/// The same `(port, index)` pair is Piece 11's allocation error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServicePortUse {
+    pub protocol: String,
+    pub port: i64,
+    pub index: Option<usize>,
+}
+
+pub(crate) fn service_port_protocol_name(raw: &str) -> String {
+    let upper = raw.trim().to_ascii_uppercase();
+    if upper.is_empty() { "TCP".into() } else { upper }
+}
+
+pub(crate) fn service_port_protocol(port: &Value) -> String {
+    service_port_protocol_name(port.get("protocol").and_then(Value::as_str).unwrap_or("TCP"))
+}
+
+pub(crate) fn service_port_claim(protocol: &str, port: i64) -> String {
+    format!("{}:{port}", protocol.to_ascii_lowercase())
+}
+
+pub(crate) fn service_port_uses(service: &Value) -> Vec<ServicePortUse> {
+    let node_ports = service.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten().enumerate().filter_map(|(index, port)| {
+        let number = port.get("nodePort").and_then(Value::as_i64).filter(|number| *number != 0)?;
+        Some(ServicePortUse { protocol: service_port_protocol(port), port: number, index: Some(index) })
+    });
+    let health = service.pointer("/spec/healthCheckNodePort").and_then(Value::as_i64).filter(|port| *port != 0).map(|port| ServicePortUse {
+        protocol: "TCP".into(),
+        port,
+        index: None,
+    });
+    node_ports.chain(health).collect()
+}
+
+/// A Service that lists the same protocol and port twice, including a TCP
+/// NodePort that matches its health-check port.
+pub(crate) fn own_service_port_conflict(object: &Value) -> Option<StoreError> {
+    let uses = service_port_uses(object);
+    let mut seen: Vec<ServicePortUse> = Vec::new();
+    for use_ in &uses {
+        if let Some(previous) = seen.iter().find(|previous| previous.protocol == use_.protocol && previous.port == use_.port) {
+            let index = if previous.index.is_none() || use_.index.is_none() { None } else { use_.index };
+            return Some(StoreError::ServicePortInUse(use_.port, index));
+        }
+        seen.push(use_.clone());
+    }
+    None
+}
+
+fn check_service_ports(inner: &Inner, key: &ObjectKey, object: Option<&Value>) -> Result<(), StoreError> {
+    if !key.group.is_empty() || key.resource != "services" {
+        return Ok(());
+    }
+    let Some(object) = object else { return Ok(()) };
+    if let Some(error) = own_service_port_conflict(object) {
+        return Err(error);
+    }
+    let uses = service_port_uses(object);
+    let old = inner.objects.get(key).and_then(|stored| serde_json::from_slice::<Value>(&stored.json).ok());
+    let old_uses = old.as_ref().map(service_port_uses).unwrap_or_default();
+    let fresh: Vec<_> = uses.iter().filter(|use_| !old_uses.iter().any(|old| old.protocol == use_.protocol && old.port == use_.port)).collect();
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    let start = ObjectKey::new("", "services", "", "");
+    for (other_key, stored) in inner.objects.range(start..).take_while(|(other, _)| other.group.is_empty() && other.resource == "services") {
+        if other_key == key {
+            continue;
+        }
+        let service: Value = serde_json::from_slice(&stored.json).unwrap_or(Value::Null);
+        let held = service_port_uses(&service);
+        if let Some(hit) = fresh.iter().find(|use_| held.iter().any(|have| have.protocol == use_.protocol && have.port == use_.port)) {
+            return Err(StoreError::ServicePortInUse(hit.port, hit.index));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1082,6 +1170,70 @@ mod tests {
         assert_eq!(store.current_rv(), 3);
         let c = store.create(key("c"), cm("c")).unwrap();
         assert_eq!(resource_version(&c), Some(4));
+    }
+
+    fn service(name: &str, protocol: &str, port: i64, health: Option<i64>) -> Value {
+        let mut spec = json!({"ports": [{"port": 80, "protocol": protocol, "nodePort": port}]});
+        if let Some(health) = health {
+            spec["healthCheckNodePort"] = json!(health);
+        }
+        json!({"metadata": {"name": name, "namespace": "default"}, "spec": spec})
+    }
+
+    fn service_key(name: &str) -> ObjectKey {
+        ObjectKey::new("", "services", "default", name)
+    }
+
+    #[test]
+    fn live_wal_commits_keep_same_port_protocols_distinct() {
+        let store = Arc::new(Store::open(None).unwrap());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let first = {
+            let (store, barrier) = (store.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.create(service_key("tcp-a"), service("tcp-a", "TCP", 30080, None))
+            })
+        };
+        let second = {
+            let (store, barrier) = (store.clone(), barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.create(service_key("tcp-b"), service("tcp-b", "TCP", 30080, None))
+            })
+        };
+        let results = [first.join().unwrap(), second.join().unwrap()];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(results.iter().any(|result| matches!(result, Err(StoreError::ServicePortInUse(30080, Some(0))))));
+        store.create(service_key("udp"), service("udp", "UDP", 30080, None)).unwrap();
+        store.create(service_key("udp-only"), service("udp-only", "UDP", 30070, None)).unwrap();
+        store.create(service_key("health-on-udp"), service("health-on-udp", "TCP", 30071, Some(30070))).unwrap();
+        let health = store.create(service_key("health"), service("health", "UDP", 30081, Some(30080))).unwrap_err();
+        assert_eq!(health, StoreError::ServicePortInUse(30080, None));
+        let matched = store.create(service_key("matched"), service("matched", "TCP", 30090, Some(30090))).unwrap_err();
+        assert_eq!(matched, StoreError::ServicePortInUse(30090, None));
+    }
+
+    #[test]
+    fn wal_replay_retains_service_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = Store::open(Some(dir.path())).unwrap();
+            store.create(service_key("tcp"), service("tcp", "TCP", 30080, None)).unwrap();
+            store.create(service_key("udp"), service("udp", "UDP", 30080, None)).unwrap();
+            let replay = service("replayed", "TCP", 30080, None);
+            store.apply(&Mutation::new(MutationKind::Create, service_key("replayed"), Some(replay), None).unwrap()).unwrap();
+        }
+        let store = Store::open(Some(dir.path())).unwrap();
+        assert!(store.get(&service_key("tcp")).is_some());
+        assert!(store.get(&service_key("udp")).is_some());
+        assert!(store.get(&service_key("replayed")).is_some());
+        let conflict = store.create(service_key("again"), service("again", "TCP", 30080, None)).unwrap_err();
+        assert_eq!(conflict, StoreError::ServicePortInUse(30080, Some(0)));
+        let mut kept = store.get(&service_key("tcp")).unwrap();
+        let rv = resource_version(&kept);
+        kept["metadata"]["labels"] = json!({"kept": "yes"});
+        store.update(service_key("tcp"), kept, rv).unwrap();
     }
 }
 
