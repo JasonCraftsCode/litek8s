@@ -337,12 +337,11 @@ pub trait PodRuntime: Send + Sync + 'static {
     /// Load the service NAT chain (`iptables-restore` input) where pod
     /// traffic is routed.
     fn apply_service_rules(&self, rules: &str) -> impl Future<Output = Result<()>> + Send;
-    /// Keep pod source addresses on traffic to these node addresses.
-    /// Installed crun otherwise masquerades that traffic, and the receiving
-    /// NodePort cannot tell a pod from the sending host. The slice replaces
-    /// the previous set. Other runtimes have no such masquerade.
-    fn set_pod_origin_destinations(&self, _destinations: &[std::net::Ipv4Addr]) -> impl Future<Output = Result<()>> + Send {
-        async { Ok(()) }
+
+    /// The Pod subnet on the bundled bridge, where the proxy can intercept
+    /// Pod connections before they leave the node.
+    fn bundled_pod_subnet(&self) -> Option<super::crun::net::Subnet> {
+        None
     }
     /// The address containers reach the host at (Docker's `host-gateway`).
     fn host_gateway_ip(&self) -> impl Future<Output = Result<String>> + Send;
@@ -1371,8 +1370,8 @@ impl PodRuntime for NodeRuntime {
     async fn apply_service_rules(&self, rules: &str) -> Result<()> {
         each!(self, rt => rt.apply_service_rules(rules).await)
     }
-    async fn set_pod_origin_destinations(&self, destinations: &[std::net::Ipv4Addr]) -> Result<()> {
-        each!(self, rt => rt.set_pod_origin_destinations(destinations).await)
+    fn bundled_pod_subnet(&self) -> Option<super::crun::net::Subnet> {
+        each!(self, rt => rt.bundled_pod_subnet())
     }
     async fn host_gateway_ip(&self) -> Result<String> {
         each!(self, rt => rt.host_gateway_ip().await)

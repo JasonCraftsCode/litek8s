@@ -102,16 +102,6 @@ struct Exec {
     pty: Option<Arc<tokio::io::unix::AsyncFd<OwnedFd>>>,
 }
 
-/// Builtin masquerade state. Rebuilt when the announced node addresses
-/// change so traffic to those nodes keeps the pod's source. Absent when
-/// a CNI plugin owns the pod network.
-struct PodOriginNat {
-    cluster: net::Subnet,
-    legacy_netpol: bool,
-    origins: Mutex<Vec<std::net::Ipv4Addr>>,
-    apply: tokio::sync::Mutex<()>,
-}
-
 struct Inner {
     root: PathBuf,
     crun: PathBuf,
@@ -120,7 +110,6 @@ struct Inner {
     ipam: Option<Mutex<net::Ipam>>,
     cni: Option<cni::Network>,
     subnet: net::Subnet,
-    pod_origin: Option<PodOriginNat>,
     /// MTU of pod interfaces (lower on the WireGuard overlay).
     mtu: u32,
     exits_tx: mpsc::UnboundedSender<String>,
@@ -228,8 +217,8 @@ impl CrunPods {
         sys::ensure_shared_dir(Path::new(net::NETNS_DIR))?;
         sys::ensure_shared_dir(&run.join("ipc"))?;
         let subnet = net::Subnet::parse(pod_cidr)?;
-        let (ipam, pod_origin) = if cni.is_some() {
-            (None, None)
+        let ipam = if cni.is_some() {
+            None
         } else {
             let cluster = net::Subnet::parse(cluster_cidr)?;
             run_quiet("sh", &["-c", &net::bridge_commands(&subnet)], None).await.context("failed to set up the pod bridge")?;
@@ -238,16 +227,10 @@ impl CrunPods {
             let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", net::BRIDGE), "1");
             let filter = tokio::process::Command::new("iptables-save").args(["-t", "filter"]).output().await.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
             let legacy_netpol = filter.lines().any(|l| l.starts_with(&format!(":{} ", crate::kube::agent::netpol::CHAIN)));
-            run_quiet("iptables-restore", &["--noflush"], Some(&net::base_rules(&subnet, &cluster, legacy_netpol, &[]))).await?;
+            run_quiet("iptables-restore", &["--noflush"], Some(&net::base_rules(&subnet, &cluster, legacy_netpol))).await?;
             run_quiet("sh", &["-c", crate::kube::agent::netpol::HOOKS], None).await?;
             run_quiet("sh", &["-c", net::HOOKS], None).await?;
-            let nat = PodOriginNat {
-                cluster,
-                legacy_netpol,
-                origins: Mutex::new(Vec::new()),
-                apply: tokio::sync::Mutex::new(()),
-            };
-            (Some(Mutex::new(net::Ipam::open(&root.join("ipam"), subnet)?)), Some(nat))
+            Some(Mutex::new(net::Ipam::open(&root.join("ipam"), subnet)?))
         };
         let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", "1");
         let apparmor = apparmor::load(&root).await;
@@ -260,7 +243,6 @@ impl CrunPods {
                 ipam,
                 cni,
                 subnet,
-                pod_origin,
                 mtu,
                 exits_tx,
                 exits_rx: Mutex::new(Some(exits_rx)),
@@ -1301,21 +1283,8 @@ impl PodRuntime for CrunPods {
         super::runtime::apply_rules_on_host(rules, self.inner.cni.as_ref().map(|_| self.inner.subnet)).await
     }
 
-    async fn set_pod_origin_destinations(&self, destinations: &[std::net::Ipv4Addr]) -> Result<()> {
-        let Some(nat) = &self.inner.pod_origin else { return Ok(()) };
-        let mut wanted = destinations.to_vec();
-        wanted.sort();
-        wanted.dedup();
-        // Serialize applies. The std mutex is only held to read or store
-        // the list, never across the iptables await.
-        let _apply = nat.apply.lock().await;
-        if *nat.origins.lock().unwrap() == wanted {
-            return Ok(());
-        }
-        let rules = net::base_rules(&self.inner.subnet, &nat.cluster, nat.legacy_netpol, &wanted);
-        run_quiet("iptables-restore", &["--noflush"], Some(&rules)).await.context("failed to preserve pod origins")?;
-        *nat.origins.lock().unwrap() = wanted;
-        Ok(())
+    fn bundled_pod_subnet(&self) -> Option<net::Subnet> {
+        self.inner.cni.is_none().then_some(self.inner.subnet)
     }
 
     async fn host_gateway_ip(&self) -> Result<String> {

@@ -134,28 +134,18 @@ impl Ipam {
 /// The NAT and filter rules the bridge needs, for `iptables-restore
 /// --noflush` (declaring a chain flushes it, so reloading is idempotent).
 /// Traffic to other pods of the cluster (over the overlay) keeps its pod
-/// source address. Traffic to `pod_origins` — other nodes' announced
-/// addresses — does too, so a NodePort can tell that pod from the sending
-/// host. Everything else leaving the node is masqueraded. `legacy_netpol`:
-/// an older agent's NetworkPolicy chains are still in the filter table
-/// (`crate::kube::agent::netpol` moves them to mangle on its first load);
-/// until then forwarded pod traffic keeps going through them.
-pub(crate) fn base_rules(subnet: &Subnet, cluster: &Subnet, legacy_netpol: bool, pod_origins: &[Ipv4Addr]) -> String {
+/// source address; everything else leaving the node is masqueraded.
+/// `legacy_netpol`: an older agent's NetworkPolicy chains are still in the
+/// filter table (`crate::kube::agent::netpol` moves them to mangle on its
+/// first load); until then forwarded pod traffic keeps going through them.
+pub(crate) fn base_rules(subnet: &Subnet, cluster: &Subnet, legacy_netpol: bool) -> String {
     let cidr = subnet.cidr();
-    let cluster_cidr = cluster.cidr();
-    let mut origins: Vec<Ipv4Addr> = pod_origins.to_vec();
-    origins.sort();
-    origins.dedup();
-    let mut preserve = String::new();
-    for ip in origins {
-        preserve.push_str(&format!("-A LITEK8S-POSTROUTING -s {cidr} -d {ip}/32 -j RETURN\n"));
-    }
+    let cluster = cluster.cidr();
     let legacy = if legacy_netpol { format!("-A LITEK8S-FORWARD -j {}\n", crate::kube::agent::netpol::CHAIN) } else { String::new() };
     format!(
         "*nat\n\
 :LITEK8S-POSTROUTING - [0:0]\n\
-{preserve}\
--A LITEK8S-POSTROUTING -s {cidr} ! -d {cluster_cidr} ! -o {BRIDGE} -j MASQUERADE\n\
+-A LITEK8S-POSTROUTING -s {cidr} ! -d {cluster} ! -o {BRIDGE} -j MASQUERADE\n\
 -A LITEK8S-POSTROUTING -s {cidr} -o {BRIDGE} -m conntrack --ctstate DNAT -j MASQUERADE\n\
 COMMIT\n\
 *filter\n\
@@ -318,37 +308,17 @@ mod tests {
     fn rules_render() {
         let s = Subnet::parse("10.42.0.0/24").unwrap();
         let cluster = Subnet::parse("10.42.0.0/16").unwrap();
-        let rules = base_rules(&s, &cluster, false, &[]);
-        assert!(rules.contains("-A LITEK8S-POSTROUTING -s 10.42.0.0/24 ! -d 10.42.0.0/16 ! -o litek8s0 -j MASQUERADE\n"));
-        assert!(!rules.contains("-j RETURN"), "{rules}");
+        assert!(base_rules(&s, &cluster, false).contains("-A LITEK8S-POSTROUTING -s 10.42.0.0/24 ! -d 10.42.0.0/16 ! -o litek8s0 -j MASQUERADE\n"));
         // Policies live in the mangle table; an older agent's chain in this
         // one keeps its jump (and is not declared: that would flush it).
-        assert!(rules.contains(":LITEK8S-FORWARD - [0:0]\n-A LITEK8S-FORWARD -i litek8s0 -j ACCEPT\n"));
-        assert!(base_rules(&s, &cluster, true, &[]).contains(":LITEK8S-FORWARD - [0:0]\n-A LITEK8S-FORWARD -j LITEK8S-NETPOL\n-A LITEK8S-FORWARD -i litek8s0 -j ACCEPT\n"));
-        assert!(!base_rules(&s, &cluster, true, &[]).contains(":LITEK8S-NETPOL"));
+        assert!(base_rules(&s, &cluster, false).contains(":LITEK8S-FORWARD - [0:0]\n-A LITEK8S-FORWARD -i litek8s0 -j ACCEPT\n"));
+        assert!(base_rules(&s, &cluster, true).contains(":LITEK8S-FORWARD - [0:0]\n-A LITEK8S-FORWARD -j LITEK8S-NETPOL\n-A LITEK8S-FORWARD -i litek8s0 -j ACCEPT\n"));
+        assert!(!base_rules(&s, &cluster, true).contains(":LITEK8S-NETPOL"));
         let r = hostport_rules(&[(8080, "TCP".into(), "10.42.0.5".into(), 80, String::new()), (53, "UDP".into(), "10.42.0.6".into(), 53, "192.168.1.7".into())]);
         assert!(r.contains("-A LITEK8S-HOSTPORTS -p tcp -m tcp --dport 8080 -j DNAT --to-destination 10.42.0.5:80\n"));
         assert!(r.contains("-A LITEK8S-HOSTPORTS -d 192.168.1.7/32 -p udp -m udp --dport 53 -j DNAT --to-destination 10.42.0.6:53\n"));
         let cmds = pod_link_commands("lk1234", Ipv4Addr::new(10, 42, 0, 5), &s, 1420);
         assert!(cmds.contains(&format!("link add eth0 mtu 1420 type veth peer name lk1234 mtu 1420 netns {}\n", std::process::id())));
         assert!(cmds.contains("addr add 10.42.0.5/24 dev eth0\n") && cmds.contains("route add default via 10.42.0.1 dev eth0\n"));
-    }
-
-    #[test]
-    fn pod_origin_is_preserved_only_for_announced_node_destinations() {
-        let s = Subnet::parse("10.42.0.0/24").unwrap();
-        let cluster = Subnet::parse("10.42.0.0/16").unwrap();
-        let node = Ipv4Addr::new(192, 168, 77, 90);
-        let rules = base_rules(&s, &cluster, false, &[node, node]);
-        let preserve = rules.find("-d 192.168.77.90/32 -j RETURN").expect("origin return");
-        let masquerade = rules.find("! -d 10.42.0.0/16 ! -o litek8s0 -j MASQUERADE").expect("egress masquerade");
-        assert!(preserve < masquerade, "{rules}");
-        assert_eq!(rules.matches("-d 192.168.77.90/32 -j RETURN").count(), 1, "{rules}");
-        assert!(rules.contains("-A LITEK8S-POSTROUTING -s 10.42.0.0/24 -o litek8s0 -m conntrack --ctstate DNAT -j MASQUERADE\n"), "{rules}");
-        assert!(!rules.contains("203.0.113.9"), "{rules}");
-        let replaced = base_rules(&s, &cluster, false, &[Ipv4Addr::new(192, 168, 77, 91)]);
-        assert!(!replaced.contains("192.168.77.90"), "{replaced}");
-        assert!(replaced.contains("-d 192.168.77.91/32 -j RETURN"), "{replaced}");
-        assert!(replaced.contains("! -d 10.42.0.0/16 ! -o litek8s0 -j MASQUERADE"), "{replaced}");
     }
 }

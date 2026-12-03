@@ -74,6 +74,9 @@ pub struct NodePeer {
     /// host:port
     pub endpoint: String,
     pub pod_cidr: String,
+    /// Node addresses usable as NodePort destinations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_ips: Vec<Ipv4Addr>,
     /// More endpoints to try (where other nodes see this one, behind NAT).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<String>,
@@ -84,31 +87,6 @@ pub struct NodePeer {
     /// also tried (a cloud server's own address is often private).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub server: bool,
-}
-
-/// Announced node addresses where a pod's source must survive masquerade.
-/// Observed endpoints are NAT candidates and are not included. The result
-/// replaces the previous set: a peer that left is absent.
-pub(crate) fn pod_origin_addresses(peers: &[NodePeer]) -> Vec<Ipv4Addr> {
-    let mut ips = Vec::new();
-    for peer in peers {
-        let Some(ip) = announced_node_ipv4(&peer.endpoint) else { continue };
-        if !ips.contains(&ip) {
-            ips.push(ip);
-        }
-    }
-    ips.sort();
-    ips
-}
-
-/// Host of an announced WireGuard endpoint (`192.0.2.10:51820`).
-fn announced_node_ipv4(endpoint: &str) -> Option<Ipv4Addr> {
-    let host = match endpoint.rsplit_once(':') {
-        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => host,
-        _ => endpoint,
-    };
-    let ip: Ipv4Addr = host.parse().ok()?;
-    (!ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast()).then_some(ip)
 }
 
 /// What the overlay knows of one peer, for metrics.
@@ -650,6 +628,7 @@ mod tests {
             public_key: key.into(),
             endpoint: format!("192.168.77.{}:51820", cidr.split('.').nth(2).unwrap()),
             pod_cidr: cidr.into(),
+            node_ips: Vec::new(),
             endpoints: Vec::new(),
             via: via.map(str::to_string),
             server: false,
@@ -662,25 +641,6 @@ mod tests {
 
     fn first(p: &NodePeer) -> Option<SocketAddrV4> {
         candidates(p, None).first().copied()
-    }
-
-    #[test]
-    fn pod_origins_follow_announced_endpoints_only() {
-        let k = key();
-        let mut current = peer("b", &k, "10.42.1.0/24", None);
-        current.endpoint = "192.168.77.90:51820".into();
-        current.endpoints = vec!["203.0.113.9:51820".into(), "198.51.100.4:51820".into(), "not-an-ip".into()];
-        let mut gone = peer("c", &k, "10.42.2.0/24", None);
-        gone.endpoint = "192.168.77.2:51820".into();
-        gone.endpoints = vec!["203.0.113.50:51820".into()];
-        let mut loopback = peer("d", &k, "10.42.3.0/24", None);
-        loopback.endpoint = "127.0.0.1:51820".into();
-        assert_eq!(
-            pod_origin_addresses(&[current.clone(), gone, loopback]),
-            vec![Ipv4Addr::new(192, 168, 77, 2), Ipv4Addr::new(192, 168, 77, 90)]
-        );
-        assert_eq!(pod_origin_addresses(&[current]), vec![Ipv4Addr::new(192, 168, 77, 90)]);
-        assert!(pod_origin_addresses(&[]).is_empty());
     }
 
     #[test]

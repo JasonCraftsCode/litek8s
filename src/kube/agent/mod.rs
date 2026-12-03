@@ -860,17 +860,10 @@ impl<R: PodRuntime> Agent<R> {
                 self.link.send_replace(Some(link.clone()));
             }
             Message::Peers { peers, relay } => {
-                // Peer pod CIDRs cover overlay sources and replace the
-                // previous list. Announced node addresses are where a pod's
-                // own source must survive masquerade. Observed NAT endpoints
-                // are not pod origins.
-                self.proxy.set_peer_pod_networks(peers.iter().map(|p| p.pod_cidr.as_str()));
-                let origins = overlay::pod_origin_addresses(&peers);
-                // Apply in message order. A spawned update could restore a
-                // peer list that a later message already replaced.
-                if let Err(e) = self.rt.set_pod_origin_destinations(&origins).await {
-                    eprintln!("node-agent: pod source preservation not applied: {e:#}");
-                }
+                self.proxy.replace_peers(
+                    peers.iter().map(|p| p.pod_cidr.as_str()),
+                    peers.iter().filter(|p| p.name != self.config.node_name).flat_map(|p| p.node_ips.iter().copied()),
+                );
                 if let Some(overlay) = self.overlay.clone() {
                     tokio::spawn(async move {
                         if let Err(e) = overlay.apply(&peers, relay).await {
@@ -1204,6 +1197,10 @@ async fn port_forward_stream<R: PodRuntime>(
 /// (`crate::kube::netpol`). The public and the VPN addresses are among
 /// them, which nobody has to list.
 pub fn local_addresses() -> Vec<String> {
+    local_ipv4_addresses().into_iter().map(|ip| ip.to_string()).collect()
+}
+
+fn local_ipv4_addresses() -> std::collections::BTreeSet<std::net::Ipv4Addr> {
     let mut out = std::collections::BTreeSet::new();
     #[cfg(unix)]
     {
@@ -1228,7 +1225,7 @@ pub fn local_addresses() -> Vec<String> {
             }
         }
     }
-    out.into_iter().map(|ip| ip.to_string()).collect()
+    out
 }
 
 pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, node_ip: &str, pod_cidr: &str) -> Result<Value> {

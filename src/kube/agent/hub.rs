@@ -479,6 +479,10 @@ fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
                 public_key: annotation(ANNOTATION_PUBLIC_KEY)?,
                 endpoint: annotation(ANNOTATION_ENDPOINT)?,
                 pod_cidr: util::s(n, "/spec/podCIDR").to_string(),
+                node_ips: n.pointer("/status/addresses").and_then(Value::as_array).into_iter().flatten()
+                    .filter(|address| matches!(util::s(address, "/type"), "InternalIP" | "ExternalIP"))
+                    .filter_map(|address| util::s(address, "/address").parse().ok())
+                    .collect::<std::collections::BTreeSet<_>>().into_iter().collect(),
                 endpoints: relay::observed_endpoints(&mesh, &name),
                 via,
                 server: mesh.iter().any(|m| m.name == name && m.server),

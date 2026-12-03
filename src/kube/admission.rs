@@ -1165,6 +1165,13 @@ mod tests {
     async fn client_ip_timeout_and_empty_protocol_are_defaulted_between_webhooks() {
         let api = api();
         let s = server(Duration::ZERO, Box::new(|path: &str, body: &Value| {
+            if path.starts_with("/third") {
+                return review(body, json!({"allowed": true}));
+            }
+            if path.starts_with("/second") && body["request"]["name"] == "switch-affinity" {
+                let ops = json!([{"op": "replace", "path": "/spec/sessionAffinity", "value": "None"}]);
+                return review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(ops)}));
+            }
             if path.starts_with("/second") {
                 return review(body, json!({"allowed": true}));
             }
@@ -1181,7 +1188,8 @@ mod tests {
             "operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["services"],
         }]);
         webhook_config(&api, true, "a-first", json!([url_hook("first.example.com", &s, "/first", json!({"rules": rules.clone()}))]));
-        webhook_config(&api, true, "b-second", json!([url_hook("second.example.com", &s, "/second", json!({"rules": rules}))]));
+        webhook_config(&api, true, "b-second", json!([url_hook("second.example.com", &s, "/second", json!({"rules": rules.clone()}))]));
+        webhook_config(&api, true, "c-third", json!([url_hook("third.example.com", &s, "/third", json!({"rules": rules}))]));
         let rt = api.resource("", "services").unwrap();
         let object = json!({
             "metadata": {"name": "svc", "namespace": "default"},
@@ -1209,6 +1217,20 @@ mod tests {
         assert_eq!(second["externalTrafficPolicy"], "Cluster");
         assert_eq!(second["allocateLoadBalancerNodePorts"], true);
         assert!(second["ports"][0].get("nodePort").is_none(), "allocation follows every webhook: {second}");
+        let switched = json!({
+            "metadata": {"name": "switch-affinity", "namespace": "default"},
+            "spec": {"ports": [{"name": "http", "port": 81, "protocol": ""}]},
+        });
+        let mut allocation = api.service_allocation(false);
+        let stored = admit_write(&api, &Attributes { name: "switch-affinity", ..attrs(&rt, "CREATE") }, switched, &mut allocation)
+            .await.unwrap();
+        let seen = s.seen.lock().unwrap();
+        let third = &seen.iter().find(|(path, value)| path.starts_with("/third") && value["request"]["name"] == "switch-affinity")
+            .unwrap().1["request"]["object"]["spec"];
+        for spec in [third, &stored["spec"]] {
+            assert_eq!(spec["sessionAffinity"], "None");
+            assert!(spec.get("sessionAffinityConfig").is_none(), "{spec}");
+        }
     }
 
     #[tokio::test]

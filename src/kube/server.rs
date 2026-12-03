@@ -2155,8 +2155,13 @@ fn apply_documented_service_defaults(obj: &mut Value) {
 /// Fill a missing ClientIP timeout. An explicit timeout, including one a
 /// webhook just wrote, stays as it is.
 fn default_client_ip_timeout(spec: &mut serde_json::Map<String, Value>) {
-    if spec.get("sessionAffinity").and_then(Value::as_str) != Some("ClientIP") {
-        return;
+    match spec.get("sessionAffinity").and_then(Value::as_str) {
+        Some("ClientIP") => {}
+        Some("None") => {
+            spec.remove("sessionAffinityConfig");
+            return;
+        }
+        _ => return,
     }
     let config = spec.entry("sessionAffinityConfig").or_insert_with(|| json!({}));
     if config.is_null() {

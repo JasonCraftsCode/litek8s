@@ -130,6 +130,11 @@ print(*next((n["metadata"]["name"], a["address"]) for n in json.load(sys.stdin)[
     # request originating on that host can use the remote endpoint.
     wait_for 20 lb_host_http_is peer-host "$peer" "$port" 200
     lb_host_http_is endpoint-host "$peer" "$port" 000
+    k -n "$NS" run endpoint-pod --image=curlimages/curl:8.10.1 --restart=Never \
+        --overrides "{\"spec\":{\"nodeName\":\"$node\"}}" --command -- sleep 3600
+    k -n "$NS" wait --for=condition=Ready pod/endpoint-pod --timeout=120s
+    wait_for 20 lb_host_http_is endpoint-pod "$peer" "$port" 200
+    wait_for 20 lb_host_http_is endpoint-pod "$peer" "$health" 503
     if [[ -n "${SPEC12_RESTART_HOOK:-}" ]]; then
         "$SPEC12_RESTART_HOOK" server
         wait_for 30 lb_http_is "$ip" "$port" "" 200
