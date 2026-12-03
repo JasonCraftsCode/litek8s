@@ -53,6 +53,7 @@ use tokio::sync::watch;
 
 use self::net::{Network, PREFIX, Peers};
 use self::types::{Command, EVENT_GUARD_GENERATION, ServerNode, TypeConfig};
+use crate::kube::encryption::Encryption;
 use crate::kube::server::{ApiState, Body, full};
 use crate::kube::store::{Mutation, Replicator, Store, StoreError};
 
@@ -97,6 +98,7 @@ pub struct Cluster {
     runtime: tokio::runtime::Handle,
     data_dir: PathBuf,
     raft_dir: PathBuf,
+    encryption: Option<Arc<Encryption>>,
     session: u64,
     seq: AtomicU64,
     inflight: Mutex<BTreeSet<u64>>,
@@ -310,7 +312,13 @@ impl Cluster {
     /// server becomes a one-member cluster (with the objects of a previous
     /// single-server WAL, if any); a fresh joining server waits to be added
     /// ([`Cluster::join`] once it serves).
-    pub async fn start(opts: &Options, store: Arc<Store>, ca_pem: &str, secret: &str) -> Result<Arc<Self>> {
+    pub(super) async fn start(
+        opts: &Options,
+        store: Arc<Store>,
+        ca_pem: &str,
+        secret: &str,
+        encryption: Option<Arc<Encryption>>,
+    ) -> Result<Arc<Self>> {
         let level = match std::env::var("LITEK8S_RAFT_LOG").as_deref() {
             Ok("debug") => tracing::Level::DEBUG,
             Ok("info") => tracing::Level::INFO,
@@ -324,22 +332,30 @@ impl Cluster {
         let fresh = existing.is_none();
         let id = existing.unwrap_or_else(|| sm::rand_u64() >> 1 | 1);
         let snap_dir = raft_dir.join("snapshots");
+        // Check the snapshot before the log can repair a torn tail or an
+        // interrupted WAL import can replace its seed.
+        let mut state_machine = sm::StateMachine::open_with_encryption(&snap_dir, store.clone(), encryption.clone())?;
+        let snapshot = state_machine.snapshot_log_id();
+        let log = log::LogStore::recover(&raft_dir.join("log"), encryption.clone(), snapshot)?;
         let wal = opts.data_dir.join("objects.wal");
         let mut migrated = false;
         if fresh && opts.cluster_init && wal.exists() {
+            anyhow::ensure!(snapshot.is_none(), "cannot replace an indexed Raft snapshot with a WAL seed");
             let (objects, rv) = Store::read_wal(&wal)?;
             eprintln!("apiserver: moving {} objects (resourceVersion {rv}) from {} into the cluster", objects.len(), wal.display());
             store.restore(objects, rv);
-            sm::StateMachine::seed(&snap_dir, &store, Default::default())?;
+            sm::StateMachine::seed(&snap_dir, &store, Default::default(), encryption.as_deref())?;
             std::fs::rename(&wal, opts.data_dir.join("objects.wal.pre-ha"))?;
             migrated = true;
         }
-        let log = log::LogStore::open(&raft_dir.join("log"))?;
-        let raft_slot = log.raft_slot();
-        let log_reader = log.reader();
-        let state_machine = sm::StateMachine::open(&snap_dir, store.clone())?;
         let guard_generation = state_machine.guard_generation();
         let peers = Arc::new(Peers::new(ca_pem, secret)?);
+        let config = Arc::new(raft_config()?);
+        sm::clean_abandoned_staging(&snap_dir).context("clean abandoned Raft snapshot staging files")?;
+        let log = log.start()?;
+        let raft_slot = log.raft_slot();
+        let log_reader = log.reader();
+        state_machine.set_snapshot_notifier(log.snapshot_notifier());
         // Raft runs on threads of its own: a burst of API work (a chart's
         // CRDs, admission) on a 2-core server must not delay heartbeats
         // into elections.
@@ -364,7 +380,6 @@ impl Cluster {
             let _guard = Guard(Some(runtime));
             std::future::pending::<()>().await
         });
-        let config = Arc::new(raft_config()?);
         let network = Network { peers: peers.clone() };
         let raft = handle
             .spawn(async move { Raft::new(id, config, network, log, state_machine).await })
@@ -417,6 +432,7 @@ impl Cluster {
             runtime: handle,
             data_dir: opts.data_dir.clone(),
             raft_dir,
+            encryption,
             session: sm::rand_u64(),
             seq: AtomicU64::new(0),
             inflight: Mutex::default(),
@@ -1571,6 +1587,19 @@ async fn receive_snapshot(cluster: &Cluster, headers: &hyper::HeaderMap, mut bod
     if let Err(e) = data.flush().await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot store the snapshot: {e}"));
     }
+    let encryption = cluster.encryption.clone();
+    let expected = meta.clone();
+    let mut file = data.into_std().await;
+    let checked = tokio::task::spawn_blocking(move || {
+        sm::validate_snapshot(&mut file, &expected, encryption.as_deref())?;
+        Ok::<_, anyhow::Error>(tokio::fs::File::from_std(file))
+    })
+    .await;
+    let data = match checked {
+        Ok(Ok(file)) => Box::new(file),
+        Ok(Err(e)) => return error(StatusCode::BAD_REQUEST, format!("cannot read the snapshot: {e:#}")),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot validate the snapshot: {e}")),
+    };
     eprintln!("apiserver: installing a snapshot up to log index {:?}", meta.last_log_id.map(|l| l.index));
     let result: Result<openraft::raft::SnapshotResponse<u64>, RaftError<u64>> =
         cluster.raft.install_full_snapshot(vote, openraft::Snapshot { meta, snapshot: data }).await.map_err(RaftError::Fatal);
@@ -1579,6 +1608,20 @@ async fn receive_snapshot(cluster: &Cluster, headers: &hyper::HeaderMap, mut bod
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+fn test_encryption(keys: &[(&str, u8)], identity: bool) -> Arc<Encryption> {
+    let keys = keys
+        .iter()
+        .map(|(name, byte)| json!({"name": name, "secret": base64::engine::general_purpose::STANDARD.encode([*byte; 32])}))
+        .collect::<Vec<_>>();
+    let mut providers = vec![json!({"aesgcm": {"keys": keys}})];
+    if identity {
+        providers.push(json!({"identity": {}}));
+    }
+    let config = json!({"apiVersion": "apiserver.config.k8s.io/v1", "kind": "EncryptionConfiguration", "resources": [{"resources": ["secrets"], "providers": providers}]});
+    Arc::new(Encryption::parse(&serde_json::to_vec(&config).unwrap()).unwrap())
 }
 
 #[cfg(test)]
@@ -1608,7 +1651,7 @@ mod tests {
             advertise_raft: raft_addr,
             cluster_init: init,
             join: None,
-        }, store, tls.ca_pem(), "test").await
+        }, store, tls.ca_pem(), "test", None).await
     }
 
     async fn test_cluster(init: bool) -> Result<(tempfile::TempDir, Arc<Store>, Arc<Cluster>)> {
@@ -1989,7 +2032,7 @@ mod tests {
                 cluster_init: true,
                 join: None,
             };
-            let cluster = Cluster::start(&opts, store.clone(), tls.ca_pem(), "test-secret").await?;
+            let cluster = Cluster::start(&opts, store.clone(), tls.ca_pem(), "test-secret", None).await?;
             store.set_replicator(cluster.clone());
             let key_a = ObjectKey::new("", "configmaps", "default", "a");
             let key_b = ObjectKey::new("", "configmaps", "default", "b");

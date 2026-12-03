@@ -2,8 +2,8 @@
 
 `litek8s apiserver --data-dir DIR --encryption-provider-config FILE` encrypts
 selected API object values in `DIR/objects.wal`. The policy is read at
-startup. The server rejects the flag with in-memory storage, embedded Raft
-(including a previously configured member), and external etcd.
+startup. The server rejects the flag with in-memory storage and external
+etcd. See [embedded Raft encryption](raft-encryption.md) for HA.
 
 The file uses the Kubernetes v1.33.13 `apiserver.config.k8s.io/v1`
 `EncryptionConfiguration` schema. The WAL supports `aesgcm` with base64

@@ -451,7 +451,7 @@ impl Store {
         )
     }
 
-    fn open_with_encryption(
+    pub(super) fn open_with_encryption(
         data_dir: Option<&Path>,
         encryption: Option<Arc<Encryption>>,
     ) -> Result<Self> {
@@ -1265,7 +1265,7 @@ pub(crate) fn parse_wal_line(line: &str) -> Option<(ObjectKey, u64, Option<Value
     decode_wal_line(line.as_bytes(), None).ok()
 }
 
-fn decode_wal_line(
+pub(super) fn decode_wal_line(
     line: &[u8],
     encryption: Option<&Encryption>,
 ) -> Result<(ObjectKey, u64, Option<Value>)> {
@@ -1328,7 +1328,7 @@ pub(crate) fn read_complete_wal_line(
     Ok(true)
 }
 
-fn encode_wal_line(
+pub(super) fn encode_wal_line(
     rv: u64,
     key: &ObjectKey,
     obj: Option<&[u8]>,
