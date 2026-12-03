@@ -292,8 +292,8 @@ openssl x509 -req -in jane.csr -CA client-ca.crt -CAkey client-ca.key -CAcreates
 
 Then bind `jane` (or the group `dev-team`) to a role, for example
 `kubectl create rolebinding jane-edit -n team --clusterrole=edit --user=jane`.
-There is no revocation: to cut every certificate off, replace
-`<data-dir>/sa.key` (which also invalidates every service account token).
+Use the [leaf revocation procedure](#https-migration-and-credentials) for a
+certificate that should no longer authenticate.
 
 ## Aggregated APIs
 
@@ -307,5 +307,5 @@ identity and presenting the client certificate both require verified backend TLS
 
 Node authorization and NodeRestriction implement a subset of upstream
 rules. In particular, broad kubelet list and watch access and full delegated
-review parity still need qualification. Client certificate revocation and
-CA trust overlap are pending. See [limitations.md](limitations.md).
+review parity still need qualification. Rotation of the built-in client CA
+remains open. See [limitations.md](limitations.md).

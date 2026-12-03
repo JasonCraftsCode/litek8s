@@ -1,7 +1,9 @@
 # Spec 14 — Security hardening and developer overrides
 
-**Status:** Draft  
-**Starting point:** Post-Spec 12 `main` at `5e3332f`  
+**Status:** Draft
+
+**Starting point:** Post-Spec 12 `main` at `5e3332f`
+
 **Priority:** P0 for worker authorization, API transport, and untrusted workload isolation
 
 Secure new installations and dev clusters by default. Keep common local and internal workflows available through named flags or configuration. Show operators the protections actually in effect, and give developers a short warning that tells them what changed and how to restore it.

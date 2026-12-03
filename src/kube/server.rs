@@ -4711,6 +4711,8 @@ impl ApiState {
                     quantity_json::normalize_resource(rt, sub, &mut obj);
                     if name_of(&obj).is_empty() {
                         obj["metadata"]["name"] = json!(name);
+                    } else if name_of(&obj) != name {
+                        return Err(ApiError::bad_request("the object name must match the URL"));
                     }
                     let mut allocation = self.service_allocation(req.dry_run());
                     self.prepare_create(rt, ns, &mut obj, true)?;
@@ -8871,8 +8873,11 @@ impl ApiState {
         admission::mutate(self, attrs, &mut obj).await?;
         self.settle_admitted_write(attrs, &mut obj, allocation)?;
         if attrs.rt.group == "coordination.k8s.io" && attrs.rt.plural == "leases" {
-            super::node_authz::restrict_lease(attrs.user, attrs.rt, if attrs.operation == "CREATE" { "create" } else { "update" },
-                attrs.namespace, super::controllers::util::s(&obj, "/metadata/name"))?;
+            let verb = if attrs.operation == "CREATE" { "create" } else { "update" };
+            super::node_authz::restrict_lease(attrs.user, attrs.rt, verb, attrs.namespace, attrs.name)?;
+            if super::controllers::util::s(&obj, "/metadata/name") != attrs.name {
+                return Err(ApiError::bad_request("admission changed the Lease name"));
+            }
         }
         admission::validate(self, attrs, &mut obj).await?;
         Ok(obj)
@@ -12957,6 +12962,12 @@ mod tests {
             };
             assert_eq!(code, expected);
         }
+        let mut req = Req::for_test(Method::PATCH, "fieldManager=kubelet", "application/apply-patch+yaml",
+            br#"{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"worker"}}"#);
+        req.user = Some(user);
+        let response = api.patch(&resource, Some("kube-node-lease"), "other", None, &req).await;
+        assert!(response.is_err_and(|error| error.code == StatusCode::BAD_REQUEST));
+        assert!(api.get_object("coordination.k8s.io", "leases", "kube-node-lease", "other").is_none());
     }
 
     fn request(method: Method, query: &str, content_type: &str, body: &[u8]) -> Req {
