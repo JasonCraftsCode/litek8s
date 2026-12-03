@@ -20,6 +20,7 @@ pub(super) struct LogFile {
     max_backups: usize,
     max_age: Option<Duration>,
     last_rotation: Option<DateTime<Utc>>,
+    rotation_scan_pending: bool,
     /// Set when retention still has to succeed. A rotation sets it as soon
     /// as the previous file is renamed, including when the replacement file
     /// cannot be opened. Startup cleanup sets it when that first pass fails.
@@ -48,6 +49,7 @@ impl LogFile {
             .mode(0o700)
             .create(parent(path))?;
         let (file, bytes) = open_append(path)?;
+        let backup_scan = newest_backup(path);
         let mut log = Self {
             path: path.to_owned(),
             file: Some(file),
@@ -55,7 +57,8 @@ impl LogFile {
             max_bytes,
             max_backups,
             max_age,
-            last_rotation: newest_backup(path),
+            rotation_scan_pending: backup_scan.is_err(),
+            last_rotation: backup_scan.unwrap_or_default(),
             pending_prune: false,
         };
         let prune_error = match prune(&log) {
@@ -137,6 +140,10 @@ impl LogFile {
     }
 
     fn rotate_reopening(&mut self, reopen: impl FnOnce(&Path) -> io::Result<(File, u64)>) -> io::Result<()> {
+        if self.rotation_scan_pending {
+            self.last_rotation = newest_backup(&self.path)?;
+            self.rotation_scan_pending = false;
+        }
         let (prefix, suffix) = backup_parts(&self.path);
         // A short burst can rotate more than once within one millisecond.
         // Count pruning can free a lower timestamp before the next rename.
@@ -202,15 +209,18 @@ impl LogFile {
     }
 }
 
-fn newest_backup(path: &Path) -> Option<DateTime<Utc>> {
+fn newest_backup(path: &Path) -> io::Result<Option<DateTime<Utc>>> {
     let (prefix, suffix) = backup_parts(path);
-    fs::read_dir(parent(path))
-        .ok()?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter_map(|entry| backup_timestamp(&entry.file_name(), &prefix, &suffix))
-        .map(|stamp| stamp.and_utc())
-        .max()
+    let mut newest = None;
+    for entry in fs::read_dir(parent(path))? {
+        let entry = entry?;
+        if let Some(stamp) = backup_timestamp(&entry.file_name(), &prefix, &suffix)
+            && entry.file_type()?.is_file()
+        {
+            newest = newest.max(Some(stamp.and_utc()));
+        }
+    }
+    Ok(newest)
 }
 
 fn open_append(path: &Path) -> io::Result<(File, u64)> {
@@ -299,6 +309,8 @@ mod tests {
         fs::write(&path, "rotate-me\n")?;
 
         let (mut log, _) = LogFile::open(&path, 10, 1, None)?;
+        log.last_rotation = None;
+        log.rotation_scan_pending = true;
         assert!(log.write(b"next\n")?.is_none());
         assert!(!previous.exists());
         let appends = fs::read_dir(dir.path())?

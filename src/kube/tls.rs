@@ -421,7 +421,7 @@ fn is_printable(byte: u8) -> bool {
 }
 
 fn decode_bmp_string(mut value: &[u8]) -> Option<String> {
-    if value.len() % 2 != 0 {
+    if !value.len().is_multiple_of(2) {
         return None;
     }
     if value.len() >= 2 && value[value.len() - 2] == 0 && value[value.len() - 1] == 0 {

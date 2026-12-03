@@ -314,7 +314,7 @@ async fn audit_policy_levels_and_watch_lifecycle() -> Result<()> {
     let mut watch = send(
         &addr,
         "GET",
-        &format!("{CONFIGMAPS}?watch=true&timeoutSeconds=2"),
+        &format!("{CONFIGMAPS}?watch=true&watch=false&timeoutSeconds=2"),
         &[("Authorization", ADMIN)],
         "watch",
         "application/json",
@@ -510,7 +510,7 @@ rules:
     let (status, response) = call(
         &addr,
         "GET",
-        &format!("{CONFIGMAPS}?fieldSelector=metadata.name%3Dnamed-cm%2Cmetadata.namespace%3Ddefault"),
+        &format!("{CONFIGMAPS}?fieldSelector=metadata.name%3Dnamed-cm%2Cmetadata.namespace%3Ddefault&fieldSelector=metadata.name%3Dmissing"),
         ADMIN,
         "selector-valid",
         "",
@@ -520,6 +520,7 @@ rules:
     let matched = events(&log, "selector-valid")?;
     assert_eq!(matched.len(), 2);
     assert_eq!(matched[1]["objectRef"]["name"], "named-cm");
+    assert!(response.contains(r#""name":"named-cm""#));
 
     // Invalid fieldSelector must not match the resourceNames rule.
     let (status, _) = call(

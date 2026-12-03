@@ -1420,17 +1420,37 @@ fn text_response(body: &'static str) -> Response<Body> {
     resp
 }
 
-fn parse_query(raw: Option<&str>) -> HashMap<String, String> {
-    query_pairs(raw.unwrap_or_default()).collect()
+pub(super) fn parse_query(raw: Option<&str>) -> HashMap<String, String> {
+    let mut parsed = HashMap::new();
+    for (key, value) in query_pairs(raw.unwrap_or_default()) {
+        match key.as_str() {
+            "watch" => {
+                let canonical = if query_bool(&value) { "true" } else { "false" };
+                parsed.entry(key).or_insert_with(|| canonical.into());
+            }
+            "fieldSelector" | "labelSelector" | "limit" | "timeoutSeconds" => {
+                parsed.entry(key).or_insert(value);
+            }
+            _ => { parsed.insert(key, value); }
+        }
+    }
+    parsed
 }
 
 fn query_pairs(raw: &str) -> impl Iterator<Item = (String, String)> + '_ {
     raw
         .split('&')
         .filter(|p| !p.is_empty())
-        .map(|pair| {
+        .filter_map(|pair| {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (percent_decode(k), percent_decode(v))
+            let valid = |input: &str| {
+                let bytes = input.as_bytes();
+                bytes.iter().enumerate().all(|(index, byte)| {
+                    *byte != b'%' || bytes.get(index + 1..index + 3)
+                        .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+                })
+            };
+            (valid(k) && valid(v)).then(|| (percent_decode(k), percent_decode(v)))
         })
 }
 
@@ -1439,7 +1459,11 @@ pub(super) fn first_query_value(raw: &str, key: &str) -> Option<String> {
 }
 
 pub(super) fn first_query_bool(raw: &str, key: &str) -> bool {
-    first_query_value(raw, key).is_some_and(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+    first_query_value(raw, key).is_some_and(|value| query_bool(&value))
+}
+
+fn query_bool(value: &str) -> bool {
+    value != "0" && !value.eq_ignore_ascii_case("false")
 }
 
 fn percent_decode(s: &str) -> String {
@@ -5457,9 +5481,15 @@ mod tests {
             ("follow=FaLsE", false),
             ("follow=TRUE", true),
             ("follow=", true),
+            ("follow=%xx&follow=false", false),
         ] {
             assert_eq!(first_query_bool(query, "follow"), expected, "{query}");
         }
+        let query = parse_query(Some(
+            "watch=false&watch=true&fieldSelector=metadata.name%3Dfirst&fieldSelector=metadata.name%3Dlast",
+        ));
+        assert_eq!(query["watch"], "false");
+        assert_eq!(query["fieldSelector"], "metadata.name=first");
     }
 
     #[tokio::test]

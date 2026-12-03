@@ -145,18 +145,16 @@ pub struct FieldSelector(Vec<(Vec<String>, String, bool)>);
 impl FieldSelector {
     pub fn parse(raw: &str) -> Result<Self> {
         let mut terms = Vec::new();
-        for term in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            let (path, value, negate) = if let Some((p, v)) = term.split_once("!=") {
-                (p, v, true)
-            } else if let Some((p, v)) = term.split_once("==") {
-                (p, v, false)
-            } else if let Some((p, v)) = term.split_once('=') {
-                (p, v, false)
-            } else {
+        let mut parts = split_selector_terms(raw);
+        parts.sort_unstable();
+        for term in parts.into_iter().map(str::trim).filter(|term| !term.is_empty()) {
+            let Some((path, op, value)) = split_selector_term(term) else {
                 bail!("invalid field selector term `{term}`");
             };
             let path = path.trim().split('.').map(str::to_string).collect();
-            terms.push((path, value.trim().to_string(), negate));
+            let value = unescape_selector_value(value.trim())
+                .map_err(|()| anyhow::anyhow!("invalid escape in field selector term `{term}`"))?;
+            terms.push((path, value, op == "!="));
         }
         Ok(Self(terms))
     }

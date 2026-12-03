@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use super::rbac::{Attributes, UserInfo, attributes_of};
-use super::server::{ApiError, Body, MAX_BODY_BYTES, first_query_bool, first_query_value, full, random_uid};
+use super::server::{ApiError, Body, MAX_BODY_BYTES, full, random_uid};
 use file::LogFile;
 use policy::{Level, Policy, Selection, Stage};
 
@@ -475,7 +475,7 @@ impl RequestAudit {
         auth_failure: Option<String>,
     ) -> bool {
         let raw_query = self.uri.split_once('?').map(|(_, query)| query).unwrap_or("");
-        let attrs = audit_attributes(method, path, query, raw_query);
+        let attrs = audit_attributes(method, path, query);
         let Some(selection) = self.audit.policy.select(&attrs, user) else {
             return true;
         };
@@ -923,70 +923,18 @@ fn new_id() -> HeaderValue {
     HeaderValue::from_str(&random_uid()).unwrap()
 }
 
-fn audit_attributes(method: &str, path: &str, query: &HashMap<String, String>, raw_query: &str) -> Attributes {
+fn audit_attributes(method: &str, path: &str, query: &HashMap<String, String>) -> Attributes {
     let mut attrs = attributes_of(method, path, query);
     if !attrs.resource_request {
         attrs.verb = method.to_ascii_lowercase();
-    } else {
-        // List and watch names come from the field selector only when the URL
-        // has none. RBAC may already have copied a raw single-term
-        // `metadata.name` value; stock unescapes it and rejects names that
-        // are not valid path segments before `resourceNames` can match.
-        let (path_name, prefix_watch) = path_object_name(path);
-        if matches!(attrs.verb.as_str(), "list" | "watch") && path_name.is_empty() {
-            attrs.name.clear();
-            if !prefix_watch {
-                attrs.verb = if first_query_bool(raw_query, "watch") { "watch" } else { "list" }.into();
-                if let Some(selector) = first_query_value(raw_query, "fieldSelector")
-                    && let Some(name) = super::selector::FieldSelector::stock_exact_name(&selector)
-                    && valid_path_segment_name(&name)
-                {
-                    attrs.name = name;
-                }
-            }
-        }
-        if method == "GET"
-            && attrs.resource == "pods"
-            && matches!(
-                attrs.subresource.as_str(),
-                "exec" | "attach" | "portforward"
-            )
-        {
-            // RBAC additionally checks create permission on WebSocket upgrades.
-            attrs.verb = "get".into();
-        }
+    } else if method == "GET"
+        && attrs.resource == "pods"
+        && matches!(attrs.subresource.as_str(), "exec" | "attach" | "portforward")
+    {
+        // RBAC additionally checks create permission on WebSocket upgrades.
+        attrs.verb = "get".into();
     }
     attrs
-}
-
-/// Object name from the URL and whether the watch verb itself is in the path.
-fn path_object_name(path: &str) -> (&str, bool) {
-    let parts: Vec<&str> = path
-        .trim_matches('/')
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    let mut rest: &[&str] = match parts.as_slice() {
-        ["api", _, rest @ ..] => rest,
-        ["apis", _, _, rest @ ..] => rest,
-        _ => return ("", false),
-    };
-    let prefix_watch = rest.first() == Some(&"watch");
-    if prefix_watch {
-        rest = rest.get(1..).unwrap_or(&[]);
-    }
-    if rest.first() == Some(&"namespaces") && rest.len() > 1 {
-        if rest.len() > 2 && !matches!(rest[2], "status" | "finalize") {
-            rest = &rest[2..];
-        }
-    }
-    (rest.get(1).copied().unwrap_or_default(), prefix_watch)
-}
-
-/// `path.IsValidPathSegmentName` from Kubernetes v1.33.13: not `.` or `..`,
-/// and not containing `/` or `%`.
-fn valid_path_segment_name(name: &str) -> bool {
-    name != "." && name != ".." && !name.contains(['/', '%'])
 }
 
 /// Owns the audit record for the whole of `RequestAudit::finish`.
@@ -1130,16 +1078,15 @@ mod tests {
 
     #[test]
     fn audit_attributes_extracts_exact_name_from_valid_multi_term_selector() {
-        let query = |selector: &str| HashMap::from([("fieldSelector".into(), selector.into())]);
         let path = "/api/v1/namespaces/default/pods";
-        let resolve = |path: &str, selector: &str| audit_attributes(
-            "GET", path, &query(selector), &format!("fieldSelector={selector}")
-        );
+        let resolve = |path: &str, selector: &str| {
+            let query = super::super::server::parse_query(Some(&format!("fieldSelector={selector}")));
+            audit_attributes("GET", path, &query)
+        };
 
         let multi = resolve(path, "metadata.name=target,status.phase=Running");
         assert_eq!(multi.name, "target");
-        // Unrelated RBAC attribute extraction stays unchanged.
-        assert_eq!(attributes_of("GET", path, &query("metadata.name=target,status.phase=Running")).name, "");
+
 
         let reordered = resolve(path, "status.phase=Running,metadata.name==target");
         assert_eq!(reordered.name, "target");
@@ -1157,13 +1104,8 @@ mod tests {
         let bad_escape = resolve(path, r"metadata.name=target,status.phase=a\x");
         assert_eq!(bad_escape.name, "");
 
-        // A single term is what RBAC copies raw. Audit still unescapes it.
         let escaped_equals = resolve(path, r"metadata.name=a\=b");
         assert_eq!(escaped_equals.name, "a=b");
-        assert_eq!(
-            attributes_of("GET", path, &query(r"metadata.name=a\=b")).name,
-            r"a\=b"
-        );
         assert_eq!(
             resolve(path, "metadata.name=名前").name,
             "名前"
@@ -1184,14 +1126,17 @@ mod tests {
         assert_eq!(legacy.verb, "watch");
         assert!(legacy.name.is_empty());
 
-        let first = audit_attributes(
-            "GET",
-            path,
-            &query("metadata.name=wrong"),
+        let query = super::super::server::parse_query(Some(
             "watch=true&watch=false&fieldSelector=metadata.name%3Dfirst&fieldSelector=metadata.name%3Dwrong",
-        );
+        ));
+        let first = audit_attributes("GET", path, &query);
         assert_eq!(first.verb, "watch");
         assert_eq!(first.name, "first");
+
+        let query = super::super::server::parse_query(Some("watch=true&fieldSelector=metadata.name%3Dfirst&timeoutSeconds=bad"));
+        let invalid_option = audit_attributes("GET", path, &query);
+        assert_eq!(invalid_option.verb, "watch");
+        assert!(invalid_option.name.is_empty());
     }
 
     #[test]
