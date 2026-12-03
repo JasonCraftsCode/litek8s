@@ -180,6 +180,23 @@ fn webhook_matches(api: &ApiState, hook: &Value, a: &Attributes, obj: &Value) ->
     true
 }
 
+/// True when a mutating or validating webhook would be called for this
+/// scale update. The controller isolates that write from the shared loop.
+pub(crate) fn scale_update_calls_webhook(api: &ApiState, rt: &ResourceType, namespace: &str, name: &str, obj: &Value) -> bool {
+    let attrs = Attributes { rt, operation: "UPDATE", namespace, name, sub: Some("scale"), old: Some(obj), dry_run: false, user: None };
+    for plural in ["mutatingwebhookconfigurations", "validatingwebhookconfigurations"] {
+        let (configs, _) = api.store().list("admissionregistration.k8s.io", plural, None);
+        for config in &configs {
+            for hook in config.get("webhooks").and_then(Value::as_array).into_iter().flatten() {
+                if webhook_matches(api, hook, &attrs, obj) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Run mutating then validating webhooks on `obj`; returns the (possibly
 /// patched) object.
 pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, obj: Value) -> Result<Value, ApiError> {
@@ -1864,6 +1881,13 @@ mod tests {
         api.create_object("blocks.example.test", "workers", Some("default"), json!({
             "apiVersion": "blocks.example.test/v1", "kind": "Worker", "metadata": {"name": "one"}, "spec": {"replicas": 2}
         })).unwrap();
+        // The preferred version is v2. Keep the stored object at v1, the storage
+        // version, so the scale read has to convert.
+        let key = ObjectKey::new("blocks.example.test", "workers", "default", "one");
+        let mut stored = api.store().get(&key).unwrap();
+        stored["apiVersion"] = json!("blocks.example.test/v1");
+        let rv = stored["metadata"]["resourceVersion"].as_str().unwrap().parse().unwrap();
+        api.store().update(key, stored, Some(rv)).unwrap();
         api.create_object("autoscaling", "horizontalpodautoscalers", Some("default"), json!({
             "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": {"name": "one", "namespace": "default"},
             "spec": {"scaleTargetRef": {"apiVersion": "blocks.example.test/v1", "kind": "Worker", "name": "one"}, "minReplicas": 1, "maxReplicas": 3}

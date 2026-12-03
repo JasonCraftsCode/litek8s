@@ -4806,6 +4806,18 @@ impl ApiState {
         self.ha.get().is_none_or(|c| c.is_leader())
     }
 
+    /// Raft term while this process leads a cluster. `None` on a single server.
+    /// A controller write captured under one term must not commit under the next.
+    pub(crate) fn leader_epoch(&self) -> Option<u64> {
+        self.ha.get().map(|cluster| cluster.status().term)
+    }
+
+    /// Whether a `Mutation.guard` is safe to replicate. A single server applies
+    /// its own guard. A cluster does only after every member advertises it.
+    pub(crate) fn mutation_guards_replicated(&self) -> bool {
+        self.ha.get().map(|cluster| cluster.mutation_guards_replicated()).unwrap_or(true)
+    }
+
     /// The pod CIDR of a server's own node: allocated by the leader in HA,
     /// so two servers never hand out the same block.
     async fn allocate_local_pod_cidr(&self, node: &str, previous: Option<&str>) -> Result<String> {
@@ -5470,6 +5482,39 @@ mod tests {
         assert_eq!(found.version, "v1");
     }
 
+    #[test]
+    fn discovery_restmapper_and_aggregated_share_kube_aware_preference() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let scale = |path: &str| json!({"specReplicasPath": path, "statusReplicasPath": ".status.replicas"});
+        api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, json!({
+            "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+            "metadata": {"name": "pools.order.example.test"},
+            "spec": {"group": "order.example.test", "scope": "Namespaced",
+                "names": {"plural": "pools", "kind": "Pool"},
+                "versions": [
+                    {"name": "v2beta1", "served": true, "storage": false, "schema": preserved_schema(), "subresources": {"scale": scale(".spec.beta")}},
+                    {"name": "foo", "served": true, "storage": false, "schema": preserved_schema()},
+                    {"name": "v1", "served": true, "storage": true, "schema": preserved_schema(), "subresources": {"scale": scale(".spec.stable")}},
+                    {"name": "bar", "served": true, "storage": false, "schema": preserved_schema()},
+                    {"name": "v10beta1", "served": true, "storage": false, "schema": preserved_schema()}
+                ]}
+        })).unwrap();
+        let expected = ["v1", "v10beta1", "v2beta1", "bar", "foo"];
+        let groups = discovery::group_list(&api.registry);
+        let group = groups["groups"].as_array().unwrap().iter().find(|g| g["name"] == "order.example.test").unwrap();
+        let listed: Vec<&str> = group["versions"].as_array().unwrap().iter().map(|v| v["version"].as_str().unwrap()).collect();
+        assert_eq!(listed, expected);
+        assert_eq!(group["preferredVersion"]["version"], "v1");
+        let aggregated = discovery::aggregated(&api.registry, false);
+        let item = aggregated["items"].as_array().unwrap().iter().find(|g| g["metadata"]["name"] == "order.example.test").unwrap();
+        let aggregated_versions: Vec<&str> = item["versions"].as_array().unwrap().iter().map(|v| v["version"].as_str().unwrap()).collect();
+        assert_eq!(aggregated_versions, expected);
+        assert_eq!(api.resource("order.example.test", "pools").unwrap().version, "v1");
+        assert_eq!(api.resource_for_kind("order.example.test", "Pool").unwrap().version, "v1");
+        let hpa = api.hpa_scale_resource(&json!({"apiVersion": "order.example.test/v2beta1", "kind": "Pool", "name": "p"})).unwrap();
+        assert_eq!(hpa.version, "v1");
+    }
+
     #[tokio::test]
     async fn scale_rejects_apply_media_and_projects_before_validation() {
         let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
@@ -5490,7 +5535,25 @@ mod tests {
         let rt = api.registry.find("example.test", "v1", "widgets").unwrap();
         let apply = api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/apply-patch+yaml", "spec:\n  replicas: 9\n")).await.unwrap_err();
         assert_eq!(apply.code, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let plain = api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/json", r#"{"spec":{"replicas":9}}"#)).await.unwrap_err();
+        assert_eq!(plain.code, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_eq!(api.get_object("example.test", "widgets", "default", "one").unwrap()["spec"]["replicas"], 1);
+        api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/strategic-merge-patch+json", r#"{"spec":{"replicas":2}}"#)).await.unwrap();
+        api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/merge-patch+json", r#"{"spec":{"replicas":3}}"#)).await.unwrap();
+        api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/json-patch+json", r#"[{"op":"replace","path":"/spec/replicas","value":4}]"#)).await.unwrap();
+        assert_eq!(api.get_object("example.test", "widgets", "default", "one").unwrap()["spec"]["replicas"], 4);
+
+        api.create_object("apps", "deployments", Some("default"), json!({
+            "metadata": {"name": "web"},
+            "spec": {"replicas": 1, "selector": {"matchLabels": {"app":"web"}}, "template": {
+                "metadata": {"labels": {"app":"web"}}, "spec": {"containers": [{"name":"app","image":"nginx"}]}
+            }}
+        })).unwrap();
+        let deploy = api.registry.find("apps", "v1", "deployments").unwrap();
+        let rejected = api.scale(&deploy, Some("default"), "web", &Method::PATCH, &scale_req(Method::PATCH, "application/apply-patch+yaml", "spec:\n  replicas: 9\n")).await.unwrap_err();
+        assert_eq!(rejected.code, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        api.scale(&deploy, Some("default"), "web", &Method::PATCH, &scale_req(Method::PATCH, "application/strategic-merge-patch+json", r#"{"spec":{"replicas":5}}"#)).await.unwrap();
+        assert_eq!(api.get_object("apps", "deployments", "default", "web").unwrap()["spec"]["replicas"], 5);
 
         api.store().create(ObjectKey::new("admissionregistration.k8s.io", "validatingadmissionpolicies", "", "projected"), json!({
             "metadata": {"name": "projected"},
@@ -5521,10 +5584,9 @@ mod tests {
             version("v1", true, ".spec.count"),
             version("v2", false, ".spec.capacity.wanted")
         ]))).unwrap();
-        api.create_object("example.test", "widgets", Some("default"), json!({
-            "apiVersion": "example.test/v1", "kind": "Widget", "metadata": {"name": "one"},
-            "spec": {"count": 1, "capacity": {"wanted": 1}}
-        })).unwrap();
+        let v1 = api.registry.find("example.test", "v1", "widgets").unwrap();
+        let created = r#"{"apiVersion":"example.test/v1","kind":"Widget","metadata":{"name":"one"},"spec":{"count":1,"capacity":{"wanted":1}}}"#;
+        api.create(&v1, Some("default"), &scale_req(Method::POST, "application/json", created)).await.unwrap();
         let v2 = api.registry.find("example.test", "v2", "widgets").unwrap();
         let body = r#"{"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"name":"one","namespace":"default"},"spec":{"replicas":4}}"#;
         api.scale(&v2, Some("default"), "one", &Method::PUT, &scale_req(Method::PUT, "application/json", body)).await.unwrap();

@@ -202,28 +202,23 @@ impl Registry {
             .cloned()
     }
 
-    /// The first registered version of a resource (the preferred one).
+    /// The preferred version of a resource: the server's RESTMapper choice,
+    /// the same kube-aware order as legacy and aggregated discovery.
     pub fn find_plural(&self, group: &str, plural: &str) -> Option<ResourceType> {
-        self.types
-            .read()
-            .unwrap()
-            .iter()
-            .find(|t| t.group == group && t.plural == plural)
-            .cloned()
+        self.preferred(|t| t.group == group && t.plural == plural)
     }
 
     pub fn find_kind(&self, group: &str, kind: &str) -> Option<ResourceType> {
-        self.types
-            .read()
-            .unwrap()
-            .iter()
-            .find(|t| t.group == group && t.kind == kind)
-            .cloned()
+        self.preferred(|t| t.group == group && t.kind == kind)
+    }
+
+    fn preferred(&self, pred: impl Fn(&ResourceType) -> bool) -> Option<ResourceType> {
+        self.types.read().unwrap().iter().filter(|t| pred(t)).max_by(|a, b| cmp_kube_aware(&a.version, &b.version)).cloned()
     }
 
     /// Namespaced local resources with a discoverable Scale endpoint.
-    /// Stable versions come before beta and alpha, as discovery's preferred
-    /// version does, so an HPA does not bind a listed-first v1beta1.
+    /// Preferred version first, using [`cmp_kube_aware`], so an HPA does not
+    /// bind a listed-first beta or a higher-major prerelease.
     pub(crate) fn scale_resources(&self, group: &str, kind: &str) -> Vec<ResourceType> {
         let mut found: Vec<_> = self.types.read().unwrap().iter().filter(|rt| {
             rt.group == group && rt.kind == kind && rt.namespaced && rt.has_scale && !rt.aggregated
@@ -232,8 +227,10 @@ impl Registry {
         found
     }
 
-    /// API groups in registration order, each with its versions (the first
-    /// is the preferred one). The core group is `""`.
+    /// API groups in registration order. Each group's versions are preferred
+    /// first ([`cmp_kube_aware`]): legacy `preferredVersion` is the first
+    /// entry, and aggregated discovery lists the same sequence. The core
+    /// group is `""`.
     pub fn groups(&self) -> Vec<(String, Vec<String>)> {
         let mut groups: Vec<(String, Vec<String>)> = Vec::new();
         for t in self.types.read().unwrap().iter() {
@@ -245,6 +242,9 @@ impl Registry {
                 }
                 None => groups.push((t.group.clone(), vec![t.version.clone()])),
             }
+        }
+        for (_, versions) in &mut groups {
+            versions.sort_by(|a, b| cmp_kube_aware(b, a));
         }
         groups
     }
@@ -356,8 +356,11 @@ pub(super) fn validate_scale_declarations(crd: &Value, previous: Option<&Value>)
     Ok(())
 }
 
-/// Preferred discovery order: kube-like GA, then beta, then alpha, higher
-/// numbers first. Anything else sorts after those, lexicographically.
+/// `CompareKubeAwareVersionStrings` at kubernetes `c029d48`. Greater means
+/// higher priority (preferred first when sorting with `cmp(b, a)`).
+/// Kube-like versions rank GA over beta over alpha, then higher major, then
+/// higher minor. Plain names sort after those, in ascending lexical order,
+/// so the lexicographically smaller name compares greater here.
 pub(crate) fn cmp_kube_aware(a: &str, b: &str) -> std::cmp::Ordering {
     if a == b {
         return std::cmp::Ordering::Equal;
@@ -366,16 +369,18 @@ pub(crate) fn cmp_kube_aware(a: &str, b: &str) -> std::cmp::Ordering {
         (Some(a), Some(b)) => a.cmp(&b),
         (Some(_), None) => std::cmp::Ordering::Greater,
         (None, Some(_)) => std::cmp::Ordering::Less,
-        (None, None) => a.cmp(b),
+        (None, None) => b.cmp(a),
     }
 }
 
-/// `(major, qualifier, minor)` with qualifier GA=2, beta=1, alpha=0.
-fn kube_version(version: &str) -> Option<(u64, u8, u64)> {
+/// `(qualifier, major, minor)` with qualifier GA=2, beta=1, alpha=0.
+/// Matches `^v([\d]+)(?:(alpha|beta)([\d]+))?$`: the qualifier outranks the
+/// major, so v1 is preferred to v2beta1.
+fn kube_version(version: &str) -> Option<(u8, u64, u64)> {
     let rest = version.strip_prefix('v')?;
     let (major, rest) = leading_number(rest)?;
     if rest.is_empty() {
-        return Some((major, 2, 0));
+        return Some((2, major, 0));
     }
     let (qualifier, rest) = if let Some(rest) = rest.strip_prefix("beta") {
         (1, rest)
@@ -385,7 +390,7 @@ fn kube_version(version: &str) -> Option<(u64, u8, u64)> {
         return None;
     };
     let (minor, rest) = leading_number(rest)?;
-    rest.is_empty().then_some((major, qualifier, minor))
+    rest.is_empty().then_some((qualifier, major, minor))
 }
 
 fn leading_number(text: &str) -> Option<(u64, &str)> {
@@ -473,9 +478,11 @@ mod tests {
 
     #[test]
     fn stable_versions_sort_ahead_of_beta_and_alpha() {
-        let mut versions = ["v1beta1", "v1alpha2", "foo", "v2", "v1", "v10beta1", "v1beta2"];
+        let mut versions = ["v1beta1", "v1alpha2", "foo", "v2", "v1", "v10beta1", "v1beta2", "bar", "v2beta1"];
         versions.sort_by(|a, b| cmp_kube_aware(b, a));
-        assert_eq!(versions, ["v10beta1", "v2", "v1", "v1beta2", "v1beta1", "v1alpha2", "foo"]);
+        assert_eq!(versions, ["v2", "v1", "v10beta1", "v2beta1", "v1beta2", "v1beta1", "v1alpha2", "bar", "foo"]);
         assert_eq!(cmp_kube_aware("v1", "v1"), Ordering::Equal);
+        assert_eq!(cmp_kube_aware("v1", "v2beta1"), Ordering::Greater);
+        assert_eq!(cmp_kube_aware("bar", "foo"), Ordering::Greater);
     }
 }

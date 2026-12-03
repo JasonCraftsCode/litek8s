@@ -916,6 +916,40 @@ pub fn release_versioned_paths(
     entries.retain(|entry| !entry.set.is_empty());
 }
 
+/// Record a scale update as ownership of `path` only. A conversion may
+/// rewrite unrelated fields while the replica count is applied; those paths
+/// stay with the managers that already owned them.
+pub fn claim_scale(entries: &mut Vec<Entry>, manager: &str, api_version: &str, path: &[String], now: &str) {
+    let path: Vec<Pe> = path.iter().map(|field| Pe::Field(field.clone())).collect();
+    if path.is_empty() {
+        return;
+    }
+    let mine = |entry: &Entry| {
+        entry.manager == manager && entry.operation == "Update" && entry.subresource == "scale" && entry.api_version == api_version
+    };
+    for entry in entries.iter_mut() {
+        if !mine(entry) {
+            entry.set.drop_path(&path);
+        }
+    }
+    let mut set = Set::default();
+    set.insert(&path);
+    if let Some(entry) = entries.iter_mut().find(|entry| mine(entry)) {
+        entry.set = set;
+        entry.time = Some(now.to_string());
+    } else {
+        entries.push(Entry {
+            manager: manager.to_string(),
+            operation: "Update".into(),
+            api_version: api_version.to_string(),
+            time: Some(now.to_string()),
+            subresource: "scale".into(),
+            set,
+        });
+    }
+    entries.retain(|entry| !entry.set.is_empty());
+}
+
 /// managedFields after an update (create, update, patch) from `old` to
 /// `new`: the manager owns what it added or changed, nobody else does.
 pub fn update(old: &Value, new: &Value, base: Vec<Entry>, req: &Request, ty: Ty) -> Vec<Entry> {
@@ -1096,6 +1130,27 @@ mod tests {
         assert_eq!(e.len(), 2);
         assert_eq!(e[0].set.to_fields_v1(), json!({"f:data": {}, "f:metadata": {"f:labels": {".": {}, "f:x": {}}}}));
         assert_eq!(e[1].set.to_fields_v1(), json!({"f:data": {"f:j": {}, "f:k": {}}}));
+    }
+
+    #[test]
+    fn claim_scale_owns_only_the_replica_path() {
+        let mut converter = Set::default();
+        converter.insert(&[Pe::Field("spec".into()), Pe::Field("note".into())]);
+        converter.insert(&[Pe::Field("spec".into()), Pe::Field("replicas".into())]);
+        let mut entries = vec![Entry {
+            manager: "converter".into(),
+            operation: "Update".into(),
+            api_version: "example.test/v2".into(),
+            time: Some("t0".into()),
+            subresource: String::new(),
+            set: converter,
+        }];
+        claim_scale(&mut entries, "horizontal-pod-autoscaler", "example.test/v1", &["spec".into(), "replicas".into()], "t1");
+        let converter = entries.iter().find(|entry| entry.manager == "converter").unwrap();
+        assert!(converter.set.has(&[Pe::Field("spec".into()), Pe::Field("note".into())]));
+        assert!(!converter.set.has(&[Pe::Field("spec".into()), Pe::Field("replicas".into())]));
+        let scale = entries.iter().find(|entry| entry.subresource == "scale").unwrap();
+        assert_eq!(scale.set.to_fields_v1(), json!({"f:spec": {"f:replicas": {}}}));
     }
 
     #[test]

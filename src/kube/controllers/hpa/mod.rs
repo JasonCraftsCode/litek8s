@@ -35,12 +35,49 @@ struct Request {
     received: oneshot::Receiver<anyhow::Result<PodSamples>>,
 }
 
+/// HPA and scale target this async read or write was started for.
+/// A retarget, replacement, metadata edit, or served-version change makes
+/// a later completion belong to a different subject, so it is dropped.
+#[derive(Clone, PartialEq, Eq)]
+struct ScaleSelection {
+    hpa_uid: String,
+    hpa_rv: u64,
+    api_version: String,
+    kind: String,
+    target_name: String,
+    group: String,
+    version: String,
+    plural: String,
+    definition_rv: Option<u64>,
+}
+
+impl ScaleSelection {
+    fn new(api: &ApiState, hpa: &Value, reference: &Value, resource: &crate::kube::registry::ResourceType) -> Self {
+        Self {
+            hpa_uid: util::uid(hpa),
+            hpa_rv: crate::kube::store::resource_version(hpa).unwrap_or(0),
+            api_version: reference["apiVersion"].as_str().unwrap_or("").into(),
+            kind: reference["kind"].as_str().unwrap_or("").into(),
+            target_name: reference["name"].as_str().unwrap_or("").into(),
+            group: resource.group.clone(),
+            version: resource.version.clone(),
+            plural: resource.plural.clone(),
+            definition_rv: api.scale_definition_rv(resource),
+        }
+    }
+}
+
 struct ScaleRead {
-    task: JoinHandle<Result<ScaleSnapshot, ApiError>>,
+    selection: ScaleSelection,
+    /// `None` after the task has been taken to be awaited. Drop aborts only
+    /// a handle that is still here, so awaiting does not cancel the result.
+    task: Option<JoinHandle<Result<ScaleSnapshot, ApiError>>>,
 }
 
 struct ScaleWrite {
-    task: JoinHandle<Result<(), ApiError>>,
+    selection: ScaleSelection,
+    target_uid: String,
+    task: Option<JoinHandle<Result<(), ApiError>>>,
     from: i64,
     desired: i64,
     reason: String,
@@ -49,6 +86,22 @@ struct ScaleWrite {
 impl Drop for Request {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+impl Drop for ScaleRead {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for ScaleWrite {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -80,19 +133,46 @@ impl Controller {
         self.scale_writes.remove(&key);
     }
 
-    /// `None` when nothing is in flight. `Some(None)` while the webhook runs.
-    /// `Some(Some(...))` is a finished write: result, previous replicas,
-    /// written replicas, and reason.
-    async fn take_scale_write(&mut self, key: &(String, String)) -> Option<Option<(Result<(), ApiError>, i64, i64, String)>> {
-        let Some(write) = self.scale_writes.remove(key) else { return None };
-        if !write.task.is_finished() {
-            self.scale_writes.insert(key.clone(), write);
-            return Some(None);
+    /// Drop async scale work that belongs to a different HPA or target.
+    fn retain_scale_work(&mut self, key: &(String, String), selection: &ScaleSelection) {
+        if self.scale_reads.get(key).is_some_and(|read| &read.selection != selection) {
+            self.scale_reads.remove(key);
         }
-        let result = write.task.await.unwrap_or_else(|error| {
+        if self.scale_writes.get(key).is_some_and(|write| &write.selection != selection) {
+            self.scale_writes.remove(key);
+        }
+    }
+
+    fn scale_busy(&self, key: &(String, String)) -> bool {
+        self.scale_reads.get(key).is_some_and(|read| task_running(&read.task))
+            || self.scale_writes.get(key).is_some_and(|write| task_running(&write.task))
+    }
+
+    /// A finished write for this subject. A different target uid is a
+    /// replacement: the result is discarded and not recorded as this target's scale.
+    async fn take_finished_write(
+        &mut self,
+        key: &(String, String),
+        selection: &ScaleSelection,
+        target_uid: &str,
+    ) -> Option<(Result<(), ApiError>, i64, i64, String)> {
+        let matches = self.scale_writes.get(key).is_some_and(|write| &write.selection == selection && write.target_uid == target_uid);
+        if !matches {
+            if self.scale_writes.contains_key(key) {
+                self.scale_writes.remove(key);
+            }
+            return None;
+        }
+        let mut write = self.scale_writes.remove(key).unwrap();
+        if !write.task.as_ref().is_some_and(|task| task.is_finished()) {
+            self.scale_writes.insert(key.clone(), write);
+            return None;
+        }
+        let task = write.task.take().unwrap();
+        let result = task.await.unwrap_or_else(|error| {
             Err(ApiError::new(hyper::StatusCode::INTERNAL_SERVER_ERROR, "InternalError", error.to_string()))
         });
-        Some(Some((result, write.from, write.desired, write.reason)))
+        Some((result, write.from, write.desired, std::mem::take(&mut write.reason)))
     }
 
     fn samples(
@@ -164,9 +244,6 @@ impl Controller {
         let hpa = api::canonical(hpa);
         let mut status = Status::new(&hpa);
         let key = (namespace.to_string(), name.to_string());
-        if self.scale_writes.get(&key).is_some_and(|write| !write.task.is_finished()) {
-            return Ok(Some(AGGREGATE_POLL));
-        }
         let reference = &hpa["spec"]["scaleTargetRef"];
         let target_name = reference["name"].as_str().unwrap_or_default();
         let Some(resource) = api.hpa_scale_resource(reference) else {
@@ -178,14 +255,21 @@ impl Controller {
                 "discovery has no eligible namespaced /scale endpoint for this target",
             );
         };
+        let selection = ScaleSelection::new(api, &hpa, reference, &resource);
+        self.retain_scale_work(&key, &selection);
+        if self.scale_busy(&key) {
+            return Ok(Some(AGGREGATE_POLL));
+        }
         let snapshot = if api.scale_read_needs_webhook(&resource, Some(namespace), target_name) {
-            if let Some(read) = self.scale_reads.remove(&key) {
-                if !read.task.is_finished() {
+            if let Some(mut read) = self.scale_reads.remove(&key) {
+                if !read.task.as_ref().is_some_and(|task| task.is_finished()) {
                     self.scale_reads.insert(key, read);
                     return Ok(Some(AGGREGATE_POLL));
                 }
-                match read.task.await {
-                    Ok(Ok(snapshot)) if !snapshot.is_deleting() => snapshot,
+                let task = read.task.take().unwrap();
+                match task.await {
+                    Ok(Ok(snapshot)) if !snapshot.is_deleting() && snapshot_is_current(api, &snapshot) => snapshot,
+                    Ok(Ok(snapshot)) if !snapshot.is_deleting() => return Ok(Some(AGGREGATE_POLL)),
                     Ok(result) => {
                         self.forget(namespace, name);
                         let message = match result {
@@ -201,8 +285,8 @@ impl Controller {
                 }
             } else {
                 let (state, rt, ns, target) = (api.clone(), resource.clone(), namespace.to_string(), target_name.to_string());
-                let task = tokio::spawn(async move { state.load_scale(&rt, Some(&ns), &target).await });
-                self.scale_reads.insert(key, ScaleRead { task });
+                let task = crate::kube::ha::spawn_as_leader(async move { state.load_scale(&rt, Some(&ns), &target).await });
+                self.scale_reads.insert(key, ScaleRead { selection, task: Some(task) });
                 return Ok(Some(AGGREGATE_POLL));
             }
         } else {
@@ -311,6 +395,29 @@ impl Controller {
             history: History::start(&hpa, now, current),
             sampled_at: None,
         });
+        // A webhook write can finish while metrics are still missing. Record
+        // it before those exits so status and history show the success.
+        let mut accepted = None;
+        if let Some((result, from, written, written_reason)) = self.take_finished_write(&key, &selection, target_uid).await {
+            match result {
+                Ok(()) => {
+                    self.history.get_mut(&key).unwrap().history.record_scale(now, written - from);
+                    status.last_scale_time = Some(json!(util::rfc3339(util::now())));
+                    let message = format!("New size: {written}; reason: {written_reason}");
+                    util::record_event(api, &hpa, "Normal", "SuccessfulRescale", &message, COMPONENT);
+                    status.condition("AbleToScale", "True", "SucceededRescale", "the target scale was updated");
+                    accepted = Some(written);
+                }
+                Err(error) if error.is_conflict() => {
+                    self.history.get_mut(&key).unwrap().sampled_at = None;
+                    return Err(error);
+                }
+                Err(error) => {
+                    status.warning(api, &hpa, "AbleToScale", "FailedRescale", &error.to_string());
+                    return status.write(api, &hpa, current);
+                }
+            }
+        }
         let update = current.clamp(min, max);
         let (desired, reason) = if update != current {
             // Explicit replica bounds take precedence over metric decisions.
@@ -348,15 +455,21 @@ impl Controller {
                     "DesiredWithinRange",
                     "replicas are unchanged",
                 );
-                return status.write(api, &hpa, current);
+                return status.write(api, &hpa, accepted.unwrap_or(current));
             };
             if let Some(previous) = self.history.get(&key).and_then(|entry| entry.sampled_at) {
                 let remaining = INTERVAL.saturating_sub(previous.elapsed());
                 if !remaining.is_zero() {
+                    if let Some(written) = accepted {
+                        return status.write(api, &hpa, written);
+                    }
                     return Ok(Some(remaining));
                 }
             }
             let Some(samples) = self.samples(api, namespace, name) else {
+                if let Some(written) = accepted {
+                    return status.write(api, &hpa, written);
+                }
                 return Ok(Some(AGGREGATE_POLL));
             };
             let entry = self.history.get_mut(&key).unwrap();
@@ -381,7 +494,7 @@ impl Controller {
                         "DesiredWithinRange",
                         "replicas are unchanged",
                     );
-                    return status.write(api, &hpa, current);
+                    return status.write(api, &hpa, accepted.unwrap_or(current));
                 }
             };
             status.condition(
@@ -418,20 +531,29 @@ impl Controller {
                 _ => "the desired replica count is within the acceptable range",
             },
         );
-        let parked = self.take_scale_write(&key).await;
-        let scale_result = match parked {
-            Some(None) => return Ok(Some(AGGREGATE_POLL)),
-            Some(Some((result, from, written, written_reason))) => Some((result, from, written, written_reason)),
-            None if desired != current && api.scale_write_needs_webhook(&resource) => {
-                let (state, rt, snap, autoscaler) = (api.clone(), resource.clone(), snapshot.clone(), hpa.clone());
-                let task = tokio::spawn(async move { state.update_hpa_scale(&rt, &snap, &autoscaler, desired).await });
-                self.scale_writes.insert(key, ScaleWrite { task, from: current, desired, reason: reason.to_string() });
-                return Ok(Some(AGGREGATE_POLL));
-            }
-            None if desired != current => {
-                Some((api.update_hpa_scale(&resource, &snapshot, &hpa, desired).await, current, desired, reason.to_string()))
-            }
-            None => None,
+        let remote = api.scale_update_is_remote(&resource, namespace, target_name, scale);
+        let scale_result = if desired != current && remote {
+            let epoch = api.leader_epoch();
+            let (state, rt, snap, autoscaler) = (api.clone(), resource.clone(), snapshot.clone(), hpa.clone());
+            let task = crate::kube::ha::spawn_as_leader(async move {
+                state.update_hpa_scale(&rt, &snap, &autoscaler, desired, epoch).await
+            });
+            self.scale_writes.insert(
+                key,
+                ScaleWrite {
+                    selection,
+                    target_uid: target_uid.into(),
+                    task: Some(task),
+                    from: current,
+                    desired,
+                    reason: reason.to_string(),
+                },
+            );
+            return Ok(Some(AGGREGATE_POLL));
+        } else if desired != current {
+            Some((api.update_hpa_scale(&resource, &snapshot, &hpa, desired, api.leader_epoch()).await, current, desired, reason.to_string()))
+        } else {
+            None
         };
         if let Some((result, from, written, written_reason)) = scale_result {
             match result {
@@ -454,6 +576,14 @@ impl Controller {
         }
         status.write(api, &hpa, desired)
     }
+}
+
+fn task_running<T>(task: &Option<JoinHandle<T>>) -> bool {
+    task.as_ref().is_some_and(|task| !task.is_finished())
+}
+
+fn snapshot_is_current(api: &ApiState, snapshot: &ScaleSnapshot) -> bool {
+    snapshot.matches_store(api.store())
 }
 
 struct Status {
@@ -685,7 +815,14 @@ mod tests {
         let mut rollout = scaled.clone();
         rollout["spec"]["template"]["spec"]["containers"][0]["image"] = json!("nginx:1.27-alpine");
         api.update_object("apps", "deployments", rollout)?;
-        let stale = api.update_hpa_scale(&resource, &snapshot, &hpa, 2).await;
+        let fresh = api.load_scale(&resource, Some("default"), "web").await?;
+        let fenced = api.update_hpa_scale(&resource, &fresh, &hpa, 2, Some(1)).await;
+        assert!(fenced.is_err_and(|e| e.is_conflict()));
+        assert_eq!(
+            api.get_object("apps", "deployments", "default", "web").unwrap()["spec"]["replicas"],
+            3
+        );
+        let stale = api.update_hpa_scale(&resource, &snapshot, &hpa, 2, None).await;
         assert!(stale.is_err_and(|e| e.is_conflict()));
         let current = api
             .get_object("apps", "deployments", "default", "web")
@@ -811,7 +948,7 @@ mod tests {
             snapshot.view()?["metadata"]["uid"],
             replacement["metadata"]["uid"]
         );
-        let stale = api.update_hpa_scale(&resource, &snapshot, &hpa, 3).await;
+        let stale = api.update_hpa_scale(&resource, &snapshot, &hpa, 3, None).await;
         assert!(stale.is_err_and(|e| e.is_conflict()));
         controller.reconcile(&api, "default", "web").await?;
         let replacement = api
@@ -955,5 +1092,148 @@ mod tests {
             scale(1).await?;
         }
         Ok(())
+    }
+
+    fn deployment(api: &ApiState, name: &str) -> anyhow::Result<()> {
+        api.create_object("apps", "deployments", Some("default"), json!({
+            "metadata": {"name": name},
+            "spec": {"replicas": 1, "selector": {"matchLabels": {"app": name}}, "template": {
+                "metadata": {"labels": {"app": name}},
+                "spec": {"containers": [{"name": "app", "image": "nginx"}]}
+            }},
+        }))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completed_scale_is_recorded_when_metrics_are_missing() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        deployment(&api, "web")?;
+        api.create_object(GROUP, PLURAL, Some("default"), json!({
+            "metadata": {"name": "web"},
+            "spec": {"scaleTargetRef": {"apiVersion":"apps/v1", "kind":"Deployment", "name":"web"},
+                "minReplicas": 1, "maxReplicas": 4,
+                "metrics": [{"type":"Resource","resource":{"name":"cpu","target":{"type":"Utilization","averageUtilization":50}}}]}
+        }))?;
+        let hpa = api::canonical(api.get_object(GROUP, PLURAL, "default", "web").unwrap());
+        let reference = &hpa["spec"]["scaleTargetRef"];
+        let resource = api.hpa_scale_resource(reference).unwrap();
+        let selection = ScaleSelection::new(&api, &hpa, reference, &resource);
+        let snapshot = api.load_scale(&resource, Some("default"), "web").await?;
+        let target_uid = util::uid(snapshot.view()?);
+        let (state, rt, snap, autoscaler) = (api.clone(), resource, snapshot, hpa);
+        let task = crate::kube::ha::spawn_as_leader(async move {
+            state.update_hpa_scale(&rt, &snap, &autoscaler, 3, None).await
+        });
+        let key = ("default".to_string(), "web".to_string());
+        let mut controller = Controller::default();
+        controller.scale_writes.insert(key.clone(), ScaleWrite {
+            selection,
+            target_uid,
+            task: Some(task),
+            from: 1,
+            desired: 3,
+            reason: "TooFewReplicas".into(),
+        });
+        for _ in 0..100 {
+            if controller.scale_writes.get(&key).is_some_and(|write| write.task.as_ref().is_some_and(|task| task.is_finished())) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(controller.scale_writes.get(&key).is_some_and(|write| write.task.as_ref().is_some_and(|task| task.is_finished())));
+        assert_eq!(controller.reconcile(&api, "default", "web").await?, Some(INTERVAL));
+        let hpa = api.get_object(GROUP, PLURAL, "default", "web").unwrap();
+        assert_eq!(util::condition(&hpa, "AbleToScale").unwrap()["reason"], "SucceededRescale");
+        assert_eq!(hpa["status"]["desiredReplicas"], 3);
+        assert!(hpa["status"]["lastScaleTime"].is_string());
+        assert_eq!(api.get_object("apps", "deployments", "default", "web").unwrap()["spec"]["replicas"], 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retarget_and_replacement_do_not_replay_a_finished_scale() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        deployment(&api, "web")?;
+        api.create_object(GROUP, PLURAL, Some("default"), json!({
+            "metadata": {"name": "web"},
+            "spec": {"scaleTargetRef": {"apiVersion":"apps/v1", "kind":"Deployment", "name":"web"},
+                "minReplicas": 1, "maxReplicas": 4,
+                "metrics": [{"type":"Resource","resource":{"name":"cpu","target":{"type":"Utilization","averageUtilization":50}}}]}
+        }))?;
+        let mut controller = Controller::default();
+        let key = ("default".to_string(), "web".to_string());
+        let hpa = api::canonical(api.get_object(GROUP, PLURAL, "default", "web").unwrap());
+        let resource = api.hpa_scale_resource(&hpa["spec"]["scaleTargetRef"]).unwrap();
+        let mut selection = ScaleSelection::new(&api, &hpa, &hpa["spec"]["scaleTargetRef"], &resource);
+        selection.target_name = "other".into();
+        let task = crate::kube::ha::spawn_as_leader(async { Ok::<(), ApiError>(()) });
+        tokio::task::yield_now().await;
+        controller.scale_writes.insert(key.clone(), ScaleWrite {
+            selection,
+            target_uid: "stale".into(),
+            task: Some(task),
+            from: 1,
+            desired: 4,
+            reason: "TooFewReplicas".into(),
+        });
+        controller.reconcile(&api, "default", "web").await?;
+        assert_eq!(api.get_object("apps", "deployments", "default", "web").unwrap()["spec"]["replicas"], 1);
+        let hpa = api.get_object(GROUP, PLURAL, "default", "web").unwrap();
+        assert_ne!(util::condition(&hpa, "AbleToScale").unwrap()["reason"], "SucceededRescale");
+
+        let hpa = api::canonical(hpa);
+        let resource = api.hpa_scale_resource(&hpa["spec"]["scaleTargetRef"]).unwrap();
+        let selection = ScaleSelection::new(&api, &hpa, &hpa["spec"]["scaleTargetRef"], &resource);
+        let task = crate::kube::ha::spawn_as_leader(async { Ok::<(), ApiError>(()) });
+        tokio::task::yield_now().await;
+        controller.scale_writes.insert(key, ScaleWrite {
+            selection,
+            target_uid: "replaced".into(),
+            task: Some(task),
+            from: 1,
+            desired: 4,
+            reason: "TooFewReplicas".into(),
+        });
+        controller.reconcile(&api, "default", "web").await?;
+        assert_eq!(api.get_object("apps", "deployments", "default", "web").unwrap()["spec"]["replicas"], 1);
+        let hpa = api.get_object(GROUP, PLURAL, "default", "web").unwrap();
+        assert_ne!(util::condition(&hpa, "AbleToScale").unwrap()["reason"], "SucceededRescale");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_the_controller_cancels_an_inflight_scale_write() {
+        let (send, received) = oneshot::channel::<()>();
+        let task = crate::kube::ha::spawn_as_leader(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let _ = send.send(());
+            Ok::<(), ApiError>(())
+        });
+        let mut controller = Controller::default();
+        controller.scale_writes.insert(
+            ("default".into(), "web".into()),
+            ScaleWrite {
+                selection: ScaleSelection {
+                    hpa_uid: String::new(),
+                    hpa_rv: 0,
+                    api_version: String::new(),
+                    kind: String::new(),
+                    target_name: String::new(),
+                    group: String::new(),
+                    version: String::new(),
+                    plural: String::new(),
+                    definition_rv: None,
+                },
+                target_uid: String::new(),
+                task: Some(task),
+                from: 1,
+                desired: 2,
+                reason: "test".into(),
+            },
+        );
+        drop(controller);
+        let closed = tokio::time::timeout(Duration::from_millis(200), received).await;
+        assert!(closed.is_ok_and(|result| result.is_err()), "the scale write kept running after the leader stopped");
     }
 }

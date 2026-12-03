@@ -343,7 +343,7 @@ impl Cluster {
             .context("failed to start raft")?;
         // The log store pauses ticks while it saves a vote.
         let _ = raft_slot.set(raft.clone());
-        let me = ServerNode { name: opts.name.clone(), addr: opts.advertise.clone(), raft: opts.advertise_raft.clone() };
+        let me = ServerNode { name: opts.name.clone(), addr: opts.advertise.clone(), raft: opts.advertise_raft.clone(), mutation: types::MUTATION_GUARD };
         if fresh && opts.cluster_init {
             raft.initialize(BTreeMap::from([(id, me.clone())])).await.context("failed to initialize the cluster")?;
             raft.wait(Some(Duration::from_secs(30)))
@@ -707,6 +707,12 @@ impl Cluster {
                 continue;
             }
             eprintln!("apiserver: this server is the leader; starting controllers");
+            // Refresh this member's guard generation before singletons write.
+            // Other members do the same when they lead. Until every member
+            // has, guarded mutations stay out of the log.
+            if let Err(e) = self.advertise_mutation_guard().await {
+                eprintln!("apiserver: could not advertise mutation guard support: {e:#}");
+            }
             let work = LEADER_ONLY.scope((), make());
             tokio::select! {
                 _ = work => {}
@@ -763,7 +769,7 @@ impl Cluster {
             self.raft.change_membership(ChangeMembers::RemoveVoters(stale.clone()), false).await?;
         }
         eprintln!("apiserver: adding server {} ({}) as a learner", req.name, req.addr);
-        self.raft.add_learner(req.id, ServerNode { name: req.name.clone(), addr: req.addr.clone(), raft: req.raft.clone() }, true).await?;
+        self.raft.add_learner(req.id, ServerNode { name: req.name.clone(), addr: req.addr.clone(), raft: req.raft.clone(), mutation: types::MUTATION_GUARD }, true).await?;
         self.raft.change_membership(ChangeMembers::AddVoterIds(BTreeSet::from([req.id])), false).await?;
         eprintln!("apiserver: server {} is a voter", req.name);
         Ok(())
@@ -802,6 +808,47 @@ impl Cluster {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+}
+
+impl Cluster {
+    /// Every current member applies `Mutation.guard`. A missing generation
+    /// is an older binary, or a member that has not led since it upgraded.
+    pub fn mutation_guards_replicated(&self) -> bool {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow();
+        types::every_member_applies_guards(metrics.membership_config.membership().nodes().map(|(_, node)| node))
+    }
+
+    /// Publish this process's guard generation. `SetNodes` replaces this
+    /// member's record and leaves every other member in place.
+    async fn advertise_mutation_guard(&self) -> Result<()> {
+        let metrics = self.raft.metrics().borrow().clone();
+        let membership = metrics.membership_config.membership();
+        let Some(mut node) = membership.nodes().find(|(id, _)| **id == self.id).map(|(_, node)| node.clone()) else {
+            return Ok(());
+        };
+        if node.mutation >= types::MUTATION_GUARD {
+            return Ok(());
+        }
+        node.mutation = types::MUTATION_GUARD;
+        self.raft.change_membership(ChangeMembers::SetNodes(BTreeMap::from([(self.id, node)])), false).await?;
+        Ok(())
+    }
+}
+
+/// Spawn `fut` on the controller's leader-only write fence.
+/// `tokio::spawn` drops that task-local, and a deposed leader would forward
+/// the child write to the new leader.
+pub fn spawn_as_leader<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    if LEADER_ONLY.try_with(|_| ()).is_ok() {
+        tokio::spawn(LEADER_ONLY.scope((), fut))
+    } else {
+        tokio::spawn(fut)
     }
 }
 

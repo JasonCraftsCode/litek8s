@@ -5,6 +5,10 @@ use serde_json::Value;
 
 use crate::kube::store::{Mutation, StoreError};
 
+/// Members at this generation apply `Mutation.guard`. An older member
+/// ignores that field and can commit a different object at the same index.
+pub const MUTATION_GUARD: u32 = 1;
+
 /// A member of the control plane.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerNode {
@@ -15,6 +19,44 @@ pub struct ServerNode {
     /// `host:port` of its Raft listener (default: the API port + 1).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raft: String,
+    /// [`MUTATION_GUARD`] on a process that applies guarded mutations.
+    /// Absent on a member started by an older binary.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mutation: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// True when every member that will apply the log understands guards.
+/// An empty membership does not: there is nobody to agree with.
+pub fn every_member_applies_guards<'a>(nodes: impl IntoIterator<Item = &'a ServerNode>) -> bool {
+    let mut saw = false;
+    for node in nodes {
+        saw = true;
+        if node.mutation < MUTATION_GUARD {
+            return false;
+        }
+    }
+    saw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_old_member_disables_replicated_guards() {
+        let current = ServerNode { name: "a".into(), mutation: MUTATION_GUARD, ..ServerNode::default() };
+        let upgraded = ServerNode { name: "b".into(), mutation: MUTATION_GUARD, ..ServerNode::default() };
+        assert!(every_member_applies_guards([&current, &upgraded]));
+        let old = ServerNode { name: "c".into(), ..ServerNode::default() };
+        assert!(!every_member_applies_guards([&current, &old]));
+        assert!(!every_member_applies_guards(std::iter::empty()));
+        let decoded: ServerNode = serde_json::from_str(r#"{"name":"c","addr":"10.0.0.3:6443"}"#).unwrap();
+        assert_eq!(decoded.mutation, 0);
+    }
 }
 
 impl ServerNode {

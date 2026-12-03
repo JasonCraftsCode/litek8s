@@ -108,6 +108,13 @@ pub enum MutationKind {
 /// Another object's resourceVersion that must still match when this
 /// mutation is applied. A Scale write carries the CRD revision it read the
 /// replica path from, so a mapping change cannot commit underneath it.
+///
+/// Older voters deserialize the log with this field absent and ignore it.
+/// They would commit the object at an index where a current voter returns
+/// conflict, splitting resourceVersions. Leaders attach a guard only when
+/// every member advertises [`crate::kube::ha::types::MUTATION_GUARD`]. Until
+/// then the proposer still rejects a moved definition before the entry is
+/// written, and the entry itself stays one every member applies the same way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevisionGuard {
     pub key: ObjectKey,
@@ -1127,6 +1134,43 @@ mod tests {
         assert_eq!(store.current_rv(), 3);
         let c = store.create(key("c"), cm("c")).unwrap();
         assert_eq!(resource_version(&c), Some(4));
+    }
+
+    #[test]
+    fn an_old_decoder_drops_the_guard_and_commits_a_different_result() {
+        let store = Store::open(None).unwrap();
+        let crd_key = ObjectKey::new("apiextensions.k8s.io", "customresourcedefinitions", "", "widgets.example");
+        store.create(crd_key.clone(), json!({"metadata": {"name": "widgets.example"}})).unwrap();
+        let crd_rv = store.resource_version_of(&crd_key).unwrap();
+        store.create(key("widget"), cm("widget")).unwrap();
+        let widget_rv = store.resource_version_of(&key("widget")).unwrap();
+        let mut crd = store.get(&crd_key).unwrap();
+        crd["spec"] = json!({"changed": true});
+        store.update(crd_key.clone(), crd, Some(crd_rv)).unwrap();
+
+        let mut mutation = Mutation::new(MutationKind::Update, key("widget"), Some(cm("scaled")), Some(widget_rv)).unwrap();
+        mutation.guard = Some(RevisionGuard { key: crd_key, rv: crd_rv });
+        let bytes = serde_json::to_vec(&mutation).unwrap();
+        let rv_before = store.current_rv();
+        assert!(matches!(store.apply(&mutation), Err(StoreError::Conflict)));
+        assert_eq!(store.current_rv(), rv_before, "a rejected guard does not consume a resourceVersion");
+        assert_eq!(store.get(&key("widget")).unwrap()["metadata"]["name"], "widget");
+
+        // The previous binary's Mutation has no guard field. Serde drops it.
+        #[derive(serde::Deserialize)]
+        struct OldMutation {
+            kind: MutationKind,
+            key: ObjectKey,
+            #[serde(default)]
+            expected_rv: Option<u64>,
+            #[serde(default)]
+            object: Option<Box<serde_json::value::RawValue>>,
+        }
+        let old: OldMutation = serde_json::from_slice(&bytes).unwrap();
+        let ignored = Mutation { kind: old.kind, key: old.key, expected_rv: old.expected_rv, object: old.object, guard: None };
+        let stored = store.apply(&ignored).unwrap();
+        assert_eq!(stored["metadata"]["name"], "scaled");
+        assert_ne!(store.current_rv(), rv_before);
     }
 }
 

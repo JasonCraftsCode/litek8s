@@ -219,3 +219,12 @@ shortened (`LITEK8S_RAFT_HEARTBEAT_MS=100`); bench/HA.md measures both.
   authenticated (trusted with the cluster secret), so client certificates
   work against any server. Every server derives the same client CA from the
   shared service account key.
+- A Scale write can carry another object's resourceVersion (`Mutation.guard`)
+  so a CRD mapping change cannot commit underneath it. An older member
+  ignores that field and would apply a different result at the same log
+  index. Mixed-version clusters therefore omit the guard until every member
+  has advertised the new generation, which each server does the next time it
+  leads. Until then the leader still refuses the write when it can see that
+  the definition moved, and every member applies the log entry the same way.
+  No separate feature gate is required; finishing the rolling upgrade is the
+  migration.

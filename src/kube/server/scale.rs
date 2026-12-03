@@ -9,8 +9,15 @@ use crate::kube::{aggregator, registry::ScalePaths};
 #[derive(Clone, Copy)]
 enum ScaleWrite<'a> {
     Http(&'a Req),
-    Hpa(&'a Value),
+    Hpa { hpa: &'a Value, epoch: Option<u64> },
 }
+
+/// Patch types the autoscaling/v1 Scale object accepts for both built-in
+/// and custom targets. The parent CRD's lack of strategic merge does not
+/// apply: the patched object is Scale. Apply and any other media are rejected.
+const SCALE_JSON_PATCH: &str = "application/json-patch+json";
+const SCALE_MERGE_PATCH: &str = "application/merge-patch+json";
+const SCALE_STRATEGIC_PATCH: &str = "application/strategic-merge-patch+json";
 
 #[derive(Clone)]
 pub(crate) struct ScaleSnapshot {
@@ -26,6 +33,12 @@ pub(crate) struct ScaleSnapshot {
 impl ScaleSnapshot {
     pub(crate) fn is_deleting(&self) -> bool {
         super::super::controllers::util::is_deleting(&self.object)
+    }
+
+    /// The stored object is still the one this snapshot read.
+    pub(crate) fn matches_store(&self, store: &crate::kube::store::Store) -> bool {
+        let Some(live) = store.get(&self.key) else { return false };
+        meta(&live).get("uid") == meta(&self.object).get("uid") && resource_version(&live) == resource_version(&self.object)
     }
 
     pub(crate) fn view(&self) -> Result<&Value, ApiError> {
@@ -71,6 +84,19 @@ impl ApiState {
 
     pub(crate) fn scale_write_needs_webhook(&self, rt: &ResourceType) -> bool {
         self.storage_version(rt).is_some_and(|(_, storage)| self.scale_webhook_required(rt, &storage))
+    }
+
+    pub(crate) fn scale_definition_rv(&self, rt: &ResourceType) -> Option<u64> {
+        if !rt.custom {
+            return None;
+        }
+        self.crd(rt).as_deref().and_then(resource_version)
+    }
+
+    /// A scale write that calls a conversion or admission webhook. Built-in
+    /// and custom targets both leave the shared controller loop for that.
+    pub(crate) fn scale_update_is_remote(&self, rt: &ResourceType, namespace: &str, name: &str, scale: &Value) -> bool {
+        self.scale_write_needs_webhook(rt) || admission::scale_update_calls_webhook(self, rt, namespace, name, scale)
     }
 
     pub(crate) async fn load_scale(
@@ -142,7 +168,7 @@ impl ApiState {
             ));
         }
         let media = req.content_type.split(';').next().unwrap_or("").trim();
-        if *method == Method::PATCH && (media.starts_with("application/apply-patch") || media.contains("yaml")) {
+        if *method == Method::PATCH && !matches!(media, SCALE_JSON_PATCH | SCALE_MERGE_PATCH | SCALE_STRATEGIC_PATCH) {
             return Err(ApiError::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "UnsupportedMediaType",
@@ -150,7 +176,8 @@ impl ApiState {
             ));
         }
         let body = parse_body(req)?;
-        let json_patch = *method == Method::PATCH && media == "application/json-patch+json";
+        let json_patch = *method == Method::PATCH && media == SCALE_JSON_PATCH;
+        let strategic_patch = *method == Method::PATCH && media == SCALE_STRATEGIC_PATCH;
         // An unconditional write can retry against a new version of the
         // same object. If it was replaced, stop even without a client UID.
         let mut first_uid = None;
@@ -168,6 +195,8 @@ impl ApiState {
                 if json_patch {
                     patch::json_patch(&mut desired, &body)
                         .map_err(|e| ApiError::bad_request(e.to_string()))?;
+                } else if strategic_patch {
+                    patch::strategic_merge_patch(&mut desired, &body);
                 } else {
                     patch::merge_patch(&mut desired, &body);
                 }
@@ -211,10 +240,11 @@ impl ApiState {
         snapshot: &ScaleSnapshot,
         hpa: &Value,
         replicas: i64,
+        epoch: Option<u64>,
     ) -> Result<(), ApiError> {
         let mut desired = snapshot.view()?.clone();
         desired["spec"]["replicas"] = json!(replicas);
-        self.write_scale(rt, snapshot, desired, ScaleWrite::Hpa(hpa))
+        self.write_scale(rt, snapshot, desired, ScaleWrite::Hpa { hpa, epoch })
             .await
             .map(|_| ())
     }
@@ -238,7 +268,7 @@ impl ApiState {
         .authenticated();
         let (user, dry_run) = match write {
             ScaleWrite::Http(req) => (req.user.as_ref(), req.dry_run()),
-            ScaleWrite::Hpa(_) => {
+            ScaleWrite::Hpa { .. } => {
                 if snapshot.is_deleting() {
                     return Err(conflict());
                 }
@@ -258,7 +288,7 @@ impl ApiState {
         let requested = replicas_of(&desired)?;
         let desired = admission::admit_mutating(self, &attrs, desired).await?;
         let replicas = replicas_of(&desired)?;
-        if matches!(write, ScaleWrite::Hpa(_)) && replicas != requested {
+        if matches!(write, ScaleWrite::Hpa { .. }) && replicas != requested {
             return Err(ApiError::bad_request(
                 "admission changed the autoscaler's replica decision",
             ));
@@ -295,14 +325,18 @@ impl ApiState {
 
         let manager = match write {
             ScaleWrite::Http(req) => Self::manager_of(req),
-            ScaleWrite::Hpa(_) => "horizontal-pod-autoscaler".into(),
+            ScaleWrite::Hpa { .. } => "horizontal-pod-autoscaler".into(),
         };
-        self.track_fields_as(rt, Some(old), &mut new, None, &manager, Some("scale"));
+        let replica_path = match &snapshot.paths {
+            Some(paths) => paths.spec.clone(),
+            None => vec!["spec".into(), "replicas".into()],
+        };
+        let mut entries = crate::kube::managed::decode(old);
+        crate::kube::managed::claim_scale(&mut entries, &manager, &rt.api_version(), &replica_path, &now_rfc3339());
         if rt.custom {
-            let mut entries = crate::kube::managed::decode(&new);
             crate::kube::managed::release_versioned_paths(&mut entries, &snapshot.replica_paths, &rt.api_version(), &manager);
-            set_managed_fields(&mut new, entries);
         }
+        set_managed_fields(&mut new, entries);
         let new = self.to_storage(rt, new).await?;
         // Admission and conversion may await other writers. The target's
         // revision is checked at commit, and definition or HPA changes
@@ -315,14 +349,25 @@ impl ApiState {
         {
             return Err(conflict());
         }
-        if let ScaleWrite::Hpa(hpa) = write {
+        if let ScaleWrite::Hpa { hpa, epoch } = write {
             use crate::kube::controllers::hpa::{GROUP, PLURAL};
             let hpa_key = ObjectKey::new(GROUP, PLURAL, &key.namespace, &name_of(hpa));
-            if self.store.resource_version_of(&hpa_key) != resource_version(hpa) {
+            // A deposed leader, or the same process leading a later term,
+            // must not commit a scale it decided earlier.
+            if !self.leads() || self.leader_epoch() != epoch || self.store.resource_version_of(&hpa_key) != resource_version(hpa) {
+                return Err(conflict());
+            }
+            let live_uid = self.store.get(key).as_ref().and_then(|object| meta(object).get("uid").cloned());
+            if live_uid != meta(old).get("uid").cloned() {
                 return Err(conflict());
             }
         }
-        let guard = snapshot.definition.as_ref().map(|(key, rv)| RevisionGuard { key: key.clone(), rv: *rv });
+        // Omit the guard unless every member applies it. An older voter
+        // ignores the field and would commit this object where we conflict.
+        let guard = snapshot.definition.as_ref().filter(|_| self.mutation_guards_replicated()).map(|(key, rv)| RevisionGuard {
+            key: key.clone(),
+            rv: *rv,
+        });
         let stored = self
             .commit_http_update_guarded(rt, key.clone(), new, Some(expected), guard)
             .await
