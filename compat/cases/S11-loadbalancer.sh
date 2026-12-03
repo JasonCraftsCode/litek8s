@@ -83,7 +83,7 @@ YAML
     k -n "$NS" run client --image=curlimages/curl:8.10.1 --restart=Never --command -- sleep 3600
     k -n "$NS" wait --for=condition=Ready pod/client pod/frontend --timeout=120s
 
-    local node ip peer_node peer health port output status caller caller_node
+    local node ip peer_node peer health port output status caller caller_node data_ip
     node=$(k -n "$NS" get pod frontend -o jsonpath='{.spec.nodeName}')
     ip=$(k get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
     read -r peer_node peer < <(k get nodes -o json | python3 -c '
@@ -133,7 +133,11 @@ print(*next((n["metadata"]["name"], a["address"]) for n in json.load(sys.stdin)[
     k -n "$NS" run endpoint-pod --image=curlimages/curl:8.10.1 --restart=Never \
         --overrides "{\"spec\":{\"nodeName\":\"$node\"}}" --command -- sleep 3600
     k -n "$NS" wait --for=condition=Ready pod/endpoint-pod --timeout=120s
-    wait_for 20 lb_host_http_is endpoint-pod "$peer" "$port" 200
+    # Stock NodePort may require an endpoint on the destination node even
+    # for an in-cluster client. The bundled proxy routes this peer NodePort.
+    data_ip=$peer
+    if [[ "$mode" == reference ]]; then data_ip=$ip; fi
+    wait_for 20 lb_host_http_is endpoint-pod "$data_ip" "$port" 200
     wait_for 20 lb_host_http_is endpoint-pod "$peer" "$health" 503
     # Policy can see the NodePort or the backend target after translation.
     k -n "$NS" apply -f - <<YAML
@@ -147,7 +151,7 @@ spec:
   policyTypes: [Egress]
   egress:
   - to:
-    - ipBlock: {cidr: "$peer/32"}
+    - ipBlock: {cidr: "$data_ip/32"}
     ports:
     - {protocol: TCP, port: $port}
   - to:
@@ -155,10 +159,10 @@ spec:
     ports:
     - {protocol: TCP, port: 8080}
 YAML
-    wait_for 20 lb_host_http_is endpoint-pod "$peer" "$port" 200
+    wait_for 20 lb_host_http_is endpoint-pod "$data_ip" "$port" 200
     wait_for 20 lb_host_http_is endpoint-pod "$peer" "$health" 000
     k -n "$NS" patch networkpolicy peer-node-ports --type=json \
-        -p "[{\"op\":\"add\",\"path\":\"/spec/egress/0/ports/-\",\"value\":{\"protocol\":\"TCP\",\"port\":$health}}]"
+        -p "[{\"op\":\"add\",\"path\":\"/spec/egress/-\",\"value\":{\"to\":[{\"ipBlock\":{\"cidr\":\"$peer/32\"}}],\"ports\":[{\"protocol\":\"TCP\",\"port\":$health}]}}]"
     wait_for 20 lb_host_http_is endpoint-pod "$peer" "$health" 503
     k -n "$NS" delete networkpolicy peer-node-ports
     if [[ -n "${SPEC12_RESTART_HOOK:-}" ]]; then
