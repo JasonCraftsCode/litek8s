@@ -23,7 +23,7 @@ use super::probe::{self, ProbeKind, ProbeResult, ProbeTarget};
 use super::protocol::Message;
 use super::runtime::{
     ContainerInfo, ContainerSpec, LABEL_ATTEMPT, LABEL_CONTAINER, LABEL_HASH, LABEL_NODE, LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LABEL_ROLE,
-    MountSource, MountSpec, PodRuntime, Propagation, RuntimeContainer, SandboxInfo, SandboxSpec,
+    MountSource, MountSpec, PodRuntime, Propagation, RuntimeContainer, RuntimeContainerState, SandboxInfo, SandboxSpec,
 };
 use super::volumes::{self, Prepared};
 use super::{Agent, ImageError, ImagePull, ImagePullPolicy, PodView};
@@ -54,7 +54,7 @@ fn is_sandbox(container: &RuntimeContainer) -> bool {
 enum State {
     Waiting { reason: String, message: Option<String> },
     Running { started_at: String },
-    Terminated { exit_code: i64, reason: String, message: Option<String>, started_at: String, finished_at: String, id: String },
+    Terminated { exit_code: i64, reason: String, message: Option<String>, started_at: Option<String>, finished_at: String, id: String },
 }
 
 struct Container {
@@ -88,6 +88,7 @@ struct Container {
 enum PendingStart {
     Adopted,
     Launched,
+    Confirmed,
 }
 
 impl Container {
@@ -142,7 +143,7 @@ impl Container {
     }
 
     fn due(&self) -> bool {
-        self.next_start.is_none_or(|t| t <= Instant::now())
+        self.pending_start.is_none() && self.next_start.is_none_or(|t| t <= Instant::now())
     }
 }
 
@@ -406,12 +407,12 @@ impl<R: PodRuntime> Worker<R> {
             self.publish_terminal_logs(&containers);
             let ours = |container: &&RuntimeContainer| container.labels.get(LABEL_POD_UID) == Some(&self.uid);
             let grace = Duration::from_secs(1);
-            for container in containers.iter().filter(ours).filter(|c| !is_sandbox(c) && (c.running || c.state_unknown)) {
+            for container in containers.iter().filter(ours).filter(|c| !is_sandbox(c) && (c.state.may_be_running())) {
                 runtime.stop(&container.id, grace).await?;
             }
             let confirmed = runtime.list().await?;
             anyhow::ensure!(
-                !confirmed.iter().filter(ours).any(|c| !is_sandbox(c) && (c.running || c.state_unknown)),
+                !confirmed.iter().filter(ours).any(|c| !is_sandbox(c) && (c.state.may_be_running())),
                 "terminal Pod still has running containers"
             );
             self.publish_terminal_logs(&confirmed);
@@ -429,7 +430,7 @@ impl<R: PodRuntime> Worker<R> {
             }
             let remaining = runtime.list().await?;
             anyhow::ensure!(
-                !remaining.iter().filter(ours).any(|c| c.running || c.state_unknown),
+                !remaining.iter().filter(ours).any(|c| c.state.may_be_running()),
                 "terminal Pod teardown is still pending"
             );
             Ok::<_, anyhow::Error>(())
@@ -459,7 +460,8 @@ impl<R: PodRuntime> Worker<R> {
             let attempt = container.labels.get(LABEL_ATTEMPT).and_then(|attempt| attempt.parse().ok()).unwrap_or(0);
             chosen.entry(name).or_default().entry(attempt)
                 .and_modify(|current| {
-                    if (container.running, &container.id) > (current.running, &current.id) {
+                    if (container.state == RuntimeContainerState::Running, &container.id)
+                        > (current.state == RuntimeContainerState::Running, &current.id) {
                         *current = container;
                     }
                 })
@@ -533,7 +535,7 @@ impl<R: PodRuntime> Worker<R> {
         ])
     }
 
-    /// Pick up a sandbox and running containers left by a previous agent
+    /// Pick up a sandbox and live container attempts left by a previous agent
     /// (the API server restarted with its pods intact).
     async fn adopt(&mut self) -> anyhow::Result<()> {
         let runtime = self.agent.runtime();
@@ -545,7 +547,9 @@ impl<R: PodRuntime> Worker<R> {
             self.publish_terminal_logs(&mine);
             return Ok(());
         }
-        let sandbox = mine.iter().find(|c| is_sandbox(c) && c.running);
+        // Prefer an existing running or uncertain attempt over a stray Created one.
+        mine.sort_by_key(|c| c.state == RuntimeContainerState::Created);
+        let sandbox = mine.iter().find(|c| is_sandbox(c) && c.state == RuntimeContainerState::Running);
         let mut adopted = None;
         if let Some(sandbox) = sandbox {
             let address = runtime.sandbox_ip(&sandbox.id).await;
@@ -583,11 +587,9 @@ impl<R: PodRuntime> Worker<R> {
             let hash = c.labels.get(LABEL_HASH).cloned().unwrap_or_default();
             let slot = self.main.iter_mut().chain(self.init.iter_mut()).find(|x| x.name == cname);
             match slot {
-                Some(slot) if (c.running || c.state_unknown) && Self::container_hash(&slot.spec) == hash && slot.id.is_none() => {
+                Some(slot) if c.state.is_active() && Self::container_hash(&slot.spec) == hash && slot.id.is_none() => {
                     slot.id = Some(c.id.clone());
                     slot.attempts = attempt + 1;
-                    slot.state = State::Running { started_at: now_str() };
-                    slot.running_since = Some(Instant::now());
                     slot.pending_start = Some(PendingStart::Adopted);
                     self.agent.track_container(&c.id, &self.uid);
                 }
@@ -597,14 +599,14 @@ impl<R: PodRuntime> Worker<R> {
             }
         }
         if self.main.iter().any(|c| !c.ephemeral && c.id.is_some()) {
-            // The main containers ran, so init containers had completed.
+            // A main container was created, so init containers had completed.
             self.initialized = true;
             for c in self.init.iter_mut().filter(|c| !c.sidecar && c.id.is_none()) {
                 c.state = State::Terminated {
                     exit_code: 0,
                     reason: "Completed".into(),
                     message: None,
-                    started_at: now_str(),
+                    started_at: Some(now_str()),
                     finished_at: now_str(),
                     id: String::new(),
                 };
@@ -619,7 +621,7 @@ impl<R: PodRuntime> Worker<R> {
             .chain(self.init.iter().enumerate().filter(|(_, c)| c.pending_start.is_some()).map(|(i, _)| (true, i)))
             .collect();
         for (init, i) in indices {
-            self.inspect_started_attempt(init, i, false).await;
+            self.reconcile_pending_start(init, i, false).await;
         }
         Ok(())
     }
@@ -1118,13 +1120,12 @@ impl<R: PodRuntime> Worker<R> {
                 c.attempts += 1;
                 self.agent.track_container(&id, &uid);
                 c.id = Some(id.clone());
-                c.state = State::Running { started_at: now_str() };
-                c.running_since = Some(Instant::now());
+                c.state = State::Waiting { reason: "ContainerCreating".into(), message: None };
                 c.next_start = None;
                 c.ready = false;
                 c.started = false;
                 c.pending_start = Some(PendingStart::Launched);
-                self.inspect_started_attempt(init, i, false).await;
+                self.reconcile_pending_start(init, i, true).await;
                 true
             }
             Err(e) => {
@@ -1136,24 +1137,34 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
-    /// Inspect only after the worker owns the ID for exit delivery. An exit
-    /// can race that registration, and transport failures require a retry.
-    async fn inspect_started_attempt(&mut self, init: bool, index: usize, retry: bool) {
+    /// Inspect and start only after the ID is registered for exit delivery.
+    /// A lost start reply leaves the same attempt pending for the next check.
+    async fn reconcile_pending_start(&mut self, init: bool, index: usize, allow_start: bool) {
         let slot = if init { &mut self.init[index] } else { &mut self.main[index] };
-        let (Some(id), Some(pending)) = (slot.id.clone(), slot.pending_start) else { return };
+        let (Some(id), Some(mut pending)) = (slot.id.clone(), slot.pending_start) else { return };
         let runtime = self.agent.runtime();
-        let result = if retry && !self.terminal {
-            runtime.reconcile_start(&id).await
-        } else {
-            runtime.inspect(&id).await
-        };
+        let mut result = runtime.inspect(&id).await;
+        if allow_start && !self.terminal && !matches!(pending, PendingStart::Confirmed)
+            && matches!(&result, Ok(Some(info)) if info.state == RuntimeContainerState::Created)
+        {
+            slot.pending_start = Some(PendingStart::Launched);
+            if let Err(error) = runtime.start_created(&id).await {
+                slot.state = State::Waiting { reason: "RunContainerError".into(), message: Some(format!("{error:#}")) };
+                self.retry_exit(&id);
+                return;
+            }
+            pending = PendingStart::Confirmed;
+            slot.pending_start = Some(pending);
+            self.post_start(init, index);
+            result = runtime.inspect(&id).await;
+        }
+
+        let slot = if init { &mut self.init[index] } else { &mut self.main[index] };
         match result {
-            Ok(Some(info)) if info.state_unknown => self.retry_exit(&id),
-            Ok(Some(info)) if info.running => {
+            Ok(Some(info)) if info.state == RuntimeContainerState::Running => {
                 slot.image_id = info.image_id;
-                if let Some(started) = info.started_at {
-                    slot.state = State::Running { started_at: normalize_time(&started) };
-                }
+                slot.state = State::Running { started_at: info.started_at.as_deref().map(normalize_time).unwrap_or_else(now_str) };
+                slot.running_since = Some(Instant::now());
                 slot.pending_start = None;
                 if !self.terminal {
                     self.start_probes(init, index);
@@ -1161,6 +1172,10 @@ impl<R: PodRuntime> Worker<R> {
                         self.post_start(init, index);
                     }
                 }
+            }
+            Ok(Some(info)) if info.state.is_active() => {
+                slot.image_id = info.image_id;
+                self.retry_exit(&id);
             }
             Ok(info) => {
                 if let Some(info) = &info {
@@ -1348,19 +1363,19 @@ impl<R: PodRuntime> Worker<R> {
         self.pending_exits.remove(id);
         let starting = |c: &Container| c.id.as_deref() == Some(id) && c.pending_start.is_some();
         if let Some(index) = self.main.iter().position(starting) {
-            self.inspect_started_attempt(false, index, true).await;
+            self.reconcile_pending_start(false, index, true).await;
             return;
         }
         if let Some(index) = self.init.iter().position(starting) {
-            self.inspect_started_attempt(true, index, true).await;
+            self.reconcile_pending_start(true, index, true).await;
             return;
         }
         let info = match self.agent.runtime().inspect(id).await {
-            Ok(Some(info)) if info.state_unknown => {
+            Ok(Some(info)) if info.state == RuntimeContainerState::Running => return,
+            Ok(Some(info)) if info.state.is_active() => {
                 self.retry_exit(id);
                 return;
             }
-            Ok(Some(info)) if info.running => return,
             Ok(info) => info,
             Err(_) => {
                 self.retry_exit(id);
@@ -1391,13 +1406,13 @@ impl<R: PodRuntime> Worker<R> {
         let info = info.unwrap_or_default();
         let exit_code = info.exit_code.unwrap_or(137);
         let message = match self.main.iter().chain(self.init.iter()).find(|c| c.id.as_deref() == Some(id)) {
-            Some(c) if c.running() => self.termination_message(c, id, exit_code).await,
+            Some(c) if c.running() || c.pending_start.is_some() => self.termination_message(c, id, exit_code).await,
             _ => None,
         };
         let Some(c) = self.main.iter_mut().chain(self.init.iter_mut()).find(|c| c.id.as_deref() == Some(id)) else {
             return;
         };
-        if !c.running() {
+        if !c.running() && c.pending_start.is_none() {
             return;
         }
         let reason = if info.oom_killed {
@@ -1407,9 +1422,9 @@ impl<R: PodRuntime> Worker<R> {
         } else {
             "Error"
         };
-        let started_at = info.started_at.as_deref().map(normalize_time).unwrap_or_else(|| match &c.state {
-            State::Running { started_at } => started_at.clone(),
-            _ => now_str(),
+        let started_at = info.started_at.as_deref().map(normalize_time).or_else(|| match &c.state {
+            State::Running { started_at } => Some(started_at.clone()),
+            _ => None,
         });
         c.pending_start = None;
         c.stop_probes();
@@ -1824,7 +1839,10 @@ impl<R: PodRuntime> Worker<R> {
                 }
                 State::Running { started_at } => json!({"running": {"startedAt": started_at}}),
                 State::Terminated { exit_code, reason, message, started_at, finished_at, id } => {
-                    let mut t = json!({"exitCode": exit_code, "reason": reason, "startedAt": started_at, "finishedAt": finished_at});
+                    let mut t = json!({"exitCode": exit_code, "reason": reason, "finishedAt": finished_at});
+                    if let Some(started_at) = started_at {
+                        t["startedAt"] = json!(started_at);
+                    }
                     if !id.is_empty() {
                         t["containerID"] = json!(format!("{}://{id}", self.agent.runtime().scheme()));
                     }
@@ -2039,7 +2057,7 @@ impl<R: PodRuntime> Worker<R> {
         let ours = |container: &&RuntimeContainer| container.labels.get(LABEL_POD_UID) == Some(&self.uid);
         let containers = runtime.list().await?;
         for container in containers.iter().filter(ours).filter(|c| !is_sandbox(c)) {
-            if container.running || container.state_unknown {
+            if container.state.may_be_running() {
                 let _ = runtime.stop(&container.id, grace).await;
             }
             runtime.remove(&container.id).await?;
@@ -2390,9 +2408,9 @@ mod tests {
             labels
         };
         runtime.listed.lock().unwrap().extend([
-            super::super::runtime::RuntimeContainer { id: "sb-1".into(), running: true, state_unknown: false, labels: labels("sandbox", "") },
-            super::super::runtime::RuntimeContainer { id: "app-done".into(), running: false, state_unknown: false, labels: labels("container", "app") },
-            super::super::runtime::RuntimeContainer { id: "app-live".into(), running: true, state_unknown: false, labels: labels("container", "extra") },
+            super::super::runtime::RuntimeContainer { id: "sb-1".into(), state: RuntimeContainerState::Running, labels: labels("sandbox", "") },
+            super::super::runtime::RuntimeContainer { id: "app-done".into(), state: RuntimeContainerState::Exited, labels: labels("container", "app") },
+            super::super::runtime::RuntimeContainer { id: "app-live".into(), state: RuntimeContainerState::Running, labels: labels("container", "extra") },
         ]);
         let agent = super::Agent::new(runtime, super::super::AgentConfig {
             node_name: "worker".into(),
@@ -2454,29 +2472,25 @@ mod tests {
         };
         runtime.cascade_sandbox_remove.store(true, std::sync::atomic::Ordering::Relaxed);
         runtime.listed.lock().unwrap().extend([
-            RuntimeContainer { id: "sb-live".into(), running: true, state_unknown: false, labels: labels("sandbox", "", "") },
+            RuntimeContainer { id: "sb-live".into(), state: RuntimeContainerState::Running, labels: labels("sandbox", "", "") },
             super::super::runtime::RuntimeContainer {
                 id: "sb-dead".into(),
-                running: false,
-                state_unknown: false,
+                state: RuntimeContainerState::Exited,
                 labels: labels("sandbox", "", ""),
             },
             super::super::runtime::RuntimeContainer {
                 id: "app-old".into(),
-                running: false,
-                state_unknown: false,
+                state: RuntimeContainerState::Exited,
                 labels: labels("container", "app", "1"),
             },
             super::super::runtime::RuntimeContainer {
                 id: "app-new".into(),
-                running: false,
-                state_unknown: false,
+                state: RuntimeContainerState::Exited,
                 labels: labels("container", "app", "3"),
             },
             super::super::runtime::RuntimeContainer {
                 id: "extra-live".into(),
-                running: false,
-                state_unknown: true,
+                state: RuntimeContainerState::Unknown,
                 labels: labels("container", "extra", "0"),
             },
         ]);
@@ -2523,12 +2537,12 @@ mod tests {
         assert!(
             listed
                 .iter()
-                .any(|container| container.id == "app-old" && !container.running)
+                .any(|container| container.id == "app-old" && container.state == RuntimeContainerState::Exited)
         );
         assert!(
             listed
                 .iter()
-                .any(|container| container.id == "app-new" && !container.running)
+                .any(|container| container.id == "app-new" && container.state == RuntimeContainerState::Exited)
         );
         assert_eq!(
             agent.container_id(uid, "app", false).as_deref(),
@@ -2569,9 +2583,9 @@ mod tests {
             labels
         };
         runtime.listed.lock().unwrap().extend([
-            super::super::runtime::RuntimeContainer { id: "app-live".into(), running: true, state_unknown: false, labels: labels("container", "extra") },
-            super::super::runtime::RuntimeContainer { id: "sb-1".into(), running: true, state_unknown: false, labels: labels("sandbox", "") },
-            super::super::runtime::RuntimeContainer { id: "app-done".into(), running: false, state_unknown: false, labels: labels("container", "app") },
+            super::super::runtime::RuntimeContainer { id: "app-live".into(), state: RuntimeContainerState::Running, labels: labels("container", "extra") },
+            super::super::runtime::RuntimeContainer { id: "sb-1".into(), state: RuntimeContainerState::Running, labels: labels("sandbox", "") },
+            super::super::runtime::RuntimeContainer { id: "app-done".into(), state: RuntimeContainerState::Exited, labels: labels("container", "app") },
         ]);
         // Call 1 is adopt. Call 2 is the first release list.
         *runtime.fail_list_calls.lock().unwrap() = vec![2];
@@ -2629,20 +2643,17 @@ mod tests {
         runtime.listed.lock().unwrap().extend([
             super::super::runtime::RuntimeContainer {
                 id: "sb-dead".into(),
-                running: false,
-                state_unknown: false,
+                state: RuntimeContainerState::Exited,
                 labels: labels("sandbox", "", ""),
             },
             super::super::runtime::RuntimeContainer {
                 id: "app-old".into(),
-                running: false,
-                state_unknown: false,
+                state: RuntimeContainerState::Exited,
                 labels: labels("container", "app", "1"),
             },
             super::super::runtime::RuntimeContainer {
                 id: "app-new".into(),
-                running: false,
-                state_unknown: false,
+                state: RuntimeContainerState::Exited,
                 labels: labels("container", "app", "3"),
             },
         ]);
@@ -2739,8 +2750,7 @@ mod tests {
                 runtime.listed.lock().unwrap().extend([
                     RuntimeContainer {
                         id: "test-sandbox".into(),
-                        running: true,
-                        state_unknown: false,
+                        state: RuntimeContainerState::Running,
                         labels: HashMap::from([
                             (LABEL_POD_UID.into(), uid.into()),
                             (LABEL_ROLE.into(), "sandbox".into()),
@@ -2748,8 +2758,7 @@ mod tests {
                     },
                     RuntimeContainer {
                         id: id.into(),
-                        running: true,
-                        state_unknown: false,
+                        state: RuntimeContainerState::Running,
                         labels: HashMap::from([
                             (LABEL_POD_UID.into(), uid.into()),
                             (LABEL_CONTAINER.into(), "app".into()),
@@ -2767,7 +2776,7 @@ mod tests {
             let mut observations = std::collections::VecDeque::new();
             if retry {
                 observations.push_back(Err(anyhow::anyhow!("runtime unavailable")));
-                observations.push_back(Ok(Some(ContainerInfo { state_unknown: true, ..Default::default() })));
+                observations.push_back(Ok(Some(ContainerInfo { state: RuntimeContainerState::Unknown, ..Default::default() })));
             }
             observations.push_back(Ok(exit));
             runtime.inspect_results.lock().unwrap().insert(id.into(), observations);
@@ -2810,6 +2819,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_cri_starts_keep_the_same_id_through_adoption_and_timeout() {
+        use super::super::podcert_e2e::FakeRuntime;
+        use super::super::protocol::Frame;
+        use RuntimeContainerState::{Created, Exited, Running, Unknown};
+
+        for cold_state in [Some(Created), Some(Unknown), None] {
+            let root = tempfile::tempdir().unwrap();
+            let uid = "test-pod";
+            let id = "c-k8s_app_job_demo_test-pod_0";
+            let spec = json!({"name": "app", "image": "cached:test", "lifecycle": {"postStart": {"exec": {"command": ["hook"]}}}});
+            let runtime = FakeRuntime::default();
+            if let Some(state) = cold_state {
+                runtime.listed.lock().unwrap().extend([
+                    RuntimeContainer {
+                        id: "test-sandbox".into(),
+                        state: Running,
+                        labels: HashMap::from([(LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into())]),
+                    },
+                    RuntimeContainer {
+                        id: id.into(),
+                        state,
+                        labels: HashMap::from([
+                            (LABEL_POD_UID.into(), uid.into()),
+                            (LABEL_CONTAINER.into(), "app".into()),
+                            (LABEL_HASH.into(), Worker::<FakeRuntime>::container_hash(&spec)),
+                        ]),
+                    },
+                ]);
+            } else {
+                runtime.inspect_results.lock().unwrap().insert(id.into(), [
+                    Ok(Some(ContainerInfo { state: Created, ..Default::default() })),
+                ].into());
+                runtime.start_results.lock().unwrap().push_back(Err(anyhow::anyhow!("StartContainer deadline expired")));
+            }
+
+            let agent = Agent::new(runtime, super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: Default::default(),
+                enable_csi: false,
+            });
+            let mut frames = agent.install_test_link();
+            let pod = json!({
+                "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+                "spec": {"restartPolicy": "Never", "containers": [spec]},
+            });
+            let (tx, rx) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+            let container_id = format!("docker://{id}");
+            let waiting = test_attempt_status(&mut frames, &container_id, "Pending").await;
+            assert_eq!(waiting["state"], json!({"waiting": if cold_state.is_some() {
+                json!({"reason": "ContainerCreating"})
+            } else {
+                json!({"reason": "RunContainerError", "message": "StartContainer deadline expired"})
+            }}));
+            assert_eq!(waiting["started"], false);
+            assert_eq!(waiting["ready"], false);
+            assert_eq!(waiting["restartCount"], 0);
+            assert_eq!(agent.containers.lock().unwrap().get(id).map(String::as_str), Some(uid));
+            assert!(agent.runtime().exec_calls.lock().unwrap().is_empty());
+
+            if cold_state.is_some() {
+                agent.runtime().listed.lock().unwrap()[1].state = Created;
+                tx.send(PodMsg::Died(id.into())).unwrap();
+                until("the resumed attempt dispatches postStart", || !agent.runtime().exec_calls.lock().unwrap().is_empty()).await;
+
+                // Even a stale Created observation after the successful reply
+                // must leave the start and hook confirmed for this ID.
+                agent.runtime().listed.lock().unwrap()[1].state = Running;
+                agent.runtime().inspect_results.lock().unwrap().insert(id.into(), [
+                    Ok(Some(ContainerInfo { state: Created, ..Default::default() })),
+                ].into());
+                tx.send(PodMsg::Died(id.into())).unwrap();
+                tx.send(PodMsg::Died(id.into())).unwrap();
+                let running = test_attempt_status(&mut frames, &container_id, "Running").await;
+                assert_eq!(running["state"], json!({"running": {"startedAt": "2026-01-01T00:00:00Z"}}));
+                assert_eq!(running["restartCount"], 0);
+                assert!(agent.runtime().create_calls.lock().unwrap().is_empty());
+                assert!(agent.runtime().removed.lock().unwrap().is_empty());
+                assert_eq!(*agent.runtime().exec_calls.lock().unwrap(), [(id.to_string(), vec!["hook".to_string()])]);
+            } else {
+                agent.runtime().inspect_results.lock().unwrap().insert(id.into(), [
+                    Ok(Some(ContainerInfo {
+                        state: Exited,
+                        exit_code: Some(0),
+                        started_at: Some("2026-01-01T00:00:00Z".into()),
+                        finished_at: Some("2026-01-01T00:00:01Z".into()),
+                        ..Default::default()
+                    })),
+                ].into());
+                // There is no Running observation between the lost reply and the exit.
+                let exited = test_attempt_status(&mut frames, &container_id, "Succeeded").await;
+                assert_eq!(exited["state"]["terminated"]["exitCode"], 0);
+                assert_eq!(exited["state"]["terminated"]["startedAt"], "2026-01-01T00:00:00Z");
+                assert_eq!(exited["restartCount"], 0);
+                assert_eq!(*agent.runtime().create_calls.lock().unwrap(), [id]);
+                assert!(agent.runtime().exec_calls.lock().unwrap().is_empty());
+            }
+            assert_eq!(*agent.runtime().start_calls.lock().unwrap(), [id]);
+            assert_eq!(agent.container_id(uid, "app", false).as_deref(), Ok(id));
+            tx.send(PodMsg::Delete).unwrap();
+            worker.await.unwrap();
+        }
+
+        async fn test_attempt_status(frames: &mut mpsc::Receiver<Frame>, id: &str, phase: &str) -> Value {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(frame) = frames.recv().await {
+                    if let Frame::Control(Message::PodStatus { status, .. }) = frame
+                        && s(&status, "/phase") == phase
+                        && s(&status, "/containerStatuses/0/containerID") == id
+                    {
+                        return status["containerStatuses"][0].clone();
+                    }
+                }
+                panic!("the worker stopped reporting status");
+            }).await.unwrap_or_else(|error| panic!("expected {phase} status for {id}: {error}"))
+        }
+    }
+
+    #[tokio::test]
     async fn port_forward_retry_requires_the_original_live_sandbox() {
         use super::super::podcert_e2e::FakeRuntime;
         use super::super::protocol::Frame;
@@ -2819,7 +2950,7 @@ mod tests {
             let runtime = FakeRuntime::default();
             let gate = Arc::new(tokio::sync::Semaphore::new(0));
             *runtime.connect_gate.lock().unwrap() = Some(gate.clone());
-            let running = || Ok(Some(ContainerInfo { running: true, ..Default::default() }));
+            let running = || Ok(Some(ContainerInfo { state: RuntimeContainerState::Running, ..Default::default() }));
             runtime.inspect_results.lock().unwrap().insert("sb-old".into(), [running(), running(), Ok(None)].into());
             let agent = Agent::new(
                 runtime,
@@ -2889,8 +3020,7 @@ mod tests {
         let id = agent.container_id(uid, "app", false).unwrap();
         agent.runtime().listed.lock().unwrap().push(RuntimeContainer {
             id: id.clone(),
-            running: false,
-            state_unknown: true,
+            state: RuntimeContainerState::Unknown,
             labels: HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string())]),
         });
         tx.send(PodMsg::Died(id.clone())).unwrap();
@@ -2901,7 +3031,7 @@ mod tests {
         }).await;
         assert!(agent.stream_container_id(uid, "app", false, true).is_ok());
 
-        agent.runtime().listed.lock().unwrap()[0].state_unknown = false;
+        agent.runtime().listed.lock().unwrap()[0].state = RuntimeContainerState::Exited;
         agent.runtime().containers.lock().unwrap().remove(&id);
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(frame) = status.recv().await {
@@ -2957,8 +3087,7 @@ mod tests {
         // Mark attempt 0 exited non-zero so OnFailure restarts it, and record it in listed.
         agent.runtime().listed.lock().unwrap().push(RuntimeContainer {
             id: first_id.clone(),
-            running: false,
-            state_unknown: false,
+            state: RuntimeContainerState::Exited,
             labels: HashMap::from([
                 (LABEL_POD_UID.to_string(), uid.to_string()),
                 (LABEL_ROLE.to_string(), "container".to_string()),
@@ -2979,8 +3108,7 @@ mod tests {
         agent.runtime().listed.lock().unwrap().extend([
             RuntimeContainer {
                 id: sandbox_id.clone(),
-                running: true,
-                state_unknown: false,
+                state: RuntimeContainerState::Running,
                 labels: HashMap::from([
                     (LABEL_POD_UID.to_string(), uid.to_string()),
                     (LABEL_ROLE.to_string(), "sandbox".to_string()),
@@ -2988,8 +3116,7 @@ mod tests {
             },
             RuntimeContainer {
                 id: second_id.clone(),
-                running: true,
-                state_unknown: false,
+                state: RuntimeContainerState::Running,
                 labels: HashMap::from([
                     (LABEL_POD_UID.to_string(), uid.to_string()),
                     (LABEL_ROLE.to_string(), "container".to_string()),
@@ -3076,8 +3203,7 @@ mod tests {
         agent.runtime().listed.lock().unwrap().extend([
             RuntimeContainer {
                 id: sb_id.clone(),
-                running: true,
-                state_unknown: false,
+                state: RuntimeContainerState::Running,
                 labels: HashMap::from([
                     (LABEL_POD_UID.to_string(), uid.to_string()),
                     (LABEL_ROLE.to_string(), "sandbox".to_string()),
@@ -3085,8 +3211,7 @@ mod tests {
             },
             RuntimeContainer {
                 id: ctr_id.clone(),
-                running: true,
-                state_unknown: false,
+                state: RuntimeContainerState::Running,
                 labels: HashMap::from([
                     (LABEL_POD_UID.to_string(), uid.to_string()),
                     (LABEL_ROLE.to_string(), "container".to_string()),
@@ -3144,8 +3269,7 @@ mod tests {
         runtime.listed.lock().unwrap().extend([
             RuntimeContainer {
                 id: "sb-1".into(),
-                running: true,
-                state_unknown: false,
+                state: RuntimeContainerState::Running,
                 labels: HashMap::from([
                     (LABEL_POD_UID.to_string(), uid.to_string()),
                     (LABEL_ROLE.to_string(), "sandbox".to_string()),
@@ -3153,8 +3277,7 @@ mod tests {
             },
             RuntimeContainer {
                 id: "app-live".into(),
-                running: false,
-                state_unknown: true,
+                state: RuntimeContainerState::Unknown,
                 labels: HashMap::from([
                     (LABEL_POD_UID.to_string(), uid.to_string()),
                     (LABEL_ROLE.to_string(), "container".to_string()),
@@ -3217,8 +3340,7 @@ mod tests {
         let runtime = super::super::podcert_e2e::FakeRuntime::default();
         runtime.listed.lock().unwrap().push(RuntimeContainer {
             id: "orphan".into(),
-            running: false,
-            state_unknown: true,
+            state: RuntimeContainerState::Unknown,
             labels: HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string())]),
         });
         *runtime.fail_list_calls.lock().unwrap() = vec![2];

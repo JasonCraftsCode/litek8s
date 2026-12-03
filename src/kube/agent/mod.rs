@@ -1150,7 +1150,7 @@ async fn check_port_forward_sandbox<R: PodRuntime>(agent: &Agent<R>, uid: &str, 
         return Err(unavailable("pod sandbox is no longer active".to_string()));
     }
     let info = agent.rt.inspect(sandbox).await.map_err(|error| unavailable(format!("cannot verify pod sandbox: {error:#}")))?;
-    if !current() || !info.is_some_and(|info| info.running && !info.state_unknown) {
+    if !current() || !info.is_some_and(|info| info.state == runtime::RuntimeContainerState::Running) {
         return Err(unavailable("pod sandbox is no longer active".to_string()));
     }
     Ok(())

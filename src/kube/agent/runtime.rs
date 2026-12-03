@@ -250,10 +250,28 @@ pub(crate) fn linux_machine_info(runtime_version: String) -> MachineInfo {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuntimeContainerState {
+    Created,
+    Running,
+    #[default]
+    Exited,
+    Unknown,
+}
+
+impl RuntimeContainerState {
+    pub(crate) fn is_active(self) -> bool {
+        self != Self::Exited
+    }
+
+    pub(crate) fn may_be_running(self) -> bool {
+        matches!(self, Self::Running | Self::Unknown)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ContainerInfo {
-    pub running: bool,
-    pub state_unknown: bool,
+    pub state: RuntimeContainerState,
     pub exit_code: Option<i64>,
     pub oom_killed: bool,
     pub started_at: Option<String>,
@@ -266,9 +284,7 @@ pub struct ContainerInfo {
 pub struct RuntimeContainer {
     pub id: String,
     pub labels: HashMap<String, String>,
-    pub running: bool,
-    /// The inventory cannot prove that the container stopped.
-    pub state_unknown: bool,
+    pub state: RuntimeContainerState,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -320,13 +336,12 @@ pub trait PodRuntime: Send + Sync + 'static {
     /// `SandboxSpec::mounts`, optionally with a sub path) world-writable,
     /// creating them as needed.
     fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<String>, subdirs: Vec<String>) -> impl Future<Output = Result<()>> + Send;
-    /// Create and start a container in a sandbox's namespaces.
+    /// Create a container, starting it on runtimes that combine both operations.
     fn run_container(&self, sandbox: &str, spec: &ContainerSpec) -> impl Future<Output = Result<String>> + Send;
     fn inspect(&self, id: &str) -> impl Future<Output = Result<Option<ContainerInfo>>> + Send;
-    /// Recheck a tracked start, allowing a runtime to resume a container
-    /// that still exists in its created state.
-    fn reconcile_start(&self, id: &str) -> impl Future<Output = Result<Option<ContainerInfo>>> + Send {
-        self.inspect(id)
+    /// Start an attempt already registered for exit delivery and observed as Created.
+    fn start_created(&self, _id: &str) -> impl Future<Output = Result<()>> + Send {
+        async { bail!("runtime cannot resume a created container") }
     }
     fn stop(&self, id: &str, grace: Duration) -> impl Future<Output = Result<()>> + Send;
     /// Release a terminal Pod sandbox after its workload containers stop.
@@ -993,8 +1008,11 @@ impl PodRuntime for DockerPods {
         let state = details.state.unwrap_or_default();
         let clean = |t: Option<String>| t.filter(|t| !t.starts_with("0001-"));
         Ok(Some(ContainerInfo {
-            running: state.running.unwrap_or(false) || state.paused.unwrap_or(false),
-            state_unknown: state.running.is_none(),
+            state: match (state.running, state.paused) {
+                (Some(true), _) | (_, Some(true)) => RuntimeContainerState::Running,
+                (None, _) => RuntimeContainerState::Unknown,
+                _ => RuntimeContainerState::Exited,
+            },
             exit_code: state.exit_code,
             oom_killed: state.oom_killed.unwrap_or(false),
             started_at: clean(state.started_at),
@@ -1020,7 +1038,7 @@ impl PodRuntime for DockerPods {
         let deadline = tokio::time::Instant::now() + grace;
         while tokio::time::Instant::now() < deadline {
             match self.inspect(id).await {
-                Ok(Some(info)) if info.running => tokio::time::sleep(Duration::from_millis(100)).await,
+                Ok(Some(info)) if info.state == RuntimeContainerState::Running => tokio::time::sleep(Duration::from_millis(100)).await,
                 _ => return Ok(()),
             }
         }
@@ -1075,8 +1093,11 @@ impl PodRuntime for DockerPods {
             .map(|c| RuntimeContainer {
                 id: c.id.unwrap_or_default(),
                 labels: c.labels.unwrap_or_default(),
-                running: matches!(c.state.as_deref(), Some("running" | "paused" | "restarting")),
-                state_unknown: matches!(c.state.as_deref(), None | Some("removing")),
+                state: match c.state.as_deref() {
+                    Some("running" | "paused" | "restarting") => RuntimeContainerState::Running,
+                    None | Some("removing") => RuntimeContainerState::Unknown,
+                    _ => RuntimeContainerState::Exited,
+                },
             })
             .collect())
     }
@@ -1365,8 +1386,8 @@ impl PodRuntime for NodeRuntime {
     async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
         each!(self, rt => rt.inspect(id).await)
     }
-    async fn reconcile_start(&self, id: &str) -> Result<Option<ContainerInfo>> {
-        each!(self, rt => rt.reconcile_start(id).await)
+    async fn start_created(&self, id: &str) -> Result<()> {
+        each!(self, rt => rt.start_created(id).await)
     }
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
         each!(self, rt => rt.stop(id, grace).await)

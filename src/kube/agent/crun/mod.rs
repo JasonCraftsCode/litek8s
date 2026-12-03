@@ -42,7 +42,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::cni;
 use super::runtime::{
-    ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_POD_UID, LABEL_TMPFS, LogOptions, MachineInfo, MountSource, PodRuntime, RuntimeContainer,
+    ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_POD_UID, LABEL_TMPFS, LogOptions, MachineInfo, MountSource, PodRuntime, RuntimeContainer, RuntimeContainerState,
     SandboxInfo, SandboxSpec,
 };
 
@@ -1225,7 +1225,12 @@ impl PodRuntime for CrunPods {
             let started_at = std::fs::read_to_string(dir.join("started")).ok();
             let exit: Option<ExitRecord> = read_json(&dir.join("exit.json"));
             let running = self.container_running(&meta)?;
-            let mut info = ContainerInfo { running, started_at, image_id: meta.image_id, ..Default::default() };
+            let mut info = ContainerInfo {
+                state: if running { RuntimeContainerState::Running } else { RuntimeContainerState::Exited },
+                started_at,
+                image_id: meta.image_id,
+                ..Default::default()
+            };
             match exit {
                 Some(e) => {
                     info.exit_code = Some(e.exit_code);
@@ -1240,7 +1245,10 @@ impl PodRuntime for CrunPods {
             }
             return Ok(Some(info));
         }
-        Ok(self.read_sandbox_meta_strict(id)?.map(|s| ContainerInfo { running: Self::sandbox_running(&s), ..Default::default() }))
+        Ok(self.read_sandbox_meta_strict(id)?.map(|s| ContainerInfo {
+            state: if Self::sandbox_running(&s) { RuntimeContainerState::Running } else { RuntimeContainerState::Exited },
+            ..Default::default()
+        }))
     }
 
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
@@ -1312,10 +1320,15 @@ impl PodRuntime for CrunPods {
         let mut out: Vec<RuntimeContainer> = self
             .sandboxes()?
             .into_iter()
-            .map(|s| RuntimeContainer { running: Self::sandbox_running(&s), state_unknown: false, id: s.id, labels: s.labels })
+            .map(|s| RuntimeContainer {
+                state: if Self::sandbox_running(&s) { RuntimeContainerState::Running } else { RuntimeContainerState::Exited },
+                id: s.id,
+                labels: s.labels,
+            })
             .collect();
         for c in self.containers()? {
-            out.push(RuntimeContainer { running: self.container_running(&c)?, state_unknown: false, id: c.id, labels: c.labels });
+            let state = if self.container_running(&c)? { RuntimeContainerState::Running } else { RuntimeContainerState::Exited };
+            out.push(RuntimeContainer { state, id: c.id, labels: c.labels });
         }
         Ok(out)
     }
@@ -1803,7 +1816,7 @@ mod tests {
                 }
             }) => result.unwrap(),
         }
-        assert!(pods.inspect(id).await.unwrap().unwrap().running);
+        assert_eq!(pods.inspect(id).await.unwrap().unwrap().state, RuntimeContainerState::Running);
         assert_eq!(exits.next().now_or_never(), None);
         std::fs::write(&events, "populated 0\n").unwrap();
         assert_eq!(
@@ -1811,7 +1824,7 @@ mod tests {
             Some(id),
         );
         let info = pods.inspect(id).await.unwrap().unwrap();
-        assert!(!info.running);
+        assert_eq!(info.state, RuntimeContainerState::Exited);
         assert_eq!(info.exit_code, Some(0));
         assert!(dir.join("log").is_file());
     }

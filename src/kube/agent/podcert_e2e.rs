@@ -22,6 +22,10 @@ type ScriptedInspections = HashMap<String, VecDeque<Result<Option<ContainerInfo>
 #[derive(Default)]
 pub(super) struct FakeRuntime {
     pub(super) containers: Mutex<HashMap<String, ContainerSpec>>,
+    pub(super) create_calls: Mutex<Vec<String>>,
+    pub(super) start_calls: Mutex<Vec<String>>,
+    pub(super) start_results: Mutex<VecDeque<Result<()>>>,
+    pub(super) exec_calls: Mutex<Vec<(String, Vec<String>)>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
     pub(super) listed: Mutex<Vec<RuntimeContainer>>,
     pub(super) stopped: Mutex<Vec<String>>,
@@ -81,18 +85,29 @@ impl PodRuntime for FakeRuntime {
     }
     async fn run_container(&self, _: &str, spec: &ContainerSpec) -> Result<String> {
         let id = format!("c-{}", spec.name);
+        self.create_calls.lock().unwrap().push(id.clone());
         self.containers.lock().unwrap().insert(id.clone(), spec.clone());
         Ok(id)
+    }
+    async fn start_created(&self, id: &str) -> Result<()> {
+        self.start_calls.lock().unwrap().push(id.to_string());
+        self.start_results.lock().unwrap().pop_front().unwrap_or(Ok(()))
     }
     async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
         if let Some(result) = self.inspect_results.lock().unwrap().get_mut(id).and_then(VecDeque::pop_front) {
             return result;
         }
-        if self.listed.lock().unwrap().iter().any(|c| c.id == id && c.state_unknown) {
-            return Ok(Some(ContainerInfo { state_unknown: true, ..Default::default() }));
-        }
-        let known = self.containers.lock().unwrap().contains_key(id);
-        Ok(known.then(|| ContainerInfo { running: true, started_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() }))
+        let listed = self.listed.lock().unwrap().iter().find(|c| c.id == id).map(|c| c.state);
+        let state = match listed {
+            Some(state) => state,
+            None if self.containers.lock().unwrap().contains_key(id) => RuntimeContainerState::Running,
+            None => return Ok(None),
+        };
+        Ok(Some(ContainerInfo {
+            state,
+            started_at: (state == RuntimeContainerState::Running).then(|| "2026-01-01T00:00:00Z".into()),
+            ..Default::default()
+        }))
     }
     async fn connect(&self, sandbox: &str, _: u16) -> std::io::Result<Option<tokio::net::TcpStream>> {
         self.refused_connections.lock().unwrap().push(sandbox.into());
@@ -119,8 +134,7 @@ impl PodRuntime for FakeRuntime {
         self.stopped.lock().unwrap().push(id.to_string());
         for container in self.listed.lock().unwrap().iter_mut() {
             if container.id == id {
-                container.running = false;
-                container.state_unknown = false;
+                container.state = RuntimeContainerState::Exited;
             }
         }
         Ok(())
@@ -173,11 +187,16 @@ impl PodRuntime for FakeRuntime {
         }
         Ok(self.listed.lock().unwrap().clone())
     }
-    async fn exec(&self, _: &str, _: Vec<String>, _: bool, _: bool) -> Result<ExecSession> {
-        bail!("no exec in the fake runtime")
+    async fn exec(&self, id: &str, command: Vec<String>, _: bool, _: bool) -> Result<ExecSession> {
+        self.exec_calls.lock().unwrap().push((id.to_string(), command));
+        Ok(ExecSession {
+            id: "test-exec".into(),
+            output: futures_util::stream::empty().boxed(),
+            input: Box::pin(tokio::io::sink()),
+        })
     }
     async fn exec_exit_code(&self, _: &str) -> Result<Option<i64>> {
-        Ok(None)
+        Ok(Some(0))
     }
     async fn resize_exec(&self, _: &str, _: u16, _: u16) -> Result<()> {
         Ok(())
