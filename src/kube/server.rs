@@ -7080,7 +7080,7 @@ impl ApiState {
         precondition: Option<(ObjectKey, u64)>,
         absent: Option<ObjectKey>,
     ) -> Result<Value, StoreError> {
-        self.commit_guarded_with_fence(kind, key, object, expected, precondition, absent, Default::default())
+        self.commit_guarded_with_fence(kind, key, object, expected, (precondition, absent), Default::default())
     }
 
     fn commit_guarded_with_fence(
@@ -7089,8 +7089,7 @@ impl ApiState {
         key: ObjectKey,
         mut object: Option<Value>,
         expected: Option<u64>,
-        precondition: Option<(ObjectKey, u64)>,
-        absent: Option<ObjectKey>,
+        (precondition, absent): PeerMutationGuard,
         fence: super::store::CommitFence,
     ) -> Result<Value, StoreError> {
         if event_peer(&key).is_some() && let Some(object) = &mut object {
@@ -7135,8 +7134,7 @@ impl ApiState {
                 key.clone(),
                 Some(event),
                 Some(revision),
-                precondition,
-                absent,
+                (precondition, absent),
                 fence.commit.clone(),
             )?
         } else {
@@ -7163,8 +7161,7 @@ impl ApiState {
             match fence.action {
                 EventDeleteAction::DeleteAt(peer_rv) => {
                     match self.commit_guarded_with_fence(
-                        MutationKind::Delete, fence.key.clone(), None, Some(peer_rv), Some((key.clone(), revision)),
-                        None, fence.commit.clone(),
+                        MutationKind::Delete, fence.key.clone(), None, Some(peer_rv), (Some((key.clone(), revision)), None), fence.commit.clone(),
                     ) {
                         Ok(_) | Err(StoreError::NotFound) => {}
                         Err(error) => return Err(error),
@@ -7176,8 +7173,7 @@ impl ApiState {
                         key.clone(),
                         None,
                         Some(revision),
-                        None,
-                        Some(fence.key.clone()),
+                        (None, Some(fence.key.clone())),
                         fence.commit.clone(),
                     )
                 }
@@ -7188,8 +7184,7 @@ impl ApiState {
                     key.clone(),
                     None,
                     Some(revision),
-                    Some((fence.key.clone(), peer_rv)),
-                    None,
+                    (Some((fence.key.clone(), peer_rv)), None),
                     fence.commit.clone(),
                 ),
                 EventDeleteAction::Leave(None) => self.commit_guarded_with_fence(
@@ -7197,8 +7192,7 @@ impl ApiState {
                     key.clone(),
                     None,
                     Some(revision),
-                    None,
-                    Some(fence.key.clone()),
+                    (None, Some(fence.key.clone())),
                     fence.commit.clone(),
                 ),
             }
