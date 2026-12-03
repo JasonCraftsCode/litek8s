@@ -82,6 +82,15 @@ ctl() {
         --key "$work/client.key" --command-timeout=5s "$@"
 }
 k() { kubectl --request-timeout=20s -n "$ns" "$@"; }
+compact_prefix() {
+    local revision
+    revision=$(ctl get "$prefix/" --prefix --consistency=l --keys-only --limit=1 -w json |
+        jq -er '.header.revision | select(. > 0)')
+    ctl compact "$revision"
+}
+secret_mod_revision() {
+    ctl get "$object_prefix$1" -w json | jq -er '.kvs[0].mod_revision | select(. > 0)'
+}
 start_etcd() {
     etcd --data-dir "$1" --listen-client-urls "$endpoint" --advertise-client-urls "$endpoint" \
         --listen-peer-urls "$peer" --initial-advertise-peer-urls "$peer" --initial-cluster "default=$peer" \
@@ -173,8 +182,8 @@ api_rewrite() {
     done <<<"$objects"
 }
 format_is() {
-    ctl get "$object_prefix" --prefix -w json >"$work/raw.json"
-    python3 - "$work/raw.json" "$1" <<'PY'
+    ctl get "$object_prefix" --prefix --sort-by=KEY -w json >"$work/raw.json"
+    python3 - "$work/raw.json" "$@" <<'PY'
 import base64
 import json
 import sys
@@ -182,17 +191,27 @@ import sys
 with open(sys.argv[1], encoding="utf-8") as f:
     kvs = json.load(f)["kvs"]
 assert len(kvs) >= 2
-for kv in kvs:
+formats = sys.argv[2:]
+if len(formats) == 1:
+    formats *= len(kvs)
+assert len(kvs) == len(formats)
+for kv, storage_format in zip(kvs, formats):
     value = base64.b64decode(kv["value"])
-    if sys.argv[2] == "plain":
+    if storage_format == "plain":
         assert b"fixture-metadata-marker" in value
     else:
-        assert value.startswith(f"k8s:enc:aesgcm:v1:{sys.argv[2]}:".encode())
+        assert value.startswith(f"k8s:enc:aesgcm:v1:{storage_format}:".encode())
         assert b"fixture-metadata-marker" not in value
         assert b"fixture-payload-" not in value
         assert base64.b64encode(b"fixture-payload") not in value
 PY
     ctl get "$configmap_key" --print-value-only | grep -aqF 'unselected-marker'
+}
+exact_list_expired() {
+    if k get --raw "$list?resourceVersion=$1&resourceVersionMatch=Exact" >"$work/expired-list.log" 2>&1; then
+        return 1
+    fi
+    grep -Ei 'Expired|too old resource version' "$work/expired-list.log"
 }
 assert_secret() {
     k get secret a -o json | jq -e --arg uid "$uid" '
@@ -259,8 +278,7 @@ if [[ "$mode" == encrypted ]]; then
     start_api --encryption-provider-config "$work/old-fallback.yaml"
     k get --raw "$list?resourceVersion=$legacy_rv&resourceVersionMatch=Exact" |
         jq -e --arg rv "$legacy_rv" '.metadata.resourceVersion == $rv and (.items | length) == 3' >/dev/null
-    end_of_migration=$(k get --raw "$list" | jq -er '.metadata.resourceVersion')
-    ctl compact "$end_of_migration" >/dev/null
+    compact_prefix
     stop_api
     start_api --encryption-provider-config "$work/old-only.yaml"
     format_is old
@@ -293,15 +311,11 @@ if [[ "$mode" == encrypted ]]; then
     start_api --encryption-provider-config "$work/rotate.yaml"
     k get --raw "$list?resourceVersion=$old_rv&resourceVersionMatch=Exact" |
         jq -e --arg rv "$old_rv" '.metadata.resourceVersion == $rv and (.items | length) == 2' >/dev/null
-    end_of_migration=$(k get --raw "$list" | jq -er '.metadata.resourceVersion')
-    ctl compact "$end_of_migration" >/dev/null
+    compact_prefix
     stop_api
     start_api --encryption-provider-config "$work/new-only.yaml"
     format_is new
-    if k get --raw "$list?resourceVersion=$old_rv&resourceVersionMatch=Exact" >"$work/expired-list.log" 2>&1; then
-        exit 1
-    fi
-    grep -Ei 'Expired|too old resource version' "$work/expired-list.log"
+    exact_list_expired "$old_rv"
 elif [[ "$mode" == upstream ]]; then
     start_api --encryption-provider-config "$work/rotate.yaml"
     probe mixed
@@ -371,9 +385,37 @@ if [[ "$mode" == encrypted ]]; then
     configmap_key="$prefix/v1/objects//configmaps/$ns/plain"
     state="$work/import-identity"
     "$api" storage import-etcd --input "$work/archive.json" --data-dir "$state" \
-        --encryption-provider-config "$work/new-only.yaml" "${etcd_opts[@]}"
+        --encryption-provider-config "$work/old-only.yaml" "${etcd_opts[@]}"
+    start_api --encryption-provider-config "$work/old-only.yaml"
+    assert_secret
+    format_is old
+    imported_rv=$(k get --raw "$list" | jq -er '.metadata.resourceVersion')
+    import_base=$(jq -er '.revision | select(. > 0)' "$work/archive.json")
+    a_before=$(secret_mod_revision a)
+    c_before=$(secret_mod_revision c)
+    [[ $(k get secret a -o jsonpath='{.metadata.resourceVersion}') -eq $((a_before + import_base)) ]]
+    stop_api
+
+    # Run the offline rewrite with a test callback that revokes its real lease
+    # immediately after the first committed replacement. Retry with the CLI.
+    LITEK8S_REWRITE_FIXTURE_DIR="$work" LITEK8S_REWRITE_FIXTURE_PORT="$client_port" \
+        cargo test --locked --manifest-path "$(dirname "$0")/../Cargo.toml" --lib \
+        kube::etcd::migration::tests::rewrite_is_fenced_after_first_replacement -- --exact --ignored
+    format_is new old
+    a_rewritten=$(secret_mod_revision a)
+    [[ $a_rewritten -gt $a_before && $(secret_mod_revision c) -eq $c_before ]]
+    rewrite rotate | grep -Fx 'rewrote 1 objects in etcd'
+    [[ $(secret_mod_revision a) -eq $a_rewritten && $(secret_mod_revision c) -gt $c_before ]]
+    format_is new
+
+    start_api --encryption-provider-config "$work/rotate.yaml"
+    k get --raw "$list?resourceVersion=$imported_rv&resourceVersionMatch=Exact" |
+        jq -e --arg rv "$imported_rv" '.metadata.resourceVersion == $rv and (.items | length) == 2' >/dev/null
+    stop_api
+    compact_prefix
     start_api --encryption-provider-config "$work/new-only.yaml"
     assert_secret
     format_is new
+    exact_list_expired "$imported_rv"
 fi
 printf 'Piece 14c fixture passed (%s)\n' "$mode"

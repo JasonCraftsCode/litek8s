@@ -42,16 +42,36 @@ and JSON object encoding. Move data between backends using the documented
    a different provider or key, comparing the source revision and
    writer token in each transaction. If interrupted or fenced, run it
    again with the original readers. Already migrated values are skipped.
-   Each replacement gets a new etcd resourceVersion and preserves the
-   object's Kubernetes UID and contents. Stop every API process using the
+   Each replacement gets a new etcd modification revision and preserves
+   the object's Kubernetes UID and contents. Stop every API process using the
    prefix for the duration of the rewrite.
 3. Restart with the same policy. Verify readiness and read representative
    objects. Have watchers relist at the new revision after an expired
    cursor. Continued and exact lists use the stored etcd revision, so
-   retain readers for versions that are still accessible. After the
-   rewrite, compact etcd through a post-rewrite revision before removing
-   the plaintext reader. Coordinate compaction across every client of
-   the etcd cluster. Older list cursors receive HTTP 410 after compaction.
+   retain readers for versions that are still accessible. Follow the
+   [compaction procedure](#compact-before-removing-a-reader) before
+   removing the plaintext reader.
+
+## Compact before removing a reader
+
+After the rewrite, read the raw etcd revision from the header of a
+linearizable range request against the prefix. Run these commands with
+the maintenance identity and endpoint settings for that etcd cluster.
+Coordinate compaction with every etcd client because it applies to the
+whole cluster. Older list cursors receive HTTP 410 after compaction.
+
+```sh
+revision=$(etcdctl get /clusters/lab/ --prefix --consistency=l --keys-only --limit=1 -w json |
+  jq -er '.header.revision | select(. > 0)') &&
+  etcdctl compact "$revision"
+```
+
+litek8s adds a per-prefix offset to raw etcd revisions when it reports
+Kubernetes `resourceVersion`. The offset is zero on an unimported prefix.
+An import sets the offset to the source archive's revision to keep the
+destination's resource versions above the source's. litek8s subtracts the
+offset when resolving historical reads against etcd. Always give
+`etcdctl compact` the raw header revision from the range request.
 
 The rewrite covers current object values. Earlier values can persist in
 etcd history, WALs, snapshots and storage blocks. Follow the etcd
@@ -63,8 +83,9 @@ dispose of older backups under the controls their contents require.
 
 To rotate a key, put the new key first and retain every key needed for
 live and historical reads. Run the same quiesced rewrite, restart and
-verify access. Once earlier revisions are compacted, remove the old
-key from the serving policy. Keep any keys required by retained backups.
+verify access. Once [earlier revisions are compacted](#compact-before-removing-a-reader),
+remove the old key from the serving policy. Keep any keys required by
+retained backups.
 
 Restore the snapshot into an isolated etcd cluster using a revision
 bump and `--mark-compacted`. Keep the original etcd prefix because it is
@@ -85,12 +106,12 @@ encryption flag or starting an older binary.
 destination's write providers. For a resumed import, keep its original
 archive and all readers for objects already committed. Exported archives
 are plaintext and created with mode `0600`; protect them as you would
-the decrypted data.
+the decrypted data. [Cutover commands](kubernetes-integrations.md#offline-cutover)
 
 ## Piece 14c qualification
 
 Run in a disposable, quiet Linux environment with etcd, etcdctl and
-etcdutl **3.6.5**, kubectl **v1.33.13**, Python 3, OpenSSL and jq. Use
+etcdutl **3.6.5**, kubectl **v1.33.13**, Python 3, OpenSSL, jq and Cargo. Use
 the [fixture](../bench/etcd-encryption-e2e.sh) from the candidate revision
 for all runs. Prepare release binaries with the same toolchain, build
 flags, architecture and PGO setting. Use qualification-owned Cargo target
@@ -123,11 +144,13 @@ values, and imports and exports. Stock Kubernetes uses API replacements
 to migrate and the same AES-GCM policies to verify storage and read
 semantics.
 
-For the interruption check, seed enough selected values on a disposable
-prefix to observe a rewrite in progress. Revoke its writer lease after
-the first replacement. Verify the command fails and the remaining values
-keep their original revisions. Rerun with both readers and verify that
-only the remaining stale values are rewritten.
+On the imported prefix, the encrypted fixture runs a Cargo test that
+revokes the offline rewrite's lease immediately after its first committed
+replacement. The fixture checks that the next write is fenced and that
+the CLI retry rewrites the remaining old value while preserving the
+already migrated value's etcd modification revision. It then compacts
+the raw etcd revision, restarts with only the new key, and checks that a
+previously readable historical list now returns HTTP 410.
 
 Repeat the litek8s comparisons for at least three paired trials, rotating
 the execution order. Save the fixture's JSON samples, release SHAs and

@@ -466,6 +466,13 @@ async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend) -> Res
 }
 
 async fn rewrite_etcd(backend: &Backend) -> Result<usize> {
+    rewrite_etcd_with(backend, async |_| Ok(())).await
+}
+
+async fn rewrite_etcd_with(
+    backend: &Backend,
+    mut after_replacement: impl AsyncFnMut(usize) -> Result<()>,
+) -> Result<usize> {
     // Opening the backend verified the entire live snapshot before the
     // first rewrite. Page a pinned revision and compare each source revision
     // plus the same writer token before replacing a value.
@@ -498,6 +505,7 @@ async fn rewrite_etcd(backend: &Backend) -> Result<usize> {
                 "etcd rewrite lost its writer lease or the object changed; rerun the rewrite"
             );
             rewritten += 1;
+            after_replacement(rewritten).await?;
         }
         if !more {
             break;
@@ -539,6 +547,56 @@ fn write_new(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires the disposable mTLS etcd from bench/etcd-encryption-e2e.sh"]
+    async fn rewrite_is_fenced_after_first_replacement() -> Result<()> {
+        let work = PathBuf::from(
+            std::env::var_os("LITEK8S_REWRITE_FIXTURE_DIR")
+                .context("run bench/etcd-encryption-e2e.sh to provision the disposable prefix")?,
+        );
+        let port: u16 = std::env::var("LITEK8S_REWRITE_FIXTURE_PORT")?.parse()?;
+        let config = ServerIntegrations {
+            storage_backend: StorageBackend::Etcd,
+            etcd_endpoints: vec![format!("https://127.0.0.1:{port}")],
+            etcd_prefix: Some("/litek8s-spec12-14c-import".into()),
+            etcd_ca_file: Some(work.join("ca.crt")),
+            etcd_cert_file: Some(work.join("client.crt")),
+            etcd_key_file: Some(work.join("client.key")),
+            ..Default::default()
+        };
+        let (_store, backend) = offline(
+            &config,
+            &work.join("import-identity"),
+            Some(&work.join("rotate.yaml")),
+            OpenMode::Offline,
+        )
+        .await?;
+        let lease = backend.lease.load(std::sync::atomic::Ordering::Acquire);
+        let result = rewrite_etcd_with(&backend, async |rewritten| {
+            assert_eq!(
+                rewritten, 1,
+                "a replacement committed after lease revocation"
+            );
+            // Revoke in etcd without changing the backend's local lease state.
+            // The next replacement must fail its transaction's writer compare.
+            let _: wire::Empty = backend
+                .client
+                .rpc(
+                    "/etcdserverpb.Lease/LeaseRevoke",
+                    wire::LeaseId { id: lease },
+                )
+                .await?;
+            Ok(())
+        })
+        .await;
+        backend.revoke().await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "etcd rewrite lost its writer lease or the object changed; rerun the rewrite"
+        );
+        Ok(())
+    }
 
     #[test]
     fn wal_export_and_startup_agree_on_final_record_boundaries() -> Result<()> {
