@@ -26,7 +26,6 @@
 //! (`system:node:<name>`, with the node name and password headers), not
 //! `system:masters` as the join token does.
 
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -37,6 +36,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::controllers::util;
+use super::ip::{Cidr, Family};
 use super::server::{ApiError, ApiState};
 
 const TOKEN_PREFIX: &str = "K10";
@@ -53,11 +53,48 @@ pub const SERVICE_CIDR: &str = "10.43.0.0/16";
 pub struct ClusterNetwork {
     pub cluster_cidr: String,
     pub node_mask: u8,
+    pub cluster_cidr_v6: Option<String>,
+    pub node_mask_v6: u8,
+    pub service_cidr_v6: Option<String>,
 }
 
 impl Default for ClusterNetwork {
     fn default() -> Self {
-        Self { cluster_cidr: "10.42.0.0/16".into(), node_mask: 24 }
+        Self {
+            cluster_cidr: "10.42.0.0/16".into(),
+            node_mask: 24,
+            cluster_cidr_v6: None,
+            node_mask_v6: 64,
+            service_cidr_v6: None,
+        }
+    }
+}
+
+impl ClusterNetwork {
+    pub(crate) fn validate(&mut self, options: &super::agent::NodeIntegrationOptions) -> Result<()> {
+        use super::agent::PodNetworkMode;
+        let v4: Cidr = self.cluster_cidr.parse().context("invalid --cluster-cidr")?;
+        anyhow::ensure!(v4.family == Family::V4 && self.node_mask <= 32, "expected an IPv4 Pod CIDR and a node mask of at most 32");
+        match (&mut self.cluster_cidr_v6, &mut self.service_cidr_v6) {
+            (None, None) => {},
+            (Some(pods), Some(services)) => {
+                anyhow::ensure!(options.pod_network == PodNetworkMode::Cni && !options.service_dataplane.is_builtin(),
+                    "dual stack requires --pod-network=cni and --service-dataplane=external");
+                let p: Cidr = pods.parse().context("invalid --cluster-cidr-v6")?;
+                let s: Cidr = services.parse().context("invalid --service-cidr-v6")?;
+                anyhow::ensure!(p.family == Family::V6 && s.family == Family::V6 && p.prefix > 0 && p.prefix <= self.node_mask_v6 && self.node_mask_v6 <= 126 && s.prefix > 0 && s.prefix <= 124,
+                    "expected IPv6 Pod and Service CIDRs, at least four addresses per node, and at least sixteen Service addresses");
+                anyhow::ensure!(!p.contains(s.at(0).unwrap()) && !s.contains(p.at(0).unwrap()), "IPv6 Pod and Service CIDRs overlap");
+                *pods = p.to_string();
+                *services = s.to_string();
+            }
+            _ => bail!("--cluster-cidr-v6 and --service-cidr-v6 must be set together"),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn service_cidrs(&self) -> Vec<&str> {
+        std::iter::once(SERVICE_CIDR).chain(self.service_cidr_v6.as_deref()).collect()
     }
 }
 
@@ -248,63 +285,72 @@ fn check_node_password(api: &ApiState, node: &str, password: &str) -> Result<(),
     }
 }
 
-fn parse_cidr(cidr: &str) -> Option<(u32, u8)> {
-    let (addr, prefix) = cidr.split_once('/')?;
-    let addr: Ipv4Addr = addr.parse().ok()?;
-    let prefix: u8 = prefix.parse().ok()?;
-    if prefix > 32 {
-        return None;
-    }
-    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
-    Some((u32::from(addr) & mask, prefix))
+/// Allocate both node blocks together, preserving the original primary CIDR.
+pub(crate) fn allocate_pod_cidr(api: &ApiState, node: &str, requested: Option<&str>) -> Result<String, ApiError> {
+    allocate_pod_cidrs(api, node, requested, None).map(|mut cidrs| cidrs.remove(0))
 }
 
-/// The pod CIDR of `node`: the one its Node already has, else `requested`
-/// when that is a free block of the cluster CIDR, else the lowest free block.
-/// The Node object is created (spec only) if it does not exist yet.
-pub(crate) fn allocate_pod_cidr(api: &ApiState, node: &str, requested: Option<&str>) -> Result<String, ApiError> {
+pub(crate) fn allocate_pod_cidrs(
+    api: &ApiState,
+    node: &str,
+    requested: Option<&str>,
+    requested_v6: Option<&str>,
+) -> Result<Vec<String>, ApiError> {
     let _guard = api.join_lock().lock().unwrap();
-    let net = api.cluster_network().clone();
-    let (base, prefix) = parse_cidr(&net.cluster_cidr).ok_or_else(|| ApiError::bad_request("invalid cluster CIDR"))?;
-    let mask = net.node_mask.max(prefix);
+    let net = api.cluster_network();
     let existing = api.get_object("", "nodes", "", node);
-    if let Some(cidr) = existing.as_ref().map(|n| util::s(n, "/spec/podCIDR").to_string()).filter(|c| !c.is_empty()) {
-        return Ok(cidr);
-    }
     let (nodes, _) = api.store().list("", "nodes", None);
-    let used: std::collections::HashSet<String> = nodes
-        .iter()
-        .filter(|n| util::name(n) != node)
-        .map(|n| util::s(n, "/spec/podCIDR").to_string())
-        .collect();
-    let block = |i: u32| format!("{}/{mask}", Ipv4Addr::from(base + (i << (32 - mask))));
-    let count = 1u32 << (mask - prefix);
-    // A canonical block of this node size inside the cluster CIDR.
-    let inside = |c: &str| {
-        parse_cidr(c).is_some_and(|(b, p)| p == mask && (u64::from(b ^ base) >> (32 - u64::from(prefix))) == 0 && c == format!("{}/{mask}", Ipv4Addr::from(b)))
+    let cidrs_of = |n: &Value| -> Vec<Cidr> {
+        n.pointer("/spec/podCIDRs").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|c| c.as_str()?.parse().ok())
+            .chain(n.pointer("/spec/podCIDR").and_then(Value::as_str).and_then(|c| c.parse().ok()))
+            .collect()
     };
-    let cidr = requested
-        .filter(|r| inside(r) && !used.contains(*r))
-        .map(str::to_string)
-        .or_else(|| (0..count).map(block).find(|c| !used.contains(c)))
-        .ok_or_else(|| ApiError::new(hyper::StatusCode::CONFLICT, "Conflict", format!("no free /{mask} left in {}", net.cluster_cidr)))?;
+    let used: Vec<Cidr> = nodes.iter().filter(|n| util::name(n) != node).flat_map(cidrs_of).collect();
+    let current = existing.as_ref().map(cidrs_of).unwrap_or_default();
+    let ranges = std::iter::once((net.cluster_cidr.as_str(), net.node_mask, requested))
+        .chain(net.cluster_cidr_v6.as_deref().map(|v6| (v6, net.node_mask_v6, requested_v6)));
+    let mut cidrs = Vec::new();
+    for (range, mask, preferred) in ranges {
+        let range: Cidr = range.parse().map_err(|e| ApiError::bad_request(format!("{e}")))?;
+        let mask = mask.max(range.prefix);
+        let usable = |block: &Cidr| {
+            block.prefix == mask && range.contains(block.at(0).unwrap()) && !used.iter().any(|other| {
+                other.contains(block.at(0).unwrap()) || block.contains(other.at(0).unwrap())
+            })
+        };
+        let block = if let Some(block) = current.iter().find(|c| c.family == range.family) {
+            if !usable(block) {
+                return Err(ApiError::bad_request(format!("node {node} already has incompatible Pod CIDR {block}")));
+            }
+            *block
+        } else {
+            preferred.and_then(|c| c.parse().ok()).filter(usable)
+                .or_else(|| (0..=used.len() as u128).map_while(|i| range.block(mask, i)).find(usable))
+                .ok_or_else(|| ApiError::new(hyper::StatusCode::CONFLICT, "Conflict", format!("no free /{mask} left in {range}")))?
+        };
+        cidrs.push(block.to_string());
+    }
+    let pod_cidrs = json!(cidrs);
     match existing {
         Some(mut obj) => {
-            obj["spec"]["podCIDR"] = json!(cidr);
-            obj["spec"]["podCIDRs"] = json!([cidr]);
-            api.update_object("", "nodes", obj)?;
+            if obj["spec"]["podCIDRs"] != pod_cidrs || obj["spec"]["podCIDR"] != cidrs[0] {
+                obj["spec"]["podCIDR"] = json!(cidrs[0]);
+                obj["spec"]["podCIDRs"] = pod_cidrs;
+                api.update_object("", "nodes", obj)?;
+            }
         }
         None => {
             let obj = json!({
                 "apiVersion": "v1",
                 "kind": "Node",
                 "metadata": {"name": node, "labels": {"kubernetes.io/hostname": node}},
-                "spec": {"podCIDR": cidr, "podCIDRs": [cidr]},
+                "spec": {"podCIDR": cidrs[0], "podCIDRs": pod_cidrs},
             });
             api.create_object("", "nodes", None, obj)?;
         }
     }
-    Ok(cidr)
+    Ok(cidrs)
 }
 
 /// Label the API server's own node as the control plane (as k3s does), so
@@ -335,8 +381,14 @@ pub const CONTROL_PLANE_LABEL: &str = "node-role.kubernetes.io/control-plane";
 #[serde(rename_all = "camelCase")]
 pub struct JoinResponse {
     pub pod_cidr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_cidr_v6: Option<String>,
     pub cluster_cidr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_cidr_v6: Option<String>,
     pub service_cidr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_cidr_v6: Option<String>,
     /// Every API server (`host:port`) of an HA control plane: the agent
     /// fails over between them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -360,8 +412,12 @@ pub(crate) fn server_list(api: &ApiState) -> Vec<String> {
 #[serde(rename_all = "camelCase")]
 struct JoinRequest {
     node: String,
-    #[serde(default)]
+    #[serde(default, alias = "podCIDR")]
     pod_cidr: Option<String>,
+    #[serde(default)]
+    pod_cidr_v6: Option<String>,
+    #[serde(default)]
+    dual_stack: bool,
     #[serde(default)]
     network_profile: Option<String>,
     #[serde(default)]
@@ -371,6 +427,10 @@ struct JoinRequest {
 /// `POST /apis/agent.litek8s.dev/v1/join`.
 pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, body: &[u8]) -> Result<Value, ApiError> {
     let request: JoinRequest = serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid join request: {e}")))?;
+    let dual_stack = api.cluster_network().cluster_cidr_v6.is_some();
+    if request.dual_stack != dual_stack {
+        return Err(ApiError::bad_request("agent and server disagree on dual-stack mode"));
+    }
     authorize(api, authorization, &request.node, password)?;
     let network_profile = api.node_integrations.network_profile();
     let desired = request.network_profile.as_deref().unwrap_or(super::agent::DEFAULT_NETWORK_PROFILE);
@@ -381,12 +441,15 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     if request.service_dataplane != service_dataplane {
         return Err(ApiError::bad_request(format!("agent Service dataplane {} does not match cluster dataplane {}", request.service_dataplane.name(), service_dataplane.name())));
     }
-    let pod_cidr = allocate_pod_cidr(api, &request.node, request.pod_cidr.as_deref())?;
-    eprintln!("apiserver: node {} joined (pod CIDR {pod_cidr})", request.node);
+    let cidrs = allocate_pod_cidrs(api, &request.node, request.pod_cidr.as_deref(), request.pod_cidr_v6.as_deref())?;
+    eprintln!("apiserver: node {} joined (Pod CIDRs {})", request.node, cidrs.join(", "));
     let response = JoinResponse {
-        pod_cidr,
+        pod_cidr: cidrs[0].clone(),
+        pod_cidr_v6: cidrs.get(1).cloned(),
         cluster_cidr: api.cluster_network().cluster_cidr.clone(),
+        cluster_cidr_v6: api.cluster_network().cluster_cidr_v6.clone(),
         service_cidr: SERVICE_CIDR.into(),
+        service_cidr_v6: api.cluster_network().service_cidr_v6.clone(),
         servers: server_list(api),
         network_profile: (network_profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(network_profile),
         service_dataplane,
@@ -676,17 +739,19 @@ impl Client {
     /// result of an earlier join when the server is unreachable, so a node
     /// restarts without its control plane.
     pub async fn join(&mut self) -> Result<JoinResponse> {
-        self.join_with_network(&super::agent::NodeIntegrationOptions::default()).await
+        self.join_with_network(&super::agent::NodeIntegrationOptions::default(), false).await
     }
 
-    pub async fn join_with_network(&mut self, options: &super::agent::NodeIntegrationOptions) -> Result<JoinResponse> {
+    pub async fn join_with_network(&mut self, options: &super::agent::NodeIntegrationOptions, dual_stack: bool) -> Result<JoinResponse> {
         let saved_path = self.dir.join("join.json");
         let saved: Option<JoinResponse> = std::fs::read(&saved_path).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let profile = options.network_profile();
         let attempt = async {
             self.ensure_tls().await?;
             let io = self.dial(self.tls.as_ref()).await?;
-            let body = json!({"node": self.node, "podCIDR": saved.as_ref().map(|s| s.pod_cidr.clone()),
+            let body = json!({"node": self.node, "podCidr": saved.as_ref().map(|s| s.pod_cidr.clone()),
+                "podCidrV6": saved.as_ref().and_then(|s| s.pod_cidr_v6.as_deref()),
+                "dualStack": dual_stack,
                 "networkProfile": (profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(profile.as_str()),
                 "serviceDataplane": options.service_dataplane});
             let headers = self.credentials();
@@ -702,6 +767,9 @@ impl Client {
                 if response.network_profile.as_deref().unwrap_or(super::agent::DEFAULT_NETWORK_PROFILE) != profile {
                     bail!("join refused (network profile): server does not support the selected Pod network profile");
                 }
+                if response.pod_cidr_v6.is_some() != dual_stack {
+                    bail!("join refused (dual stack): agent and server disagree on dual-stack mode");
+                }
                 if response.service_dataplane != options.service_dataplane {
                     bail!("join refused (Service dataplane): server does not support the selected Service dataplane");
                 }
@@ -713,7 +781,8 @@ impl Client {
                 // A refusal is final; an unreachable server is not.
                 Some(saved) if !format!("{e:#}").contains("refused (")
                     && saved.network_profile.as_deref().unwrap_or(super::agent::DEFAULT_NETWORK_PROFILE) == profile
-                    && saved.service_dataplane == options.service_dataplane => {
+                    && saved.service_dataplane == options.service_dataplane
+                    && saved.pod_cidr_v6.is_some() == dual_stack => {
                     eprintln!("node-agent: join failed ({e:#}); using the pod CIDR from the last join");
                     Ok(saved)
                 }
@@ -859,6 +928,22 @@ mod tests {
         let outside = allocate_pod_cidr(&api, "d", Some("192.168.0.0/24")).unwrap();
         assert_eq!((a.as_str(), b.as_str(), c.as_str(), outside.as_str()), ("10.42.0.0/24", "10.42.7.0/24", "10.42.1.0/24", "10.42.2.0/24"));
         assert_eq!(allocate_pod_cidr(&api, "a", Some("10.42.9.0/24")).unwrap(), a);
+    }
+
+    #[test]
+    fn dual_stack_node_allocations_are_stable_and_commit_both_or_neither() {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.network.cluster_cidr_v6 = Some("fd42:42:42::/63".into());
+        let a = allocate_pod_cidrs(&api, "a", None, Some("fd42:42:42:1::/64")).unwrap();
+        let b = allocate_pod_cidrs(&api, "b", None, Some("fd42:42:42:1::/64")).unwrap();
+        assert_eq!(a, ["10.42.0.0/24", "fd42:42:42:1::/64"]);
+        assert_eq!(b, ["10.42.1.0/24", "fd42:42:42::/64"]);
+        let node = api.get_object("", "nodes", "", "a").unwrap();
+        assert_eq!(node["spec"]["podCIDRs"], json!(a));
+        assert_eq!(node["spec"]["podCIDR"], a[0]);
+        assert_eq!(allocate_pod_cidrs(&api, "a", None, None).unwrap(), a);
+        assert!(allocate_pod_cidrs(&api, "c", None, None).is_err());
+        assert!(api.get_object("", "nodes", "", "c").is_none());
     }
 
     #[test]

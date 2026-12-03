@@ -453,12 +453,20 @@ enum Command {
         integrations: crate::integrations::ServerIntegrations,
         #[arg(long, help = "The local node's address (default: the source address of the default route)")]
         node_ip: Option<std::net::IpAddr>,
+        #[arg(long, help = "This node's secondary IPv6 address for the external dual-stack profile")]
+        node_ip_v6: Option<std::net::Ipv6Addr>,
         #[arg(long, help = "Address joining nodes reach this server at, for the printed join command (default: --node-ip)")]
         advertise_address: Option<String>,
         #[arg(long, default_value = "10.42.0.0/16", help = "Pod network of the cluster; each node gets one block of it")]
         cluster_cidr: String,
         #[arg(long, default_value_t = 24, help = "Prefix length of each node's pod CIDR")]
         node_cidr_mask_size: u8,
+        #[arg(long, help = "Secondary IPv6 Pod network for direct CNI and external Service forwarding")]
+        cluster_cidr_v6: Option<String>,
+        #[arg(long, default_value_t = 64, help = "Prefix length of each node's IPv6 Pod CIDR")]
+        node_cidr_mask_size_v6: u8,
+        #[arg(long, help = "Secondary IPv6 Service network")]
+        service_cidr_v6: Option<String>,
         #[arg(long, env = "LITEK8S_TOKEN", hide_env_values = true, help = "Join secret (or a whole token) instead of the stored or a generated one")]
         token: Option<String>,
         #[arg(long, default_value = "40s", value_parser = parse_duration, help = "Mark a node Unknown when it has not heartbeated for this long (e.g. 40s, 5m)")]
@@ -582,6 +590,8 @@ enum Command {
         node_name: Option<String>,
         #[arg(long, help = "This node's address for other nodes (default: the source address of the default route)")]
         node_ip: Option<std::net::IpAddr>,
+        #[arg(long, help = "This node's secondary IPv6 address for the external dual-stack profile")]
+        node_ip_v6: Option<std::net::Ipv6Addr>,
         #[arg(long, help = "Directory for pod files")]
         node_dir: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "auto", help = "Container runtime (auto selects crun or Docker)")]
@@ -884,9 +894,13 @@ pub async fn run() -> Result<()> {
             node_integrations,
             mut integrations,
             node_ip,
+            node_ip_v6,
             advertise_address,
             cluster_cidr,
             node_cidr_mask_size,
+            cluster_cidr_v6,
+            node_cidr_mask_size_v6,
+            service_cidr_v6,
             token,
             node_monitor_grace_period,
             default_not_ready_toleration_seconds,
@@ -945,10 +959,17 @@ pub async fn run() -> Result<()> {
                 integrations,
                 node_integrations,
                 node_ip,
+                node_ip_v6,
                 node_external_ip,
                 loadbalancer_ports: !disable_loadbalancer_ports,
                 advertise_address,
-                network: crate::kube::join::ClusterNetwork { cluster_cidr, node_mask: node_cidr_mask_size },
+                network: crate::kube::join::ClusterNetwork {
+                    cluster_cidr,
+                    node_mask: node_cidr_mask_size,
+                    cluster_cidr_v6,
+                    node_mask_v6: node_cidr_mask_size_v6,
+                    service_cidr_v6,
+                },
                 token,
                 lifecycle: crate::kube::controllers::NodeLifecycle {
                     grace: node_monitor_grace_period,
@@ -1044,7 +1065,7 @@ pub async fn run() -> Result<()> {
             }
         }
         Command::Skill { reference, list, install } => skill(reference, list, install),
-        Command::Agent { join, token, node_name, node_ip, node_dir, runtime, node_integrations, wireguard_port, no_wireguard, node_external_ip, node_grace_period, registry_config, disable_loadbalancer_ports } => {
+        Command::Agent { join, token, node_name, node_ip, node_ip_v6, node_dir, runtime, node_integrations, wireguard_port, no_wireguard, node_external_ip, node_grace_period, registry_config, disable_loadbalancer_ports } => {
             node_integrations.validate(runtime)?;
             node_integrations.check_node_host(runtime)?;
             crate::registries::init(registry_config.as_deref())?;
@@ -1054,7 +1075,7 @@ pub async fn run() -> Result<()> {
             // Without a saved join the node cannot set up its pod network:
             // wait for the server.
             let joined = loop {
-                match client.join_with_network(&node_integrations).await {
+                match client.join_with_network(&node_integrations, node_ip_v6.is_some()).await {
                     Ok(j) => break j,
                     Err(e) if format!("{e:#}").contains("refused (") => return Err(e),
                     Err(e) => {
@@ -1066,7 +1087,11 @@ pub async fn run() -> Result<()> {
             eprintln!("node-agent: joined as {node_name} (pod CIDR {})", joined.pod_cidr);
             let network = crate::kube::agent::NodeNetwork {
                 pod_cidr: joined.pod_cidr,
+                pod_cidr_v6: joined.pod_cidr_v6,
                 cluster_cidr: joined.cluster_cidr,
+                cluster_cidr_v6: joined.cluster_cidr_v6,
+                service_cidr_v6: joined.service_cidr_v6,
+                node_ip_v6,
                 node_ip: node_ip.map(|ip| ip.to_string()).unwrap_or_else(crate::kube::agent::local_ip),
                 wireguard_port: (!no_wireguard && node_integrations.pod_network == crate::kube::agent::PodNetworkMode::Builtin).then_some(wireguard_port),
                 external_ip: node_external_ip.map(|ip| ip.to_string()),

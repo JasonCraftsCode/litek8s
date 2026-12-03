@@ -11,13 +11,14 @@
 //! Pods reach it through the node agent's sandbox (`--dns`); Docker's
 //! embedded resolver forwards to it whatever it cannot answer itself.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::net::UdpSocket;
 
+use super::ip::{Cidr, pod_ips, service_ips};
 use super::controllers::util;
 use super::server::ApiState;
 
@@ -97,7 +98,7 @@ async fn answer(api: &ApiState, query: &[u8], client: std::net::IpAddr) -> Optio
         let records = if matches!(qtype, TYPE_A | TYPE_ANY) { answers.into_iter().map(Record::A).collect() } else { Vec::new() };
         return Some(build_reply(query, end, qtype, Some(records)));
     }
-    if name.ends_with(DOMAIN) || reverse_ours(&name) {
+    if name.ends_with(DOMAIN) || reverse_ip(&name).is_some_and(|ip| reverse_ours(api, ip)) {
         let records = resolve(api, &name, qtype);
         Some(build_reply(query, end, qtype, records))
     } else {
@@ -167,19 +168,54 @@ fn parse_question(packet: &[u8]) -> Option<(String, u16, usize)> {
 #[derive(Debug, Clone, PartialEq)]
 enum Record {
     A(Ipv4Addr),
+    Aaaa(Ipv6Addr),
     Cname(String),
     Srv { port: u16, target: String },
     Ptr(String),
 }
 
 const TYPE_CNAME: u16 = 5;
+const TYPE_AAAA: u16 = 28;
 const TYPE_PTR: u16 = 12;
 const TYPE_SRV: u16 = 33;
 const TYPE_ANY: u16 = 255;
 
+impl From<IpAddr> for Record {
+    fn from(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(ip) => Self::A(ip),
+            IpAddr::V6(ip) => Self::Aaaa(ip),
+        }
+    }
+}
+
+fn reverse_ip(name: &str) -> Option<IpAddr> {
+    if let Some(rev) = name.strip_suffix(".in-addr.arpa") {
+        return rev.split('.').rev().collect::<Vec<_>>().join(".").parse().ok();
+    }
+    let rev = name.strip_suffix(".ip6.arpa")?;
+    let mut digits = rev.split('.').rev();
+    let mut number = 0u128;
+    for _ in 0..32 {
+        let d = digits.next()?.as_bytes();
+        if d.len() != 1 { return None; }
+        number = (number << 4) | u128::from(char::from(d[0]).to_digit(16)?);
+    }
+    digits.next().is_none().then(|| Ipv6Addr::from(number).into())
+}
+
 /// Reverse lookups this server answers: service and pod addresses.
-fn reverse_ours(name: &str) -> bool {
-    name.strip_suffix(".in-addr.arpa").is_some_and(|ip| ip.ends_with(".42.10") || ip.ends_with(".43.10"))
+fn reverse_ours(api: &ApiState, ip: IpAddr) -> bool {
+    let network = api.cluster_network();
+    network.service_cidrs().into_iter()
+        .chain(std::iter::once(network.cluster_cidr.as_str()))
+        .chain(network.cluster_cidr_v6.as_deref())
+        .filter_map(|cidr| cidr.parse::<Cidr>().ok())
+        .any(|range| range.contains(ip))
+}
+
+fn dashed_ip(ip: IpAddr) -> String {
+    ip.to_string().replace(['.', ':'], "-")
 }
 
 fn fqdn(parts: &[&str]) -> String {
@@ -189,11 +225,8 @@ fn fqdn(parts: &[&str]) -> String {
 /// The records of `name` for `qtype`; `None` is NXDOMAIN, an empty list a
 /// name that exists without records of that type.
 fn resolve(api: &ApiState, name: &str, qtype: u16) -> Option<Vec<Record>> {
-    if let Some(rev) = name.strip_suffix(".in-addr.arpa") {
-        let mut octets: Vec<&str> = rev.split('.').collect();
-        octets.reverse();
-        let ip = octets.join(".");
-        return reverse(api, &ip).map(|n| if matches!(qtype, TYPE_PTR | TYPE_ANY) { vec![Record::Ptr(n)] } else { Vec::new() });
+    if let Some(ip) = reverse_ip(name) {
+        return reverse(api, ip).map(|n| if matches!(qtype, TYPE_PTR | TYPE_ANY) { vec![Record::Ptr(n)] } else { Vec::new() });
     }
     let all = records(api, name)?;
     // A CNAME answers every type; otherwise only matching records.
@@ -204,16 +237,16 @@ fn resolve(api: &ApiState, name: &str, qtype: u16) -> Option<Vec<Record>> {
         all.into_iter()
             .filter(|r| {
                 qtype == TYPE_ANY
-                    || matches!((r, qtype), (Record::A(_), TYPE_A) | (Record::Srv { .. }, TYPE_SRV) | (Record::Ptr(_), TYPE_PTR))
+                    || matches!((r, qtype), (Record::A(_), TYPE_A) | (Record::Aaaa(_), TYPE_AAAA) | (Record::Srv { .. }, TYPE_SRV) | (Record::Ptr(_), TYPE_PTR))
             })
             .collect(),
     )
 }
 
 /// The name a service or pod address has.
-fn reverse(api: &ApiState, ip: &str) -> Option<String> {
+fn reverse(api: &ApiState, ip: IpAddr) -> Option<String> {
     let (services, _) = api.store().list("", "services", None);
-    if let Some(svc) = services.iter().find(|s| util::s(s, "/spec/clusterIP") == ip) {
+    if let Some(svc) = services.iter().find(|s| service_ips(s).any(|addr| addr == ip)) {
         let (ns, name) = util::ns_name(svc);
         return Some(fqdn(&[&name, &ns, "svc"]));
     }
@@ -221,7 +254,7 @@ fn reverse(api: &ApiState, ip: &str) -> Option<String> {
     for ep in &eps {
         let (ns, svc) = util::ns_name(ep);
         for a in ep.get("subsets").and_then(Value::as_array).into_iter().flatten().flat_map(|s| s.get("addresses").and_then(Value::as_array).cloned().unwrap_or_default()) {
-            if a.get("ip").and_then(Value::as_str) == Some(ip) {
+            if a.get("ip").and_then(Value::as_str).and_then(|s| s.parse::<IpAddr>().ok()) == Some(ip) {
                 if let Some(h) = a.get("hostname").and_then(Value::as_str) {
                     return Some(fqdn(&[h, &svc, &ns, "svc"]));
                 }
@@ -230,8 +263,8 @@ fn reverse(api: &ApiState, ip: &str) -> Option<String> {
     }
     let (pods, _) = api.store().list("", "pods", None);
     pods.iter()
-        .find(|p| util::s(p, "/status/podIP") == ip)
-        .map(|p| fqdn(&[&ip.replace('.', "-"), util::s(p, "/metadata/namespace"), "pod"]))
+        .find(|p| pod_ips(p).any(|address| address == ip))
+        .map(|p| fqdn(&[&dashed_ip(ip), util::s(p, "/metadata/namespace"), "pod"]))
 }
 
 /// Every record of a cluster name.
@@ -251,11 +284,10 @@ fn records(api: &ApiState, name: &str) -> Option<Vec<Record>> {
             if util::s(&service, "/spec/type") == "ExternalName" {
                 return Some(vec![Record::Cname(util::s(&service, "/spec/externalName").trim_end_matches('.').to_string())]);
             }
-            let mut out: Vec<Record> = match service.pointer("/spec/clusterIP").and_then(Value::as_str).and_then(|ip| ip.parse::<Ipv4Addr>().ok()) {
-                // A ClusterIP (the node's service proxy routes it); headless
-                // services resolve to their ready pods.
-                Some(ip) => vec![Record::A(ip)],
-                None => endpoint_ips(api, ns, svc, None).into_iter().map(Record::A).collect(),
+            let mut out: Vec<Record> = if util::s(&service, "/spec/clusterIP") == "None" {
+                endpoint_ips(api, ns, svc, None).into_iter().map(Record::from).collect()
+            } else {
+                service_ips(&service).map(Record::from).collect()
             };
             out.extend(srv_records(api, &service).into_iter().map(|(_, _, r)| r));
             Some(out)
@@ -273,11 +305,12 @@ fn records(api: &ApiState, name: &str) -> Option<Vec<Record>> {
                     };
                     hostname == *host && util::s(p, "/spec/subdomain") == *svc
                 });
-                return ip.and_then(|p| util::s(p, "/status/podIP").parse().ok()).map(|ip| vec![Record::A(ip)]);
+                return ip.map(|p| pod_ips(p).map(Record::from).collect());
             }
-            Some(ips.into_iter().map(Record::A).collect())
+            Some(ips.into_iter().map(Record::from).collect())
         }
-        [dashed, _ns, "pod"] => dashed.replace('-', ".").parse().ok().map(|ip| vec![Record::A(ip)]),
+        [dashed, _ns, "pod"] => dashed.replace('-', ".").parse().ok().map(|ip| vec![Record::A(ip)])
+            .or_else(|| dashed.replace('-', ":").parse().ok().map(|ip| vec![Record::Aaaa(ip)])),
         [_, "svc"] | ["svc"] | [_, "pod"] | ["pod"] | [] => Some(Vec::new()),
         _ => None,
     }
@@ -303,6 +336,21 @@ fn srv_records(api: &ApiState, service: &Value) -> Vec<(String, String, Record)>
             out.push((pname.clone(), proto.clone(), Record::Srv { port: p, target: fqdn(&[&svc, &ns, "svc"]) }));
             continue;
         }
+        let slices = service_slices(api, &ns, &svc);
+        if !slices.is_empty() {
+            for slice in &slices {
+                let Some(p) = array(slice, "/ports").iter().find(|p| util::s(p, "/name") == pname) else { continue; };
+                let p = p.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
+                for endpoint in ready_slice_endpoints(slice) {
+                    for ip in slice_ips(endpoint) {
+                        let host = endpoint["hostname"].as_str().map(str::to_string).unwrap_or_else(|| dashed_ip(ip));
+                        let record = (pname.clone(), proto.clone(), Record::Srv { port: p, target: fqdn(&[&host, &svc, &ns, "svc"]) });
+                        if !out.contains(&record) { out.push(record); }
+                    }
+                }
+            }
+            continue;
+        }
         let Some(ep) = api.get_object("", "endpoints", &ns, &svc) else { continue };
         for subset in ep.get("subsets").and_then(Value::as_array).into_iter().flatten() {
             let Some(p) = subset.get("ports").and_then(Value::as_array).into_iter().flatten().find(|p| util::s(p, "/name") == pname) else { continue };
@@ -319,8 +367,36 @@ fn srv_records(api: &ApiState, service: &Value) -> Vec<(String, String, Record)>
     out
 }
 
+fn array<'a>(obj: &'a Value, path: &str) -> &'a [Value] {
+    obj.pointer(path).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+}
+
+fn service_slices(api: &ApiState, ns: &str, svc: &str) -> Vec<Value> {
+    let (slices, _) = api.store().list("discovery.k8s.io", "endpointslices", Some(ns));
+    slices.into_iter().filter(|slice| util::s(slice, "/metadata/labels/kubernetes.io~1service-name") == svc).collect()
+}
+
+fn ready_slice_endpoints(slice: &Value) -> impl Iterator<Item = &Value> {
+    array(slice, "/endpoints").iter().filter(|ep| ep.pointer("/conditions/ready").and_then(Value::as_bool).unwrap_or(true))
+}
+
+fn slice_ips(endpoint: &Value) -> impl Iterator<Item = IpAddr> {
+    array(endpoint, "/addresses").iter().filter_map(|a| a.as_str()?.parse().ok())
+}
+
 /// Ready addresses of a Service's Endpoints, optionally for one hostname.
-fn endpoint_ips(api: &ApiState, ns: &str, svc: &str, host: Option<&str>) -> Vec<Ipv4Addr> {
+fn endpoint_ips(api: &ApiState, ns: &str, svc: &str, host: Option<&str>) -> Vec<IpAddr> {
+    let slices = service_slices(api, ns, svc);
+    if !slices.is_empty() {
+        let mut ips: Vec<_> = slices.iter().flat_map(ready_slice_endpoints).flat_map(|ep| {
+            slice_ips(ep).filter(move |ip| host.is_none_or(|h| {
+                ep["hostname"].as_str() == Some(h) || util::s(ep, "/targetRef/name") == h || dashed_ip(*ip) == h
+            }))
+        }).collect();
+        ips.sort_unstable();
+        ips.dedup();
+        return ips;
+    }
     let Some(ep) = api.get_object("", "endpoints", ns, svc) else { return Vec::new() };
     ep.get("subsets")
         .and_then(Value::as_array)
@@ -361,6 +437,7 @@ fn build_reply(query: &[u8], question_end: usize, _qtype: u16, answers: Option<V
         out.extend_from_slice(&[0xc0, 0x0c]);
         let (rtype, data) = match r {
             Record::A(ip) => (TYPE_A, ip.octets().to_vec()),
+            Record::Aaaa(ip) => (TYPE_AAAA, ip.octets().to_vec()),
             Record::Cname(n) => {
                 let mut d = Vec::new();
                 encode_name(&mut d, &n);
@@ -412,6 +489,43 @@ mod tests {
     }
 
     #[test]
+    fn dual_stack_dns_answers_vips_and_headless_slices_by_query_type() {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.network.service_cidr_v6 = Some("fd43:43:43::/112".into());
+        let vip = api.create_object("", "services", Some("default"), serde_json::json!({
+            "metadata": {"name": "vip"}, "spec": {"ports": [{"port": 80}], "ipFamilyPolicy": "RequireDualStack"},
+        })).unwrap();
+        let a: Ipv4Addr = vip["spec"]["clusterIPs"][0].as_str().unwrap().parse().unwrap();
+        let aaaa: Ipv6Addr = vip["spec"]["clusterIPs"][1].as_str().unwrap().parse().unwrap();
+        let name = "vip.default.svc.cluster.local";
+        assert_eq!(resolve(&api, name, TYPE_A), Some(vec![Record::A(a)]));
+        assert_eq!(resolve(&api, name, TYPE_AAAA), Some(vec![Record::Aaaa(aaaa)]));
+        let q = query(name, TYPE_AAAA);
+        let answer = build_reply(&q, q.len(), TYPE_AAAA, resolve(&api, name, TYPE_AAAA));
+        assert!(answer.ends_with(&aaaa.octets()));
+
+        let ip = "fd42::2";
+        api.create_object("", "services", Some("default"), serde_json::json!({
+            "metadata": {"name": "headless"}, "spec": {"clusterIP": "None"},
+        })).unwrap();
+        api.create_object("discovery.k8s.io", "endpointslices", Some("default"), serde_json::json!({
+            "metadata": {"name": "headless-v6", "labels": {"kubernetes.io/service-name": "headless"}},
+            "addressType": "IPv6",
+            "endpoints": [
+                {"addresses": [ip], "hostname": "web", "conditions": {"ready": true}},
+                {"addresses": ["fd42::3"], "conditions": {"ready": false}},
+            ],
+        })).unwrap();
+        for name in ["headless.default.svc.cluster.local", "web.headless.default.svc.cluster.local"] {
+            assert_eq!(resolve(&api, name, TYPE_AAAA), Some(vec![Record::Aaaa(ip.parse().unwrap())]));
+            assert_eq!(resolve(&api, name, TYPE_A), Some(vec![]));
+        }
+        let reverse = format!("{:032x}", u128::from(aaaa)).chars().rev().map(|c| c.to_string()).collect::<Vec<_>>().join(".") + ".ip6.arpa";
+        assert_eq!(reverse_ip(&reverse), Some(aaaa.into()));
+        assert_eq!(resolve(&api, &reverse, TYPE_PTR), Some(vec![Record::Ptr("vip.default.svc.cluster.local".into())]));
+    }
+
+    #[test]
     fn parses_and_answers() {
         let q = query("Web.Default.svc.cluster.local", TYPE_A);
         let (name, qtype, end) = parse_question(&q).unwrap();
@@ -425,6 +539,8 @@ mod tests {
         assert_eq!(nx[3] & 0x0f, 3, "NXDOMAIN");
         let srv = build_reply(&q, end, TYPE_SRV, Some(vec![Record::Srv { port: 80, target: "a.b".into() }]));
         assert!(srv.ends_with(&[0, 0, 0, 100, 0, 80, 1, b'a', 1, b'b', 0]));
-        assert!(reverse_ours("13.0.43.10.in-addr.arpa") && !reverse_ours("1.1.1.1.in-addr.arpa"));
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        assert!(reverse_ours(&api, reverse_ip("13.0.43.10.in-addr.arpa").unwrap()));
+        assert!(!reverse_ours(&api, reverse_ip("1.1.1.1.in-addr.arpa").unwrap()));
     }
 }

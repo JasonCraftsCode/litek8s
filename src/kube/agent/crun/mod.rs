@@ -71,6 +71,8 @@ struct SandboxMeta {
     labels: HashMap<String, String>,
     hostname: String,
     ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ip_v6: Option<String>,
     host_network: bool,
     netns: Option<String>,
     ipc: String,
@@ -978,6 +980,7 @@ impl PodRuntime for CrunPods {
             labels: spec.labels.clone(),
             hostname: spec.hostname.clone(),
             ip: None,
+            ip_v6: None,
             host_network: spec.host_network,
             netns: (!spec.host_network).then(|| format!("{}/litek8s-{short}", net::NETNS_DIR)),
             ipc: format!("{RUN_DIR}/ipc/{short}"),
@@ -1013,16 +1016,21 @@ impl PodRuntime for CrunPods {
             };
             let host_if = format!("lk{short}");
             let batch = if meta.cni.is_some() { Some("link set lo up\n".into()) } else { ip.map(|ip| net::pod_link_commands(&host_if, ip, &self.inner.subnet, self.inner.mtu)) };
-            let defaults = if spec.host_network { Vec::new() } else { net::default_pod_sysctls(&spec.sysctls) };
+            let mut defaults = if spec.host_network { Vec::new() } else { net::default_pod_sysctls(&spec.sysctls) };
+            if self.inner.cni.as_ref().is_some_and(cni::Network::dual_stack) {
+                defaults.retain(|(key, _)| key != "net.ipv6.conf.default.disable_ipv6");
+            }
             sys::create_namespaces(meta.netns.as_ref().map(PathBuf::from), PathBuf::from(&meta.ipc), batch, spec.sysctls.clone(), defaults)?;
             if ip.is_some() {
                 sys::bridge_attach(net::BRIDGE, &host_if)?;
             }
             if let (Some(network), Some(mut attachment)) = (&self.inner.cni, meta.cni.take()) {
-                ip = Some(network.add(&mut attachment, |attachment| {
+                let (v4, v6) = network.add(&mut attachment, |attachment| {
                     meta.cni = Some(attachment.clone());
                     write_json(&dir.join("meta.json"), &meta)
-                }).await?);
+                }).await?;
+                ip = Some(v4);
+                meta.ip_v6 = v6.map(|ip| ip.to_string());
             }
             meta.ip = ip.map(|i| i.to_string());
             self.pod_files(spec, &dir, meta.ip.as_deref())?;
@@ -1037,15 +1045,19 @@ impl PodRuntime for CrunPods {
         if !spec.host_ports.is_empty() && self.inner.cni.is_none() {
             self.sync_hostports().await?;
         }
-        Ok(SandboxInfo { id, ip: meta.ip })
+        Ok(SandboxInfo { id, ip: meta.ip, ip_v6: meta.ip_v6 })
     }
 
     async fn sandbox_ip(&self, id: &str) -> Result<Option<String>> {
-        let Some(meta) = self.sandbox_meta(id) else { return Ok(None) };
+        Ok(self.sandbox_ips(id).await?.0)
+    }
+
+    async fn sandbox_ips(&self, id: &str) -> Result<(Option<String>, Option<String>)> {
+        let Some(meta) = self.sandbox_meta(id) else { return Ok((None, None)) };
         if let Some(attachment) = &meta.cni {
             attachment.check().await?;
         }
-        Ok(meta.ip)
+        Ok((meta.ip, meta.ip_v6))
     }
 
     async fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<String>, subdirs: Vec<String>) -> Result<()> {

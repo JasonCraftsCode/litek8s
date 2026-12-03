@@ -1238,6 +1238,183 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn dual_stack_service_allocation_follows_mutating_admission() {
+        use crate::kube::server::{Req, route};
+        use hyper::Method;
+
+        let mut api = api();
+        Arc::get_mut(&mut api).unwrap().network.service_cidr_v6 = Some("fd43:43:43::/124".into());
+        let s = server(Duration::ZERO, Box::new(|path, body| {
+            let name = util::s(body, "/request/name");
+            let spec = &body["request"]["object"]["spec"];
+            if path.starts_with("/validate") {
+                let allocated = spec["clusterIPs"].as_array().is_some_and(|ips| {
+                    ips.len() == 2 && ips[0] == spec["clusterIP"]
+                        && ips[1].as_str().is_some_and(|ip| ip.starts_with("fd43:43:43:"))
+                });
+                let node_port = spec["ports"][0]["nodePort"].as_i64();
+                let health_port = spec["healthCheckNodePort"].as_i64();
+                let ports_allocated = node_port.is_some() && health_port.is_some() && node_port != health_port;
+                return review(body, json!({"allowed": allocated && ports_allocated
+                    && spec["type"] == "LoadBalancer" && spec["externalTrafficPolicy"] == "Local"}));
+            }
+            let mut ops = vec![
+                json!({"op": "add", "path": "/spec/ipFamilyPolicy", "value": "RequireDualStack"}),
+                json!({"op": "add", "path": "/spec/type", "value": "LoadBalancer"}),
+                json!({"op": "add", "path": "/spec/externalTrafficPolicy", "value": "Local"}),
+            ];
+            if name == "invalid" {
+                ops.push(json!({"op": "add", "path": "/spec/ipFamilies", "value": ["IPv4", "IPv4"]}));
+            }
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(json!(ops))}))
+        })).await;
+        let rules = json!({"rules": [{
+            "operations": ["CREATE", "UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["services"],
+        }]});
+        webhook_config(&api, true, "services", json!([url_hook("mutate.example.com", &s, "/mutate", rules.clone())]));
+        webhook_config(&api, false, "services", json!([url_hook("validate.example.com", &s, "/validate", rules)]));
+        let base = "/api/v1/namespaces/default/services";
+        let single = json!({"ports": [{"port": 80}], "ipFamilyPolicy": "SingleStack"});
+
+        // Repeat dry runs beyond the subnet capacity, then create for real.
+        // Dry-run allocation must leave the same candidate available.
+        let create = |name: &str, query: &str| Req::for_test(Method::POST, query, "application/json",
+            json!({"metadata": {"name": name}, "spec": single}).to_string().as_bytes());
+        for _ in 0..16 {
+            let response = route(&api, base, &create("dry", "dryRun=All"), None).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
+        assert!(api.get_object("", "services", "default", "dry").is_none());
+        let error = route(&api, base, &create("invalid", "dryRun=All"), None).await.unwrap_err();
+        assert_eq!(error.code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(error.message.contains("distinct"), "{error}");
+        assert!(!s.seen.lock().unwrap().iter().any(|(path, review)| {
+            path.starts_with("/validate") && util::s(review, "/request/name") == "invalid"
+        }));
+
+        let response = route(&api, base, &create("created", ""), None).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created = api.get_object("", "services", "default", "created").unwrap();
+        assert_eq!(created["spec"]["ipFamilies"], json!(["IPv4", "IPv6"]));
+
+        let apply = json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "applied"}, "spec": single});
+        let apply_request = |query| Req::for_test(Method::PATCH, query, "application/apply-patch+yaml",
+            apply.to_string().as_bytes());
+        let applied_path = format!("{base}/applied");
+        let dry_apply = apply_request("fieldManager=fixture&dryRun=All");
+        assert_eq!(route(&api, &applied_path, &dry_apply, None).await.unwrap().status(), StatusCode::CREATED);
+        assert!(api.get_object("", "services", "default", "applied").is_none());
+        let live_apply = apply_request("fieldManager=fixture");
+        assert_eq!(route(&api, &applied_path, &live_apply, None).await.unwrap().status(), StatusCode::CREATED);
+        let applied = api.get_object("", "services", "default", "applied").unwrap();
+        assert_eq!(applied["spec"]["ipFamilies"], json!(["IPv4", "IPv6"]));
+
+        for (name, method, query, content_type) in [
+            ("put", Method::PUT, "", "application/json"),
+            ("patch", Method::PATCH, "", "application/merge-patch+json"),
+            ("apply", Method::PATCH, "fieldManager=fixture", "application/apply-patch+yaml"),
+        ] {
+            let original = api.create_object("", "services", Some("default"),
+                json!({"metadata": {"name": name}, "spec": single})).unwrap();
+            let change = json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": name}, "spec": single});
+            let request = |query| Req::for_test(method.clone(), query, content_type, change.to_string().as_bytes());
+            let path = format!("{base}/{name}");
+            let dry_query = if query.is_empty() { "dryRun=All".into() } else { format!("{query}&dryRun=All") };
+            assert_eq!(route(&api, &path, &request(&dry_query), None).await.unwrap().status(), StatusCode::OK);
+            assert_eq!(api.get_object("", "services", "default", name).unwrap(), original);
+            assert_eq!(route(&api, &path, &request(query), None).await.unwrap().status(), StatusCode::OK);
+            let stored = api.get_object("", "services", "default", name).unwrap();
+            assert_eq!(stored["spec"]["clusterIP"], original["spec"]["clusterIP"]);
+            assert_eq!(stored["spec"]["ipFamilies"], json!(["IPv4", "IPv6"]));
+            assert_eq!(stored["metadata"]["generation"], 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_stack_service_put_retries_against_live_ip_ownership() {
+        use crate::kube::server::{Req, route};
+        use hyper::Method;
+
+        let mut api = api();
+        Arc::get_mut(&mut api).unwrap().network.service_cidr_v6 = Some("fd43:43:43::/112".into());
+        let store = api.store_arc();
+        // Interleave a downgrade and a second Service claiming the released IP
+        // before the first request can commit its prepared PUT.
+        let s = server(Duration::ZERO, Box::new(move |path, body| {
+            if path.starts_with("/mutate") {
+                let ops = json!([{"op": "replace", "path": "/spec/clusterIPs", "value": ["203.0.113.5"]}]);
+                return review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(ops)}));
+            }
+            let name = util::s(body, "/request/name");
+            let key = ObjectKey::new("", "services", "default", name);
+            let mut current = store.get(&key).unwrap();
+            if util::s(body, "/request/subResource") == "status"
+                && body["request"]["object"]["spec"] != current["spec"]
+            {
+                return review(body, json!({"allowed": false}));
+            }
+            if current["spec"]["ipFamilyPolicy"] == "RequireDualStack" {
+                let released = current["spec"]["clusterIPs"][1].clone();
+                let primary = current["spec"]["clusterIP"].clone();
+                current["spec"]["ipFamilyPolicy"] = json!("SingleStack");
+                current["spec"]["clusterIPs"] = json!([primary]);
+                current["spec"]["ipFamilies"] = json!(["IPv4"]);
+                store.update(key, current, None).unwrap();
+                let claimant = format!("{name}-claimant");
+                store.create(ObjectKey::new("", "services", "default", &claimant), json!({
+                    "metadata": {"name": claimant},
+                    "spec": {"clusterIP": released, "clusterIPs": [released], "ipFamilies": ["IPv6"]},
+                })).unwrap();
+            }
+            review(body, json!({"allowed": true}))
+        })).await;
+        webhook_config(&api, true, "service-status", json!([url_hook("rewrite.example.com", &s, "/mutate", json!({"rules": [{
+            "operations": ["UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["services/status"],
+        }]}))]));
+        webhook_config(&api, false, "services", json!([url_hook("race.example.com", &s, "/validate", json!({"rules": [{
+            "operations": ["UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["services", "services/status"],
+        }]}))]));
+        let base = "/api/v1/namespaces/default/services";
+        for (name, sub, explicit_rv) in [
+            ("replace", "", false),
+            ("status-zero", "/status", false),
+            ("status-explicit", "/status", true),
+        ] {
+            let spec = json!({"ports": [{"port": 80}], "ipFamilyPolicy": "RequireDualStack"});
+            let original = api.create_object("", "services", Some("default"), json!({
+                "metadata": {"name": name}, "spec": spec,
+            })).unwrap();
+            let mut body = json!({"metadata": {"name": name}, "spec": spec,
+                "status": {"loadBalancer": {"ingress": [{"ip": "192.0.2.1"}]}}});
+            if explicit_rv {
+                body["metadata"]["resourceVersion"] = original["metadata"]["resourceVersion"].clone();
+            } else if !sub.is_empty() {
+                body["metadata"]["resourceVersion"] = json!("0");
+            }
+            let put = Req::for_test(Method::PUT, "", "application/json", body.to_string().as_bytes());
+            let result = route(&api, &format!("{base}/{name}{sub}"), &put, None).await;
+            let stored = api.get_object("", "services", "default", name).unwrap();
+            let claimant = api.get_object("", "services", "default", &format!("{name}-claimant")).unwrap();
+            assert_eq!(original["spec"]["clusterIPs"][1], claimant["spec"]["clusterIP"]);
+            assert_eq!(stored["spec"]["clusterIP"], original["spec"]["clusterIP"]);
+            if explicit_rv {
+                assert_eq!(result.unwrap_err().code, StatusCode::CONFLICT);
+            } else {
+                assert_eq!(result.unwrap().status(), StatusCode::OK);
+            }
+            if sub.is_empty() {
+                assert_eq!(stored["spec"]["ipFamilies"], json!(["IPv4", "IPv6"]));
+                assert_ne!(stored["spec"]["clusterIPs"][1], claimant["spec"]["clusterIP"]);
+            } else {
+                assert_eq!(stored["spec"]["clusterIPs"], json!([original["spec"]["clusterIP"]]));
+                if !explicit_rv {
+                    assert_eq!(stored["status"], body["status"]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn update_and_delete_requests_carry_the_old_object_and_subresource() {
         let api = api();
         let s = server(Duration::ZERO, Box::new(|_: &str, body: &Value| review(body, json!({"allowed": true})))).await;

@@ -1005,13 +1005,14 @@ impl<R: PodRuntime> Agent<R> {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let monitor_runtime = agent.rt.reports_runtime_health();
             let external_policy = agent.external_policy_ready.as_ref();
+            let dual_stack = agent.config.node.pointer("/spec/podCIDRs/1").is_some();
             let mut was_ready = true;
             loop {
                 tick.tick().await;
                 let message = if monitor_runtime || external_policy.is_some() {
                     let health = async {
                         if let Some(policy_ready) = external_policy {
-                            let health = kube_router::health().await;
+                            let health = kube_router::health(dual_stack).await;
                             policy_ready.store(health.is_ok(), Ordering::Release);
                             health?;
                         }
@@ -1716,13 +1717,17 @@ pub fn local_addresses() -> Vec<String> {
     out.into_iter().map(|ip| ip.to_string()).collect()
 }
 
-pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, node_ip: &str, pod_cidr: &str) -> Result<Value> {
+pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, network: &NodeNetwork) -> Result<Value> {
     let runtime::MachineInfo { cpus, memory, arch, kernel, os, runtime_version } = rt.machine().await?;
     let mem_ki = memory / 1024;
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let condition = |t: &str, status: &str, reason: &str, message: &str| {
         json!({"type": t, "status": status, "reason": reason, "message": message, "lastHeartbeatTime": now, "lastTransitionTime": now})
     };
+    let node_ips = std::iter::once(network.node_ip.clone()).chain(network.node_ip_v6.map(|ip| ip.to_string()));
+    let addresses: Vec<_> = node_ips.map(|ip| json!({"type": "InternalIP", "address": ip}))
+        .chain([json!({"type": "Hostname", "address": node_name})]).collect();
+    let pod_cidrs: Vec<_> = std::iter::once(&network.pod_cidr).chain(network.pod_cidr_v6.as_ref()).collect();
     Ok(json!({
         "apiVersion": "v1",
         "kind": "Node",
@@ -1738,7 +1743,7 @@ pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, node_ip: &str
             },
             "annotations": {"node.alpha.kubernetes.io/ttl": "0", crate::kube::netpol::NODE_ADDRESSES: local_addresses().join(",")},
         },
-        "spec": {"podCIDR": pod_cidr, "podCIDRs": [pod_cidr]},
+        "spec": {"podCIDR": network.pod_cidr, "podCIDRs": pod_cidrs},
         "status": {
             "capacity": {"cpu": cpus.to_string(), "memory": format!("{mem_ki}Ki"), "pods": "110", "ephemeral-storage": "100Gi"},
             "allocatable": {"cpu": cpus.to_string(), "memory": format!("{mem_ki}Ki"), "pods": "110", "ephemeral-storage": "100Gi"},
@@ -1748,10 +1753,7 @@ pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, node_ip: &str
                 condition("PIDPressure", "False", "KubeletHasSufficientPID", "kubelet has sufficient PID available"),
                 condition("Ready", "True", "KubeletReady", "litek8s node agent is ready"),
             ],
-            "addresses": [
-                {"type": "InternalIP", "address": node_ip},
-                {"type": "Hostname", "address": node_name},
-            ],
+            "addresses": addresses,
             "daemonEndpoints": {"kubeletEndpoint": {"Port": 10250}},
             "nodeInfo": {
                 "machineID": "",
@@ -1816,7 +1818,11 @@ pub fn default_root_dir() -> PathBuf {
 pub struct NodeNetwork {
     /// This node's block of the cluster CIDR (from joining).
     pub pod_cidr: String,
+    pub pod_cidr_v6: Option<String>,
     pub cluster_cidr: String,
+    pub cluster_cidr_v6: Option<String>,
+    pub service_cidr_v6: Option<String>,
+    pub node_ip_v6: Option<std::net::Ipv6Addr>,
     /// The node's address (`InternalIP`, the WireGuard endpoint).
     pub node_ip: String,
     /// UDP port of the WireGuard overlay; `None` runs without one.
@@ -1829,9 +1835,8 @@ pub struct NodeNetwork {
 }
 
 /// The pod CIDR this node had at its last join (kept in `join.json`).
-pub fn saved_pod_cidr(node_dir: &std::path::Path) -> Option<String> {
-    let saved: crate::kube::join::JoinResponse = serde_json::from_slice(&std::fs::read(node_dir.join("join.json")).ok()?).ok()?;
-    Some(saved.pod_cidr)
+pub fn saved_network(node_dir: &std::path::Path) -> Option<crate::kube::join::JoinResponse> {
+    serde_json::from_slice(&std::fs::read(node_dir.join("join.json")).ok()?).ok()
 }
 
 /// Build an agent for this machine on the chosen runtime.
@@ -1888,9 +1893,23 @@ pub async fn node_agent_with_integrations(
     }
     let node_name = node_name.unwrap_or_else(default_node_name);
     let node_ip = network.node_ip.clone();
+    let dual_stack = network.pod_cidr_v6.is_some();
+    anyhow::ensure!(dual_stack == network.node_ip_v6.is_some(), "set --node-ip-v6 exactly when the cluster uses dual stack");
+    if let Some(ip) = network.node_ip_v6 {
+        anyhow::ensure!(use_crun && options.pod_network == PodNetworkMode::Cni && !options.service_dataplane.is_builtin(),
+            "dual stack requires crun, direct CNI and external Service forwarding");
+        anyhow::ensure!(node_ip.parse::<std::net::Ipv4Addr>().is_ok() && !ip.is_unspecified() && !ip.is_loopback()
+            && !ip.is_unicast_link_local() && !ip.is_multicast() && ip.to_ipv4_mapped().is_none(),
+            "the profile requires a primary IPv4 node address and a routable secondary IPv6 node address");
+        if options.policy_provider == PolicyProvider::External {
+            anyhow::ensure!(std::fs::read_to_string("/proc/sys/net/bridge/bridge-nf-call-ip6tables").is_ok_and(|v| v.trim() == "1"),
+                "dual-stack kube-router requires net.bridge.bridge-nf-call-ip6tables=1");
+        }
+    }
     let profile = options.network_profile();
     let runtime_name = if use_crun { "crun" } else if choice == RuntimeChoice::Cri { "cri" } else { "docker" };
-    let runtime_profile = format!("{runtime_name}/{profile}");
+    let families = if dual_stack { "/dual-stack" } else { "" };
+    let runtime_profile = format!("{runtime_name}/{profile}{families}");
     let profile_path = root_dir.join("runtime-network-profile");
     match std::fs::read_to_string(&profile_path) {
         Ok(saved) => anyhow::ensure!(saved == runtime_profile, "node data directory uses {saved}; drain and replace the node data directory before changing runtime or networking"),
@@ -1912,7 +1931,8 @@ pub async fn node_agent_with_integrations(
         let mtu = if wireguard.is_some() { overlay::MTU } else { 1500 };
         let cni = if options.pod_network == PodNetworkMode::Cni {
             let subnet = crun::net::Subnet::parse(&network.pod_cidr)?;
-            let cni = cni::Network::load(options.cni_config.as_deref().context("CNI config is required")?, options.cni_bin_dir.as_deref().context("CNI binaries are required")?, subnet, node_ip.clone()).await?;
+            let cni = cni::Network::load(options.cni_config.as_deref().context("CNI config is required")?, options.cni_bin_dir.as_deref().context("CNI binaries are required")?, subnet,
+                network.pod_cidr_v6.as_deref().map(str::parse).transpose()?, node_ip.clone()).await?;
             if options.policy_provider == PolicyProvider::External {
                 cni.validate_kube_router()?;
             }
@@ -1936,7 +1956,7 @@ pub async fn node_agent_with_integrations(
         },
         None => None,
     };
-    let mut node = describe_node(&rt, &node_name, &node_ip, &network.pod_cidr).await?;
+    let mut node = describe_node(&rt, &node_name, &network).await?;
     if profile != DEFAULT_NETWORK_PROFILE {
         node["metadata"]["annotations"][ANNOTATION_NETWORK_PROFILE] = json!(profile);
     }
@@ -1969,8 +1989,11 @@ pub async fn node_agent_with_integrations(
     }
     let saved = crate::kube::join::JoinResponse {
         pod_cidr: network.pod_cidr.clone(),
+        pod_cidr_v6: network.pod_cidr_v6.clone(),
         cluster_cidr: network.cluster_cidr.clone(),
+        cluster_cidr_v6: network.cluster_cidr_v6.clone(),
         service_cidr: crate::kube::join::SERVICE_CIDR.into(),
+        service_cidr_v6: network.service_cidr_v6.clone(),
         servers: Vec::new(),
         network_profile: (profile != DEFAULT_NETWORK_PROFILE).then_some(profile),
         service_dataplane: options.service_dataplane,
