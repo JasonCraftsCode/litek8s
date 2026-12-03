@@ -34,6 +34,9 @@ pub const MACHINE_FEATURE: &str = "machine";
 pub const POD_EVENTS_FEATURE: &str = "pod-events";
 /// The agent applies [`Message::ServiceSnapshot`] before rebuilding a container environment.
 pub const SERVICE_SNAPSHOT_FEATURE: &str = "service-snapshot";
+/// Batched snapshots use a separate feature so one-frame decoders receive
+/// incremental ServiceUpdates and cannot publish a partial list.
+pub const SERVICE_SNAPSHOT_BATCHES_FEATURE: &str = "service-snapshot-batches";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -175,13 +178,17 @@ pub enum Message {
         #[serde(default)]
         endpoints: Option<Value>,
     },
-    /// The complete Service list for Pod environment variables, replacing the
-    /// previous connection's list in one step. Sent only to agents that
-    /// announce [`SERVICE_SNAPSHOT_FEATURE`], and before their pods, so a
-    /// container restart cannot observe a partial list. Older agents never
-    /// receive this variant.
+    /// One batch of the Service list for Pod environment variables. Sent only
+    /// to agents that announce [`SERVICE_SNAPSHOT_BATCHES_FEATURE`], and before their
+    /// pods. `more` means further batches from the same store revision follow.
+    /// The agent keeps its previous list until a batch with `more: false`.
+    /// Absent `more` is a complete list, which is what a sender of one snapshot
+    /// still means. Older agents never receive this variant.
     ServiceSnapshot {
         services: Vec<ServiceLink>,
+        /// Further batches from this list follow.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
     },
     GetResult {
         id: u64,
@@ -238,6 +245,41 @@ pub enum Frame {
     Control(Message),
     Data { stream: u32, channel: u8, bytes: Bytes },
     CloseInput { stream: u32 },
+}
+
+/// Split one store revision into frames the agent will accept.
+///
+/// Every batch but the last has `more: true`. The encoded frame, including
+/// its 5-byte kind and stream prefix, stays within `max_frame`. A single
+/// Service that cannot fit is an error: a partial list is not sent in its place.
+pub(crate) fn service_snapshot_frames(links: Vec<ServiceLink>) -> Result<Vec<Message>> {
+    service_snapshot_frames_limited(links, MAX_FRAME)
+}
+
+pub(crate) fn service_snapshot_frames_limited(links: Vec<ServiceLink>, max_frame: usize) -> Result<Vec<Message>> {
+    let empty = Message::ServiceSnapshot { services: Vec::new(), more: !links.is_empty() };
+    let overhead = serde_json::to_vec(&empty)?.len() + 5;
+    let available = max_frame.checked_sub(overhead).context("agent frame limit cannot hold a Service snapshot")?;
+    if links.is_empty() {
+        return Ok(vec![empty]);
+    }
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut used = 0;
+    for link in links {
+        let len = serde_json::to_vec(&link).context("encode Service snapshot link")?.len();
+        if len > available {
+            bail!("Service {}/{} does not fit in one agent frame", link.namespace, link.name);
+        }
+        if !current.is_empty() && used + 1 + len > available {
+            batches.push(Message::ServiceSnapshot { services: std::mem::take(&mut current), more: true });
+            used = 0;
+        }
+        used += len + usize::from(!current.is_empty());
+        current.push(link);
+    }
+    batches.push(Message::ServiceSnapshot { services: current, more: false });
+    Ok(batches)
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &Frame) -> Result<()> {
@@ -334,11 +376,58 @@ mod tests {
                 name: "web".into(),
                 service: serde_json::json!({"spec": {"clusterIP": "10.43.1.2"}}),
             }],
+            more: false,
         };
         let bytes = serde_json::to_vec(&msg).unwrap();
-        assert!(matches!(serde_json::from_slice::<Message>(&bytes).unwrap(), Message::ServiceSnapshot { services } if services.len() == 1));
+        assert!(!bytes.windows(6).any(|window| window == b"\"more\""));
+        assert!(matches!(
+            serde_json::from_slice::<Message>(&bytes).unwrap(),
+            Message::ServiceSnapshot { services, more: false } if services.len() == 1
+        ));
+        let continued = Message::ServiceSnapshot { services: vec![], more: true };
+        assert!(matches!(
+            serde_json::from_slice::<Message>(&serde_json::to_vec(&continued).unwrap()).unwrap(),
+            Message::ServiceSnapshot { more: true, .. }
+        ));
+        // A sender that still puts the whole list in one snapshot omits `more`.
+        let legacy = serde_json::json!({"type": "service_snapshot", "services": [{"namespace": "app", "name": "web", "service": {}}]});
+        assert!(matches!(
+            serde_json::from_value::<Message>(legacy).unwrap(),
+            Message::ServiceSnapshot { services, more: false } if services.len() == 1
+        ));
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         value["future"] = serde_json::json!(true);
         assert!(matches!(serde_json::from_value::<Message>(value).unwrap(), Message::ServiceSnapshot { .. }));
+    }
+
+    fn link(name: &str, pad: usize) -> ServiceLink {
+        ServiceLink {
+            namespace: "app".into(),
+            name: name.into(),
+            service: serde_json::json!({"metadata": {"name": name, "namespace": "app"}, "spec": {"clusterIP": "10.43.0.2", "note": "n".repeat(pad)}}),
+        }
+    }
+
+    #[test]
+    fn many_services_are_split_across_frames_until_the_last_batch() {
+        let links: Vec<_> = (0..12).map(|index| link(&format!("svc-{index:02}"), 80)).collect();
+        let frames = service_snapshot_frames_limited(links.clone(), 700).unwrap();
+        assert!(frames.len() > 1, "expected several batches, got {}", frames.len());
+        let mut restored = Vec::new();
+        for (index, frame) in frames.iter().enumerate() {
+            let Message::ServiceSnapshot { services, more } = frame else { panic!("snapshot") };
+            assert_eq!(*more, index + 1 != frames.len());
+            let payload = serde_json::to_vec(frame).unwrap();
+            assert!(payload.len() + 5 <= 700, "frame {} is {} bytes", index, payload.len() + 5);
+            restored.extend(services.clone());
+        }
+        assert_eq!(restored, links);
+        let one = service_snapshot_frames(vec![link("web", 0), link("db", 0)]).unwrap();
+        assert!(matches!(&one[..], [Message::ServiceSnapshot { more: false, services }] if services.len() == 2));
+        let empty = service_snapshot_frames(Vec::new()).unwrap();
+        assert!(matches!(&empty[..], [Message::ServiceSnapshot { more: false, services }] if services.is_empty()));
+        let error = service_snapshot_frames_limited(vec![link("huge", 4_000)], 700).unwrap_err();
+        assert!(error.to_string().contains("app/huge"), "{error}");
+        assert!(!error.to_string().contains("clusterIP"));
     }
 }

@@ -585,14 +585,25 @@ impl<R: PodRuntime> Agent<R> {
         self.external_policy_ready.as_ref().is_none_or(|ready| ready.load(Ordering::Acquire))
     }
 
+    #[cfg(test)]
     pub(crate) fn namespace_services(&self, namespace: &str) -> Vec<Value> {
         self.services.namespace_services(namespace)
     }
 
     /// Container environment can be built. False only while a reconnect
-    /// snapshot has not replaced the previous Service list.
+    /// sync has not replaced the previous Service list.
     pub(crate) fn service_links_ready(&self) -> bool {
         self.services.ready()
+    }
+
+    /// The published Service list for one namespace, together with the
+    /// generation that published it. `None` while a reconnect is staged.
+    pub(crate) fn service_environment(&self, namespace: &str) -> Option<(u64, Vec<Value>)> {
+        self.services.environment(namespace)
+    }
+
+    pub(crate) fn service_generation(&self) -> u64 {
+        self.services.generation()
     }
 
     pub(crate) fn watch_service_links(&self) -> watch::Receiver<bool> {
@@ -797,6 +808,7 @@ impl<R: PodRuntime> Agent<R> {
         features.push(protocol::MACHINE_FEATURE.into());
         features.push(protocol::POD_EVENTS_FEATURE.into());
         features.push(protocol::SERVICE_SNAPSHOT_FEATURE.into());
+        features.push(protocol::SERVICE_SNAPSHOT_BATCHES_FEATURE.into());
         if self.csi.is_some() {
             features.push(csi::FEATURE.into());
         }
@@ -911,13 +923,13 @@ impl<R: PodRuntime> Agent<R> {
         match msg {
             Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, network_policy, pod_events, csi_enabled, service_snapshot, .. } => {
                 if self.proxy.is_none() {
-                    // A server that sends ServiceSnapshot keeps the previous
-                    // complete list until that snapshot is published. An older
-                    // server never sets the flag and still replaces incrementally.
+                    // Keep the previous complete list visible. A snapshot
+                    // server publishes when its last batch arrives. An older
+                    // server publishes the incremental updates at SyncDone.
                     if service_snapshot {
                         self.services.hold_for_snapshot();
                     } else {
-                        self.services.clear();
+                        self.services.hold_for_legacy();
                     }
                 }
                 let dns_host = cluster_dns.then(|| cluster_dns_ip.map(|ip| ip.to_string()).unwrap_or_else(|| api_host.clone()));
@@ -962,6 +974,7 @@ impl<R: PodRuntime> Agent<R> {
             Message::PodUpsert { pod } => self.upsert(pod),
             Message::PodDelete { uid } => self.tell(&uid, pod::PodMsg::Delete),
             Message::SyncDone => {
+                self.services.finish_legacy();
                 let agent = self.clone();
                 tokio::spawn(async move { agent.cleanup_orphans().await });
             }
@@ -977,17 +990,15 @@ impl<R: PodRuntime> Agent<R> {
                     }
                 });
             }
-            Message::ServiceSnapshot { services } => {
-                self.services.replace(services.into_iter().map(|link| (link.namespace, link.name, link.service)).collect());
-                if let Some(proxy) = &self.proxy {
-                    proxy.changed.notify_one();
+            Message::ServiceSnapshot { services, more } => {
+                if self.services.push_snapshot(services, more) {
+                    if let Some(proxy) = &self.proxy {
+                        proxy.changed.notify_one();
+                    }
                 }
             }
             Message::ServiceUpdate { namespace, name, service, endpoints } => {
-                // Incremental updates during the snapshot window would publish
-                // a partial list. The snapshot that follows is the whole set.
-                if !self.services.snapshot_pending() {
-                    self.services.update(namespace, name, service, endpoints);
+                if self.services.update(namespace, name, service, endpoints) {
                     if let Some(proxy) = &self.proxy {
                         proxy.changed.notify_one();
                     }
@@ -1117,6 +1128,7 @@ fn takeover_failure_is_distinct_from_other_node_errors() {
     assert!(!is_external_takeover(&anyhow::anyhow!("crun is not installed")));
 }
 
+#[cfg(test)]
 fn service_link(name: &str, ip: &str) -> protocol::ServiceLink {
     protocol::ServiceLink {
         namespace: "app".into(),
@@ -1125,6 +1137,7 @@ fn service_link(name: &str, ip: &str) -> protocol::ServiceLink {
     }
 }
 
+#[cfg(test)]
 fn external_welcome(service_snapshot: bool) -> Message {
     Message::Welcome {
         node: "test".into(),
@@ -1143,7 +1156,20 @@ fn external_welcome(service_snapshot: bool) -> Message {
 }
 
 #[tokio::test]
-async fn reconnect_restarts_with_the_complete_service_snapshot() {
+async fn reconnect_restarts_with_the_complete_service_list() {
+    for snapshots in [true, false] {
+        reconnect_with_service_updates(snapshots).await;
+    }
+}
+
+#[cfg(test)]
+async fn reconnect_with_service_updates(snapshots: bool) {
+    fn update(link: protocol::ServiceLink) -> Message {
+        Message::ServiceUpdate {
+            namespace: link.namespace, name: link.name, service: Some(link.service), endpoints: None,
+        }
+    }
+
     let (exit_tx, exit_rx) = mpsc::unbounded_channel();
     let root = tempfile::tempdir().unwrap();
     let agent = Agent::new(
@@ -1162,15 +1188,25 @@ async fn reconnect_restarts_with_the_complete_service_snapshot() {
     let (tx, mut rx) = mpsc::channel(32);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let link = Arc::new(Link { tx, pending: Mutex::default(), next_id: AtomicU64::new(1) });
-    let welcome = external_welcome(true);
+    let welcome = external_welcome(snapshots);
     agent.handle(&link, welcome.clone()).await;
-    agent.handle(&link, Message::ServiceSnapshot { services: vec![service_link("web", "10.43.1.2"), service_link("db", "10.43.1.3")] }).await;
+    let initial = vec![service_link("web", "10.43.1.2"), service_link("db", "10.43.1.3")];
+    if snapshots {
+        agent.handle(&link, Message::ServiceSnapshot { services: initial, more: false }).await;
+    } else {
+        for service in initial {
+            agent.handle(&link, update(service)).await;
+        }
+    }
     agent.handle(&link, Message::PodUpsert {
         pod: json!({
             "metadata": {"name": "web", "namespace": "app", "uid": "pod-1"},
             "spec": {"restartPolicy": "Always", "containers": [{"name": "app", "image": "cached:test"}]}
         }),
     }).await;
+    if !snapshots {
+        agent.handle(&link, Message::SyncDone).await;
+    }
     let started = |n: usize| {
         let runtime = runtime.clone();
         async move {
@@ -1194,12 +1230,7 @@ async fn reconnect_restarts_with_the_complete_service_snapshot() {
     assert!(!agent.service_links_ready());
     let held: Vec<_> = agent.namespace_services("app").iter().map(|svc| svc.pointer("/spec/clusterIP").and_then(Value::as_str).unwrap().to_string()).collect();
     assert_eq!(held, vec!["10.43.1.3".to_string(), "10.43.1.2".to_string()]);
-    agent.handle(&link, Message::ServiceUpdate {
-        namespace: "app".into(),
-        name: "web".into(),
-        service: Some(json!({"metadata": {"name": "web"}, "spec": {"clusterIP": "10.43.9.9", "ports": [{"port": 80}]}})),
-        endpoints: None,
-    }).await;
+    agent.handle(&link, update(service_link("web", "10.43.9.9"))).await;
     assert_eq!(agent.namespace_services("app").len(), 2);
     assert!(agent.namespace_services("app").iter().any(|svc| svc.pointer("/spec/clusterIP") == Some(&json!("10.43.1.2"))));
     exit_tx.send(first[0].0.clone()).unwrap();
@@ -1208,7 +1239,21 @@ async fn reconnect_restarts_with_the_complete_service_snapshot() {
         assert_eq!(runtime.started.lock().unwrap().len(), 1, "restart ran before the Service snapshot");
     }
 
-    agent.handle(&link, Message::ServiceSnapshot { services: vec![service_link("web", "10.43.2.2"), service_link("db", "10.43.2.3")] }).await;
+    let web = service_link("web", "10.43.2.2");
+    let db = service_link("db", "10.43.2.3");
+    if snapshots {
+        agent.handle(&link, Message::ServiceSnapshot { services: vec![web], more: true }).await;
+    } else {
+        agent.handle(&link, update(web)).await;
+    }
+    assert!(!agent.service_links_ready());
+    assert_eq!(runtime.started.lock().unwrap().len(), 1, "a partial snapshot published the list");
+    if snapshots {
+        agent.handle(&link, Message::ServiceSnapshot { services: vec![db], more: false }).await;
+    } else {
+        agent.handle(&link, update(db)).await;
+        agent.handle(&link, Message::SyncDone).await;
+    }
     let restarted = started(2).await;
     let env = &restarted[1].1;
     assert!(env.iter().any(|v| v == "WEB_SERVICE_HOST=10.43.2.2"), "{env:?}");

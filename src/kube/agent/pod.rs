@@ -984,7 +984,18 @@ impl<R: PodRuntime> Worker<R> {
             self.wake_in(Duration::from_secs(10));
             return false;
         }
-        let spec = match self.container_spec(init, i).await {
+        let Some((service_generation, services)) = self.agent.service_environment(&self.ns) else {
+            self.wake_in(Duration::ZERO);
+            return false;
+        };
+        let spec = self.container_spec(init, i, &services).await;
+        if self.agent.service_generation() != service_generation {
+            // A reconnect retired the snapshot while envFrom or env looked
+            // up an object. Build the environment again with the new list.
+            self.wake_in(Duration::ZERO);
+            return false;
+        }
+        let spec = match spec {
             Ok(spec) => spec,
             Err(message) => {
                 let c = if init { &mut self.init[i] } else { &mut self.main[i] };
@@ -1283,7 +1294,7 @@ impl<R: PodRuntime> Worker<R> {
 
     /// Environment for a container: Kubernetes service variables, then
     /// `envFrom`, then `env` (with `$(VAR)` expansion).
-    async fn container_env(&self, spec: &Value) -> Result<Vec<String>, String> {
+    async fn container_env(&self, spec: &Value, services: &[Value]) -> Result<Vec<String>, String> {
         let link = self.agent.link().ok_or("not connected to the API server")?;
         let mut env: Vec<(String, String)> = Vec::new();
         let set = |env: &mut Vec<(String, String)>, k: String, v: String| {
@@ -1315,13 +1326,13 @@ impl<R: PodRuntime> Worker<R> {
         }
         // Docker-link style variables for the namespace's Services.
         if self.pod.pointer("/spec/enableServiceLinks").and_then(Value::as_bool) != Some(false) {
-            for svc in self.agent.namespace_services(&self.ns) {
-                let ip = s(&svc, "/spec/clusterIP");
+            for svc in services {
+                let ip = s(svc, "/spec/clusterIP");
                 // The API server's variables were set above.
-                if ip.is_empty() || ip == "None" || (self.ns == "default" && s(&svc, "/metadata/name") == "kubernetes") {
+                if ip.is_empty() || ip == "None" || (self.ns == "default" && s(svc, "/metadata/name") == "kubernetes") {
                     continue;
                 }
-                let prefix = s(&svc, "/metadata/name").to_uppercase().replace('-', "_");
+                let prefix = s(svc, "/metadata/name").to_uppercase().replace('-', "_");
                 let ports: Vec<&Value> = svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten().collect();
                 let Some(first) = ports.first() else { continue };
                 let first_port = first.get("port").and_then(Value::as_u64).unwrap_or(0);
@@ -1412,10 +1423,10 @@ impl<R: PodRuntime> Worker<R> {
         Ok(env.into_iter().map(|(k, v)| format!("{k}={v}")).collect())
     }
 
-    async fn container_spec(&self, init: bool, i: usize) -> Result<ContainerSpec, String> {
+    async fn container_spec(&self, init: bool, i: usize, services: &[Value]) -> Result<ContainerSpec, String> {
         let c = if init { &self.init[i] } else { &self.main[i] };
         let spec = &c.spec;
-        let env = self.container_env(spec).await?;
+        let env = self.container_env(spec, services).await?;
         let env_pairs: Vec<(String, String)> = env
             .iter()
             .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
