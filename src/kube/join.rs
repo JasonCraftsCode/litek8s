@@ -1292,8 +1292,7 @@ mod tests {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
         let auth = format!("Bearer {}", api.join_secret());
         assert!(authorize(&api, "Bearer wrong", "n1", "0123456789abcdef0123").is_err());
-        authorize(&api, &auth, "n1", "0123456789abcdef0123").unwrap();
-        allocate_pod_cidr(&api, "n1", None, None).unwrap();
+        handle_join(&api, &auth, "0123456789abcdef0123", br#"{"node":"n1"}"#).unwrap();
         authorize(&api, &auth, "n1", "0123456789abcdef0123").unwrap();
         let taken = authorize(&api, &auth, "n1", "another-password-0000").unwrap_err();
         assert_eq!(taken.code, hyper::StatusCode::FORBIDDEN);
@@ -1310,10 +1309,10 @@ mod tests {
         assert_eq!(token_kind(&api, &api.join_token()), Some(TokenKind::Join));
         assert_eq!(token_kind(&api, &api.agent_token()), Some(TokenKind::Agent));
         assert_eq!(token_kind(&api, "K10::node:wrong"), None);
-        authorize(&api, &agent, "n1", "0123456789abcdef0123").unwrap();
-        // A node's password is its identity only once the Node exists.
+        let (_, pending) = authorize(&api, &agent, "n1", "0123456789abcdef0123").unwrap();
+        // A node's password is its identity only once its own Node exists.
         assert!(!node_password_matches(&api, "n1", "0123456789abcdef0123"));
-        api.create_object("", "nodes", None, json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n1"}})).unwrap();
+        allocate_pod_cidrs_for_enrollment(&api, "n1", None, None, None, pending.as_deref()).unwrap();
         assert!(node_password_matches(&api, "n1", "0123456789abcdef0123"));
         assert!(!node_password_matches(&api, "n1", "another-password-0000"));
         assert!(!node_password_matches(&api, "n2", "0123456789abcdef0123"));
