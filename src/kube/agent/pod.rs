@@ -2844,8 +2844,16 @@ impl<R: PodRuntime> Worker<R> {
         }
         let Some(link) = self.agent.link() else { return };
         let msg = Message::PodStatus { namespace: self.ns.clone(), name: self.name.clone(), uid: self.uid.clone(), status: status.clone() };
-        if link.send(msg).await {
+        let sent = if self.terminal {
+            // Terminal cleanup must continue while the session queue is full.
+            link.tx.try_send(Frame::Control(msg)).is_ok()
+        } else {
+            link.send(msg).await
+        };
+        if sent {
             self.last_sent = Some(status);
+        } else if self.terminal {
+            self.wake_in(CLEANUP_RETRY);
         }
     }
 

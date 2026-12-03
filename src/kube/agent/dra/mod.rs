@@ -553,9 +553,11 @@ mod tests {
 
     async fn assert_terminal_pod_releases_dra(case: CleanupCase) {
         use crate::kube::agent::protocol::{Frame, Message};
-        use crate::kube::agent::runtime::{ContainerSpec, LABEL_POD_UID};
+        use crate::kube::agent::runtime::{
+            ContainerSpec, LABEL_CONTAINER, LABEL_HASH, LABEL_POD_UID, LABEL_ROLE, RuntimeContainer, RuntimeContainerState,
+        };
         use crate::kube::agent::{AgentConfig, AgentHub, Link, pod::PodMsg, podcert_e2e::FakeRuntime};
-        use crate::kube::controllers::{csi, dra};
+        use crate::kube::controllers::{csi, dra, util::hash_of};
         use crate::kube::{server::ApiState, store::ObjectKey};
         use tokio::sync::{mpsc, oneshot};
 
@@ -563,8 +565,10 @@ mod tests {
         let reconnect = case == CleanupCase::Reconnect;
         let remove_finalizer = case == CleanupCase::FinalizerRemoved;
         let full_queue = matches!(case, CleanupCase::DeletingFullQueue | CleanupCase::TerminalFullQueue);
+        let running = case == CleanupCase::TerminalFullQueue;
         let root = tempfile::tempdir().unwrap();
         let pod_uid = "test-terminal-csi-dra";
+        let app = json!({"name": "app", "image": "cached:test"});
         let devices = if deleting {
             let allocation = json!({"allocations": { (pod_uid): {
                 "app": {"devices.example.com/fpga": {"ids": ["device-1"], "edits": {
@@ -596,6 +600,27 @@ mod tests {
             devices,
         );
         let rt = agent.runtime();
+        if running {
+            // Hold new starts during the simulated Service sync. The worker
+            // can still adopt the running container and observe its exit.
+            agent.services.hold_for_snapshot();
+            rt.listed.lock().unwrap().extend([
+                RuntimeContainer {
+                    id: "sandbox".into(),
+                    state: RuntimeContainerState::Running,
+                    labels: [(LABEL_POD_UID.into(), pod_uid.into()), (LABEL_ROLE.into(), "sandbox".into())].into(),
+                },
+                RuntimeContainer {
+                    id: "app".into(),
+                    state: RuntimeContainerState::Running,
+                    labels: [
+                        (LABEL_POD_UID.into(), pod_uid.into()),
+                        (LABEL_CONTAINER.into(), "app".into()),
+                        (LABEL_HASH.into(), hash_of(&app)),
+                    ].into(),
+                },
+            ]);
+        }
         if case == CleanupCase::Terminal || reconnect || remove_finalizer {
             rt.state_unknown.store(!deleting, Ordering::Relaxed);
             rt.containers.lock().unwrap().insert(
@@ -607,12 +632,12 @@ mod tests {
             );
         }
         let (tx, mut messages) = mpsc::channel(if full_queue { 1 } else { 8 });
-        if full_queue {
+        if full_queue && !running {
             assert!(tx.try_send(Frame::Control(Message::Heartbeat)).is_ok());
         }
         if !reconnect {
             agent.link.send_replace(Some(Arc::new(Link {
-                tx,
+                tx: tx.clone(),
                 pending: Default::default(),
                 next_id: Default::default(),
             })));
@@ -710,9 +735,9 @@ mod tests {
         let mut pod = json!({
             "metadata": {"name": "test", "namespace": "default", "uid": pod_uid,
                 "finalizers": [csi::POD_PROTECTION, dra::POD_PROTECTION]},
-            "spec": {"nodeName": "worker", "containers": [{"name": "app", "image": "cached:test"}],
+            "spec": {"nodeName": "worker", "restartPolicy": "Never", "containers": [app],
                 "resourceClaims": [{"name": "gpu", "resourceClaimName": "claim"}]},
-            "status": {"phase": "Succeeded"},
+            "status": {"phase": if running { "Running" } else { "Succeeded" }},
         });
         if deleting {
             pod["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:01Z");
@@ -803,29 +828,57 @@ mod tests {
             assert!(matches!(messages.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         } else if full_queue {
             agent.upsert(pod.clone());
+            if running {
+                tokio::time::timeout(timeout, async {
+                    loop {
+                        if let Frame::Control(Message::PodStatus { status, .. }) =
+                            messages.recv().await.expect("worker disconnected before reporting Running")
+                            && status["phase"] == "Running"
+                        {
+                            break;
+                        }
+                    }
+                }).await.expect("worker did not adopt the Running container");
+                assert!(tx.try_send(Frame::Control(Message::Heartbeat)).is_ok());
+                rt.listed.lock().unwrap()[1].state = RuntimeContainerState::Exited;
+                rt.force_exited.store(true, Ordering::Relaxed);
+                agent.tell(pod_uid, PodMsg::Died("app".into()));
+            }
             // Free no capacity until the other driver has finished locally.
             wait_for_unprepare().await;
+            if running {
+                assert!(rt.stopped.lock().unwrap().iter().any(|id| id == "sandbox"));
+            }
             assert!(matches!(messages.try_recv(), Ok(Frame::Control(Message::Heartbeat))));
+            if running {
+                agent.tell(pod_uid, PodMsg::Wake);
+            }
             tokio::time::timeout(Duration::from_secs(10), async {
                 let mut csi_reported = false;
                 let mut dra_reported = false;
-                while !(csi_reported && dra_reported) {
-                    if let Frame::Control(Message::PodTerminated { uid, csi_released, dra_released, .. }) =
-                        messages.recv().await.expect("worker disconnected before reporting cleanup")
-                    {
-                        assert_eq!(uid, pod_uid);
-                        csi_reported |= csi_released;
-                        dra_reported |= dra_released;
-                        if csi_reported != dra_reported {
-                            // The API acknowledges the first release so only
-                            // the remaining notice needs another queue slot.
-                            let remaining = if csi_reported { dra::POD_PROTECTION } else { csi::POD_PROTECTION };
-                            pod["metadata"]["finalizers"] = json!([remaining]);
-                            agent.upsert(pod.clone());
+                let mut terminal_reported = !running;
+                while !(csi_reported && dra_reported && terminal_reported) {
+                    match messages.recv().await.expect("worker disconnected before reporting cleanup") {
+                        Frame::Control(Message::PodStatus { status, .. }) => {
+                            terminal_reported |= status["phase"] == "Failed";
+                            agent.tell(pod_uid, PodMsg::Wake);
                         }
+                        Frame::Control(Message::PodTerminated { uid, csi_released, dra_released, .. }) => {
+                            assert_eq!(uid, pod_uid);
+                            csi_reported |= csi_released;
+                            dra_reported |= dra_released;
+                            if csi_reported != dra_reported {
+                                // The API acknowledges the first release so only
+                                // the remaining notice needs another queue slot.
+                                let remaining = if csi_reported { dra::POD_PROTECTION } else { csi::POD_PROTECTION };
+                                pod["metadata"]["finalizers"] = json!([remaining]);
+                                agent.upsert(pod.clone());
+                            }
+                        }
+                        _ => {}
                     }
                 }
-            }).await.expect("worker did not report both releases after the queue drained");
+            }).await.expect("worker did not report status and both releases after the queue drained");
         } else {
             agent.upsert(pod);
             if !deleting {
