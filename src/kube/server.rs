@@ -936,6 +936,12 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     } else if etcd_multi {
         state.sync_external_crds();
         tokio::spawn(follow_crds(state.clone()));
+        let status = state.clone();
+        tokio::spawn(async move {
+            let backend = status.etcd.as_ref().expect("external etcd");
+            let multi = backend.multi().expect("multi-server etcd");
+            multi.publish_security(&status, backend).await;
+        });
     } else {
         if external {
             tokio::spawn(follow_crds(state.clone()));
@@ -8109,6 +8115,15 @@ impl ApiState {
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let fields = FieldSelector::parse(req.q("fieldSelector").unwrap_or_default())
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        let guard = if let Some(node) = req.user.as_ref().filter(|user| !user.is_master()).and_then(super::node_authz::node_name)
+            && rt.group.is_empty()
+            && (rt.plural == "nodes" && fields.exact_name() == Some(node)
+                || rt.plural == "pods" && fields.exact_pod_node() == Some(node))
+        {
+            Some(super::node_authz::WatchGuard::open(self, node, req.header("authorization"), req.header(join::PASSWORD_HEADER))?)
+        } else {
+            None
+        };
         let send_initial = req.q("sendInitialEvents") == Some("true");
         let since = match req.q("resourceVersion") {
             None | Some("0") => None,
@@ -8293,9 +8308,13 @@ impl ApiState {
             };
             // Live delivery, replay and lag recovery all stop at the same
             // identity transition and require a fresh list.
+            let guard_current = || guard.as_ref().is_none_or(|guard| guard.valid(&state));
             let send_change = async |e: &WatchEvent, seen: &mut std::collections::HashMap<String, bool>| {
                 if !wanted(&e.key) {
                     return true;
+                }
+                if !guard_current() {
+                    return false;
                 }
                 if e.event == super::store::EventType::Invalidated {
                     if e.object.as_array().is_some_and(|objects| {
@@ -8311,6 +8330,11 @@ impl ApiState {
                     return true;
                 }
                 if let Some(kind) = classify(e, seen) {
+                    // A scoped kubelet watch never returns the new object of
+                    // an assignment that has stopped matching its selector.
+                    if guard.is_some() && pod_defaults && !sel_fields.matches_with_pod_defaults(&e.object, true) {
+                        return true;
+                    }
                     let event = json!({"type": kind, "object": e.object});
                     return tx.send(encode(event)).await.is_ok();
                 }
@@ -8343,6 +8367,9 @@ impl ApiState {
                 }
                 let mut work = 0;
                 for event in initial {
+                    if !guard_current() {
+                        return None;
+                    }
                     if is_event {
                         if work >= INITIAL_EVENT_BATCH_BYTES {
                             tokio::task::yield_now().await;
@@ -8405,7 +8432,7 @@ impl ApiState {
                     _ = tokio::time::sleep_until(deadline) => return,
                     _ = tx.closed() => return,
                     _ = tick.tick() => {
-                        if tx.is_closed() {
+                        if tx.is_closed() || !guard_current() {
                             return;
                         }
                         if bookmarks {
@@ -8724,6 +8751,10 @@ impl ApiState {
     /// This server's part of an HA control plane, if it is one.
     pub fn ha(&self) -> Option<Arc<super::ha::Cluster>> {
         self.ha.get().cloned()
+    }
+
+    pub(super) fn etcd_backend(&self) -> Option<&super::etcd::Backend> {
+        self.etcd.as_deref()
     }
 
     pub(crate) fn etcd_multi(&self) -> Option<&super::etcd::multi::Multi> {
@@ -13041,6 +13072,62 @@ mod tests {
         let response = api.patch(&resource, Some("kube-node-lease"), "other", None, &req).await;
         assert!(response.is_err_and(|error| error.code == StatusCode::BAD_REQUEST));
         assert!(api.get_object("coordination.k8s.io", "leases", "kube-node-lease", "other").is_none());
+    }
+
+    #[tokio::test]
+    async fn kubelet_lists_and_watches_only_its_assignment() -> anyhow::Result<()> {
+        use super::super::{node_authz, rbac};
+
+        let mut state = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        state.authz.mode = rbac::Mode::Rbac;
+        let api = Arc::new(state);
+        let user = rbac::UserInfo {
+            username: "system:node:worker".into(),
+            groups: vec![super::super::authn::NODES.into()], ..Default::default()
+        };
+        let worker = ObjectKey::new("", "nodes", "", "worker");
+        let pod = |name, node| json!({"metadata": {"name": name, "namespace": "default"}, "spec": {"nodeName": node}});
+        api.store().create(worker.clone(), json!({"metadata": {"name": "worker", "uid": "original"}}))
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        for (name, node) in [("own", "worker"), ("other", "another-node")] {
+            api.store().create(ObjectKey::new("", "pods", "default", name), pod(name, node))
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        }
+        let path = "/api/v1/pods";
+        for (query, allowed) in [("fieldSelector=spec.nodeName%3Dworker", true),
+            ("fieldSelector=spec.nodeName%3Dworker&watch=true", true),
+            ("fieldSelector=spec.nodeName%3Danother-node&watch=true", false),
+            ("fieldSelector=spec.nodeName%21%3Dother", false), ("", false)] {
+            let attrs = rbac::attributes_of("GET", path, &Req::for_test(Method::GET, query, "", b"").query);
+            assert_eq!(node_authz::decide(&api, &user, &attrs).is_some(), allowed, "{query}");
+        }
+        let named = rbac::attributes_of("GET", "/api/v1/watch/namespaces/default/pods/other",
+            &Req::for_test(Method::GET, "fieldSelector=spec.nodeName%3Dworker", "", b"").query);
+        assert!(node_authz::decide(&api, &user, &named).is_none());
+        for selector in [json!({"rawSelector":"spec.nodeName=worker"}),
+            json!({"requirements":[{"key":"spec.nodeName","operator":"In","values":["worker"]}]})] {
+            let spec = json!({"resourceAttributes":{"group":"","resource":"pods","verb":"watch","fieldSelector":selector}});
+            assert_eq!(rbac::review_access(&api, rbac::Mode::Rbac, &user, &spec, None)["allowed"], true);
+        }
+
+        let mut req = Req::for_test(Method::GET,
+            "fieldSelector=spec.nodeName%3Dworker&watch=true&sendInitialEvents=true", "", b"");
+        req.user = Some(user);
+        let pods = api.resource("", "pods").unwrap();
+        let mut watch = api.watch(&pods, None, &req, None).await.map_err(|err| anyhow::anyhow!(err.message))?.into_body();
+        let initial = watch.frame().await.unwrap()?.into_data().unwrap();
+        let initial: Value = serde_json::from_slice(&initial)?;
+        assert_eq!(initial["object"]["metadata"]["name"], "own");
+        let bookmark = watch.frame().await.unwrap()?.into_data().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bookmark)?["type"], "BOOKMARK");
+
+        api.store().delete(&worker, None).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        api.store().create(worker, json!({"metadata": {"name": "worker", "uid": "replacement"}}))
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        api.store().create(ObjectKey::new("", "pods", "default", "next"), pod("next", "worker"))
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert!(tokio::time::timeout(Duration::from_secs(2), watch.frame()).await?.is_none());
+        Ok(())
     }
 
     fn request(method: Method, query: &str, content_type: &str, body: &[u8]) -> Req {

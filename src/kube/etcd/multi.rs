@@ -208,6 +208,17 @@ struct WriterRecord {
     instance: String,
 }
 
+const SECURITY_HEARTBEAT: Duration = Duration::from_secs(10);
+const SECURITY_AVAILABLE_SECONDS: i64 = 30;
+const SECURITY_RETAIN_SECONDS: i64 = 24 * 60 * 60;
+
+#[derive(Deserialize, Serialize)]
+struct FrontendSecurity {
+    address: String,
+    reported: i64,
+    status: Value,
+}
+
 pub(crate) struct Writer {
     pub address: String,
     pub term: i64,
@@ -361,6 +372,57 @@ impl Multi {
             bootstrapped: AtomicI64::new(0),
             election: Mutex::new(true),
         })
+    }
+
+    pub(crate) async fn publish_security(&self, api: &super::super::ApiState, backend: &Backend) {
+        let key = [&backend.keys.frontend_security[..], self.address.as_bytes()].concat();
+        let mut interval = tokio::time::interval(SECURITY_HEARTBEAT);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut failed = false;
+        loop {
+            interval.tick().await;
+            let report = FrontendSecurity {
+                address: self.address.clone(),
+                reported: chrono::Utc::now().timestamp(),
+                status: api.local_security(),
+            };
+            let bytes = serde_json::to_vec(&report).expect("JSON security report");
+            let result = backend.client.txn(Vec::new(), vec![put(&key, bytes, 0)]).await
+                .and_then(|response| backend.revision(response.header));
+            if result.is_err() && !failed {
+                eprintln!("apiserver: cannot publish the security status of this etcd frontend");
+            }
+            failed = result.is_err();
+        }
+    }
+
+    pub(crate) async fn security_reports(&self, backend: &Backend) -> Result<(Vec<Value>, bool)> {
+        let prefix = &backend.keys.frontend_security;
+        let range = wire::Range { key: prefix.clone(), range_end: super::prefix_end(prefix), limit: 128, ..Default::default() };
+        let response = backend.client.range(range).await?;
+        backend.revision(response.header)?;
+        let mut complete = !response.more;
+        let now = chrono::Utc::now().timestamp();
+        let mut reports = Vec::with_capacity(response.kvs.len());
+        for kv in response.kvs {
+            let record: FrontendSecurity = serde_json::from_slice(&kv.value).context("invalid etcd frontend security status")?;
+            ensure!(kv.key.strip_prefix(prefix.as_slice()) == Some(record.address.as_bytes()), "invalid etcd frontend security address");
+            if record.address == self.address {
+                continue;
+            }
+            let age = now.saturating_sub(record.reported);
+            if age >= SECURITY_RETAIN_SECONDS {
+                continue;
+            }
+            let available = (-SECURITY_AVAILABLE_SECONDS..SECURITY_AVAILABLE_SECONDS).contains(&age);
+            complete &= available;
+            reports.push(serde_json::json!({
+                "name": record.address,
+                "available": available,
+                "status": available.then_some(record.status)
+            }));
+        }
+        Ok((reports, complete))
     }
 
     pub(crate) fn term(&self) -> Option<i64> {

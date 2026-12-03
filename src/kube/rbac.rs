@@ -109,6 +109,8 @@ pub struct Attributes {
     pub resource: String,
     pub subresource: String,
     pub name: String,
+    /// Exact Pod assignment named by a collection request.
+    pub pod_node: Option<String>,
     /// Non-resource requests: the URL path.
     pub path: String,
 }
@@ -217,8 +219,7 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
     if matches!(method, "GET" | "HEAD") && verb == "list" && watch_query_enabled(query) {
         verb = "watch".into();
     }
-    if !legacy_watch
-        && matches!(verb.as_str(), "list" | "watch")
+    if matches!(verb.as_str(), "list" | "watch")
         && a.name.is_empty()
         && let Some(selector) = query.get("fieldSelector")
     {
@@ -229,12 +230,16 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
         });
         let valid_labels = query.get("labelSelector")
             .is_none_or(|selector| super::selector::LabelSelector::parse(selector).is_ok());
-        if valid_sizes && valid_labels
-            && let Ok(fields) = super::selector::FieldSelector::parse(selector)
-            && let Some(name) = fields.exact_name()
-            && name != "." && name != ".." && !name.contains(['/', '%'])
-        {
-            a.name = name.to_owned();
+        if valid_sizes && valid_labels && let Ok(fields) = super::selector::FieldSelector::parse(selector) {
+            if !legacy_watch
+                && let Some(name) = fields.exact_name()
+                && name != "." && name != ".." && !name.contains(['/', '%'])
+            {
+                a.name = name.to_owned();
+            }
+            if a.api_group.is_empty() && a.resource == "pods" && a.subresource.is_empty() {
+                a.pod_node = fields.exact_pod_node().map(str::to_owned);
+            }
         }
     }
     if a.resource.is_empty() {
@@ -604,6 +609,24 @@ pub fn check_escalation(state: &Arc<ApiState>, user: &UserInfo, plural: &str, na
 // ---------------------------------------------------------------------------
 // Reviews
 
+fn reviewed_pod_node(spec: &Value) -> Option<String> {
+    let selector = spec.pointer("/resourceAttributes/fieldSelector")?;
+    if let Some(raw) = selector.get("rawSelector").and_then(Value::as_str).filter(|raw| !raw.is_empty()) {
+        if selector.get("requirements").and_then(Value::as_array).is_some_and(|requirements| !requirements.is_empty()) {
+            return None;
+        }
+        return super::selector::FieldSelector::parse(raw).ok()?.exact_pod_node().map(str::to_owned);
+    }
+    for requirement in selector.get("requirements")?.as_array()? {
+        if requirement["key"] == "spec.nodeName" && requirement["operator"] == "In"
+            && let [value] = requirement["values"].as_array()?.as_slice()
+        {
+            return value.as_str().map(str::to_owned);
+        }
+    }
+    None
+}
+
 /// `status` of a SubjectAccessReview-like `spec`, for `user`.
 pub fn review_access(state: &Arc<ApiState>, mode: Mode, user: &UserInfo, spec: &Value, forced_ns: Option<&str>) -> Value {
     let s = |p: &str| spec.pointer(p).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -619,6 +642,7 @@ pub fn review_access(state: &Arc<ApiState>, mode: Mode, user: &UserInfo, spec: &
             resource: s("/resourceAttributes/resource"),
             subresource: s("/resourceAttributes/subresource"),
             name: s("/resourceAttributes/name"),
+            pod_node: reviewed_pod_node(spec),
             path: String::new(),
         }
     };

@@ -116,7 +116,7 @@ impl Status {
     }
 
     pub(super) fn events(&self, api: &ApiState) {
-        Self::events_from(api, &api.local_security(), api.ha().is_none());
+        Self::events_from(api, &api.local_security(), api.ha().is_none() && api.etcd_multi().is_none());
     }
 
     fn events_from(api: &ApiState, report: &serde_json::Value, complete: bool) {
@@ -182,7 +182,8 @@ impl Status {
         loop {
             tick.tick().await;
             let status = report(api).await;
-            let complete = status["members"].as_array().is_none_or(|members| members.iter().all(|m| m["available"] == true));
+            let complete = status["membershipReportsComplete"] != false
+                && status["members"].as_array().is_none_or(|members| members.iter().all(|m| m["available"] == true));
             Self::events_from(api, &status, complete);
         }
     }
@@ -192,6 +193,14 @@ impl Status {
 pub(super) async fn report(api: &ApiState) -> serde_json::Value {
     use serde_json::json;
     let mut local = api.local_security();
+    if let Some(backend) = api.etcd_backend() && let Some(multi) = backend.multi() {
+        let (mut reports, complete) = multi.security_reports(backend).await.unwrap_or_default();
+        reports.push(json!({"name": multi.address, "available": true, "status": local}));
+        reports.sort_unstable_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+        local["members"] = json!(reports);
+        local["membershipReportsComplete"] = json!(complete);
+        return local;
+    }
     let Some(cluster) = api.ha() else { return local };
     let members = cluster.status().servers;
     let reports = futures_util::future::join_all(members.into_iter().map(|member| {

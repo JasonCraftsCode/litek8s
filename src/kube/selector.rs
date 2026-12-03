@@ -248,6 +248,12 @@ impl FieldSelector {
             .map(|(_, v, _)| v.as_str())
     }
 
+    pub(crate) fn exact_pod_node(&self) -> Option<&str> {
+        self.0.iter()
+            .find(|(path, _, negate)| !negate && path == &["spec", "nodeName"])
+            .map(|(_, value, _)| value.as_str())
+    }
+
     pub fn matches(&self, object: &Value) -> bool {
         self.matches_with_pod_defaults(object, false)
     }

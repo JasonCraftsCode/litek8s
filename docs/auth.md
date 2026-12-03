@@ -180,7 +180,10 @@ Already accepted watches and upgraded streams continue until they close.
 Grant the `litek8s:security-viewer` ClusterRole to readers who need
 `GET /litek8s/v1/security`. The response includes active warnings and the
 Secret write policy. The TUI shows the selected cluster's warning count and
-details. For Headlamp and other Kubernetes clients, the
+details. Embedded Raft reports all known members. Multi-server etcd
+frontends publish their effective status every 10 seconds, become unavailable
+after 30 seconds without a report, and are omitted after 24 hours. For
+Headlamp and other Kubernetes clients, the
 `litek8s:security-events` Role in `kube-system` allows reading the standard
 Events in that namespace. Add RoleBindings for the specific readers who
 need those permissions.
@@ -341,5 +344,6 @@ identity and presenting the client certificate both require verified backend TLS
 ## Limitations
 
 Node authorization and NodeRestriction implement a subset of upstream
-rules. In particular, broad kubelet list and watch access and full delegated
-review parity still need qualification. See [limitations.md](limitations.md).
+rules. A kubelet can list or watch Pods using an exact `spec.nodeName`
+selector for its own Node. Full delegated review parity still needs
+qualification. See [limitations.md](limitations.md).

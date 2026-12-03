@@ -296,6 +296,10 @@ fn bearer(req_auth: &str) -> &str {
     req_auth.strip_prefix("Bearer ").or_else(|| req_auth.strip_prefix("bearer ")).unwrap_or_default().trim()
 }
 
+pub(super) fn is_worker_password_authorization(api: &ApiState, authorization: &str) -> bool {
+    token_kind(api, bearer(authorization)) == Some(TokenKind::WorkerPassword)
+}
+
 #[derive(Debug)]
 enum EnrollmentTarget {
     Pending(String),

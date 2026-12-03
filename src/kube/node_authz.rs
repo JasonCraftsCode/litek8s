@@ -5,9 +5,11 @@ use serde_json::{Value, json};
 use super::{
     authn::{NODES, forbidden},
     controllers::util::{self, s},
+    join,
     rbac::{Attributes, Decision, UserInfo},
     registry::ResourceType,
     server::{ApiError, ApiState},
+    store::ObjectKey,
 };
 
 const LEASE_NAMESPACE: &str = "kube-node-lease";
@@ -34,6 +36,7 @@ pub(super) fn decide(api: &ApiState, user: &UserInfo, attrs: &Attributes) -> Opt
         ("", "nodes", "", "list" | "watch") => exists && attrs.name == node,
         ("", "nodes", "" | "status", "patch" | "update") => exists && attrs.name == node,
         ("", "pods", "" | "status", "get") => exists && owned_pod(),
+        ("", "pods", "", "list" | "watch") => exists && attrs.pod_node.as_deref() == Some(node),
         ("", "pods", "status", "update" | "patch") => exists && owned_pod(),
         ("", "secrets" | "configmaps" | "serviceaccounts" | "persistentvolumeclaims" | "persistentvolumes", "", "get")
         | ("node.k8s.io", "runtimeclasses", "", "get") => {
@@ -49,6 +52,37 @@ pub(super) fn decide(api: &ApiState, user: &UserInfo, attrs: &Attributes) -> Opt
         _ => false,
     };
     allowed.then(|| Decision { allowed: true, reason: "Node authorizer: assigned object".into() })
+}
+
+/// Keep a scoped watch tied to the Node incarnation and, for worker
+/// passwords, the exact credential it authenticated with.
+pub(super) struct WatchGuard {
+    key: ObjectKey,
+    uid: String,
+    credential: Option<(ObjectKey, u64)>,
+}
+
+impl WatchGuard {
+    pub(super) fn open(api: &ApiState, node: &str, auth: &str, password: &str) -> Result<Self, ApiError> {
+        let key = ObjectKey::new("", "nodes", "", node);
+        if join::is_worker_password_authorization(api, auth) {
+            let (uid, rev) = join::authorize_connection(api, auth, node, password)?;
+            return Ok(Self { key, uid, credential: Some((join::worker_credential_key(node), rev)) });
+        }
+        let object = api.store().get(&key).filter(|node| !util::is_deleting(node))
+            .ok_or_else(|| ApiError::new(hyper::StatusCode::FORBIDDEN, "Forbidden", "the Node is no longer active"))?;
+        Ok(Self { key, uid: util::uid(&object), credential: None })
+    }
+
+    pub(super) fn valid(&self, api: &ApiState) -> bool {
+        let same_node = |node: &Value| !util::is_deleting(node) && s(node, "/metadata/uid") == self.uid;
+        if let Some((key, revision)) = &self.credential {
+            let (node, credential) = api.store().event_pair(&self.key, key);
+            return node.is_some_and(|(_, node)| same_node(&node))
+                && credential.is_some_and(|(rv, _)| *revision == rv);
+        }
+        api.store().get(&self.key).as_ref().is_some_and(same_node)
+    }
 }
 
 /// Collection creates have no name in request information. Check the lease
