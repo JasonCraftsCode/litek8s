@@ -59,8 +59,10 @@ upgrade instructions and qualification evidence.
   token for worker enrollment. Use `--disable-join-token-auth` to retire server
   join token access to Kubernetes HTTP after migrating clients.
 - Existing clusters retain their legacy client CA during upgrades. New
-  identities use an independent human client CA. Certificate revocation and
-  overlapping CA rotation require further work.
+  identities use an independent human client CA. External issuers can overlap
+  during a rolling restart. Leaf revocation takes effect on the next
+  authenticated request. Rotation of the built-in CA and termination of
+  already accepted streams remain open.
 - Untrusted workloads require the built-in IPv4 guard on crun. External
   runtime and CNI profiles and dual-stack have no qualified untrusted
   workload provider.

@@ -2,8 +2,8 @@
 
 **December 3, 2026.** Development branch `spec14/security-hardening`, based
 on `48377ee3`. The implementation candidate started at `0ccc42d0`.
-Review corrections are in `4736d595` and follow-up commits. The main
-branch is awaiting completion of the required gates.
+The main branch is awaiting completion of the remaining implementation
+and qualification gates.
 
 [Spec 14](14-security-hardening.md) · [Spec 12 baseline evidence](12-workflow-status.md)
 
@@ -15,18 +15,18 @@ branch is awaiting completion of the required gates.
 | 2. Configurable API transport and authenticated dev | Verified HTTPS is the default. The explicit HTTP override emits a Kubernetes Warning. Both dev profiles boot a two-node cluster and keep the data across profile switches. | Rehearse a rolling upgrade of an existing HTTP installation. Qualify forwarded and upgraded request paths against external frontends. |
 | 3. Untrusted workloads and Pod Security | Scheduler and agent require the built-in IPv4 crun guard. Pod Security supports warn, audit and version labels. Default baseline is opt-in. | Qualify enforcement loss, DNS, private traffic and NodePort behavior. Complete upstream policy parity and the external runtime, CNI and dual-stack matrix. |
 | 4. Security warnings | An authenticated status endpoint, startup logs, Kubernetes Warning Events and a TUI indication expose active settings. Embedded Raft members have status entries. | Check stock Headlamp, warning expiry and rediscovery after restart, disagreement between members, and external etcd frontend reporting. |
-| 5. Kubernetes-facing authentication and authorization | Node HTTP access covers assigned objects and guarded status writes. Structured JWT issuer configuration includes CEL mapping, audience checks and atomic reload. | Compare Node and NodeRestriction behavior, list/watch and delegated reviews against the pinned upstream reference. Rehearse aggregation during CA rotation. |
-| 6. Enrollment, peer and administrator credentials | Routine admin certificates last seven days. Local recovery lasts one hour. Fresh clusters use a separate human client CA. Workers can enroll with a short-lived token scoped to their name and reconnect with a revocable per-node password. A migration flag removes the shared server token's general Kubernetes API access. | Implement scoped peer enrollment, automatic worker credential renewal, membership-bound Raft and forwarding mTLS, overlapping CA rotation, cross-frontend revocation and the rolling migration. |
-| 7. Metrics and Docker socket access | Kubelet serving certificates and endpoint-specific RBAC protect metrics and pod reads. The explicit Docker socket is published with owner or trusted-group access. | Qualify stock Metrics Server, serving certificate renewal, access from another user, the group socket and a scoped read-only Docker interface. |
+| 5. Kubernetes-facing authentication and authorization | Node HTTP access covers assigned objects, its own Lease, delegated token and subject reviews, and guarded status writes. Structured JWT issuer configuration includes CEL mapping, audience checks and atomic reload. | Compare the broader Node and NodeRestriction behavior and list/watch cases against the pinned upstream reference. Rehearse aggregation during CA rotation. |
+| 6. Enrollment, peer and administrator credentials | Routine admin certificates last seven days. Local recovery lasts one hour. Fresh clusters use a separate human client CA. Operators can overlap external client CAs and revoke individual client certificates through a shared ConfigMap. Workers can enroll with a short-lived token scoped to their name and reconnect with a revocable per-node password. A migration flag removes the shared server token's general Kubernetes API access. | Implement scoped peer enrollment, automatic worker credential renewal, membership-bound Raft and forwarding mTLS, and managed client CA rotation. Exercise live cross-frontend revocation and the rolling migration. |
+| 7. Metrics and Docker socket access | Kubelet serving certificates and endpoint-specific RBAC protect metrics and pod reads. The explicit Docker socket is published with owner or trusted-group access. A distinct summary socket exposes read-only container and engine information. | Qualify stock Metrics Server and serving certificate renewal. |
 | 8. Audit defaults and encryption status | Fresh systemd installs use bounded metadata auditing. Security status exposes sink health and the effective Secret write policy. | Exercise failure reporting, retention and mixed Secret write policy on live WAL, Raft and etcd deployments. |
 | 9. macOS signing and notarization | Release workflow supports Developer ID signing, notarizing and stapling a signed installer, then hashing and attesting the final artifacts. | Provision release credentials. Verify Gatekeeper and run `dev up` from a notarized installer. |
 
 ## Qualification evidence
 
-- The native ARM64 macOS test suite at the review-fix candidate passed all
-  1,376 unit tests, 77 integration tests, and the binary unit test. Nine
+- The native ARM64 macOS test suite at `675d2a66` passed all 1,380 library
+  unit tests, 77 integration tests, and the binary unit test. Nine
   platform-specific or live tests were ignored. The log is
-  `/tmp/litek8s-spec14-test-6.log` on the implementation host.
+  `/tmp/litek8s-spec14-test-rotation.log` on the implementation host.
 - On a disposable Ubuntu ARM64 VM with crun 1.14.1 and two rootless dev
   nodes, both dev profiles reached Ready. The secure profile used an
   owner-only host kubeconfig and a working Docker socket. Verified
@@ -39,6 +39,9 @@ branch is awaiting completion of the required gates.
   certificate checks, anonymous health, authorized resource scrapes,
   denied pod reads and built-in `kubectl top nodes`. See
   `/private/tmp/litek8s-spec14-metrics.log`.
+- The Linux fixture checked the Docker group socket, denial for an unrelated
+  user, restart and the bounded read-only summary socket. See
+  `/private/tmp/litek8s-spec14-docker-smoke.log`.
 - An ad-hoc signed Apple silicon checkout build booted a rebuilt Alpine
   guest in both profiles with two Ready nodes. The secure profile passed
   authenticated kubectl and Docker socket checks. The compatibility
@@ -48,13 +51,28 @@ branch is awaiting completion of the required gates.
   The Linux VM used 6 GiB RAM and six vCPUs. During rootless dev smoke
   tests, Ubuntu's AppArmor unprivileged user namespace restriction was
   temporarily disabled and restored afterward.
+- The pinned v1.33.13 parallel conformance run against `fd9bbb76` passed
+  389 of 390 selected tests. Namespace deletion in a Downward API case
+  returned a conflict during cleanup. The serial run is tracked in
+  `/private/tmp/litek8s-spec14-conformance-release.log`.
+- The single-node PGO workload harness ran three plain-release pairs on its
+  standard 2 GiB, two-vCPU Linux VM, comparing `48377ee3` with `1bcc8859`.
+  Median idle PSS was 35.957 and 37.453 MiB. Idle CPU was 0.036% and
+  0.042% of one core. Pod LIST p99 was 0.820 and 0.727 ms. All 948 Service
+  probes passed. See `spec14-pgo-paired-report.md` in the disposable fixture
+  directory. Alternate SSH and LAN ports allowed another fixture to continue.
+- The first paired API benchmark compared `48377ee3` with `4da987c8`.
+  PATCH p99 exceeded the regression threshold in all three pairs on a host
+  where the harness reported high load. The median write-to-watch p99 was
+  0.203 and 0.182 ms. See `/private/tmp/litek8s-spec14-api-perf.log`.
 
 ## Release gates
 
 Record the final candidate and merge revisions and associate each
 verification run with its build, backing store, runtime and network
-profile. The pinned full conformance suite, Spec 12 workflow matrix,
-512 MiB resource budgets, rolling upgrade and rollback, and signed
-release qualification still need completion.
+profile. Use the repository's paired API benchmark and PGO workload
+harness for resource validation. The pinned full conformance suite,
+Spec 12 workflow matrix, rolling upgrade and rollback, and signed release
+qualification still need completion.
 
 [Spec 14 qualification](14-security-hardening.md#order-qualification-and-handoff)
