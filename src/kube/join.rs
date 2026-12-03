@@ -291,7 +291,8 @@ fn check_node_password(api: &ApiState, node: &str, password: &str) -> Result<(),
 
 /// Allocate both node blocks together, preserving the original primary CIDR.
 pub(crate) fn allocate_pod_cidr(api: &ApiState, node: &str, requested: Option<&str>, provided_node_ip: Option<std::net::IpAddr>) -> Result<String, ApiError> {
-    allocate_pod_cidrs(api, node, requested, None, provided_node_ip).map(|mut cidrs| cidrs.remove(0))
+    let annotation = provided_node_ip_annotation(provided_node_ip, None);
+    allocate_pod_cidrs(api, node, requested, None, annotation.as_deref()).map(|mut cidrs| cidrs.remove(0))
 }
 
 pub(crate) fn allocate_pod_cidrs(
@@ -299,7 +300,7 @@ pub(crate) fn allocate_pod_cidrs(
     node: &str,
     requested: Option<&str>,
     requested_v6: Option<&str>,
-    provided_node_ip: Option<std::net::IpAddr>,
+    provided_node_ip: Option<&str>,
 ) -> Result<Vec<String>, ApiError> {
     let _guard = api.join_lock().lock().unwrap();
     let net = api.cluster_network();
@@ -373,9 +374,30 @@ pub(crate) fn cloud_uninitialized(node: &Value) -> bool {
     })
 }
 
-pub(crate) fn advertise_provided_node_ip(node: &mut Value, ip: Option<std::net::IpAddr>) -> bool {
-    let Some(ip) = ip.filter(|ip| !ip.is_unspecified()) else { return false };
-    let address = ip.to_string();
+/// Kubernetes v1.33's CCM accepts one explicit address or a comma-separated
+/// pair of concrete addresses in different families, primary address first.
+pub(crate) fn provided_node_ip_annotation(primary: Option<std::net::IpAddr>, ipv6: Option<std::net::Ipv6Addr>) -> Option<String> {
+    let primary = primary.map(|ip| ip.to_canonical()).filter(|ip| !ip.is_unspecified());
+    let ipv6 = ipv6.filter(|ip| !ip.is_unspecified() && ip.to_ipv4_mapped().is_none());
+    match (primary, ipv6) {
+        (Some(std::net::IpAddr::V4(ipv4)), Some(ipv6)) => Some(format!("{ipv4},{ipv6}")),
+        (Some(ip), _) => Some(ip.to_string()),
+        (None, ipv6) => ipv6.map(|ip| ip.to_string()),
+    }
+}
+
+/// Check a hint from Hello before letting it through to a newly registered Node.
+pub(crate) fn valid_provided_node_ip_annotation(annotation: &str) -> bool {
+    let parse = |ip: &str| ip.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical()).filter(|ip| !ip.is_unspecified());
+    if let Some((first, second)) = annotation.split_once(',') {
+        parse(first).zip(parse(second)).is_some_and(|(first, second)| first.is_ipv4() != second.is_ipv4())
+    } else {
+        parse(annotation).is_some()
+    }
+}
+
+pub(crate) fn advertise_provided_node_ip(node: &mut Value, address: Option<&str>) -> bool {
+    let Some(address) = address else { return false };
     if node["metadata"]["annotations"][PROVIDED_NODE_IP] == address {
         return false;
     }
@@ -384,7 +406,7 @@ pub(crate) fn advertise_provided_node_ip(node: &mut Value, ip: Option<std::net::
 }
 
 /// Apply external cloud bootstrap metadata on first registration.
-pub(crate) fn create_agent_node(api: &ApiState, mut node: Value, ip: Option<std::net::IpAddr>) -> Result<Value, ApiError> {
+pub(crate) fn create_agent_node(api: &ApiState, mut node: Value, ip: Option<&str>) -> Result<Value, ApiError> {
     if api.integrations().cloud_provider == crate::integrations::CloudProvider::External {
         if !cloud_uninitialized(&node) {
             if !node["spec"]["taints"].is_array() {
@@ -472,6 +494,8 @@ struct JoinRequest {
     service_dataplane: super::agent::ServiceDataplane,
     #[serde(rename = "providedNodeIP", default)]
     provided_node_ip: Option<std::net::IpAddr>,
+    #[serde(rename = "providedNodeIPv6", default)]
+    provided_node_ip_v6: Option<std::net::Ipv6Addr>,
 }
 
 /// `POST /apis/agent.litek8s.dev/v1/join`.
@@ -491,7 +515,8 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     if request.service_dataplane != service_dataplane {
         return Err(ApiError::bad_request(format!("agent Service dataplane {} does not match cluster dataplane {}", request.service_dataplane.name(), service_dataplane.name())));
     }
-    let cidrs = allocate_pod_cidrs(api, &request.node, request.pod_cidr.as_deref(), request.pod_cidr_v6.as_deref(), request.provided_node_ip)?;
+    let provided_node_ip = provided_node_ip_annotation(request.provided_node_ip, request.provided_node_ip_v6);
+    let cidrs = allocate_pod_cidrs(api, &request.node, request.pod_cidr.as_deref(), request.pod_cidr_v6.as_deref(), provided_node_ip.as_deref())?;
     eprintln!("apiserver: node {} joined (Pod CIDRs {})", request.node, cidrs.join(", "));
     let response = JoinResponse {
         pod_cidr: cidrs[0].clone(),
@@ -790,10 +815,11 @@ impl Client {
     /// result of an earlier join when the server is unreachable, so a node
     /// restarts without its control plane.
     pub async fn join(&mut self) -> Result<JoinResponse> {
-        self.join_with_network(&super::agent::NodeIntegrationOptions::default(), false, None).await
+        self.join_with_network(&super::agent::NodeIntegrationOptions::default(), None, None).await
     }
 
-    pub async fn join_with_network(&mut self, options: &super::agent::NodeIntegrationOptions, dual_stack: bool, provided_node_ip: Option<std::net::IpAddr>) -> Result<JoinResponse> {
+    pub async fn join_with_network(&mut self, options: &super::agent::NodeIntegrationOptions, provided_node_ip: Option<std::net::IpAddr>, provided_node_ip_v6: Option<std::net::Ipv6Addr>) -> Result<JoinResponse> {
+        let dual_stack = provided_node_ip_v6.is_some();
         let saved_path = self.dir.join("join.json");
         let saved: Option<JoinResponse> = std::fs::read(&saved_path).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let profile = options.network_profile();
@@ -804,6 +830,7 @@ impl Client {
                 "podCidrV6": saved.as_ref().and_then(|s| s.pod_cidr_v6.as_deref()),
                 "dualStack": dual_stack,
                 "providedNodeIP": provided_node_ip,
+                "providedNodeIPv6": provided_node_ip_v6,
                 "networkProfile": (profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(profile.as_str()),
                 "serviceDataplane": options.service_dataplane});
             let headers = self.credentials();

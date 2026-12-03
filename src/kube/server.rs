@@ -879,7 +879,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             .or_else(|| config.data_dir.as_ref().map(|d| d.join("node-agent")));
         let node_name = node_name.clone();
         let previous = node_dir.as_deref().and_then(super::agent::saved_network);
-        let mut pod_cidrs = state.allocate_local_pod_cidrs(&node_name, previous.as_ref(), config.node_ip).await?;
+        let mut pod_cidrs = state.allocate_local_pod_cidrs(&node_name, previous.as_ref(), config.node_ip, config.node_ip_v6).await?;
         join::mark_control_plane(&state, &node_name);
         let network = super::agent::NodeNetwork {
             pod_cidr: pod_cidrs.remove(0),
@@ -6928,7 +6928,7 @@ impl ApiState {
 
     /// The pod CIDR of a server's own node: allocated by the leader in HA,
     /// so two servers never hand out the same block.
-    async fn allocate_local_pod_cidrs(&self, node: &str, previous: Option<&join::JoinResponse>, provided_node_ip: Option<std::net::IpAddr>) -> Result<Vec<String>> {
+    async fn allocate_local_pod_cidrs(&self, node: &str, previous: Option<&join::JoinResponse>, provided_node_ip: Option<std::net::IpAddr>, provided_node_ip_v6: Option<std::net::Ipv6Addr>) -> Result<Vec<String>> {
         let requested = previous.map(|j| j.pod_cidr.as_str());
         if let Some(cluster) = self.ha() {
             if let Some(addr) = cluster.leader_addr() {
@@ -6941,7 +6941,8 @@ impl ApiState {
                 return v["cidr"].as_str().map(|cidr| vec![cidr.to_string()]).context("the leader allocated no Pod CIDR");
             }
         }
-        join::allocate_pod_cidrs(self, node, requested, previous.and_then(|j| j.pod_cidr_v6.as_deref()), provided_node_ip).map_err(|e| anyhow::anyhow!("{e}"))
+        let annotation = join::provided_node_ip_annotation(provided_node_ip, provided_node_ip_v6);
+        join::allocate_pod_cidrs(self, node, requested, previous.and_then(|j| j.pod_cidr_v6.as_deref()), annotation.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     /// The server a node's agent is connected to (HA), from its Lease.
@@ -7786,21 +7787,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_cloud_dual_stack_provided_node_ip_survives_join_and_recreation() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mut api = ApiState::open(None, addr.to_string(), false)?;
+        api.integrations.cloud_provider = crate::integrations::CloudProvider::External;
+        api.network.cluster_cidr_v6 = Some("fd42:42:42::/56".into());
+        api.network.service_cidr_v6 = Some("fd42:43:43::/112".into());
+        let api = Arc::new(api);
+        let server = tokio::spawn(serve_listener(api.clone(), listener));
+        let dir = tempfile::tempdir()?;
+        let mut client = join::Client::new(&format!("https://{addr}"), &api.join_token(), "worker", dir.path())?;
+        let get = || api.get_object("", "nodes", "", "worker").unwrap();
+        let key = join::PROVIDED_NODE_IP;
+        let options = Default::default();
+        let ipv4 = Some("192.0.2.4".parse()?);
+
+        let joined = client.join_with_network(&options, ipv4, Some("2001:db8::4".parse()?)).await?;
+        let cidrs = json!([joined.pod_cidr, joined.pod_cidr_v6.as_deref().unwrap()]);
+        let initial = get();
+        assert!(join::cloud_uninitialized(&initial));
+        assert_eq!(initial["metadata"]["annotations"][key], "192.0.2.4,2001:db8::4");
+        assert_eq!(initial["spec"]["podCIDRs"], cidrs);
+        assert_eq!(initial["spec"]["podCIDR"], joined.pod_cidr);
+
+        let rejoined = client.join_with_network(&options, ipv4, Some("2001:db8::5".parse()?)).await?;
+        assert_eq!(rejoined.pod_cidr, joined.pod_cidr);
+        assert_eq!(rejoined.pod_cidr_v6, joined.pod_cidr_v6);
+        let mut initialized = get();
+        assert_eq!(initialized["metadata"]["annotations"][key], "192.0.2.4,2001:db8::5");
+        initialized["spec"]["taints"] = json!([]);
+        initialized["spec"]["providerID"] = json!("mock://dual-stack");
+        api.update_object("", "nodes", initialized)?;
+
+        client.join_with_network(&options, ipv4, Some("2001:db8::6".parse()?)).await?;
+        let announced = json!({
+            "metadata": {"name": "worker", "annotations": {(key): "192.0.2.4,2001:db8::6"}},
+            "spec": {"podCIDR": joined.pod_cidr, "podCIDRs": cidrs},
+        });
+        let (mut stream, connection) = mock_agent(api.clone(), announced.clone()).await?;
+        mock_agent_until(&mut stream, |m| matches!(m, Message::SyncDone)).await?;
+        assert_eq!(get()["metadata"]["annotations"][key], "192.0.2.4,2001:db8::5");
+        assert_eq!(get()["spec"]["providerID"], "mock://dual-stack");
+        drop(stream);
+        connection.await??;
+
+        api.store().delete(&ObjectKey::new("", "nodes", "", "worker"), None).unwrap();
+        let (mut stream, connection) = mock_agent(api.clone(), announced).await?;
+        mock_agent_until(&mut stream, |m| matches!(m, Message::SyncDone)).await?;
+        let recreated = get();
+        assert_ne!(recreated["metadata"]["uid"], initial["metadata"]["uid"]);
+        assert!(join::cloud_uninitialized(&recreated));
+        assert_eq!(recreated["metadata"]["annotations"][key], "192.0.2.4,2001:db8::6");
+        assert_eq!(recreated["spec"]["podCIDRs"], cidrs);
+        assert_eq!(recreated["spec"]["podCIDR"], joined.pod_cidr);
+        drop(stream);
+        connection.await??;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn embedded_node_ip_is_available_before_external_cloud_initialization() -> anyhow::Result<()> {
         let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
         let ip = "2001:db8::15".parse()?;
-        let annotation = |node: &Value| node["metadata"]["annotations"]["alpha.kubernetes.io/provided-node-ip"].clone();
-        api.allocate_local_pod_cidrs("plain", None, Some(ip)).await?;
+        let annotation = |node: &Value| node["metadata"]["annotations"][join::PROVIDED_NODE_IP].clone();
+        api.allocate_local_pod_cidrs("plain", None, Some(ip), None).await?;
         assert!(annotation(&api.get_object("", "nodes", "", "plain").unwrap()).is_null());
 
         api.integrations.cloud_provider = crate::integrations::CloudProvider::External;
-        api.allocate_local_pod_cidrs("configured", None, Some(ip)).await?;
-        api.allocate_local_pod_cidrs("detected", None, None).await?;
-        api.allocate_local_pod_cidrs("unspecified", None, Some("::".parse()?)).await?;
+        api.allocate_local_pod_cidrs("configured", None, Some(ip), None).await?;
+        api.allocate_local_pod_cidrs("detected", None, None, None).await?;
+        api.allocate_local_pod_cidrs("unspecified", None, Some("::".parse()?), None).await?;
         assert_eq!(annotation(&api.get_object("", "nodes", "", "configured").unwrap()), "2001:db8::15");
         for name in ["detected", "unspecified"] {
             assert!(annotation(&api.get_object("", "nodes", "", name).unwrap()).is_null());
         }
+        api.network.cluster_cidr_v6 = Some("fd42:42:42::/56".into());
+        let cidrs = api.allocate_local_pod_cidrs("dual", None, Some("192.0.2.15".parse()?), Some("2001:db8::15".parse()?)).await?;
+        let dual = api.get_object("", "nodes", "", "dual").unwrap();
+        assert_eq!(annotation(&dual), "192.0.2.15,2001:db8::15");
+        assert!(join::cloud_uninitialized(&dual));
+        assert_eq!(dual["spec"]["podCIDRs"], json!(cidrs));
+        assert_eq!(cidrs.len(), 2);
         Ok(())
     }
 
@@ -7884,7 +7953,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn external_pod_routes_are_advertised_and_reject_wireguard_agents() -> anyhow::Result<()> {
+    async fn external_pod_routes_feed_node_ports_without_enabling_wireguard() -> anyhow::Result<()> {
+        use super::super::agent::overlay::{ANNOTATION_ENDPOINT, ANNOTATION_PUBLIC_KEY};
+        let source_session = "litek8s.dev/wireguard-host-source-session";
+
         let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
         api.integrations.pod_routes_owner = crate::integrations::PodRoutesOwner::External;
         let api = Arc::new(api);
@@ -7893,21 +7965,65 @@ mod tests {
         assert_eq!(answer["podRoutesOwner"], "external");
         let joined: join::JoinResponse = serde_json::from_value(answer)?;
         assert!(!joined.pod_routes_owner.is_bundled());
-        let worker = api.get_object("", "nodes", "", "worker").unwrap();
+        let mut worker = api.get_object("", "nodes", "", "worker").unwrap();
         assert!(worker.pointer("/spec/taints").is_none());
+        worker["status"]["addresses"] = json!([{"type": "InternalIP", "address": "192.0.2.10"}]);
+        worker["metadata"]["annotations"][source_session] = json!("42");
         let mut stale = worker.clone();
-        stale["metadata"]["annotations"][super::super::agent::overlay::ANNOTATION_PUBLIC_KEY] = json!("stale");
+        stale["metadata"]["annotations"][ANNOTATION_PUBLIC_KEY] = json!("stale");
         api.update_object("", "nodes", stale)?;
+        api.create_object("", "nodes", None, json!({
+            "metadata": {"name": "peer", "annotations": {
+                (ANNOTATION_PUBLIC_KEY): "stale", (ANNOTATION_ENDPOINT): "192.0.2.11:51820",
+                "litek8s.dev/wireguard-host-source": "192.0.2.11", (source_session): "99",
+            }},
+            "spec": {"podCIDR": "10.42.1.0/24"},
+        }))?;
+        let mut peer = api.get_object("", "nodes", "", "peer").unwrap();
+        peer["status"]["addresses"] = json!([
+            {"type": "InternalIP", "address": "192.0.2.11"},
+            {"type": "ExternalIP", "address": "198.51.100.11"},
+        ]);
+        api.update_status("", "nodes", peer)?;
 
         let mut old_agent = worker.clone();
-        old_agent["metadata"]["annotations"][super::super::agent::overlay::ANNOTATION_PUBLIC_KEY] = json!("old");
+        old_agent["metadata"]["annotations"][ANNOTATION_PUBLIC_KEY] = json!("old");
         let (_client, connection) = mock_agent(api.clone(), old_agent).await?;
         assert!(connection.await?.unwrap_err().to_string().contains("external Pod routes"));
 
         let (mut client, connection) = mock_agent(api.clone(), worker).await?;
-        mock_agent_until(&mut client, |m| matches!(m, Message::Peers { peers, relay: false, .. } if peers.is_empty())).await?;
+        mock_agent_until(&mut client, |m| match m {
+            Message::Welcome { overlay_status, host_source_ack, .. } => {
+                assert!(!overlay_status && !host_source_ack);
+                true
+            }
+            _ => false,
+        }).await?;
+        mock_agent_until(&mut client, |m| match m {
+            Message::Peers { peers, relay, node_port_ips, service_sync: true } => {
+                assert!(peers.is_empty() && !relay);
+                assert_eq!(node_port_ips, [std::net::Ipv4Addr::new(192, 0, 2, 11), std::net::Ipv4Addr::new(198, 51, 100, 11)]);
+                true
+            }
+            _ => false,
+        }).await?;
+        mock_agent_until(&mut client, |m| matches!(m, Message::SyncDone)).await?;
         let current = api.get_object("", "nodes", "", "worker").unwrap();
-        assert!(current["metadata"]["annotations"].get(super::super::agent::overlay::ANNOTATION_PUBLIC_KEY).is_none());
+        for key in [ANNOTATION_PUBLIC_KEY, source_session] {
+            assert!(current["metadata"]["annotations"].get(key).is_none());
+        }
+
+        let mut peer = api.get_object("", "nodes", "", "peer").unwrap();
+        peer["status"]["addresses"] = json!([{"type": "InternalIP", "address": "192.0.2.22"}]);
+        api.update_status("", "nodes", peer)?;
+        mock_agent_until(&mut client, |m| match m {
+            Message::Peers { peers, relay, node_port_ips, service_sync: false } => {
+                assert!(peers.is_empty() && !relay);
+                assert_eq!(node_port_ips, [std::net::Ipv4Addr::new(192, 0, 2, 22)]);
+                true
+            }
+            _ => false,
+        }).await?;
         drop(client);
         connection.await??;
         Ok(())

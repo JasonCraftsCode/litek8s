@@ -416,8 +416,9 @@ fn register_node(api: &ApiState, node: &Value) -> Result<(), ApiError> {
     let external_cloud = api.integrations().cloud_provider == CloudProvider::External;
     let mut node = node.clone();
     let provided_ip = node.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut)
-        .and_then(|annotations| annotations.remove(crate::kube::join::PROVIDED_NODE_IP))
-        .and_then(|address| address.as_str()?.parse().ok());
+        .and_then(|annotations| annotations.remove(crate::kube::join::PROVIDED_NODE_IP));
+    let provided_ip = provided_ip.as_ref().and_then(Value::as_str)
+        .filter(|address| crate::kube::join::valid_provided_node_ip_annotation(address));
     if external_cloud && let Some(labels) = node.pointer_mut("/metadata/labels").and_then(Value::as_object_mut) {
         labels.retain(|key, _| {
             !matches!(key.as_str(), "node.kubernetes.io/instance-type" | "beta.kubernetes.io/instance-type")
@@ -434,7 +435,7 @@ fn register_node(api: &ApiState, node: &Value) -> Result<(), ApiError> {
     }
 }
 
-fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool, provided_ip: Option<std::net::IpAddr>) -> Result<(), ApiError> {
+fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool, provided_ip: Option<&str>) -> Result<(), ApiError> {
     let current = match api.get_object("", "nodes", "", name) {
         Some(existing) => {
             let mut updated = existing.clone();
@@ -653,13 +654,43 @@ fn peer_node_ips(node: &Value) -> Vec<Ipv4Addr> {
     internal.into_iter().chain(external).collect()
 }
 
+#[derive(PartialEq, Eq)]
+struct PeerSnapshot {
+    overlay: Vec<NodePeer>,
+    relay: bool,
+    node_port_ips: Vec<Ipv4Addr>,
+}
+
+impl PeerSnapshot {
+    fn message(&self, service_sync: bool) -> Message {
+        Message::Peers {
+            peers: self.overlay.clone(),
+            relay: self.relay,
+            node_port_ips: self.node_port_ips.clone(),
+            service_sync,
+        }
+    }
+}
+
+fn peer_snapshot(api: &ApiState, node: &str) -> PeerSnapshot {
+    if api.integrations().pod_routes_owner.is_bundled() {
+        let (overlay, relay) = overlay_peers(api, node);
+        return PeerSnapshot { overlay, relay, node_port_ips: Vec::new() };
+    }
+    let mut node_port_ips = BTreeSet::new();
+    if api.node_integrations.service_dataplane.is_builtin() {
+        let (nodes, _) = api.store().list("", "nodes", None);
+        for peer in nodes.iter().filter(|peer| util::name(peer) != node) {
+            node_port_ips.extend(peer_node_ips(peer));
+        }
+    }
+    PeerSnapshot { overlay: Vec::new(), relay: false, node_port_ips: node_port_ips.into_iter().collect() }
+}
+
 /// The overlay as `node` should set it up: every other node (key,
 /// endpoints, CIDR, and the relay to go through when there is no direct
 /// path), and whether `node` relays for others.
 fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
-    if !api.integrations().pod_routes_owner.is_bundled() {
-        return (Vec::new(), false);
-    }
     let (nodes, _) = api.store().list("", "nodes", None);
     let members: Vec<&Value> = nodes.iter().filter(|n| !util::s(n, "/spec/podCIDR").is_empty()).collect();
     let mesh: Vec<MeshNode> = members.iter().filter_map(|n| MeshNode::from_node(n)).collect();
@@ -992,8 +1023,8 @@ async fn feed_pods(
         let mut previous_pods = std::mem::take(&mut sent);
         // Pods on this node per namespace, to forward only relevant changes.
         let mut namespaces: HashMap<String, usize> = HashMap::new();
-        let mut peers = overlay_peers(&api, &node);
-        if tx.send(Frame::Control(Message::Peers { peers: peers.0.clone(), relay: peers.1, service_sync: true })).await.is_err() {
+        let mut peers = peer_snapshot(&api, &node);
+        if tx.send(Frame::Control(peers.message(true))).await.is_err() {
             return;
         }
         let mut policy = policies.map(|guards| PolicyFeed { guards, ..Default::default() });
@@ -1194,12 +1225,12 @@ async fn feed_pods(
                     service_update(&api, &event.key.namespace, &event.key.name, bundled_services)
                 }
                 ("", "nodes") => {
-                    let now = overlay_peers(&api, &node);
+                    let now = peer_snapshot(&api, &node);
                     if now == peers {
                         continue;
                     }
                     peers = now;
-                    Message::Peers { peers: peers.0.clone(), relay: peers.1, service_sync: false }
+                    peers.message(false)
                 }
                 ("", resource @ ("configmaps" | "secrets" | "persistentvolumeclaims"))
                     if event.event != EventType::Deleted

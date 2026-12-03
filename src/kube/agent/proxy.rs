@@ -496,7 +496,7 @@ impl Proxy {
     }
 
     /// Refresh the Pod source networks and the destinations used by bridge TPROXY.
-    pub(crate) fn replace_peers(&self, peer_list: &[NodePeer], applied_session: Option<u64>) {
+    pub(crate) fn replace_peers(&self, peer_list: &[NodePeer], node_port_ips: &[Ipv4Addr], applied_session: Option<u64>) {
         let origin = applied_session.and_then(|session| {
             let IpAddr::V4(source) = self.node_ip? else { return None };
             let advertised_session = peer_list.iter().find(|peer| peer.name == self.node)?.host_source_session;
@@ -507,7 +507,7 @@ impl Proxy {
             })
         });
         let mut peers = Vec::new();
-        let mut destinations = BTreeSet::new();
+        let mut destinations: BTreeSet<_> = node_port_ips.iter().copied().collect();
         let mut source_preserving_peers = HashMap::new();
         for peer in peer_list {
             if let Some(net) = ipv4_network(&peer.pod_cidr) {
@@ -519,9 +519,10 @@ impl Proxy {
                 }
             }
             if peer.name != self.node {
-                destinations.extend(peer.node_ips.iter().copied().filter(|ip| super::overlay::usable_node_ip(*ip)));
+                destinations.extend(peer.node_ips.iter().copied());
             }
         }
+        destinations.retain(|ip| super::overlay::usable_node_ip(*ip));
         let mut networks = self.pod_networks.lock().unwrap();
         if networks.peers != peers || networks.node_destinations != destinations {
             networks.peers = peers;
@@ -1264,7 +1265,7 @@ mod tests {
     fn local_external_nat_uses_bound_ports_and_ready_local_backends() {
         let proxy = Proxy::new("local".into(), "192.0.2.10", None);
         proxy.recognize_pod_networks(["10.42.0.0/16"]);
-        proxy.replace_peers(&[test_peer("remote", "198.18.0.0/24", &[], None)], None);
+        proxy.replace_peers(&[test_peer("remote", "198.18.0.0/24", &[], None)], &[], None);
         let svc = json!({"spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "clusterIP": "10.43.0.4", "ports": [
             {"name": "web", "port": 80, "nodePort": 30080}, {"name": "unbound", "port": 81, "nodePort": 30081}
         ]}});
@@ -1357,7 +1358,7 @@ mod tests {
             rt.peer_rules.lock().unwrap().restore(&format!("*mangle\n:{} - [0:0]\n{RETAINED_PEER}\nCOMMIT\n", transparent::CHAIN));
             let task = tokio::spawn(run(proxy.clone(), rt.clone()));
             proxy.welcome(owner);
-            proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[[192, 0, 2, 11].into()], None)], None);
+            proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[[192, 0, 2, 11].into()], None)], &[], None);
             // Older servers sent their initial Service updates on either side
             // of Pod SyncDone. Even a nonempty pre-SyncDone list is unmarked.
             if owner.is_none() {
@@ -1382,7 +1383,7 @@ mod tests {
             proxy.welcome(owner);
             proxy.begin_sync();
             test_cluster_ip(&proxy, "abandoned", "10.43.0.21");
-            proxy.replace_peers(&[], None);
+            proxy.replace_peers(&[], &[], None);
             tokio::time::sleep(Duration::from_millis(220)).await;
             proxy.disconnect();
             assert_retained_kernel_rules(&rt);
@@ -1437,7 +1438,7 @@ mod tests {
         let rt = Arc::new(FakeRuntime::with_bundled_pods("10.42.1.0/24"));
         proxy.welcome(None);
         proxy.sync_done();
-        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[[192, 0, 2, 11].into()], None)], None);
+        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[[192, 0, 2, 11].into()], None)], &[], None);
         // Stand in for a bound transparent listener so this exercises the
         // real peer reconciliation without a privileged Linux socket.
         proxy.node_ports.lock().unwrap().insert(LEGACY_PORT, PortListener {
@@ -1482,7 +1483,7 @@ mod tests {
 
         proxy.welcome(Some(LoadBalancerOwner::Bundled));
         test_cluster_ip(&proxy, "db", "10.43.0.22");
-        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[], None)], None);
+        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[], None)], &[], None);
         tokio::time::sleep(Duration::from_millis(220)).await;
         assert_eq!(rt.service_rules.lock().unwrap().save(), installed);
         proxy.sync_done();
@@ -1647,10 +1648,10 @@ mod tests {
         // A peer pod CIDR covers an overlay source the cluster CIDR was not
         // given. The next peer list drops it. The remote host address is
         // never treated as a pod.
-        proxy.replace_peers(&[test_peer("p1", "198.18.0.0/15", &[], None), test_peer("bad", "not-a-cidr", &[], None)], None);
+        proxy.replace_peers(&[test_peer("p1", "198.18.0.0/15", &[], None), test_peer("bad", "not-a-cidr", &[], None)], &[], None);
         assert_eq!(proxy.port_target(32000, PortKind::NodePort, [198, 18, 1, 9].into(), None).backends, remote);
         assert!(proxy.port_target(32000, PortKind::NodePort, remote_host, Some(published)).backends.is_empty());
-        proxy.replace_peers(&[test_peer("p2", "198.51.100.0/24", &[], None)], None);
+        proxy.replace_peers(&[test_peer("p2", "198.51.100.0/24", &[], None)], &[], None);
         assert!(proxy.port_target(32000, PortKind::NodePort, [198, 18, 1, 9].into(), None).backends.is_empty());
         assert_eq!(proxy.port_target(32000, PortKind::NodePort, [198, 51, 100, 9].into(), None).backends, remote);
         assert_eq!(proxy.port_target(32000, PortKind::NodePort, [10, 42, 1, 9].into(), None).backends, remote);
@@ -1666,7 +1667,7 @@ mod tests {
         let peer_rules = |ports: &BTreeSet<u16>| proxy.peer_node_port_rules(&proxy.services.lock().unwrap(), cidr, ports);
         let internal = Ipv4Addr::new(192, 168, 77, 90);
         let external = Ipv4Addr::new(203, 0, 113, 9);
-        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[internal, external], None)], None);
+        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[internal, external], None)], &[], None);
         assert!(!proxy.local_traffic_source(internal.into(), None));
         let mut service = json!({"spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local",
             "healthCheckNodePort":32001, "ports":[{"port":80, "nodePort":32000, "protocol":"TCP"},
@@ -1682,12 +1683,59 @@ mod tests {
         }
         assert!(!rules.contains("32001") && !rules.contains("32002"), "{rules}");
         assert!(!proxy.rules(None).contains("32000"));
-        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[external], None)], None);
+        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[external], None)], &[], None);
         let rules = peer_rules(&bound);
         assert!(!rules.contains(&internal.to_string()) && rules.contains(&external.to_string()), "{rules}");
         service["spec"]["externalTrafficPolicy"] = json!("Cluster");
         proxy.update("ns".into(), "front".into(), Some(service), None);
         assert!(!peer_rules(&bound).contains("32000"));
+    }
+
+    #[tokio::test]
+    async fn external_pod_routes_configure_bundled_local_node_ports() {
+        use super::super::{Agent, AgentConfig, Link, ServiceDataplane, protocol::Message};
+
+        let root = tempfile::tempdir().unwrap();
+        let cidr = "10.42.1.0/24";
+        let agent = Agent::new(FakeRuntime::with_bundled_pods(cidr), AgentConfig {
+            node_name: "local".into(),
+            root_dir: root.path().to_owned(),
+            node: json!({"metadata": {"name": "local"}}),
+            node_ip: "192.0.2.10".into(),
+            devices: Default::default(),
+            enable_csi: false,
+            service_dataplane: ServiceDataplane::Builtin,
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let link = Arc::new(Link::new(tx));
+        let proxy = agent.proxy.as_ref().unwrap();
+        proxy.recognize_pod_networks([cidr, "10.42.0.0/16"]);
+        let peer: Ipv4Addr = "192.0.2.11".parse().unwrap();
+        let snapshot = |node_port_ips, service_sync| {
+            Message::Peers { peers: vec![], relay: false, node_port_ips, service_sync }
+        };
+        agent.handle(&link, snapshot(vec![peer], true)).await;
+        agent.handle(&link, Message::ServiceUpdate {
+            namespace: "ns".into(),
+            name: "front".into(),
+            service: Some(json!({"spec": {"type": "NodePort", "externalTrafficPolicy": "Local",
+                "ports": [{"port": 80, "nodePort": 32000}]}})),
+            endpoints: Some(json!({"subsets": [{"addresses": [{"ip": "10.42.2.2", "nodeName": "remote"}],
+                "ports": [{"port": 8080}]}]})),
+        }).await;
+        agent.handle(&link, Message::SyncDone).await;
+
+        let rules = || proxy.peer_node_port_rules(&proxy.services.lock().unwrap(), cidr, &BTreeSet::from([32000]));
+        assert!(rules().contains("-i litek8s0 -s 10.42.1.0/24 -d 192.0.2.11/32 -p tcp -m tcp --dport 32000 -j TPROXY"));
+        for source in [[10, 42, 1, 9], [10, 42, 2, 9]] {
+            let target = proxy.port_target(32000, PortKind::NodePort, source.into(), None);
+            assert_eq!(target.backends, [Backend { ip: "10.42.2.2".into(), port: 8080, node: Some("remote".into()) }]);
+        }
+        assert!(proxy.port_target(32000, PortKind::NodePort, peer.into(), None).backends.is_empty());
+        assert!(agent.overlay_updates.borrow().is_none());
+
+        agent.handle(&link, snapshot(vec![], false)).await;
+        assert!(!rules().contains(" -j TPROXY "));
     }
 
     #[tokio::test]
@@ -1728,21 +1776,21 @@ mod tests {
                 Some(HostSourceMapping { overlay: [10, 42, 3, 0].into(), ..mapping }),
             ] {
                 peer.confirmed_host_source = confirmation;
-                proxy.replace_peers(&[origin.clone(), peer.clone()], Some(2));
+                proxy.replace_peers(&[origin.clone(), peer.clone()], &[], Some(2));
                 assert_eq!(proxy.endpoint_source(local.into(), &endpoint, dest), None);
             }
 
             peer.confirmed_host_source = Some(mapping);
-            proxy.replace_peers(&[origin.clone(), peer.clone()], None);
+            proxy.replace_peers(&[origin.clone(), peer.clone()], &[], None);
             assert_eq!(proxy.endpoint_source(local.into(), &endpoint, dest), None);
             let mut superseding = origin.clone();
             superseding.host_source_session = Some(3);
             peer.confirmed_host_source = superseding.host_source_mapping();
-            proxy.replace_peers(&[superseding, peer.clone()], Some(2));
+            proxy.replace_peers(&[superseding, peer.clone()], &[], Some(2));
             assert_eq!(proxy.endpoint_source(local.into(), &endpoint, dest), None);
 
             peer.confirmed_host_source = Some(mapping);
-            proxy.replace_peers(&[origin.clone(), peer], Some(2));
+            proxy.replace_peers(&[origin.clone(), peer], &[], Some(2));
             assert_eq!(proxy.endpoint_source(local.into(), &endpoint, dest), Some(overlay));
             assert_eq!(proxy.endpoint_source(Ipv4Addr::LOCALHOST.into(), &endpoint, dest), Some(overlay));
             assert_eq!(proxy.endpoint_source([192, 168, 77, 83].into(), &endpoint, dest), None);
@@ -1750,7 +1798,7 @@ mod tests {
             assert_eq!(proxy.endpoint_source(local.into(), &endpoint, [10, 42, 2, 0].into()), None);
             assert_eq!(proxy.endpoint_source(local.into(), &endpoint, [192, 168, 77, 83].into()), None);
         }
-        proxy.replace_peers(&[], None);
+        proxy.replace_peers(&[], &[], None);
         assert_eq!(proxy.endpoint_source(local.into(), &endpoint, dest), None);
     }
 
@@ -1897,7 +1945,7 @@ mod tests {
             peer.confirmed_host_source = confirmed.then_some(HostSourceMapping {
                 overlay: source, source: [192, 0, 2, 5].into(), session: 1,
             });
-            proxy.replace_peers(&[origin, peer], Some(1));
+            proxy.replace_peers(&[origin, peer], &[], Some(1));
             let client_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, node_port);
             let (mut client, task) = connect_local_node_port(&proxy, client_addr, dest, "remote").await;
             client.write_all(b"request").await.unwrap();
