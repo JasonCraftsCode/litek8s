@@ -243,7 +243,7 @@ fn pod_metric_replicas(
         let reference = &item["describedObject"];
         let name = reference["name"]
             .as_str()
-            .filter(|name| !name.is_empty())
+            .filter(|name| crate::kube::cel::lib::is_dns1123_subdomain(name).is_empty())
             .context("the adapter returned a Pod metric without a valid describedObject.name")?;
         let Some((pod, seen)) = by_name.get_mut(name) else {
             continue;
@@ -747,6 +747,7 @@ mod tests {
             unnamed,
             json!({"describedObject": {"name": 42}}),
             item("", "1", fresh),
+            item("bad/name", "1", fresh),
         ] {
             let error = evaluate(&[low[0].clone(), low[1].clone(), malformed])
                 .err()

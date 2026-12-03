@@ -557,7 +557,11 @@ mod tests {
 
         controller.forget("default", "hpa-0");
         start(&mut controller, MAX_METRIC_COLLECTIONS);
-        assert_eq!(controller.requests.len(), MAX_METRIC_COLLECTIONS - 1);
+        assert!(
+            !controller
+                .requests
+                .contains_key(&("default".into(), format!("hpa-{MAX_METRIC_COLLECTIONS}")))
+        );
         for _ in 0..MAX_REQUESTS_PER_COLLECTION {
             assert_eq!(timeout(prompt, events.recv()).await?, Some(false));
         }
@@ -572,6 +576,82 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replacing_a_plan_waits_for_the_cancelled_collection() -> anyhow::Result<()> {
+        use super::super::{Controller, Request};
+        use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let cert = rcgen::generate_simple_self_signed(vec!["adapter.default.svc".into()])?;
+        register_adapter(
+            &api,
+            "adapter",
+            aggregator::EXTERNAL_METRICS,
+            "v1beta1",
+            &listener,
+            &cert.cert.pem(),
+        )?;
+        let external = |name| {
+            json!({"spec": {"metrics": [
+                {"type": "External", "external": {"metric": {"name": name}}}
+            ]}})
+        };
+        let plan = Arc::new(Plan::new(&api, "default", &external("old"), ""));
+        assert!(plan.uses_network());
+
+        let mut controller = Controller::default();
+        let key = ("default".to_owned(), "test".to_owned());
+        let (send, received) = oneshot::channel();
+        let (started, running) = oneshot::channel();
+        let (release, finish) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            // Keep the future in a poll after abort() so cancellation is observable.
+            tokio::task::block_in_place(|| {
+                let _ = started.send(());
+                let _ = finish.recv();
+            });
+            std::future::pending::<()>().await;
+            drop(send);
+        });
+        let old = task.id();
+        controller.requests.insert(
+            key.clone(),
+            Request {
+                plan,
+                task,
+                received,
+                cancelled: false,
+            },
+        );
+        let deadline = Duration::from_secs(2);
+        timeout(deadline, running).await??;
+
+        let replacement = external("new");
+        assert!(
+            controller
+                .samples(&api, "default", "test", &replacement, "")
+                .is_none()
+        );
+        assert_eq!(controller.requests[&key].task.id(), old);
+        assert!(controller.requests[&key].cancelled);
+        release.send(())?;
+        timeout(deadline, async {
+            while !controller.requests[&key].task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+
+        assert!(
+            controller
+                .samples(&api, "default", "test", &replacement, "")
+                .is_none()
+        );
+        assert_ne!(controller.requests[&key].task.id(), old);
         Ok(())
     }
 

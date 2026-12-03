@@ -34,6 +34,7 @@ struct Request {
     plan: Arc<Plan>,
     task: JoinHandle<()>,
     received: oneshot::Receiver<Samples>,
+    cancelled: bool,
 }
 
 impl Drop for Request {
@@ -71,7 +72,20 @@ impl Controller {
     pub(crate) fn forget(&mut self, namespace: &str, name: &str) {
         let key = (namespace.into(), name.into());
         self.history.remove(&key);
-        self.requests.remove(&key);
+        self.cancel_collection(&key);
+    }
+
+    // Keep the HPA slot until the aborted future drops its HTTP requests.
+    fn cancel_collection(&mut self, key: &(String, String)) -> bool {
+        if let Some(request) = self.requests.get_mut(key)
+            && !request.task.is_finished()
+        {
+            request.task.abort();
+            request.cancelled = true;
+            return true;
+        }
+        self.requests.remove(key);
+        false
     }
 
     fn samples(
@@ -84,16 +98,19 @@ impl Controller {
     ) -> Option<Samples> {
         let key = (namespace.into(), name.into());
         let plan = Plan::new(api, namespace, hpa, selector);
+        self.requests
+            .retain(|_, request| !request.cancelled || !request.task.is_finished());
         if !plan.uses_network() {
-            self.requests.remove(&key);
+            self.cancel_collection(&key);
             return Some(plan.local(api, namespace));
         }
         if self
             .requests
             .get(&key)
-            .is_some_and(|request| *request.plan != plan)
+            .is_some_and(|request| request.cancelled || *request.plan != plan)
+            && self.cancel_collection(&key)
         {
-            self.requests.remove(&key);
+            return None;
         }
         if let Some(request) = self.requests.get_mut(&key) {
             match request.received.try_recv() {
@@ -128,6 +145,7 @@ impl Controller {
                     plan,
                     task,
                     received,
+                    cancelled: false,
                 },
             );
         }
