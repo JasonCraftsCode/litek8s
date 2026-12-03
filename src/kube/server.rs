@@ -11108,7 +11108,8 @@ mod tests {
         let old = api.create_object("", "pods", Some("default"), manifest.clone())?;
         let mut finished = old.clone();
         finished["status"]["phase"] = json!("Failed");
-        let finished = api.store.update(key.clone(), finished, resource_version(&old))?;
+        let finished = api.store.update(key.clone(), finished, resource_version(&old))
+            .map_err(|e| ApiError::from_store(e, &rt, &key.name))?;
 
         let conditional = json!({"preconditions":{"resourceVersion":old["metadata"]["resourceVersion"]}}).to_string();
         let req = Req::for_test(Method::DELETE, "", "application/json", conditional.as_bytes());
