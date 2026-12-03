@@ -33,6 +33,11 @@ pub const MACHINE_FEATURE: &str = "machine";
 /// The agent sends [`Message::PodEvent`]s.
 pub const POD_EVENTS_FEATURE: &str = "pod-events";
 
+/// The agent can remove a node-local PersistentVolume.
+pub const VOLUME_RECLAIM_FEATURE: &str = "local-volume-reclaim";
+/// The agent honors the backing choice on static local PVs.
+pub const LOCAL_BACKING_FEATURE: &str = "local-volume-backing";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
@@ -156,8 +161,11 @@ pub enum Message {
     },
     /// Every pod of this node has been sent; anything else running is stale.
     SyncDone,
-    /// A PersistentVolume on this node was deleted: free its storage.
+    /// Legacy server notification for a PersistentVolume deleted from the API.
     VolumeDelete { name: String },
+    /// Remove a terminating local PV's runtime volume, then acknowledge it.
+    VolumeReclaim { name: String, uid: String },
+    VolumeReclaimed { name: String, uid: String },
     /// A ConfigMap or Secret in a namespace with pods on this node changed:
     /// volumes that project it are refreshed.
     ObjectChanged { resource: String, namespace: String, name: String },

@@ -389,13 +389,21 @@ impl CriPods {
 
     fn mount(&self, mount: &MountSpec) -> Result<api::Mount> {
         let host_path = match &mount.source {
-            MountSource::Bind(path) => {
+            MountSource::Bind(path)
+            | MountSource::HostPath {
+                path,
+                subpath: None,
+                ..
+            } => {
                 ensure!(
                     Path::new(path).is_absolute(),
                     "CRI mounts need an absolute host path"
                 );
                 path.clone()
             }
+            MountSource::HostPath {
+                subpath: Some(_), ..
+            } => bail!(runtime::DAEMON_HOST_SUBPATH_LIMIT),
             MountSource::Volume { name, subpath } => {
                 let path = self.volume_dir(name)?.canonicalize()?;
                 checked_subpath(&path, subpath.as_deref().unwrap_or_default())?
@@ -949,6 +957,12 @@ impl PodRuntime for CriPods {
     }
 
     async fn run_container(&self, sandbox: &str, spec: &ContainerSpec) -> Result<String> {
+        if spec.mounts.iter().any(|mount| matches!(
+            mount.source,
+            MountSource::HostPath { subpath: Some(_), .. }
+        )) {
+            bail!(runtime::DAEMON_HOST_SUBPATH_LIMIT);
+        }
         let (sandbox_config, _) = self.load_sandbox_config(sandbox).await?;
         let name = component(
             spec.labels
@@ -1050,8 +1064,13 @@ impl PodRuntime for CriPods {
             )
             .await?;
         let id = response.container_id;
-        ensure!(!id.is_empty(), "CRI returned an empty container ID");
-        self.start_container(&id, labels).await?;
+        if id.is_empty() {
+            bail!("CRI returned an empty container ID");
+        }
+        if let Err(error) = self.start_container(&id, labels).await {
+            let _ = self.remove(&id).await;
+            return Err(error);
+        }
         Ok(id)
     }
 

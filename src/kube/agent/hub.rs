@@ -11,7 +11,7 @@
 //! (after a grace period, so a laptop that sleeps or a node that restarts
 //! quickly keeps its pods).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -27,7 +27,7 @@ use super::overlay::{ANNOTATION_ENDPOINT, ANNOTATION_PUBLIC_KEY, NodePeer};
 use super::relay::{self, MeshNode, Route};
 use super::protocol::{Frame, Message, read_frame, write_frame};
 use crate::kube::certificates;
-use crate::kube::controllers::util;
+use crate::kube::controllers::{local_volume, util};
 use crate::kube::server::ApiState;
 use crate::kube::store::EventType;
 
@@ -190,6 +190,7 @@ impl AgentHub {
             _ => bail!("agent did not say hello"),
         };
         let (node, features) = node;
+        let local_backing = features.iter().any(|feature| feature == super::protocol::LOCAL_BACKING_FEATURE);
         let node_name = util::name(&node);
         if node_name.is_empty() {
             bail!("agent sent a Node without a name");
@@ -254,7 +255,10 @@ impl AgentHub {
             .await;
         let policies = features.iter().any(|f| f == netpol::FEATURE);
         let guards = features.iter().any(|f| f == netpol::GUARD_FEATURE);
-        let feed_task = tokio::spawn(feed_pods(api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards)));
+        let volume_reclaim = features.iter().any(|f| f == super::protocol::VOLUME_RECLAIM_FEATURE);
+        let feed_task = tokio::spawn(feed_pods(
+            api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), volume_reclaim,
+        ));
 
         let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
         // This connection's metric series ids → the store's.
@@ -296,7 +300,7 @@ impl AgentHub {
                             util::record_event_counted(&api, &pod, event_type, &reason, &message, "kubelet");
                         }
                     }
-                    Frame::Control(msg) => handle_message(&api, &node_name, &tx, &streams, msg).await,
+                    Frame::Control(msg) => handle_message(&api, &node_name, &tx, &streams, local_backing, msg).await,
                     Frame::Data { stream, channel, bytes } => {
                         let sender = streams.lock().unwrap().get(&stream).cloned();
                         if let Some(sender) = sender {
@@ -648,10 +652,65 @@ impl PolicyFeed {
     }
 }
 
+/// Reclaim intent is committed by the controller. The server with the
+/// agent's connection delivers it, including when that server is a follower.
+#[derive(Default)]
+struct ReclaimFeed {
+    pending: VecDeque<(String, String)>,
+    due: Option<tokio::time::Instant>,
+}
+
+impl ReclaimFeed {
+    fn observe(&mut self, node: &str, event: EventType, volume: &Value) {
+        let name = util::s(volume, "/metadata/name");
+        let uid = util::s(volume, "/metadata/uid");
+        let requested = event != EventType::Deleted && local_volume::reclaim_requested(volume, node);
+        let before = self.pending.len();
+        self.pending.retain(|(n, u)| n != name || (requested && u == uid));
+        if requested && !self.pending.iter().any(|(n, _)| n == name) {
+            self.pending.push_back((name.into(), uid.into()));
+        }
+        if self.pending.is_empty() {
+            self.due = None;
+        } else if self.due.is_none() || self.pending.len() < before {
+            self.due = Some(tokio::time::Instant::now());
+        }
+    }
+
+    fn next_attempt(&mut self) -> Message {
+        let (name, uid) = self.pending.pop_front().expect("reclaim retry has a pending volume");
+        self.pending.push_back((name.clone(), uid.clone()));
+        self.due = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+        Message::VolumeReclaim { name, uid }
+    }
+
+    fn front(&self) -> Option<(&str, &str)> {
+        self.pending.front().map(|(name, uid)| (name.as_str(), uid.as_str()))
+    }
+
+    fn defer_front(&mut self) {
+        if let Some(item) = self.pending.pop_front() {
+            self.pending.push_back(item);
+        }
+        self.due = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+    }
+
+    fn discard_front(&mut self) {
+        self.pending.pop_front();
+        self.due = if self.pending.is_empty() { None } else { Some(tokio::time::Instant::now()) };
+    }
+}
+
 /// Push the node's pods: a full sync, then every relevant change.
 /// `policies`: the agent enforces NetworkPolicies, send their rules (with
 /// the guards of untrusted pods when `Some(true)`).
-async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, policies: Option<bool>) {
+async fn feed_pods(
+    api: Arc<ApiState>,
+    node: String,
+    tx: mpsc::Sender<Frame>,
+    policies: Option<bool>,
+    volume_reclaim: bool,
+) {
     let mut sent: HashMap<String, Value> = HashMap::new();
     let track_services = api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
     let mut service_names = HashSet::new();
@@ -726,22 +785,41 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                 return;
             }
         }
+        let mut reclaim = ReclaimFeed::default();
+        if volume_reclaim {
+            for volume in api.store().list("", "persistentvolumes", None).0 {
+                reclaim.observe(&node, EventType::Added, &volume);
+            }
+        }
         loop {
-            let due = policy.as_ref().and_then(|p| p.due);
-            let received = match due {
-                Some(at) => tokio::select! {
-                    e = live.recv() => Some(e),
-                    _ = tokio::time::sleep_until(at) => None,
-                },
-                None => Some(live.recv().await),
-            };
-            let Some(received) = received else {
-                if let Some(msg) = policy.as_mut().and_then(|p| p.recompute(&api, &node, false)) {
-                    if tx.send(Frame::Control(msg)).await.is_err() {
+            let policy_due = policy.as_ref().and_then(|p| p.due);
+            let reclaim_due = reclaim.due;
+            let received = tokio::select! {
+                event = live.recv() => event,
+                _ = async { tokio::time::sleep_until(policy_due.unwrap()).await }, if policy_due.is_some() => {
+                    if let Some(msg) = policy.as_mut().and_then(|p| p.recompute(&api, &node, false))
+                        && tx.send(Frame::Control(msg)).await.is_err()
+                    {
                         return;
                     }
+                    continue;
                 }
-                continue;
+                _ = async { tokio::time::sleep_until(reclaim_due.unwrap()).await }, if reclaim_due.is_some() => {
+                    let Some((name, uid)) = reclaim.front().map(|(name, uid)| (name.to_string(), uid.to_string())) else {
+                        continue;
+                    };
+                    let pv = api.get_object("", "persistentvolumes", "", &name);
+                    match local_volume::reclaim_action(&api, &node, pv.as_ref(), &uid) {
+                        local_volume::ReclaimAction::Send => {
+                            if tx.send(Frame::Control(reclaim.next_attempt())).await.is_err() {
+                                return;
+                            }
+                        }
+                        local_volume::ReclaimAction::Wait => reclaim.defer_front(),
+                        local_volume::ReclaimAction::Drop => reclaim.discard_front(),
+                    }
+                    continue;
+                }
             };
             let event = match received {
                 Ok(e) => e,
@@ -752,6 +830,10 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                 p.observe(&event.key.group, &event.key.resource, event.event, &event.object);
             }
             let msg = match (event.key.group.as_str(), event.key.resource.as_str()) {
+                ("", "persistentvolumes") if volume_reclaim => {
+                    reclaim.observe(&node, event.event, &event.object);
+                    continue;
+                }
                 ("", "pods") if util::s(&event.object, "/spec/nodeName") == node => {
                     let uid = util::uid(&event.object);
                     let ns = event.key.namespace.clone();
@@ -830,12 +912,6 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                 {
                     Message::ObjectChanged { resource: "podcertificaterequests".into(), namespace: event.key.namespace.clone(), name: event.key.name.clone() }
                 }
-                ("", "persistentvolumes") if event.event == EventType::Deleted => {
-                    if !deletes_volume_data(&event.object, &node) {
-                        continue;
-                    }
-                    Message::VolumeDelete { name: event.key.name.clone() }
-                }
                 _ => continue,
             };
             if tx.send(Frame::Control(msg)).await.is_err() {
@@ -898,6 +974,7 @@ async fn handle_message(
     node: &str,
     tx: &mpsc::Sender<Frame>,
     streams: &Arc<Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>>,
+    local_backing: bool,
     msg: Message,
 ) {
     match msg {
@@ -907,8 +984,36 @@ async fn handle_message(
         Message::PodTerminated { namespace, name, uid, csi_released } => {
             api.finish_pod_deletion(node, &namespace, &name, &uid, csi_released);
         }
+        Message::VolumeReclaimed { name, uid } => {
+            if let Err(error) = crate::kube::controllers::local_volume::complete_reclaim(api, node, &name, &uid) {
+                eprintln!("apiserver: local volume reclaim of {name} on {node}: {error}");
+            }
+        }
         Message::Get { id, resource, namespace, name } => {
-            let object = lookup(api, node, &resource, &namespace, &name);
+            let mut object = lookup(api, node, &resource, &namespace, &name);
+            // An agent needs current Node labels for mount affinity. A reclaim
+            // lookup also needs current state before the agent can remove data.
+            if ((resource == "nodes" && namespace.is_empty() && name == node)
+                || resource == "local-volume-reclaim"
+                || (resource == "persistentvolumes"
+                    && object.as_ref().is_some_and(|pv| local_volume::reclaim_requested(pv, node))))
+                && let Some(cluster) = api.ha()
+            {
+                object = match cluster.read_barrier().await {
+                    Ok(()) => lookup(api, node, &resource, &namespace, &name),
+                    Err(_) => None,
+                };
+            }
+            if resource == "persistentvolumes" && object.as_ref().is_some_and(|pv| {
+                // Older agents use this lookup as their final reclaim check.
+                (local_volume::reclaim_requested(pv, node) && local_volume::reclaim_blocked(api, pv))
+                    // Agents from before the backing choice used different defaults.
+                    || (!local_backing && local_volume::is_local(pv)
+                        && pv.pointer("/spec/local").is_some_and(Value::is_object)
+                        && local_volume::managed_node(pv).is_none())
+            }) {
+                object = None;
+            }
             let _ = tx.send(Frame::Control(Message::GetResult { id, object })).await;
         }
         Message::CsiNode { drivers } if api.integrations().enable_csi => {
@@ -946,7 +1051,9 @@ fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &st
         "configmaps" | "secrets" | "persistentvolumeclaims" | "serviceaccounts" => {
             api.get_object("", resource, namespace, name)
         }
+        "local-volume-reclaim" if namespace.is_empty() => local_volume::authorized_reclaim(api, node, name),
         "persistentvolumes" => api.get_object("", resource, "", name),
+        "nodes" if namespace.is_empty() && name == node => api.get_object("", resource, "", node),
         "runtimeclasses" => api.get_object("node.k8s.io", resource, "", name),
         // `name` is the service account, or JSON {"sa", "pod", "audience", "expirationSeconds"}.
         "token" => {
@@ -1159,23 +1266,67 @@ fn apply_pod_status(api: &ApiState, ns: &str, name: &str, uid: &str, mut status:
     }
 }
 
-/// Whether a deleted PersistentVolume's data on `node` goes with it: the
-/// volume lives on that node and its reclaim policy is `Delete`. `Retain`
-/// (or no policy) keeps the data, as Kubernetes does, so a volume can be
-/// re-created, here or on another node, over the same files.
-fn deletes_volume_data(pv: &Value, node: &str) -> bool {
-    if pv.pointer("/spec/csi").is_some() {
-        return false;
-    }
-    let on_node = pv
-        .pointer("/spec/nodeAffinity/required/nodeSelectorTerms")
-        .is_some_and(|t| t.to_string().contains(&format!("\"{node}\"")));
-    on_node && util::s(pv, "/spec/persistentVolumeReclaimPolicy") == "Delete"
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mounting_agent_reads_current_labels_for_its_own_node() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let advertised = json!({"metadata": {"name": "worker", "labels": {"kubernetes.io/hostname": "worker"}}});
+        let mut current = api.create_object("", "nodes", None, advertised.clone()).unwrap();
+        api.create_object("", "nodes", None, json!({"metadata": {"name": "other"}})).unwrap();
+        current["metadata"]["labels"]["storage.example.com/disk"] = json!("ssd");
+        api.update_object("", "nodes", current).unwrap();
+        let current = lookup(&api, "worker", "nodes", "", "worker").unwrap();
+        assert_eq!(util::s(&current, "/metadata/name"), "worker");
+        assert_eq!(current["metadata"]["labels"]["storage.example.com/disk"], "ssd");
+        assert_eq!(advertised["metadata"]["labels"]["storage.example.com/disk"], Value::Null);
+        assert!(lookup(&api, "worker", "nodes", "", "other").is_none());
+        assert!(lookup(&api, "worker", "nodes", "default", "worker").is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_reclaim_lookup_waits_for_a_live_holder() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let pv_key = ObjectKey::new("", "persistentvolumes", "", "disk");
+        let pod_key = ObjectKey::new("", "pods", "default", "mounting");
+        api.store().create(pv_key, json!({
+            "metadata": {
+                "name": "disk", "uid": "disk-uid", "deletionTimestamp": "2026-12-01T00:00:00Z",
+                "finalizers": [local_volume::RECLAIM_FINALIZER],
+            },
+            "spec": {
+                "local": {"path": "/var/lib/litek8s/volumes/disk"},
+                "persistentVolumeReclaimPolicy": "Delete",
+                "claimRef": {"namespace": "default", "name": "claim"},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                    {"key": "kubernetes.io/hostname", "operator": "In", "values": ["worker"]},
+                ]}]}},
+            },
+        })).unwrap();
+        api.store().create(pod_key.clone(), json!({
+            "metadata": {"name": "mounting", "namespace": "default"},
+            "spec": {
+                "nodeName": "worker",
+                "volumes": [{"name": "disk", "persistentVolumeClaim": {"claimName": "claim"}}],
+            },
+        })).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let streams = Arc::new(Mutex::new(HashMap::new()));
+        for expect_visible in [false, true] {
+            handle_message(&api, "worker", &tx, &streams, true, Message::Get {
+                id: 1, resource: "persistentvolumes".into(), namespace: String::new(), name: "disk".into(),
+            }).await;
+            let Some(Frame::Control(Message::GetResult { object, .. })) = rx.recv().await else {
+                panic!("missing volume lookup response");
+            };
+            assert_eq!(object.is_some(), expect_visible);
+            if !expect_visible {
+                api.store().delete(&pod_key, None).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn back_off_and_pull_failures_become_events_once_per_restart() {
@@ -1198,24 +1349,6 @@ mod tests {
         assert!(waiting_events(&pod("ContainerCreating", 0), &st("ContainerCreating", 0)).is_empty());
     }
 
-    #[test]
-    fn only_a_delete_policy_removes_a_volumes_data() {
-        let pv = |node: &str, policy: Option<&str>| {
-            let mut v = json!({"spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [
-                {"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}]}
-            ]}}}});
-            if let Some(p) = policy {
-                v["spec"]["persistentVolumeReclaimPolicy"] = json!(p);
-            }
-            v
-        };
-        assert!(deletes_volume_data(&pv("n1", Some("Delete")), "n1"));
-        assert!(!deletes_volume_data(&pv("n1", Some("Retain")), "n1"));
-        assert!(!deletes_volume_data(&pv("n1", None), "n1"));
-        assert!(!deletes_volume_data(&pv("n2", Some("Delete")), "n1"));
-        // A node whose name is a prefix of another's is not that node.
-        assert!(!deletes_volume_data(&pv("n10", Some("Delete")), "n1"));
-    }
     use crate::kube::store::ObjectKey;
 
     fn pod(name: &str, node: &str, app: &str, ip: &str) -> Value {
@@ -1241,7 +1374,7 @@ mod tests {
         let old_pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
         let uid = util::uid(&old_pod);
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(frame) = rx.recv().await {
                 if matches!(frame, Frame::Control(Message::SyncDone)) {
@@ -1267,7 +1400,7 @@ mod tests {
         let mut pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
         let uid = util::uid(&pod);
         let (tx, mut rx) = mpsc::channel(1);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Frame::Control(Message::PodUpsert { .. }) = rx.recv().await.unwrap() {
@@ -1313,7 +1446,7 @@ mod tests {
         let finished = put_pod(&api, finished);
         let cascaded = put_pod(&api, pod("cascaded", "n1", "web", "10.42.0.6"));
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false));
         let server = tokio::spawn(crate::kube::serve_listener(api, listener));
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(frame) = rx.recv().await {

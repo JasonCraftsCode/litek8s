@@ -484,6 +484,7 @@ impl ApiState {
         }
         self.prepare_create(rt, ns, &mut obj, false)
             .map_err(|e| anyhow::anyhow!(e.message))?;
+        prepare_volume_create(rt, &mut obj).map_err(|e| anyhow::anyhow!(e.message))?;
         match self.store.create(key, obj) {
             Ok(stored) => {
                 self.after_write(rt, &stored);
@@ -3064,6 +3065,7 @@ impl ApiState {
             user: req.user.as_ref(),
         };
         let mut obj = admission::admit(self, &attrs, obj).await?;
+        prepare_volume_create(rt, &mut obj)?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         finish_pod_create(rt, &name, &mut obj)?;
         self.track_fields(rt, None, &mut obj, incoming, req, None);
@@ -3143,6 +3145,8 @@ impl ApiState {
                 user: req.user.as_ref(),
             };
             let mut new = admission::admit(self, &attrs, new).await?;
+            keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
+            let expected = validate_volume_update(rt, &old, &new, name, expected)?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
             finish_pod_update(rt, name, &old, &mut new, None)?;
             self.track_fields(rt, Some(&old), &mut new, incoming.clone(), req, sub);
@@ -3227,6 +3231,7 @@ impl ApiState {
                         user: req.user.as_ref(),
                     };
                     let mut obj = admission::admit(self, &attrs, obj).await?;
+                    prepare_volume_create(rt, &mut obj)?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
                     finish_pod_create(rt, name, &mut obj)?;
                     set_managed_fields(&mut obj, entries);
@@ -3297,6 +3302,8 @@ impl ApiState {
                 user: req.user.as_ref(),
             };
             let mut new = admission::admit(self, &attrs, new).await?;
+            keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
+            let expected = validate_volume_update(rt, &old, &new, name, explicit_rv.or(stored_rv))?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
             finish_pod_update(rt, name, &old, &mut new, None)?;
             match applied {
@@ -3307,7 +3314,6 @@ impl ApiState {
                 return Ok(json_response(StatusCode::OK, &new));
             }
             let new = self.to_storage(rt, new).await?;
-            let expected = explicit_rv.or(stored_rv);
             match self.commit_http_update(rt, key.clone(), new, expected).await {
                 Ok(stored) => {
                     let stored = self.served_as(rt, vec![stored]).await?.remove(0);
@@ -3369,17 +3375,18 @@ impl ApiState {
         // the dependents' references (also of ones created meanwhile).
         let finalizer = if policy == Some("Foreground") { Some("foregroundDeletion") } else if orphan { Some("orphan") } else { None };
         if let (Some(finalizer), false) = (finalizer, is_pods(rt)) {
-            let mut marked = old.clone();
-            if !meta(&marked).contains_key("deletionTimestamp") {
-                marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
-                marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+            if super::controllers::util::is_deleting(&old) {
+                return Ok(json_response(StatusCode::OK, &old));
             }
-            let fins = marked["metadata"].as_object_mut().unwrap().entry("finalizers").or_insert_with(|| json!([]));
-            if let Some(list) = fins.as_array_mut() {
-                if !list.iter().any(|f| f == finalizer) {
-                    list.push(json!(finalizer));
-                }
+            let mut marked = old;
+            self.adopt_storage_protection(&key, &mut marked);
+            marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+            marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+            let mut finalizers = meta(&marked).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default();
+            if !finalizers.iter().any(|f| f == finalizer) {
+                finalizers.push(json!(finalizer));
             }
+            marked["metadata"]["finalizers"] = json!(finalizers);
             let stored = self.store.update(key, marked, expected).map_err(|e| ApiError::from_store(e, rt, name))?;
             return Ok(json_response(StatusCode::OK, &stored));
         }
@@ -3475,8 +3482,9 @@ impl ApiState {
         if rt.group.is_empty() && rt.plural == "namespaces" {
             return self.delete_namespace(key, old, expected);
         }
+        self.adopt_storage_protection(key, &mut old);
         if has_finalizers(&old) {
-            if meta(&old).contains_key("deletionTimestamp") {
+            if super::controllers::util::is_deleting(&old) {
                 return Ok(old);
             }
             let mut marked = old.clone();
@@ -3492,8 +3500,21 @@ impl ApiState {
         Ok(gone)
     }
 
+    fn adopt_storage_protection(&self, key: &ObjectKey, object: &mut Value) {
+        use super::controllers::{local_volume, util};
+        if key.group.is_empty() && !util::is_deleting(object) {
+            // Persist protection in the same write that first marks an
+            // older object deleting, even before the controller adopts it.
+            match key.resource.as_str() {
+                "persistentvolumes" => local_volume::default_finalizers(object),
+                "persistentvolumeclaims" => local_volume::default_claim_protection(self, object),
+                _ => {}
+            }
+        }
+    }
+
     fn delete_namespace(&self, key: &ObjectKey, old: Value, expected: Option<u64>) -> Result<Value, StoreError> {
-        use super::controllers::csi;
+        use super::controllers::{csi, local_volume};
         let _cascade = self.namespace_cleanup.try_lock().map_err(|_| StoreError::Conflict)?;
         let current = self.store.resource_version_of(key).ok_or(StoreError::NotFound)?;
         if expected.or_else(|| resource_version(&old)) != Some(current) {
@@ -3509,13 +3530,28 @@ impl ApiState {
             // contents. New requests cannot create in the terminating namespace.
             marked = self.store.update(key.clone(), marked, Some(current))?;
         }
-        let children = self.store.objects_in_namespace(&key.name);
-        let protected = self.integrations.enable_csi
-            && children.iter().any(|(key, object)| csi::protected_child(key, object));
+        let claims = self.builtin("", "persistentvolumeclaims");
+        let mut protected = false;
+        let mut children = Vec::new();
+        for (child, object) in self.store.objects_in_namespace(&key.name) {
+            if child.group.is_empty() && child.resource == "persistentvolumeclaims" {
+                // Mark the claim before deleting its consumers. Use the
+                // ordinary DELETE path to adopt legacy claims as well.
+                match self.delete_object(&claims, &child, object, None) {
+                    Ok(claim) => protected |= has_finalizers(&claim),
+                    Err(StoreError::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            } else {
+                protected |= csi::protected_child(&child, &object);
+                children.push((child, object));
+            }
+        }
         if protected {
+            let finalizer = if self.integrations.enable_csi { csi::NAMESPACE_PROTECTION } else { local_volume::NAMESPACE_PROTECTION };
             let mut finalizers = meta(&marked).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default();
-            if !finalizers.iter().any(|entry| entry == csi::NAMESPACE_PROTECTION) {
-                finalizers.push(json!(csi::NAMESPACE_PROTECTION));
+            if !finalizers.iter().any(|entry| entry == finalizer) {
+                finalizers.push(json!(finalizer));
                 let expected = resource_version(&marked);
                 marked["metadata"]["finalizers"] = json!(finalizers);
                 marked = self.store.update(key.clone(), marked, expected)?;
@@ -4644,10 +4680,19 @@ impl ApiState {
                         obj["spec"]["storageClassName"] = json!(name_of(class));
                     }
                 }
+                if old.is_none() {
+                    super::controllers::local_volume::default_claim_protection(self, obj);
+                }
             }
             ("", "PersistentVolume") if old.is_none() => {
+                use super::controllers::local_volume;
                 if obj.pointer("/status/phase").is_none() {
-                    obj["status"] = json!({"phase": if obj.pointer("/spec/claimRef").is_some() { "Bound" } else { "Available" }});
+                    let bound = if local_volume::is_local(obj) {
+                        obj.pointer("/spec/claimRef/uid").and_then(Value::as_str).is_some_and(|uid| !uid.is_empty())
+                    } else {
+                        obj.pointer("/spec/claimRef").is_some_and(|reference| !reference.is_null())
+                    };
+                    obj["status"] = json!({"phase": if bound { "Bound" } else { "Available" }});
                 }
             }
             ("batch", "Job") => {
@@ -5557,6 +5602,7 @@ impl ApiState {
         self.prepare_create(&rt, ns, &mut obj, true)?;
         let name = name_of(&obj);
         let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
+        prepare_volume_create(&rt, &mut obj)?;
         finish_pod_create(&rt, &name, &mut obj)?;
         self.track_fields_as(&rt, None, &mut obj, None, CONTROLLER_MANAGER, None);
         for _ in 0..5 {
@@ -5608,8 +5654,11 @@ impl ApiState {
             return Err(ApiError::from_store(StoreError::Conflict, &rt, &name));
         }
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
+        let bound_volume_uid = claim_volume_uid(&rt, &new).cloned();
         let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;
         finish_pod_update(&rt, &name, &old, &mut new, scheduled_node)?;
+        keep_claim_volume_uid(&rt, &mut new, bound_volume_uid.as_ref())?;
+        let expected = validate_volume_update(&rt, &old, &new, &name, expected)?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
         self.commit_update(&rt, key, new, expected)
             .map_err(|e| ApiError::from_store(e, &rt, &name))
@@ -5632,9 +5681,18 @@ impl ApiState {
         if uid.is_some_and(|uid| meta(&old).get("uid").and_then(Value::as_str) != Some(uid)) {
             return Err(ApiError::from_store(StoreError::Conflict, &rt, name));
         }
-        self.admit_internal(&rt, "DELETE", ns, name, None, Some(&old), old.clone())?;
-        self.delete_object(&rt, &key, old, None)
-            .map_err(|e| ApiError::from_store(e, &rt, name))
+        self.delete_current(group, plural, &old)
+    }
+
+    /// Delete only the resource version on which a controller made its decision.
+    pub(crate) fn delete_current(&self, group: &str, plural: &str, obj: &Value) -> Result<Value, ApiError> {
+        let rt = self.internal_rt(group, plural)?;
+        let ns = meta(obj).get("namespace").and_then(Value::as_str).unwrap_or_default();
+        let name = name_of(obj);
+        let key = key_for(&rt, Some(ns), &name);
+        self.admit_internal(&rt, "DELETE", ns, &name, None, Some(obj), obj.clone())?;
+        self.delete_object(&rt, &key, obj.clone(), resource_version(obj))
+            .map_err(|e| ApiError::from_store(e, &rt, &name))
     }
 
     pub(crate) fn tls(&self) -> Option<&tls::ServerTls> {
@@ -5853,6 +5911,148 @@ fn item_order(obj: &Value) -> (&str, &str) {
         m.get("namespace").and_then(Value::as_str).unwrap_or_default(),
         m.get("name").and_then(Value::as_str).unwrap_or_default()
     )
+}
+
+fn prepare_volume_create(rt: &ResourceType, obj: &mut Value) -> Result<(), ApiError> {
+    if rt.group.is_empty() && rt.plural == "persistentvolumes" {
+        use super::controllers::local_volume;
+        local_volume::default_backing(obj);
+        local_volume::default_finalizers(obj);
+    }
+    keep_claim_volume_uid(rt, obj, None)
+}
+
+fn claim_volume_uid<'a>(rt: &ResourceType, obj: &'a Value) -> Option<&'a Value> {
+    use super::controllers::local_volume::BOUND_VOLUME_UID;
+
+    if rt.group.is_empty() && rt.plural == "persistentvolumeclaims" {
+        meta(obj).get("annotations")?.get(BOUND_VOLUME_UID)
+    } else {
+        None
+    }
+}
+
+/// The local binder owns the reverse identity used to protect volumes from reclaim.
+fn keep_claim_volume_uid(rt: &ResourceType, obj: &mut Value, uid: Option<&Value>) -> Result<(), ApiError> {
+    use super::controllers::local_volume::BOUND_VOLUME_UID;
+
+    if claim_volume_uid(rt, obj) == uid {
+        return Ok(());
+    }
+    if let Some(uid) = uid {
+        let metadata = obj.get_mut("metadata").and_then(Value::as_object_mut)
+            .ok_or_else(|| ApiError::bad_request("metadata must be an object"))?;
+        let annotations = metadata.entry("annotations").or_insert_with(|| json!({}));
+        if annotations.is_null() {
+            *annotations = json!({});
+        }
+        annotations.as_object_mut()
+            .ok_or_else(|| ApiError::bad_request("metadata.annotations must be an object"))?
+            .insert(BOUND_VOLUME_UID.into(), uid.clone());
+    } else if let Some(annotations) = obj.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut) {
+        annotations.remove(BOUND_VOLUME_UID);
+    }
+    Ok(())
+}
+
+/// Keep binding and reclaim preconditions tied to the same stored revision,
+/// including updates whose request does not supply a resourceVersion.
+fn validate_volume_update(
+    rt: &ResourceType,
+    old: &Value,
+    new: &Value,
+    name: &str,
+    expected: Option<u64>,
+) -> Result<Option<u64>, ApiError> {
+    use super::controllers::csi::VOLUME_PROTECTION;
+    use super::controllers::local_volume::{PV_PROVISIONER, RECLAIM_FINALIZER, has_finalizer, has_local_source, reclaim_owner_changed, source_fields, volume_mode};
+    use super::controllers::util::{is_deleting, s};
+
+    if !rt.group.is_empty()
+        || !matches!(rt.plural.as_str(), "persistentvolumeclaims" | "persistentvolumes")
+    {
+        return Ok(expected);
+    }
+    if is_deleting(old)
+        && let Some(finalizers) = meta(new).get("finalizers").and_then(Value::as_array)
+    {
+        let existing = meta(old).get("finalizers").and_then(Value::as_array);
+        if finalizers.iter().any(|item| !existing.is_some_and(|old| old.contains(item))) {
+            return Err(ApiError::invalid_fields(
+                rt,
+                name,
+                &["metadata.finalizers: Forbidden: cannot add a finalizer after deletion starts".into()],
+            ));
+        }
+    }
+    match rt.plural.as_str() {
+        "persistentvolumeclaims" => {
+            let assigned = s(old, "/spec/volumeName");
+            if !assigned.is_empty() && new.pointer("/spec/volumeName").and_then(Value::as_str) != Some(assigned) {
+                return Err(ApiError::invalid_fields(
+                    rt,
+                    name,
+                    &["spec.volumeName: Forbidden: an assigned volume cannot be changed".into()],
+                ));
+            }
+        }
+        "persistentvolumes" => {
+            if reclaim_owner_changed(old, new) {
+                return Err(ApiError::invalid_fields(rt, name, &[format!(
+                    "metadata.annotations[{PV_PROVISIONER}]: cannot change the owner of a bundled PV with a reclaim finalizer"
+                )]));
+            }
+            if let Some(error) = super::controllers::local_volume::backing_update_error(old, new) {
+                return Err(ApiError::invalid_fields(rt, name, &[format!(
+                    "metadata.annotations[{}]: {error}", super::controllers::local_volume::LOCAL_BACKING
+                )]));
+            }
+            if has_local_source(old) || has_local_source(new) {
+                if !source_fields(old).eq(source_fields(new)) {
+                    return Err(ApiError::invalid_fields(
+                        rt,
+                        name,
+                        &["spec.persistentvolumesource: Forbidden: field is immutable".into()],
+                    ));
+                }
+                let old_affinity = old.pointer("/spec/nodeAffinity").filter(|value| !value.is_null());
+                if old_affinity.is_some_and(|affinity| Some(affinity) != new.pointer("/spec/nodeAffinity")) {
+                    return Err(ApiError::invalid_fields(
+                        rt,
+                        name,
+                        &["spec.nodeAffinity: Forbidden: field is immutable".into()],
+                    ));
+                }
+                if volume_mode(old) != volume_mode(new) {
+                    return Err(ApiError::invalid_fields(
+                        rt,
+                        name,
+                        &["spec.volumeMode: Forbidden: field is immutable".into()],
+                    ));
+                }
+            }
+            if is_deleting(old) && has_finalizer(old, RECLAIM_FINALIZER)
+                && old.get("spec") != new.get("spec")
+            {
+                let mut retain = old["spec"].clone();
+                let can_retain = has_finalizer(old, VOLUME_PROTECTION)
+                    && s(old, "/spec/persistentVolumeReclaimPolicy") == "Delete"
+                    && retain.is_object();
+                if can_retain {
+                    retain["persistentVolumeReclaimPolicy"] = json!("Retain");
+                }
+                if !can_retain || new.get("spec") != Some(&retain) {
+                    return Err(ApiError::bad_request("cannot change the spec of a local persistentvolume during deletion"));
+                }
+            }
+        }
+        _ => return Ok(expected),
+    }
+    let observed = resource_version(old);
+    if expected.is_some() && expected != observed {
+        return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+    }
+    Ok(observed)
 }
 
 /// The `autoscaling/v1` Scale view of a workload.
