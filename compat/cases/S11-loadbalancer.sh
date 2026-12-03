@@ -133,6 +133,9 @@ print(*next((n["metadata"]["name"], a["address"]) for n in json.load(sys.stdin)[
     k -n "$NS" run endpoint-pod --image=curlimages/curl:8.10.1 --restart=Never \
         --overrides "{\"spec\":{\"nodeName\":\"$node\"}}" --command -- sleep 3600
     k -n "$NS" wait --for=condition=Ready pod/endpoint-pod --timeout=120s
+    wait_for 20 lb_host_http_is endpoint-pod "$peer" "$port" 200
+    wait_for 20 lb_host_http_is endpoint-pod "$peer" "$health" 503
+    # Policy can see the NodePort or the backend target after translation.
     k -n "$NS" apply -f - <<YAML
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -147,11 +150,16 @@ spec:
     - ipBlock: {cidr: "$peer/32"}
     ports:
     - {protocol: TCP, port: $port}
-    - {protocol: TCP, port: $health}
+  - to:
+    - podSelector: {matchLabels: {app: frontend}}
+    ports:
+    - {protocol: TCP, port: 8080}
 YAML
     wait_for 20 lb_host_http_is endpoint-pod "$peer" "$port" 200
+    wait_for 20 lb_host_http_is endpoint-pod "$peer" "$health" 000
+    k -n "$NS" patch networkpolicy peer-node-ports --type=json \
+        -p "[{\"op\":\"add\",\"path\":\"/spec/egress/0/ports/-\",\"value\":{\"protocol\":\"TCP\",\"port\":$health}}]"
     wait_for 20 lb_host_http_is endpoint-pod "$peer" "$health" 503
-    wait_for 20 lb_host_http_is endpoint-pod "$ip" "$health" 000
     k -n "$NS" delete networkpolicy peer-node-ports
     if [[ -n "${SPEC12_RESTART_HOOK:-}" ]]; then
         "$SPEC12_RESTART_HOOK" server
