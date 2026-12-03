@@ -1986,7 +1986,7 @@ pub async fn node_agent_with_integrations(
     } else {
         None
     };
-    let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices: devices, enable_csi: options.enable_csi, service_dataplane: options.service_dataplane }, overlay, device_plugins);
+    let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices, enable_csi: options.enable_csi, service_dataplane: options.service_dataplane }, overlay, device_plugins);
     if let Some(proxy) = &agent.proxy {
         proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);
     }
