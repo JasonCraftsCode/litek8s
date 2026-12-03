@@ -58,7 +58,7 @@ the path. Group access grants the full Docker API. Root can also use the
 standard `/run` directory on Linux for an owner-only socket.
 
 For automation that only needs container status, add
-`--docker-read-only-socket PATH` to an explicit engine or
+`--docker-read-only-socket PATH` to an explicit engine. Use
 `--docker-read-only-group GROUP` to share that socket. It exposes ping,
 version and container summaries with names, image and state. Access to
 the administrative socket is independent.

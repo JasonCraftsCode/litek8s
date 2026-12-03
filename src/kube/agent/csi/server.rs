@@ -226,11 +226,13 @@ pub(in crate::kube::agent) fn volume_context(
     Some(result)
 }
 
-pub(in crate::kube::agent) fn inline_volume_context(
-    api: &ApiState,
-    node: &str,
-    namespace: &str,
-    query: &str,
+#[cfg(test)]
+pub(in crate::kube::agent) fn inline_volume_context(api: &ApiState, node: &str, namespace: &str, query: &str) -> Option<Value> {
+    inline_volume_context_fenced(api, node, namespace, query, &Default::default())
+}
+
+pub(in crate::kube::agent) fn inline_volume_context_fenced(
+    api: &ApiState, node: &str, namespace: &str, query: &str, fence: &crate::kube::store::CommitFence,
 ) -> Option<Value> {
     let query: Value = serde_json::from_str(query).ok()?;
     let pod = api.get_object("", "pods", namespace, s(&query, "/pod"))?;
@@ -269,7 +271,7 @@ pub(in crate::kube::agent) fn inline_volume_context(
     // There is no PV reconciler for this volume. Fence the Pod before the
     // agent can publish; the resourceVersion check makes a racing delete win
     // or observe the finalizer. The agent releases it after journal cleanup.
-    if csi::protect(api, "pods", pod.clone(), csi::POD_PROTECTION, true)
+    if csi::protect_fenced(api, "pods", pod.clone(), csi::POD_PROTECTION, true, fence.clone())
         .is_ok_and(|protected| csi::pod_protected(&protected) && protected["spec"] == pod["spec"])
     {
         Some(result)

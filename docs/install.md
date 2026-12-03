@@ -19,7 +19,23 @@ VM's guest kernel and root image to `~/.local/share/litek8s/vm`). Options:
 download an archive from the [releases page](https://github.com/jairoFernandez/litek8s/releases)
 and check it against `SHA256SUMS`.
 
-### Verify a release
+### macOS installer signing
+
+A release built with the publisher's Developer ID and Apple notary credentials
+includes a signed, notarized `.pkg` alongside the archive. Verify the
+installer signature and stapled ticket before installing a downloaded package.
+
+```sh
+package=litek8s-VERSION-darwin-arm64.pkg
+pkgutil --check-signature "$package"
+spctl --assess --type install --verbose "$package"
+xcrun stapler validate "$package"
+```
+
+The release hashes and artifact attestations cover the final published files.
+Checkout builds use an ad-hoc Virtualization entitlement signature.
+
+## Verify a release
 
 Every release archive carries a signed
 [artifact attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations):

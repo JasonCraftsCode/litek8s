@@ -288,7 +288,7 @@ impl AgentHub {
                 && credential_revision.is_none_or(|revision| api.store().resource_version_of(&credential_key) == Some(revision))
         };
         anyhow::ensure!(authorized(), "Node credential changed during agent registration");
-        renew_agent_lease(&api, &node_name, &node_uid);
+        renew_agent_lease(&api, &node_name, &node_uid, &credential_fence);
 
         let (tx, mut rx) = mpsc::channel::<Frame>(1024);
         let streams: Arc<Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>> = Arc::default();
@@ -359,10 +359,10 @@ impl AgentHub {
                     Err(_) => bail!("no heartbeat from node {node_name} for {}s", AGENT_SILENCE.as_secs()),
                 };
                 let Some(frame) = frame else { break };
-                if let Some(cluster) = api.ha()
-                    && matches!(&frame, Frame::Control(Message::Get { .. }))
+                if matches!(&frame, Frame::Control(Message::Get { .. } | Message::Heartbeat
+                    | Message::RuntimeHeartbeat { .. } | Message::Metrics { .. }))
                 {
-                    cluster.read_barrier().await.map_err(anyhow::Error::msg)?;
+                    api.confirm_worker_reads().await?;
                 }
                 if !hub.nodes.lock().unwrap().get(&node_name).is_some_and(|connection| connection.id == conn_id)
                     || !authorized()
@@ -377,24 +377,24 @@ impl AgentHub {
                                 device_plugin::valid_resource(name) && r.allocatable <= r.capacity
                                     && !node.pointer("/status/capacity").is_some_and(|cap| cap.get(name).is_some())
                             }).collect();
-                            write_device_resources(&api, &node_name, &node_uid, &devices, &resources)?;
+                            write_device_resources(&api, &node_name, &node_uid, &devices, &resources, &credential_fence)?;
                             set_device_resources(&mut status, &devices, &resources);
                             devices = resources;
                         }
                     }
                     Frame::Control(Message::Heartbeat) => {
-                        renew_agent_lease(&api, &node_name, &node_uid);
-                        if ensure_ready(&api, &node_name, &node_uid, &status) {
+                        renew_agent_lease(&api, &node_name, &node_uid, &credential_fence);
+                        if ensure_ready(&api, &node_name, &node_uid, &status, &credential_fence) {
                             let _ = tx.send(Frame::Control(Message::Resync)).await;
                         }
                         let _ = tx.send(Frame::Control(Message::HeartbeatAck)).await;
                     }
                     Frame::Control(Message::RuntimeHeartbeat { ready }) => {
-                        renew_agent_lease(&api, &node_name, &node_uid);
-                        if ready && ensure_ready(&api, &node_name, &node_uid, &status) {
+                        renew_agent_lease(&api, &node_name, &node_uid, &credential_fence);
+                        if ready && ensure_ready(&api, &node_name, &node_uid, &status, &credential_fence) {
                             let _ = tx.send(Frame::Control(Message::Resync)).await;
                         } else if !ready {
-                            mark_runtime_unready(&api, &node_name, &node_uid);
+                            mark_runtime_unready(&api, &node_name, &node_uid, &credential_fence);
                         }
                         let _ = tx.send(Frame::Control(Message::HeartbeatAck)).await;
                     }
@@ -405,12 +405,12 @@ impl AgentHub {
                     }
                     Frame::Control(Message::OverlayStatus { peers }) => {
                         if bundled_routes {
-                            overlay_report(&api, &node_name, &peers);
+                            overlay_report(&api, &node_name, &node_uid, &peers, &credential_fence);
                         }
                     }
                     Frame::Control(Message::HostSourcesApplied { sources }) => {
                         if let Some(session) = source_session {
-                            record_host_sources(&api, &node_name, session, &sources);
+                            record_host_sources(&api, &node_name, session, &sources, &credential_fence);
                         }
                     }
 
@@ -447,12 +447,13 @@ impl AgentHub {
                         let tx = tx.clone();
                         let node_name = node_name.clone();
                         let node_uid = node_uid.clone();
+                        let credential = credential_fence.guard.clone();
                         access_reviews.spawn(async move {
                             let code = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                                 let Ok(review) = serde_json::from_str::<Value>(&name) else { return 401 };
                                 api.check_kubelet_access(&node_name, util::s(&review, "/token"), util::s(&review, "/path")).await
                             }).await.unwrap_or(503);
-                            if current_node(&api, &node_name, &node_uid).is_some() {
+                            if credential_is_current(&api, credential.as_ref()) && current_node(&api, &node_name, &node_uid).is_some() {
                                 let _ = tx.send(kubelet_review_result(id, code)).await;
                             }
                         });
@@ -465,6 +466,7 @@ impl AgentHub {
                             api.kubelet_ca().and_then(|ca| ca.issue_kubelet(&node_name, &ips)).ok()
                                 .map(|(cert, key)| json!({"certificate": cert, "key": key}))
                         });
+                        let object = object.filter(|_| authorized());
                         let _ = tx.send(Frame::Control(Message::GetResult { id, object })).await;
                     }
                     Frame::Control(Message::CsiNode { drivers }) if api.integrations().enable_csi => {
@@ -522,7 +524,7 @@ impl AgentHub {
             }
         };
         if removed && let Some(session) = source_session {
-            record_host_sources(&api, &node_name, session, &BTreeMap::new());
+            record_host_sources(&api, &node_name, session, &BTreeMap::new(), &Default::default());
         }
         streams.lock().unwrap().clear();
         if removed && let Some(obs) = api.obs.get() {
@@ -547,7 +549,14 @@ fn kubelet_certificate_ips(node: &Value, local: bool, peer: Option<std::net::IpA
         .collect()
 }
 
+fn credential_is_current(api: &ApiState, credential: Option<&RevisionGuard>) -> bool {
+    credential.is_none_or(|guard| api.store().resource_version_of(&guard.key) == Some(guard.rv))
+}
+
 fn session_fence(api: &ApiState, node: &str, uid: Option<&str>, credential: &CommitFence) -> Option<CommitFence> {
+    if !credential_is_current(api, credential.guard.as_ref()) {
+        return None;
+    }
     let mut fence = credential.clone();
     if let Some(uid) = uid {
         let node_object = current_node(api, node, uid)?;
@@ -712,12 +721,12 @@ fn node_status(api: &ApiState, current: &Value, mut announced: Value) -> Value {
     announced
 }
 
-fn write_device_resources(api: &ApiState, node: &str, uid: &str, previous: &Resources, resources: &Resources) -> Result<()> {
+fn write_device_resources(api: &ApiState, node: &str, uid: &str, previous: &Resources, resources: &Resources, fence: &CommitFence) -> Result<()> {
     for attempt in 0..5 {
         let Some(current) = current_node(api, node, uid) else { return Ok(()) };
         let mut status = current["status"].clone();
         set_device_resources(&mut status, previous, resources);
-        match util::write_status(api, "", "nodes", &current, status) {
+        match write_node_status(api, current, status, fence) {
             Err(err) if err.is_conflict() && attempt < 4 => continue,
             result => return result.map_err(|err| anyhow::anyhow!("device plugin resources for {node}: {err}")),
         }
@@ -748,11 +757,9 @@ fn micro_time() -> String {
 
 /// Renew (or create) the node's Lease, as the kubelet does. The server's
 /// clock stamps it, so nodes with skewed clocks are judged fairly.
-fn renew_agent_lease(api: &ApiState, node: &str, uid: &str) {
+fn renew_agent_lease(api: &ApiState, node: &str, uid: &str, credential: &CommitFence) {
     for _ in 0..3 {
-        if current_node(api, node, uid).is_none() {
-            return;
-        }
+        let Some(fence) = session_fence(api, node, Some(uid), credential) else { return };
         let owners = json!([{"apiVersion": "v1", "kind": "Node", "name": node, "uid": uid}]);
         let now = micro_time();
         let result = match api.get_object("coordination.k8s.io", "leases", "kube-node-lease", node) {
@@ -763,7 +770,7 @@ fn renew_agent_lease(api: &ApiState, node: &str, uid: &str) {
                 if let Some(cluster) = api.ha() {
                     lease["metadata"]["annotations"][super::super::server::NODE_SERVER_ANNOTATION] = json!(cluster.name);
                 }
-                api.update_object("coordination.k8s.io", "leases", lease).map(|_| ())
+                api.update_object_fenced("coordination.k8s.io", "leases", lease, fence).map(|_| ())
             }
             None => {
                 let mut lease = json!({
@@ -775,7 +782,7 @@ fn renew_agent_lease(api: &ApiState, node: &str, uid: &str) {
                 if let Some(cluster) = api.ha() {
                     lease["metadata"]["annotations"][super::super::server::NODE_SERVER_ANNOTATION] = json!(cluster.name);
                 }
-                api.create_object("coordination.k8s.io", "leases", Some("kube-node-lease"), lease).map(|_| ())
+                api.create_object_fenced("coordination.k8s.io", "leases", Some("kube-node-lease"), lease, None, fence).map(|_| ())
             }
         };
         match result {
@@ -790,7 +797,7 @@ fn renew_agent_lease(api: &ApiState, node: &str, uid: &str) {
 /// marked it otherwise (its Lease expired while the connection stayed up,
 /// e.g. the node slept), post the status it announced again. Returns
 /// whether it did, so the agent re-reports its pods.
-fn ensure_ready(api: &ApiState, node: &str, uid: &str, announced: &Value) -> bool {
+fn ensure_ready(api: &ApiState, node: &str, uid: &str, announced: &Value, fence: &CommitFence) -> bool {
     let Some(current) = current_node(api, node, uid) else { return false };
     if util::condition_true(&current, "Ready") {
         return false;
@@ -801,15 +808,21 @@ fn ensure_ready(api: &ApiState, node: &str, uid: &str, announced: &Value) -> boo
         c["lastHeartbeatTime"] = json!(now);
         c["lastTransitionTime"] = json!(now);
     }
-    util::write_status(api, "", "nodes", &current, node_status(api, &current, status)).is_ok()
+    let status = node_status(api, &current, status);
+    write_node_status(api, current, status, fence).is_ok()
 }
 
-fn mark_runtime_unready(api: &ApiState, node: &str, uid: &str) {
+fn mark_runtime_unready(api: &ApiState, node: &str, uid: &str, fence: &CommitFence) {
     let Some(current) = current_node(api, node, uid) else { return };
     let mut status = current["status"].clone();
     if set_runtime_unready(&mut status) {
-        let _ = util::write_status(api, "", "nodes", &current, status);
+        let _ = write_node_status(api, current, status, fence);
     }
+}
+
+fn write_node_status(api: &ApiState, mut node: Value, status: Value, fence: &CommitFence) -> Result<(), ApiError> {
+    node["status"] = status;
+    api.update_status_guarded("", "nodes", node, fence.clone()).map(|_| ())
 }
 
 fn set_runtime_unready(status: &mut Value) -> bool {
@@ -939,7 +952,7 @@ struct AppliedHostSources<T = BTreeMap<String, HostSourceMapping>> {
 /// Publish via the Node so agents attached to different HA servers see the
 /// same confirmations. A replaced or disconnected session cannot overwrite
 /// the new connection's report.
-fn record_host_sources(api: &ApiState, node: &str, session: u64, sources: &BTreeMap<String, HostSourceMapping>) {
+fn record_host_sources(api: &ApiState, node: &str, session: u64, sources: &BTreeMap<String, HostSourceMapping>, fence: &CommitFence) {
     let value = (!sources.is_empty()).then(|| serde_json::to_string(&AppliedHostSources { session, sources }).unwrap());
     for _ in 0..5 {
         let Some(mut obj) = api.get_object("", "nodes", "", node) else { return };
@@ -954,7 +967,7 @@ fn record_host_sources(api: &ApiState, node: &str, session: u64, sources: &BTree
             Some(value) => annotations.insert(ANNOTATION_HOST_SOURCES_APPLIED.into(), json!(value)),
             None => annotations.remove(ANNOTATION_HOST_SOURCES_APPLIED),
         };
-        match api.update_object("", "nodes", obj) {
+        match api.update_object_fenced("", "nodes", obj, fence.clone()) {
             Ok(_) => return,
             Err(e) if e.is_conflict() => continue,
             Err(e) => return eprintln!("apiserver: could not record host sources on {node}: {e}"),
@@ -963,7 +976,7 @@ fn record_host_sources(api: &ApiState, node: &str, session: u64, sources: &BTree
 }
 
 /// Set an annotation of a Node unless it already has that value.
-fn annotate_node(api: &ApiState, node: &str, key: &str, value: &str) {
+fn annotate_node(api: &ApiState, node: &str, key: &str, value: &str, fence: &CommitFence) {
     for attempt in 0..5 {
         let Some(mut obj) = api.get_object("", "nodes", "", node) else { return };
         if obj.pointer("/metadata/annotations").and_then(|a| a.get(key)).and_then(Value::as_str) == Some(value) {
@@ -973,7 +986,7 @@ fn annotate_node(api: &ApiState, node: &str, key: &str, value: &str) {
             obj["metadata"]["annotations"] = json!({});
         }
         obj["metadata"]["annotations"][key] = json!(value);
-        match api.update_object("", "nodes", obj) {
+        match api.update_object_fenced("", "nodes", obj, fence.clone()) {
             Ok(_) => return,
             Err(e) if e.is_conflict() && attempt < 4 => continue,
             Err(e) => return eprintln!("apiserver: could not annotate node {node}: {e}"),
@@ -984,16 +997,18 @@ fn annotate_node(api: &ApiState, node: &str, key: &str, value: &str) {
 /// An agent's report of its overlay peers: kept on its Node, and the
 /// routes of every node written where they changed (agents get theirs from
 /// the Node change).
-fn overlay_report(api: &ApiState, node: &str, report: &relay::Reports) {
-    let Some(current) = api.get_object("", "nodes", "", node) else { return };
+fn overlay_report(api: &ApiState, node: &str, uid: &str, report: &relay::Reports, credential: &CommitFence) {
+    let Some(current) = current_node(api, node, uid) else { return };
+    let Some(fence) = session_fence(api, node, Some(uid), credential) else { return };
     let merged = relay::merge_reports(&relay::reports_of(&current), report);
-    annotate_node(api, node, relay::ANNOTATION_PEERS, &serde_json::to_string(&merged).unwrap_or_default());
+    annotate_node(api, node, relay::ANNOTATION_PEERS, &serde_json::to_string(&merged).unwrap_or_default(), &fence);
     let (nodes, _) = api.store().list("", "nodes", None);
     let mesh: Vec<MeshNode> = nodes.iter().filter(|n| !util::s(n, "/spec/podCIDR").is_empty()).filter_map(MeshNode::from_node).collect();
     for (m, n) in mesh.iter().filter_map(|m| Some((m, nodes.iter().find(|n| util::name(n) == m.name)?))) {
         let routes = relay::routes_for(&mesh, &m.name);
         if relay::routes_of(n) != routes {
-            annotate_node(api, &m.name, relay::ANNOTATION_ROUTES, &relay::routes_text(&routes));
+            let Some(fence) = session_fence(api, node, Some(uid), credential) else { return };
+            annotate_node(api, &m.name, relay::ANNOTATION_ROUTES, &relay::routes_text(&routes), &fence);
         }
     }
 }
@@ -1628,7 +1643,7 @@ fn lookup_for_session(
     }
     for _ in 0..3 {
         let revision = api.store().current_rv();
-        let mutates = resource == "podcertificaterequests/create"
+        let mutates = matches!(resource, "podcertificaterequests/create" | "csi-inline-volume-context")
             || resource == super::csi::expansion::RESOURCE && super::csi::expansion::is_report(name);
         let Some(fence) = session_fence(api, node, uid, credential_fence) else { return (None, true) };
         let result = lookup_fenced(api, node, resource, namespace, name, pod, &fence);
@@ -1727,7 +1742,7 @@ fn lookup_fenced(
         }
         "csi-volume-context" if api.integrations().enable_csi => super::csi::server::volume_context(api, node, namespace, name),
         super::csi::expansion::RESOURCE if api.integrations().enable_csi => super::csi::expansion::handle(api, node, namespace, name, fence),
-        "csi-inline-volume-context" if api.integrations().enable_csi => super::csi::server::inline_volume_context(api, node, namespace, name),
+        "csi-inline-volume-context" if api.integrations().enable_csi => super::csi::server::inline_volume_context_fenced(api, node, namespace, name, fence),
         // `name`: a `clusterTrustBundle` projection (JSON).
         "clustertrustbundles" if namespace.is_empty() => {
             let projection = serde_json::from_str(name).ok()?;

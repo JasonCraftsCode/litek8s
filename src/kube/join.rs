@@ -206,7 +206,7 @@ fn consume_worker_enrollment(api: &ApiState, enrollment: &WorkerEnrollment) -> R
     }
     // The replay marker is independent of the Node and its password record.
     // Deleting or replacing either must not make an enrollment usable again.
-    match api.store().create(key, json!({"expires": enrollment.expires})) {
+    match api.store().create(key, json!({"metadata": {}, "expires": enrollment.expires})) {
         Ok(_) => Ok(()),
         Err(StoreError::AlreadyExists) => Err(ApiError::new(StatusCode::CONFLICT, "Conflict", "worker enrollment token has already been used")),
         Err(_) => Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "could not record worker enrollment")),
@@ -331,12 +331,14 @@ pub(crate) fn authorize_connection(api: &ApiState, authorization: &str, node: &s
     }
     let unauthorized = || ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "node must enroll before connecting");
     let uid = bind_node_password(api, node, password, false).ok_or_else(unauthorized)?;
-    let revision = api.store().current_rv();
-    let credential = api.store().get(&worker_credential_key(node)).filter(|secret| {
-        password_matches(secret, password, &uid)
+    let node_key = super::store::ObjectKey::new("", "nodes", "", node);
+    let (current, credential) = api.store().event_pair(&node_key, &worker_credential_key(node));
+    let (_, current) = current.filter(|(_, object)| util::uid(object) == uid && !util::is_deleting(object))
+        .ok_or_else(unauthorized)?;
+    let (credential_revision, _) = credential.filter(|(_, secret)| {
+        password_matches(secret, password, &util::uid(&current))
+            && (kind != Some(TokenKind::WorkerPassword) || secret["metadata"]["annotations"][PASSWORD_AUTH] == "true")
     }).ok_or_else(unauthorized)?;
-    let credential_revision = super::store::resource_version(&credential)
-        .filter(|_| api.store().current_rv() == revision).ok_or_else(unauthorized)?;
     Ok((uid, credential_revision))
 }
 

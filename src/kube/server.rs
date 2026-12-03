@@ -2083,7 +2083,9 @@ async fn handle_http(
         let uses_rbac = path == super::security::PATH || (state.authz.mode != super::rbac::Mode::AlwaysAllow
             && !super::authn::is_agent_rpc(method, path)
             && (!super::authn::is_public(method, path) || headers.contains_key("impersonate-user")));
-        if let Some(cluster) = state.ha() && (uses_rbac || super::authn::is_agent_rpc(method, path)) {
+        let has_bearer = headers.get(hyper::header::AUTHORIZATION).and_then(|value| value.to_str().ok())
+            .and_then(super::authn::bearer_token).is_some();
+        if let Some(cluster) = state.ha() && (uses_rbac || has_bearer || super::authn::is_agent_rpc(method, path)) {
             cluster.read_barrier().await.map_err(|error| ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", format!("cannot confirm authorization state: {error}"),
             ))?;
@@ -6235,6 +6237,16 @@ impl ApiState {
         tls::ClientCa::derive_named(self.signer.seed("kubelet-serving-ca"), "litek8s-kubelet-serving-ca")
     }
 
+    pub(super) async fn confirm_worker_reads(&self) -> Result<()> {
+        if let Some(cluster) = self.ha() {
+            cluster.read_barrier().await.map_err(anyhow::Error::msg)?;
+        }
+        if let Some(backend) = &self.etcd {
+            backend.barrier(None).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn check_kubelet_access(&self, node: &str, token: &str, endpoint: &str) -> u16 {
         let subresource = match endpoint {
             "/metrics/resource" => "metrics",
@@ -6244,7 +6256,7 @@ impl ApiState {
         if token.len() > 32 * 1024 || join::token_kind(self, token).is_some() {
             return 401;
         }
-        if let Some(cluster) = self.ha() && cluster.read_barrier().await.is_err() {
+        if self.confirm_worker_reads().await.is_err() {
             return 503;
         }
         let identity = super::authn::authenticate_bearer(self, token, None, None).await;
@@ -12886,6 +12898,11 @@ mod tests {
                 } else {
                     assert!(!insecure.starts_with("HTTP/"), "{insecure}");
                 }
+            }
+            if allow_http {
+                let insecure = request(plain, "/apis/agent.litek8s.dev/v1/connect?node=worker").await;
+                assert!(insecure.starts_with("HTTP/1.1 400 "), "{insecure}");
+                assert!(insecure.contains("verified TLS is required"), "{insecure}");
             }
             server.abort();
         }
