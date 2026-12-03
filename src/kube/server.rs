@@ -60,6 +60,8 @@ pub(crate) type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 
 pub(super) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const LIST_WORK_CHUNK: usize = 256 * 1024;
+const LIST_WORK_SLICE: Duration = Duration::from_millis(1);
 /// How long a list continue token stays valid (etcd's default compaction
 /// interval in the API server).
 const CONTINUE_TTL_SECS: i64 = 300;
@@ -3946,6 +3948,7 @@ impl ApiState {
     /// without being parsed and serialized again. Only selectors parse, and
     /// a label selector alone only `metadata.labels`.
     async fn list_stored(&self, rt: &ResourceType, ns: Option<&str>, req: &Req, labels: &LabelSelector, fields: &FieldSelector, continuation: Option<ListContinuation>) -> Result<Response<Body>, ApiError> {
+        let mut slice_started = tokio::time::Instant::now();
         let (mut items, rv) = match fields.exact_name() {
             Some(name) if ns.is_some() || !rt.namespaced => {
                 let key = key_for(rt, ns, name);
@@ -3962,8 +3965,8 @@ impl ApiState {
                 if stored_selected(&item.1, labels, fields) {
                     selected.push(item);
                 }
-                if work >= 256 * 1024 {
-                    tokio::task::yield_now().await;
+                if work >= LIST_WORK_CHUNK {
+                    list_work_checkpoint(req.deadline, &mut slice_started).await?;
                     work = 0;
                 }
             }
@@ -3989,8 +3992,8 @@ impl ApiState {
             }
             out.extend_from_slice(json);
             work += json.len();
-            if work >= 256 * 1024 {
-                tokio::task::yield_now().await;
+            if work >= LIST_WORK_CHUNK {
+                list_work_checkpoint(req.deadline, &mut slice_started).await?;
                 work = 0;
             }
         }
@@ -3999,6 +4002,9 @@ impl ApiState {
         out.extend_from_slice(br#","metadata":"#);
         serde_json::to_writer(&mut out, &list_meta).unwrap_or_default();
         out.push(b'}');
+        if req.deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+            return Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "request deadline expired"));
+        }
         Ok(bytes_response(out, "application/json"))
     }
 
@@ -8957,6 +8963,19 @@ fn list_value(kind: String, api_version: String, metadata: Value, items: Vec<Val
     Value::Object(list)
 }
 
+/// Check the deadline at byte boundaries and yield after a CPU work slice.
+async fn list_work_checkpoint(deadline: Option<tokio::time::Instant>, slice_started: &mut tokio::time::Instant) -> Result<(), ApiError> {
+    let now = tokio::time::Instant::now();
+    if deadline.is_some_and(|deadline| deadline <= now) {
+        return Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", "request deadline expired"));
+    }
+    if now - *slice_started >= LIST_WORK_SLICE {
+        tokio::task::yield_now().await;
+        *slice_started = tokio::time::Instant::now();
+    }
+    Ok(())
+}
+
 /// Whether a stored object passes the list's selectors.
 fn stored_selected(json: &[u8], labels: &LabelSelector, fields: &FieldSelector) -> bool {
     if fields.is_empty() {
@@ -9618,6 +9637,18 @@ mod tests {
         let deadline = ordinary_request_deadline(Instant::now(), Some("1s")).unwrap();
         assert_eq!(read_request_body(regular, deadline).await.unwrap(), "{}");
         assert!(ordinary_request_deadline(received, Some("invalid")).is_err());
+    }
+
+    #[tokio::test]
+    async fn apf_list_checkpoint_checks_deadline_and_yields_after_a_work_slice() {
+        let now = tokio::time::Instant::now();
+        let mut started = now - LIST_WORK_SLICE;
+        let expired = list_work_checkpoint(Some(now), &mut started).await.unwrap_err();
+        assert_eq!(expired.code, StatusCode::GATEWAY_TIMEOUT);
+
+        let mut checkpoint = std::pin::pin!(list_work_checkpoint(None, &mut started));
+        assert!(futures_util::poll!(&mut checkpoint).is_pending());
+        checkpoint.await.unwrap();
     }
 
     #[test]
