@@ -464,8 +464,12 @@ impl RequestAudit {
             return true;
         };
         let failed_authentication = auth_failure.is_some();
+        // The same first-nonempty rule as the log handler. The collapsed
+        // query map keeps the last value, so `follow=true&follow=false`
+        // would otherwise record ResponseComplete while the stream stays open.
+        let raw_query = self.uri.split_once('?').map(|(_, query)| query).unwrap_or("");
         let builtin_log_follow = path.trim_end_matches('/') == "/litek8s/v1/logs"
-            && matches!(query.get("follow").map(String::as_str), Some("true" | "1"));
+            && crate::obs::api::Params::parse(raw_query, b"", "").is_follow();
         let long_running = !failed_authentication
             && (builtin_log_follow
                 || matches!(attrs.verb.as_str(), "watch" | "proxy")
@@ -1206,6 +1210,84 @@ mod tests {
         assert!(once.begin("GET", path, &HashMap::new(), None, None).await);
         let _response = once.finish(Response::new(super::full(Bytes::from_static(b"{}\n")))).await;
         assert_eq!(stages("logs-once"), ["RequestReceived", "ResponseComplete"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_follow_parameters_use_the_log_handlers_first_value() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let policy_path = dir.path().join("policy.yaml");
+        let log_path = dir.path().join("audit.jsonl");
+        std::fs::write(
+            &policy_path,
+            "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n- level: Metadata\n  nonResourceURLs: [\"/litek8s/v1/logs*\"]\n",
+        )?;
+        let audit = Audit::open(&Options {
+            audit_policy_file: Some(policy_path),
+            audit_log_path: Some(log_path.clone()),
+            ..Default::default()
+        })?
+        .unwrap();
+        let stages = |id: &str| -> Vec<String> {
+            std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|event| event["auditID"] == id)
+                .map(|event| event["stage"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let path = "/litek8s/v1/logs";
+        // Last value is what a HashMap query keeps. The handler follows the first.
+        let mut collapsed = HashMap::new();
+        collapsed.insert("follow".into(), "false".into());
+        let mut following = RequestAudit {
+            audit: audit.clone(),
+            id: HeaderValue::from_str("logs-repeated-follow").unwrap(),
+            received: Utc::now(),
+            uri: format!("{path}?follow=true&follow=false"),
+            source_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            user_agent: "unit-test".into(),
+            record: None,
+        };
+        assert!(following.begin("GET", path, &collapsed, None, None).await);
+        let response = following
+            .finish(Response::new(
+                OpenFollow { chunk: Some(Bytes::from_static(b"{}\n")) }.boxed_unsync(),
+            ))
+            .await;
+        assert_eq!(
+            stages("logs-repeated-follow"),
+            ["RequestReceived", "ResponseStarted"]
+        );
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stages("logs-repeated-follow").len() != 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            stages("logs-repeated-follow"),
+            ["RequestReceived", "ResponseStarted", "ResponseComplete"]
+        );
+
+        collapsed.insert("follow".into(), "true".into());
+        let mut once = RequestAudit {
+            audit,
+            id: HeaderValue::from_str("logs-repeated-once").unwrap(),
+            received: Utc::now(),
+            uri: format!("{path}?follow=false&follow=true"),
+            source_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            user_agent: "unit-test".into(),
+            record: None,
+        };
+        assert!(once.begin("GET", path, &collapsed, None, None).await);
+        let _response = once.finish(Response::new(super::full(Bytes::from_static(b"{}\n")))).await;
+        assert_eq!(
+            stages("logs-repeated-once"),
+            ["RequestReceived", "ResponseComplete"]
+        );
         Ok(())
     }
 }

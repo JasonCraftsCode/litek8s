@@ -256,7 +256,10 @@ fn split_selector_terms(selector: &str) -> Vec<&str> {
 }
 
 fn split_selector_term(term: &str) -> Option<(&str, &str, &str)> {
-    for i in 0..term.len() {
+    // Character boundaries, as Kubernetes v1.33.13's `for i := range term`.
+    // A byte offset inside a multibyte key would panic before the audit
+    // event for that list or watch could be recorded.
+    for (i, _) in term.char_indices() {
         let remaining = &term[i..];
         for op in ["!=", "==", "="] {
             if remaining.starts_with(op) {
@@ -350,5 +353,15 @@ mod tests {
         assert_eq!(FieldSelector::stock_exact_name(r"metadata.name=target,status.phase=a\x"), None);
         assert_eq!(FieldSelector::stock_exact_name("metadata.name!=target,status.phase=Running"), None);
         assert_eq!(FieldSelector::stock_exact_name("metadata.name=b,metadata.name=a").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn stock_exact_name_survives_a_multibyte_character_before_the_operator() {
+        assert_eq!(
+            FieldSelector::stock_exact_name("café=x,metadata.name=target").as_deref(),
+            Some("target")
+        );
+        assert_eq!(FieldSelector::stock_exact_name("名字!=值,metadata.name!=other"), None);
+        assert_eq!(FieldSelector::stock_exact_name("metadata.name=名前"), Some("名前".into()));
     }
 }

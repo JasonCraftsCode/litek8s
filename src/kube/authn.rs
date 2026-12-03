@@ -18,7 +18,10 @@
 //! - else anonymous, which only reaches the public paths ([`is_public`]).
 //!
 //! Kubernetes authentication gives client certificates precedence and
-//! shares the bearer chain with TokenReview.
+//! shares the bearer chain with TokenReview. A certificate whose UID
+//! cannot be read does not skip a later bearer authenticator. If that
+//! bearer is absent or rejected, the certificate error remains an
+//! authentication failure instead of an anonymous request.
 //!
 //! Then `Impersonate-*` headers, checked with the `impersonate` verb, and
 //! RBAC (`rbac`) per `--authorization-mode`.
@@ -60,14 +63,22 @@ impl Conn {
         let leaf = certs.and_then(|c| c.first());
         let (cert_user, cert_error) = match leaf {
             Some(c) => match super::tls::certificate_identity(c.as_ref()) {
-                Ok(Some((user, groups, uid))) => {
+                Ok(Some(identity)) => {
                     let mut extra = BTreeMap::new();
                     extra.insert(
                         "authentication.kubernetes.io/credential-id".into(),
                         vec![format!("X509SHA256={}", hex::encode(Sha256::digest(c.as_ref())))],
                     );
                     (
-                        Some(UserInfo { username: user, uid, groups, extra, ..Default::default() }.authenticated()),
+                        Some(
+                            UserInfo {
+                                username: identity.user,
+                                uid: identity.uid,
+                                groups: identity.groups,
+                                extra,
+                            }
+                            .authenticated(),
+                        ),
                         None,
                     )
                 }
@@ -143,23 +154,36 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
             }
         }
     }
-    if let Some(error) = &conn.cert_error {
-        return Err(error.clone());
-    }
     let authorization = header("authorization");
     let node_credentials = Some((header(join::NODE_HEADER), header(join::PASSWORD_HEADER)));
     if state.authz.tokens.kubernetes_authentication {
+        // A parsed certificate wins. A UID parse error continues to bearer,
+        // matching the Kubernetes authenticator chain, and stays an error
+        // when bearer does not succeed.
         if let Some(user) = &conn.cert_user {
             return Ok(Some(user.clone()));
         }
-        return match bearer_token(authorization) {
-            Some(token) => authenticate_bearer(state, token, &super::sa_token::DEFAULT_AUDIENCES, node_credentials)
-                .await.map(|identity| Some(identity.user)),
-            None => Ok(None),
-        };
+        if let Some(token) = bearer_token(authorization) {
+            match authenticate_bearer(state, token, &super::sa_token::DEFAULT_AUDIENCES, node_credentials).await {
+                Ok(identity) => return Ok(Some(identity.user)),
+                Err(error) => {
+                    if let Some(cert_error) = &conn.cert_error {
+                        return Err(cert_error.clone());
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(error) = &conn.cert_error {
+            return Err(error.clone());
+        }
+        return Ok(None);
     }
     if let Some(token) = authorization.strip_prefix("Bearer ").or_else(|| authorization.strip_prefix("bearer ")) {
         return authenticate_legacy_bearer(state, token.trim(), node_credentials).await.map(Some);
+    }
+    if let Some(error) = &conn.cert_error {
+        return Err(error.clone());
     }
     if !authorization.is_empty() {
         return Err("unsupported authorization scheme (bearer tokens and client certificates only)".into());
@@ -583,5 +607,49 @@ mod tests {
         assert!(!message.contains("synthetic-password"));
         assert!(!message.contains("synthetic-access-token"));
         assert!(!message.contains(&basic));
+    }
+
+    #[tokio::test]
+    async fn certificate_uid_error_still_tries_a_valid_bearer() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens.csv");
+        std::fs::write(&tokens, "static-1,ops,9,ops\n").unwrap();
+        let mut state = super::super::server::ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let config = |kubernetes_authentication| super::super::token_auth::TokenAuthConfig {
+            kubernetes_authentication,
+            token_file: Some(tokens.clone()),
+            ..Default::default()
+        };
+        state.configure_token_auth(&config(true)).unwrap();
+        let broken = Conn {
+            cert_user: None,
+            has_client_cert: true,
+            cert_error: Some("UID cannot be an empty string".into()),
+        };
+        let bearer = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(hyper::header::AUTHORIZATION, value.parse().unwrap());
+            headers
+        };
+        let user = authenticate(&state, &bearer("Bearer static-1"), &broken).await.unwrap().unwrap();
+        assert_eq!(user.username, "ops");
+        assert_eq!(
+            authenticate(&state, &HeaderMap::new(), &broken).await.unwrap_err(),
+            "UID cannot be an empty string"
+        );
+        assert!(authenticate(&state, &bearer("Bearer not-a-token"), &broken).await.is_err());
+
+        let certificate = Conn {
+            cert_user: Some(UserInfo { username: "jane".into(), ..Default::default() }.authenticated()),
+            has_client_cert: true,
+            cert_error: None,
+        };
+        let user = authenticate(&state, &bearer("Bearer static-1"), &certificate).await.unwrap().unwrap();
+        assert_eq!(user.username, "jane");
+
+        state.configure_token_auth(&config(false)).unwrap();
+        let user = authenticate(&state, &bearer("Bearer static-1"), &broken).await.unwrap().unwrap();
+        assert_eq!(user.username, "ops");
+        assert!(authenticate(&state, &HeaderMap::new(), &broken).await.is_err());
     }
 }

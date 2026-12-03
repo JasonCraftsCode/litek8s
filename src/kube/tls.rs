@@ -282,13 +282,21 @@ fn hex_bytes(s: &str) -> Vec<u8> {
 const KUBE_UID_OID: &str = "1.3.6.1.4.1.57683.2";
 
 /// The user (CN), groups (O), and certificate UID a client certificate names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateIdentity {
+    pub user: String,
+    pub groups: Vec<String>,
+    pub uid: String,
+}
+
+/// The user (CN), groups (O), and certificate UID a client certificate names.
 ///
 /// `Ok(None)` when the certificate has no common name: stock
 /// `CommonNameUserConversion` returns before it looks at the UID. `Err` when
 /// a common name is present and the UID attribute is empty, not a string, or
 /// repeated. DER is walked by hand (TBSCertificate → subject Name); rustls
 /// already verified the chain.
-pub fn certificate_identity(der: &[u8]) -> Result<Option<(String, Vec<String>, String)>, &'static str> {
+pub fn certificate_identity(der: &[u8]) -> Result<Option<CertificateIdentity>, &'static str> {
     let Some(subject) = read_subject(der) else {
         return Ok(None);
     };
@@ -302,13 +310,13 @@ pub fn certificate_identity(der: &[u8]) -> Result<Option<(String, Vec<String>, S
         [Err(())] => return Err("unable to parse UID into a string"),
         _ => return Err("expected 1 UID, but found multiple"),
     };
-    Ok(Some((user, subject.groups, uid)))
+    Ok(Some(CertificateIdentity { user, groups: subject.groups, uid }))
 }
 
 /// The user (CN) and groups (O) a client certificate names.
 pub fn certificate_subject(der: &[u8]) -> Option<(String, Vec<String>)> {
     match certificate_identity(der) {
-        Ok(Some((user, groups, _uid))) => Some((user, groups)),
+        Ok(Some(identity)) => Some((identity.user, identity.groups)),
         _ => None,
     }
 }
@@ -377,9 +385,17 @@ fn read_subject(der: &[u8]) -> Option<SubjectAttributes> {
 
 fn directory_string(tag: u8, value: &[u8]) -> Option<String> {
     match tag {
-        0x0c | 0x12 | 0x13 | 0x14 | 0x16 => String::from_utf8(value.to_vec()).ok(),
-        0x1e if value.len() % 2 == 0 => {
-            let units: Vec<u16> = value.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        // UTF8String, NumericString, PrintableString, IA5String.
+        0x0c | 0x12 | 0x13 | 0x16 => String::from_utf8(value.to_vec()).ok(),
+        // T61String / TeletexString. Go 1.25.11 decodes these bytes as Latin-1.
+        0x14 => Some(value.iter().copied().map(char::from).collect()),
+        // BMPString.
+        0x1e => {
+            let (units, rest) = value.as_chunks::<2>();
+            if !rest.is_empty() {
+                return None;
+            }
+            let units: Vec<u16> = units.iter().copied().map(u16::from_be_bytes).collect();
             String::from_utf16(&units).ok()
         }
         _ => None,
@@ -644,14 +660,14 @@ mod tests {
         let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
         assert_eq!(
             certificate_identity(&der).unwrap(),
-            Some(("jane".into(), vec!["devs".into()], "uid-1".into()))
+            Some(CertificateIdentity { user: "jane".into(), groups: vec!["devs".into()], uid: "uid-1".into() })
         );
         let (plain, _) = ca.issue("jane", Some("devs")).unwrap();
         let b64: String = plain.lines().filter(|l| !l.starts_with("-----")).collect();
         let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
         assert_eq!(
             certificate_identity(&der).unwrap(),
-            Some(("jane".into(), vec!["devs".into()], String::new()))
+            Some(CertificateIdentity { user: "jane".into(), groups: vec!["devs".into()], uid: String::new() })
         );
 
         fn tlv(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
@@ -691,6 +707,16 @@ mod tests {
         let b64: String = empty_pem.lines().filter(|l| !l.starts_with("-----")).collect();
         let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
         assert_eq!(certificate_identity(&der), Err("UID cannot be an empty string"));
+        // Latin-1 é (0xE9) is not UTF-8. Go accepts it as a T61String UID.
+        let t61 = tlv(0x14, &[&[b'c', b'a', b'f', 0xe9]]);
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &t61)]))).unwrap(),
+            Some(CertificateIdentity { user: "jane".into(), groups: Vec::new(), uid: "café".into() })
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x0c, &[&[0xe9]]))]))),
+            Err("unable to parse UID into a string")
+        );
     }
 
     #[test]

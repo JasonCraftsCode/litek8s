@@ -19,8 +19,9 @@ pub(super) struct LogFile {
     max_bytes: u64,
     max_backups: usize,
     max_age: Option<Duration>,
-    /// Set when a rotation has not yet had a successful retention pass,
-    /// including when the first append to the new file fails.
+    /// Set when retention still has to succeed. A rotation sets it as soon
+    /// as the previous file is renamed, including when the replacement file
+    /// cannot be opened. Startup cleanup sets it when that first pass fails.
     pending_prune: bool,
 }
 
@@ -31,12 +32,22 @@ impl LogFile {
         max_backups: usize,
         max_age: Option<Duration>,
     ) -> io::Result<(Self, Option<io::Error>)> {
+        Self::open_pruning(path, max_bytes, max_backups, max_age, Self::prune)
+    }
+
+    fn open_pruning(
+        path: &Path,
+        max_bytes: u64,
+        max_backups: usize,
+        max_age: Option<Duration>,
+        prune: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<(Self, Option<io::Error>)> {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(parent(path))?;
         let (file, bytes) = open_append(path)?;
-        let log = Self {
+        let mut log = Self {
             path: path.to_owned(),
             file: Some(file),
             bytes,
@@ -45,7 +56,15 @@ impl LogFile {
             max_age,
             pending_prune: false,
         };
-        let prune_error = log.prune().err();
+        let prune_error = match prune(&log) {
+            Ok(()) => None,
+            Err(error) => {
+                // The active file did not rotate, so a later append will not
+                // discover this failure unless the pass stays pending.
+                log.pending_prune = true;
+                Some(error)
+            }
+        };
         Ok((log, prune_error))
     }
 
@@ -59,6 +78,16 @@ impl LogFile {
         write_line: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
         prune: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Option<io::Error>> {
+        self.write_reopening(line, write_line, prune, open_append)
+    }
+
+    fn write_reopening(
+        &mut self,
+        line: &[u8],
+        write_line: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+        prune: impl FnOnce(&Self) -> io::Result<()>,
+        reopen: impl FnOnce(&Path) -> io::Result<(File, u64)>,
+    ) -> io::Result<Option<io::Error>> {
         let len = line.len() as u64;
         if len > self.max_bytes {
             return Err(io::Error::other("audit event exceeds the log size limit"));
@@ -69,8 +98,7 @@ impl LogFile {
             self.bytes = bytes;
         }
         if self.bytes > self.max_bytes - len {
-            self.rotate()?;
-            self.pending_prune = true;
+            self.rotate_reopening(reopen)?;
         }
         let write_result = {
             let file = self.file.as_mut().expect("audit log is open");
@@ -106,7 +134,7 @@ impl LogFile {
         }
     }
 
-    fn rotate(&mut self) -> io::Result<()> {
+    fn rotate_reopening(&mut self, reopen: impl FnOnce(&Path) -> io::Result<(File, u64)>) -> io::Result<()> {
         let (prefix, suffix) = backup_parts(&self.path);
         let mut stamp = Utc::now();
         loop {
@@ -120,8 +148,12 @@ impl LogFile {
             }
             stamp += Duration::milliseconds(1);
         }
+        // The previous file is already a backup. Retention has to run even
+        // when the empty replacement cannot be opened: the next append finds
+        // a small file and would not rotate again.
         self.file = None;
-        let (file, bytes) = open_append(&self.path)?;
+        self.pending_prune = true;
+        let (file, bytes) = reopen(&self.path)?;
         self.file = Some(file);
         self.bytes = bytes;
         Ok(())
@@ -315,5 +347,48 @@ mod tests {
         let (prefix, suffix) = backup_parts(Path::new(&path));
         assert!(backup_timestamp(&own, &prefix, &suffix).is_some());
         assert!(backup_timestamp(&other, &prefix, &suffix).is_none());
+    }
+
+    #[test]
+    fn failed_reopen_after_rotation_still_prunes_on_the_next_append() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("audit.jsonl");
+        let old = dir.path().join("audit-2000-01-01T00-00-00.000.jsonl");
+        fs::write(&old, "expired\n")?;
+        let (mut log, prune_error) = LogFile::open(&path, 6, 1, None)?;
+        assert!(prune_error.is_none());
+        assert!(log.write(b"one\n")?.is_none());
+        let error = log.write_reopening(
+            b"two\n",
+            |file, line| file.write_all(line),
+            LogFile::prune,
+            |_path| Err(io::Error::new(io::ErrorKind::PermissionDenied, "reopen failed")),
+        );
+        assert!(error.is_err());
+        assert!(old.exists(), "retention was skipped when the replacement file did not open");
+        assert!(!path.exists());
+        let prune_error = log.write(b"two\n")?;
+        assert!(prune_error.is_none());
+        assert!(!old.exists());
+        assert_eq!(fs::read_to_string(&path)?, "two\n");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_startup_prune_runs_on_the_next_append() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("audit.jsonl");
+        let old = dir.path().join("audit-2000-01-01T00-00-00.000.jsonl");
+        fs::write(&old, "expired\n")?;
+        let (mut log, prune_error) = LogFile::open_pruning(&path, 64, 1, Duration::try_days(1), |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "startup prune failed"))
+        })?;
+        assert!(prune_error.is_some());
+        assert!(old.exists());
+        let prune_error = log.write(b"one\n")?;
+        assert!(prune_error.is_none());
+        assert!(!old.exists());
+        assert_eq!(fs::read_to_string(&path)?, "one\n");
+        Ok(())
     }
 }

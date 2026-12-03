@@ -73,6 +73,24 @@ struct FrameHead {
     mask: Option<[u8; 4]>,
 }
 
+/// Ordinary RFC 6455 checks for a client frame: it is masked, and a control
+/// frame is not fragmented and stays within 125 bytes. Payload bytes are
+/// still read in bounded chunks by [`Reader::discard_payload`].
+fn client_frame(head: &FrameHead) -> Result<()> {
+    if head.mask.is_none() {
+        bail!("websocket client frame is not masked");
+    }
+    if head.opcode & 0x8 != 0 {
+        if !head.fin {
+            bail!("websocket control frame is fragmented");
+        }
+        if head.len > 125 {
+            bail!("websocket control frame too large");
+        }
+    }
+    Ok(())
+}
+
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Reader<R, W> {
     async fn read_head(&mut self) -> Result<FrameHead> {
         let mut head = [0u8; 2];
@@ -131,6 +149,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Reader<R, W> {
         let mut kind = 0u8;
         loop {
             let head = self.read_head().await?;
+            client_frame(&head)?;
             let payload = self.read_payload(&head).await?;
             match head.opcode {
                 0x8 => return Ok(Incoming::Close),
@@ -159,10 +178,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Reader<R, W> {
     pub async fn read_until_close(&mut self) -> Result<()> {
         loop {
             let head = self.read_head().await?;
+            client_frame(&head)?;
             if head.opcode & 0x8 != 0 {
-                if head.len > 125 {
-                    bail!("websocket control frame too large");
-                }
                 let payload = self.read_payload(&head).await?;
                 if head.opcode == 0x8 {
                     return Ok(());
@@ -274,5 +291,31 @@ mod tests {
         let mut pong = [0u8; 4];
         cr.read_exact(&mut pong).await.unwrap();
         assert_eq!(pong, [0x8A, 2, b'h', b'b']);
+    }
+
+    #[tokio::test]
+    async fn control_reader_rejects_an_unmasked_frame_and_a_fragmented_ping() {
+        let (client, server) = tokio::io::duplex(256);
+        let (mut reader, _writer) = split(server);
+        let (_cr, mut cw) = tokio::io::split(client);
+        // FIN binary, length 2, no mask bit.
+        cw.write_all(&[0x82, 2, b'h', b'i']).await.unwrap();
+        let error = reader.read_until_close().await.unwrap_err();
+        assert!(error.to_string().contains("not masked"), "{error}");
+
+        let (client, server) = tokio::io::duplex(256);
+        let (mut reader, _writer) = split(server);
+        let (mut cr, mut cw) = tokio::io::split(client);
+        let mask = [1u8, 2, 3, 4];
+        // FIN clear, opcode ping, masked payload "hb".
+        let mut bytes = vec![0x09, 0x80 | 2];
+        bytes.extend_from_slice(&mask);
+        bytes.extend([b'h' ^ mask[0], b'b' ^ mask[1]]);
+        cw.write_all(&bytes).await.unwrap();
+        let error = reader.read_until_close().await.unwrap_err();
+        assert!(error.to_string().contains("fragmented"), "{error}");
+        let mut pong = [0u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_millis(50), cr.read(&mut pong)).await;
+        assert!(read.is_err(), "a fragmented ping is not answered");
     }
 }
