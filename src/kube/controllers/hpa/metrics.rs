@@ -667,6 +667,8 @@ mod tests {
             let replacement = external("new");
             if out_of_bounds {
                 controller.reconcile(&api, "default", "test").await?;
+                assert_eq!(controller.requests[&key].task.id(), old);
+                assert!(controller.requests[&key].cancelled);
                 let scaled = api
                     .get_object("apps", "deployments", "default", "web")
                     .unwrap();
