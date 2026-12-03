@@ -229,6 +229,7 @@ pub(crate) async fn run<R: PodRuntime>(
     let finished = matches!(s(&w.pod, "/status/phase"), "Succeeded" | "Failed");
     let mut adopted = false;
     let mut link = agent.subscribe_link();
+    let mut service_links = agent.watch_service_links();
     let deleting = |pod: &Value| pod.pointer("/metadata/deletionTimestamp").is_some_and(|v| !v.is_null());
     let (removed, force) = loop {
         if !adopted {
@@ -292,6 +293,11 @@ pub(crate) async fn run<R: PodRuntime>(
                 }
                 // Reconnected: send the full status again.
                 w.last_sent = None;
+            }
+            ready = service_links.changed() => {
+                if ready.is_err() {
+                    break (false, false);
+                }
             }
         }
     };
@@ -618,6 +624,12 @@ impl<R: PodRuntime> Worker<R> {
             self.wake_in(Duration::from_secs(3));
             return;
         }
+        // A reconnect snapshot is one list. Starting now would bake in the
+        // empty or partial Service links from the previous connection.
+        if !self.agent.service_links_ready() {
+            self.blocked = Some(("ContainerCreating".into(), "waiting for the Service environment from the API server".into()));
+            return;
+        }
         if let Err(error) = self.agent.runtime().validate_pod(&self.pod) {
             self.blocked = Some(("CreateContainerConfigError".into(), error.to_string()));
             return;
@@ -814,11 +826,12 @@ impl<R: PodRuntime> Worker<R> {
         let mut labels = self.labels();
         labels.insert(LABEL_ROLE.into(), "sandbox".into());
         let endpoint = self.agent.api_endpoint();
-        let api_host = endpoint.as_ref().map(|e| e.host.clone()).unwrap_or_else(|| "host-gateway".into());
-        let mut extra_hosts: Vec<String> = ["kubernetes.default.svc", "kubernetes.default", "kubernetes", "kubernetes.default.svc.cluster.local"]
-            .iter()
-            .map(|h| format!("{h}:{api_host}"))
-            .collect();
+        let mut extra_hosts = Vec::new();
+        if self.agent.config().service_dataplane.is_builtin() {
+            let api_host = endpoint.as_ref().map(|e| e.host.as_str()).unwrap_or("host-gateway");
+            extra_hosts.extend(["kubernetes.default.svc", "kubernetes.default", "kubernetes", "kubernetes.default.svc.cluster.local"]
+                .into_iter().map(|h| format!("{h}:{api_host}")));
+        }
         for alias in self.pod.pointer("/spec/hostAliases").and_then(Value::as_array).into_iter().flatten() {
             let ip = s(alias, "/ip");
             let hosts: Vec<&str> = alias.get("hostnames").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
@@ -1016,7 +1029,18 @@ impl<R: PodRuntime> Worker<R> {
             self.wake_in(Duration::from_secs(10));
             return false;
         }
-        let spec = match self.container_spec(init, i).await {
+        let Some((service_generation, services)) = self.agent.service_environment(&self.ns) else {
+            self.wake_in(Duration::ZERO);
+            return false;
+        };
+        let spec = self.container_spec(init, i, &services).await;
+        if self.agent.service_generation() != service_generation {
+            // A reconnect retired the snapshot while envFrom or env looked
+            // up an object. Build the environment again with the new list.
+            self.wake_in(Duration::ZERO);
+            return false;
+        }
+        let spec = match spec {
             Ok(spec) => spec,
             Err(message) => {
                 let c = if init { &mut self.init[i] } else { &mut self.main[i] };
@@ -1315,7 +1339,7 @@ impl<R: PodRuntime> Worker<R> {
 
     /// Environment for a container: Kubernetes service variables, then
     /// `envFrom`, then `env` (with `$(VAR)` expansion).
-    async fn container_env(&self, spec: &Value) -> Result<Vec<String>, String> {
+    async fn container_env(&self, spec: &Value, services: &[Value]) -> Result<Vec<String>, String> {
         let link = self.agent.link().ok_or("not connected to the API server")?;
         let mut env: Vec<(String, String)> = Vec::new();
         let set = |env: &mut Vec<(String, String)>, k: String, v: String| {
@@ -1326,8 +1350,12 @@ impl<R: PodRuntime> Worker<R> {
             }
         };
         if let Some(api) = self.agent.api_endpoint() {
-            let host = "kubernetes.default.svc";
-            let port = api.port.to_string();
+            let (host, port) = if self.agent.config().service_dataplane.is_builtin() {
+                ("kubernetes.default.svc", api.port)
+            } else {
+                (crate::kube::server::KUBERNETES_SERVICE_IP, 443)
+            };
+            let port = port.to_string();
             for (k, v) in [
                 ("KUBERNETES_SERVICE_HOST", host.to_string()),
                 ("KUBERNETES_SERVICE_PORT", port.clone()),
@@ -1343,14 +1371,13 @@ impl<R: PodRuntime> Worker<R> {
         }
         // Docker-link style variables for the namespace's Services.
         if self.pod.pointer("/spec/enableServiceLinks").and_then(Value::as_bool) != Some(false) {
-            for svc in self.agent.service_proxy().namespace_services(&self.ns) {
-                let ip = s(&svc, "/spec/clusterIP");
-                // The API server's own variables (set above) name a host pods
-                // always reach, not its ClusterIP.
-                if ip.is_empty() || ip == "None" || (self.ns == "default" && s(&svc, "/metadata/name") == "kubernetes") {
+            for svc in services {
+                let ip = s(svc, "/spec/clusterIP");
+                // The API server's variables were set above.
+                if ip.is_empty() || ip == "None" || (self.ns == "default" && s(svc, "/metadata/name") == "kubernetes") {
                     continue;
                 }
-                let prefix = s(&svc, "/metadata/name").to_uppercase().replace('-', "_");
+                let prefix = s(svc, "/metadata/name").to_uppercase().replace('-', "_");
                 let ports: Vec<&Value> = svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten().collect();
                 let Some(first) = ports.first() else { continue };
                 let first_port = first.get("port").and_then(Value::as_u64).unwrap_or(0);
@@ -1441,10 +1468,10 @@ impl<R: PodRuntime> Worker<R> {
         Ok(env.into_iter().map(|(k, v)| format!("{k}={v}")).collect())
     }
 
-    async fn container_spec(&self, init: bool, i: usize) -> Result<ContainerSpec, String> {
+    async fn container_spec(&self, init: bool, i: usize, services: &[Value]) -> Result<ContainerSpec, String> {
         let c = if init { &self.init[i] } else { &self.main[i] };
         let spec = &c.spec;
-        let env = self.container_env(spec).await?;
+        let env = self.container_env(spec, services).await?;
         let env_pairs: Vec<(String, String)> = env
             .iter()
             .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
@@ -2176,6 +2203,7 @@ mod tests {
                 node_ip: "10.0.0.1".into(),
                 devices: Default::default(),
                 enable_csi: false,
+                service_dataplane: Default::default(),
             },
         );
         let (tx, _messages) = mpsc::channel(32);

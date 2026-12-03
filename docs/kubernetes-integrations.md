@@ -12,6 +12,7 @@ Each option below selects a specific external dependency or controller.
 | `--runtime=cri --cri-endpoint=unix:///run/containerd/containerd.sock` | apiserver with a local node, agent | auto |
 | `--pod-network=builtin\|cni\|runtime` | apiserver, agent | builtin |
 | `--policy-provider=builtin\|external\|none` | apiserver, agent | builtin |
+| `--service-dataplane=builtin\|external` | apiserver, agent | builtin |
 | `--enable-csi` | apiserver and each participating agent | off |
 | `--local-provisioner=enabled\|disabled` | apiserver | enabled |
 | `--hpa-controller=disabled\|builtin` | apiserver | disabled |
@@ -96,6 +97,87 @@ restart that scheduler. Then start each litek8s server with
 depend on the external scheduler. Use an external provisioner or pre-bound
 volumes for externally scheduled Pods. The bundled scheduler provisions
 `local-path` claims while placing Pods itself.
+
+## External Service forwarding
+
+Set `--service-dataplane=external` on every API server and agent. Run
+kube-proxy **v1.33.13** in iptables mode on each node that serves ClusterIP
+or NodePort traffic. The flag selects the Service forwarding owner
+independently of `--pod-network` and `--policy-provider`. The reference
+profile uses crun, the bundled bridge and WireGuard overlay, and built-in
+NetworkPolicy. Local nodes and agents require privileged Linux with crun
+or CRI. Use the same iptables backend for kube-proxy and Pod networking
+on a given host. Enable IPv4 forwarding, make the bridge visible to
+iptables with `br_netfilter`, and ensure the node can route to Pod CIDRs
+on other nodes. Allow the relevant NodePorts through any host firewall.
+[Kubernetes v1.33 Service virtual IPs](https://v1-33.docs.kubernetes.io/docs/reference/networking/virtual-ips/)
+
+Give kube-proxy a dedicated kubeconfig that reaches the API directly
+through a server address. Grant the permissions in the upstream
+`system:node-proxier` ClusterRole, including the ServiceCIDR watch.
+Set `--hostname-override` to the
+Kubernetes Node name and `--cluster-cidr` to the cluster Pod CIDR
+(`10.42.0.0/16` by default). Supervise kube-proxy separately and monitor
+its local `/healthz` endpoint. If it stops, existing kernel rules can
+continue serving the last synchronized state. Updates resume when
+kube-proxy reconnects. The agent keeps the selected owner across
+reconnects, and Node readiness continues to track the agent, runtime and
+Pod network. [Kubernetes v1.33.13 kube-proxy startup](https://github.com/kubernetes/kubernetes/blob/v1.33.13/cmd/kube-proxy/app/server.go) · [Upstream node-proxier permissions](https://github.com/kubernetes/kubernetes/blob/v1.33.13/plugin/pkg/auth/authorizer/rbac/bootstrappolicy/policy.go#L574)
+
+The API still allocates Service addresses and ports, reconciles Endpoints
+and EndpointSlices, and serves built-in DNS. Pod Service environment
+variables remain available, including the Kubernetes API's ClusterIP and
+port in external mode. In external mode, litek8s skips Service
+iptables rules, NodePort listeners, and the bundled LoadBalancer
+listeners and status publication. A separate LoadBalancer controller
+can manage ingress addresses. Check `serviceDataplane` in
+`/litek8s/v1/integrations` and `litek8s.dev/service-dataplane=external`
+on connected Nodes.
+
+Start with clean nodes. To switch an existing cluster, schedule a
+maintenance window and stop all processes that install Service rules on
+the affected nodes. Reboot the nodes into the new configuration, with any
+persistent rules from the previous owner removed, before starting the new
+owner. External-mode agents refuse to start when the active iptables
+backend still has the bundled Service chains. To roll back, stop
+kube-proxy everywhere and clean out its rules before restarting litek8s
+with the bundled owner. Reconcile any existing LoadBalancer status with
+the selected LoadBalancer controller. Service ownership changes can
+interrupt traffic while rules are rebuilt.
+
+### Qualification
+
+Run on disposable Linux guests with unused SSH and LAN ports. The
+litek8s profile requires a Linux build of the candidate, kubectl v1.33.13
+for the guest architecture, and `jq` on the benchmark host. The fixture
+verifies pinned kube-proxy checksums for arm64 and amd64 and uses
+digest-pinned BusyBox for the workload. It exercises ClusterIP, NodePort,
+DNS, Service links, NetworkPolicy, EndpointSlice changes, rule ownership,
+worker restart during a proxy outage, and rule removal on Service
+deletion. The upstream run uses the same workload and the reference
+cluster's kubeadm-managed kube-proxy.
+
+```bash
+export BENCH_WORK="$PWD/target/spec12/piece8/external"
+export BENCH_LAN_PORT=47800
+set -o pipefail
+bench/vm.sh up cria 2431 1024 2 192.168.77.31
+bench/vm.sh up crib 2432 1024 2 192.168.77.32
+bench/vm.sh scp cria "$LINUX_KUBECTL" /tmp/kubectl
+bench/vm.sh ssh cria 'sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl'
+for node in cria crib; do
+  bench/vm.sh ssh "$node" 'sudo apt-get update -qq && sudo apt-get install -y -qq crun iptables curl'
+done
+bench/spec12-service-dataplane-e2e.sh external "$LINUX_LITEK8S" 2>&1 | tee "$BENCH_WORK/qualification.log"
+bench/vm.sh down crib
+bench/vm.sh down cria
+bench/vm.sh lanhub-stop
+
+export BENCH_WORK="$PWD/target/spec12/piece8/upstream"
+bench/spec12-upstream.sh up
+bench/spec12-service-dataplane-e2e.sh upstream 2>&1 | tee "$BENCH_WORK/qualification.log"
+bench/spec12-upstream.sh down
+```
 
 ## External etcd
 

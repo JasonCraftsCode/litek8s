@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use super::runtime::{ExecSession, PodRuntime};
@@ -35,12 +35,85 @@ use super::runtime::{ExecSession, PodRuntime};
 pub(crate) type InPodDial = Arc<dyn Fn(String, u16) -> futures_util::future::BoxFuture<'static, Option<ExecSession>> + Send + Sync>;
 
 pub(crate) const CHAIN: &str = "LITEK8S-SERVICES";
+pub(super) const HAIRPIN_CHAIN: &str = "LITEK8S-SERVICE-SNAT";
+
+/// A requested external node cannot take over while bundled chains remain,
+/// or while the host rules cannot be inspected.
+pub(super) fn check_external_host() -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    for table in ["nat", "filter"] {
+        let out = std::process::Command::new("iptables")
+            .args(["-w", "5", "-t", table, "-S"])
+            .output()
+            .with_context(|| format!("inspect host iptables {table} before starting external Service forwarding"))?;
+        if !out.status.success() {
+            return Err(super::ExternalTakeover {
+                message: format!("cannot inspect host iptables {table}: {}", String::from_utf8_lossy(&out.stderr).trim()),
+            }
+            .into());
+        }
+        bundled_service_chain(table, &String::from_utf8_lossy(&out.stdout))?;
+    }
+    Ok(())
+}
+
+/// `iptables -S` still defines a bundled Service chain. Exact chain name:
+/// a longer name is a different chain.
+pub(super) fn bundled_service_chain(table: &str, rules: &str) -> anyhow::Result<()> {
+    for chain in [CHAIN, HAIRPIN_CHAIN] {
+        if rules.lines().any(|line| line.strip_prefix("-N ") == Some(chain)) {
+            return Err(super::ExternalTakeover {
+                message: format!("bundled Service chain {chain} remains in iptables {table}; stop bundled forwarding and clean its rules before switching owners"),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+type ServiceEntry = (Value, Option<Value>);
+
+struct CacheInner {
+    /// Published (namespace, name) → (Service, Endpoints). Stays on the
+    /// previous complete list until the next sync is finished.
+    entries: BTreeMap<(String, String), ServiceEntry>,
+    staged: Stage,
+    /// Bumped when a sync starts and when it is published, so an environment
+    /// built across an await can see that its list is no longer current.
+    generation: u64,
+}
+
+enum Stage {
+    Ready,
+    /// Batches of one [`super::protocol::Message::ServiceSnapshot`].
+    Snapshot { links: BTreeMap<(String, String), ServiceEntry> },
+    /// [`super::protocol::Message::ServiceUpdate`]s from a server that does
+    /// not send snapshots, until its [`super::protocol::Message::SyncDone`].
+    Legacy { links: BTreeMap<(String, String), ServiceEntry> },
+}
+
+pub(super) struct ServiceCache {
+    inner: Mutex<CacheInner>,
+    /// `false` while a reconnect sync has not been published. Container
+    /// environment construction waits for `true`.
+    published: watch::Sender<bool>,
+}
+
+impl Default for ServiceCache {
+    fn default() -> Self {
+        let (published, _) = watch::channel(true);
+        Self {
+            inner: Mutex::new(CacheInner { entries: BTreeMap::new(), staged: Stage::Ready, generation: 1 }),
+            published,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Proxy {
-    /// (namespace, name) → (Service, Endpoints)
-    services: Mutex<BTreeMap<(String, String), (Value, Option<Value>)>>,
-    changed: Notify,
+    pub(super) services: Arc<ServiceCache>,
+    pub(super) changed: Notify,
     node_ports: Mutex<HashMap<u16, JoinHandle<()>>>,
     /// Listeners on the host's loopback when the node runs in the dev
     /// sandbox (host port → task), see [`crate::dev::broker`].
@@ -93,32 +166,167 @@ fn affinity_seconds(svc: &Value) -> Option<u64> {
         .then(|| svc.pointer("/spec/sessionAffinityConfig/clientIP/timeoutSeconds").and_then(Value::as_u64).unwrap_or(10800))
 }
 
-impl Proxy {
-    pub(crate) fn update(&self, namespace: String, name: String, service: Option<Value>, endpoints: Option<Value>) {
-        let mut services = self.services.lock().unwrap();
+impl ServiceCache {
+    fn write_entry(map: &mut BTreeMap<(String, String), ServiceEntry>, namespace: String, name: String, service: Option<Value>, endpoints: Option<Value>) {
         match service {
             Some(svc) => {
-                services.insert((namespace, name), (svc, endpoints));
+                map.insert((namespace, name), (svc, endpoints));
             }
             None => {
-                services.remove(&(namespace, name));
+                map.remove(&(namespace, name));
             }
         }
-        drop(services);
-        self.changed.notify_one();
     }
 
-    /// The Services of a namespace, for pods' service environment variables.
+    /// Apply one Service change. While a sync is staged, the published list
+    /// is left untouched. The server sends snapshot batches before live
+    /// updates. Legacy updates wait for `SyncDone`.
+    pub(crate) fn update(&self, namespace: String, name: String, service: Option<Value>, endpoints: Option<Value>) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        match &mut inner.staged {
+            Stage::Ready => {
+                Self::write_entry(&mut inner.entries, namespace, name, service, endpoints);
+                true
+            }
+            Stage::Legacy { links } => {
+                Self::write_entry(links, namespace, name, service, endpoints);
+                false
+            }
+            Stage::Snapshot { .. } => false,
+        }
+    }
+
+    fn begin(&self, staged: Stage) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.staged = staged;
+        inner.generation = inner.generation.wrapping_add(1);
+        drop(inner);
+        self.published.send_replace(false);
+    }
+
+    /// Keep the last complete list visible, but stop container restarts
+    /// until the snapshot's last batch is published.
+    pub(super) fn hold_for_snapshot(&self) {
+        self.begin(Stage::Snapshot { links: BTreeMap::new() });
+    }
+
+    /// Stage [`Message::ServiceUpdate`](super::protocol::Message::ServiceUpdate)
+    /// from a server that does not send snapshots, until `SyncDone`.
+    pub(super) fn hold_for_legacy(&self) {
+        self.begin(Stage::Legacy { links: BTreeMap::new() });
+    }
+
+    #[cfg(test)]
+    pub(super) fn snapshot_pending(&self) -> bool {
+        matches!(self.inner.lock().unwrap().staged, Stage::Snapshot { .. })
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        matches!(self.inner.lock().unwrap().staged, Stage::Ready)
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.inner.lock().unwrap().generation
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<bool> {
+        self.published.subscribe()
+    }
+
+    /// Publish a reconnect's Service list in one step.
+    #[cfg(test)]
+    pub(super) fn replace(&self, services: Vec<(String, String, Value)>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.clear();
+        for (namespace, name, service) in services {
+            inner.entries.insert((namespace, name), (service, None));
+        }
+        inner.staged = Stage::Ready;
+        inner.generation = inner.generation.wrapping_add(1);
+        drop(inner);
+        self.published.send_replace(true);
+    }
+
+    /// Add one snapshot batch. `more` keeps the published list. The last
+    /// batch replaces it in one step.
+    pub(super) fn push_snapshot(&self, batch: Vec<super::protocol::ServiceLink>, more: bool) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let mut stage = std::mem::replace(&mut inner.staged, Stage::Ready);
+        if !matches!(stage, Stage::Snapshot { .. }) {
+            if more {
+                stage = Stage::Snapshot { links: BTreeMap::new() };
+                inner.generation = inner.generation.wrapping_add(1);
+            } else {
+                inner.entries.clear();
+                for link in batch {
+                    inner.entries.insert((link.namespace, link.name), (link.service, None));
+                }
+                inner.staged = Stage::Ready;
+                inner.generation = inner.generation.wrapping_add(1);
+                drop(inner);
+                self.published.send_replace(true);
+                return true;
+            }
+        }
+        let Stage::Snapshot { mut links } = stage else { unreachable!("snapshot stage") };
+        for link in batch {
+            links.insert((link.namespace, link.name), (link.service, None));
+        }
+        if more {
+            inner.staged = Stage::Snapshot { links };
+            drop(inner);
+            self.published.send_replace(false);
+            return false;
+        }
+        inner.entries = links;
+        inner.staged = Stage::Ready;
+        inner.generation = inner.generation.wrapping_add(1);
+        drop(inner);
+        self.published.send_replace(true);
+        true
+    }
+
+    /// Publish the legacy incremental list. No-op unless that sync is open.
+    pub(super) fn finish_legacy(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if !matches!(inner.staged, Stage::Legacy { .. }) {
+            return false;
+        }
+        let Stage::Legacy { links } = std::mem::replace(&mut inner.staged, Stage::Ready) else { return false };
+        inner.entries = links;
+        inner.generation = inner.generation.wrapping_add(1);
+        drop(inner);
+        self.published.send_replace(true);
+        true
+    }
+
+    /// The published Services of a namespace. Unchanged while a sync is staged.
+    #[cfg(test)]
     pub(crate) fn namespace_services(&self, namespace: &str) -> Vec<Value> {
-        self.services
+        self.inner
             .lock()
             .unwrap()
+            .entries
             .iter()
             .filter(|((ns, _), _)| ns == namespace)
             .map(|(_, (svc, _))| svc.clone())
             .collect()
     }
 
+    /// Readiness and the namespace's published Services, under one lock.
+    /// `None` while a sync is staged, so a container cannot build its
+    /// environment from a list the reconnect has already retired.
+    pub(super) fn environment(&self, namespace: &str) -> Option<(u64, Vec<Value>)> {
+        let inner = self.inner.lock().unwrap();
+        if !matches!(inner.staged, Stage::Ready) {
+            return None;
+        }
+        let services = inner.entries.iter().filter(|((ns, _), _)| ns == namespace).map(|(_, (svc, _))| svc.clone()).collect();
+        Some((inner.generation, services))
+    }
+}
+
+impl Proxy {
     /// The NAT table for the current Services, and the filter table that
     /// rejects connections to a ClusterIP port without ready endpoints (as
     /// kube-proxy does): without it the SYN goes nowhere and the client
@@ -127,7 +335,8 @@ impl Proxy {
     fn rules(&self) -> String {
         let mut out = format!("*nat\n:{CHAIN} - [0:0]\n");
         let mut reject = String::new();
-        for ((ns, name), (svc, eps)) in self.services.lock().unwrap().iter() {
+        let published = self.services.inner.lock().unwrap();
+        for ((ns, name), (svc, eps)) in published.entries.iter() {
             // Pods reach the API server at its own address (what
             // kubernetes.default.svc resolves to) on the Service's port
             // (443, in clients that hardcode https://kubernetes.default.svc).
@@ -200,7 +409,8 @@ impl Proxy {
 
     /// NodePort → (backends, ClientIP affinity timeout).
     fn node_port_target(&self, node_port: u16) -> (Vec<Backend>, Option<u64>) {
-        for (svc, eps) in self.services.lock().unwrap().values() {
+        let published = self.services.inner.lock().unwrap();
+        for (svc, eps) in published.entries.values() {
             for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
                 if port.get("nodePort").and_then(Value::as_u64) == Some(node_port as u64) {
                     return (backends(port, eps.as_ref()), affinity_seconds(svc));
@@ -212,7 +422,8 @@ impl Proxy {
 
     fn wanted_node_ports(&self) -> Vec<u16> {
         let mut ports = Vec::new();
-        for (svc, _) in self.services.lock().unwrap().values() {
+        let published = self.services.inner.lock().unwrap();
+        for (svc, _) in published.entries.values() {
             if !matches!(s(svc, "/spec/type"), "NodePort" | "LoadBalancer") {
                 continue;
             }
@@ -230,7 +441,8 @@ impl Proxy {
     /// port is not its NodePort, for the node's listeners.
     fn wanted_lb_ports(&self) -> Vec<(u16, u16)> {
         let mut ports = Vec::new();
-        for (svc, _) in self.services.lock().unwrap().values() {
+        let published = self.services.inner.lock().unwrap();
+        for (svc, _) in published.entries.values() {
             if s(svc, "/spec/type") != "LoadBalancer" {
                 continue;
             }
@@ -256,7 +468,8 @@ impl Proxy {
     /// Docker Desktop's Kubernetes does on localhost).
     fn wanted_host_ports(&self) -> Vec<(u16, u16)> {
         let mut ports = Vec::new();
-        for (svc, _) in self.services.lock().unwrap().values() {
+        let published = self.services.inner.lock().unwrap();
+        for (svc, _) in published.entries.values() {
             let kind = s(svc, "/spec/type");
             if !matches!(kind, "NodePort" | "LoadBalancer") {
                 continue;
@@ -491,21 +704,108 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn bundled_chains_block_external_takeover() {
+        let stale = bundled_service_chain("nat", "-N LITEK8S-SERVICES\n-A LITEK8S-SERVICES -j RETURN\n").unwrap_err();
+        assert!(super::super::is_external_takeover(&stale));
+        assert!(stale.to_string().contains("LITEK8S-SERVICES"));
+        let hairpin = bundled_service_chain("filter", "-N LITEK8S-SERVICE-SNAT\n").unwrap_err();
+        assert!(super::super::is_external_takeover(&hairpin));
+        assert!(bundled_service_chain("nat", "-N LITEK8S-SERVICES-EXTRA\n-N KUBE-SERVICES\n").is_ok());
+    }
+
+    #[test]
+    fn a_snapshot_replaces_the_service_list_atomically() {
+        let cache = ServiceCache::default();
+        cache.update("app".into(), "web".into(), Some(json!({"spec": {"clusterIP": "10.43.1.2"}})), None);
+        cache.update("app".into(), "db".into(), Some(json!({"spec": {"clusterIP": "10.43.1.3"}})), None);
+        cache.hold_for_snapshot();
+        assert!(cache.snapshot_pending());
+        assert_eq!(cache.namespace_services("app").len(), 2, "the previous complete list stays readable");
+        cache.replace(vec![
+            ("app".into(), "web".into(), json!({"spec": {"clusterIP": "10.43.2.2"}})),
+            ("app".into(), "db".into(), json!({"spec": {"clusterIP": "10.43.2.3"}})),
+        ]);
+        assert!(cache.ready());
+        let ips: Vec<_> = cache.namespace_services("app").iter().map(|svc| s(svc, "/spec/clusterIP").to_string()).collect();
+        assert_eq!(ips, vec!["10.43.2.3".to_string(), "10.43.2.2".to_string()]);
+    }
+
+    fn link(name: &str, ip: &str) -> super::super::protocol::ServiceLink {
+        super::super::protocol::ServiceLink {
+            namespace: "app".into(),
+            name: name.into(),
+            service: json!({"metadata": {"name": name, "namespace": "app"}, "spec": {"clusterIP": ip}}),
+        }
+    }
+
+    #[test]
+    fn snapshot_batches_keep_the_published_list_until_the_last_one() {
+        let cache = ServiceCache::default();
+        cache.update("app".into(), "db".into(), Some(json!({"spec": {"clusterIP": "10.43.1.3"}})), None);
+        cache.update("app".into(), "web".into(), Some(json!({"spec": {"clusterIP": "10.43.1.2"}})), None);
+        let (generation, services) = cache.environment("app").unwrap();
+        assert_eq!(services.len(), 2);
+        cache.hold_for_snapshot();
+        assert!(cache.environment("app").is_none());
+        assert_ne!(cache.generation(), generation);
+        assert_eq!(cache.namespace_services("app").len(), 2);
+        assert!(!cache.push_snapshot(vec![link("web", "10.43.2.2")], true));
+        assert!(cache.environment("app").is_none(), "a partial batch is not the container environment");
+        assert!(cache.namespace_services("app").iter().any(|svc| s(svc, "/spec/clusterIP") == "10.43.1.2"));
+        // A snapshot supersedes a ServiceUpdate received before its last batch.
+        assert!(!cache.update(
+            "app".into(),
+            "db".into(),
+            Some(json!({"spec": {"clusterIP": "10.43.9.9"}})),
+            None,
+        ));
+        assert!(cache.push_snapshot(vec![link("db", "10.43.2.3"), link("cache", "10.43.2.4")], false));
+        assert!(cache.ready());
+        let ips: Vec<_> = cache.namespace_services("app").iter().map(|svc| s(svc, "/spec/clusterIP").to_string()).collect();
+        assert_eq!(ips, vec!["10.43.2.4".to_string(), "10.43.2.3".to_string(), "10.43.2.2".to_string()]);
+        assert!(cache.environment("app").is_some());
+    }
+
+    #[test]
+    fn legacy_updates_stay_staged_until_sync_done() {
+        let cache = ServiceCache::default();
+        cache.update("app".into(), "db".into(), Some(json!({"spec": {"clusterIP": "10.43.1.3"}})), None);
+        cache.update("app".into(), "web".into(), Some(json!({"spec": {"clusterIP": "10.43.1.2"}})), None);
+        cache.hold_for_legacy();
+        assert!(!cache.ready());
+        assert!(cache.environment("app").is_none());
+        assert_eq!(cache.namespace_services("app").len(), 2);
+        assert!(!cache.update("app".into(), "web".into(), Some(json!({"spec": {"clusterIP": "10.43.2.2"}})), None));
+        assert!(!cache.update("app".into(), "db".into(), None, None));
+        assert!(cache.namespace_services("app").iter().any(|svc| s(svc, "/spec/clusterIP") == "10.43.1.3"));
+        assert!(cache.finish_legacy());
+        assert!(cache.ready());
+        assert!(!cache.finish_legacy());
+        let ips: Vec<_> = cache.namespace_services("app").iter().map(|svc| s(svc, "/spec/clusterIP").to_string()).collect();
+        assert_eq!(ips, vec!["10.43.2.2".to_string()]);
+        let (generation, _) = cache.environment("app").unwrap();
+        cache.hold_for_snapshot();
+        assert!(!cache.finish_legacy(), "SyncDone does not publish a snapshot that is still open");
+        assert!(cache.environment("app").is_none());
+        assert_ne!(cache.generation(), generation);
+    }
+
+    #[test]
     fn pods_reach_the_api_server_on_the_service_port_at_its_own_address() {
         let proxy = Proxy::default();
         let svc = json!({"spec": {"clusterIP": "10.43.0.1", "ports": [{"name": "https", "port": 443, "protocol": "TCP"}]}});
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.1"}], "ports": [{"name": "https", "port": 6443}]}]});
-        proxy.update("default".into(), "kubernetes".into(), Some(svc.clone()), Some(eps));
+        proxy.services.update("default".into(), "kubernetes".into(), Some(svc.clone()), Some(eps));
         let rules = proxy.rules();
         assert!(rules.contains("-A LITEK8S-SERVICES -d 10.42.0.1/32 -p tcp -m tcp --dport 443 -j DNAT --to-destination 10.42.0.1:6443\n"), "{rules}");
         assert!(rules.contains("-d 10.43.0.1/32 -p tcp -m tcp --dport 443 -j DNAT --to-destination 10.42.0.1:6443"));
         // Listening on 443 itself: nothing to redirect.
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.1"}], "ports": [{"name": "https", "port": 443}]}]});
-        proxy.update("default".into(), "kubernetes".into(), Some(svc.clone()), Some(eps.clone()));
+        proxy.services.update("default".into(), "kubernetes".into(), Some(svc.clone()), Some(eps.clone()));
         assert!(!proxy.rules().contains("-d 10.42.0.1/32"));
         // Only the API server's Service gets this.
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.9"}], "ports": [{"name": "https", "port": 6443}]}]});
-        proxy.update("ns".into(), "kubernetes".into(), Some(svc), Some(eps));
+        proxy.services.update("ns".into(), "kubernetes".into(), Some(svc), Some(eps));
         assert!(!proxy.rules().contains("-d 10.42.0.9/32"));
     }
 
@@ -514,7 +814,7 @@ mod tests {
         let proxy = Proxy::default();
         let svc = json!({"spec": {"clusterIP": "10.43.0.20", "type": "NodePort", "ports": [{"name": "http", "port": 80, "protocol": "TCP", "nodePort": 30080}]}});
         let eps = json!({"subsets": [{"addresses": [{"ip": "192.168.1.2"}, {"ip": "192.168.1.3"}], "ports": [{"name": "http", "port": 8080}]}]});
-        proxy.update("ns".into(), "web".into(), Some(svc), Some(eps));
+        proxy.services.update("ns".into(), "web".into(), Some(svc), Some(eps));
         let rules = proxy.rules();
         assert!(rules.contains("-d 10.43.0.20/32 -p tcp -m tcp --dport 80 -m statistic --mode random --probability 0.50000 -j DNAT --to-destination 192.168.1.2:8080"));
         assert!(rules.contains("-j DNAT --to-destination 192.168.1.3:8080\n"));
@@ -523,7 +823,7 @@ mod tests {
         assert_eq!(proxy.wanted_node_ports(), vec![30080]);
         assert!(proxy.wanted_lb_ports().is_empty(), "a NodePort Service has no LoadBalancer port");
         assert_eq!(proxy.node_port_backends(30080).len(), 2);
-        proxy.update("ns".into(), "web".into(), None, None);
+        proxy.services.update("ns".into(), "web".into(), None, None);
         assert!(!proxy.rules().contains("DNAT"));
     }
 
@@ -531,14 +831,14 @@ mod tests {
     fn rejects_cluster_ip_ports_without_ready_endpoints() {
         let proxy = Proxy::default();
         let svc = json!({"spec": {"clusterIP": "10.43.0.11", "ports": [{"port": 5432, "protocol": "TCP"}, {"name": "dns", "port": 53, "protocol": "UDP"}]}});
-        proxy.update("ns".into(), "db".into(), Some(svc.clone()), None);
+        proxy.services.update("ns".into(), "db".into(), Some(svc.clone()), None);
         let rules = proxy.rules();
         assert!(rules.contains("*filter\n:LITEK8S-SERVICES - [0:0]\n-A LITEK8S-SERVICES -d 10.43.0.11/32 -p tcp -m tcp --dport 5432 -j REJECT\n"), "{rules}");
         assert!(rules.contains("-A LITEK8S-SERVICES -d 10.43.0.11/32 -p udp -m udp --dport 53 -j REJECT\n"), "{rules}");
         assert!(!rules.contains("DNAT"));
         // Ready: routed, no longer rejected.
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.7"}], "ports": [{"port": 5432}, {"name": "dns", "port": 53, "protocol": "UDP"}]}]});
-        proxy.update("ns".into(), "db".into(), Some(svc), Some(eps));
+        proxy.services.update("ns".into(), "db".into(), Some(svc), Some(eps));
         let rules = proxy.rules();
         assert!(rules.contains("--dport 5432 -j DNAT --to-destination 10.42.0.7:5432"), "{rules}");
         assert!(!rules.contains("REJECT"), "{rules}");
@@ -549,13 +849,13 @@ mod tests {
     fn lists_load_balancer_ports_once_tcp_only() {
         let proxy = Proxy::default();
         let lb = |ports: serde_json::Value| json!({"spec": {"clusterIP": "10.43.0.30", "type": "LoadBalancer", "ports": ports}});
-        proxy.update("traefik".into(), "traefik".into(), Some(lb(json!([
+        proxy.services.update("traefik".into(), "traefik".into(), Some(lb(json!([
             {"name": "web", "port": 80, "protocol": "TCP", "nodePort": 31080},
             {"name": "websecure", "port": 443, "protocol": "TCP", "nodePort": 31443},
             {"name": "dns", "port": 53, "protocol": "UDP", "nodePort": 31053}
         ]))), None);
         // Two on port 80: other/web comes first by namespace and name.
-        proxy.update("other".into(), "web".into(), Some(lb(json!([{"port": 80, "nodePort": 32080}]))), None);
+        proxy.services.update("other".into(), "web".into(), Some(lb(json!([{"port": 80, "nodePort": 32080}]))), None);
         assert_eq!(proxy.wanted_lb_ports(), vec![(80, 32080), (443, 31443)]);
         assert_eq!(proxy.wanted_node_ports().len(), 3, "the NodePorts stay (TCP only)");
     }

@@ -11,6 +11,7 @@ use anyhow::{Result, bail};
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use super::runtime::*;
 use super::{Agent, AgentConfig};
@@ -22,6 +23,14 @@ pub(super) struct FakeRuntime {
     containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
     pub(super) stops: Mutex<Vec<(String, Duration)>>,
+    pub(super) started: Mutex<Vec<(String, Vec<String>)>>,
+    exits: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
+}
+
+impl FakeRuntime {
+    pub(super) fn with_exits(rx: mpsc::UnboundedReceiver<String>) -> Self {
+        Self { exits: Mutex::new(Some(rx)), ..Self::default() }
+    }
 }
 
 impl PodRuntime for FakeRuntime {
@@ -55,6 +64,7 @@ impl PodRuntime for FakeRuntime {
     }
     async fn run_container(&self, _: &str, spec: &ContainerSpec) -> Result<String> {
         let id = format!("c-{}", spec.name);
+        self.started.lock().unwrap().push((id.clone(), spec.env.clone()));
         self.containers.lock().unwrap().insert(id.clone(), spec.clone());
         Ok(id)
     }
@@ -95,7 +105,10 @@ impl PodRuntime for FakeRuntime {
         Ok("10.42.0.1".into())
     }
     fn exits(&self) -> BoxStream<'static, String> {
-        futures_util::stream::pending().boxed()
+        match self.exits.lock().unwrap().take() {
+            Some(rx) => futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|id| (id, rx)) }).boxed(),
+            None => futures_util::stream::pending().boxed(),
+        }
     }
 }
 
@@ -167,7 +180,7 @@ async fn pod_gets_its_certificate_and_trust_bundle() {
     let root = tempfile::tempdir().unwrap();
     let agent = Agent::new(
         FakeRuntime::default(),
-        AgentConfig { node_name: "n1".into(), root_dir: root.path().to_path_buf(), node: json!({"metadata": {"name": "n1"}}), node_ip: "10.0.0.5".into(), devices: Default::default(), enable_csi: false },
+        AgentConfig { node_name: "n1".into(), root_dir: root.path().to_path_buf(), node: json!({"metadata": {"name": "n1"}}), node_ip: "10.0.0.5".into(), devices: Default::default(), enable_csi: false, service_dataplane: Default::default() },
     );
     let rt = agent.runtime().clone();
     tokio::spawn(super::run_local(api.clone(), agent, 6443));

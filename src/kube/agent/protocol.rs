@@ -24,7 +24,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Largest frame accepted (pod objects and log chunks stay far below).
-const MAX_FRAME: usize = 16 * 1024 * 1024;
+pub(super) const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 pub const PROTOCOL_VERSION: &str = "litek8s-agent/v1";
 
@@ -32,6 +32,11 @@ pub const PROTOCOL_VERSION: &str = "litek8s-agent/v1";
 pub const MACHINE_FEATURE: &str = "machine";
 /// The agent sends [`Message::PodEvent`]s.
 pub const POD_EVENTS_FEATURE: &str = "pod-events";
+/// The agent applies [`Message::ServiceSnapshot`] before rebuilding a container environment.
+pub const SERVICE_SNAPSHOT_FEATURE: &str = "service-snapshot";
+/// Batched snapshots use a separate feature so one-frame decoders receive
+/// incremental ServiceUpdates and cannot publish a partial list.
+pub const SERVICE_SNAPSHOT_BATCHES_FEATURE: &str = "service-snapshot-batches";
 
 /// The agent can remove a node-local PersistentVolume.
 pub const VOLUME_RECLAIM_FEATURE: &str = "local-volume-reclaim";
@@ -108,6 +113,8 @@ pub enum Message {
         node: String,
         api_host: String,
         api_port: u16,
+        #[serde(default, skip_serializing_if = "super::ServiceDataplane::is_builtin")]
+        service_dataplane: super::ServiceDataplane,
         /// Cluster DNS answers on port 53.
         #[serde(default)]
         cluster_dns: bool,
@@ -129,6 +136,10 @@ pub enum Message {
         pod_events: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         csi_enabled: bool,
+        /// A [`Message::ServiceSnapshot`] replaces the Service list before pods are sent.
+        /// Absent on older servers: the agent keeps the incremental [`Message::ServiceUpdate`] flow.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        service_snapshot: bool,
     },
     HeartbeatAck,
     /// The other nodes of the pod overlay (all of them, each time), with
@@ -169,8 +180,8 @@ pub enum Message {
     /// A ConfigMap or Secret in a namespace with pods on this node changed:
     /// volumes that project it are refreshed.
     ObjectChanged { resource: String, namespace: String, name: String },
-    /// A Service (with its Endpoints) changed; `service: None` is a delete.
-    /// Sent for every Service: each node proxies all of them.
+    /// A Service changed; `service: None` is a delete. Bundled forwarding
+    /// also needs Endpoints. Both modes use Services for Pod environment variables.
     ServiceUpdate {
         namespace: String,
         name: String,
@@ -178,6 +189,18 @@ pub enum Message {
         service: Option<Value>,
         #[serde(default)]
         endpoints: Option<Value>,
+    },
+    /// One batch of the Service list for Pod environment variables. Sent only
+    /// to agents that announce [`SERVICE_SNAPSHOT_BATCHES_FEATURE`], and before their
+    /// pods. `more` means further batches from the same store revision follow.
+    /// The agent keeps its previous list until a batch with `more: false`.
+    /// Absent `more` is a complete list, which is what a sender of one snapshot
+    /// still means. Older agents never receive this variant.
+    ServiceSnapshot {
+        services: Vec<ServiceLink>,
+        /// Further batches from this list follow.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
     },
     GetResult {
         id: u64,
@@ -219,11 +242,61 @@ pub enum Message {
     Cancel { stream: u32 },
 }
 
+/// One Service in a [`Message::ServiceSnapshot`]. Endpoints stay on
+/// [`Message::ServiceUpdate`]: external forwarding does not use them for
+/// Pod environment variables.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServiceLink {
+    pub namespace: String,
+    pub name: String,
+    pub service: Value,
+}
+
 #[derive(Debug, Clone)]
 pub enum Frame {
     Control(Message),
     Data { stream: u32, channel: u8, bytes: Bytes },
     CloseInput { stream: u32 },
+}
+
+/// Split one store revision into frames the agent will accept.
+///
+/// Every batch but the last has `more: true`. The encoded frame, including
+/// its 5-byte kind and stream prefix, stays within `max_frame`. A single
+/// Service that cannot fit is an error: a partial list is not sent in its place.
+#[cfg(test)]
+fn service_snapshot_frames(links: Vec<ServiceLink>) -> Result<Vec<Message>> {
+    service_snapshot_frames_limited(links, MAX_FRAME)
+}
+
+pub(crate) fn service_snapshot_frames_limited(links: Vec<ServiceLink>, max_frame: usize) -> Result<Vec<Message>> {
+    let empty = Message::ServiceSnapshot { services: Vec::new(), more: false };
+    let last_overhead = serde_json::to_vec(&empty)?.len() + 5;
+    let last_limit = max_frame.checked_sub(last_overhead).context("agent frame limit cannot hold a Service snapshot")?;
+    if links.is_empty() {
+        return Ok(vec![empty]);
+    }
+    let continuation_overhead = serde_json::to_vec(&Message::ServiceSnapshot { services: Vec::new(), more: true })?.len() + 5;
+    let continuation_limit = max_frame.saturating_sub(continuation_overhead);
+    let count = links.len();
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut used = 0;
+    for (index, link) in links.into_iter().enumerate() {
+        let limit = if index + 1 == count { last_limit } else { continuation_limit };
+        let len = serde_json::to_vec(&link).context("encode Service snapshot link")?.len();
+        if len > limit {
+            bail!("Service {}/{} does not fit in one agent frame", link.namespace, link.name);
+        }
+        if !current.is_empty() && used + 1 + len > limit {
+            batches.push(Message::ServiceSnapshot { services: std::mem::take(&mut current), more: true });
+            used = 0;
+        }
+        used += len + usize::from(!current.is_empty());
+        current.push(link);
+    }
+    batches.push(Message::ServiceSnapshot { services: current, more: false });
+    Ok(batches)
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &Frame) -> Result<()> {
@@ -299,5 +372,88 @@ mod tests {
         }
         assert!(matches!(read_frame(&mut b).await.unwrap(), Some(Frame::CloseInput { stream: 7 })));
         assert!(read_frame(&mut b).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn older_welcome_omits_the_service_snapshot_flag() {
+        let raw = r#"{"type":"welcome","node":"n1","api_host":"10.0.0.1","api_port":6443}"#;
+        let Message::Welcome { service_snapshot, service_dataplane, csi_enabled, .. } = serde_json::from_str(raw).unwrap() else {
+            panic!("welcome");
+        };
+        assert!(!service_snapshot);
+        assert!(service_dataplane.is_builtin());
+        assert!(!csi_enabled);
+    }
+
+    #[test]
+    fn service_snapshot_roundtrips_and_ignores_unknown_fields() {
+        let msg = Message::ServiceSnapshot {
+            services: vec![ServiceLink {
+                namespace: "app".into(),
+                name: "web".into(),
+                service: serde_json::json!({"spec": {"clusterIP": "10.43.1.2"}}),
+            }],
+            more: false,
+        };
+        let bytes = serde_json::to_vec(&msg).unwrap();
+        assert!(!bytes.windows(6).any(|window| window == b"\"more\""));
+        assert!(matches!(
+            serde_json::from_slice::<Message>(&bytes).unwrap(),
+            Message::ServiceSnapshot { services, more: false } if services.len() == 1
+        ));
+        let continued = Message::ServiceSnapshot { services: vec![], more: true };
+        assert!(matches!(
+            serde_json::from_slice::<Message>(&serde_json::to_vec(&continued).unwrap()).unwrap(),
+            Message::ServiceSnapshot { more: true, .. }
+        ));
+        // A sender that still puts the whole list in one snapshot omits `more`.
+        let legacy = serde_json::json!({"type": "service_snapshot", "services": [{"namespace": "app", "name": "web", "service": {}}]});
+        assert!(matches!(
+            serde_json::from_value::<Message>(legacy).unwrap(),
+            Message::ServiceSnapshot { services, more: false } if services.len() == 1
+        ));
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["future"] = serde_json::json!(true);
+        assert!(matches!(serde_json::from_value::<Message>(value).unwrap(), Message::ServiceSnapshot { .. }));
+    }
+
+    fn link(name: &str, pad: usize) -> ServiceLink {
+        ServiceLink {
+            namespace: "app".into(),
+            name: name.into(),
+            service: serde_json::json!({"metadata": {"name": name, "namespace": "app"}, "spec": {"clusterIP": "10.43.0.2", "note": "n".repeat(pad)}}),
+        }
+    }
+
+    #[test]
+    fn final_service_snapshot_can_use_the_entire_frame() {
+        let links = vec![link("web", 100)];
+        let full = Message::ServiceSnapshot { services: links.clone(), more: false };
+        let exactly = serde_json::to_vec(&full).unwrap().len() + 5;
+        let frames = service_snapshot_frames_limited(links, exactly).unwrap();
+        assert!(matches!(&frames[..], [Message::ServiceSnapshot { more: false, services }] if services.len() == 1));
+    }
+
+    #[test]
+    fn many_services_are_split_across_frames_until_the_last_batch() {
+        let links: Vec<_> = (0..12).map(|index| link(&format!("svc-{index:02}"), 80)).collect();
+        let frames = service_snapshot_frames_limited(links.clone(), 700).unwrap();
+        assert!(frames.len() > 1, "expected several batches, got {}", frames.len());
+        let mut restored = Vec::new();
+        for (index, frame) in frames.iter().enumerate() {
+            let Message::ServiceSnapshot { services, more } = frame else { panic!("snapshot") };
+            assert_eq!(*more, index + 1 != frames.len());
+            let payload = serde_json::to_vec(frame).unwrap();
+            assert!(payload.len() + 5 <= 700, "frame {} is {} bytes", index, payload.len() + 5);
+            restored.extend(services.clone());
+        }
+        assert_eq!(restored, links);
+        let one = service_snapshot_frames(vec![link("web", 0), link("db", 0)]).unwrap();
+        assert!(matches!(&one[..], [Message::ServiceSnapshot { more: false, services }] if services.len() == 2));
+        let empty = service_snapshot_frames(Vec::new()).unwrap();
+        assert!(matches!(&empty[..], [Message::ServiceSnapshot { more: false, services }] if services.is_empty()));
+        let error = service_snapshot_frames_limited(vec![link("huge", 4_000)], 700).unwrap_err();
+        assert!(error.to_string().contains("app/huge"), "{error}");
+        assert!(!error.to_string().contains("clusterIP"));
     }
 }

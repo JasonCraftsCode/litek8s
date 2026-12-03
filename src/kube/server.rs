@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,7 +62,7 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const CONTINUE_TTL_SECS: i64 = 300;
 const DEFAULT_WATCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const SERVICE_CIDR_PREFIX: &str = "10.43";
-const KUBERNETES_SERVICE_IP: &str = "10.43.0.1";
+pub(crate) const KUBERNETES_SERVICE_IP: &str = "10.43.0.1";
 /// 30000-32767.
 const NODE_PORTS: i64 = 2768;
 
@@ -416,14 +416,21 @@ impl ApiState {
 
     /// The `default/kubernetes` Endpoints and EndpointSlice: where pods reach
     /// this API server. Also the default ServiceCIDR.
-    fn publish_api_endpoints(&self, ip: &str, port: u16) -> Result<()> {
-        self.publish_api_endpoints_of(&[ip.to_string()], port)
+    fn publish_api_endpoint(&self, endpoint: Option<std::net::SocketAddrV4>) -> Result<()> {
+        match endpoint {
+            Some(endpoint) => self.publish_api_endpoints_of(&[*endpoint.ip()], endpoint.port()),
+            None => self.publish_api_endpoints_of(&[], 443),
+        }
     }
 
-    /// [`publish_api_endpoints`] for several API servers (HA).
-    fn publish_api_endpoints_of(&self, ips: &[String], port: u16) -> Result<()> {
+    /// `publish_api_endpoint` for the currently reachable HA members.
+    fn publish_api_endpoints_of(&self, ips: &[std::net::Ipv4Addr], port: u16) -> Result<()> {
         let addresses: Vec<Value> = ips.iter().map(|ip| json!({"ip": ip})).collect();
-        let subsets = json!([{"addresses": addresses, "ports": [{"name": "https", "port": port, "protocol": "TCP"}]}]);
+        let subsets = if addresses.is_empty() {
+            json!([])
+        } else {
+            json!([{"addresses": addresses, "ports": [{"name": "https", "port": port, "protocol": "TCP"}]}])
+        };
         let key = ObjectKey::new("", "endpoints", "default", "kubernetes");
         match self.store.get(&key) {
             Some(cur) if cur.get("subsets") == Some(&subsets) => {}
@@ -526,7 +533,8 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             .await
             .with_context(|| format!("failed to bind apiserver on {}", config.listen))?,
     };
-    let addr = listener.local_addr()?;
+    let primary_listener = ApiListener::inspect(&listener)?;
+    let addr = primary_listener.addr;
     let client_addr = if addr.ip().is_unspecified() {
         SocketAddr::new([127, 0, 0, 1].into(), addr.port())
     } else {
@@ -688,10 +696,14 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         tokio::spawn(expire_events(state.clone()));
         tokio::spawn(super::rbac::run_aggregation(state.clone()));
     }
-    if let Some(extra) = config.extra_listen {
-        let l = TcpListener::bind(extra).await.with_context(|| format!("failed to bind apiserver on {extra}"))?;
-        tokio::spawn(serve_listener(state.clone(), l));
-    }
+    let extra_listener = if let Some(extra) = config.extra_listen {
+        let listener = TcpListener::bind(extra).await.with_context(|| format!("failed to bind apiserver on {extra}"))?;
+        let coverage = ApiListener::inspect(&listener)?;
+        tokio::spawn(serve_listener(state.clone(), listener));
+        Some(coverage)
+    } else {
+        None
+    };
     super::metrics::spawn_memory_trim();
     if let Some(mut obs) = config.obs.take() {
         if obs.dir.is_none() {
@@ -733,13 +745,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             external_ip: config.node_external_ip.map(|ip| ip.to_string()),
             loadbalancer_ports: config.loadbalancer_ports,
         };
-        match super::agent::node_agent_with_integrations(config.runtime, Some(node_name), node_dir, network, None, config.node_integrations).await {
-            Ok(agent) => Some(agent),
-            Err(error) => {
-                eprintln!("apiserver: not running a local node: {error:#}");
-                None
-            }
-        }
+        accept_local_node(super::agent::node_agent_with_integrations(config.runtime, Some(node_name), node_dir, network, None, config.node_integrations).await)?
     } else {
         None
     };
@@ -777,22 +783,29 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         }
     }
 
-    // The port pods use: the in-cluster one when it could be bound.
-    let mut pod_port = addr.port();
+    // Use the actual listener, including a gateway socket only when it
+    // was bound or when the primary wildcard already listens there.
+    let mut pod_listener = primary_listener;
     if let Some(port) = config.in_cluster_port.filter(|p| *p != addr.port()) {
-        pod_port = bind_in_cluster(&state, addr, gateway, port).await.unwrap_or(addr.port());
-    } else if let Some(ip) = gateway.filter(|_| addr.ip().is_loopback()) {
-        // Pods cannot reach a loopback-only listener on a Linux host.
-        if let Ok(extra) = TcpListener::bind(SocketAddr::new(ip, addr.port())).await {
-            tokio::spawn(serve_listener(state.clone(), extra));
-        }
+        pod_listener = bind_in_cluster(&state, addr, gateway, port).await.unwrap_or(primary_listener);
     }
-    // Pods on other nodes reach this server (and its DNS) through the
-    // overlay at the local node's pod gateway.
-    if let (Some(agent), Some(gw)) = (&agent, gateway) {
-        if agent.has_overlay() {
-            let _ = state.overlay_endpoint.set((gw.to_string(), pod_port));
-        }
+    if pod_listener.addr == addr && let Some(ip) = gateway.filter(|_| addr.ip().is_loopback())
+        && let Ok(extra) = TcpListener::bind(SocketAddr::new(ip, addr.port())).await
+    {
+        pod_listener = ApiListener::inspect(&extra)?;
+        tokio::spawn(serve_listener(state.clone(), extra));
+    }
+    let pod_port = pod_listener.addr.port();
+    let gateway = match gateway {
+        Some(IpAddr::V4(ip)) => Some(ip),
+        _ => None,
+    };
+    let routed_gateway = gateway.filter(|gateway| pod_listener.ipv4.is_some_and(|listener| {
+        listener.ip().is_unspecified() || listener.ip() == gateway
+    }));
+    let overlay_gateway = routed_gateway.filter(|_| agent.as_ref().is_some_and(|agent| agent.has_overlay()));
+    if let Some(gateway) = overlay_gateway {
+        let _ = state.overlay_endpoint.set((gateway.to_string(), pod_port));
     }
     let advertise = config.advertise_address.clone().unwrap_or_else(|| node_ip.clone());
     eprintln!("apiserver: join nodes with: litek8s agent --join https://{advertise}:{} --token {}", addr.port(), state.agent_token());
@@ -806,13 +819,13 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         }
     }
     state.pod_port.store(pod_port, std::sync::atomic::Ordering::Relaxed);
-    let api_ip = gateway.map(|g| g.to_string()).unwrap_or_else(super::agent::local_ip);
-    if state.ha().is_some() {
-        // Pods on other nodes reach this server over the overlay, else at
-        // the node's address.
-        let ip = state.overlay_endpoint.get().map(|(ip, _)| ip.clone()).unwrap_or_else(|| node_ip.clone());
-        tokio::spawn(renew_server_lease(state.clone(), ip, pod_port));
-    } else if let Err(e) = state.publish_api_endpoints(&api_ip, pod_port) {
+    let ha = state.ha().is_some();
+    let api_endpoint = select_api_endpoint(
+        &node_ip, pod_listener, extra_listener, gateway, overlay_gateway, ha,
+    );
+    if ha {
+        tokio::spawn(renew_server_lease(state.clone(), api_endpoint));
+    } else if let Err(e) = state.publish_api_endpoint(api_endpoint) {
         eprintln!("apiserver: failed to publish the kubernetes endpoints: {e:#}");
     }
     // Cluster DNS, the overlay endpoint and the pod port are known.
@@ -846,6 +859,67 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ApiListener {
+    addr: SocketAddr,
+    ipv4: Option<SocketAddrV4>,
+}
+
+impl ApiListener {
+    fn inspect(listener: &TcpListener) -> std::io::Result<Self> {
+        let addr = listener.local_addr()?;
+        let ipv4 = match addr {
+            SocketAddr::V4(addr) => Some(addr),
+            SocketAddr::V6(addr) if addr.ip().is_unspecified()
+                && !socket2::SockRef::from(listener).only_v6()? =>
+            {
+                Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, addr.port()))
+            }
+            SocketAddr::V6(addr) => addr.ip().to_ipv4_mapped().map(|ip| SocketAddrV4::new(ip, addr.port())),
+        };
+        Ok(Self { addr, ipv4 })
+    }
+}
+
+/// The Kubernetes Service has one IPv4 ClusterIP. Use only listeners
+/// that cover IPv4. In HA a bridge address is useful to other nodes only
+/// when WireGuard advertises the route.
+fn select_api_endpoint(
+    node_ip: &str,
+    primary: ApiListener,
+    extra: Option<ApiListener>,
+    gateway: Option<Ipv4Addr>,
+    overlay_gateway: Option<Ipv4Addr>,
+    ha: bool,
+) -> Option<SocketAddrV4> {
+    let preferred = if ha { overlay_gateway } else { gateway };
+    [Some(primary), extra].into_iter().flatten().find_map(|listener| {
+        let bound = listener.ipv4?;
+        let ip = if bound.ip().is_unspecified() {
+            preferred.or_else(|| node_ip.parse().ok())?
+        } else {
+            *bound.ip()
+        };
+        if ip.is_unspecified() || ip.is_loopback() || (ha && gateway == Some(ip) && overlay_gateway.is_none()) {
+            return None;
+        }
+        Some(SocketAddrV4::new(ip, bound.port()))
+    })
+}
+
+/// A requested local node that cannot take over external Service forwarding
+/// fails startup. Other node failures still leave the API server running.
+fn accept_local_node<T>(started: Result<T, anyhow::Error>) -> Result<Option<T>> {
+    match started {
+        Ok(node) => Ok(Some(node)),
+        Err(error) if super::agent::is_external_takeover(&error) => Err(error),
+        Err(error) => {
+            eprintln!("apiserver: not running a local node: {error:#}");
+            Ok(None)
+        }
+    }
+}
+
 /// What only the leader runs (HA): the objects every cluster has, the
 /// controllers, Event expiry and the `kubernetes` Service's endpoints.
 async fn leader_tasks(state: Arc<ApiState>) {
@@ -866,25 +940,29 @@ const SERVER_ENDPOINT_ANNOTATION: &str = "litek8s.dev/pod-endpoint";
 const SERVER_LEASE_SECS: i64 = 30;
 
 /// Keep this server's Lease fresh (HA), as kube-apiserver's identity leases.
-async fn renew_server_lease(state: Arc<ApiState>, ip: String, port: u16) {
+async fn renew_server_lease(state: Arc<ApiState>, endpoint: Option<std::net::SocketAddrV4>) {
     let Some(cluster) = state.ha() else { return };
     let name = format!("{SERVER_LEASE_PREFIX}{}", cluster.name);
     let mut tick = tokio::time::interval(Duration::from_secs(10));
     loop {
         tick.tick().await;
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-        let endpoint = format!("{ip}:{port}");
+        let annotations = endpoint.map_or_else(|| json!({}), |endpoint| json!({SERVER_ENDPOINT_ANNOTATION: endpoint.to_string()}));
         let result = match state.get_object("coordination.k8s.io", "leases", "kube-system", &name) {
             Some(mut lease) => {
                 lease["spec"]["renewTime"] = json!(now);
-                lease["metadata"]["annotations"][SERVER_ENDPOINT_ANNOTATION] = json!(endpoint);
+                if let Some(endpoint) = endpoint {
+                    lease["metadata"]["annotations"][SERVER_ENDPOINT_ANNOTATION] = json!(endpoint.to_string());
+                } else if let Some(annotations) = lease.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut) {
+                    annotations.remove(SERVER_ENDPOINT_ANNOTATION);
+                }
                 state.update_object("coordination.k8s.io", "leases", lease).map(|_| ())
             }
             None => {
                 let lease = json!({
                     "apiVersion": "coordination.k8s.io/v1",
                     "kind": "Lease",
-                    "metadata": {"name": name, "namespace": "kube-system", "labels": {"apiserver.kubernetes.io/identity": "kube-apiserver"}, "annotations": {SERVER_ENDPOINT_ANNOTATION: endpoint}},
+                    "metadata": {"name": name, "namespace": "kube-system", "labels": {"apiserver.kubernetes.io/identity": "kube-apiserver"}, "annotations": annotations},
                     "spec": {"holderIdentity": cluster.name, "leaseDurationSeconds": SERVER_LEASE_SECS, "renewTime": now, "acquireTime": now},
                 });
                 state.create_object("coordination.k8s.io", "leases", Some("kube-system"), lease).map(|_| ())
@@ -906,7 +984,7 @@ async fn publish_server_endpoints(state: Arc<ApiState>) {
         tick.tick().await;
         let (leases, _) = state.store.list("coordination.k8s.io", "leases", Some("kube-system"));
         let now = chrono::Utc::now();
-        let mut endpoints: Vec<(String, u16)> = leases
+        let mut endpoints: Vec<std::net::SocketAddrV4> = leases
             .iter()
             .filter(|l| name_of(l).starts_with(SERVER_LEASE_PREFIX))
             .filter(|l| {
@@ -916,11 +994,12 @@ async fn publish_server_endpoints(state: Arc<ApiState>) {
                     .is_some_and(|t| (now - t.with_timezone(&chrono::Utc)).num_seconds() < SERVER_LEASE_SECS)
             })
             .filter_map(|l| l.pointer(&format!("/metadata/annotations/{}", SERVER_ENDPOINT_ANNOTATION.replace('/', "~1"))).and_then(Value::as_str).map(str::to_string))
-            .filter_map(|e| e.rsplit_once(':').and_then(|(ip, port)| Some((ip.to_string(), port.parse().ok()?))))
+            .filter_map(|endpoint| endpoint.parse().ok())
+            .filter(|endpoint: &std::net::SocketAddrV4| !endpoint.ip().is_unspecified() && !endpoint.ip().is_loopback())
             .collect();
         endpoints.sort();
-        let Some(port) = endpoints.first().map(|(_, p)| *p) else { continue };
-        let ips: Vec<String> = endpoints.into_iter().filter(|(_, p)| *p == port).map(|(ip, _)| ip).collect();
+        let port = endpoints.first().map_or(443, std::net::SocketAddrV4::port);
+        let ips: Vec<_> = endpoints.into_iter().filter(|endpoint| endpoint.port() == port).map(|endpoint| *endpoint.ip()).collect();
         if let Err(e) = state.publish_api_endpoints_of(&ips, port) {
             eprintln!("apiserver: failed to publish the kubernetes endpoints: {e:#}");
         }
@@ -956,38 +1035,39 @@ async fn follow_crds(state: Arc<ApiState>) {
 /// Serve the API on `port` for pods. On a Linux host pods reach the host at
 /// the Docker gateway address, so that is tried first; with a VM-backed
 /// Docker they arrive through loopback.
-async fn bind_in_cluster(state: &Arc<ApiState>, addr: SocketAddr, gateway: Option<std::net::IpAddr>, port: u16) -> Option<u16> {
+async fn bind_in_cluster(state: &Arc<ApiState>, addr: SocketAddr, gateway: Option<std::net::IpAddr>, port: u16) -> Option<ApiListener> {
     let serve_also_on = |listener: TcpListener, loopback_only: bool| {
         tokio::spawn(serve_listener_filtered(state.clone(), listener, loopback_only));
     };
-    let mut bound = false;
+    let mut gateway_listener = None;
     if let Some(ip) = gateway.filter(|_| addr.ip().is_loopback()) {
         if let Ok(l) = TcpListener::bind(SocketAddr::new(ip, port)).await {
+            gateway_listener = ApiListener::inspect(&l).ok();
             serve_also_on(l, false);
-            bound = true;
         }
     }
     match TcpListener::bind(SocketAddr::new(addr.ip(), port)).await {
         Ok(l) => {
+            let bound = ApiListener::inspect(&l).ok();
             serve_also_on(l, false);
-            return Some(port);
+            return gateway_listener.or(bound);
         }
         // macOS lets unprivileged processes bind low ports only on the
         // wildcard address. Keep the API as private as the main listener:
         // when that is loopback, accept loopback peers only.
-        Err(_) if addr.ip().is_loopback() && !bound => {
+        Err(_) if addr.ip().is_loopback() && gateway_listener.is_none() => {
             match TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await {
                 Ok(l) => {
                     serve_also_on(l, true);
-                    return Some(port);
+                    return Some(ApiListener { addr: SocketAddr::new(addr.ip(), port), ipv4: None });
                 }
                 Err(e) => eprintln!("apiserver: in-cluster port {port} unavailable ({e}); pods use {}", addr.port()),
             }
         }
-        Err(e) if !bound => eprintln!("apiserver: in-cluster port {port} unavailable ({e}); pods use {}", addr.port()),
+        Err(e) if gateway_listener.is_none() => eprintln!("apiserver: in-cluster port {port} unavailable ({e}); pods use {}", addr.port()),
         Err(_) => {}
     }
-    bound.then_some(port)
+    gateway_listener
 }
 
 /// Accept connections on an already-bound listener (used by tests).
@@ -2024,6 +2104,7 @@ pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Op
             "podNetwork": state.node_integrations.pod_network,
             "policyProvider": state.node_integrations.policy_provider,
             "networkProfile": state.node_integrations.network_profile(),
+            "serviceDataplane": state.node_integrations.service_dataplane,
             "localProvisioner": state.integrations.local_provisioner,
             "enableCsi": state.integrations.enable_csi,
             "hpaController": state.integrations.hpa_controller,
@@ -6400,6 +6481,64 @@ mod tests {
         assert_eq!(marked["metadata"]["deletionGracePeriodSeconds"], 1);
         assert!(api.store().get(&key).is_some());
         Ok(())
+    }
+
+    #[test]
+    fn kubernetes_service_publishes_only_a_reachable_ipv4_listener() {
+        let coverage = |bound: &str| {
+            let addr: SocketAddr = bound.parse().unwrap();
+            ApiListener { addr, ipv4: match addr { SocketAddr::V4(addr) => Some(addr), _ => None } }
+        };
+        let target = |bound: &str, extra: Option<&str>, gateway: Option<&str>, overlay: bool, ha: bool| {
+            let gateway = gateway.map(|ip| ip.parse().unwrap());
+            select_api_endpoint("192.168.1.20", coverage(bound), extra.map(coverage), gateway, gateway.filter(|_| overlay), ha)
+        };
+        let published = target("10.8.0.5:6443", None, Some("10.42.0.1"), false, false);
+        assert_eq!(published, Some("10.8.0.5:6443".parse().unwrap()));
+        assert_eq!(target("0.0.0.0:6443", None, None, false, false), Some("192.168.1.20:6443".parse().unwrap()));
+        assert_eq!(target("0.0.0.0:6443", None, Some("10.42.0.1"), false, true), Some("192.168.1.20:6443".parse().unwrap()));
+        assert_eq!(target("0.0.0.0:6443", None, Some("10.42.0.1"), true, true), Some("10.42.0.1:6443".parse().unwrap()));
+        assert_eq!(target("10.42.0.1:443", None, Some("10.42.0.1"), false, false), Some("10.42.0.1:443".parse().unwrap()));
+        assert_eq!(target("127.0.0.1:6443", None, None, false, false), None);
+        assert_eq!(target("127.0.0.1:6443", Some("10.31.0.12:7443"), None, false, false), Some("10.31.0.12:7443".parse().unwrap()));
+        assert_eq!(target("[2001:db8::5]:6443", None, None, false, false), None);
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.publish_api_endpoint(published).unwrap();
+        let eps = api.get_object("", "endpoints", "default", "kubernetes").unwrap();
+        assert_eq!(eps.pointer("/subsets/0/addresses/0/ip"), Some(&json!("10.8.0.5")));
+        assert_eq!(eps.pointer("/subsets/0/ports/0/port"), Some(&json!(6443)));
+        api.publish_api_endpoint(None).unwrap();
+        let eps = api.get_object("", "endpoints", "default", "kubernetes").unwrap();
+        assert_eq!(eps["subsets"], json!([]));
+        let slice = api.get_object("discovery.k8s.io", "endpointslices", "default", "kubernetes").unwrap();
+        assert_eq!(slice["addressType"], "IPv4");
+        assert_eq!(slice["endpoints"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn dual_stack_api_wildcard_covers_the_ipv4_service() -> anyhow::Result<()> {
+        for ipv6_only in [false, true] {
+            let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
+            socket.set_only_v6(ipv6_only)?;
+            socket.set_nonblocking(true)?;
+            socket.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)).into())?;
+            socket.listen(1)?;
+            let listener = TcpListener::from_std(socket.into())?;
+            let coverage = ApiListener::inspect(&listener)?;
+            let expected = (!ipv6_only).then(|| SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), coverage.addr.port()));
+            assert_eq!(select_api_endpoint("192.168.1.20", coverage, None, None, None, true), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn requested_external_node_takeover_failure_stops_startup() {
+        let takeover = anyhow::Error::from(super::super::agent::ExternalTakeover {
+            message: "bundled Service chain LITEK8S-SERVICES remains in iptables nat".into(),
+        });
+        assert!(accept_local_node::<()>(Err(takeover)).is_err());
+        assert!(accept_local_node::<()>(Err(anyhow::anyhow!("runtime missing"))).unwrap().is_none());
+        assert!(accept_local_node(Ok(())).unwrap().is_some());
     }
 
     #[test]

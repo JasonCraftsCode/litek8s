@@ -601,7 +601,7 @@ pub(crate) async fn apply_rules_on_host(rules: &str, external_subnet: Option<sup
     if let Some(subnet) = external_subnet {
         // Pods on the same CNI link can reply directly to each other.
         // Masquerade local Service connections so replies go through conntrack.
-        let hairpin = "LITEK8S-SERVICE-SNAT";
+        let hairpin = super::proxy::HAIRPIN_CHAIN;
         setup.push_str(&format!(
             "; iptables -w -t nat -N {hairpin} 2>/dev/null; \
              iptables -w -t nat -C POSTROUTING -j {hairpin} 2>/dev/null || iptables -w -t nat -I POSTROUTING 1 -j {hairpin}"
