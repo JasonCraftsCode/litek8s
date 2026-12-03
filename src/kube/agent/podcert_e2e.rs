@@ -21,6 +21,7 @@ use crate::kube::{ApiState, certificates, x509};
 pub(super) struct FakeRuntime {
     containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
+    pub(super) service_rules: Mutex<Vec<String>>,
 }
 
 impl PodRuntime for FakeRuntime {
@@ -86,7 +87,8 @@ impl PodRuntime for FakeRuntime {
     async fn stats(&self, _: &str) -> Result<Option<(u64, u64)>> {
         Ok(None)
     }
-    async fn apply_service_rules(&self, _: &str) -> Result<()> {
+    async fn apply_service_rules(&self, rules: &str) -> Result<()> {
+        self.service_rules.lock().unwrap().push(rules.to_string());
         Ok(())
     }
     async fn host_gateway_ip(&self) -> Result<String> {

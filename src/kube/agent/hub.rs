@@ -11,7 +11,8 @@
 //! (after a grace period, so a laptop that sleeps or a node that restarts
 //! quickly keeps its pods).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -457,6 +458,25 @@ fn set_runtime_unready(status: &mut Value) -> bool {
     true
 }
 
+fn peer_node_ips(node: &Value) -> Vec<Ipv4Addr> {
+    let mut internal = BTreeSet::new();
+    let mut external = BTreeSet::new();
+    for address in node.pointer("/status/addresses").and_then(Value::as_array).into_iter().flatten() {
+        let Ok(ip) = util::s(address, "/address").parse::<Ipv4Addr>() else { continue };
+        match util::s(address, "/type") {
+            "InternalIP" => {
+                internal.insert(ip);
+            }
+            "ExternalIP" => {
+                external.insert(ip);
+            }
+            _ => {}
+        }
+    }
+    external.retain(|ip| !internal.contains(ip));
+    internal.into_iter().chain(external).collect()
+}
+
 /// The overlay as `node` should set it up: every other node (key,
 /// endpoints, CIDR, and the relay to go through when there is no direct
 /// path), and whether `node` relays for others.
@@ -479,10 +499,7 @@ fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
                 public_key: annotation(ANNOTATION_PUBLIC_KEY)?,
                 endpoint: annotation(ANNOTATION_ENDPOINT)?,
                 pod_cidr: util::s(n, "/spec/podCIDR").to_string(),
-                node_ips: n.pointer("/status/addresses").and_then(Value::as_array).into_iter().flatten()
-                    .filter(|address| matches!(util::s(address, "/type"), "InternalIP" | "ExternalIP"))
-                    .filter_map(|address| util::s(address, "/address").parse().ok())
-                    .collect::<std::collections::BTreeSet<_>>().into_iter().collect(),
+                node_ips: peer_node_ips(n),
                 endpoints: relay::observed_endpoints(&mesh, &name),
                 via,
                 server: mesh.iter().any(|m| m.name == name && m.server),
@@ -1407,5 +1424,23 @@ mod tests {
         assert!(matches!(msgs[0], Message::Welcome { network_policy: false, .. }));
         assert!(!msgs.iter().any(|m| rules_of(m).is_some()));
         server.abort();
+    }
+
+    #[test]
+    fn peer_node_ips_orders_internal_before_external() {
+        let node = json!({
+            "status": {
+                "addresses": [
+                    {"type": "ExternalIP", "address": "20.0.0.1"},
+                    {"type": "Hostname", "address": "lk1"},
+                    {"type": "InternalIP", "address": "192.168.77.81"},
+                    {"type": "ExternalIP", "address": "192.168.77.81"}
+                ]
+            }
+        });
+        assert_eq!(
+            peer_node_ips(&node),
+            [Ipv4Addr::new(192, 168, 77, 81), Ipv4Addr::new(20, 0, 0, 1)]
+        );
     }
 }

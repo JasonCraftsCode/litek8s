@@ -24,7 +24,7 @@ pub(crate) use transparent::cleanup as cleanup_peer_node_ports;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,21 @@ struct Services {
     stale: HashSet<(String, String)>,
 }
 
+impl Services {
+    fn port(&self, listen_port: u16, kind: PortKind) -> Option<(&Value, Option<&Value>, &Value)> {
+        self.entries.values().find_map(|(svc, endpoints)| {
+            let field = match kind {
+                PortKind::NodePort if has_node_ports(svc) => "/nodePort",
+                PortKind::LoadBalancer if service::owned_load_balancer(svc, self.owner) => "/port",
+                _ => return None,
+            };
+            let port = svc.pointer("/spec/ports")?.as_array()?.iter()
+                .find(|p| matches!(s(p, "/protocol"), "" | "TCP") && port_number(p, field) == Some(listen_port))?;
+            Some((svc, endpoints.as_ref(), port))
+        })
+    }
+}
+
 struct PortListener {
     kind: PortKind,
     task: JoinHandle<()>,
@@ -66,6 +81,7 @@ struct PodNetworks {
     local: Vec<(u32, u8)>,
     peers: Vec<(u32, u8)>,
     node_destinations: BTreeSet<Ipv4Addr>,
+    direct_peers: HashMap<String, Vec<Ipv4Addr>>,
 }
 
 #[derive(Default)]
@@ -96,6 +112,13 @@ pub(crate) struct Proxy {
 struct Backend {
     ip: String,
     port: u16,
+    node: Option<String>,
+}
+
+struct PortTarget {
+    backends: Vec<Backend>,
+    affinity: Option<u64>,
+    external_local: bool,
 }
 
 fn ipv4_network(cidr: &str) -> Option<(u32, u8)> {
@@ -130,7 +153,8 @@ fn backends(svc_port: &Value, endpoints: Option<&Value>, node: Option<&str>) -> 
         let Some(port) = port else { continue };
         for addr in subset.get("addresses").and_then(Value::as_array).into_iter().flatten() {
             if let Some(ip) = addr.get("ip").and_then(Value::as_str).filter(|_| node.is_none_or(|node| s(addr, "/nodeName") == node)) {
-                out.push(Backend { ip: ip.to_string(), port: port as u16 });
+                let backend_node = addr.get("nodeName").and_then(Value::as_str).map(str::to_string);
+                out.push(Backend { ip: ip.to_string(), port: port as u16, node: backend_node });
             }
         }
     }
@@ -185,40 +209,45 @@ impl Proxy {
         }
     }
 
-    /// Replace Pod source networks and the separate list of NodePort
-    /// destinations at the same time as the peer list changes.
-    pub(crate) fn replace_peers(
-        &self,
-        cidrs: impl IntoIterator<Item = impl AsRef<str>>,
-        destinations: impl IntoIterator<Item = Ipv4Addr>,
-    ) {
+    /// Replace Pod source networks, peer NodePort destinations, and direct
+    /// peer node addresses at the same time as the peer list changes.
+    pub(crate) fn replace_peers(&self, peer_list: &[super::overlay::NodePeer]) {
         let mut peers = Vec::new();
-        for cidr in cidrs {
-            if let Some(net) = ipv4_network(cidr.as_ref()) {
-                if !peers.contains(&net) {
-                    peers.push(net);
-                }
+        let mut destinations = BTreeSet::new();
+        let mut direct_peers: HashMap<String, Vec<Ipv4Addr>> = HashMap::new();
+        let valid_ip = |ip: &Ipv4Addr| {
+            !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
+        };
+        for peer in peer_list {
+            if let Some(net) = ipv4_network(&peer.pod_cidr) && !peers.contains(&net) {
+                peers.push(net);
+            }
+            if peer.name == self.node {
+                continue;
+            }
+            let ips: Vec<Ipv4Addr> = peer.node_ips.iter().copied().filter(valid_ip).collect();
+            destinations.extend(ips.iter().copied());
+            if peer.via.is_none() && !ips.is_empty() {
+                direct_peers.insert(peer.name.clone(), ips);
             }
         }
-        let destinations = destinations.into_iter().filter(|ip| {
-            !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
-        }).collect();
         let mut networks = self.pod_networks.lock().unwrap();
-        if networks.peers != peers || networks.node_destinations != destinations {
+        if networks.peers != peers || networks.node_destinations != destinations || networks.direct_peers != direct_peers {
             networks.peers = peers;
             networks.node_destinations = destinations;
+            networks.direct_peers = direct_peers;
             self.changed.notify_one();
         }
     }
 
-    /// Host traffic and pod clients keep cluster-wide endpoints. A LAN
-    /// client, and a remote host, do not.
-    ///
-    /// `arrived_on` is the address the accepted socket was reached on. With
-    /// `--publish all`, a Linux dev host dialing its own LAN address is
-    /// that address on both sides, while the proxy's node address is the
-    /// cell's. An external client of the same listener has a different peer.
-    fn local_traffic_source(&self, source: IpAddr, arrived_on: Option<IpAddr>) -> bool {
+    fn is_pod_network_ip(&self, ip: Ipv4Addr) -> bool {
+        let nets = self.pod_networks.lock().unwrap();
+        nets.local.iter().chain(nets.peers.iter()).any(|net| ipv4_network_contains(*net, ip))
+    }
+
+    /// True when the client is a process in this node's own network namespace
+    /// (including `hostNetwork` pods), not a pod sandbox or a remote host.
+    fn local_host_source(&self, source: IpAddr, arrived_on: Option<IpAddr>) -> bool {
         let source = source.to_canonical();
         if source.is_loopback() || self.node_ip == Some(source) {
             return true;
@@ -230,11 +259,51 @@ impl Proxy {
             return true;
         }
         let IpAddr::V4(ip) = source else { return false };
-        let pod = {
-            let nets = self.pod_networks.lock().unwrap();
-            nets.local.iter().chain(nets.peers.iter()).any(|net| ipv4_network_contains(*net, ip))
+        super::local_ipv4_addresses().contains(&ip)
+    }
+
+    /// Host traffic and pod clients keep cluster-wide endpoints. A LAN
+    /// client, and a remote host, do not.
+    ///
+    /// `arrived_on` is the address the accepted socket was reached on. With
+    /// `--publish all`, a Linux dev host dialing its own LAN address is
+    /// that address on both sides, while the proxy's node address is the
+    /// cell's. An external client of the same listener has a different peer.
+    fn local_traffic_source(&self, source: IpAddr, arrived_on: Option<IpAddr>) -> bool {
+        matches!(source.to_canonical(), IpAddr::V4(ip) if self.is_pod_network_ip(ip))
+            || self.local_host_source(source, arrived_on)
+    }
+
+    /// The non-loopback, non-pod IPv4 address of this node to preserve as the
+    /// source for same-node host traffic.
+    fn preserved_host_source(&self, source: IpAddr) -> Option<Ipv4Addr> {
+        if !self.local_host_source(source, None) {
+            return None;
+        }
+        let usable = |ip: IpAddr| match ip.to_canonical() {
+            IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() && !self.is_pod_network_ip(v4) => Some(v4),
+            _ => None,
         };
-        pod || super::local_ipv4_addresses().contains(&ip)
+        usable(source).or_else(|| self.node_ip.and_then(usable))
+    }
+
+    /// The WireGuard pod route expects a pod-network source. A host client
+    /// can instead use the selected peer's NodePort over the underlay. Its
+    /// Local-policy DNAT delivers the connection with the originating node IP.
+    fn peer_node_ports(&self, node: &str, port: u16, source: Ipv4Addr, arrived_on: Option<IpAddr>) -> Vec<SocketAddrV4> {
+        let Some(peer_ips) = self.pod_networks.lock().unwrap().direct_peers.get(node).cloned() else {
+            return Vec::new();
+        };
+        let local_ips = super::local_ipv4_addresses();
+        peer_ips
+            .into_iter()
+            .filter(|ip| {
+                let addr = IpAddr::V4(*ip);
+                *ip != source && Some(addr) != self.node_ip && Some(addr) != arrived_on
+                    && !local_ips.contains(ip) && !self.is_pod_network_ip(*ip)
+            })
+            .map(|ip| SocketAddrV4::new(ip, port))
+            .collect()
     }
 
     pub(crate) fn welcome(&self, owner: Option<LoadBalancerOwner>) {
@@ -284,7 +353,8 @@ impl Proxy {
     /// waits for its TCP timeout (about two minutes on Linux), an app that
     /// starts before its database included.
     fn rules(&self, external_ports: Option<&BTreeMap<u16, PortKind>>) -> String {
-        let mut out = format!("*nat\n:{CHAIN} - [0:0]\n");
+        // Flush the external rules as well when a runtime stops using them.
+        let mut out = format!("*nat\n:{CHAIN} - [0:0]\n:{LOCAL_EXTERNAL_CHAIN} - [0:0]\n");
         let mut reject = String::new();
         let services = self.services.lock().unwrap();
         for ((ns, name), (svc, eps)) in &services.entries {
@@ -333,7 +403,6 @@ impl Proxy {
     /// the destination translation on the reply. Node and pod sources
     /// continue to use the listeners' cluster-wide routing.
     fn local_external_rules(&self, out: &mut String, services: &Services, bound: &BTreeMap<u16, PortKind>) {
-        let _ = writeln!(out, ":{LOCAL_EXTERNAL_CHAIN} - [0:0]");
         if bound.is_empty() {
             return;
         }
@@ -345,10 +414,11 @@ impl Proxy {
                 let _ = writeln!(out, "-A {LOCAL_EXTERNAL_CHAIN} -s {ip}/{bits} -j RETURN");
             }
         }
+        // A bound port belongs to the first matching Service, even when
+        // that Service has no local backends or uses Cluster policy.
+        let mut claimed = BTreeSet::new();
         for (svc, endpoints) in services.entries.values() {
-            if !service::external_traffic_local(svc) {
-                continue;
-            }
+            let external_local = service::external_traffic_local(svc);
             for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
                 if !matches!(s(port, "/protocol"), "" | "TCP") {
                     continue;
@@ -360,11 +430,14 @@ impl Proxy {
                     service::owned_load_balancer(svc, services.owner)
                         && bound.get(port) == Some(&PortKind::LoadBalancer)
                 });
-                let backends: Vec<_> = backends(port, endpoints.as_ref(), Some(&self.node))
-                    .into_iter()
-                    .filter(|backend| backend.ip.parse::<Ipv4Addr>().is_ok())
-                    .collect();
                 for published in [node_port, load_balancer].into_iter().flatten() {
+                    if !claimed.insert(published) || !external_local {
+                        continue;
+                    }
+                    let backends: Vec<_> = backends(port, endpoints.as_ref(), Some(&self.node))
+                        .into_iter()
+                        .filter(|backend| backend.ip.parse::<Ipv4Addr>().is_ok())
+                        .collect();
                     let matching = format!("-p tcp -m tcp --dport {published}");
                     dnat_backends(out, LOCAL_EXTERNAL_CHAIN, &matching, ("external", u64::from(published)), &backends, affinity_seconds(svc));
                 }
@@ -374,26 +447,22 @@ impl Proxy {
 
     /// Resolve the current target at accept time so a listener can be reused
     /// when a different Service takes over the same port.
-    fn port_target(&self, listen_port: u16, kind: PortKind, source: IpAddr, arrived_on: Option<IpAddr>) -> (Vec<Backend>, Option<u64>) {
+    fn port_target(&self, listen_port: u16, kind: PortKind, source: IpAddr, arrived_on: Option<IpAddr>) -> PortTarget {
         // Host-originated and pod-originated connections use cluster
         // endpoints even when external traffic is restricted to local
         // endpoints. A LAN client does not.
         let services = self.services.lock().unwrap();
-        for (svc, eps) in services.entries.values() {
-            let field = match kind {
-                PortKind::NodePort if has_node_ports(svc) => "/nodePort",
-                PortKind::LoadBalancer if service::owned_load_balancer(svc, services.owner) => "/port",
-                _ => continue,
-            };
-            let port = svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten()
-                .find(|p| matches!(s(p, "/protocol"), "" | "TCP") && port_number(p, field) == Some(listen_port));
-            if let Some(port) = port {
-                let local = (service::external_traffic_local(svc) && !self.local_traffic_source(source, arrived_on))
-                    .then_some(self.node.as_str());
-                return (backends(port, eps.as_ref(), local), affinity_seconds(svc));
-            }
+        let Some((svc, endpoints, port)) = services.port(listen_port, kind) else {
+            return PortTarget { backends: Vec::new(), affinity: None, external_local: false };
+        };
+        let external_local = service::external_traffic_local(svc);
+        let local = (external_local && !self.local_traffic_source(source, arrived_on))
+            .then_some(self.node.as_str());
+        PortTarget {
+            backends: backends(port, endpoints, local),
+            affinity: affinity_seconds(svc),
+            external_local,
         }
-        (Vec::new(), None)
     }
 
     fn health_check(&self, listen_port: u16) -> (usize, bool, Value) {
@@ -444,7 +513,7 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
                 _ = proxy.changed.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
-        } else {
+        } else if !applied.is_empty() {
             proxy.changed.notified().await;
         }
         // Debounce: a rollout changes many endpoints at once.
@@ -463,7 +532,9 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
                 .collect()
         });
         let rules = proxy.rules(bound.as_ref());
-        if rules != applied && (!applied.is_empty() || rules.contains(" -j DNAT ") || rules.contains(" -j REJECT")) {
+        // Reconcile even an empty initial snapshot after a restart. Kernel
+        // rules from the previous process can outlive its listeners.
+        if rules != applied {
             match rt.apply_service_rules(&rules).await {
                 Ok(()) => applied = rules,
                 Err(e) => {
@@ -497,7 +568,7 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
     }
 }
 
-fn sync_ports(proxy: &Arc<Proxy>, host: bool, publish_lb: bool, transparent: bool) -> bool {
+fn sync_ports(proxy: &Arc<Proxy>, host: bool, publish_lb: bool, bundled: bool) -> bool {
     let wanted = proxy.wanted_ports(publish_lb);
     let mut retry = false;
     let mut listeners = proxy.listeners(host).lock().unwrap();
@@ -517,12 +588,12 @@ fn sync_ports(proxy: &Arc<Proxy>, host: bool, publish_lb: bool, transparent: boo
             (tokio::spawn(async move {
                 let bound = tokio::task::spawn_blocking(move || crate::dev::broker::bind_host_port(port)).await;
                 if let Some(listener) = bound.ok().flatten().and_then(|l| TcpListener::from_std(l).ok()) {
-                    serve_port(proxy, listener, port, true).await;
+                    serve_port(proxy, listener, port, true, false).await;
                 }
             }), false)
         } else {
-            match bind_node_port(port, transparent) {
-                Ok((listener, transparent)) => (tokio::spawn(serve_port(proxy, listener, port, false)), transparent),
+            match bind_node_port(port, bundled) {
+                Ok((listener, transparent)) => (tokio::spawn(serve_port(proxy, listener, port, false, bundled)), transparent),
                 Err(error) => {
                     eprintln!("node-agent: {kind:?} port {port} unavailable: {error}");
                     retry |= kind == PortKind::NodePort;
@@ -577,7 +648,22 @@ async fn serve_health_check(proxy: Arc<Proxy>, stream: TcpStream, port: u16) {
     let _ = tokio::time::timeout(Duration::from_secs(5), http.serve_connection(TokioIo::new(stream), responder)).await;
 }
 
-async fn serve_port(proxy: Arc<Proxy>, listener: TcpListener, port: u16, host: bool) {
+async fn connect_from(source: Ipv4Addr, destinations: &[SocketAddrV4]) -> Option<TcpStream> {
+    // Share the timeout across all addresses so an unreachable peer does
+    // not eat the client's entire connect budget before the overlay fallback.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        for &dest in destinations {
+            let socket = tokio::net::TcpSocket::new_v4().ok()?;
+            socket.bind(SocketAddrV4::new(source, 0).into()).ok()?;
+            if let Ok(stream) = socket.connect(dest.into()).await {
+                return Some(stream);
+            }
+        }
+        None
+    }).await.ok().flatten()
+}
+
+async fn serve_port(proxy: Arc<Proxy>, listener: TcpListener, port: u16, host: bool, bundled: bool) {
     let mut next = 0usize;
     let mut sticky: HashMap<std::net::IpAddr, (Backend, std::time::Instant)> = HashMap::new();
     loop {
@@ -589,32 +675,49 @@ async fn serve_port(proxy: Arc<Proxy>, listener: TcpListener, port: u16, host: b
             tokio::spawn(serve_health_check(proxy.clone(), client, port));
             continue;
         }
-        let (backends, affinity) = proxy.port_target(port, kind, peer.ip(), arrived_on);
-        if backends.is_empty() {
+        let target = proxy.port_target(port, kind, peer.ip(), arrived_on);
+        if target.backends.is_empty() {
             continue;
         }
-        let remembered = affinity.and_then(|secs| {
+        let remembered = target.affinity.and_then(|secs| {
             sticky
                 .get(&peer.ip())
-                .filter(|(b, at)| at.elapsed().as_secs() < secs && backends.contains(b))
+                .filter(|(b, at)| at.elapsed().as_secs() < secs && target.backends.contains(b))
                 .map(|(b, _)| b.clone())
         });
         let b = match remembered {
             Some(b) => b,
             None => {
-                let b = backends[next % backends.len()].clone();
+                let b = target.backends[next % target.backends.len()].clone();
                 next = next.wrapping_add(1);
                 b
             }
         };
-        if affinity.is_some() {
+        if target.affinity.is_some() {
             sticky.insert(peer.ip(), (b.clone(), std::time::Instant::now()));
         }
-        let in_pod = proxy.in_pod.get().cloned();
         let direct = proxy.direct.load(std::sync::atomic::Ordering::Relaxed);
+        let host_route = if bundled && !host && kind == PortKind::NodePort && target.external_local {
+            proxy.preserved_host_source(peer.ip()).zip(b.node.as_deref()).map(|(source, node)| {
+                let destinations = if node == proxy.node {
+                    b.ip.parse::<Ipv4Addr>().ok().map(|ip| SocketAddrV4::new(ip, b.port)).into_iter().collect()
+                } else {
+                    proxy.peer_node_ports(node, port, source, arrived_on)
+                };
+                (source, destinations)
+            })
+        } else {
+            None
+        };
+        let in_pod = proxy.in_pod.get().cloned();
         tokio::spawn(async move {
             let _ = client.set_nodelay(true);
             let connect = async {
+                if let Some((source, destinations)) = host_route
+                    && let Some(stream) = connect_from(source, &destinations).await
+                {
+                    return Ok(Ok(stream));
+                }
                 if !direct && super::probe::is_unroutable(&b.ip) {
                     return Err(());
                 }
@@ -701,6 +804,19 @@ mod tests {
         assert!(!proxy.rules(None).contains("-d 10.42.0.9/32"));
     }
 
+    fn test_peer(name: &str, pod_cidr: &str, node_ips: &[Ipv4Addr], via: Option<&str>) -> super::super::overlay::NodePeer {
+        super::super::overlay::NodePeer {
+            name: name.into(),
+            public_key: String::new(),
+            endpoint: String::new(),
+            pod_cidr: pod_cidr.into(),
+            node_ips: node_ips.to_vec(),
+            endpoints: Vec::new(),
+            via: via.map(str::to_string),
+            server: false,
+        }
+    }
+
     #[test]
     fn spreads_cluster_ips_over_ready_endpoints() {
         let proxy = Proxy::default();
@@ -713,7 +829,7 @@ mod tests {
         assert!(rules.ends_with("COMMIT\n"));
         assert!(!rules.contains("REJECT"), "{rules}");
         assert_eq!(proxy.wanted_ports(true), BTreeMap::from([(30080, PortKind::NodePort)]));
-        assert_eq!(proxy.port_target(30080, PortKind::NodePort, [192, 0, 2, 1].into(), None).0.len(), 2);
+        assert_eq!(proxy.port_target(30080, PortKind::NodePort, [192, 0, 2, 1].into(), None).backends.len(), 2);
         proxy.update("ns".into(), "web".into(), None, None);
         assert!(!proxy.rules(None).contains("DNAT"));
     }
@@ -722,7 +838,7 @@ mod tests {
     fn local_external_nat_uses_bound_ports_and_ready_local_backends() {
         let proxy = Proxy::new("local".into(), "192.0.2.10");
         proxy.recognize_pod_networks(["10.42.0.0/16"]);
-        proxy.replace_peers(["198.18.0.0/24"], []);
+        proxy.replace_peers(&[test_peer("remote", "198.18.0.0/24", &[], None)]);
         let svc = json!({"spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "clusterIP": "10.43.0.4", "ports": [
             {"name": "web", "port": 80, "nodePort": 30080}, {"name": "unbound", "port": 81, "nodePort": 30081}
         ]}});
@@ -742,7 +858,53 @@ mod tests {
         for line in rules.lines().filter(|line| line.starts_with("-A LITEK8S-LOCAL-EXTERNAL")) {
             assert!(!line.contains("10.42.2.8") && !line.contains("--dport 30081") && !line.contains("--dport 30090"));
         }
-        assert!(!proxy.rules(None).contains(LOCAL_EXTERNAL_CHAIN));
+        let cleared = proxy.rules(None);
+        assert!(cleared.contains(&format!(":{LOCAL_EXTERNAL_CHAIN} - [0:0]\n")));
+        assert!(!cleared.contains(&format!("-j {LOCAL_EXTERNAL_CHAIN}")));
+        assert!(!cleared.contains(&format!("-A {LOCAL_EXTERNAL_CHAIN}")));
+
+        proxy.welcome(Some(LoadBalancerOwner::External));
+        let handoff = proxy.rules(Some(&bound));
+        assert!(!handoff.lines().any(|line| line.starts_with("-A LITEK8S-LOCAL-EXTERNAL -p tcp -m tcp --dport 80 ")));
+        assert!(handoff.contains("-A LITEK8S-LOCAL-EXTERNAL -p tcp -m tcp --dport 30080 -j DNAT --to-destination 10.42.1.8:8080"));
+        proxy.sync_done();
+        assert!(!proxy.rules(Some(&bound)).contains(" -j DNAT "));
+    }
+
+    #[test]
+    fn local_external_nat_agrees_with_the_listener_when_services_share_a_port() {
+        let proxy = Proxy::new("local".into(), "192.0.2.10");
+        let endpoints = json!({"subsets": [{
+            "addresses": [{"ip": "10.42.1.8", "nodeName": "local"}],
+            "ports": [{"port": 8080}]
+        }]});
+        proxy.update("ns".into(), "a".into(), Some(json!({"spec": {
+            "type": "LoadBalancer", "externalTrafficPolicy": "Cluster", "ports": [{"port": 80}]
+        }})), None);
+        proxy.update("ns".into(), "b".into(), Some(json!({"spec": {
+            "type": "LoadBalancer", "externalTrafficPolicy": "Local", "ports": [{"port": 80}]
+        }})), Some(endpoints));
+        let bound = BTreeMap::from([(80, PortKind::LoadBalancer)]);
+        assert!(!proxy.rules(Some(&bound)).contains(" -j DNAT "));
+        proxy.update("ns".into(), "a".into(), None, None);
+        assert!(proxy.rules(Some(&bound)).contains("--dport 80 -j DNAT --to-destination 10.42.1.8:8080"));
+    }
+
+    #[tokio::test]
+    async fn proxy_startup_reconciles_empty_rules_without_waiting_for_a_service_event() {
+        let proxy = Arc::new(Proxy::default());
+        let rt = Arc::new(super::super::podcert_e2e::FakeRuntime::default());
+        let task = tokio::spawn(run(proxy.clone(), rt.clone()));
+        let rules = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(rules) = rt.service_rules.lock().unwrap().first().cloned() {
+                    return rules;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await;
+        task.abort();
+        assert_eq!(rules.unwrap(), proxy.rules(None));
     }
 
     #[test]
@@ -834,11 +996,11 @@ mod tests {
         };
         proxy.update("ns".into(), "front".into(), Some(svc.clone()), Some(eps.clone()));
         let external = [192, 0, 2, 1].into();
-        assert!(proxy.port_target(32000, PortKind::NodePort, external, None).0.is_empty());
+        assert!(proxy.port_target(32000, PortKind::NodePort, external, None).backends.is_empty());
         for local in [[127, 0, 0, 1], [192, 168, 77, 81]] {
             assert_eq!(
-                proxy.port_target(32000, PortKind::NodePort, local.into(), None).0,
-                [Backend { ip: "10.42.0.2".into(), port: 8080 }]
+                proxy.port_target(32000, PortKind::NodePort, local.into(), None).backends,
+                [Backend { ip: "10.42.0.2".into(), port: 8080, node: Some("remote".into()) }]
             );
         }
         assert!(request().await.starts_with("HTTP/1.1 503"));
@@ -848,7 +1010,10 @@ mod tests {
         subset["addresses"].as_array_mut().unwrap().push(json!({"ip": "10.42.1.2", "nodeName": "local"}));
         subset.as_object_mut().unwrap().remove("notReadyAddresses");
         proxy.update("ns".into(), "front".into(), Some(svc), Some(ready));
-        assert_eq!(proxy.port_target(32000, PortKind::NodePort, external, None).0, [Backend { ip: "10.42.1.2".into(), port: 8080 }]);
+        assert_eq!(
+            proxy.port_target(32000, PortKind::NodePort, external, None).backends,
+            [Backend { ip: "10.42.1.2".into(), port: 8080, node: Some("local".into()) }]
+        );
         let response = request().await;
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("x-load-balancing-endpoint-weight: 1"), "{response}");
@@ -869,9 +1034,9 @@ mod tests {
             "externalTrafficPolicy": "Local", "healthCheckNodePort": 32001, "ports": [{"port": 80, "nodePort": 32000}]}});
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.2.2", "nodeName": "remote"}], "ports": [{"port": 8080}]}]});
         proxy.update("ns".into(), "front".into(), Some(svc), Some(eps));
-        let remote = [Backend { ip: "10.42.2.2".into(), port: 8080 }];
+        let remote = [Backend { ip: "10.42.2.2".into(), port: 8080, node: Some("remote".into()) }];
         for source in [[127, 0, 0, 1], [192, 168, 77, 81], [10, 42, 1, 9], [10, 42, 8, 4]] {
-            assert_eq!(proxy.port_target(32000, PortKind::NodePort, source.into(), None).0, remote, "{source:?}");
+            assert_eq!(proxy.port_target(32000, PortKind::NodePort, source.into(), None).backends, remote, "{source:?}");
         }
         // A remote host stays external, including one reached on a published
         // address. So does a LAN client.
@@ -879,22 +1044,22 @@ mod tests {
         let lan = IpAddr::from([203, 0, 113, 5]);
         let remote_host = IpAddr::from([192, 168, 77, 90]);
         for source in [remote_host, lan] {
-            assert!(proxy.port_target(32000, PortKind::NodePort, source, Some(published)).0.is_empty(), "{source}");
+            assert!(proxy.port_target(32000, PortKind::NodePort, source, Some(published)).backends.is_empty(), "{source}");
         }
         // The dev host dialing its own published LAN address is host traffic
         // even though that address is not the cell's node IP.
-        assert_eq!(proxy.port_target(32000, PortKind::NodePort, published, Some(published)).0, remote);
+        assert_eq!(proxy.port_target(32000, PortKind::NodePort, published, Some(published)).backends, remote);
         // A peer pod CIDR covers an overlay source the cluster CIDR was not
         // given. The next peer list drops it. The remote host address is
         // never treated as a pod.
-        proxy.replace_peers(["198.18.0.0/15", "not-a-cidr"], []);
-        assert_eq!(proxy.port_target(32000, PortKind::NodePort, [198, 18, 1, 9].into(), None).0, remote);
-        assert!(proxy.port_target(32000, PortKind::NodePort, remote_host, Some(published)).0.is_empty());
-        proxy.replace_peers(["198.51.100.0/24"], []);
-        assert!(proxy.port_target(32000, PortKind::NodePort, [198, 18, 1, 9].into(), None).0.is_empty());
-        assert_eq!(proxy.port_target(32000, PortKind::NodePort, [198, 51, 100, 9].into(), None).0, remote);
-        assert_eq!(proxy.port_target(32000, PortKind::NodePort, [10, 42, 1, 9].into(), None).0, remote);
-        assert!(proxy.port_target(32000, PortKind::NodePort, lan, Some(published)).0.is_empty());
+        proxy.replace_peers(&[test_peer("p1", "198.18.0.0/15", &[], None), test_peer("bad", "not-a-cidr", &[], None)]);
+        assert_eq!(proxy.port_target(32000, PortKind::NodePort, [198, 18, 1, 9].into(), None).backends, remote);
+        assert!(proxy.port_target(32000, PortKind::NodePort, remote_host, Some(published)).backends.is_empty());
+        proxy.replace_peers(&[test_peer("p2", "198.51.100.0/24", &[], None)]);
+        assert!(proxy.port_target(32000, PortKind::NodePort, [198, 18, 1, 9].into(), None).backends.is_empty());
+        assert_eq!(proxy.port_target(32000, PortKind::NodePort, [198, 51, 100, 9].into(), None).backends, remote);
+        assert_eq!(proxy.port_target(32000, PortKind::NodePort, [10, 42, 1, 9].into(), None).backends, remote);
+        assert!(proxy.port_target(32000, PortKind::NodePort, lan, Some(published)).backends.is_empty());
         assert_eq!(proxy.health_check(32001).0, 0);
         assert_eq!(proxy.wanted_ports(true), BTreeMap::from([(32000, PortKind::NodePort), (32001, PortKind::HealthCheck)]));
     }
@@ -905,7 +1070,7 @@ mod tests {
         let cidr = "10.42.1.0/24";
         let internal = Ipv4Addr::new(192, 168, 77, 90);
         let external = Ipv4Addr::new(203, 0, 113, 9);
-        proxy.replace_peers(["10.42.2.0/24"], [internal, external]);
+        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[internal, external], None)]);
         assert!(!proxy.local_traffic_source(internal.into(), None));
         let mut service = json!({"spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local",
             "healthCheckNodePort":32001, "ports":[{"port":80, "nodePort":32000, "protocol":"TCP"},
@@ -921,7 +1086,7 @@ mod tests {
         }
         assert!(!rules.contains("32001") && !rules.contains("32002"), "{rules}");
         assert!(!proxy.rules(None).contains("32000"));
-        proxy.replace_peers(["10.42.2.0/24"], [external]);
+        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[external], None)]);
         let rules = proxy.peer_node_port_rules(cidr, &bound);
         assert!(!rules.contains(&internal.to_string()) && rules.contains(&external.to_string()), "{rules}");
         service["spec"]["externalTrafficPolicy"] = json!("Cluster");
@@ -942,5 +1107,116 @@ mod tests {
         drop(occupied);
         assert!(!sync_ports(&proxy, false, false, false));
         assert!(proxy.node_ports.lock().unwrap().contains_key(&port));
+    }
+
+    #[test]
+    fn same_node_host_traffic_can_use_only_a_direct_peers_node_port() {
+        let source = Ipv4Addr::new(192, 168, 77, 82);
+        let internal = Ipv4Addr::new(192, 168, 77, 81);
+        let external = Ipv4Addr::new(203, 0, 113, 81);
+        let proxy = Proxy::new("lk2".into(), &source.to_string());
+        proxy.recognize_pod_networks(["10.42.0.0/16"]);
+        proxy.replace_peers(&[
+            test_peer("lk1", "10.42.0.0/24", &[internal, external, source, Ipv4Addr::new(10, 42, 0, 1)], None),
+            test_peer("lk3", "10.42.2.0/24", &[Ipv4Addr::new(192, 168, 77, 83)], Some("lk1")),
+        ]);
+
+        assert_eq!(proxy.preserved_host_source(source.into()), Some(source));
+        assert_eq!(proxy.preserved_host_source(Ipv4Addr::LOCALHOST.into()), Some(source));
+        assert_eq!(proxy.preserved_host_source([10, 42, 1, 9].into()), None);
+        assert_eq!(proxy.preserved_host_source(internal.into()), None);
+        assert_eq!(proxy.peer_node_ports("lk1", 30000, source, Some(source.into())), [
+            SocketAddrV4::new(internal, 30000),
+            SocketAddrV4::new(external, 30000),
+        ]);
+        assert!(proxy.peer_node_ports("lk3", 30000, source, None).is_empty());
+        proxy.replace_peers(&[]);
+        assert!(proxy.peer_node_ports("lk1", 30000, source, None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn source_bound_dial_delivers_the_configured_source_to_the_listener() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let std::net::SocketAddr::V4(dest) = listener.local_addr().unwrap() else { unreachable!() };
+
+        // A requested source that cannot be bound must not accidentally
+        // connect to the peer with the kernel's default source.
+        assert!(connect_from([192, 0, 2, 5].into(), &[dest]).await.is_none());
+        let source = Ipv4Addr::LOCALHOST;
+        let client = connect_from(source, &[dest]).await.unwrap();
+        let (_, observed) = listener.accept().await.unwrap();
+        assert_eq!(observed, client.local_addr().unwrap());
+        assert_eq!(observed.ip(), IpAddr::V4(source));
+    }
+
+    async fn connect_local_node_port(proxy: &Arc<Proxy>, backend_port: u16, backend_node: &str) -> (TcpStream, tokio::task::AbortHandle) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        proxy.update(
+            "default".into(),
+            "web".into(),
+            Some(json!({"spec": {
+                "type": "LoadBalancer",
+                "externalTrafficPolicy": "Local",
+                "ports": [{"port": 80, "nodePort": addr.port()}]
+            }})),
+            Some(json!({"subsets": [{
+                "addresses": [{"ip": "127.0.0.1", "nodeName": backend_node}],
+                "ports": [{"port": backend_port}]
+            }]})),
+        );
+        let task = tokio::spawn(serve_port(proxy.clone(), listener, addr.port(), false, true));
+        let abort = task.abort_handle();
+        proxy.node_ports.lock().unwrap().insert(addr.port(), PortListener {
+            kind: PortKind::NodePort,
+            task,
+            transparent: false,
+        });
+        // The listener task owns a proxy reference. Abort it through this
+        // handle when the test completes.
+        (TcpStream::connect(addr).await.unwrap(), abort)
+    }
+
+    #[tokio::test]
+    async fn local_node_port_binds_the_host_source_when_the_endpoint_is_local() {
+        let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let std::net::SocketAddr::V4(dest) = backend.local_addr().unwrap() else { unreachable!() };
+        let mut usable_source = None;
+        // A runnable fixture needs a second local address. Check that the
+        // host permits connections from that address to the loopback socket.
+        for candidate in super::super::local_ipv4_addresses() {
+            if let Some(probe) = connect_from(candidate, &[dest]).await {
+                let (_, peer) = backend.accept().await.unwrap();
+                assert_eq!(peer, probe.local_addr().unwrap());
+                usable_source = Some(candidate);
+                break;
+            }
+        }
+        let Some(source) = usable_source else { return };
+        let proxy = Arc::new(Proxy::new("local".into(), &source.to_string()));
+        let (_client, task) = connect_local_node_port(&proxy, dest.port(), "local").await;
+        let (_, peer) = tokio::time::timeout(Duration::from_secs(3), backend.accept()).await.unwrap().unwrap();
+        task.abort();
+        assert_eq!(peer.ip(), IpAddr::V4(source));
+    }
+
+    #[tokio::test]
+    async fn serve_port_falls_back_to_overlay_when_peer_node_port_is_unreachable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let backend_port = backend.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = backend.accept().await.unwrap();
+            stream.write_all(b"overlay-ok").await.unwrap();
+        });
+
+        let proxy = Arc::new(Proxy::new("lk2".into(), "192.0.2.5"));
+        proxy.replace_peers(&[test_peer("lk1", "10.42.0.0/24", &[Ipv4Addr::new(198, 51, 100, 1)], None)]);
+        let (mut client, task) = connect_local_node_port(&proxy, backend_port, "lk1").await;
+        let mut body = String::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut body)).await.unwrap().unwrap();
+        task.abort();
+        assert_eq!(body, "overlay-ok");
     }
 }

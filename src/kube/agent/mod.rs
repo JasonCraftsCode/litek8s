@@ -862,10 +862,7 @@ impl<R: PodRuntime> Agent<R> {
                 self.link.send_replace(Some(link.clone()));
             }
             Message::Peers { peers, relay } => {
-                self.proxy.replace_peers(
-                    peers.iter().map(|p| p.pod_cidr.as_str()),
-                    peers.iter().filter(|p| p.name != self.config.node_name).flat_map(|p| p.node_ips.iter().copied()),
-                );
+                self.proxy.replace_peers(&peers);
                 if let Some(overlay) = self.overlay.clone() {
                     tokio::spawn(async move {
                         if let Err(e) = overlay.apply(&peers, relay).await {
