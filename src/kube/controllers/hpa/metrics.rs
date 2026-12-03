@@ -580,7 +580,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn replacing_a_plan_waits_for_the_cancelled_collection() -> anyhow::Result<()> {
+    async fn replacement_and_replica_bounds_wait_for_the_cancelled_collection() -> anyhow::Result<()>
+    {
         use super::super::{Controller, Request};
         use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 
@@ -603,55 +604,96 @@ mod tests {
         let plan = Arc::new(Plan::new(&api, "default", &external("old"), ""));
         assert!(plan.uses_network());
 
-        let mut controller = Controller::default();
-        let key = ("default".to_owned(), "test".to_owned());
-        let (send, received) = oneshot::channel();
-        let (started, running) = oneshot::channel();
-        let (release, finish) = std::sync::mpsc::channel();
-        let task = tokio::spawn(async move {
-            // Keep the future in a poll after abort() so cancellation is observable.
-            tokio::task::block_in_place(|| {
-                let _ = started.send(());
-                let _ = finish.recv();
+        api.create_object(
+            "apps",
+            "deployments",
+            Some("default"),
+            json!({
+                "metadata": {"name":"web"},
+                "spec": {
+                    "replicas": 1,
+                    "selector":{"matchLabels":{"app":"web"}},
+                    "template": {
+                        "metadata":{"labels":{"app":"web"}},
+                        "spec":{"containers":[{"name":"web", "image":"busybox"}]}
+                    }
+                }
+            }),
+        )?;
+        api.create_object(
+            "autoscaling",
+            "horizontalpodautoscalers",
+            Some("default"),
+            json!({
+                "metadata":{"name":"test"},
+                "spec":{
+                    "scaleTargetRef":{"apiVersion":"apps/v1", "kind":"Deployment", "name":"web"},
+                    "minReplicas":2, "maxReplicas":4,
+                    "metrics":[{"type":"External", "external":{
+                        "metric":{"name":"old"}, "target":{"type":"Value", "value":"1"}
+                    }}]
+                }
+            }),
+        )?;
+
+        for out_of_bounds in [false, true] {
+            let mut controller = Controller::default();
+            let key = ("default".to_owned(), "test".to_owned());
+            let (send, received) = oneshot::channel();
+            let (started, running) = oneshot::channel();
+            let (release, finish) = std::sync::mpsc::channel();
+            let task = tokio::spawn(async move {
+                // Keep the future in a poll after abort() so cancellation is observable.
+                tokio::task::block_in_place(|| {
+                    let _ = started.send(());
+                    let _ = finish.recv();
+                });
+                std::future::pending::<()>().await;
+                drop(send);
             });
-            std::future::pending::<()>().await;
-            drop(send);
-        });
-        let old = task.id();
-        controller.requests.insert(
-            key.clone(),
-            Request {
-                plan,
-                task,
-                received,
-                cancelled: false,
-            },
-        );
-        let deadline = Duration::from_secs(2);
-        timeout(deadline, running).await??;
+            let old = task.id();
+            controller.requests.insert(
+                key.clone(),
+                Request {
+                    plan: plan.clone(),
+                    task,
+                    received,
+                    cancelled: false,
+                },
+            );
+            let deadline = Duration::from_secs(2);
+            timeout(deadline, running).await??;
 
-        let replacement = external("new");
-        assert!(
-            controller
-                .samples(&api, "default", "test", &replacement, "")
-                .is_none()
-        );
-        assert_eq!(controller.requests[&key].task.id(), old);
-        assert!(controller.requests[&key].cancelled);
-        release.send(())?;
-        timeout(deadline, async {
-            while !controller.requests[&key].task.is_finished() {
-                tokio::task::yield_now().await;
+            let replacement = external("new");
+            if out_of_bounds {
+                controller.reconcile(&api, "default", "test").await?;
+                let scaled = api
+                    .get_object("apps", "deployments", "default", "web")
+                    .unwrap();
+                assert_eq!(scaled["spec"]["replicas"], 2);
             }
-        })
-        .await?;
+            assert!(
+                controller
+                    .samples(&api, "default", "test", &replacement, "")
+                    .is_none()
+            );
+            assert_eq!(controller.requests[&key].task.id(), old);
+            assert!(controller.requests[&key].cancelled);
+            release.send(())?;
+            timeout(deadline, async {
+                while !controller.requests[&key].task.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
 
-        assert!(
-            controller
-                .samples(&api, "default", "test", &replacement, "")
-                .is_none()
-        );
-        assert_ne!(controller.requests[&key].task.id(), old);
+            assert!(
+                controller
+                    .samples(&api, "default", "test", &replacement, "")
+                    .is_none()
+            );
+            assert_ne!(controller.requests[&key].task.id(), old);
+        }
         Ok(())
     }
 

@@ -288,7 +288,7 @@ impl Controller {
         let update = current.clamp(min, max);
         let (desired, reason) = if update != current {
             // Explicit replica bounds take precedence over metric decisions.
-            self.requests.remove(&key);
+            self.cancel_collection(&key);
             status.condition(
                 "ScalingActive",
                 "True",
