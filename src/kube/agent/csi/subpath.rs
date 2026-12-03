@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -154,14 +154,7 @@ fn create_subpath(base: &File, relative: &Path) -> io::Result<File> {
             }
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             Err(_) => {
-                let component = CString::new(name.as_encoded_bytes())?;
-                // SAFETY: parent is a confined directory and component is one path component.
-                if unsafe { libc::mkdirat(parent.as_raw_fd(), component.as_ptr(), mode) } != 0 {
-                    let error = io::Error::last_os_error();
-                    if error.kind() != io::ErrorKind::AlreadyExists {
-                        return Err(error);
-                    }
-                }
+                mkdir_with_mode(&parent, name, mode)?;
                 parent = open_beneath(base, &prefix, flags)?;
             }
         }
@@ -173,6 +166,137 @@ fn create_subpath(base: &File, relative: &Path) -> io::Result<File> {
 
 fn directory_mode(mode: u32) -> libc::mode_t {
     mode & (libc::S_ISUID | libc::S_ISGID | libc::S_ISVTX | 0o777)
+}
+
+fn mkdir_with_mode(parent: &File, name: &OsStr, mode: libc::mode_t) -> io::Result<()> {
+    let inherited = parent.metadata()?.mode() & libc::S_ISGID;
+    let set_id = mode & (libc::S_ISUID | libc::S_ISGID);
+    // mkdirat inherits setgid from the immediate parent and cannot set the
+    // set-ID bits independently. The creation event identifies the precise
+    // inode to chmod even if the new directory is renamed.
+    let creation = (inherited != set_id)
+        .then(|| watch_creation(parent))
+        .transpose()?;
+    let name = CString::new(name.as_encoded_bytes())?;
+    // SAFETY: parent is a confined directory and name is one path component.
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) } != 0 {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::AlreadyExists {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    if let Some(events) = creation {
+        chmod_created(parent, events, mode)?;
+    }
+    Ok(())
+}
+
+fn watch_creation(parent: &File) -> io::Result<File> {
+    // SAFETY: these fanotify flags request the new child's file handle.
+    let fd = unsafe {
+        libc::fanotify_init(
+            libc::FAN_CLOEXEC
+                | libc::FAN_NONBLOCK
+                | libc::FAN_REPORT_TID
+                | libc::FAN_REPORT_DFID_NAME_TARGET,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: events owns this new descriptor.
+    let events = unsafe { File::from_raw_fd(fd) };
+    // SAFETY: both descriptors are live and the path refers to the pinned parent.
+    if unsafe {
+        libc::fanotify_mark(
+            fd,
+            libc::FAN_MARK_ADD | libc::FAN_MARK_ONLYDIR,
+            libc::FAN_CREATE | libc::FAN_ONDIR,
+            parent.as_raw_fd(),
+            c".".as_ptr(),
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(events)
+}
+
+fn chmod_created(parent: &File, mut events: File, mode: libc::mode_t) -> io::Result<()> {
+    let mut buffer = [0; 8192];
+    let n = events.read(&mut buffer)?;
+    // SAFETY: gettid takes no arguments and does not access user memory.
+    let thread = unsafe { libc::gettid() };
+    let handle = created_directory_handle(&buffer[..n], thread)
+        .ok_or_else(|| io::Error::other("could not identify the created CSI subPath directory"))?;
+    // SAFETY: handle contains the complete record, including its variable
+    // bytes. open_by_handle_at reads the record and opens it on parent's mount.
+    let fd = unsafe {
+        libc::open_by_handle_at(
+            parent.as_raw_fd(),
+            handle.as_ptr().cast_mut().cast(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: created owns the new descriptor until after fchmod returns.
+    let created = unsafe { File::from_raw_fd(fd) };
+    if unsafe { libc::fchmod(created.as_raw_fd(), mode) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn created_directory_handle(mut events: &[u8], thread: libc::pid_t) -> Option<&[u8]> {
+    while events.len() >= size_of::<libc::fanotify_event_metadata>() {
+        // SAFETY: the buffer contains a complete integer-only metadata header.
+        let event = unsafe {
+            events
+                .as_ptr()
+                .cast::<libc::fanotify_event_metadata>()
+                .read_unaligned()
+        };
+        let metadata = usize::from(event.metadata_len);
+        let length = event.event_len as usize;
+        if event.vers != libc::FANOTIFY_METADATA_VERSION
+            || event.mask & libc::FAN_Q_OVERFLOW != 0
+            || metadata < size_of::<libc::fanotify_event_metadata>()
+        {
+            return None;
+        }
+        let mut info = events.get(metadata..length)?;
+        events = events.get(length..)?;
+        let created_directory = libc::FAN_CREATE | libc::FAN_ONDIR;
+        if event.pid != thread || event.mask & created_directory != created_directory {
+            continue;
+        }
+        while info.len() >= size_of::<libc::fanotify_event_info_header>() {
+            // SAFETY: the record contains a complete integer-only info header.
+            let header = unsafe {
+                info.as_ptr()
+                    .cast::<libc::fanotify_event_info_header>()
+                    .read_unaligned()
+            };
+            let length = usize::from(header.len);
+            if length < size_of::<libc::fanotify_event_info_header>() {
+                return None;
+            }
+            if header.info_type == libc::FAN_EVENT_INFO_TYPE_FID {
+                let handle = info.get(size_of::<libc::fanotify_event_info_fid>()..length)?;
+                let bytes = u32::from_ne_bytes(handle.get(..4)?.try_into().ok()?) as usize;
+                let total = size_of::<libc::file_handle>().checked_add(bytes)?;
+                return handle.get(..total);
+            }
+            info = info.get(length..)?;
+        }
+        return None;
+    }
+    None
 }
 
 fn mount_points(mounts: &[u8]) -> impl Iterator<Item = (u64, Cow<'_, [u8]>)> {
@@ -423,6 +547,35 @@ mod tests {
         assert!(!root.exists());
     }
 
+    fn check_created_directory_mode(root: &Path) {
+        let parent = root.join("existing");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let mode = 0o2777;
+        fs::set_permissions(root, fs::Permissions::from_mode(mode)).unwrap();
+        let root = File::open(root).unwrap();
+        let child = open_subpath(&root, Path::new("existing/child"), false).unwrap();
+        assert_eq!(directory_mode(child.metadata().unwrap().mode()), mode);
+        assert_eq!(directory_mode(fs::metadata(&parent).unwrap().mode()), 0o755);
+
+        let replacement = parent.join("replacement");
+        fs::create_dir(&replacement).unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700)).unwrap();
+        let parent_fd = File::open(&parent).unwrap();
+        let events = watch_creation(&parent_fd).unwrap();
+        let created = parent.join("created");
+        let moved = parent.join("moved");
+        fs::create_dir(&created).unwrap();
+        fs::rename(&created, &moved).unwrap();
+        fs::rename(&replacement, &created).unwrap();
+        chmod_created(&parent_fd, events, mode).unwrap();
+        assert_eq!(directory_mode(fs::metadata(&moved).unwrap().mode()), mode);
+        assert_eq!(
+            directory_mode(fs::metadata(&created).unwrap().mode()),
+            0o700
+        );
+    }
+
     #[test]
     #[ignore = "requires CAP_SYS_ADMIN and a Linux mount namespace"]
     fn csi_subpath_bind_pins_inode_and_cleans_up() {
@@ -453,6 +606,7 @@ mod tests {
         fs::write(&outside, "outside data").unwrap();
         bind(&published, &published).unwrap();
         assert!(is_mounted(&fs::read(MOUNTINFO).unwrap(), &published));
+        check_created_directory_mode(&published);
         let source =
             open_subpath(&File::open(&published).unwrap(), Path::new("file"), false).unwrap();
         fs::rename(published.join("file"), published.join("original")).unwrap();
