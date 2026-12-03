@@ -638,9 +638,9 @@ impl<R: PodRuntime> Worker<R> {
         for (containers, field) in [(&mut self.main, "/spec/containers"), (&mut self.init, "/spec/initContainers")] {
             let Some(specs) = pod.pointer(field).and_then(Value::as_array) else { continue };
             for c in containers.iter_mut().filter(|c| !c.ephemeral) {
-                // An init image update can supersede a pending start. An
-                // ordinary init attempt keeps its existing image lifecycle.
-                if c.init && c.pending_start.is_none() {
+                // An init attempt that already started keeps its image.
+                // Update unstarted slots and reconcile pending starts below.
+                if c.init && c.id.is_some() && c.pending_start.is_none() {
                     continue;
                 }
                 let Some(spec) = specs.iter().find(|spec| s(spec, "/name") == c.name) else { continue };
@@ -1216,7 +1216,11 @@ impl<R: PodRuntime> Worker<R> {
             && (info.state.is_active() || stop_confirmed)
         {
             if info.state.is_active() {
-                stop_confirmed = runtime.stop(id, Duration::from_secs(10)).await.is_ok();
+                if runtime.stop(id, Duration::from_secs(10)).await.is_err() {
+                    self.retry_exit(id);
+                    return;
+                }
+                stop_confirmed = true;
                 slot.pending_start = Some(PendingStart::Superseded { stop_confirmed });
             }
             let _ = runtime.remove(id).await;
@@ -3127,15 +3131,18 @@ mod tests {
             let labels = runtime.containers.lock().unwrap()[id].labels.clone();
             runtime.listed.lock().unwrap().push(RuntimeContainer { id: id.into(), state: Running, labels });
             *runtime.stop_errors.lock().unwrap() = usize::from(!stop_succeeds);
-            *runtime.remove_errors.lock().unwrap() = 1;
+            *runtime.remove_errors.lock().unwrap() = usize::from(stop_succeeds);
             runtime.inspect_results.lock().unwrap().insert(id.into(), [
                 Ok(Some(ContainerInfo { state: Running, ..Default::default() })),
-                Err(anyhow::anyhow!("ContainerStatus unavailable after cleanup")),
             ].into());
             pod["spec"]["containers"][0]["image"] = json!("updated:test");
             tx.send(PodMsg::Update(pod)).unwrap();
             tx.send(PodMsg::Died(id.into())).unwrap();
-            until("the first removal to fail", || *runtime.remove_errors.lock().unwrap() == 0).await;
+            until("the stop attempt to finish", || {
+                !runtime.stop_calls.lock().unwrap().is_empty()
+                    && *runtime.stop_errors.lock().unwrap() == 0
+                    && *runtime.remove_errors.lock().unwrap() == 0
+            }).await;
             assert_eq!(*runtime.stop_calls.lock().unwrap(), [id]);
             assert_eq!(runtime.stopped.lock().unwrap().iter().any(|stopped| stopped == id), stop_succeeds);
             assert_eq!(runtime.listed.lock().unwrap()[0].state, if stop_succeeds { Exited } else { Running });
@@ -3190,6 +3197,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let uid = "test-pod";
         let id = "c-k8s_init_job_demo_test-pod_0";
+        let next = "c-k8s_next_job_demo_test-pod_0";
         let agent = Agent::new(FakeRuntime::default(), super::super::AgentConfig {
             node_name: "worker".into(),
             root_dir: root.path().to_path_buf(),
@@ -3203,7 +3211,7 @@ mod tests {
             "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
             "spec": {
                 "restartPolicy": "Never",
-                "initContainers": [{"name": "init", "image": "cached:test"}],
+                "initContainers": [{"name": "init", "image": "cached:test"}, {"name": "next", "image": "cached:test"}],
                 "containers": [{"name": "app", "image": "cached:test"}],
             },
         });
@@ -3217,6 +3225,7 @@ mod tests {
         runtime.listed.lock().unwrap().push(RuntimeContainer { id: id.into(), state: Running, labels });
 
         pod["spec"]["initContainers"][0]["image"] = json!("updated:test");
+        pod["spec"]["initContainers"][1]["image"] = json!("next-updated:test");
         pod["metadata"]["labels"]["image-update"] = json!("applied");
         tx.send(PodMsg::Update(pod)).unwrap();
         until("the worker to apply the image update", || {
@@ -3232,13 +3241,23 @@ mod tests {
             ..Default::default()
         }))].into());
         tx.send(PodMsg::Died(id.into())).unwrap();
+        let second = wait_for_pod_status(&mut frames, "the next init container to run", |status| {
+            status.pointer("/initContainerStatuses/1/state/running").is_some()
+        }).await;
+        assert_eq!(second["initContainerStatuses"][1]["image"], "next-updated:test");
+        runtime.inspect_results.lock().unwrap().insert(next.into(), [Ok(Some(ContainerInfo {
+            state: Exited,
+            exit_code: Some(0),
+            ..Default::default()
+        }))].into());
+        tx.send(PodMsg::Died(next.into())).unwrap();
         let status = wait_for_pod_status(&mut frames, "the app to run after init completes", |status| {
             status["phase"] == "Running"
         }).await;
         let init = &status["initContainerStatuses"][0];
         assert_eq!(init["state"]["terminated"]["exitCode"], 0);
         assert_eq!(init["image"], "cached:test");
-        assert_eq!(*runtime.create_calls.lock().unwrap(), [id, "c-k8s_app_job_demo_test-pod_0"]);
+        assert_eq!(*runtime.create_calls.lock().unwrap(), [id, next, "c-k8s_app_job_demo_test-pod_0"]);
         tx.send(PodMsg::Delete).unwrap();
         worker.await.unwrap();
     }
