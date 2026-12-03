@@ -207,6 +207,8 @@ pub(crate) async fn proxy(state: &Arc<ApiState>, api: &Value, path: &str, req: &
             || k.as_str().starts_with("impersonate-")
             || k.as_str() == super::authn::FORWARDED_AUTH_HEADER
             || k.as_str() == super::authn::FORWARDED_USER_HEADER
+            || k.as_str() == super::join::NODE_HEADER
+            || k.as_str() == super::join::PASSWORD_HEADER
         {
             continue;
         }
@@ -825,15 +827,20 @@ mod tests {
 
     #[tokio::test]
     async fn metric_proxy_uses_separate_client_ca_and_forwards_authenticated_identity() -> Result<()> {
-        assert_proxy_identity(CUSTOM_METRICS, "pods/queue_depth", "pods/*/queue_depth").await
+        assert_proxy_identity(CUSTOM_METRICS, "pods/queue_depth", "pods/*/queue_depth", false).await
     }
 
     #[tokio::test]
     async fn verified_extension_proxy_forwards_authenticated_identity() -> Result<()> {
-        assert_proxy_identity("wardle.example.com", "flunders", "flunders").await
+        assert_proxy_identity("wardle.example.com", "flunders", "flunders", false).await
     }
 
-    async fn assert_proxy_identity(group: &str, resource: &str, target: &str) -> Result<()> {
+    #[tokio::test]
+    async fn insecure_extension_proxy_strips_credentials_and_identity() -> Result<()> {
+        assert_proxy_identity("wardle.example.com", "flunders", "flunders", true).await
+    }
+
+    async fn assert_proxy_identity(group: &str, resource: &str, target: &str, insecure: bool) -> Result<()> {
         use hyper::server::conn::http1;
         use hyper::service::service_fn;
         use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
@@ -858,8 +865,8 @@ mod tests {
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
             provider.clone(),
-        )
-        .build()?;
+        );
+        let verifier = if insecure { verifier.allow_unauthenticated() } else { verifier }.build()?;
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
             .with_client_cert_verifier(verifier)
@@ -890,7 +897,8 @@ mod tests {
                 "spec": {"group": group, "version": "v1beta2",
                     "groupPriorityMinimum": 100, "versionPriority": 100,
                     "service": {"name": "adapter", "namespace": "default", "port": 443},
-                    "caBundle": base64::engine::general_purpose::STANDARD.encode(cert.cert.pem())}
+                    "caBundle": base64::engine::general_purpose::STANDARD.encode(cert.cert.pem()),
+                    "insecureSkipTLSVerify": insecure}
             }),
         )?;
         api["status"]["conditions"] = json!([{"type": "Available", "status": "True"}]);
@@ -929,21 +937,29 @@ mod tests {
             let io = tokio_rustls::TlsAcceptor::from(Arc::new(config))
                 .accept(backend.accept().await?.0)
                 .await?;
+            assert_eq!(io.get_ref().1.peer_certificates().is_none(), insecure);
             let service = service_fn(move |request: Request<Incoming>| {
                 assert_eq!(request.uri().path(), backend_path);
                 async move {
                     let headers = request.headers();
-                    assert_eq!(
-                        headers["x-remote-user"],
-                        "system:serviceaccount:default:default"
-                    );
-                    assert!(
-                        headers
-                            .get_all("x-remote-group")
-                            .iter()
-                            .any(|group| group == "system:serviceaccounts:default")
-                    );
+                    if insecure {
+                        assert!(!headers.contains_key("x-remote-user"));
+                        assert!(!headers.contains_key("x-remote-group"));
+                    } else {
+                        assert_eq!(
+                            headers["x-remote-user"],
+                            "system:serviceaccount:default:default"
+                        );
+                        assert!(
+                            headers
+                                .get_all("x-remote-group")
+                                .iter()
+                                .any(|group| group == "system:serviceaccounts:default")
+                        );
+                    }
                     assert!(!headers.contains_key("authorization"));
+                    assert!(!headers.contains_key(super::super::join::NODE_HEADER));
+                    assert!(!headers.contains_key(super::super::join::PASSWORD_HEADER));
                     assert!(!headers.contains_key("x-remote-extra-spoofed"));
                     Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(
                         b"{}",
@@ -961,7 +977,7 @@ mod tests {
         ));
         let mut connection = TcpStream::connect(api_addr).await?;
         connection.write_all(format!(
-            "GET {path} HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer {token}\r\nX-Remote-User: system:admin\r\nX-Remote-Extra-Spoofed: value\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer {token}\r\nX-Remote-User: system:admin\r\nX-Remote-Extra-Spoofed: value\r\nX-Litek8s-Node: fixture-node\r\nX-Litek8s-Node-Password: fixture-password\r\nConnection: close\r\n\r\n"
         ).as_bytes()).await?;
         let mut response = String::new();
         tokio::time::timeout(

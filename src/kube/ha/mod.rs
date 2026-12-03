@@ -1421,7 +1421,7 @@ mod tests {
 
     async fn test_cluster(init: bool) -> Result<(tempfile::TempDir, Arc<Store>, Arc<Cluster>)> {
         let dir = tempfile::tempdir()?;
-        let tls = crate::kube::tls::ServerTls::load_or_create(None, [1; 32])?;
+        let tls = crate::kube::tls::ServerTls::load_or_create(None, &crate::kube::sa_token::TokenSigner::load_or_create(None)?)?;
         let store = Arc::new(Store::open(None)?);
         let cluster = start_test_cluster(dir.path(), store.clone(), &tls, "127.0.0.1:0".into(), init).await?;
         Ok((dir, store, cluster))

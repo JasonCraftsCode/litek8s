@@ -259,7 +259,7 @@ impl ApiState {
             std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
         }
         let signer = super::sa_token::TokenSigner::load_or_create(data_dir)?;
-        let tls = match tls::ServerTls::load_or_create(data_dir, signer.seed("client-ca")) {
+        let tls = match tls::ServerTls::load_or_create(data_dir, &signer) {
             Ok(tls) => Some(tls),
             Err(error) => {
                 eprintln!("apiserver: TLS disabled: {error:#}");

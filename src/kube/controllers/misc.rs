@@ -294,7 +294,8 @@ pub(crate) fn reconcile_namespace(api: &ApiState, ns: &str) -> Result<Requeue, A
         });
         if let Some(mut cm) = api.get_object("", "configmaps", ns, "extension-apiserver-authentication") {
             // Upgrade the original bootstrap bundle and preserve operator-owned data.
-            if cm["data"]["requestheader-client-ca-file"] == tls.ca_pem()
+            if (cm["data"]["requestheader-client-ca-file"] == tls.ca_pem()
+                || cm["data"]["requestheader-client-ca-file"] == tls.legacy_proxy_ca())
                 && cm["data"]["requestheader-allowed-names"] == "[\"front-proxy-client\"]"
             {
                 cm["data"]["requestheader-client-ca-file"] = json!(tls.metrics_proxy_ca());
@@ -923,6 +924,16 @@ mod tests {
         assert_eq!(cm["data"]["requestheader-client-ca-file"], json!(api.tls().unwrap().metrics_proxy_ca()));
         assert_ne!(cm["data"]["requestheader-client-ca-file"], json!(ca));
         assert_eq!(cm["data"]["requestheader-allowed-names"], "[\"front-proxy-client\"]");
+        let mut legacy = cm;
+        let legacy_ca = api.tls().unwrap().legacy_proxy_ca();
+        assert_ne!(legacy_ca, api.tls().unwrap().metrics_proxy_ca());
+        legacy["data"]["requestheader-client-ca-file"] = json!(legacy_ca);
+        legacy["data"]["operator-key"] = json!("retained");
+        api.update_object("", "configmaps", legacy).unwrap();
+        reconcile_namespace(&api, "kube-system").unwrap();
+        let cm = api.get_object("", "configmaps", "kube-system", "extension-apiserver-authentication").unwrap();
+        assert_eq!(cm["data"]["requestheader-client-ca-file"], api.tls().unwrap().metrics_proxy_ca());
+        assert_eq!(cm["data"]["operator-key"], "retained");
         assert!(api.get_object("", "configmaps", "kube-system", ROOT_CA_CONFIGMAP).is_some());
     }
 

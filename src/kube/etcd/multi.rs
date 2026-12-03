@@ -99,7 +99,7 @@ impl Identity {
             _ => bail!("seed multi-server etcd with the existing tls.json, sa.key and join-token"),
         };
         let signer = TokenSigner::from_key(&sa_key)?;
-        let serving = ServerTls::from_identity(&tls, signer.seed("client-ca"))?;
+        let serving = ServerTls::from_identity(&tls, &signer)?;
         let expected = join::sha256_hex(serving.ca_pem());
         ensure!(
             token.ca_hash.as_ref().is_none_or(|hash| hash == &expected),
@@ -287,7 +287,7 @@ impl Multi {
 
     fn install(identity: Identity, dir: &Path, opts: Options) -> Result<Self> {
         let signer = TokenSigner::from_key(&identity.sa_key)?;
-        let tls = ServerTls::from_identity(&identity.tls, signer.seed("client-ca"))?;
+        let tls = ServerTls::from_identity(&identity.tls, &signer)?;
         identity.check_options(&opts, &tls)?;
         identity.install(dir, &tls)?;
         let peers = Peers::new(tls.ca_pem(), &hex::encode(signer.seed("etcd-frontend")))?;
@@ -312,7 +312,7 @@ impl Multi {
 
     #[cfg(test)]
     pub(super) fn test_writer(term: i64) -> Result<Self> {
-        let tls = ServerTls::load_or_create(None, [0; 32])?;
+        let tls = ServerTls::load_or_create(None, &super::super::sa_token::TokenSigner::load_or_create(None)?)?;
         Ok(Self {
             address: "localhost:6443".into(),
             endpoint: "127.0.0.1:6443".parse()?,

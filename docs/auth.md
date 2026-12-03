@@ -215,8 +215,8 @@ There is no revocation: to cut every certificate off, replace
 An APIService with verified backend TLS receives the authenticated user,
 groups, and extras over a dedicated front-proxy client certificate. Extension
 servers can read the proxy CA and header configuration in the
-`kube-system/extension-apiserver-authentication` ConfigMap. Backends with
-`insecureSkipTLSVerify` receive no forwarded identity or client certificate.
+`kube-system/extension-apiserver-authentication` ConfigMap. Forwarding the
+identity and presenting the client certificate both require verified backend TLS.
 
 ## Not there yet
 

@@ -218,6 +218,6 @@ account).
 
 La configuración estructurada de autenticación (`--authentication-config`:
 varios emisores OIDC, mapeos de claims con CEL); los autorizadores Node y
-ABAC; revocación de certificados; identidad front-proxy para API servers
-agregados (la autorización propia de metrics-server ve peticiones anónimas).
+ABAC y la revocación de certificados. Los servidores de API agregados
+reciben la identidad del front-proxy cuando el backend usa TLS verificado.
 Ver [limitations.md](../limitations.md).

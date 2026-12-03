@@ -39,7 +39,7 @@ Linux (crun; 413/419 on macOS with the Docker runtime); the compatibility corpus
   stay AlwaysAllow** (127.0.0.1 only). Charts that relied on every pod being
   admin need their RBAC: check the server log in RBAC-audit first. Not
   there: `--authentication-config` (several OIDC issuers), the Node authorizer, client
-  certificate revocation, front-proxy identity for aggregated APIs.
+  certificate revocation. Aggregated APIs receive front-proxy identity over verified backend TLS.
 - **Admission**: ValidatingAdmissionPolicy rules and webhook
   `matchConditions` are enforced (CEL). Writes the server makes itself
   (the controllers' pods, ReplicaSets, Jobs, ...) go through webhooks and
