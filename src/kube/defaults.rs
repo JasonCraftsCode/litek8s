@@ -351,23 +351,31 @@ pub(crate) fn snapshot_source(claim: &Value) -> Option<&Value> {
         .find(|source| source["apiGroup"] == "snapshot.storage.k8s.io" && source["kind"] == "VolumeSnapshot")
 }
 
-pub fn pvc(obj: &mut Value, old: Option<&Value>) {
-    // The snapshot controller checks dataSource for in-flight restores,
-    // including claims submitted by clients that only send dataSourceRef.
+/// Fill a missing same-namespace VolumeSnapshot source.
+///
+/// Snapshot controller v8.2.0 decides that a restore is in progress by
+/// reading `spec.dataSource`. Clients and objects stored before both fields
+/// were written can carry only `spec.dataSourceRef`. A `dataSourceRef` with
+/// a namespace stays as it is: `dataSource` cannot name another namespace.
+pub(crate) fn normalize_snapshot_source(obj: &mut Value) {
     let snapshot = snapshot_source(obj)
         .filter(|source| source["namespace"].is_null() || source["namespace"] == "")
         .filter(|_| obj["spec"]["dataSource"].is_null() || obj["spec"]["dataSourceRef"].is_null())
         .cloned();
+    let Some(snapshot) = snapshot else { return };
     let spec = obj_entry(obj, "spec");
-    if let Some(snapshot) = snapshot {
-        let local = json!({
-            "apiGroup": snapshot["apiGroup"],
-            "kind": snapshot["kind"],
-            "name": snapshot["name"],
-        });
-        set_default(spec, "dataSource", local.clone());
-        set_default(spec, "dataSourceRef", local);
-    }
+    let local = json!({
+        "apiGroup": snapshot["apiGroup"],
+        "kind": snapshot["kind"],
+        "name": snapshot["name"],
+    });
+    set_default(spec, "dataSource", local.clone());
+    set_default(spec, "dataSourceRef", local);
+}
+
+pub fn pvc(obj: &mut Value, old: Option<&Value>) {
+    normalize_snapshot_source(obj);
+    let spec = obj_entry(obj, "spec");
     set_default(spec, "volumeMode", json!("Filesystem"));
     if old.is_none() {
         obj["status"] = json!({"phase": "Pending"});

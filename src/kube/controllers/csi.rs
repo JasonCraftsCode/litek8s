@@ -69,15 +69,17 @@ pub(crate) fn protected_children(
 }
 
 pub(crate) fn protected_child(key: &crate::kube::store::ObjectKey, object: &Value) -> bool {
-    let finalizer = match (key.group.as_str(), key.resource.as_str()) {
-        ("", "pods") => POD_PROTECTION,
-        ("", "persistentvolumeclaims") => CLAIM_PROTECTION,
-        _ => return false,
-    };
-    object
-        .pointer("/metadata/finalizers")
-        .and_then(Value::as_array)
-        .is_some_and(|entries| entries.iter().any(|entry| entry == finalizer))
+    let entries = object.pointer("/metadata/finalizers").and_then(Value::as_array);
+    match (key.group.as_str(), key.resource.as_str()) {
+        ("", "pods") => entries.is_some_and(|entries| entries.iter().any(|entry| entry == POD_PROTECTION)),
+        ("", "persistentvolumeclaims") => entries.is_some_and(|entries| entries.iter().any(|entry| entry == CLAIM_PROTECTION)),
+        // The snapshot controller records Delete-policy cleanup on the
+        // VolumeSnapshot finalizer. While CSI hands snapshots to that
+        // controller, namespace deletion has to leave the object in place.
+        // Other custom resources keep the direct namespace delete.
+        ("snapshot.storage.k8s.io", "volumesnapshots") => entries.is_some_and(|entries| !entries.is_empty()),
+        _ => false,
+    }
 }
 
 pub(crate) fn reconcile_namespace(

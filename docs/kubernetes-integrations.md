@@ -278,9 +278,16 @@ Quiesce writes before taking a snapshot. Wait for the snapshot's
 `status.readyToUse` before creating a claim in the same namespace. Set
 `spec.dataSourceRef` or `spec.dataSource` on that claim with API group
 `snapshot.storage.k8s.io`, kind `VolumeSnapshot`, and the snapshot name.
-Request at least the snapshot's `status.restoreSize`. litek8s fills both
-source fields so the snapshot controller can see the restore in progress.
-If both fields are present, they must agree. litek8s rejects explicit
+Request at least the snapshot's `status.restoreSize`. Snapshot controller
+v8.2.0 treats `spec.dataSource` as the restore in progress. The external
+provisioner follows `spec.dataSourceRef` when that field is set. litek8s
+writes both fields for a same-namespace VolumeSnapshot on create, replace,
+and patch, and checks them again after mutating admission so both
+components see the admitted claim. A claim already stored with only one of
+those fields is served with both on get, list, and watch. Serving it leaves
+the stored object unchanged, and a status update leaves the stored spec
+unchanged. If both fields are present, they must agree. A namespace on
+`dataSourceRef` stays only on that field. litek8s rejects explicit
 cross-namespace snapshot references. Check the restored data before
 switching the workload to the new claim.
 
@@ -290,9 +297,23 @@ retained content's snapshot handle and the storage backing it for later
 recovery. To intentionally discard a retained snapshot after deleting its
 VolumeSnapshot, change the content's `spec.deletionPolicy` to `Delete` and
 delete the content while the driver and sidecar are available. Leave both
-snapshot components running until the requested deletions complete. The
-hostpath fixture stores its snapshots on the selected worker, so losing that
-worker's storage also loses its snapshots.
+snapshot components running until the requested deletions complete. With
+CSI enabled, deleting a namespace that still contains a VolumeSnapshot with
+a finalizer keeps that namespace until the snapshot controller removes the
+finalizer and records Delete-policy cleanup. Other custom resources in the
+namespace are removed directly once the protected objects are gone. With
+CSI disabled, namespace deletion removes VolumeSnapshot together with those
+other custom resources. The hostpath fixture stores its snapshots on the
+selected worker, so losing that worker's storage also loses its snapshots.
+
+The pinned hostpath fixture provisions dynamic volumes. Those PVs carry
+`pv.kubernetes.io/provisioned-by` and the external-provisioner finalizer,
+and Delete reclaim waits for that finalizer. A static PV has no provisioner
+annotation, so the CSI reconciler retains it after the claim is released.
+The gate's checksum, Retain, and Delete checks use the dynamic volumes.
+Restore creates a new dynamic PV from the snapshot. The gate deletes the
+source volume before it checks the restored checksum, which is the
+snapshot's data.
 
 Run the restore gate on a fresh disposable privileged Linux cluster with
 `kubectl` v1.33.13, `jq`, and `curl`. Use the bundled Spec 12 VM profile with
