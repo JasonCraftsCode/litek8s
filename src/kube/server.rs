@@ -2261,9 +2261,6 @@ fn list_contains(items: &[Value], item: &Value) -> bool {
 /// that finalizer was in `old` and is absent from the request; that removal
 /// wins over the peer. Additions the request did not see stay.
 fn carry_event_peer_finalizers(old: &Value, peer: &Value, target: &mut Value) {
-    if resource_version(peer) <= resource_version(old) {
-        return;
-    }
     let old_items = finalizer_list(old);
     let peer_items = finalizer_list(peer);
     let request_items = finalizer_list(target);
@@ -2302,11 +2299,12 @@ struct EventPeerView {
     /// Store revision of `key`. `None` means the key was absent.
     revision: Option<u64>,
     same: Option<Value>,
+    peer_authoritative: bool,
 }
 
 impl EventPeerView {
     fn absent(key: ObjectKey) -> Self {
-        Self { key, revision: None, same: None }
+        Self { key, revision: None, same: None, peer_authoritative: false }
     }
 
     fn from_entry(key: ObjectKey, event: &Value, entry: Option<(u64, Value)>) -> Result<Self, StoreError> {
@@ -2315,7 +2313,9 @@ impl EventPeerView {
         if same.as_ref().is_some_and(|peer| resource_version(peer) != Some(revision)) {
             return Err(StoreError::Conflict);
         }
-        Ok(Self { key, revision: Some(revision), same })
+        let group = event_mirror_group(&key.group, &key.resource).ok_or(StoreError::Conflict)?;
+        let peer_authoritative = events::use_peer(group, Some(event), same.as_ref());
+        Ok(Self { key, revision: Some(revision), same, peer_authoritative })
     }
 }
 
@@ -2340,10 +2340,8 @@ pub(crate) struct EventDeleteFence {
     pub(crate) action: EventDeleteAction,
     /// Same-UID peer at `action`'s revision. Later reads are not a substitute.
     same: Option<Value>,
-    /// The same-UID peer is newer than the object being deleted and still
-    /// has finalizers. Deleting it would drop finalizers this decision did
-    /// not observe as gone.
-    blocks_delete: bool,
+    /// The peer supplies the logical payload and finalizers.
+    peer_authoritative: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -3142,7 +3140,7 @@ impl ApiState {
         let pending_event = self.etcd.is_none() && event_peer(&key).is_some() && event_delete_pending(&old);
         if let (Some(finalizer), false) = (finalizer, is_pods(rt) || pending_event) {
             let mut marked = old.clone();
-            if let Some(peer) = view.as_ref().and_then(|view| view.same.as_ref()) {
+            if let Some(view) = &view && let Some(peer) = &view.same {
                 if self.etcd.is_none() && event_delete_pending(peer) {
                     return Err(ApiError::from_store(StoreError::Conflict, rt, name));
                 }
@@ -3151,7 +3149,9 @@ impl ApiState {
                 {
                     copy_event_deletion_meta(peer, marked["metadata"].as_object_mut().unwrap());
                 }
-                carry_event_peer_finalizers(&old, peer, &mut marked);
+                if view.peer_authoritative {
+                    carry_event_peer_finalizers(&old, peer, &mut marked);
+                }
             }
             if !meta(&marked).contains_key("deletionTimestamp") {
                 marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
@@ -3165,7 +3165,7 @@ impl ApiState {
             }
             let fence = view
                 .as_ref()
-                .map(|view| self.fence_from_view(view, &marked))
+                .map(|view| self.fence_from_view(view))
                 .transpose()
                 .map_err(|e| ApiError::from_store(e, rt, name))?;
             let stored = self
@@ -3286,59 +3286,41 @@ impl ApiState {
             return self.store.update(key.clone(), mark_crd_for_cleanup(old), expected);
         }
         let fence = match peer {
-            Some(peer) => Some(self.fence_from_view(peer, &old)?),
+            Some(peer) => Some(self.fence_from_view(peer)?),
             None => self.event_delete_fence(key, &old)?,
         };
-        if has_finalizers(&old) {
-            if meta(&old).contains_key("deletionTimestamp") {
-                if fence.is_some() {
-                    return self.sync_event_deletion(key, &old, peer).map_err(event_followup_error);
-                }
-                return Ok(old);
-            }
+        if let Some(fence) = fence.as_ref() {
             let mut marked = old.clone();
-            if let Some(peer) = fence.as_ref().and_then(|fence| fence.same.as_ref()) {
-                if super::controllers::util::is_deleting(peer) {
+            if let Some(peer) = &fence.same {
+                if fence.peer_authoritative {
+                    marked = events::convert(&key.group, peer.clone());
+                }
+                if super::controllers::util::is_deleting(&old) {
+                    copy_event_deletion_meta(&old, marked["metadata"].as_object_mut().unwrap());
+                } else if super::controllers::util::is_deleting(peer) {
                     copy_event_deletion_meta(peer, marked["metadata"].as_object_mut().unwrap());
                 }
-                carry_event_peer_finalizers(&old, peer, &mut marked);
             }
             if has_finalizers(&marked) {
+                if super::controllers::util::is_deleting(&old) {
+                    return self.sync_event_deletion(key, &old, peer).map_err(event_followup_error);
+                }
                 if !meta(&marked).contains_key("deletionTimestamp") {
                     marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
                     marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
                 }
-                return self.mark_for_deletion(key, marked, expected, precondition, fence.as_ref());
+                return self.mark_for_deletion(key, marked, expected, precondition, Some(fence));
             }
-            // The newer peer removed the finalizers this object still showed.
-            if let Some(fence) = fence.as_ref() {
-                if !meta(&marked).contains_key("deletionTimestamp") {
-                    marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
-                    marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
-                }
-                return self.delete_event_fenced(key, marked, expected, fence);
-            }
+            return self.delete_event_fenced(key, marked, expected, fence);
         }
-        if let Some(fence) = fence.as_ref() {
-            if let Some(peer_obj) = fence.same.as_ref().filter(|peer| has_finalizers(peer)) {
-                if super::controllers::util::is_deleting(peer_obj) {
-                    return Err(StoreError::Conflict);
-                }
-                if resource_version(peer_obj) > resource_version(&old) {
-                    let mut marked = old.clone();
-                    carry_event_peer_finalizers(&old, peer_obj, &mut marked);
-                    marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
-                    marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
-                    return self.mark_for_deletion(
-                        key,
-                        marked,
-                        expected,
-                        precondition,
-                        Some(fence),
-                    );
-                }
+        if has_finalizers(&old) {
+            if meta(&old).contains_key("deletionTimestamp") {
+                return Ok(old);
             }
-            return self.delete_event_fenced(key, old, expected, fence);
+            let mut marked = old;
+            marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+            marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+            return self.mark_for_deletion(key, marked, expected, precondition, None);
         }
         let gone = self.store.mutate(MutationKind::Delete, key.clone(), None, expected, precondition)?;
         self.after_delete(rt, &gone);
@@ -3380,6 +3362,7 @@ impl ApiState {
                     EventDeleteAction::Leave(None) => None,
                 },
                 same: fence.same.clone(),
+                peer_authoritative: false,
             });
             self.mirror_event(&key.group, &stored, peer.as_ref())
                 .map_err(event_followup_error)?;
@@ -3615,7 +3598,7 @@ impl ApiState {
                 // becoming the delete target.
                 if event_peer(&key).is_some() {
                     let peer = peer.ok_or(StoreError::Conflict)?;
-                    let fence = self.fence_from_view(peer, &new)?;
+                    let fence = self.fence_from_view(peer)?;
                     return self.delete_event_fenced(&key, new, expected, &fence);
                 }
                 let gone = self.store.delete(&key, expected)?;
@@ -3654,7 +3637,7 @@ impl ApiState {
         };
         let action = self.update_action(&key, &new, expected)?;
         let fence = if matches!(action, UpdateAction::Delete) && event_peer(&key).is_some() {
-            Some(self.fence_from_view(peer.ok_or(StoreError::Conflict)?, &new)?)
+            Some(self.fence_from_view(peer.ok_or(StoreError::Conflict)?)?)
         } else {
             None
         };
@@ -4063,15 +4046,17 @@ impl ApiState {
             new["metadata"] = json!({});
         }
         let mut old_meta = meta(old).clone();
-        if let Some(mirror) = peer.as_ref().and_then(|peer| peer.same.clone()) {
+        if let Some(view) = &peer && let Some(mirror) = &view.same {
             if !super::controllers::util::is_deleting(old)
-                && super::controllers::util::is_deleting(&mirror)
+                && super::controllers::util::is_deleting(mirror)
             {
-                copy_event_deletion_meta(&mirror, &mut old_meta);
+                copy_event_deletion_meta(mirror, &mut old_meta);
             }
             // A lagging write keeps the finalizer changes it actually made.
             // Newer peer removals and additions survive a label-only update.
-            carry_event_peer_finalizers(old, &mirror, &mut new);
+            if view.peer_authoritative {
+                carry_event_peer_finalizers(old, mirror, &mut new);
+            }
         }
         {
             let m = new["metadata"].as_object_mut().unwrap();
@@ -5141,7 +5126,7 @@ impl ApiState {
         let Some(view) = self.observe_event_peer(key, event)? else {
             return Ok(None);
         };
-        Ok(Some(self.fence_from_view(&view, event)?))
+        Ok(Some(self.fence_from_view(&view)?))
     }
 
     fn observe_api_object(&self, mut key: ObjectKey) -> Result<Option<(ObjectKey, Value, Option<EventPeerView>)>, StoreError> {
@@ -5189,7 +5174,6 @@ impl ApiState {
     fn fence_from_view(
         &self,
         view: &EventPeerView,
-        event: &Value,
     ) -> Result<EventDeleteFence, StoreError> {
         let action = match &view.same {
             Some(peer) => {
@@ -5197,14 +5181,11 @@ impl ApiState {
             }
             None => EventDeleteAction::Leave(view.revision),
         };
-        let blocks_delete = view.same.as_ref().is_some_and(|peer| {
-            has_finalizers(peer) && resource_version(peer) > resource_version(event)
-        });
         Ok(EventDeleteFence {
             key: view.key.clone(),
             action,
             same: view.same.clone(),
-            blocks_delete,
+            peer_authoritative: view.peer_authoritative,
         })
     }
 
@@ -5363,10 +5344,11 @@ impl ApiState {
         let mut event = event.clone();
         if let Some(peer) = &view.same {
             let peer_deleting = super::controllers::util::is_deleting(peer);
-            let newer_peer = resource_version(peer) > resource_version(&event);
-            if newer_peer && (!peer_deleting || finalizer_list(&event) != finalizer_list(peer)) {
-                // Keep the newer payload and finalizers when propagating the
-                // older copy's durable deletion intent. Both observations
+            if view.peer_authoritative
+                && (!peer_deleting || finalizer_list(&event) != finalizer_list(peer))
+            {
+                // Keep the authoritative payload and finalizers when
+                // propagating the other copy's durable deletion intent. Both observations
                 // must still hold when the source is updated.
                 let mut reconciled = events::convert(&key.group, peer.clone());
                 copy_event_deletion_meta(&event, reconciled["metadata"].as_object_mut().unwrap());
@@ -5383,8 +5365,10 @@ impl ApiState {
                     return Ok(event);
                 }
             }
-            if peer_deleting && (resource_version(&event) <= resource_version(peer)
-                || finalizer_list(&event) == finalizer_list(peer))
+            // A pending peer is handled by the deletion reconciler with its
+            // own observation, which decides whether to restore finalizers.
+            if event_delete_pending(peer)
+                || (peer_deleting && finalizer_list(&event) == finalizer_list(peer))
             {
                 return Ok(event);
             }
@@ -5415,27 +5399,21 @@ impl ApiState {
                             ));
                         }
                     };
-                    if fence.blocks_delete {
-                        let peer = fence.same.as_ref().ok_or_else(|| {
-                            ApiError::from_store(StoreError::Conflict, &self.builtin(group, "events"), name)
-                        })?;
-                        let mut updated = event.clone();
-                        carry_event_peer_finalizers(&event, peer, &mut updated);
-                        let revision = resource_version(&event);
-                        let (precondition, absent) = match fence.action {
-                            EventDeleteAction::DeleteAt(rv)
-                            | EventDeleteAction::Leave(Some(rv)) => {
-                                (Some((fence.key.clone(), rv)), None)
-                            }
-                            EventDeleteAction::Leave(None) => (None, Some(fence.key.clone())),
+                    if let Some(peer) = fence.same.as_ref()
+                        .filter(|peer| fence.peer_authoritative && has_finalizers(peer))
+                    {
+                        let EventDeleteAction::DeleteAt(peer_rv) = fence.action else {
+                            return Err(ApiError::from_store(StoreError::Conflict, &self.builtin(group, "events"), name));
                         };
+                        let mut updated = events::convert(group, peer.clone());
+                        copy_event_deletion_meta(&event, updated["metadata"].as_object_mut().unwrap());
                         self.commit_guarded(
                             MutationKind::Update,
                             key,
                             Some(updated),
-                            revision,
-                            precondition,
-                            absent,
+                            resource_version(&event),
+                            Some((fence.key.clone(), peer_rv)),
+                            None,
                         )
                         .map(|_| ())
                     } else if self.etcd.is_some() {
@@ -5679,7 +5657,7 @@ impl ApiState {
             let mut sent_rv = last_rv;
             let mut last_bookmark = 0u64;
             let mut delivery_rv = last_rv;
-            let mut delivered: HashSet<ObjectKey> = HashSet::new();
+            let mut delivered = HashSet::new();
             let mut live = live;
             let deadline = tokio::time::Instant::now() + timeout;
             let mut tick = tokio::time::interval(Duration::from_secs(if bookmarks { 30 } else { 5 }));
@@ -5724,7 +5702,7 @@ impl ApiState {
                     }
                     received = live.recv() => match received {
                         Ok(e) => {
-                            if e.rv <= skip_through || watch_already_delivered(delivery_rv, &delivered, e.rv, &e.key) {
+                            if e.rv <= skip_through || watch_already_delivered(delivery_rv, &delivered, e.rv, &e.key, e.event) {
                                 continue;
                             }
                             let converted;
@@ -5738,7 +5716,7 @@ impl ApiState {
                             // the previous revision; a bookmark waits until it can
                             // advance past every event this watch has sent.
                             note_watch_revision(&mut seen_rv, &mut skip_through, e.rv);
-                            note_watch_delivery(&mut delivery_rv, &mut delivered, e.rv, &e.key);
+                            note_watch_delivery(&mut delivery_rv, &mut delivered, e.rv, &e.key, e.event);
                             sent_rv = sent_rv.max(e.rv);
                             if let Some(kind) = classify(e, &mut seen) {
                                 let event = json!({"type": kind, "object": e.object});
@@ -5759,7 +5737,7 @@ impl ApiState {
                             live = caught_up.live;
                             let mut snapshot_rv = skip_through;
                             for e in &caught_up.backlog {
-                                if e.rv <= skip_through || watch_already_delivered(delivery_rv, &delivered, e.rv, &e.key) {
+                                if e.rv <= skip_through || watch_already_delivered(delivery_rv, &delivered, e.rv, &e.key, e.event) {
                                     continue;
                                 }
                                 snapshot_rv = snapshot_rv.max(e.rv);
@@ -5771,7 +5749,7 @@ impl ApiState {
                                     &**e
                                 };
                                 note_watch_revision(&mut seen_rv, &mut skip_through, e.rv);
-                                note_watch_delivery(&mut delivery_rv, &mut delivered, e.rv, &e.key);
+                                note_watch_delivery(&mut delivery_rv, &mut delivered, e.rv, &e.key, e.event);
                                 sent_rv = sent_rv.max(e.rv);
                                 if let Some(kind) = classify(e, &mut seen) {
                                     let event = json!({"type": kind, "object": e.object});
@@ -5848,26 +5826,29 @@ fn event_last_seen(event: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
         .max()
 }
 
+// An Event name can lose one UID and expose another in the same commit.
 fn watch_already_delivered(
     open_rv: u64,
-    delivered: &HashSet<ObjectKey>,
+    delivered: &HashSet<(ObjectKey, super::store::EventType)>,
     event_rv: u64,
     key: &ObjectKey,
+    kind: super::store::EventType,
 ) -> bool {
-    event_rv == open_rv && delivered.contains(key)
+    event_rv == open_rv && delivered.contains(&(key.clone(), kind))
 }
 
 fn note_watch_delivery(
     open_rv: &mut u64,
-    delivered: &mut HashSet<ObjectKey>,
+    delivered: &mut HashSet<(ObjectKey, super::store::EventType)>,
     event_rv: u64,
     key: &ObjectKey,
+    kind: super::store::EventType,
 ) {
     if event_rv != *open_rv {
         delivered.clear();
         *open_rv = event_rv;
     }
-    delivered.insert(key.clone());
+    delivered.insert((key.clone(), kind));
 }
 
 /// A bookmark may repeat the last advertised revision. It may not move
@@ -6578,6 +6559,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn event_cleanup_uses_core_authority_for_equal_revisions() -> anyhow::Result<()> {
+        use http_body_util::BodyExt;
+
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "tied");
+        let alternate = event_peer(&core).unwrap();
+        for core_holds in [true, false] {
+            let row = |group: &str, held: bool| {
+                let mut event = events::convert(group, json!({
+                    "apiVersion":"v1", "kind":"Event", "message":"tied",
+                    "metadata":{"name":"tied", "namespace":"default", "uid":"same",
+                        "deletionTimestamp":"2026-01-02T03:04:05Z"}
+                }));
+                if held {
+                    event["metadata"]["finalizers"] = json!(["example.dev/hold"]);
+                }
+                event
+            };
+            let rv = api.store.current_rv() + 1;
+            api.store.apply_external(vec![
+                (core.clone(), Some(row("", core_holds)), rv),
+                (alternate.clone(), Some(row(&alternate.group, !core_holds)), rv),
+            ]);
+            for group in EVENT_GROUPS {
+                let rt = api.builtin(group, "events");
+                let get = event_request(Method::GET, Value::Null);
+                let response = api.get(&rt, Some("default"), "tied", &get).await?;
+                let object: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+                assert_eq!(has_finalizers(&object), core_holds);
+            }
+            api.reconcile_event_delete("default", "tied")?;
+            for key in [&core, &alternate] {
+                if core_holds {
+                    assert!(has_finalizers(&api.store.get(key).unwrap()));
+                } else {
+                    assert!(api.store.get(key).is_none());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_event_recovery_restores_authoritative_peer_payload() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "pending");
+        let alternate = event_peer(&core).unwrap();
+        let event = api.store.create(core.clone(), json!({
+            "apiVersion":"v1", "kind":"Event", "message":"stale", "reason":"Previous",
+            "metadata":{"name":"pending", "namespace":"default", "uid":"same",
+                "labels":{"side":"old"}, "deletionTimestamp":"2026-01-02T03:04:05Z",
+                "deletionGracePeriodSeconds":0}
+        })).unwrap();
+        let peer = api.store.create(alternate.clone(), json!({
+            "apiVersion":"events.k8s.io/v1", "kind":"Event", "note":"current", "reason":"Latest",
+            "regarding":{"kind":"Pod", "name":"example"},
+            "metadata":{"name":"pending", "namespace":"default", "uid":"same",
+                "labels":{"side":"authoritative"}, "finalizers":["example.dev/hold"]}
+        })).unwrap();
+        api.reconcile_event_delete("default", "pending")?;
+        assert_eq!(api.get_object("", "events", "default", "pending").unwrap()["message"], "current");
+        // The restored physical row queues another pass to sync its peer.
+        api.reconcile_event_delete("default", "pending")?;
+        for key in [&core, &alternate] {
+            let object = api.store.get(key).unwrap();
+            let mut expected = events::convert(&key.group, peer.clone());
+            copy_event_deletion_meta(&event, expected["metadata"].as_object_mut().unwrap());
+            expected["metadata"]["resourceVersion"] = object["metadata"]["resourceVersion"].clone();
+            assert_eq!(events::convert(&key.group, object), expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn event_creation_fences_an_alternate_key_inserted_at_commit() -> anyhow::Result<()> {
         struct Applier {
             store: std::sync::Weak<Store>,
@@ -6644,12 +6699,20 @@ mod tests {
         watch.query.insert("resourceVersion".into(), api.store.current_rv().to_string());
         let mut core_watch = api.watch(&core, ns, &watch)?;
         let mut alternate_watch = api.watch(&alternate, ns, &watch)?;
-        let create = event_request(Method::POST, json!({"metadata":{"name":"shared"}, "note":"before"}));
+        let create = event_request(Method::POST, json!({
+            "metadata":{"name":"shared"}, "note":"before",
+            "reportingController":"example.dev/controller",
+            "deprecatedSource":{"host":"worker-1"}
+        }));
         let created = body(api.create(&alternate, ns, &create).await?).await?;
         assert_eq!(created["apiVersion"], "events.k8s.io/v1");
         let get = event_request(Method::GET, Value::Null);
         let core_get = body(api.get(&core, ns, "shared", &get).await?).await?;
         let alternate_get = body(api.get(&alternate, ns, "shared", &get).await?).await?;
+        let source = json!({"component":"example.dev/controller", "host":"worker-1"});
+        assert_eq!(created["deprecatedSource"], source);
+        assert_eq!(alternate_get["deprecatedSource"], source);
+        assert_eq!(core_get["source"], source);
         let rv = &created["metadata"]["resourceVersion"];
         assert_eq!(rv, &core_get["metadata"]["resourceVersion"]);
         assert_eq!(rv, &alternate_get["metadata"]["resourceVersion"]);
@@ -6881,6 +6944,111 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn event_collision_watch_replaces_uid_with_a_writable_survivor() -> anyhow::Result<()> {
+        use http_body_util::BodyExt;
+
+        async fn body(response: Response<Body>) -> anyhow::Result<Value> {
+            Ok(serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?)
+        }
+
+        async fn next(response: &mut Response<Body>) -> anyhow::Result<Value> {
+            let frame = tokio::time::timeout(Duration::from_secs(2), response.body_mut().frame())
+                .await?.context("watch ended")??;
+            Ok(serde_json::from_slice(&frame.into_data().unwrap())?)
+        }
+
+        for restart in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let open = || ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false);
+            let api = Arc::new(open()?);
+            let core_key = ObjectKey::new("", "events", "default", "collision");
+            let alternate_key = event_peer(&core_key).unwrap();
+            for (key, uid) in [(&core_key, "survivor"), (&alternate_key, "removed")] {
+                let object = events::convert(&key.group, json!({
+                    "apiVersion":"v1", "kind":"Event", "message":uid,
+                    "metadata":{"name":"collision", "namespace":"default", "uid":uid}
+                }));
+                api.store.create(key.clone(), object).unwrap();
+            }
+            let since = api.store.current_rv().to_string();
+            let ns = Some("default");
+            let alternate = api.builtin(&alternate_key.group, "events");
+            let mut watch = event_request(Method::GET, Value::Null);
+            watch.query.insert("resourceVersion".into(), since);
+            watch.query.insert("fieldSelector".into(), "metadata.name=collision".into());
+            watch.query.insert("timeoutSeconds".into(), "2".into());
+            let mut live = api.watch(&alternate, ns, &watch)?;
+
+            let delete = event_request(Method::DELETE, json!({"preconditions":{"uid":"removed"}}));
+            let deleted = body(api.delete(&alternate, ns, "collision", &delete).await?).await?;
+            let gone = next(&mut live).await?;
+            let exposed = next(&mut live).await?;
+            assert_eq!(gone["type"], "DELETED");
+            assert_eq!(gone["object"]["metadata"]["uid"], "removed");
+            assert_eq!(gone["object"]["metadata"]["resourceVersion"], deleted["metadata"]["resourceVersion"]);
+            assert_eq!(exposed["type"], "ADDED");
+            assert_eq!(exposed["object"]["metadata"]["uid"], "survivor");
+
+            let mut resumed = api.watch(&alternate, ns, &watch)?;
+            assert_eq!(next(&mut resumed).await?, gone);
+            assert_eq!(next(&mut resumed).await?, exposed);
+            drop((live, resumed));
+
+            let api = if restart {
+                let previous = Arc::downgrade(&api);
+                drop(api);
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while previous.upgrade().is_some() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await?;
+                Arc::new(open()?)
+            } else {
+                api
+            };
+            let get = event_request(Method::GET, Value::Null);
+            let surviving = &exposed["object"];
+            assert_eq!(body(api.get(&alternate, ns, "collision", &get).await?).await?, *surviving);
+            let listed = body(api.list(&alternate, ns, &get).await?).await?;
+            assert_eq!(listed["items"], json!([surviving]));
+
+            let mut patch = event_request(Method::PATCH, json!({
+                "metadata":{"resourceVersion":surviving["metadata"]["resourceVersion"]},
+                "note":"updated"
+            }));
+            patch.content_type = "application/merge-patch+json".into();
+            let updated = body(api.patch(&alternate, ns, "collision", None, &patch).await?).await?;
+            assert_eq!(updated["metadata"]["uid"], "survivor");
+            assert_eq!(updated["note"], "updated");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn event_external_collision_delete_does_not_expose_a_removed_peer() -> anyhow::Result<()> {
+        let store = Store::open(None)?;
+        let core = ObjectKey::new("", "events", "default", "collision");
+        let alternate = event_peer(&core).unwrap();
+        let row = |group, uid| events::convert(group, json!({
+            "apiVersion":"v1", "kind":"Event",
+            "metadata":{"name":"collision", "namespace":"default", "uid":uid}
+        }));
+        store.apply_external(vec![
+            (core.clone(), Some(row("", "core")), 1),
+            (alternate.clone(), Some(row(&alternate.group, "alternate")), 2),
+        ]);
+        store.apply_external(vec![(core, None, 3), (alternate, None, 3)]);
+        for (group, uid) in [("", "core"), ("events.k8s.io", "alternate")] {
+            let key = events::watch_key(group, "default", "collision");
+            let sub = store.subscribe_for(Some(2), |candidate| candidate == &key).unwrap();
+            assert_eq!(sub.backlog.len(), 1);
+            assert_eq!(sub.backlog[0].event.as_str(), "DELETED");
+            assert_eq!(sub.backlog[0].object["metadata"]["uid"], uid);
+        }
+        Ok(())
+    }
+
     #[test]
     fn watch_resume_stays_behind_an_open_same_revision() {
         let mut seen = 4;
@@ -6901,16 +7069,16 @@ mod tests {
         let second = ObjectKey::new("", "configmaps", "default", "second");
         let mut open = 4u64;
         let mut delivered = HashSet::new();
-        assert!(!watch_already_delivered(open, &delivered, 5, &first));
-        note_watch_delivery(&mut open, &mut delivered, 5, &first);
-        assert!(watch_already_delivered(open, &delivered, 5, &first));
+        assert!(!watch_already_delivered(open, &delivered, 5, &first, super::super::store::EventType::Deleted));
+        note_watch_delivery(&mut open, &mut delivered, 5, &first, super::super::store::EventType::Deleted);
+        assert!(watch_already_delivered(open, &delivered, 5, &first, super::super::store::EventType::Deleted));
         assert!(
-            !watch_already_delivered(open, &delivered, 5, &second),
+            !watch_already_delivered(open, &delivered, 5, &second, super::super::store::EventType::Deleted),
             "a sibling at the open revision is still delivered"
         );
-        note_watch_delivery(&mut open, &mut delivered, 6, &second);
+        note_watch_delivery(&mut open, &mut delivered, 6, &second, super::super::store::EventType::Deleted);
         assert!(
-            !watch_already_delivered(open, &delivered, 6, &first),
+            !watch_already_delivered(open, &delivered, 6, &first, super::super::store::EventType::Deleted),
             "the next revision starts a new delivery set"
         );
         assert_eq!(
@@ -7071,6 +7239,7 @@ mod tests {
             key: mirror.clone(),
             revision: Some(observed),
             same: None,
+            peer_authoritative: false,
         };
         let error = api.commit_update(
             &rt,
@@ -7099,8 +7268,8 @@ mod tests {
                     key: mirror.clone(),
                     revision: Some(observed),
                     same: None,
+                    peer_authoritative: false,
                 },
-                &event,
             )
             .unwrap();
         assert_eq!(

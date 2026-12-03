@@ -56,9 +56,10 @@ pub(crate) fn mark_mirror(object: &mut Value, source_rv: u64) {
     object[MIRRORED_FROM] = source_rv.into();
 }
 
-fn is_mirror(mirror: &Value, source: &Value) -> bool {
+pub(crate) fn is_mirror(mirror: &Value, source: &Value) -> bool {
     let source_rv = resource_version(source);
-    if source_rv.is_none()
+    if !same_identity(mirror, source)
+        || source_rv.is_none()
         || mirror.get(MIRRORED_FROM).and_then(Value::as_u64) != source_rv
         || resource_version(mirror) <= source_rv
     {
@@ -75,7 +76,19 @@ fn is_mirror(mirror: &Value, source: &Value) -> bool {
     let mut actual = mirror.clone();
     strip_provenance(&mut actual);
     expected["metadata"]["resourceVersion"] = actual["metadata"]["resourceVersion"].clone();
-    actual == expected
+    if actual == expected {
+        return true;
+    }
+    // Earlier conversion to core replaced a host-only source when it
+    // defaulted the component. Keep its source authoritative after upgrade.
+    if group.is_empty()
+        && source.pointer("/deprecatedSource/component").is_none()
+        && let Some(component) = source.get("reportingController").filter(|v| !v.is_null())
+    {
+        expected["source"] = serde_json::json!({"component": component});
+        return actual == expected;
+    }
+    false
 }
 
 /// Pick the newest physical copy, unless it is a mirror of the other copy.

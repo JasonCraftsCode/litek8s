@@ -62,7 +62,7 @@ impl ObjectKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventType {
     Added,
     Modified,
@@ -792,7 +792,17 @@ impl Store {
         event: EventType,
     ) -> Result<Value, StoreError> {
         let rv = inner.rv + 1;
-        self.commit_at(inner, key, object, event, rv)
+        let event_before = super::events::peer(&key).map(|peer| {
+            let before = Self::event_rows(inner, &key, &peer);
+            (peer, before)
+        });
+        let stored = self.commit_at(inner, key.clone(), object, event, rv)?;
+        if let Some((peer, before)) = event_before {
+            let after = Self::event_rows(inner, &key, &peer);
+            Self::publish_logical_event(inner, &key, before, after, rv);
+        }
+        Self::trim_history(inner);
+        Ok(stored)
     }
 
     /// Apply ordered external watch changes. Several keys can change at the
@@ -800,18 +810,36 @@ impl Store {
     pub(crate) fn apply_external(&self, changes: Vec<(ObjectKey, Option<Value>, u64)>) {
         let mut inner = self.inner.lock().unwrap();
         let before = inner.rv;
-        for (key, object, rv) in changes {
-            if rv <= before {
-                continue;
+        let mut changes = changes.into_iter().filter(|(_, _, rv)| *rv > before).peekable();
+        while let Some((_, _, revision)) = changes.peek() {
+            let revision = *revision;
+            let mut event_rows = BTreeMap::new();
+            while let Some((key, object, rv)) = changes.next_if(|(_, _, rv)| *rv == revision) {
+                if let Some(peer) = super::events::peer(&key) {
+                    // Use the core key to capture this pair only once per revision.
+                    let (core, alternate) = if key.group.is_empty() {
+                        (key.clone(), peer)
+                    } else {
+                        (peer, key.clone())
+                    };
+                    event_rows.entry((core, alternate)).or_insert_with_key(|(core, alternate)| {
+                        Self::event_rows(&inner, core, alternate)
+                    });
+                }
+                let event = if object.is_none() {
+                    EventType::Deleted
+                } else if inner.objects.contains_key(&key) {
+                    EventType::Modified
+                } else {
+                    EventType::Added
+                };
+                self.commit_at(&mut inner, key, object, event, rv).expect("external read view has no WAL");
             }
-            let event = if object.is_none() {
-                EventType::Deleted
-            } else if inner.objects.contains_key(&key) {
-                EventType::Modified
-            } else {
-                EventType::Added
-            };
-            self.commit_at(&mut inner, key, object, event, rv).expect("external read view has no WAL");
+            for ((core, alternate), before) in event_rows {
+                let after = Self::event_rows(&inner, &core, &alternate);
+                Self::publish_logical_event(&mut inner, &core, before, after, revision);
+            }
+            Self::trim_history(&mut inner);
         }
         let advanced = inner.rv > before;
         drop(inner);
@@ -832,11 +860,6 @@ impl Store {
     }
 
     fn commit_at(&self, inner: &mut Inner, key: ObjectKey, object: Option<Value>, event: EventType, rv: u64) -> Result<Value, StoreError> {
-        let event_pair = super::events::peer(&key).map(|peer| {
-            let own = inner.objects.get(&key).map(Stored::value);
-            let other = inner.objects.get(&peer).map(Stored::value);
-            (own, other)
-        });
         let mut stored = match object {
             Some(obj) => obj,
             None => inner.objects.get(&key).map(Stored::value).unwrap_or(Value::Null),
@@ -880,16 +903,16 @@ impl Store {
             }
         }
 
-        Self::publish(inner, key.clone(), event, rv, &stored, json);
-        if let Some((own, peer)) = event_pair {
-            self.publish_logical_event(inner, &key, own.as_ref(), peer.as_ref(), event, rv, &stored);
-        }
+        Self::publish(inner, key, event, rv, &stored, json);
+        Ok(stored)
+    }
+
+    fn trim_history(inner: &mut Inner) {
         while inner.history.len() > HISTORY_CAPACITY || (inner.history_bytes > HISTORY_MAX_BYTES && inner.history.len() > 1) {
             let Some(old) = inner.history.pop_front() else { break };
             inner.history_bytes -= old.object.len();
             inner.history_floor = old.rv;
         }
-        Ok(stored)
     }
 
     fn publish(inner: &mut Inner, key: ObjectKey, event: EventType, rv: u64, object: &Value, json: Arc<[u8]>) {
@@ -898,39 +921,58 @@ impl Store {
         let _ = inner.events.send(Arc::new(WatchEvent { rv, key, event, object: object.clone() }));
     }
 
+    fn event_rows(inner: &Inner, key: &ObjectKey, peer: &ObjectKey) -> (Option<Value>, Option<Value>) {
+        let get = |key| inner.objects.get(key).map(Stored::value);
+        (get(key), get(peer))
+    }
+
     fn publish_logical_event(
-        &self, inner: &mut Inner, key: &ObjectKey, own: Option<&Value>, peer: Option<&Value>,
-        event: EventType, rv: u64, stored: &Value,
+        inner: &mut Inner,
+        key: &ObjectKey,
+        before: (Option<Value>, Option<Value>),
+        after: (Option<Value>, Option<Value>),
+        rv: u64,
     ) {
         use super::events;
-        let updated = (event != EventType::Deleted).then_some(stored);
+        let only_removed = (before.0.is_some() && after.0.is_none() && before.1 == after.1)
+            || (before.1.is_some() && after.1.is_none() && before.0 == after.0);
         for group in events::GROUPS {
-            let view = |own| if group == key.group {
-                events::logical(group, own, peer)
-            } else {
-                events::logical(group, peer, own)
+            let view = |(own, peer): &(Option<Value>, Option<Value>)| {
+                if group == key.group {
+                    events::logical(group, own.as_ref(), peer.as_ref())
+                } else {
+                    events::logical(group, peer.as_ref(), own.as_ref())
+                }
             };
-            let before = view(own);
-            let after = view(updated);
-            // The first physical deletion of a same-UID pair leaves the
-            // logical Event intact. The last deletion publishes its RV.
-            if before == after || (event == EventType::Deleted
-                && before.as_ref().zip(after.as_ref()).is_some_and(|(a, b)| events::same_identity(a, b)))
-            {
+            let before = view(&before);
+            let after = view(&after);
+            if before == after {
                 continue;
             }
-            let (event, mut object) = match (before, after) {
-                // A no-finalizer deletion marker is for recovering the
-                // two physical deletes. Clients see the final DELETED.
-                (Some(_), Some(object)) if events::pending_delete(&object) => continue,
-                (Some(_), Some(object)) => (EventType::Modified, object),
-                (None, Some(object)) => (EventType::Added, object),
-                (Some(object), None) => (EventType::Deleted, object),
-                (None, None) => continue,
+            let watch_key = events::watch_key(group, &key.namespace, &key.name);
+            let mut publish = |event, mut object: Value| {
+                if event == EventType::Deleted {
+                    object["metadata"]["resourceVersion"] = Value::String(rv.to_string());
+                }
+                // A surviving collision row already has a revision clients can
+                // write against. The feed uses the commit revision for replay.
+                let json = serde_json::to_vec(&object).unwrap_or_default().into();
+                Self::publish(inner, watch_key.clone(), event, rv, &object, json);
             };
-            object["metadata"]["resourceVersion"] = Value::String(rv.to_string());
-            let json = serde_json::to_vec(&object).unwrap_or_default().into();
-            Self::publish(inner, events::watch_key(group, &key.namespace, &key.name), event, rv, &object, json);
+            match (before, after) {
+                (Some(before), Some(after)) if !events::same_identity(&before, &after) => {
+                    publish(EventType::Deleted, before);
+                    publish(EventType::Added, after);
+                }
+                // Removing one copy leaves a same-UID Event intact. A
+                // no-finalizer marker is for recovery of the physical deletes.
+                (Some(_), Some(after)) if !only_removed && !events::pending_delete(&after) => {
+                    publish(EventType::Modified, after);
+                }
+                (None, Some(object)) => publish(EventType::Added, object),
+                (Some(object), None) => publish(EventType::Deleted, object),
+                _ => {}
+            }
         }
     }
 
