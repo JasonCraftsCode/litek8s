@@ -24,7 +24,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Largest frame accepted (pod objects and log chunks stay far below).
-const MAX_FRAME: usize = 16 * 1024 * 1024;
+pub(super) const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 pub const PROTOCOL_VERSION: &str = "litek8s-agent/v1";
 
@@ -252,26 +252,31 @@ pub enum Frame {
 /// Every batch but the last has `more: true`. The encoded frame, including
 /// its 5-byte kind and stream prefix, stays within `max_frame`. A single
 /// Service that cannot fit is an error: a partial list is not sent in its place.
-pub(crate) fn service_snapshot_frames(links: Vec<ServiceLink>) -> Result<Vec<Message>> {
+#[cfg(test)]
+fn service_snapshot_frames(links: Vec<ServiceLink>) -> Result<Vec<Message>> {
     service_snapshot_frames_limited(links, MAX_FRAME)
 }
 
 pub(crate) fn service_snapshot_frames_limited(links: Vec<ServiceLink>, max_frame: usize) -> Result<Vec<Message>> {
-    let empty = Message::ServiceSnapshot { services: Vec::new(), more: !links.is_empty() };
-    let overhead = serde_json::to_vec(&empty)?.len() + 5;
-    let available = max_frame.checked_sub(overhead).context("agent frame limit cannot hold a Service snapshot")?;
+    let empty = Message::ServiceSnapshot { services: Vec::new(), more: false };
+    let last_overhead = serde_json::to_vec(&empty)?.len() + 5;
+    let last_limit = max_frame.checked_sub(last_overhead).context("agent frame limit cannot hold a Service snapshot")?;
     if links.is_empty() {
         return Ok(vec![empty]);
     }
+    let continuation_overhead = serde_json::to_vec(&Message::ServiceSnapshot { services: Vec::new(), more: true })?.len() + 5;
+    let continuation_limit = max_frame.saturating_sub(continuation_overhead);
+    let count = links.len();
     let mut batches = Vec::new();
     let mut current = Vec::new();
     let mut used = 0;
-    for link in links {
+    for (index, link) in links.into_iter().enumerate() {
+        let limit = if index + 1 == count { last_limit } else { continuation_limit };
         let len = serde_json::to_vec(&link).context("encode Service snapshot link")?.len();
-        if len > available {
+        if len > limit {
             bail!("Service {}/{} does not fit in one agent frame", link.namespace, link.name);
         }
-        if !current.is_empty() && used + 1 + len > available {
+        if !current.is_empty() && used + 1 + len > limit {
             batches.push(Message::ServiceSnapshot { services: std::mem::take(&mut current), more: true });
             used = 0;
         }
@@ -406,6 +411,15 @@ mod tests {
             name: name.into(),
             service: serde_json::json!({"metadata": {"name": name, "namespace": "app"}, "spec": {"clusterIP": "10.43.0.2", "note": "n".repeat(pad)}}),
         }
+    }
+
+    #[test]
+    fn final_service_snapshot_can_use_the_entire_frame() {
+        let links = vec![link("web", 100)];
+        let full = Message::ServiceSnapshot { services: links.clone(), more: false };
+        let exactly = serde_json::to_vec(&full).unwrap().len() + 5;
+        let frames = service_snapshot_frames_limited(links, exactly).unwrap();
+        assert!(matches!(&frames[..], [Message::ServiceSnapshot { more: false, services }] if services.len() == 1));
     }
 
     #[test]

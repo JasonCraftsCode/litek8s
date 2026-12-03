@@ -263,7 +263,8 @@ impl AgentHub {
             .await;
         let policies = features.iter().any(|f| f == netpol::FEATURE);
         let guards = features.iter().any(|f| f == netpol::GUARD_FEATURE);
-        let feed_task = tokio::spawn(feed_pods(api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), service_snapshot));
+        let snapshot_frame_limit = service_snapshot.then_some(super::protocol::MAX_FRAME);
+        let feed_task = tokio::spawn(feed_pods(api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), snapshot_frame_limit));
 
         let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
         // This connection's metric series ids → the store's.
@@ -664,14 +665,38 @@ impl PolicyFeed {
 /// Push the node's pods: a full sync, then every relevant change.
 /// `policies`: the agent enforces NetworkPolicies, send their rules (with
 /// the guards of untrusted pods when `Some(true)`).
-async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, policies: Option<bool>, service_snapshot: bool) {
+async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, policies: Option<bool>, snapshot_frame_limit: Option<usize>) {
     let mut sent: HashMap<String, Value> = HashMap::new();
     let track_services = api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
     let bundled_services = api.node_integrations.service_dataplane.is_builtin();
     let mut service_names = HashSet::new();
-    loop {
+    'resync: loop {
         let Ok(sub) = api.store().subscribe(None) else { return };
         let mut live = sub.live;
+        // The initial list and subsequent refresh use one store revision.
+        let (services, _) = api.store().list("", "services", None);
+        let frames = if let Some(limit) = snapshot_frame_limit {
+            match super::protocol::service_snapshot_frames_limited(listed_service_links(&services), limit) {
+                Ok(frames) => Some(frames),
+                Err(error) => {
+                    eprintln!("apiserver: {error:#}");
+                    // Preserve the prior publication and wait for a Service
+                    // change before rebuilding. Heartbeats alone do not
+                    // recover a feed that failed to encode the Service list.
+                    loop {
+                        match live.recv().await {
+                            Ok(event) if event.key.group.is_empty() && event.key.resource == "services" => break,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                            Ok(_) => {}
+                        }
+                    }
+                    continue 'resync;
+                }
+            }
+        } else {
+            None
+        };
         let mut previous_pods = std::mem::take(&mut sent);
         // Pods on this node per namespace, to forward only relevant changes.
         let mut namespaces: HashMap<String, usize> = HashMap::new();
@@ -690,17 +715,8 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
         // Agents that understand snapshots get bounded batches of that
         // revision. Older agents still get one ServiceUpdate per Service,
         // in the same order, and no snapshot.
-        let (services, _) = api.store().list("", "services", None);
         let mut previous_services = std::mem::take(&mut service_names);
-        if service_snapshot {
-            let links = listed_service_links(&services);
-            let frames = match super::protocol::service_snapshot_frames(links) {
-                Ok(frames) => frames,
-                Err(error) => {
-                    eprintln!("apiserver: {error:#}");
-                    return;
-                }
-            };
+        if let Some(frames) = frames {
             for frame in frames {
                 if tx.send(Frame::Control(frame)).await.is_err() {
                     return;
@@ -1357,6 +1373,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_snapshot_recovers_when_an_unencodable_service_is_removed() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let problematic = ObjectKey::new("", "services", "default", "problematic");
+        api.store().create(problematic.clone(), json!({
+            "metadata": {"name": "problematic", "namespace": "default"},
+            "spec": {"clusterIP": "10.43.1.10", "ports": (1..=50).map(|port| json!({"name": format!("p{port}"), "port": port})).collect::<Vec<_>>()},
+        })).unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, Some(512)));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), rx.recv()).await.is_err());
+        api.store().delete(&problematic, None).unwrap();
+        let messages = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let mut complete = false;
+            while let Some(frame) = rx.recv().await {
+                match frame {
+                    Frame::Control(Message::ServiceSnapshot { more: false, .. }) => complete = true,
+                    Frame::Control(Message::SyncDone) => return complete,
+                    _ => {}
+                }
+            }
+            false
+        }).await.unwrap();
+        assert!(messages);
+        feed.abort();
+    }
+
+    #[tokio::test]
     async fn legacy_service_updates_keep_store_order_before_pods() {
         use crate::kube::agent::ServiceDataplane;
 
@@ -1407,7 +1450,7 @@ mod tests {
         let old_pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
         let uid = util::uid(&old_pod);
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, None));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(frame) = rx.recv().await {
                 if matches!(frame, Frame::Control(Message::SyncDone)) {
