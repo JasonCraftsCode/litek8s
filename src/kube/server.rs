@@ -564,7 +564,6 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         config.encryption_provider_config.as_deref(),
         config.data_dir.as_deref(),
         config.integrations.storage_backend,
-        ha_mode,
     )?;
     config.integrations.validate(config.data_dir.as_deref(), ha_mode)?;
     let audit = audit::Audit::open(&config.audit)?;
@@ -575,6 +574,12 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         config.node_integrations.validate_network_profile()?;
     }
     super::etcd::validate_data_dir(config.data_dir.as_deref(), &config.integrations)?;
+    let encryption = config
+        .encryption_provider_config
+        .as_deref()
+        .map(super::encryption::Encryption::load)
+        .transpose()?
+        .map(Arc::new);
     let external = config.integrations.storage_backend == StorageBackend::Etcd;
     if config.integrations.etcd_api_endpoint.is_some() {
         anyhow::ensure!(!config.run_node, "multi-server etcd requires --no-node; run node agents separately");
@@ -643,9 +648,10 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             eprintln!("apiserver: got the cluster's certificates and keys from {server}");
         }
     }
-    let store = Arc::new(match (&config.encryption_provider_config, &config.data_dir) {
-        (Some(policy), Some(dir)) => Store::open_encrypted(dir, policy)?,
-        _ => Store::open(if ha_mode || external { None } else { config.data_dir.as_deref() })?,
+    let store = Arc::new(if ha_mode || external {
+        Store::open(None)?
+    } else {
+        Store::open_with_encryption(config.data_dir.as_deref(), encryption.clone())?
     });
     let etcd = if external {
         Some(super::etcd::Backend::open(&config.integrations, &store, config.data_dir.as_deref().unwrap(), multi).await?)
@@ -756,7 +762,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             join: config.join_server.clone(),
         };
         let ca = state.tls().map(|t| t.ca_pem().to_string()).context("HA needs TLS between servers, and TLS is disabled")?;
-        let cluster = super::ha::Cluster::start(&opts, state.store_arc(), &ca, state.join_secret()).await?;
+        let cluster = super::ha::Cluster::start(&opts, state.store_arc(), &ca, state.join_secret(), encryption).await?;
         state.store.set_replicator(cluster.clone());
         let _ = state.ha.set(cluster.clone());
         raft_listener.set_nonblocking(true)?;

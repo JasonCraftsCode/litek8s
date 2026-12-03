@@ -121,7 +121,9 @@ lease endpoint reconciler does).
   (2 000 entries are kept so a briefly absent follower catches up from the
   log). On start a server loads its newest snapshot and replays the log.
   `--cluster-init` on a data directory with a single server's `objects.wal`
-  moves those objects into the first snapshot.
+  moves those objects into the first snapshot. Use `--encryption-provider-config`
+  on each server to protect selected objects in both formats. See
+  [Raft encryption and rotation](raft-encryption.md).
 - **Writes on a follower.** Client write requests (POST/PUT/PATCH/DELETE) are
   forwarded whole to the leader, so the in-memory allocators (ClusterIPs,
   NodePorts, pod CIDRs) and admission run in one place. Writes a follower

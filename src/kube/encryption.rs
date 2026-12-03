@@ -1,4 +1,4 @@
-//! Kubernetes EncryptionConfiguration for standalone WAL object values.
+//! Kubernetes EncryptionConfiguration and authenticated storage records.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -10,6 +10,7 @@ use ring::{
     aead::{self, Aad, LessSafeKey, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,27 +20,22 @@ use crate::integrations::StorageBackend;
 // The leading byte makes older UTF-8 WAL readers fail before they can skip
 // encrypted records and compact the WAL. Each record can be versioned.
 pub(super) const MARKER: u8 = 0xff;
-const V1: &[u8] = b"\xfflitek8s:wal:aesgcm:v1:";
+pub(super) const V1: &[u8] = b"\xfflitek8s:wal:aesgcm:v1:";
 const NONCE_LEN: usize = 12;
 
 pub(crate) fn validate_backend(
     path: Option<&Path>,
     dir: Option<&Path>,
     backend: StorageBackend,
-    ha: bool,
 ) -> Result<()> {
     if path.is_some() {
-        ensure!(
-            !ha && !dir.is_some_and(super::ha::is_member),
-            "--encryption-provider-config is unsupported with embedded Raft"
-        );
         ensure!(
             backend == StorageBackend::Wal,
             "--encryption-provider-config is unsupported with external etcd"
         );
         ensure!(
             dir.is_some(),
-            "--encryption-provider-config requires a standalone WAL (--data-dir)"
+            "--encryption-provider-config requires --data-dir"
         );
     }
     Ok(())
@@ -296,11 +292,26 @@ impl Encryption {
         Ok(())
     }
 
+    pub(super) fn encrypts(&self, key: &ObjectKey) -> bool {
+        !key.resource.is_empty()
+            && matches!(self.providers(key).first(), Some(Provider::AesGcm { .. }))
+    }
+
     pub(super) fn seal(
         &self,
         rv: u64,
         key: &ObjectKey,
         obj: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.seal_in_context(rv, key, obj.unwrap_or(b"null"), b"")
+    }
+
+    pub(super) fn seal_in_context(
+        &self,
+        rv: u64,
+        key: &ObjectKey,
+        obj: &[u8],
+        context: &[u8],
     ) -> Result<Option<Vec<u8>>> {
         if key.resource.is_empty() {
             return Ok(None);
@@ -312,14 +323,13 @@ impl Encryption {
         self.rng
             .fill(&mut nonce)
             .map_err(|_| anyhow::anyhow!("failed to generate WAL encryption nonce"))?;
-        let obj = obj.unwrap_or(b"null");
         let mut sealed = Vec::with_capacity(NONCE_LEN + obj.len() + cipher.algorithm().tag_len());
         sealed.extend_from_slice(&nonce);
         sealed.extend_from_slice(obj);
         let tag = cipher
             .seal_in_place_separate_tag(
                 Nonce::assume_unique_for_key(nonce),
-                aad(rv, key, name)?,
+                aad(rv, key, name, context)?,
                 &mut sealed[NONCE_LEN..],
             )
             .map_err(|_| anyhow::anyhow!("failed to encrypt WAL record"))?;
@@ -341,6 +351,15 @@ impl Encryption {
         config: Option<&Self>,
         line: &[u8],
     ) -> Result<(ObjectKey, u64, Option<Value>)> {
+        let (key, rv, obj): (_, _, Value) = Self::open_in_context(config, line, b"")?;
+        Ok((key, rv, (!obj.is_null()).then_some(obj)))
+    }
+
+    pub(super) fn open_in_context<T: DeserializeOwned>(
+        config: Option<&Self>,
+        line: &[u8],
+        context: &[u8],
+    ) -> Result<(ObjectKey, u64, T)> {
         let payload = line
             .strip_prefix(V1)
             .context("unsupported WAL encryption record version")?;
@@ -369,12 +388,12 @@ impl Encryption {
             .open_in_place(
                 Nonce::try_assume_unique_for_key(nonce)
                     .map_err(|_| anyhow::anyhow!("invalid WAL nonce"))?,
-                aad(envelope.rv, &envelope.key, &envelope.name)?,
+                aad(envelope.rv, &envelope.key, &envelope.name, context)?,
                 sealed,
             )
             .map_err(|_| anyhow::anyhow!("encrypted WAL record failed authentication"))?;
-        let obj: Value = serde_json::from_slice(opened).context("invalid decrypted WAL object")?;
-        Ok((envelope.key, envelope.rv, (!obj.is_null()).then_some(obj)))
+        let obj = serde_json::from_slice(opened).context("invalid decrypted storage value")?;
+        Ok((envelope.key, envelope.rv, obj))
     }
 }
 
@@ -414,7 +433,7 @@ struct Envelope<K, N> {
     data: String,
 }
 
-fn aad(rv: u64, key: &ObjectKey, name: &str) -> Result<Aad<Vec<u8>>> {
+fn aad(rv: u64, key: &ObjectKey, name: &str, context: &[u8]) -> Result<Aad<Vec<u8>>> {
     let mut data = V1.to_vec();
     // The V1 authenticated field order is independent of the ObjectKey serializer.
     data.extend(serde_json::to_vec(&(
@@ -425,6 +444,10 @@ fn aad(rv: u64, key: &ObjectKey, name: &str) -> Result<Aad<Vec<u8>>> {
         &key.name,
         name,
     ))?);
+    if !context.is_empty() {
+        data.push(0);
+        data.extend_from_slice(context);
+    }
     Ok(Aad::from(data))
 }
 
@@ -593,31 +616,17 @@ resources:
         let policy = Path::new("unused");
         let dir = tempfile::tempdir().unwrap();
         assert!(
-            validate_backend(Some(policy), None, StorageBackend::Wal, false)
+            validate_backend(Some(policy), None, StorageBackend::Wal)
                 .unwrap_err()
                 .to_string()
                 .contains("--data-dir")
         );
         assert!(
-            validate_backend(Some(policy), Some(dir.path()), StorageBackend::Etcd, false)
+            validate_backend(Some(policy), Some(dir.path()), StorageBackend::Etcd)
                 .unwrap_err()
                 .to_string()
                 .contains("etcd")
         );
-        assert!(
-            validate_backend(Some(policy), Some(dir.path()), StorageBackend::Wal, true)
-                .unwrap_err()
-                .to_string()
-                .contains("Raft")
-        );
-        validate_backend(Some(policy), Some(dir.path()), StorageBackend::Wal, false).unwrap();
-        std::fs::create_dir(dir.path().join("raft")).unwrap();
-        std::fs::write(dir.path().join("raft/id"), "1").unwrap();
-        assert!(
-            validate_backend(Some(policy), Some(dir.path()), StorageBackend::Wal, false)
-                .unwrap_err()
-                .to_string()
-                .contains("Raft")
-        );
+        validate_backend(Some(policy), Some(dir.path()), StorageBackend::Wal).unwrap();
     }
 }
