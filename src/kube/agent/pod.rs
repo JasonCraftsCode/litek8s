@@ -1915,12 +1915,13 @@ impl<R: PodRuntime> Worker<R> {
                 let id = id.clone();
                 tokio::spawn(async move {
                     let _ = rt.stop(&id, Duration::from_secs(grace)).await;
-                    let _ = rt.remove(&id).await;
+                    rt.remove(&id).await
                 })
             })
             .collect();
+        let mut removal_confirmed = true;
         for s in stops {
-            let _ = s.await;
+            removal_confirmed &= matches!(s.await, Ok(Ok(())));
         }
         for id in &ids {
             self.agent.untrack_container(id);
@@ -1930,7 +1931,7 @@ impl<R: PodRuntime> Worker<R> {
             np.unregister(&self.uid);
         }
         if let Some(sb) = self.sandbox.take() {
-            let _ = rt.remove(&sb.id).await;
+            removal_confirmed &= rt.remove(&sb.id).await.is_ok();
             self.agent.untrack_container(&sb.id);
         }
         if let Some(csi) = &self.agent.csi {
@@ -1944,7 +1945,10 @@ impl<R: PodRuntime> Worker<R> {
                     csi.cleanup_pod(&self.uid).await
                 }.await;
                 match result {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        removal_confirmed = true;
+                        break;
+                    }
                     Err(e) => {
                         eprintln!("node-agent: CSI cleanup {}: {e:#}", self.uid);
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1958,7 +1962,7 @@ impl<R: PodRuntime> Worker<R> {
             }
         }
         let check_mounts = super::pod_dir_overlaps_kubelet(&self.agent.config().root_dir);
-        let _ = super::remove_pod_dir(&self.dir, check_mounts);
+        let _ = super::remove_pod_dir(&self.dir, check_mounts, removal_confirmed);
     }
 }
 

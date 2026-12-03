@@ -403,8 +403,9 @@ fn pod_dir_overlaps_kubelet(root: &Path) -> bool {
     pods.starts_with(&kubelet) || kubelet.starts_with(&pods)
 }
 
-fn remove_pod_dir(path: &Path, check_mounts: bool) -> anyhow::Result<()> {
+fn remove_pod_dir(path: &Path, check_mounts: bool, removal_confirmed: bool) -> anyhow::Result<()> {
     if check_mounts {
+        anyhow::ensure!(removal_confirmed, "container removal has not finished");
         csi::ensure_unmounted_tree(path)?;
     }
     match std::fs::remove_dir_all(path) {
@@ -458,6 +459,20 @@ fn overlapping_kubelet_sweep_keeps_pending_mounts_and_failed_removals() {
     // file is outside the pod directory and is not part of this sweep.
     assert!(!keep("pending-mount", false, Some(&journal)));
     assert!(!keep("remove-failed", false, Some(&journal)));
+}
+
+#[test]
+fn overlapping_worker_dir_stays_after_failed_removal_without_mounts() {
+    let root = tempfile::tempdir().unwrap();
+    let pod = root.path().join("pods/worker");
+    std::fs::create_dir_all(&pod).unwrap();
+    let file = pod.join("runtime-data");
+    std::fs::write(&file, "in use").unwrap();
+
+    assert!(remove_pod_dir(&pod, true, false).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "in use");
+    remove_pod_dir(&pod, true, true).unwrap();
+    assert!(!pod.exists());
 }
 
 impl<R: PodRuntime> Agent<R> {
@@ -772,7 +787,7 @@ impl<R: PodRuntime> Agent<R> {
                 if !workers.contains_key(&name)
                     && orphan_pod_dir_may_be_removed(&name, &known, &live, overlaps, journal.as_ref())
                 {
-                    let _ = remove_pod_dir(&entry.path(), overlaps);
+                    let _ = remove_pod_dir(&entry.path(), overlaps, true);
                 }
             }
         }

@@ -113,8 +113,28 @@ fn open_subpath(base: &File, relative: &Path, read_only: bool) -> io::Result<Fil
         }
         result => return result,
     }
-    // The volume root's mode, including set-id and sticky. mkdirat only
-    // receives the low bits and the process umask clears more of them.
+    // Set the permissions at creation. Reopening a newly created name for
+    // chmod could change a different inode after a concurrent rename. Use a
+    // short-lived thread with a private umask for the mkdir calls.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                // SAFETY: CLONE_FS gives this thread private cwd, root and umask.
+                if unsafe { libc::unshare(libc::CLONE_FS) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: the umask now belongs to this thread alone.
+                unsafe { libc::umask(0) };
+                create_subpath(base, relative)
+            })?
+            .join()
+            .map_err(|_| io::Error::other("CSI subPath directory creation panicked"))?
+    })
+}
+
+fn create_subpath(base: &File, relative: &Path) -> io::Result<File> {
+    // Linux mkdirat inherits setgid from the parent. Supply the ordinary
+    // mode and sticky bit without modifying any existing directory.
     let mode = directory_mode(base.metadata()?.mode());
     let mut parent = base.try_clone()?;
     let mut prefix = PathBuf::new();
@@ -141,8 +161,6 @@ fn open_subpath(base: &File, relative: &Path, read_only: bool) -> io::Result<Fil
                     if error.kind() != io::ErrorKind::AlreadyExists {
                         return Err(error);
                     }
-                } else {
-                    fchmod_created(&parent, Path::new(name), mode)?;
                 }
                 parent = open_beneath(base, &prefix, flags)?;
             }
@@ -155,17 +173,6 @@ fn open_subpath(base: &File, relative: &Path, read_only: bool) -> io::Result<Fil
 
 fn directory_mode(mode: u32) -> libc::mode_t {
     mode & (libc::S_ISUID | libc::S_ISGID | libc::S_ISVTX | 0o777)
-}
-
-fn fchmod_created(parent: &File, name: &Path, mode: libc::mode_t) -> io::Result<()> {
-    // Use the same confinement checks for chmod as for the final bind.
-    // fchmod requires a descriptor opened without O_PATH.
-    let dir = open_beneath(parent, name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY)?;
-    // SAFETY: dir owns the open directory descriptor.
-    if unsafe { libc::fchmod(dir.as_raw_fd(), mode) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 fn mount_points(mounts: &[u8]) -> impl Iterator<Item = (u64, Cow<'_, [u8]>)> {
