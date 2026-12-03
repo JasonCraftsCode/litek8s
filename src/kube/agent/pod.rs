@@ -228,6 +228,7 @@ pub(crate) async fn run<R: PodRuntime>(
     let finished = matches!(s(&w.pod, "/status/phase"), "Succeeded" | "Failed");
     let mut adopted = false;
     let mut link = agent.subscribe_link();
+    let mut service_links = agent.watch_service_links();
     let deleting = |pod: &Value| pod.pointer("/metadata/deletionTimestamp").is_some_and(|v| !v.is_null());
     loop {
         if !adopted {
@@ -290,6 +291,11 @@ pub(crate) async fn run<R: PodRuntime>(
                 }
                 // Reconnected: send the full status again.
                 w.last_sent = None;
+            }
+            ready = service_links.changed() => {
+                if ready.is_err() {
+                    break;
+                }
             }
         }
     }
@@ -572,6 +578,12 @@ impl<R: PodRuntime> Worker<R> {
         if !self.agent.external_policy_ready() {
             self.blocked = Some(("ContainerCreating".into(), "The selected kube-router NetworkPolicy provider is unready".into()));
             self.wake_in(Duration::from_secs(3));
+            return;
+        }
+        // A reconnect snapshot is one list. Starting now would bake in the
+        // empty or partial Service links from the previous connection.
+        if !self.agent.service_links_ready() {
+            self.blocked = Some(("ContainerCreating".into(), "waiting for the Service environment from the API server".into()));
             return;
         }
         if let Err(error) = self.agent.runtime().validate_pod(&self.pod) {

@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use super::runtime::{ExecSession, PodRuntime};
@@ -37,30 +37,55 @@ pub(crate) type InPodDial = Arc<dyn Fn(String, u16) -> futures_util::future::Box
 pub(crate) const CHAIN: &str = "LITEK8S-SERVICES";
 pub(super) const HAIRPIN_CHAIN: &str = "LITEK8S-SERVICE-SNAT";
 
-/// Old bundled rules survive a process restart. Require a clean host before
-/// selecting an external owner, without modifying other networking rules.
-pub(super) async fn check_external_host() -> anyhow::Result<()> {
+/// A requested external node cannot take over while bundled chains remain,
+/// or while the host rules cannot be inspected.
+pub(super) fn check_external_host() -> anyhow::Result<()> {
     use anyhow::Context;
 
     for table in ["nat", "filter"] {
-        let out = tokio::process::Command::new("iptables")
+        let out = std::process::Command::new("iptables")
             .args(["-w", "5", "-t", table, "-S"])
             .output()
-            .await
-            .context("inspect host iptables before starting external Service forwarding")?;
-        anyhow::ensure!(out.status.success(), "cannot inspect host iptables {table}: {}", String::from_utf8_lossy(&out.stderr).trim());
-        for chain in [CHAIN, HAIRPIN_CHAIN] {
-            anyhow::ensure!(!String::from_utf8_lossy(&out.stdout).lines().any(|line| line.strip_prefix("-N ") == Some(chain)),
-                "bundled Service chain {chain} remains in iptables {table}; stop bundled forwarding and clean its rules before switching owners");
+            .with_context(|| format!("inspect host iptables {table} before starting external Service forwarding"))?;
+        if !out.status.success() {
+            return Err(super::ExternalTakeover {
+                message: format!("cannot inspect host iptables {table}: {}", String::from_utf8_lossy(&out.stderr).trim()),
+            }
+            .into());
+        }
+        bundled_service_chain(table, &String::from_utf8_lossy(&out.stdout))?;
+    }
+    Ok(())
+}
+
+/// `iptables -S` still defines a bundled Service chain. Exact chain name:
+/// a longer name is a different chain.
+pub(super) fn bundled_service_chain(table: &str, rules: &str) -> anyhow::Result<()> {
+    for chain in [CHAIN, HAIRPIN_CHAIN] {
+        if rules.lines().any(|line| line.strip_prefix("-N ") == Some(chain)) {
+            return Err(super::ExternalTakeover {
+                message: format!("bundled Service chain {chain} remains in iptables {table}; stop bundled forwarding and clean its rules before switching owners"),
+            }
+            .into());
         }
     }
     Ok(())
 }
 
-#[derive(Default)]
 pub(super) struct ServiceCache {
-    /// (namespace, name) → (Service, Endpoints)
+    /// (namespace, name) → (Service, Endpoints). Readers see a complete list:
+    /// a reconnect snapshot replaces it under this lock.
     entries: Mutex<BTreeMap<(String, String), (Value, Option<Value>)>>,
+    /// `false` while a reconnect snapshot has not been published. Container
+    /// environment construction waits for `true`.
+    published: watch::Sender<bool>,
+}
+
+impl Default for ServiceCache {
+    fn default() -> Self {
+        let (published, _) = watch::channel(true);
+        Self { entries: Mutex::new(BTreeMap::new()), published }
+    }
 }
 
 #[derive(Default)]
@@ -134,6 +159,36 @@ impl ServiceCache {
 
     pub(super) fn clear(&self) {
         self.entries.lock().unwrap().clear();
+        self.published.send_replace(true);
+    }
+
+    /// Keep the last complete list visible, but stop container restarts
+    /// until [`Self::replace`] publishes the next one.
+    pub(super) fn hold_for_snapshot(&self) {
+        self.published.send_replace(false);
+    }
+
+    pub(super) fn snapshot_pending(&self) -> bool {
+        !*self.published.borrow()
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        *self.published.borrow()
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<bool> {
+        self.published.subscribe()
+    }
+
+    /// Publish a reconnect's Service list in one step.
+    pub(super) fn replace(&self, services: Vec<(String, String, Value)>) {
+        let mut entries = self.entries.lock().unwrap();
+        entries.clear();
+        for (namespace, name, service) in services {
+            entries.insert((namespace, name), (service, None));
+        }
+        drop(entries);
+        self.published.send_replace(true);
     }
 
     /// The Services of a namespace, for pods' service environment variables.
@@ -519,6 +574,33 @@ async fn relay_exec(client: TcpStream, session: ExecSession) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bundled_chains_block_external_takeover() {
+        let stale = bundled_service_chain("nat", "-N LITEK8S-SERVICES\n-A LITEK8S-SERVICES -j RETURN\n").unwrap_err();
+        assert!(super::super::is_external_takeover(&stale));
+        assert!(stale.to_string().contains("LITEK8S-SERVICES"));
+        let hairpin = bundled_service_chain("filter", "-N LITEK8S-SERVICE-SNAT\n").unwrap_err();
+        assert!(super::super::is_external_takeover(&hairpin));
+        assert!(bundled_service_chain("nat", "-N LITEK8S-SERVICES-EXTRA\n-N KUBE-SERVICES\n").is_ok());
+    }
+
+    #[test]
+    fn a_snapshot_replaces_the_service_list_atomically() {
+        let cache = ServiceCache::default();
+        cache.update("app".into(), "web".into(), Some(json!({"spec": {"clusterIP": "10.43.1.2"}})), None);
+        cache.update("app".into(), "db".into(), Some(json!({"spec": {"clusterIP": "10.43.1.3"}})), None);
+        cache.hold_for_snapshot();
+        assert!(cache.snapshot_pending());
+        assert_eq!(cache.namespace_services("app").len(), 2, "the previous complete list stays readable");
+        cache.replace(vec![
+            ("app".into(), "web".into(), json!({"spec": {"clusterIP": "10.43.2.2"}})),
+            ("app".into(), "db".into(), json!({"spec": {"clusterIP": "10.43.2.3"}})),
+        ]);
+        assert!(cache.ready());
+        let ips: Vec<_> = cache.namespace_services("app").iter().map(|svc| s(svc, "/spec/clusterIP").to_string()).collect();
+        assert_eq!(ips, vec!["10.43.2.3".to_string(), "10.43.2.2".to_string()]);
+    }
 
     #[test]
     fn pods_reach_the_api_server_on_the_service_port_at_its_own_address() {

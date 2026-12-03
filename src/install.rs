@@ -949,6 +949,16 @@ mod tests {
     }
 
     #[test]
+    fn explicit_no_node_keeps_external_forwarding_installable() {
+        let args = s(&["--data-dir", "/tmp/litek8s-no-node", "--no-node", "--service-dataplane", "external"]);
+        let svc = crate::cli::parse_service_args(Role::Server, &args).unwrap();
+        assert!(!svc.run_node);
+        assert!(svc.node_runtime.is_none());
+        let problems = preflight(Role::Server, &svc, false);
+        assert!(problems.iter().all(|problem| !problem.contains("LITEK8S-SERVICES") && !problem.contains("external Service forwarding")), "{problems:?}");
+    }
+
+    #[test]
     fn server_defaults() {
         let p = plan(Role::Server, &[], None, ip).unwrap();
         assert_eq!(

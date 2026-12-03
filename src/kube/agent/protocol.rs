@@ -32,6 +32,8 @@ pub const PROTOCOL_VERSION: &str = "litek8s-agent/v1";
 pub const MACHINE_FEATURE: &str = "machine";
 /// The agent sends [`Message::PodEvent`]s.
 pub const POD_EVENTS_FEATURE: &str = "pod-events";
+/// The agent applies [`Message::ServiceSnapshot`] before rebuilding a container environment.
+pub const SERVICE_SNAPSHOT_FEATURE: &str = "service-snapshot";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -126,6 +128,10 @@ pub enum Message {
         pod_events: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         csi_enabled: bool,
+        /// A [`Message::ServiceSnapshot`] replaces the Service list before pods are sent.
+        /// Absent on older servers: the agent keeps the incremental [`Message::ServiceUpdate`] flow.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        service_snapshot: bool,
     },
     HeartbeatAck,
     /// The other nodes of the pod overlay (all of them, each time), with
@@ -169,6 +175,14 @@ pub enum Message {
         #[serde(default)]
         endpoints: Option<Value>,
     },
+    /// The complete Service list for Pod environment variables, replacing the
+    /// previous connection's list in one step. Sent only to agents that
+    /// announce [`SERVICE_SNAPSHOT_FEATURE`], and before their pods, so a
+    /// container restart cannot observe a partial list. Older agents never
+    /// receive this variant.
+    ServiceSnapshot {
+        services: Vec<ServiceLink>,
+    },
     GetResult {
         id: u64,
         #[serde(default)]
@@ -207,6 +221,16 @@ pub enum Message {
     Resize { stream: u32, width: u16, height: u16 },
     /// The client went away: stop the stream.
     Cancel { stream: u32 },
+}
+
+/// One Service in a [`Message::ServiceSnapshot`]. Endpoints stay on
+/// [`Message::ServiceUpdate`]: external forwarding does not use them for
+/// Pod environment variables.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServiceLink {
+    pub namespace: String,
+    pub name: String,
+    pub service: Value,
 }
 
 #[derive(Debug, Clone)]
@@ -289,5 +313,32 @@ mod tests {
         }
         assert!(matches!(read_frame(&mut b).await.unwrap(), Some(Frame::CloseInput { stream: 7 })));
         assert!(read_frame(&mut b).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn older_welcome_omits_the_service_snapshot_flag() {
+        let raw = r#"{"type":"welcome","node":"n1","api_host":"10.0.0.1","api_port":6443}"#;
+        let Message::Welcome { service_snapshot, service_dataplane, csi_enabled, .. } = serde_json::from_str(raw).unwrap() else {
+            panic!("welcome");
+        };
+        assert!(!service_snapshot);
+        assert!(service_dataplane.is_builtin());
+        assert!(!csi_enabled);
+    }
+
+    #[test]
+    fn service_snapshot_roundtrips_and_ignores_unknown_fields() {
+        let msg = Message::ServiceSnapshot {
+            services: vec![ServiceLink {
+                namespace: "app".into(),
+                name: "web".into(),
+                service: serde_json::json!({"spec": {"clusterIP": "10.43.1.2"}}),
+            }],
+        };
+        let bytes = serde_json::to_vec(&msg).unwrap();
+        assert!(matches!(serde_json::from_slice::<Message>(&bytes).unwrap(), Message::ServiceSnapshot { services } if services.len() == 1));
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["future"] = serde_json::json!(true);
+        assert!(matches!(serde_json::from_value::<Message>(value).unwrap(), Message::ServiceSnapshot { .. }));
     }
 }

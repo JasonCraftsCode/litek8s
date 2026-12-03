@@ -256,11 +256,13 @@ impl AgentHub {
                 network_policy: features.iter().any(|f| f == netpol::FEATURE),
                 pod_events: features.iter().any(|f| f == super::protocol::POD_EVENTS_FEATURE),
                 csi_enabled: api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE),
+                service_snapshot: !service_dataplane.is_builtin() && features.iter().any(|f| f == super::protocol::SERVICE_SNAPSHOT_FEATURE),
             }))
             .await;
         let policies = features.iter().any(|f| f == netpol::FEATURE);
         let guards = features.iter().any(|f| f == netpol::GUARD_FEATURE);
-        let feed_task = tokio::spawn(feed_pods(api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards)));
+        let service_snapshot = !service_dataplane.is_builtin() && features.iter().any(|f| f == super::protocol::SERVICE_SNAPSHOT_FEATURE);
+        let feed_task = tokio::spawn(feed_pods(api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), service_snapshot));
 
         let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
         // This connection's metric series ids → the store's.
@@ -661,7 +663,7 @@ impl PolicyFeed {
 /// Push the node's pods: a full sync, then every relevant change.
 /// `policies`: the agent enforces NetworkPolicies, send their rules (with
 /// the guards of untrusted pods when `Some(true)`).
-async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, policies: Option<bool>) {
+async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, policies: Option<bool>, service_snapshot: bool) {
     let mut sent: HashMap<String, Value> = HashMap::new();
     let track_services = api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
     let bundled_services = api.node_integrations.service_dataplane.is_builtin();
@@ -683,23 +685,38 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
             }
         }
         // Seed Service links before workers start their containers.
+        // Agents that understand snapshots get one complete list. Older
+        // agents still get one ServiceUpdate per Service.
         let (services, _) = api.store().list("", "services", None);
         let mut previous_services = std::mem::take(&mut service_names);
-        for svc in &services {
-            let (ns, name) = util::ns_name(svc);
-            let update = service_update(&api, &ns, &name, bundled_services);
-            if track_services {
-                let key = (ns, name);
-                previous_services.remove(&key);
-                service_names.insert(key);
-            }
-            if tx.send(Frame::Control(update)).await.is_err() {
+        if service_snapshot {
+            let links = services
+                .iter()
+                .filter_map(|svc| {
+                    let (namespace, name) = util::ns_name(svc);
+                    Some(super::protocol::ServiceLink { service: api.get_object("", "services", &namespace, &name)?, namespace, name })
+                })
+                .collect();
+            if tx.send(Frame::Control(Message::ServiceSnapshot { services: links })).await.is_err() {
                 return;
             }
-        }
-        for (namespace, name) in previous_services {
-            if tx.send(Frame::Control(Message::ServiceUpdate { namespace, name, service: None, endpoints: None })).await.is_err() {
-                return;
+        } else {
+            for svc in &services {
+                let (ns, name) = util::ns_name(svc);
+                let update = service_update(&api, &ns, &name, bundled_services);
+                if track_services {
+                    let key = (ns, name);
+                    previous_services.remove(&key);
+                    service_names.insert(key);
+                }
+                if tx.send(Frame::Control(update)).await.is_err() {
+                    return;
+                }
+            }
+            for (namespace, name) in previous_services {
+                if tx.send(Frame::Control(Message::ServiceUpdate { namespace, name, service: None, endpoints: None })).await.is_err() {
+                    return;
+                }
             }
         }
         let (pods, _) = api.store().list("", "pods", None);
@@ -1264,13 +1281,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_snapshot_is_complete_before_pods_for_agents_that_announce_it() {
+        use crate::kube::agent::ServiceDataplane;
+
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.node_integrations.service_dataplane = ServiceDataplane::External;
+        api.create_object("", "namespaces", None, json!({"metadata": {"name": "app"}})).unwrap();
+        api.create_object("", "services", Some("app"), json!({"metadata": {"name": "web"}, "spec": {"clusterIP": "10.43.1.2", "ports": [{"port": 80}]}})).unwrap();
+        api.create_object("", "services", Some("app"), json!({"metadata": {"name": "db"}, "spec": {"clusterIP": "10.43.1.3", "ports": [{"port": 5432}]}})).unwrap();
+        let api = Arc::new(api);
+        let node = json!({"metadata": {"name": "n1", "annotations": {crate::kube::agent::ANNOTATION_SERVICE_DATAPLANE: "external"}}, "status": {}});
+        let (mut agent_end, server_end) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(AgentHub::serve_agent(api, server_end, "10.8.0.5".into(), 6443, None));
+        write_frame(&mut agent_end, &Frame::Control(Message::Hello { node, features: vec![crate::kube::agent::protocol::SERVICE_SNAPSHOT_FEATURE.into()] })).await.unwrap();
+        let Frame::Control(welcome) = read_frame(&mut agent_end).await.unwrap().unwrap() else { panic!("missing Welcome") };
+        assert!(matches!(welcome, Message::Welcome { service_snapshot: true, service_dataplane: ServiceDataplane::External, .. }));
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match read_frame(&mut agent_end).await.unwrap().unwrap() {
+                    Frame::Control(Message::ServiceSnapshot { services }) => return services,
+                    Frame::Control(Message::ServiceUpdate { .. }) => panic!("snapshot agents still received an incremental Service"),
+                    Frame::Control(Message::PodUpsert { .. } | Message::SyncDone) => panic!("pods were sent before the Service snapshot"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let mut names: Vec<_> = snapshot.iter().map(|link| format!("{}/{}", link.namespace, link.name)).collect();
+        names.sort();
+        assert!(names.contains(&"app/db".to_string()) && names.contains(&"app/web".to_string()), "{names:?}");
+        assert!(names.contains(&"default/kubernetes".to_string()), "{names:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn rebuilding_the_store_sends_pod_deletions_to_agents() {
         let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
         api.create_object("", "namespaces", None, json!({"metadata": {"name": "shop"}})).unwrap();
         let old_pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
         let uid = util::uid(&old_pod);
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(frame) = rx.recv().await {
                 if matches!(frame, Frame::Control(Message::SyncDone)) {

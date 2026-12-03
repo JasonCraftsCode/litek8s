@@ -147,6 +147,25 @@ impl ServiceDataplane {
     }
 }
 
+/// External Service forwarding was requested and this host cannot take it
+/// over. Startup and install treat it as a failure when a node was requested.
+#[derive(Debug)]
+pub(crate) struct ExternalTakeover {
+    pub(crate) message: String,
+}
+
+impl std::fmt::Display for ExternalTakeover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ExternalTakeover {}
+
+pub(crate) fn is_external_takeover(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.downcast_ref::<ExternalTakeover>().is_some())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, clap::Args, serde::Deserialize, serde::Serialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeIntegrationOptions {
@@ -252,6 +271,7 @@ impl NodeIntegrationOptions {
         }
         if !self.service_dataplane.is_builtin() {
             anyhow::ensure!(cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0, "external Service forwarding requires privileged Linux");
+            proxy::check_external_host()?;
         }
         Ok(())
     }
@@ -569,6 +589,16 @@ impl<R: PodRuntime> Agent<R> {
         self.services.namespace_services(namespace)
     }
 
+    /// Container environment can be built. False only while a reconnect
+    /// snapshot has not replaced the previous Service list.
+    pub(crate) fn service_links_ready(&self) -> bool {
+        self.services.ready()
+    }
+
+    pub(crate) fn watch_service_links(&self) -> watch::Receiver<bool> {
+        self.services.subscribe()
+    }
+
     pub(crate) fn runtime(&self) -> &Arc<R> {
         &self.rt
     }
@@ -766,6 +796,7 @@ impl<R: PodRuntime> Agent<R> {
         }
         features.push(protocol::MACHINE_FEATURE.into());
         features.push(protocol::POD_EVENTS_FEATURE.into());
+        features.push(protocol::SERVICE_SNAPSHOT_FEATURE.into());
         if self.csi.is_some() {
             features.push(csi::FEATURE.into());
         }
@@ -878,9 +909,16 @@ impl<R: PodRuntime> Agent<R> {
 
     async fn handle(self: &Arc<Self>, link: &Arc<Link>, msg: Message) {
         match msg {
-            Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, network_policy, pod_events, csi_enabled, .. } => {
+            Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, network_policy, pod_events, csi_enabled, service_snapshot, .. } => {
                 if self.proxy.is_none() {
-                    self.services.clear();
+                    // A server that sends ServiceSnapshot keeps the previous
+                    // complete list until that snapshot is published. An older
+                    // server never sets the flag and still replaces incrementally.
+                    if service_snapshot {
+                        self.services.hold_for_snapshot();
+                    } else {
+                        self.services.clear();
+                    }
                 }
                 let dns_host = cluster_dns.then(|| cluster_dns_ip.map(|ip| ip.to_string()).unwrap_or_else(|| api_host.clone()));
                 if let Some(np) = self.netpol.clone() {
@@ -939,10 +977,20 @@ impl<R: PodRuntime> Agent<R> {
                     }
                 });
             }
-            Message::ServiceUpdate { namespace, name, service, endpoints } => {
-                self.services.update(namespace, name, service, endpoints);
+            Message::ServiceSnapshot { services } => {
+                self.services.replace(services.into_iter().map(|link| (link.namespace, link.name, link.service)).collect());
                 if let Some(proxy) = &self.proxy {
                     proxy.changed.notify_one();
+                }
+            }
+            Message::ServiceUpdate { namespace, name, service, endpoints } => {
+                // Incremental updates during the snapshot window would publish
+                // a partial list. The snapshot that follows is the whole set.
+                if !self.services.snapshot_pending() {
+                    self.services.update(namespace, name, service, endpoints);
+                    if let Some(proxy) = &self.proxy {
+                        proxy.changed.notify_one();
+                    }
                 }
             }
             Message::ObjectChanged { resource, namespace, name } => {
@@ -1060,6 +1108,112 @@ async fn external_service_dataplane_keeps_service_links_without_a_proxy() {
     }).await;
     assert!(agent.proxy.is_none());
     assert_eq!(agent.namespace_services("test"), vec![service]);
+}
+
+#[test]
+fn takeover_failure_is_distinct_from_other_node_errors() {
+    let wrapped = anyhow::Error::from(ExternalTakeover { message: "bundled Service chain LITEK8S-SERVICES remains".into() }).context("starting the node");
+    assert!(is_external_takeover(&wrapped));
+    assert!(!is_external_takeover(&anyhow::anyhow!("crun is not installed")));
+}
+
+fn service_link(name: &str, ip: &str) -> protocol::ServiceLink {
+    protocol::ServiceLink {
+        namespace: "app".into(),
+        name: name.into(),
+        service: json!({"metadata": {"name": name, "namespace": "app"}, "spec": {"clusterIP": ip, "ports": [{"name": "http", "port": 80, "protocol": "TCP"}]}}),
+    }
+}
+
+fn external_welcome(service_snapshot: bool) -> Message {
+    Message::Welcome {
+        node: "test".into(),
+        api_host: "10.0.0.1".into(),
+        api_port: 6443,
+        service_dataplane: ServiceDataplane::External,
+        cluster_dns: false,
+        cluster_dns_ip: None,
+        obs: None,
+        overlay_status: false,
+        network_policy: false,
+        pod_events: false,
+        csi_enabled: false,
+        service_snapshot,
+    }
+}
+
+#[tokio::test]
+async fn reconnect_restarts_with_the_complete_service_snapshot() {
+    let (exit_tx, exit_rx) = mpsc::unbounded_channel();
+    let root = tempfile::tempdir().unwrap();
+    let agent = Agent::new(
+        podcert_e2e::FakeRuntime::with_exits(exit_rx),
+        AgentConfig {
+            node_name: "test".into(),
+            root_dir: root.path().to_owned(),
+            node: json!({"metadata": {"name": "test"}}),
+            node_ip: "10.0.0.1".into(),
+            devices: Default::default(),
+            enable_csi: false,
+            service_dataplane: ServiceDataplane::External,
+        },
+    );
+    let runtime = agent.runtime().clone();
+    let (tx, mut rx) = mpsc::channel(32);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let link = Arc::new(Link { tx, pending: Mutex::default(), next_id: AtomicU64::new(1) });
+    let welcome = external_welcome(true);
+    agent.handle(&link, welcome.clone()).await;
+    agent.handle(&link, Message::ServiceSnapshot { services: vec![service_link("web", "10.43.1.2"), service_link("db", "10.43.1.3")] }).await;
+    agent.handle(&link, Message::PodUpsert {
+        pod: json!({
+            "metadata": {"name": "web", "namespace": "app", "uid": "pod-1"},
+            "spec": {"restartPolicy": "Always", "containers": [{"name": "app", "image": "cached:test"}]}
+        }),
+    }).await;
+    let started = |n: usize| {
+        let runtime = runtime.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if runtime.started.lock().unwrap().len() >= n {
+                        return runtime.started.lock().unwrap().clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("container start")
+        }
+    };
+    let first = started(1).await;
+    assert!(first[0].1.iter().any(|v| v == "WEB_SERVICE_HOST=10.43.1.2"), "{first:?}");
+    assert!(first[0].1.iter().any(|v| v == "DB_SERVICE_HOST=10.43.1.3"), "{first:?}");
+
+    agent.handle(&link, welcome).await;
+    assert!(!agent.service_links_ready());
+    let held: Vec<_> = agent.namespace_services("app").iter().map(|svc| svc.pointer("/spec/clusterIP").and_then(Value::as_str).unwrap().to_string()).collect();
+    assert_eq!(held, vec!["10.43.1.3".to_string(), "10.43.1.2".to_string()]);
+    agent.handle(&link, Message::ServiceUpdate {
+        namespace: "app".into(),
+        name: "web".into(),
+        service: Some(json!({"metadata": {"name": "web"}, "spec": {"clusterIP": "10.43.9.9", "ports": [{"port": 80}]}})),
+        endpoints: None,
+    }).await;
+    assert_eq!(agent.namespace_services("app").len(), 2);
+    assert!(agent.namespace_services("app").iter().any(|svc| svc.pointer("/spec/clusterIP") == Some(&json!("10.43.1.2"))));
+    exit_tx.send(first[0].0.clone()).unwrap();
+    for _ in 0..30 {
+        tokio::task::yield_now().await;
+        assert_eq!(runtime.started.lock().unwrap().len(), 1, "restart ran before the Service snapshot");
+    }
+
+    agent.handle(&link, Message::ServiceSnapshot { services: vec![service_link("web", "10.43.2.2"), service_link("db", "10.43.2.3")] }).await;
+    let restarted = started(2).await;
+    let env = &restarted[1].1;
+    assert!(env.iter().any(|v| v == "WEB_SERVICE_HOST=10.43.2.2"), "{env:?}");
+    assert!(env.iter().any(|v| v == "DB_SERVICE_HOST=10.43.2.3"), "{env:?}");
+    assert!(!env.iter().any(|v| v.contains("10.43.1.") || v.contains("10.43.9.9")), "{env:?}");
 }
 
 async fn finish(link: &Link, stream: u32, exit_code: Option<i64>, error: Option<String>) {
@@ -1460,7 +1614,6 @@ pub async fn node_agent_with_integrations(
     anyhow::ensure!(!options.enable_csi || use_crun || choice == RuntimeChoice::Cri, "CSI requires the crun or CRI runtime");
     if !options.service_dataplane.is_builtin() {
         anyhow::ensure!(use_crun || choice == RuntimeChoice::Cri, "external Service forwarding requires the crun or CRI runtime");
-        proxy::check_external_host().await?;
     }
     if !options.enable_csi && root_dir.join("csi-mounts.json").exists() {
         csi::NodeVolumes::verify_disabled(&root_dir)?;

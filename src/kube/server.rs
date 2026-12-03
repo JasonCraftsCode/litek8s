@@ -711,13 +711,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             external_ip: config.node_external_ip.map(|ip| ip.to_string()),
             loadbalancer_ports: config.loadbalancer_ports,
         };
-        match super::agent::node_agent_with_integrations(config.runtime, Some(node_name), node_dir, network, None, config.node_integrations).await {
-            Ok(agent) => Some(agent),
-            Err(error) => {
-                eprintln!("apiserver: not running a local node: {error:#}");
-                None
-            }
-        }
+        accept_local_node(super::agent::node_agent_with_integrations(config.runtime, Some(node_name), node_dir, network, None, config.node_integrations).await)?
     } else {
         None
     };
@@ -784,7 +778,14 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         }
     }
     state.pod_port.store(pod_port, std::sync::atomic::Ordering::Relaxed);
-    let api_ip = gateway.map(|g| g.to_string()).unwrap_or_else(super::agent::local_ip);
+    // A local node publishes the address its pods use. A control-plane-only
+    // server publishes the listener that is actually bound, so Service
+    // forwarding does not send 10.43.0.1 at the default-route address when
+    // the API is listening somewhere else.
+    let api_ip = match gateway {
+        Some(ip) => ip.to_string(),
+        None => control_plane_api_address(addr.ip(), &super::agent::local_ip()),
+    };
     if state.ha().is_some() {
         // Pods on other nodes reach this server over the overlay, else at
         // the node's address.
@@ -821,6 +822,26 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         }
         (None, Some(listener)) => serve_listener(state, listener).await,
         (None, None) => Ok(()),
+    }
+}
+
+/// Address published for the `kubernetes` Service when this process is not
+/// also a node. A listener bound to one address is the one forwarding can
+/// open. An unspecified or loopback listener keeps the default-route address.
+pub(crate) fn control_plane_api_address(bound: std::net::IpAddr, default_route: &str) -> String {
+    if bound.is_unspecified() || bound.is_loopback() { default_route.to_string() } else { bound.to_string() }
+}
+
+/// A requested local node that cannot take over external Service forwarding
+/// fails startup. Other node failures still leave the API server running.
+fn accept_local_node<T>(started: Result<T, anyhow::Error>) -> Result<Option<T>> {
+    match started {
+        Ok(node) => Ok(Some(node)),
+        Err(error) if super::agent::is_external_takeover(&error) => Err(error),
+        Err(error) => {
+            eprintln!("apiserver: not running a local node: {error:#}");
+            Ok(None)
+        }
     }
 }
 
@@ -5279,6 +5300,30 @@ fn scale_of(obj: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_plane_publishes_the_bound_listener_when_it_differs_from_the_default_route() {
+        let bound = "10.8.0.5".parse().unwrap();
+        assert_eq!(control_plane_api_address(bound, "192.168.1.20"), "10.8.0.5");
+        assert_eq!(control_plane_api_address("0.0.0.0".parse().unwrap(), "192.168.1.20"), "192.168.1.20");
+        assert_eq!(control_plane_api_address("127.0.0.1".parse().unwrap(), "192.168.1.20"), "192.168.1.20");
+        let published = control_plane_api_address(bound, "192.168.1.20");
+        let api = ApiState::open(None, format!("{published}:6443"), false).unwrap();
+        api.publish_api_endpoints(&published, 6443).unwrap();
+        let eps = api.get_object("", "endpoints", "default", "kubernetes").unwrap();
+        assert_eq!(eps.pointer("/subsets/0/addresses/0/ip").and_then(|v| v.as_str()), Some("10.8.0.5"));
+        assert_eq!(eps.pointer("/subsets/0/ports/0/port").and_then(|v| v.as_u64()), Some(6443));
+    }
+
+    #[test]
+    fn requested_external_node_takeover_failure_stops_startup() {
+        let takeover = anyhow::Error::from(super::super::agent::ExternalTakeover {
+            message: "bundled Service chain LITEK8S-SERVICES remains in iptables nat".into(),
+        });
+        assert!(accept_local_node::<()>(Err(takeover)).is_err());
+        assert!(accept_local_node::<()>(Err(anyhow::anyhow!("runtime missing"))).unwrap().is_none());
+        assert!(accept_local_node(Ok(())).unwrap().is_some());
+    }
 
     #[test]
     fn stale_namespace_delete_leaves_its_contents_intact() -> anyhow::Result<()> {
