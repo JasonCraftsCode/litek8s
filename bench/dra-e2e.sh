@@ -10,6 +10,11 @@ umask 077
 target=${1:-}
 driver=${DRA_DRIVER_IMAGE:-registry.k8s.io/dra-example-driver/dra-example-driver@sha256:50358e27c213a483c23d15f1cd9ea47cf59ae706cbf7e6dc56d38db8fbf7ec05}
 busybox=docker.io/library/busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+# The pinned driver and the field assertions use the v1beta1 wire format.
+resource_slice=resourceslices.v1beta1.resource.k8s.io
+resource_claim=resourceclaims.v1beta1.resource.k8s.io
+claim_template=resourceclaimtemplates.v1beta1.resource.k8s.io
+device_class=deviceclasses.v1beta1.resource.k8s.io
 ns="dra-e2e-$(date +%s)-$$"
 artifacts=${DRA_ARTIFACTS:-$(mktemp -d "${TMPDIR:-/tmp}/litek8s-dra-e2e.XXXXXX")}
 timeout=${DRA_WAIT_SECONDS:-240}
@@ -37,7 +42,7 @@ if [[ -z ${DRA_DRIVER_IMAGE:-} && $(jq -r .status.nodeInfo.architecture "$artifa
   die 'The published v0.1.0 image is amd64-only. Use the native ARM64 build or an amd64 guest.'
 fi
 k get --raw /apis/resource.k8s.io/v1beta1 >"$artifacts/discovery.json"
-[[ $(k get resourceslices --field-selector spec.driver=gpu.example.com -o json | jq '.items | length') == 0 ]] ||
+[[ $(k get "$resource_slice" --field-selector spec.driver=gpu.example.com -o json | jq '.items | length') == 0 ]] ||
     die 'The fixture requires exclusive use of the example driver identity'
 printf '%s\n' "$driver" >"$artifacts/driver-image"
 
@@ -51,8 +56,8 @@ wait_for() {
 }
 
 collect() {
-  n get pods,resourceclaims,resourceclaimtemplates,events -o yaml >"$artifacts/objects.yaml" 2>&1 || true
-  k get resourceslices --field-selector spec.driver=gpu.example.com -o yaml >"$artifacts/slices.yaml" 2>&1 || true
+  n get "pods,$resource_claim,$claim_template,events" -o yaml >"$artifacts/objects.yaml" 2>&1 || true
+  k get "$resource_slice" --field-selector spec.driver=gpu.example.com -o yaml >"$artifacts/slices.yaml" 2>&1 || true
   n logs daemonset/example-driver >"$artifacts/driver.log" 2>&1 || true
   for pod in holder contender; do
     n describe pod "$pod" >"$artifacts/$pod.describe" 2>&1 || true
@@ -67,13 +72,13 @@ cleanup() {
     log "Pod cleanup is still pending in $ns. The driver is still available for retries."
     exit 1
   fi
-  if ! n delete resourceclaim --all --timeout="${timeout}s" >/dev/null; then
+  if ! n delete "$resource_claim" --all --timeout="${timeout}s" >/dev/null; then
     log "Claim cleanup is still pending in $ns. The driver is still available for retries."
     exit 1
   fi
   k delete namespace "$ns" --ignore-not-found --timeout="${timeout}s" >/dev/null || status=1
-  k delete deviceclass,clusterrole,clusterrolebinding "$ns" --ignore-not-found >/dev/null || status=1
-  k delete resourceslices --field-selector "spec.driver=gpu.example.com,spec.nodeName=$DRA_NODE" >/dev/null || status=1
+  k delete "$device_class,clusterrole,clusterrolebinding" "$ns" --ignore-not-found >/dev/null || status=1
+  k delete "$resource_slice" --field-selector "spec.driver=gpu.example.com,spec.nodeName=$DRA_NODE" >/dev/null || status=1
   log "Evidence in $artifacts"
   exit "$status"
 }
@@ -158,7 +163,7 @@ driver_ready() {
 }
 
 inventory() {
-  k get resourceslices --field-selector "spec.driver=gpu.example.com,spec.nodeName=$DRA_NODE" -o json |
+  k get "$resource_slice" --field-selector "spec.driver=gpu.example.com,spec.nodeName=$DRA_NODE" -o json |
     jq -e --arg node "$DRA_NODE" '
       [.items[].spec] as $s | ($s | length) == 1 and
       $s[0].nodeName == $node and $s[0].pool.resourceSliceCount == 1 and
@@ -168,7 +173,7 @@ inventory() {
 }
 wait_for 'the driver Pod' driver_ready
 wait_for inventory inventory
-k get resourceslices --field-selector "spec.driver=gpu.example.com,spec.nodeName=$DRA_NODE" -o json >"$artifacts/inventory.json"
+k get "$resource_slice" --field-selector "spec.driver=gpu.example.com,spec.nodeName=$DRA_NODE" -o json >"$artifacts/inventory.json"
 
 n apply --server-side -f - <<MANIFEST
 apiVersion: resource.k8s.io/v1beta1
@@ -226,7 +231,7 @@ ready() {
 allocation() {
   local pod_uid
   pod_uid=$(n get pod "$1" -o jsonpath='{.metadata.uid}')
-  n get resourceclaim "$2" -o json | jq -ecS --arg uid "$pod_uid" --arg node "$DRA_NODE" '
+  n get "$resource_claim" "$2" -o json | jq -ecS --arg uid "$pod_uid" --arg node "$DRA_NODE" '
     select(any(.status.reservedFor[]?; .uid == $uid and .resource == "pods")) |
     .status.allocation.devices.results |
     select(length == 1 and .[0].driver == "gpu.example.com" and .[0].pool == $node and .[0].request == "mock")
@@ -235,7 +240,7 @@ allocation() {
 
 cdi() {
   local uid consumer observer
-  uid=$(n get resourceclaim "$2" -o jsonpath='{.metadata.uid}') || return
+  uid=$(n get "$resource_claim" "$2" -o jsonpath='{.metadata.uid}') || return
   consumer=$(n exec "$1" -c consumer -- env) || return
   observer=$(n exec "$1" -c observer -- env) || return
   [[ "$consumer" == *"GPU_DEVICE_0_RESOURCE_CLAIM=$uid"* && "$observer" != *"RESOURCE_CLAIM=$uid"* ]]
@@ -262,7 +267,7 @@ gone() {
 }
 
 idle_claim() {
-  n get resourceclaim "$1" -o json | jq -e '
+  n get "$resource_claim" "$1" -o json | jq -e '
     .status.allocation == null and ((.status.reservedFor // []) | length) == 0
   ' >/dev/null
 }
@@ -277,7 +282,7 @@ wait_for 'the competing Pod to be unschedulable' pending
 contender_claim=$(n get pod contender -o jsonpath='{.status.resourceClaimStatuses[0].resourceClaimName}')
 [[ -n "$contender_claim" ]] || die 'Expected a generated ResourceClaim for the competing Pod'
 contender_uid=$(n get pod contender -o jsonpath='{.metadata.uid}')
-n get resourceclaim "$contender_claim" -o json | jq -e --arg uid "$contender_uid" '
+n get "$resource_claim" "$contender_claim" -o json | jq -e --arg uid "$contender_uid" '
   any(.metadata.ownerReferences[]?; .uid == $uid and .kind == "Pod" and .controller)
 ' >/dev/null
 idle_claim "$contender_claim"
@@ -314,7 +319,7 @@ before=$(unprepare_count)
 n delete pod contender --wait=false
 wait_for 'the contender to terminate' gone pod contender
 wait_for 'the driver to unprepare the generated claim' unprepared "$before"
-wait_for 'the generated claim to disappear' gone resourceclaim "$contender_claim"
-n delete resourceclaim held --timeout="${timeout}s"
+wait_for 'the generated claim to disappear' gone "$resource_claim" "$contender_claim"
+n delete "$resource_claim" held --timeout="${timeout}s"
 n logs daemonset/example-driver >"$artifacts/driver-lifecycle.log"
 log 'PASS inventory, scheduling, contention, CDI isolation, restarts and claim cleanup'
