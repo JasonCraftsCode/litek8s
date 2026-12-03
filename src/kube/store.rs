@@ -87,6 +87,8 @@ pub struct WatchEvent {
     pub rv: u64,
     pub key: ObjectKey,
     pub event: EventType,
+    /// An Invalidated entry carries the old and new logical objects as an
+    /// array. They are serialized and charged to history like other entries.
     pub object: Value,
 }
 
@@ -960,7 +962,7 @@ impl Store {
                 (Some(before), Some(after)) if !events::same_identity(&before, &after) => {
                     // DELETED and ADDED would share the commit cursor, while
                     // the survivor can still carry a pre-commit write RV.
-                    (EventType::Invalidated, Value::Null)
+                    (EventType::Invalidated, Value::Array(vec![before, after]))
                 }
                 // Removing one copy leaves a same-UID Event intact. A
                 // no-finalizer marker is for recovery of the physical deletes.
@@ -1376,6 +1378,37 @@ mod tests {
         let st = store.stats();
         assert!(st.history_bytes <= HISTORY_MAX_BYTES, "{} bytes kept", st.history_bytes);
         assert!(st.history_entries < 40 && st.history_entries >= 15);
+    }
+
+    #[test]
+    fn event_collision_history_bounds_both_objects() {
+        let store = Store::open(None).unwrap();
+        let key = ObjectKey::new("", "events", "default", "collision");
+        let start = store.current_rv() + 1;
+        let message = "x".repeat(1 << 20);
+        for rv in start..=start + 5 {
+            store.apply_external(vec![(key.clone(), Some(json!({
+                "apiVersion":"v1", "kind":"Event", "message":message,
+                "metadata":{"name":"collision", "namespace":"default", "uid":rv.to_string()}
+            })), rv)]);
+        }
+
+        let stats = store.stats();
+        assert!(stats.history_bytes <= HISTORY_MAX_BYTES);
+        assert!(matches!(store.subscribe(Some(start)), Err(StoreError::Gone)));
+        let watch_key = super::super::events::watch_key("", "default", "collision");
+        let revision = start + 5;
+        let sub = store.subscribe_for(Some(revision - 1), |key| *key == watch_key).unwrap();
+        assert_eq!(sub.backlog.len(), 1);
+        let collision = &sub.backlog[0];
+        assert_eq!(collision.event, EventType::Invalidated);
+        for (object, rv) in collision.object.as_array().unwrap().iter().zip([revision - 1, revision]) {
+            assert_eq!(object["metadata"]["uid"], rv.to_string());
+            assert_eq!(object["message"], message);
+        }
+        let (_, listed_rv) = store.list_events("", Some("default"));
+        assert_eq!(listed_rv, revision);
+        assert!(store.subscribe(Some(listed_rv)).unwrap().backlog.is_empty());
     }
 
     #[test]

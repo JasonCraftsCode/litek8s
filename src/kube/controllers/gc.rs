@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::Value;
 
 use super::util;
-use crate::kube::server::ApiState;
+use crate::kube::server::{ApiState, EventGcOwner};
 use crate::kube::store::{ObjectKey, resource_version};
 
 /// The cluster scope and every namespace.
@@ -80,16 +80,27 @@ const ORPHAN: &str = "orphan";
 pub(crate) fn foreground(api: &ApiState, ns: &str, encoded: &str) -> Result<super::Requeue, crate::kube::server::ApiError> {
     let mut parts = encoded.splitn(3, '|');
     let (group, resource, name) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
-    let Some(owner) = api.get_object(group, resource, ns, name) else { return Ok(None) };
+    let key = ObjectKey::new(group, resource, ns, name);
+    let observed = if let Some(peer) = crate::kube::events::peer(&key) {
+        let Some(owner) = api.event_gc_owner(key.clone(), peer)? else { return Ok(None) };
+        PropagationOwner::Event(owner)
+    } else {
+        let Some(owner) = api.store().get(&key) else { return Ok(None) };
+        PropagationOwner::Ordinary(owner)
+    };
+    let owner = match &observed {
+        PropagationOwner::Event(event) => &event.object,
+        PropagationOwner::Ordinary(object) => object,
+    };
     let finalizers: Vec<String> = owner
         .pointer("/metadata/finalizers")
         .and_then(Value::as_array)
         .map(|f| f.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
-    if !util::is_deleting(&owner) {
+    if !util::is_deleting(owner) {
         return Ok(None);
     }
-    let uid = util::uid(&owner);
+    let uid = util::uid(owner);
     // Orphan: dependents (also ones created meanwhile) just lose the
     // reference, then the owner goes.
     if finalizers.iter().any(|f| f == ORPHAN) {
@@ -104,19 +115,15 @@ pub(crate) fn foreground(api: &ApiState, ns: &str, encoded: &str) -> Result<supe
                 refs.retain(|r| r.get("uid").and_then(Value::as_str) != Some(uid.as_str()));
                 if refs.len() != before {
                     let rv = resource_version(&obj);
-                    let _ = api.store().update(key, obj, rv);
+                    if api.store().update(key, obj, rv).is_err() {
+                        // Retry before the finalizer is cleared and background
+                        // GC can delete a dependent that still has this reference.
+                        return Ok(Some(std::time::Duration::from_millis(500)));
+                    }
                 }
             }
         }
-        let mut done = owner.clone();
-        if let Some(f) = done.pointer_mut("/metadata/finalizers").and_then(Value::as_array_mut) {
-            f.retain(|x| x.as_str() != Some(ORPHAN));
-        }
-        return match api.update_object(group, resource, done) {
-            Ok(_) => Ok(None),
-            Err(e) if e.is_not_found() => Ok(None),
-            Err(e) => Err(e),
-        };
+        return finish_propagation(api, &key, observed, ORPHAN);
     }
     if !finalizers.iter().any(|f| f == FOREGROUND) {
         return Ok(None);
@@ -155,14 +162,25 @@ pub(crate) fn foreground(api: &ApiState, ns: &str, encoded: &str) -> Result<supe
     if blocking > 0 {
         return Ok(Some(std::time::Duration::from_millis(500)));
     }
-    let result = if crate::kube::events::other_group(group, resource).is_some() {
-        api.remove_event_finalizer(group, &owner, FOREGROUND)
-    } else {
-        let mut done = owner;
-        if let Some(f) = done.pointer_mut("/metadata/finalizers").and_then(Value::as_array_mut) {
-            f.retain(|x| x.as_str() != Some(FOREGROUND));
+    finish_propagation(api, &key, observed, FOREGROUND)
+}
+
+enum PropagationOwner {
+    Ordinary(Value),
+    Event(EventGcOwner),
+}
+
+fn finish_propagation(
+    api: &ApiState, key: &ObjectKey, owner: PropagationOwner, finalizer: &str,
+) -> Result<super::Requeue, crate::kube::server::ApiError> {
+    let result = match owner {
+        PropagationOwner::Event(event) => api.remove_event_finalizer(event, finalizer),
+        PropagationOwner::Ordinary(mut done) => {
+            if let Some(f) = done.pointer_mut("/metadata/finalizers").and_then(Value::as_array_mut) {
+                f.retain(|x| x.as_str() != Some(finalizer));
+            }
+            api.update_object(&key.group, &key.resource, done)
         }
-        api.update_object(group, resource, done)
     };
     match result {
         Ok(_) => Ok(None),
@@ -179,7 +197,7 @@ fn owner_alive(api: &ApiState, ns: &str, r: &Value) -> bool {
     let Some(rt) = api.resource_for_kind(group, kind) else { return false };
     let ons = if rt.namespaced { ns } else { "" };
     let name = r.get("name").and_then(Value::as_str).unwrap_or_default();
-    api.get_object(&rt.group, &rt.plural, ons, name)
+    api.get_logical_object(&ObjectKey::new(&rt.group, &rt.plural, ons, name))
         .is_some_and(|o| util::uid(&o) == r.get("uid").and_then(Value::as_str).unwrap_or_default() && !util::is_deleting(&o))
 }
 
@@ -188,9 +206,22 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn dependent(api: &ApiState, name: &str, version: &str, uid: &str) -> ObjectKey {
+        let key = ObjectKey::new("", "configmaps", "default", name);
+        api.store().create(key.clone(), json!({
+            "apiVersion":"v1", "kind":"ConfigMap",
+            "metadata":{"name":name, "namespace":"default", "ownerReferences":[
+                {"apiVersion":version, "kind":"Event", "name":"held", "uid":uid, "blockOwnerDeletion":true}
+            ]}
+        })).unwrap();
+        key
+    }
+
     #[test]
-    fn event_foreground_reconcile_preserves_equal_revision_core_authority() -> anyhow::Result<()> {
-        for core_has_foreground in [true, false] {
+    fn event_foreground_reconcile_uses_equal_revision_core_policy() -> anyhow::Result<()> {
+        for (core_policy, core_deleting) in [
+            (Some(FOREGROUND), true), (Some(ORPHAN), true), (Some(ORPHAN), false), (None, true),
+        ] {
             let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
             let core = ObjectKey::new("", "events", "default", "held");
             let alternate = ObjectKey::new("events.k8s.io", "events", "default", "held");
@@ -201,8 +232,11 @@ mod tests {
                     "labels":{"payload":"core"}, "finalizers":["example.dev/hold"],
                     "deletionTimestamp":"2026-01-01T00:00:00Z"}
             });
-            if core_has_foreground {
-                core_event["metadata"]["finalizers"].as_array_mut().unwrap().push(json!(FOREGROUND));
+            if let Some(policy) = core_policy {
+                core_event["metadata"]["finalizers"].as_array_mut().unwrap().push(json!(policy));
+            }
+            if !core_deleting {
+                core_event["metadata"].as_object_mut().unwrap().remove("deletionTimestamp");
             }
             let alternate_event = json!({
                 "apiVersion":"events.k8s.io/v1", "kind":"Event", "note":"stale",
@@ -214,8 +248,22 @@ mod tests {
                 (core.clone(), Some(core_event), rv),
                 (alternate.clone(), Some(alternate_event), rv),
             ]);
-
-            assert_eq!(foreground(&api, "default", "events.k8s.io|events|held")?, None);
+            let child = dependent(&api, "child", "events.k8s.io/v1", "held-uid");
+            let queued = "events.k8s.io|events|held";
+            if core_policy == Some(FOREGROUND) {
+                assert!(foreground(&api, "default", queued)?.is_some());
+                assert!(api.store().get(&child).is_none());
+            }
+            assert_eq!(foreground(&api, "default", queued)?, None);
+            if core_policy == Some(ORPHAN) {
+                let child = api.store().get(&child).expect("orphaned dependent survives");
+                assert_eq!(child["metadata"]["ownerReferences"], json!([]));
+                assert!(!util::is_deleting(&child));
+            } else if core_policy.is_none() {
+                let child = api.store().get(&child).expect("stale foreground policy leaves the dependent intact");
+                assert_eq!(child["metadata"]["ownerReferences"][0]["uid"], "held-uid");
+                api.reconcile_event_delete("default", "held")?;
+            }
             for (key, message) in [(&core, "message"), (&alternate, "note")] {
                 let held = api.store().get(key).unwrap();
                 assert_eq!(held[message], "authoritative");
@@ -224,6 +272,38 @@ mod tests {
                 assert!(util::is_deleting(&held));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn event_gc_keeps_colliding_owner_identities_separate() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "held");
+        let alternate = ObjectKey::new("events.k8s.io", "events", "default", "held");
+        let rv = api.store().current_rv() + 1;
+        let event = |version, uid, policy| json!({
+            "apiVersion":version, "kind":"Event",
+            "metadata":{"name":"held", "namespace":"default", "uid":uid,
+                "finalizers":[policy], "deletionTimestamp":"2026-01-01T00:00:00Z"}
+        });
+        api.store().apply_external(vec![
+            (core.clone(), Some(event("v1", "core-uid", ORPHAN)), rv),
+            (alternate.clone(), Some(event("events.k8s.io/v1", "alternate-uid", FOREGROUND)), rv),
+        ]);
+        let core_child = dependent(&api, "core-child", "v1", "core-uid");
+        let alternate_child = dependent(&api, "alternate-child", "events.k8s.io/v1", "alternate-uid");
+
+        assert!(foreground(&api, "default", "events.k8s.io|events|held")?.is_some());
+        assert!(api.store().get(&alternate_child).is_none());
+        assert_eq!(foreground(&api, "default", "events.k8s.io|events|held")?, None);
+        assert!(api.store().get(&alternate).is_none());
+        assert_eq!(foreground(&api, "default", "events.k8s.io|events|held")?, None);
+        assert_eq!(api.store().get(&core).unwrap()["metadata"]["finalizers"], json!([ORPHAN]));
+        assert_eq!(api.store().get(&core_child).unwrap()["metadata"]["ownerReferences"][0]["uid"], "core-uid");
+
+        assert_eq!(foreground(&api, "default", "|events|held")?, None);
+        assert!(api.store().get(&core).is_none());
+        assert_eq!(api.store().get(&core_child).unwrap()["metadata"]["ownerReferences"], json!([]));
         Ok(())
     }
 }

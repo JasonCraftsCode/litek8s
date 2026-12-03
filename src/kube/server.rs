@@ -2319,6 +2319,13 @@ impl EventPeerView {
     }
 }
 
+/// The logical owner and the storage observations for finalizing it.
+pub(crate) struct EventGcOwner {
+    pub(crate) object: Value,
+    key: ObjectKey,
+    peer: EventPeerView,
+}
+
 struct PreparedUpdate {
     object: Value,
     peer: Option<EventPeerView>,
@@ -2748,12 +2755,8 @@ impl ApiState {
 
     async fn get(&self, rt: &ResourceType, ns: Option<&str>, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
         let key = key_for(rt, ns, name);
-        let obj = if let Some(peer) = event_peer(&key) {
-            let (own, peer) = self.store.event_pair(&key, &peer);
-            events::logical(&key.group, own.as_ref().map(|(_, object)| object), peer.as_ref().map(|(_, object)| object))
-        } else {
-            self.store.get(&key)
-        }.ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
+        let obj = self.get_logical_object(&key)
+            .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
         let obj = self.served_as(rt, vec![obj]).await?.remove(0);
         if req.wants_table() {
             let rv = resource_version(&obj).unwrap_or(0);
@@ -5635,9 +5638,17 @@ impl ApiState {
                     return true;
                 }
                 if e.event == super::store::EventType::Invalidated {
-                    let status = watch_expired(format!("Event identity changed at resource version {}. Relist to resume.", e.rv));
-                    let _ = tx.send(encode(status)).await;
-                    return false;
+                    if e.object.as_array().is_some_and(|objects| {
+                        objects.iter().any(|object| sel_labels.matches(object) && sel_fields.matches(object))
+                    }) {
+                        let status = watch_expired(format!("Event identity changed at resource version {}. Relist to resume.", e.rv));
+                        let _ = tx.send(encode(status)).await;
+                        return false;
+                    }
+                    // Neither identity matched. Record that fact so a later
+                    // matching update is ADDED even on a resumed watch.
+                    seen.insert(format!("{}/{}", e.key.namespace, e.key.name), false);
+                    return true;
                 }
                 if let Some(kind) = classify(e, seen) {
                     let event = json!({"type": kind, "object": e.object});
@@ -6123,39 +6134,42 @@ impl ApiState {
         self.internal_update(group, plural, obj, None)
     }
 
-    /// Foreground GC can be queued by either physical Event row. Clear its
-    /// finalizer on the authoritative copy, fencing both observed rows.
-    pub(crate) fn remove_event_finalizer(&self, group: &str, owner: &Value, finalizer: &str) -> Result<Value, ApiError> {
-        let name = name_of(owner);
-        let ns = meta(owner).get("namespace").and_then(Value::as_str).unwrap_or_default();
-        let requested_key = ObjectKey::new(group, "events", ns, &name);
-        let rt = self.builtin(group, "events");
-        let error = |err| ApiError::from_store(err, &rt, &name);
-        let peer_key = event_peer(&requested_key).ok_or_else(|| error(StoreError::Conflict))?;
-        let (key, old, peer) = self.observe_event_storage(requested_key.clone(), peer_key)
-            .map_err(error)?
-            .ok_or_else(|| error(StoreError::NotFound))?;
-        let expected = resource_version(&old);
-        let queued_revision = if key == requested_key { expected } else { peer.revision };
-        if queued_revision != resource_version(owner) || !same_event_identity(owner, &old) {
-            return Err(error(StoreError::Conflict));
-        }
+    pub(crate) fn get_logical_object(&self, key: &ObjectKey) -> Option<Value> {
+        let Some(peer) = event_peer(key) else { return self.store.get(key) };
+        let (own, peer) = self.store.event_pair(key, &peer);
+        events::logical(&key.group, own.as_ref().map(|(_, object)| object), peer.as_ref().map(|(_, object)| object))
+    }
 
-        let storage_rt = self.event_storage_type(&rt, &key);
-        let old = self.event_api_version(&storage_rt, old);
+    /// GC can be queued by either physical row. Resolve the policy and UID
+    /// from the same logical view as GET and keep the observed peer fence.
+    pub(crate) fn event_gc_owner(&self, key: ObjectKey, peer: ObjectKey) -> Result<Option<EventGcOwner>, ApiError> {
+        let rt = self.builtin(&key.group, "events");
+        let name = key.name.clone();
+        let Some((key, old, peer)) = self.observe_event_storage(key, peer)
+            .map_err(|err| ApiError::from_store(err, &rt, &name))?
+        else { return Ok(None) };
+        if key.group != rt.group && peer.same.is_none() {
+            // The queued row is gone. A same-name Event in the other group
+            // has its own queue entry and may have a different UID.
+            return Ok(None);
+        }
+        Ok(events::logical(&key.group, Some(&old), peer.same.as_ref())
+            .map(|object| EventGcOwner { object, key, peer }))
+    }
+
+    pub(crate) fn remove_event_finalizer(&self, owner: EventGcOwner, finalizer: &str) -> Result<Value, ApiError> {
+        let EventGcOwner { object: old, key, peer } = owner;
+        let rt = self.builtin(&key.group, "events");
+        let expected = resource_version(&old);
         let mut done = old.clone();
         if let Some(finalizers) = done.pointer_mut("/metadata/finalizers").and_then(Value::as_array_mut) {
             finalizers.retain(|entry| entry.as_str() != Some(finalizer));
         }
-        let prepared = self.prepare_update_with_peer(&storage_rt, &old, done, None, &name, Some(peer))?;
-        let new = self.admit_internal_update(&storage_rt, ns, &name, &old, prepared.object, None)?;
-        let stored = self.commit_update(&storage_rt, key, new, expected, prepared.peer.as_ref()).map_err(error)?;
-        if resource_version(&stored) == expected && group != storage_rt.group {
-            // The finalizer was already absent on the source. Bring the
-            // queued copy into line using the same observation.
-            self.mirror_event(&storage_rt.group, &stored, prepared.peer.as_ref()).map_err(error)?;
-        }
-        Ok(stored)
+        let prepared = self.prepare_update_with_peer(&rt, &old, done, None, &key.name, Some(peer))?;
+        let new = self.admit_internal_update(&rt, &key.namespace, &key.name, &old, prepared.object, None)?;
+        let name = key.name.clone();
+        self.commit_update(&rt, key, new, expected, prepared.peer.as_ref())
+            .map_err(|err| ApiError::from_store(err, &rt, &name))
     }
 
     /// Replace an object's status, guarded by the resourceVersion `obj` carries.
@@ -7089,6 +7103,78 @@ mod tests {
             assert_eq!(updated["metadata"]["uid"], "survivor");
             assert_eq!(updated["note"], "updated");
             assert_eq!(next(&mut resumed).await?, json!({"type":"MODIFIED", "object":updated}));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_collision_watch_applies_selectors_to_both_identities() -> anyhow::Result<()> {
+        use http_body_util::BodyExt;
+
+        async fn next(response: &mut Response<Body>) -> anyhow::Result<Value> {
+            let data = tokio::time::timeout(Duration::from_secs(2), response.body_mut().frame())
+                .await?.context("watch ended")??.into_data().unwrap();
+            Ok(serde_json::from_slice(&data)?)
+        }
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let core = ObjectKey::new("", "events", "default", "collision");
+        let alternate = event_peer(&core).unwrap();
+        let sibling = ObjectKey::new("", "events", "default", "sibling");
+        let row = |name, uid, label, reason| json!({
+            "apiVersion":"v1", "kind":"Event", "reason":reason,
+            "metadata":{"name":name, "namespace":"default", "uid":uid, "labels":{"track":label}}
+        });
+        let since = api.store.current_rv() + 2;
+        api.store.apply_external(vec![
+            (core.clone(), Some(row("collision", "survivor", "new", "New")), since - 1),
+            (alternate.clone(), Some(events::convert(&alternate.group, row("collision", "removed", "old", "Old"))), since),
+        ]);
+        let rt = api.builtin(&alternate.group, "events");
+        let open = |ns, labels: &str, fields: &str| {
+            let mut req = event_request(Method::GET, Value::Null);
+            req.query.extend([
+                ("resourceVersion".into(), since.to_string()),
+                ("labelSelector".into(), labels.into()),
+                ("fieldSelector".into(), fields.into()),
+                ("timeoutSeconds".into(), "2".into()),
+            ]);
+            api.watch(&rt, ns, &req)
+        };
+        for replay in [false, true] {
+            let mut old = open(Some("default"), "track=old", "reason=Old")?;
+            let mut new = open(Some("default"), "track=new", "reason=New")?;
+            let mut unaffected = open(Some("default"), "track=old", "reason=New")?;
+            let mut by_name = open(Some("default"), "", "metadata.name=sibling")?;
+            let mut by_namespace = open(Some("other"), "", "metadata.name=collision")?;
+            if !replay {
+                // The sibling also matches the old watch. Check that the
+                // collision is delivered first at this external revision.
+                api.store.apply_external(vec![
+                    (sibling.clone(), Some(row("sibling", "sibling", "old", "Old")), since + 1),
+                    (alternate.clone(), None, since + 1),
+                ]);
+                api.store.apply_external(vec![
+                    (core.clone(), Some(row("collision", "survivor", "old", "New")), since + 2),
+                    (ObjectKey::new("", "events", "other", "collision"), Some(json!({
+                        "apiVersion":"v1", "kind":"Event",
+                        "metadata":{"name":"collision", "namespace":"other", "uid":"other"}
+                    })), since + 2),
+                ]);
+            }
+            for watch in [&mut old, &mut new] {
+                let event = next(watch).await?;
+                assert_eq!(event["type"], "ERROR");
+                assert_eq!(event["object"]["code"], 410);
+                assert_eq!(event["object"]["reason"], "Expired");
+            }
+            for (watch, uid) in [
+                (&mut unaffected, "survivor"), (&mut by_name, "sibling"), (&mut by_namespace, "other"),
+            ] {
+                let event = next(watch).await?;
+                assert_eq!(event["type"], "ADDED");
+                assert_eq!(event["object"]["metadata"]["uid"], uid);
+            }
         }
         Ok(())
     }
