@@ -18,6 +18,14 @@ pub(crate) fn list(api: &ApiState, ns: &str, owner: &Value) -> Vec<Value> {
     revs
 }
 
+fn omit_empty_creation_time(data: &mut Value) {
+    if let Some(metadata) = data.pointer_mut("/spec/template/metadata").and_then(Value::as_object_mut)
+        && metadata.get("creationTimestamp").is_some_and(Value::is_null)
+    {
+        metadata.remove("creationTimestamp");
+    }
+}
+
 /// The revision holding `template` (created if new, renumbered as the
 /// newest when an old one becomes current again), with history trimmed to
 /// `revisionHistoryLimit` (keeping `in_use`).
@@ -25,28 +33,39 @@ pub(crate) fn sync(api: &ApiState, owner: &Value, template: &Value, hash: &str, 
     let (ns, owner_name) = util::ns_name(owner);
     // The data is the strategic-merge patch the controllers record (clients
     // compare it byte for byte with their own): the template, replaced
-    // whole, with keys in order and the creationTimestamp Go always writes.
+    // whole, with keys in order. Kubernetes v1.37 omits zero timestamps.
     let mut t = template.clone();
     if !t.get("metadata").is_some_and(Value::is_object) {
         t["metadata"] = json!({});
     }
-    if t["metadata"].get("creationTimestamp").is_none() {
-        t["metadata"]["creationTimestamp"] = Value::Null;
-    }
     t["$patch"] = json!("replace");
-    let data = json!({"spec": {"template": t}});
+    let mut data = json!({"spec": {"template": t}});
+    omit_empty_creation_time(&mut data);
     let revs = list(api, &ns, owner);
     let max = revs.iter().filter_map(|r| r.get("revision").and_then(Value::as_i64)).max().unwrap_or(0);
-    let same: Vec<&Value> = revs.iter().filter(|r| r.get("data") == Some(&data)).collect();
-    let current = match same.iter().max_by_key(|r| r.get("revision").and_then(Value::as_i64).unwrap_or(0)) {
+    let same = revs.iter().filter(|r| {
+        if r.get("data") == Some(&data) {
+            return true;
+        }
+        if r.pointer("/data/spec/template/metadata/creationTimestamp") != Some(&Value::Null) {
+            return false;
+        }
+        let mut legacy = r["data"].clone();
+        omit_empty_creation_time(&mut legacy);
+        legacy == data
+    });
+    let current = match same.max_by_key(|r| r.get("revision").and_then(Value::as_i64).unwrap_or(0)) {
         Some(r) => {
             let rev = r.get("revision").and_then(Value::as_i64).unwrap_or(0);
-            if rev < max {
-                let mut bumped = (*r).clone();
-                bumped["revision"] = json!(max + 1);
-                api.update_object("apps", "controllerrevisions", bumped)?
+            if rev < max || r.get("data") != Some(&data) {
+                let mut updated = r.clone();
+                if rev < max {
+                    updated["revision"] = json!(max + 1);
+                }
+                updated["data"] = data;
+                api.update_object("apps", "controllerrevisions", updated)?
             } else {
-                (*r).clone()
+                r.clone()
             }
         }
         None => {
@@ -138,10 +157,24 @@ mod tests {
         assert_eq!(s(&cr, "/metadata/ownerReferences/0/uid"), util::uid(&owner));
         // The data clients compare: the template replaced whole.
         assert_eq!(cr.pointer("/data/spec/template/$patch"), Some(&json!("replace")));
-        assert_eq!(cr.pointer("/data/spec/template/metadata/creationTimestamp"), Some(&Value::Null));
+        assert_eq!(cr.pointer("/data/spec/template/metadata/creationTimestamp"), None);
 
         let v2 = sync_image(&api, &owner, "v2", &[]);
         assert_eq!(revisions(&api, &owner), [(v1, 1), (v2, 2)]);
+    }
+
+    #[test]
+    fn reuses_a_revision_with_a_legacy_null_creation_timestamp() {
+        let (api, owner) = setup(None);
+        let name = sync_image(&api, &owner, "v1", &[]);
+        let mut legacy = api.get_object("apps", "controllerrevisions", "default", &name).unwrap();
+        legacy["data"]["spec"]["template"]["metadata"]["creationTimestamp"] = Value::Null;
+        api.update_object("apps", "controllerrevisions", legacy).unwrap();
+        assert_eq!(sync_image(&api, &owner, "v1", &[]), name);
+        assert_eq!(revisions(&api, &owner), [(name.clone(), 1)]);
+        let restored = api.get_object("apps", "controllerrevisions", "default", &name).unwrap();
+        assert_eq!(restored.pointer("/data/spec/template/metadata/creationTimestamp"), None);
+        assert_eq!(restored.pointer("/data/spec/template/$patch"), Some(&json!("replace")));
     }
 
     #[test]
