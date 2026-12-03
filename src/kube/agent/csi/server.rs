@@ -166,26 +166,20 @@ pub(in crate::kube::agent) fn volume_context(
         "readWriteOncePod": exclusive,
     });
     if csi::attach_required(api, name) {
-        let attachment = api.get_object(
-            csi::GROUP,
-            "volumeattachments",
-            "",
-            &csi::attachment_name(&util::name(&pv), name, node),
-        );
         // Name, driver, and node are not the volume. The attachment has to
         // carry this PV UID and this claim UID. A same-name replacement keeps
         // the previous object until its holder unpublishes; that metadata is
         // not served. An attachment without those annotations was written by
         // an older leader and is not served either: there is no proof it
         // belongs to this volume.
-        let Some(attachment) = attachment.filter(|a| {
-            s(a, "/spec/source/persistentVolumeName") == util::name(&pv)
+        let Some(attachment) = api.store().list(csi::GROUP, "volumeattachments", None).0.into_iter().find(|a| {
+            s(a, "/spec/source/persistentVolumeName") == s(&pv, "/metadata/name")
                 && csi::publish_authorized(
                     a,
-                    &util::uid(&pv),
+                    s(&pv, "/metadata/uid"),
                     namespace,
-                    &util::name(&claim),
-                    &util::uid(&claim),
+                    s(&claim, "/metadata/name"),
+                    s(&claim, "/metadata/uid"),
                     node,
                     name,
                 )

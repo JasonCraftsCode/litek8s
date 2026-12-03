@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::util::{self, s};
 use crate::kube::quantity;
@@ -415,9 +414,11 @@ pub(crate) fn attach_required(api: &ApiState, driver: &str) -> bool {
         .is_none_or(|d| d.pointer("/spec/attachRequired").and_then(Value::as_bool) != Some(false))
 }
 
-pub(crate) fn attachment_name(pv: &str, driver: &str, node: &str) -> String {
-    let hash = Sha256::digest(format!("{pv}\0{driver}\0{node}"));
-    format!("csi-{}", hex::encode(hash))
+/// A sidecar can send a versionless status patch after an old attachment
+/// was deleted. Give every creation its own name so the patch cannot apply
+/// to a later attachment of the same PV or node.
+fn attachment_name() -> String {
+    format!("csi-{}", crate::kube::server::random_uid())
 }
 
 pub(crate) fn selected_node(claim: &Value) -> &str {
@@ -551,7 +552,7 @@ pub(crate) fn matching_volume(
         .map(|(_, _, _, pv)| pv)
 }
 
-fn has_local_source(pv: &Value) -> bool {
+pub(super) fn has_local_source(pv: &Value) -> bool {
     ["/spec/local", "/spec/hostPath"]
         .into_iter()
         .any(|source| pv.pointer(source).is_some_and(Value::is_object))
@@ -897,16 +898,12 @@ fn attachment_has_protected_holder(api: &ApiState, attachment: &Value) -> bool {
     };
     let recorded = recorded_pod_uids(attachment);
     api.store().list("", "pods", Some(ns)).0.iter().any(|pod| {
-        if s(pod, "/spec/nodeName") != node || !pod_protected(pod) {
-            return false;
-        }
-        if assignment_conflicts(pod, claim_name, claim_uid) {
+        if s(pod, "/spec/nodeName") != node || !pod_protected(pod)
+            || assignment_conflicts(pod, claim_name, claim_uid)
+        {
             return false;
         }
         if recorded.is_empty() {
-            // Preassigned HTTP Pods had no assignment stamp in the
-            // previous version. The old attachment establishes a claim
-            // identity and the cleanup finalizer holds that user's mount.
             assigned_consumer(pod, claim_name)
         } else {
             recorded.iter().any(|uid| *uid == util::uid(pod))
@@ -917,7 +914,7 @@ fn attachment_has_protected_holder(api: &ApiState, attachment: &Value) -> bool {
 /// An older NoAttach publish left only the Pod cleanup finalizer and
 /// the PVC's bound volume name. A current claimRef can belong to a newer
 /// claim, so consult those reverse references before release or publication.
-fn legacy_no_attach_holder(api: &ApiState, pv: &Value) -> bool {
+fn legacy_publication_holder(api: &ApiState, pv: &Value) -> bool {
     let volume = s(pv, "/metadata/name");
     api.store().list("", "pods", None).0.iter().any(|pod| {
         pod_protected(pod) && !s(pod, "/spec/nodeName").is_empty() && claims(pod).any(|claim| {
@@ -1099,7 +1096,7 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
     let pv_uid = util::uid(&pv).to_string();
     let mut pubs = parse_publications(&pv);
     pubs.retain(|publication| publication_held(api, publication));
-    let legacy_held = !attach_required(api, &driver) && legacy_no_attach_holder(api, &pv);
+    let legacy_held = legacy_publication_holder(api, &pv);
     let previous_claim_held = legacy_held || pubs.iter().any(|p| {
         p.pv_uid == pv_uid
             && (p.claim_ns != ns || p.claim_name != claim_name || p.claim_uid != claim_uid || p.driver != driver)
@@ -1242,20 +1239,21 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         let Some(attachment) = current.get(node) else {
             continue;
         };
-        let mut have: Vec<String> = recorded_pod_uids(attachment)
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let mut changed = false;
-        for uid in uids {
-            if !have.iter().any(|existing| existing == uid) {
-                have.push(uid.clone());
-                changed = true;
-            }
+        let recorded = recorded_pod_uids(attachment);
+        let mut have: BTreeSet<String> = recorded.iter().map(|uid| (*uid).to_owned()).collect();
+        if recorded.is_empty() {
+            // Capture terminating legacy holders too. Once the list exists,
+            // the empty-list fallback no longer protects those consumers.
+            have.extend(pods.iter().filter(|pod| {
+                s(pod, "/spec/nodeName") == node && pod_protected(pod)
+                    && assigned_consumer(pod, &claim_name)
+                    && !assignment_conflicts(pod, &claim_name, &claim_uid)
+            }).map(util::uid));
         }
-        if changed {
+        have.extend(uids.iter().cloned());
+        if have.len() != recorded.len() {
             let mut updated = attachment.clone();
-            set_annotation(&mut updated, ATTACHMENT_PODS, &have.join(","));
+            set_annotation(&mut updated, ATTACHMENT_PODS, &have.into_iter().collect::<Vec<_>>().join(","));
             let updated = api.update_object(GROUP, "volumeattachments", updated)?;
             current.insert(node.clone(), updated);
         }
@@ -1286,7 +1284,7 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
             {
                 continue;
             }
-            let name_key = attachment_name(name, &driver, node);
+            let name_key = attachment_name();
             // PV UID, claim UID, and Pod UIDs are part of the create. A later
             // claimRef or same-name PV replacement cannot rewrite them, and
             // the holder check keeps this object until those Pods unpublish.
@@ -2395,6 +2393,49 @@ mod tests {
     }
 
     #[test]
+    fn migrating_a_shared_attachment_preserves_an_unstamped_terminating_holder() -> anyhow::Result<()> {
+        use crate::kube::store::ObjectKey;
+
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let (claim, pv) = claim_and_volume(&api, "ReadWriteOnce")?;
+        bind(&api, &claim, pv)?;
+        node_and_driver(&api, "work")?;
+        for name in ["a", "b"] {
+            api.create_object("", "pods", Some("default"), json!({
+                "metadata": {"name": name},
+                "spec": {"nodeName": "work", "containers": [{"name": "app", "image": "busybox"}],
+                    "volumes": [{"name": "disk", "persistentVolumeClaim": {"claimName": "data"}}]},
+            }))?;
+        }
+        reconcile_volume(&api, "disk")?;
+        let attachments = || api.store().list(GROUP, "volumeattachments", None).0;
+        let mut legacy = attachments().pop().unwrap();
+        let key = ObjectKey::new(GROUP, "volumeattachments", "", &util::name(&legacy));
+        legacy["metadata"]["annotations"].as_object_mut().unwrap().remove(ATTACHMENT_PODS);
+        api.store().update(key, legacy, None).unwrap();
+        let key = ObjectKey::new("", "pods", "default", "a");
+        let mut a = api.store().get(&key).unwrap();
+        remove_assignment(&mut a);
+        api.store().update(key, a.clone(), None).unwrap();
+        api.delete_named("", "pods", "default", "a")?;
+
+        reconcile_volume(&api, "disk")?;
+        let have = attachments().pop().unwrap();
+        assert!(recorded_pod_uids(&have).contains(&util::uid(&a).as_str()));
+        let b = api.get_object("", "pods", "default", "b").unwrap();
+        util::write_status(&api, "", "pods", &b, json!({"phase": "Succeeded"}))?;
+        api.finish_pod_deletion("work", "default", "b", &util::uid(&b), true);
+        api.delete_named("", "persistentvolumeclaims", "default", "data")?;
+
+        reconcile_volume(&api, "disk")?;
+        assert_eq!(attachments().len(), 1);
+        api.finish_pod_deletion("work", "default", "a", &util::uid(&a), true);
+        reconcile_volume(&api, "disk")?;
+        assert!(attachments().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn no_attach_volume_keeps_its_publication_after_a_claim_ref_change() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
         let (claim, pv) = claim_and_volume(&api, "ReadWriteOnce")?;
@@ -2414,11 +2455,12 @@ mod tests {
         assert!(api.store().list(GROUP, "volumeattachments", None).0.is_empty());
         // An older NoAttach publication did not leave a PV record.
         moved["metadata"]["annotations"].as_object_mut().unwrap().remove(PUBLICATIONS);
+        api.delete_named(GROUP, "csidrivers", "", "test.csi")?;
         moved["spec"]["claimRef"] = json!({"namespace": "other", "name": "replaced", "uid": "other"});
         api.update_object("", "persistentvolumes", moved)?;
         reconcile_volume(&api, "disk")?;
         assert_eq!(s(&get_volume(), "/status/phase"), "Bound");
-        assert!(legacy_no_attach_holder(&api, &get_volume()));
+        assert!(legacy_publication_holder(&api, &get_volume()));
         let live = api.get_object("", "pods", "default", "consumer").unwrap();
         util::write_status(&api, "", "pods", &live, json!({"phase": "Succeeded"}))?;
         api.finish_pod_deletion("work", "default", "consumer", &util::uid(&pod), true);

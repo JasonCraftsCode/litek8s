@@ -350,7 +350,8 @@ pub(crate) fn finished_volume_binding(pv: &Value) -> bool {
 
 /// Record the live claim on the PV after the binding is complete.
 pub(crate) fn record_verified_claim(api: &ApiState, pv: &Value, claim: &Value) -> Result<Value, ApiError> {
-    if pv.pointer("/spec/csi").is_some()
+    if !super::csi::has_local_source(pv)
+        || pv.pointer("/spec/csi").is_some()
         || !util::claim_bound_to_volume(claim, pv)
         || s(pv, "/status/phase") != "Bound"
     {

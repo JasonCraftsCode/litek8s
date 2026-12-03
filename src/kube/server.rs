@@ -2083,32 +2083,6 @@ fn finish_claim_update(rt: &ResourceType, old: &Value, claim: &mut Value, reserv
     Ok(())
 }
 
-fn require_attachment_status_identity(
-    rt: &ResourceType, sub: Option<&str>, old: &Value, submitted: &Value,
-) -> Result<(), ApiError> {
-    if rt.group != super::controllers::csi::GROUP || rt.plural != "volumeattachments" || sub != Some("status") {
-        return Ok(());
-    }
-    let supplied = |path: &str| {
-        submitted.as_array().and_then(|ops| ops.iter().find_map(|operation| {
-            (operation["op"] == "test" && operation["path"] == path).then(|| operation.get("value")).flatten()
-        })).or_else(|| submitted.pointer(path)).and_then(Value::as_str)
-    };
-    let rv = supplied("/metadata/resourceVersion").filter(|rv| *rv != "0" && !rv.is_empty());
-    let uid = supplied("/metadata/uid").filter(|uid| !uid.is_empty());
-    if rv.is_none() && uid.is_none()
-        || rv.is_some_and(|rv| old.pointer("/metadata/resourceVersion").and_then(Value::as_str) != Some(rv))
-        || uid.is_some_and(|uid| old.pointer("/metadata/uid").and_then(Value::as_str) != Some(uid))
-    {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "Conflict",
-            "VolumeAttachment status requires the resourceVersion or UID of the observed attachment",
-        ));
-    }
-    Ok(())
-}
-
 fn validate_csi_publication_identity(rt: &ResourceType, old: &Value, new: &Value) -> Result<(), ApiError> {
     use super::controllers::csi;
     let paths: &[&str] = match (rt.group.as_str(), rt.plural.as_str()) {
@@ -2736,7 +2710,6 @@ impl ApiState {
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
         let old = self.served_as(rt, vec![old]).await?.remove(0);
-        require_attachment_status_identity(rt, sub, &old, &obj)?;
         let expected = meta(&obj)
             .get("resourceVersion")
             .and_then(Value::as_str)
@@ -2852,7 +2825,6 @@ impl ApiState {
                 }
                 return Err(ApiError::from_store(StoreError::NotFound, rt, name));
             };
-            require_attachment_status_identity(rt, sub, &old, &body)?;
             let stored_rv = resource_version(&old);
             let old = self.served_as(rt, vec![old]).await?.remove(0);
             let mut target = old.clone();
@@ -5549,32 +5521,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn attachment_status_requires_an_observed_generation() -> anyhow::Result<()> {
+    async fn attach_and_detach_merge_patches_address_one_generation() -> anyhow::Result<()> {
+        use super::super::controllers::csi;
+
         let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
-        let rt = api.builtin("storage.k8s.io", "volumeattachments");
-        let object = || json!({
-            "metadata": {"name": "disk-node"},
-            "spec": {"attacher": "test.csi", "nodeName": "work",
-                "source": {"persistentVolumeName": "disk"}},
-        });
-        let first = api.create_object("storage.k8s.io", "volumeattachments", None, object())?;
-        api.delete_named("storage.k8s.io", "volumeattachments", "", "disk-node")?;
-        let replacement = api.create_object("storage.k8s.io", "volumeattachments", None, object())?;
-        let status = json!({"attached": true, "attachmentMetadata": {"identity": "first"}});
-        let blind = storage_test_request(Method::PUT, "application/json", &json!({"status": status}));
-        assert!(matches!(api.update(&rt, None, "disk-node", Some("status"), &blind).await, Err(error) if error.is_conflict()));
-        let stale = storage_test_request(Method::PATCH, "application/merge-patch+json", &json!({
-            "metadata": {"uid": first["metadata"]["uid"]}, "status": status,
+        let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata": {"name": "data"},
+            "spec": {"storageClassName": "", "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}}},
+        }))?;
+        let pv = api.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name": "disk"},
+            "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
+                "csi": {"driver": "test.csi", "volumeHandle": "handle"}},
+        }))?;
+        csi::bind(&api, &claim, pv)?;
+        api.create_object(csi::GROUP, "csinodes", None, json!({
+            "metadata": {"name": "node"}, "spec": {"drivers": [{"name": "test.csi", "nodeID": "node"}]},
+        }))?;
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "user"},
+            "spec": {"nodeName": "node", "containers": [{"name": "app", "image": "busybox"}],
+                "volumes": [{"name": "disk", "persistentVolumeClaim": {"claimName": "data"}}]},
+        }))?;
+        let current = || {
+            let attachments = api.store().list(csi::GROUP, "volumeattachments", None).0;
+            assert_eq!(attachments.len(), 1);
+            attachments.into_iter().next().unwrap()
+        };
+        let rt = api.builtin(csi::GROUP, "volumeattachments");
+        csi::reconcile_volume(&api, "disk")?;
+        let first = name_of(&current());
+        let attach = storage_test_request(Method::PATCH, "application/merge-patch+json", &json!({
+            "status": {"attached": true, "attachmentMetadata": {"identity": "one"}},
         }));
-        assert!(matches!(api.patch(&rt, None, "disk-node", Some("status"), &stale).await, Err(error) if error.is_conflict()));
-        let key = ObjectKey::new("storage.k8s.io", "volumeattachments", "", "disk-node");
-        assert_eq!(api.store().get(&key).unwrap()["status"], replacement["status"]);
-        let response = storage_test_request(Method::PUT, "application/json", &json!({
-            "metadata": {"resourceVersion": replacement["metadata"]["resourceVersion"]},
-            "status": {"attached": true, "attachmentMetadata": {"identity": "replacement"}},
+        api.patch(&rt, None, &first, Some("status"), &attach).await?;
+        assert_eq!(current()["status"]["attachmentMetadata"]["identity"], "one");
+
+        let detach = storage_test_request(Method::PATCH, "application/merge-patch+json", &json!({
+            "status": {"attached": false, "attachmentMetadata": null},
         }));
-        api.update(&rt, None, "disk-node", Some("status"), &response).await?;
-        assert_eq!(api.store().get(&key).unwrap()["status"]["attachmentMetadata"]["identity"], "replacement");
+        api.patch(&rt, None, &first, Some("status"), &detach).await?;
+        assert_eq!(current()["status"]["attached"], false);
+        api.delete_named(csi::GROUP, "volumeattachments", "", &first)?;
+
+        csi::reconcile_volume(&api, "disk")?;
+        let second = name_of(&current());
+        assert_ne!(second, first);
+        assert!(matches!(api.patch(&rt, None, &first, Some("status"), &attach).await, Err(error) if error.is_not_found()));
+        assert!(current()["status"]["attachmentMetadata"].is_null());
+        api.patch(&rt, None, &second, Some("status"), &attach).await?;
+        assert_eq!(current()["status"]["attached"], true);
         Ok(())
     }
 
