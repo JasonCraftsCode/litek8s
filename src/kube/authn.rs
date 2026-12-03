@@ -647,6 +647,15 @@ mod tests {
         let user = authenticate(&state, &bearer("Bearer static-1"), &certificate).await.unwrap().unwrap();
         assert_eq!(user.username, "jane");
 
+        let ca = super::super::tls::ClientCa::derive([7u8; 32]).unwrap();
+        let (uid_pem, _) = ca.issue_with_uid("jane", Some("devs"), Some("uid-1")).unwrap();
+        let b64: String = uid_pem.lines().filter(|line| !line.starts_with("-----")).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let uid_conn = Conn::from_certificates(Some(&[rustls::pki_types::CertificateDer::from(der)]));
+        let user = authenticate(&state, &bearer("Bearer static-1"), &uid_conn).await.unwrap().unwrap();
+        assert_eq!(user.username, "jane");
+        assert_eq!(user.uid, "uid-1");
+
         state.configure_token_auth(&config(false)).unwrap();
         let user = authenticate(&state, &bearer("Bearer static-1"), &broken).await.unwrap().unwrap();
         assert_eq!(user.username, "ops");

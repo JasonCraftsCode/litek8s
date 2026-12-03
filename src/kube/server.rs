@@ -1570,6 +1570,15 @@ async fn handle_http(
                 .into_response();
         }
     };
+    let content_type = header(CONTENT_TYPE);
+    // The log handler's follow bit, including a form body. Query values still
+    // win. The body stays out of the audit event.
+    if path.trim_end_matches('/') == "/litek8s/v1/logs"
+        && let Some(audit) = &mut audit
+    {
+        let follow = crate::obs::api::Params::parse(parts.uri.query().unwrap_or(""), &body, &content_type).is_follow();
+        audit.observe_parsed_log_follow(follow);
+    }
     let capture = audit.and_then(RequestAudit::capture);
     let req = Req {
         method: parts.method.clone(),
@@ -1577,7 +1586,7 @@ async fn handle_http(
         query,
         raw_query: parts.uri.query().unwrap_or_default().to_string(),
         accept: header(ACCEPT),
-        content_type: header(CONTENT_TYPE),
+        content_type,
         body,
         headers: parts.headers.clone(),
         upgrade: std::sync::Mutex::new(upgrade),

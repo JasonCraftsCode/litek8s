@@ -741,3 +741,155 @@ async fn audit_failed_auth_respects_omit_stages_and_retains_redaction() -> Resul
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn audit_form_log_follow_uses_the_parsed_request() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let policy_path = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        r#"
+apiVersion: audit.k8s.io/v1
+kind: Policy
+rules:
+- level: Metadata
+  nonResourceURLs: ["/litek8s/v1/logs*"]
+"#,
+    )?;
+    let log = dir.path().join("events/audit.jsonl");
+    let options = Options {
+        audit_policy_file: Some(policy_path),
+        audit_log_path: Some(log.clone()),
+        ..Default::default()
+    };
+    let addr = start(dir.path(), &options).await?;
+    let stages = |id: &str| -> Result<Vec<String>> {
+        Ok(events(&log, id)?
+            .into_iter()
+            .map(|event| event["stage"].as_str().unwrap().to_owned())
+            .collect())
+    };
+
+    // Empty query follow falls through to the form body. Observability is off,
+    // so the handler returns 404; a follow still records ResponseStarted.
+    let (status, _) = read_response(
+        send(
+            &addr,
+            "POST",
+            "/litek8s/v1/logs?follow=",
+            &[("Authorization", ADMIN)],
+            "form-follow",
+            "application/x-www-form-urlencoded",
+            &format!("follow=true&grep={SECRET}"),
+        )
+        .await?,
+    )
+    .await?;
+    assert_eq!(status, 404);
+    assert_eq!(
+        stages("form-follow")?,
+        ["RequestReceived", "ResponseStarted", "ResponseComplete"]
+    );
+
+    // A nonempty query value wins over the form.
+    let (status, _) = read_response(
+        send(
+            &addr,
+            "POST",
+            "/litek8s/v1/logs?follow=false",
+            &[("Authorization", ADMIN)],
+            "query-wins",
+            "application/x-www-form-urlencoded",
+            "follow=true",
+        )
+        .await?,
+    )
+    .await?;
+    assert_eq!(status, 404);
+    assert_eq!(
+        stages("query-wins")?,
+        ["RequestReceived", "ResponseComplete"]
+    );
+
+    // Repeated query values still follow the first nonempty one.
+    let (status, _) = call(
+        &addr,
+        "GET",
+        "/litek8s/v1/logs?follow=true&follow=false",
+        ADMIN,
+        "query-repeated",
+        "",
+    )
+    .await?;
+    assert_eq!(status, 404);
+    assert_eq!(
+        stages("query-repeated")?,
+        ["RequestReceived", "ResponseStarted", "ResponseComplete"]
+    );
+    let raw = std::fs::read_to_string(&log)?;
+    assert!(!raw.contains(SECRET));
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_single_term_name_matches_stock_path_segments() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let policy_path = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        r#"
+apiVersion: audit.k8s.io/v1
+kind: Policy
+rules:
+- level: Metadata
+  resources: [{group: "", resources: [configmaps], resourceNames: ["a=b"]}]
+- level: Metadata
+  resources: [{group: "", resources: [configmaps], resourceNames: ["a/b", ".", "..", "a%b"]}]
+"#,
+    )?;
+    let log = dir.path().join("events/audit.jsonl");
+    let options = Options {
+        audit_policy_file: Some(policy_path),
+        audit_log_path: Some(log.clone()),
+        ..Default::default()
+    };
+    let addr = start(dir.path(), &options).await?;
+
+    let (status, response) = call(
+        &addr,
+        "GET",
+        &format!("{CONFIGMAPS}?fieldSelector=metadata.name%3Da%5C%3Db"),
+        ADMIN,
+        "escaped-equals",
+        "",
+    )
+    .await?;
+    assert_eq!(status, 200, "{response}");
+    let matched = events(&log, "escaped-equals")?;
+    assert!(!matched.is_empty());
+    assert!(
+        matched
+            .iter()
+            .all(|event| event["objectRef"]["name"] == "a=b")
+    );
+
+    for (id, selector) in [
+        ("slash-name", "metadata.name%3Da%2Fb"),
+        ("dot-name", "metadata.name%3D."),
+        ("dotdot-name", "metadata.name%3D.."),
+        ("percent-name", "metadata.name%3Da%25b"),
+    ] {
+        let (status, _) = call(
+            &addr,
+            "GET",
+            &format!("{CONFIGMAPS}?fieldSelector={selector}"),
+            ADMIN,
+            id,
+            "",
+        )
+        .await?;
+        assert_eq!(status, 200, "{id}");
+        assert!(events(&log, id)?.is_empty(), "{id}");
+    }
+    Ok(())
+}

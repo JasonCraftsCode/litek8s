@@ -384,22 +384,66 @@ fn read_subject(der: &[u8]) -> Option<SubjectAttributes> {
 }
 
 fn directory_string(tag: u8, value: &[u8]) -> Option<String> {
+    // Go 1.25.11 `parseASN1String`. A value outside the string's repertoire
+    // is not a UID string, so a later authenticator can still run.
     match tag {
-        // UTF8String, NumericString, PrintableString, IA5String.
-        0x0c | 0x12 | 0x13 | 0x16 => String::from_utf8(value.to_vec()).ok(),
-        // T61String / TeletexString. Go 1.25.11 decodes these bytes as Latin-1.
+        // UTF8String.
+        0x0c => String::from_utf8(value.to_vec()).ok(),
+        // NumericString.
+        0x12 => value
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || *byte == b' ')
+            .then(|| String::from_utf8(value.to_vec()).unwrap()),
+        // PrintableString.
+        0x13 => value
+            .iter()
+            .all(|byte| is_printable(*byte))
+            .then(|| String::from_utf8(value.to_vec()).unwrap()),
+        // T61String / TeletexString. Decoded as Latin-1.
         0x14 => Some(value.iter().copied().map(char::from).collect()),
-        // BMPString.
-        0x1e => {
-            let (units, rest) = value.as_chunks::<2>();
-            if !rest.is_empty() {
-                return None;
-            }
-            let units: Vec<u16> = units.iter().copied().map(u16::from_be_bytes).collect();
-            String::from_utf16(&units).ok()
-        }
+        // IA5String. ASCII only; a byte above 127 is not a UID string.
+        0x16 => value
+            .iter()
+            .all(|byte| *byte <= 127)
+            .then(|| String::from_utf8(value.to_vec()).unwrap()),
+        // BMPString. One trailing NUL is stripped before the empty-UID check.
+        0x1e => decode_bmp_string(value),
         _ => None,
     }
+}
+
+/// Go 1.25.11 `isPrintable`, including the extra `*` and `&` it allows.
+fn is_printable(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || (b'\''..=b')').contains(&byte)
+        || (b'+'..=b'/').contains(&byte)
+        || matches!(byte, b' ' | b':' | b'=' | b'?' | b'*' | b'&')
+}
+
+fn decode_bmp_string(mut value: &[u8]) -> Option<String> {
+    if value.len() % 2 != 0 {
+        return None;
+    }
+    if value.len() >= 2 && value[value.len() - 2] == 0 && value[value.len() - 1] == 0 {
+        value = &value[..value.len() - 2];
+    }
+    let mut units = Vec::with_capacity(value.len() / 2);
+    let mut rest = value;
+    while !rest.is_empty() {
+        let point = u16::from_be_bytes([rest[0], rest[1]]);
+        // Noncharacters and UTF-16 surrogates. Go rejects these before decoding,
+        // so a surrogate pair does not become one character.
+        if point == 0xfffe
+            || point == 0xffff
+            || (0xfdd0..=0xfdef).contains(&point)
+            || (0xd800..=0xdfff).contains(&point)
+        {
+            return None;
+        }
+        units.push(point);
+        rest = &rest[2..];
+    }
+    String::from_utf16(&units).ok()
 }
 
 fn oid_text(bytes: &[u8]) -> String {
@@ -717,6 +761,55 @@ mod tests {
             certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x0c, &[&[0xe9]]))]))),
             Err("unable to parse UID into a string")
         );
+        // BMP trailing NUL is stripped before the empty check. A terminator
+        // alone is an empty UID, not a one-character identity.
+        let bmp = |units: &[u8]| tlv(0x1e, &[units]);
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &bmp(&[0, 0]))]))),
+            Err("UID cannot be an empty string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &bmp(&[0, b'a', 0, b'b', 0, 0]))])))
+                .unwrap(),
+            Some(CertificateIdentity { user: "jane".into(), groups: Vec::new(), uid: "ab".into() })
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &bmp(&[0xd8, 0x00]))]))),
+            Err("unable to parse UID into a string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &bmp(&[0x00]))]))),
+            Err("unable to parse UID into a string")
+        );
+        // Characters outside each string's repertoire are not UIDs.
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x13, &[b"uid@1"]))]))),
+            Err("unable to parse UID into a string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x12, &[b"12a"]))]))),
+            Err("unable to parse UID into a string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x16, &[&[0x80]]))]))),
+            Err("unable to parse UID into a string")
+        );
+        assert_eq!(
+            certificate_identity(&wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x13, &[b"uid-1"]))]))).unwrap(),
+            Some(CertificateIdentity { user: "jane".into(), groups: Vec::new(), uid: "uid-1".into() })
+        );
+        let printable = wrap(&subject(&[&cn, &attr(uid_oid, &tlv(0x13, &[b"uid-1"]))]));
+        let conn = crate::kube::authn::Conn::from_certificates(Some(&[
+            rustls::pki_types::CertificateDer::from(printable),
+        ]));
+        assert_eq!(conn.cert_user.unwrap().uid, "uid-1");
+        assert!(conn.cert_error.is_none());
+        let terminator = wrap(&subject(&[&cn, &attr(uid_oid, &bmp(&[0, 0]))]));
+        let conn = crate::kube::authn::Conn::from_certificates(Some(&[
+            rustls::pki_types::CertificateDer::from(terminator),
+        ]));
+        assert!(conn.cert_user.is_none());
+        assert_eq!(conn.cert_error.as_deref(), Some("UID cannot be an empty string"));
     }
 
     #[test]

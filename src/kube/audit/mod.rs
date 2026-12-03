@@ -22,6 +22,7 @@ use hyper::header::{CONTENT_TYPE, HeaderValue, USER_AGENT};
 use hyper::{Request, Response, StatusCode};
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
 use super::rbac::{Attributes, UserInfo, attributes_of};
@@ -98,6 +99,10 @@ pub(crate) struct Audit {
     writer: mpsc::Sender<WriteEvent>,
     stats: Arc<Stats>,
     max_response_bytes: u64,
+    /// Test hook: after the sink accepts an event from `finish`, wait here
+    /// before its write acknowledgement. Production builds leave this unset.
+    #[cfg(test)]
+    after_accept: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 #[derive(Default)]
@@ -123,6 +128,12 @@ impl Stats {
 struct WriteEvent {
     event: Event,
     written: Option<oneshot::Sender<bool>>,
+}
+
+enum Queued {
+    Accepted(oneshot::Receiver<bool>),
+    Full(Event),
+    Closed,
 }
 
 impl Audit {
@@ -200,6 +211,8 @@ impl Audit {
             writer,
             stats,
             max_response_bytes,
+            #[cfg(test)]
+            after_accept: Mutex::new(None),
         })))
     }
 
@@ -232,6 +245,52 @@ impl Audit {
         }) {
             self.stats.dropped.fetch_add(1, Relaxed);
             self.stats.error(error);
+        }
+    }
+
+    /// Queue `event`. `Accepted` means the sink has the item. `Full` returns
+    /// it so the caller can wait without dropping the only copy on cancel.
+    fn try_queue(&self, event: Event) -> Queued {
+        let (written, wait) = oneshot::channel();
+        match self.writer.try_send(WriteEvent {
+            event,
+            written: Some(written),
+        }) {
+            Ok(()) => {
+                self.stats.events.fetch_add(1, Relaxed);
+                Queued::Accepted(wait)
+            }
+            Err(TrySendError::Full(pending)) => Queued::Full(pending.event),
+            Err(TrySendError::Closed(_)) => {
+                self.stats.error("writer stopped");
+                Queued::Closed
+            }
+        }
+    }
+
+    async fn queue_when_full(&self, event: Event) -> Option<oneshot::Receiver<bool>> {
+        let (written, wait) = oneshot::channel();
+        if self
+            .writer
+            .send(WriteEvent {
+                event,
+                written: Some(written),
+            })
+            .await
+            .is_err()
+        {
+            self.stats.error("writer stopped");
+            return None;
+        }
+        self.stats.events.fetch_add(1, Relaxed);
+        Some(wait)
+    }
+
+    #[cfg(test)]
+    async fn pause_after_accept(&self) {
+        let gate = self.after_accept.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
         }
     }
 
@@ -331,6 +390,7 @@ struct Record {
     long_running: bool,
     failed_authentication: bool,
     capture: Option<Arc<Mutex<Capture>>>,
+    capture_applied: bool,
     upgrade: Option<Arc<Mutex<UpgradeState>>>,
 }
 
@@ -464,9 +524,11 @@ impl RequestAudit {
             return true;
         };
         let failed_authentication = auth_failure.is_some();
-        // The same first-nonempty rule as the log handler. The collapsed
-        // query map keeps the last value, so `follow=true&follow=false`
-        // would otherwise record ResponseComplete while the stream stays open.
+        // The same first-nonempty query rule as the log handler. The collapsed
+        // query map keeps the last value, so `follow=true&follow=false` would
+        // otherwise record ResponseComplete while the stream stays open. A form
+        // body is not available yet; `observe_parsed_log_follow` applies it
+        // once the handler's parser has seen the bounded body.
         let raw_query = self.uri.split_once('?').map(|(_, query)| query).unwrap_or("");
         let builtin_log_follow = path.trim_end_matches('/') == "/litek8s/v1/logs"
             && crate::obs::api::Params::parse(raw_query, b"", "").is_follow();
@@ -514,6 +576,7 @@ impl RequestAudit {
             long_running,
             failed_authentication,
             capture: None,
+            capture_applied: false,
             upgrade: None,
         });
         if !failed_authentication
@@ -560,6 +623,18 @@ impl RequestAudit {
         })
     }
 
+    /// Builtin `/litek8s/v1/logs` follow, from the same parse the handler uses
+    /// (query first, then a form body; the first nonempty `follow` wins).
+    /// Called after that parse and before ResponseStarted or ResponseComplete.
+    /// The body is not copied onto the event.
+    pub fn observe_parsed_log_follow(&mut self, follow: bool) {
+        if let Some(record) = &mut self.record
+            && !record.failed_authentication
+        {
+            record.long_running = follow;
+        }
+    }
+
     pub fn upgrade(&mut self) -> Option<UpgradeAudit> {
         let record = self.record.as_mut()?;
         if !record.long_running || record.selection.omits(Stage::ResponseComplete) {
@@ -571,18 +646,44 @@ impl RequestAudit {
     }
 
     pub async fn finish(mut self, response: Response<Body>) -> Response<Body> {
-        let Some(mut record) = self.record.take() else {
+        let Some(record) = self.record.take() else {
             return response;
         };
+        // The record stays in `done` across every await. Cancelling `finish`
+        // before the sink accepts ResponseStarted, or after it has accepted
+        // that item and is waiting for acknowledgement, still emits a terminal
+        // event. Streaming and upgrade responses take the record only when
+        // they own the rest of the lifetime. Failed authentication still ends
+        // at ResponseStarted.
+        let audit = self.audit.clone();
+        let max_response_bytes = audit.max_response_bytes;
+        let mut done = Completion {
+            record: Some(record),
+            started_accepted: false,
+            settled: false,
+        };
         let code = response.status();
-        if record.failed_authentication {
-            record.event.response_status.as_mut().unwrap()["code"] = json!(code.as_u16());
-            record.emit(Stage::ResponseStarted).await;
+        if done.record.as_ref().unwrap().failed_authentication {
+            let status = code.as_u16();
+            done.record.as_mut().unwrap().event.response_status.as_mut().unwrap()["code"] =
+                json!(status);
+            if done
+                .record
+                .as_ref()
+                .unwrap()
+                .selection
+                .omits(Stage::ResponseStarted)
+            {
+                done.settle();
+            } else {
+                done.deliver(&audit, Stage::ResponseStarted, true).await;
+            }
             return response;
         }
-        record.apply_capture();
+        done.record.as_mut().unwrap().apply_capture();
         let (parts, mut body) = response.into_parts();
-        record.event.response_status = Some(json!({"code": code.as_u16()}));
+        done.record.as_mut().unwrap().event.response_status = Some(json!({"code": code.as_u16()}));
+        let record = done.record.as_ref().unwrap();
         let local_response = !record
             .capture
             .as_ref()
@@ -602,7 +703,7 @@ impl RequestAudit {
             && body
                 .size_hint()
                 .exact()
-                .is_some_and(|size| size <= self.audit.max_response_bytes)
+                .is_some_and(|size| size <= max_response_bytes)
         {
             // Locally produced JSON replies are already buffered. This keeps
             // all streaming and arbitrary upstream bodies on their normal path.
@@ -610,6 +711,7 @@ impl RequestAudit {
                 Ok(data) => {
                     let data = data.to_bytes();
                     if let Ok(mut value) = serde_json::from_slice::<Value>(&data) {
+                        let record = done.record.as_mut().unwrap();
                         if value["kind"] == "Status" {
                             for field in ["status", "reason"] {
                                 if let Some(field_value) = value.get(field).and_then(Value::as_str)
@@ -632,22 +734,37 @@ impl RequestAudit {
             };
         } else if wants_response_object
             && json
-            && body.size_hint().lower() > self.audit.max_response_bytes
+            && body.size_hint().lower() > max_response_bytes
         {
-            record.event.annotations.insert(
+            done.record.as_mut().unwrap().event.annotations.insert(
                 "audit.litek8s.dev/response-object",
                 "omitted: size limit".into(),
             );
         }
-        if record.long_running && !record.selection.omits(Stage::ResponseStarted) {
-            record.event.set_stage(Stage::ResponseStarted);
-            self.audit.emit(record.event.clone()).await;
+        let emit_started = {
+            let record = done.record.as_ref().unwrap();
+            record.long_running && !record.selection.omits(Stage::ResponseStarted)
+        };
+        if emit_started {
+            done.deliver(&audit, Stage::ResponseStarted, false).await;
         }
-        let body = if record.selection.omits(Stage::ResponseComplete) {
+        let (omit_complete, upgrade, stream) = {
+            let record = done.record.as_ref().unwrap();
+            (
+                record.selection.omits(Stage::ResponseComplete),
+                code == StatusCode::SWITCHING_PROTOCOLS && record.upgrade.is_some(),
+                (!local_response
+                    || (record.long_running && !code.is_client_error() && !code.is_server_error()))
+                    && !body.is_end_stream(),
+            )
+        };
+        let body = if omit_complete {
+            done.settle();
             body
-        } else if code == StatusCode::SWITCHING_PROTOCOLS
-            && let Some(upgrade) = record.upgrade.take()
-        {
+        } else if upgrade {
+            let mut record = done.record.take().unwrap();
+            done.settled = true;
+            let upgrade = record.upgrade.take().unwrap();
             let mut state = upgrade.lock().unwrap();
             if matches!(*state, UpgradeState::Waiting) {
                 *state = UpgradeState::Ready(Box::new(record));
@@ -655,17 +772,16 @@ impl RequestAudit {
                 record.finish_on_drop(Stage::ResponseComplete);
             }
             body
-        } else if (!local_response
-            || (record.long_running && !code.is_client_error() && !code.is_server_error()))
-            && !body.is_end_stream()
-        {
+        } else if stream {
+            let record = done.record.take().unwrap();
+            done.settled = true;
             StreamBody {
                 inner: body,
                 record: Some(record),
             }
             .boxed_unsync()
         } else {
-            record.emit(Stage::ResponseComplete).await;
+            done.deliver(&audit, Stage::ResponseComplete, true).await;
             body
         };
         Response::from_parts(parts, body)
@@ -707,6 +823,10 @@ impl Event {
 
 impl Record {
     fn apply_capture(&mut self) {
+        if self.capture_applied {
+            return;
+        }
+        self.capture_applied = true;
         let (Some(capture), Some(object_ref)) = (&self.capture, self.event.object_ref.as_mut())
         else {
             return;
@@ -853,12 +973,18 @@ fn audit_attributes(method: &str, path: &str, query: &HashMap<String, String>) -
     if !attrs.resource_request {
         attrs.verb = method.to_ascii_lowercase();
     } else {
-        if matches!(attrs.verb.as_str(), "list" | "watch")
-            && attrs.name.is_empty()
-            && let Some(selector) = query.get("fieldSelector")
-            && let Some(name) = super::selector::FieldSelector::stock_exact_name(selector)
-        {
-            attrs.name = name;
+        // List and watch names come from the field selector only when the URL
+        // has none. RBAC may already have copied a raw single-term
+        // `metadata.name` value; stock unescapes it and rejects names that
+        // are not valid path segments before `resourceNames` can match.
+        if matches!(attrs.verb.as_str(), "list" | "watch") && path_object_name(path).is_empty() {
+            attrs.name.clear();
+            if let Some(selector) = query.get("fieldSelector")
+                && let Some(name) = super::selector::FieldSelector::stock_exact_name(selector)
+                && valid_path_segment_name(&name)
+            {
+                attrs.name = name;
+            }
         }
         if method == "GET"
             && attrs.resource == "pods"
@@ -872,6 +998,118 @@ fn audit_attributes(method: &str, path: &str, query: &HashMap<String, String>) -
         }
     }
     attrs
+}
+
+/// Object name from the URL, before the field-selector shortcut in RBAC.
+fn path_object_name(path: &str) -> String {
+    let parts: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let mut rest: &[&str] = match parts.as_slice() {
+        ["api", _, rest @ ..] => rest,
+        ["apis", _, _, rest @ ..] => rest,
+        _ => return String::new(),
+    };
+    if rest.first() == Some(&"watch") {
+        rest = rest.get(1..).unwrap_or(&[]);
+    }
+    if rest.first() == Some(&"namespaces") && rest.len() > 1 {
+        if rest.len() > 2 && !matches!(rest[2], "status" | "finalize") {
+            rest = &rest[2..];
+        }
+    }
+    rest.get(1).unwrap_or(&"").to_string()
+}
+
+/// `path.IsValidPathSegmentName` from Kubernetes v1.33.13: not `.` or `..`,
+/// and not containing `/` or `%`.
+fn valid_path_segment_name(name: &str) -> bool {
+    name != "." && name != ".." && !name.contains(['/', '%'])
+}
+
+/// Owns the audit record for the whole of `RequestAudit::finish`.
+struct Completion {
+    record: Option<Record>,
+    /// The sink accepted ResponseStarted.
+    started_accepted: bool,
+    /// A terminal stage was accepted, or a stream/upgrade owns the record.
+    settled: bool,
+}
+
+impl Completion {
+    fn settle(&mut self) {
+        self.settled = true;
+        self.record.take();
+    }
+
+    /// Queue `stage`. `terminal` settles the record once the sink accepts it,
+    /// so a later cancel does not emit that stage again. The flag is set on
+    /// this owner before the acknowledgement await, which is the window where
+    /// the sink already has the item.
+    async fn deliver(&mut self, audit: &Audit, stage: Stage, terminal: bool) {
+        let event = {
+            let record = self.record.as_mut().unwrap();
+            record.event.set_stage(stage);
+            record.event.clone()
+        };
+        let ack = match audit.try_queue(event) {
+            Queued::Accepted(ack) => Some(ack),
+            Queued::Closed => None,
+            Queued::Full(event) => audit.queue_when_full(event).await,
+        };
+        if let Some(ack) = ack {
+            if terminal {
+                self.settle();
+            } else {
+                self.started_accepted = true;
+            }
+            #[cfg(test)]
+            audit.pause_after_accept().await;
+            let _ = ack.await;
+        } else if terminal {
+            self.settle();
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let Some(mut record) = self.record.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            record.apply_capture();
+            record.event.response_status = Some(panic_status());
+            record.finish_on_drop(Stage::Panic);
+            return;
+        }
+        if record.failed_authentication {
+            if !self.started_accepted && !record.selection.omits(Stage::ResponseStarted) {
+                record.event.set_stage(Stage::ResponseStarted);
+                record.audit.emit_on_drop(record.event);
+            }
+            return;
+        }
+        record.apply_capture();
+        if record.event.response_status.is_none() {
+            record.event.response_status = Some(
+                json!({"code": 200, "status": "Success", "message": "Connection closed early"}),
+            );
+        }
+        if record.long_running
+            && !self.started_accepted
+            && !record.selection.omits(Stage::ResponseStarted)
+        {
+            record.event.set_stage(Stage::ResponseStarted);
+            record.audit.emit_on_drop(record.event.clone());
+        }
+        record.finish_on_drop(Stage::ResponseComplete);
+    }
 }
 
 fn omit_managed_fields(value: &mut Value) {
@@ -956,6 +1194,29 @@ mod tests {
         assert_eq!(escaped_name.name, "a,b");
         let bad_escape = audit_attributes("GET", path, &query(r"metadata.name=target,status.phase=a\x"));
         assert_eq!(bad_escape.name, "");
+
+        // A single term is what RBAC copies raw. Audit still unescapes it.
+        let escaped_equals = audit_attributes("GET", path, &query(r"metadata.name=a\=b"));
+        assert_eq!(escaped_equals.name, "a=b");
+        assert_eq!(
+            attributes_of("GET", path, &query(r"metadata.name=a\=b")).name,
+            r"a\=b"
+        );
+        assert_eq!(
+            audit_attributes("GET", path, &query("metadata.name=名前")).name,
+            "名前"
+        );
+        for bad in [".", "..", "a/b", "a%b"] {
+            assert_eq!(
+                audit_attributes("GET", path, &query(&format!("metadata.name={bad}"))).name,
+                "",
+                "{bad}"
+            );
+        }
+        let named = "/api/v1/watch/namespaces/default/pods/web";
+        let kept = audit_attributes("GET", named, &query("metadata.name=other"));
+        assert_eq!(kept.verb, "watch");
+        assert_eq!(kept.name, "web");
     }
 
     #[test]
@@ -1288,6 +1549,326 @@ mod tests {
             stages("logs-repeated-once"),
             ["RequestReceived", "ResponseComplete"]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn form_follow_waits_for_the_body_and_query_still_wins() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let policy_path = dir.path().join("policy.yaml");
+        let log_path = dir.path().join("audit.jsonl");
+        std::fs::write(
+            &policy_path,
+            "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n- level: Metadata\n  nonResourceURLs: [\"/litek8s/v1/logs*\"]\n",
+        )?;
+        let audit = Audit::open(&Options {
+            audit_policy_file: Some(policy_path),
+            audit_log_path: Some(log_path.clone()),
+            ..Default::default()
+        })?
+        .unwrap();
+        let stages = |id: &str| -> Vec<String> {
+            std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|event| event["auditID"] == id)
+                .map(|event| event["stage"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let path = "/litek8s/v1/logs";
+        let secret = "synthetic-log-secret";
+        let mut following = RequestAudit {
+            audit: audit.clone(),
+            id: HeaderValue::from_str("logs-form-follow").unwrap(),
+            received: Utc::now(),
+            uri: format!("{path}?follow="),
+            source_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            user_agent: "unit-test".into(),
+            record: None,
+        };
+        assert!(
+            following
+                .begin("POST", path, &HashMap::new(), None, None)
+                .await
+        );
+        let parsed = crate::obs::api::Params::parse(
+            "follow=",
+            format!("follow=true&grep={secret}").as_bytes(),
+            "application/x-www-form-urlencoded",
+        );
+        assert!(parsed.is_follow());
+        following.observe_parsed_log_follow(parsed.is_follow());
+        let response = following
+            .finish(Response::new(
+                OpenFollow { chunk: Some(Bytes::from_static(b"{}\n")) }.boxed_unsync(),
+            ))
+            .await;
+        assert_eq!(
+            stages("logs-form-follow"),
+            ["RequestReceived", "ResponseStarted"]
+        );
+        assert!(!std::fs::read_to_string(&log_path)?.contains(secret));
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stages("logs-form-follow").len() != 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            stages("logs-form-follow"),
+            ["RequestReceived", "ResponseStarted", "ResponseComplete"]
+        );
+
+        let mut query_wins = RequestAudit {
+            audit,
+            id: HeaderValue::from_str("logs-query-wins").unwrap(),
+            received: Utc::now(),
+            uri: format!("{path}?follow=false"),
+            source_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            user_agent: "unit-test".into(),
+            record: None,
+        };
+        assert!(
+            query_wins
+                .begin("POST", path, &HashMap::new(), None, None)
+                .await
+        );
+        let parsed = crate::obs::api::Params::parse(
+            "follow=false",
+            b"follow=true",
+            "application/x-www-form-urlencoded",
+        );
+        assert!(!parsed.is_follow());
+        query_wins.observe_parsed_log_follow(parsed.is_follow());
+        let _response = query_wins
+            .finish(Response::new(super::full(Bytes::from_static(b"{}\n"))))
+            .await;
+        assert_eq!(
+            stages("logs-query-wins"),
+            ["RequestReceived", "ResponseComplete"]
+        );
+        Ok(())
+    }
+
+    struct HeldBody {
+        started: Option<oneshot::Sender<()>>,
+    }
+
+    impl HttpBody for HeldBody {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+            if let Some(started) = self.get_mut().started.take() {
+                let _ = started.send(());
+            }
+            Poll::Pending
+        }
+
+        fn is_end_stream(&self) -> bool {
+            false
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            SizeHint::with_exact(2)
+        }
+    }
+
+    fn hold_after_accept(audit: &Audit) {
+        *audit.after_accept.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+    }
+
+    #[tokio::test]
+    async fn cancelling_finish_before_response_started_is_accepted_emits_terminal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let policy_path = dir.path().join("policy.yaml");
+        let log_path = dir.path().join("audit.jsonl");
+        std::fs::write(
+            &policy_path,
+            "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n- level: RequestResponse\n",
+        )?;
+        let audit = Audit::open(&Options {
+            audit_policy_file: Some(policy_path),
+            audit_log_path: Some(log_path.clone()),
+            ..Default::default()
+        })?
+        .unwrap();
+        let stages = || -> Vec<Value> {
+            std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .filter(|event: &Value| event["auditID"] == "cancel-before")
+                .collect()
+        };
+        let mut req = RequestAudit {
+            audit,
+            id: HeaderValue::from_str("cancel-before").unwrap(),
+            received: Utc::now(),
+            uri: "/api/v1/namespaces/default/pods/web/log".into(),
+            source_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            user_agent: "unit-test".into(),
+            record: None,
+        };
+        assert!(
+            req.begin(
+                "GET",
+                "/api/v1/namespaces/default/pods/web/log",
+                &HashMap::new(),
+                None,
+                None,
+            )
+            .await
+        );
+        let (started, started_rx) = oneshot::channel();
+        let response = Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(CONTENT_TYPE, "application/json")
+            .body(
+                HeldBody {
+                    started: Some(started),
+                }
+                .boxed_unsync(),
+            )
+            .unwrap();
+        let task = tokio::spawn(async move {
+            let _response = req.finish(response).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_rx).await??;
+        task.abort();
+        let _ = task.await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stages().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let logged = stages();
+        assert_eq!(
+            logged
+                .iter()
+                .map(|event| event["stage"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["RequestReceived", "ResponseStarted", "ResponseComplete"]
+        );
+        assert_eq!(logged[2]["responseStatus"]["code"], 400);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_finish_after_response_started_is_accepted_emits_completion() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let policy_path = dir.path().join("policy.yaml");
+        let log_path = dir.path().join("audit.jsonl");
+        std::fs::write(
+            &policy_path,
+            "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n- level: Metadata\n",
+        )?;
+        let audit = Audit::open(&Options {
+            audit_policy_file: Some(policy_path),
+            audit_log_path: Some(log_path.clone()),
+            ..Default::default()
+        })?
+        .unwrap();
+        hold_after_accept(&audit);
+        let stages = |id: &str| -> Vec<String> {
+            std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|event| event["auditID"] == id)
+                .map(|event| event["stage"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let mut req = RequestAudit {
+            audit: audit.clone(),
+            id: HeaderValue::from_str("cancel-after").unwrap(),
+            received: Utc::now(),
+            uri: "/api/v1/namespaces/default/pods/web/log".into(),
+            source_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            user_agent: "unit-test".into(),
+            record: None,
+        };
+        assert!(
+            req.begin(
+                "GET",
+                "/api/v1/namespaces/default/pods/web/log",
+                &HashMap::new(),
+                None,
+                None,
+            )
+            .await
+        );
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .body(OpenFollow { chunk: None }.boxed_unsync())
+            .unwrap();
+        let task = tokio::spawn(async move {
+            let _response = req.finish(response).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stages("cancel-after") != ["RequestReceived", "ResponseStarted"] {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        task.abort();
+        let _ = task.await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stages("cancel-after").len() != 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            stages("cancel-after"),
+            ["RequestReceived", "ResponseStarted", "ResponseComplete"]
+        );
+
+        let mut failed = RequestAudit {
+            audit,
+            id: HeaderValue::from_str("cancel-auth").unwrap(),
+            received: Utc::now(),
+            uri: "/api/v1/namespaces/default/secrets".into(),
+            source_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            user_agent: "unit-test".into(),
+            record: None,
+        };
+        assert!(
+            failed
+                .begin(
+                    "GET",
+                    "/api/v1/namespaces/default/secrets",
+                    &HashMap::new(),
+                    None,
+                    Some("Authentication failed".into()),
+                )
+                .await
+        );
+        let response = Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .body(super::full(Bytes::from_static(b"{}")))
+            .unwrap();
+        let task = tokio::spawn(async move {
+            let _response = failed.finish(response).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stages("cancel-auth") != ["ResponseStarted"] {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        task.abort();
+        let _ = task.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let logged = stages("cancel-auth");
+        assert_eq!(logged, ["ResponseStarted"]);
         Ok(())
     }
 }
