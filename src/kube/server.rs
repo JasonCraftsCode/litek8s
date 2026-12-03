@@ -2835,21 +2835,21 @@ pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Op
         [probe, ..] if get && matches!(*probe, "healthz" | "livez" | "readyz") => Ok(text_response("ok")),
         ["api"] if get && aggregated => Ok(json_response_typed(
             StatusCode::OK,
-            &discovery::aggregated(&state.registry, true),
+            &discovery::aggregated(state, true),
             AGGREGATED_TYPE,
         )),
         ["api"] if get => Ok(json_response(StatusCode::OK, &discovery::api_versions(&state.server_address))),
         ["apis"] if get && aggregated => Ok(json_response_typed(
             StatusCode::OK,
-            &discovery::aggregated(&state.registry, false),
+            &discovery::aggregated(state, false),
             AGGREGATED_TYPE,
         )),
-        ["apis"] if get => Ok(json_response(StatusCode::OK, &discovery::group_list(&state.registry))),
+        ["apis"] if get => Ok(json_response(StatusCode::OK, &discovery::group_list(state))),
         ["api", "v1"] if get => Ok(json_response(
             StatusCode::OK,
             &discovery::resource_list(&state.registry, "", "v1"),
         )),
-        ["apis", group] if get => discovery::group(&state.registry, group)
+        ["apis", group] if get => discovery::group(state, group)
             .map(|g| json_response(StatusCode::OK, &g))
             .ok_or_else(ApiError::not_found_path),
         ["apis", group, version] if get => {
@@ -10277,12 +10277,12 @@ mod tests {
         // v1 and v01 compare equal. Discovery keeps the first registered; the
         // mapper must not prefer the later one.
         let expected = ["v1", "v01", "v10beta1", "v2beta1", "bar", "foo"];
-        let groups = discovery::group_list(&api.registry);
+        let groups = discovery::group_list(&api);
         let group = groups["groups"].as_array().unwrap().iter().find(|g| g["name"] == "order.example.test").unwrap();
         let listed: Vec<&str> = group["versions"].as_array().unwrap().iter().map(|v| v["version"].as_str().unwrap()).collect();
         assert_eq!(listed, expected);
         assert_eq!(group["preferredVersion"]["version"], "v1");
-        let aggregated = discovery::aggregated(&api.registry, false);
+        let aggregated = discovery::aggregated(&api, false);
         let item = aggregated["items"].as_array().unwrap().iter().find(|g| g["metadata"]["name"] == "order.example.test").unwrap();
         let aggregated_versions: Vec<&str> = item["versions"].as_array().unwrap().iter().map(|v| v["version"].as_str().unwrap()).collect();
         assert_eq!(aggregated_versions, expected);

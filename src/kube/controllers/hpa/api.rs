@@ -81,7 +81,7 @@ fn field(obj: &mut Value, key: &str, value: Value) {
     }
 }
 
-fn metric_key(metric: &Value) -> Option<&'static str> {
+pub(super) fn metric_key(metric: &Value) -> Option<&'static str> {
     Some(match metric["type"].as_str()? {
         "Resource" => "resource",
         "ContainerResource" => "containerResource",

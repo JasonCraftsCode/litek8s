@@ -286,13 +286,21 @@ pub(crate) fn reconcile_namespace(api: &ApiState, ns: &str) -> Result<Requeue, A
         // the API server and its front proxy.
         let auth = json!({
             "client-ca-file": tls.ca_pem(),
-            "requestheader-client-ca-file": tls.ca_pem(),
+            "requestheader-client-ca-file": tls.metrics_proxy_ca(),
             "requestheader-allowed-names": "[\"front-proxy-client\"]",
             "requestheader-extra-headers-prefix": "[\"X-Remote-Extra-\"]",
             "requestheader-group-headers": "[\"X-Remote-Group\"]",
             "requestheader-username-headers": "[\"X-Remote-User\"]",
         });
-        if api.get_object("", "configmaps", ns, "extension-apiserver-authentication").is_none() {
+        if let Some(mut cm) = api.get_object("", "configmaps", ns, "extension-apiserver-authentication") {
+            // Upgrade the original bootstrap bundle and preserve operator-owned data.
+            if cm["data"]["requestheader-client-ca-file"] == tls.ca_pem()
+                && cm["data"]["requestheader-allowed-names"] == "[\"front-proxy-client\"]"
+            {
+                cm["data"]["requestheader-client-ca-file"] = json!(tls.metrics_proxy_ca());
+                api.update_object("", "configmaps", cm)?;
+            }
+        } else {
             let cm = json!({
                 "apiVersion": "v1",
                 "kind": "ConfigMap",
@@ -912,7 +920,8 @@ mod tests {
         reconcile_namespace(&api, "kube-system").unwrap();
         let cm = api.get_object("", "configmaps", "kube-system", "extension-apiserver-authentication").unwrap();
         assert_eq!(cm["data"]["client-ca-file"], json!(ca));
-        assert_eq!(cm["data"]["requestheader-client-ca-file"], json!(ca));
+        assert_eq!(cm["data"]["requestheader-client-ca-file"], json!(api.tls().unwrap().metrics_proxy_ca()));
+        assert_ne!(cm["data"]["requestheader-client-ca-file"], json!(ca));
         assert_eq!(cm["data"]["requestheader-allowed-names"], "[\"front-proxy-client\"]");
         assert!(api.get_object("", "configmaps", "kube-system", ROOT_CA_CONFIGMAP).is_some());
     }
