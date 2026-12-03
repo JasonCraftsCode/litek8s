@@ -272,7 +272,7 @@ impl StateMachine {
 
     /// Seed a fresh state machine (a single server becoming the first
     /// member of a cluster): the store's current objects become the
-    /// snapshot at log index 0 in the dir, so they survive restarts.
+    /// unindexed snapshot in the dir, so they survive restarts.
     pub(super) fn seed(
         dir: &Path,
         store: &Store,
@@ -296,8 +296,8 @@ impl StateMachine {
         Ok(())
     }
 
-    pub(super) fn snapshot_index(&self) -> u64 {
-        self.applied.map_or(0, |id| id.index)
+    pub(super) fn snapshot_log_id(&self) -> Option<LogId<NodeId>> {
+        self.applied
     }
 
     pub(super) fn set_snapshot_notifier(&mut self, notifier: SnapshotNotifier) {

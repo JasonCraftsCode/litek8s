@@ -298,17 +298,52 @@ pub(super) struct RecoveredLog {
     durable_snapshot: Option<u64>,
 }
 
+fn validate_committed_replay(
+    index: &BTreeMap<u64, Loc>,
+    committed: Option<LogId<NodeId>>,
+    snapshot: Option<LogId<NodeId>>,
+) -> anyhow::Result<()> {
+    let Some(committed) = committed else { return Ok(()) };
+    if let Some(snapshot) = snapshot {
+        let coverage = snapshot.index.cmp(&committed.index);
+        ensure!(
+            snapshot.cmp(&committed) == coverage,
+            "Raft snapshot {snapshot} conflicts with stored commit {committed}"
+        );
+        if !coverage.is_lt() {
+            return Ok(());
+        }
+    }
+
+    let start = snapshot.map_or(0, |id| id.index + 1);
+    let mut entries = index.range(start..=committed.index);
+    for expected in start..=committed.index {
+        let (_, loc) = entries.next().filter(|(i, _)| **i == expected).with_context(|| {
+            format!("Raft log is missing committed entry at index {expected} (stored commit {committed})")
+        })?;
+        if expected == committed.index {
+            ensure!(
+                loc.log_id == committed,
+                "Raft log entry {} conflicts with stored commit {committed}",
+                loc.log_id
+            );
+        }
+    }
+    Ok(())
+}
+
 impl LogStore {
     /// Open (or create) the log in `dir`, dropping a torn tail.
+    /// The caller coordinates snapshot durability before purging.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
-        Self::recover(dir, None, None)?.start()
+        Self::recover(dir, None, None)?.start_flusher(false)
     }
 
     #[cfg(test)]
     fn open_with_encryption(
         dir: &Path,
         encryption: Option<Arc<Encryption>>,
-        durable_snapshot: Option<u64>,
+        durable_snapshot: Option<LogId<NodeId>>,
     ) -> anyhow::Result<Self> {
         Self::recover(dir, encryption, durable_snapshot)?.start()
     }
@@ -316,7 +351,7 @@ impl LogStore {
     pub(super) fn recover(
         dir: &Path,
         encryption: Option<Arc<Encryption>>,
-        durable_snapshot: Option<u64>,
+        durable_snapshot: Option<LogId<NodeId>>,
     ) -> anyhow::Result<RecoveredLog> {
         std::fs::create_dir_all(dir)?;
         let last_purged: Option<LogId<NodeId>> = read_json(&dir.join("purged.json"))?;
@@ -334,6 +369,7 @@ impl LogStore {
         firsts.sort_unstable();
         let mut segments = BTreeMap::new();
         let mut index = BTreeMap::new();
+        let mut torn_tail = None;
         for (segment_number, &first) in firsts.iter().enumerate() {
             let path = segment_path(dir, first);
             let file = OpenOptions::new().read(true).write(true).open(&path)?;
@@ -361,26 +397,30 @@ impl LogStore {
                 pos += HEADER + len;
             }
             if !data[pos..].iter().all(|b| *b == 0) {
-                let recoverable = index.last_key_value().map_or(0, |(i, _)| *i).max(durable_snapshot.unwrap_or(0));
                 ensure!(
-                    segment_number + 1 == firsts.len()
-                        && committed.is_none_or(|c| c.index <= recoverable)
-                        && is_torn_frame(&data[pos..], pos, next_index),
+                    segment_number + 1 == firsts.len() && is_torn_frame(&data[pos..], pos, next_index),
                     "Raft log damage at byte {pos} of {} falls outside automatic torn-tail repair",
                     path.display()
                 );
-                eprintln!(
-                    "apiserver: raft log: cutting {} at byte {pos} of {} (torn tail)",
-                    path.display(),
-                    data.len()
-                );
-                zero_tail(&file, pos as u64, data.len() as u64)?;
-                file.sync_all()?;
+                torn_tail = Some((first, data.len() as u64));
             }
             segments.insert(first, Segment { path, file: Some(Arc::new(file)), len: pos as u64 });
         }
         if let Some(purged) = last_purged {
             index.retain(|i, _| *i > purged.index);
+        }
+        // Validate the range Raft will replay before changing any log bytes.
+        validate_committed_replay(&index, committed, durable_snapshot)?;
+        if let Some((first, end)) = torn_tail {
+            let segment = &segments[&first];
+            let file = segment.file.as_ref().unwrap();
+            eprintln!(
+                "apiserver: raft log: cutting {} at byte {} of {end} (torn tail)",
+                segment.path.display(),
+                segment.len
+            );
+            zero_tail(file, segment.len, end)?;
+            file.sync_all()?;
         }
         let inner = Inner {
             dir: dir.to_path_buf(),
@@ -393,7 +433,7 @@ impl LogStore {
             committed,
             committed_saved: None,
         };
-        Ok(RecoveredLog { inner, encryption, durable_snapshot })
+        Ok(RecoveredLog { inner, encryption, durable_snapshot: durable_snapshot.map(|id| id.index) })
     }
 
     pub(super) fn snapshot_notifier(&self) -> SnapshotNotifier {
@@ -463,13 +503,17 @@ impl LogStore {
 
 impl RecoveredLog {
     pub(super) fn start(self) -> anyhow::Result<LogStore> {
+        self.start_flusher(true)
+    }
+
+    fn start_flusher(self, require_snapshot: bool) -> anyhow::Result<LogStore> {
         let Self { inner, encryption, durable_snapshot } = self;
         let inner = Arc::new(Mutex::new(inner));
         let (tx, rx) = mpsc::channel::<Job>();
         let shared = inner.clone();
         std::thread::Builder::new()
             .name("raft-log-flush".into())
-            .spawn(move || flusher(rx, shared, durable_snapshot))?;
+            .spawn(move || flusher(rx, shared, durable_snapshot, require_snapshot))?;
         Ok(LogStore {
             inner,
             flusher: tx,
@@ -536,7 +580,12 @@ fn segment_file(inner: &Arc<Mutex<Inner>>, segment: u64) -> io::Result<Option<Ar
 
 /// Do the disk work in order, syncing every write that queued up together
 /// with one `fdatasync` per file (group commit) before acknowledging them.
-fn flusher(rx: mpsc::Receiver<Job>, inner: Arc<Mutex<Inner>>, mut durable_snapshot: Option<u64>) {
+fn flusher(
+    rx: mpsc::Receiver<Job>,
+    inner: Arc<Mutex<Inner>>,
+    mut durable_snapshot: Option<u64>,
+    require_snapshot: bool,
+) {
     let mut deferred_purge: Option<(LogId<NodeId>, Vec<PathBuf>)> = None;
     while let Ok(first) = rx.recv() {
         let mut jobs = vec![first];
@@ -591,7 +640,7 @@ fn flusher(rx: mpsc::Receiver<Job>, inner: Arc<Mutex<Inner>>, mut durable_snapsh
                     deferred_purge = Some((purged, remove));
                 }
                 Job::SnapshotSaved(index) => {
-                    durable_snapshot = durable_snapshot.map(|saved| saved.max(index));
+                    durable_snapshot = Some(durable_snapshot.map_or(index, |saved| saved.max(index)));
                 }
                 Job::Committed(committed) => {
                     let dir = inner.lock().unwrap().dir.clone();
@@ -602,7 +651,7 @@ fn flusher(rx: mpsc::Receiver<Job>, inner: Arc<Mutex<Inner>>, mut durable_snapsh
             // installing the snapshot. Keep the log on disk until its
             // replacement has been synced and published.
             if let Some((purged, remove)) = &deferred_purge
-                && durable_snapshot.is_none_or(|saved| saved >= purged.index)
+                && (!require_snapshot || durable_snapshot.is_some_and(|saved| saved >= purged.index))
             {
                 let dir = inner.lock().unwrap().dir.clone();
                 if let Err(e) = write_json_atomic(&dir.join("purged.json"), purged, true) {
@@ -856,10 +905,12 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_encryption;
+    use super::super::{Cluster, Options, sm::StateMachine, test_encryption};
     use super::*;
-    use crate::kube::store::{Mutation, MutationKind, ObjectKey};
+    use crate::kube::store::{Mutation, MutationKind, ObjectKey, Store};
+    use crate::kube::tls::ServerTls;
     use openraft::CommittedLeaderId;
+    use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
     use serde_json::json;
 
     fn entry(term: u64, index: u64) -> Entry<TypeConfig> {
@@ -987,7 +1038,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn raft_encryption_defers_disk_purge_until_snapshot_is_durable() {
         let dir = tempfile::tempdir().unwrap();
-        let mut log = LogStore::open_with_encryption(dir.path(), None, Some(0)).unwrap();
+        let mut log = LogStore::open_with_encryption(dir.path(), None, None).unwrap();
         append(&mut log, vec![entry(1, 1)]).await;
         log.inner.lock().unwrap().segments.get_mut(&1).unwrap().len = SEGMENT_BYTES - 10;
         append(&mut log, vec![entry(1, 2)]).await;
@@ -1095,6 +1146,110 @@ mod tests {
             let mut log = open().unwrap();
             assert_eq!(log.try_get_log_entries(..).await.unwrap().len(), 3);
         }
+    }
+
+    async fn restart_cluster(dir: &Path) -> anyhow::Result<Arc<Cluster>> {
+        let opts = Options {
+            data_dir: dir.to_path_buf(),
+            name: "recovery".into(),
+            advertise: "127.0.0.1:6443".into(),
+            advertise_raft: "127.0.0.1:6444".into(),
+            cluster_init: false,
+            join: None,
+        };
+        let tls = ServerTls::load_or_create(None, [0; 32])?;
+        Cluster::start(&opts, Arc::new(Store::open(None)?), tls.ca_pem(), "fixture", None).await
+    }
+
+    async fn snapshot_at_zero(dir: &Path) {
+        let mut sm = StateMachine::open(dir, Arc::new(Store::open(None).unwrap())).unwrap();
+        sm.apply([entry(1, 0)]).await.unwrap();
+        sm.get_snapshot_builder().await.build_snapshot().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raft_recovery_requires_verified_coverage_of_committed_index_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let raft = dir.path().join("raft");
+        let log_dir = raft.join("log");
+        let snap_dir = raft.join("snapshots");
+        let mut log = LogStore::open(&log_dir).unwrap();
+        append(&mut log, vec![entry(1, 0)]).await;
+        drop(log);
+        let segment = segment_path(&log_dir, 0);
+        let file = OpenOptions::new().write(true).open(&segment).unwrap();
+        file.set_len(log_end(&segment) - 1).unwrap();
+        file.sync_all().unwrap();
+        let before = std::fs::read(&segment).unwrap();
+        let committed = log_dir.join("committed.json");
+        write_json_atomic(&committed, &entry(1, 0).log_id, true).unwrap();
+        let commit_bytes = std::fs::read(&committed).unwrap();
+
+        for seed in [false, true] {
+            if seed {
+                StateMachine::seed(&snap_dir, &Store::open(None).unwrap(), Default::default(), None).unwrap();
+            }
+            let error = restart_cluster(dir.path()).await.err().expect("uncovered commit at index zero");
+            assert!(format!("{error:#}").contains("missing committed entry at index 0"), "{error:#}");
+            assert_eq!(std::fs::read(&segment).unwrap(), before);
+            assert_eq!(std::fs::read(&committed).unwrap(), commit_bytes);
+        }
+
+        snapshot_at_zero(&snap_dir).await;
+        let cluster = restart_cluster(dir.path()).await.unwrap();
+        assert_eq!(cluster.raft.metrics().borrow().last_applied, Some(entry(1, 0).log_id));
+        match std::fs::read(&segment) {
+            Ok(repaired) => assert_eq!(repaired, vec![0; before.len()]),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+        }
+        assert_eq!(std::fs::read(&committed).unwrap(), commit_bytes);
+    }
+
+    #[tokio::test]
+    async fn raft_recovery_preserves_staging_until_committed_replay_is_contiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let raft = dir.path().join("raft");
+        let log_dir = raft.join("log");
+        let snap_dir = raft.join("snapshots");
+        snapshot_at_zero(&snap_dir).await;
+        let snapshot = std::fs::read_dir(&snap_dir).unwrap().next().unwrap().unwrap().path();
+        let snapshot_bytes = std::fs::read(&snapshot).unwrap();
+        let staged = [snap_dir.join("snap-write-A1b2C3.tmp"), snap_dir.join("snap-receive-D4e5F6.tmp")];
+        for path in &staged {
+            std::fs::write(path, b"staged recovery fixture").unwrap();
+        }
+
+        let mut log = LogStore::open(&log_dir).unwrap();
+        append(&mut log, (1..=3).map(|i| entry(1, i)).collect()).await;
+        let second = log.inner.lock().unwrap().index[&2].offset as usize;
+        let third = log.inner.lock().unwrap().index[&3].offset as usize;
+        drop(log);
+        write_json_atomic(&log_dir.join("purged.json"), &entry(1, 0).log_id, true).unwrap();
+        let segment = segment_path(&log_dir, 1);
+        let complete = std::fs::read(&segment).unwrap();
+        let committed = log_dir.join("committed.json");
+        write_json_atomic(&committed, &entry(1, 3).log_id, true).unwrap();
+        let commit_bytes = std::fs::read(&committed).unwrap();
+
+        for (missing, bytes) in [(3, complete[..third].to_vec()), (2, [&complete[..second], &complete[third..]].concat())] {
+            std::fs::write(&segment, &bytes).unwrap();
+            let error = restart_cluster(dir.path()).await.err().expect("incomplete committed replay");
+            assert!(format!("{error:#}").contains(&format!("missing committed entry at index {missing}")), "{error:#}");
+            assert_eq!(std::fs::read(&segment).unwrap(), bytes);
+            assert_eq!(std::fs::read(&committed).unwrap(), commit_bytes);
+            assert_eq!(std::fs::read(&snapshot).unwrap(), snapshot_bytes);
+            for path in &staged {
+                assert_eq!(std::fs::read(path).unwrap(), b"staged recovery fixture");
+            }
+        }
+
+        std::fs::write(&segment, &complete).unwrap();
+        let cluster = restart_cluster(dir.path()).await.unwrap();
+        assert_eq!(cluster.raft.metrics().borrow().last_applied, Some(entry(1, 3).log_id));
+        assert!(staged.iter().all(|path| !path.exists()));
+        assert_eq!(std::fs::read(&segment).unwrap(), complete);
+        assert_eq!(std::fs::read(&snapshot).unwrap(), snapshot_bytes);
+        assert_eq!(std::fs::read(&committed).unwrap(), commit_bytes);
     }
 
     #[tokio::test(flavor = "multi_thread")]

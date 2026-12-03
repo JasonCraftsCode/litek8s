@@ -307,12 +307,12 @@ impl Cluster {
         // Check the snapshot before the log can repair a torn tail or an
         // interrupted WAL import can replace its seed.
         let mut state_machine = sm::StateMachine::open_with_encryption(&snap_dir, store.clone(), encryption.clone())?;
-        let log =
-            log::LogStore::recover(&raft_dir.join("log"), encryption.clone(), Some(state_machine.snapshot_index()))?;
+        let snapshot = state_machine.snapshot_log_id();
+        let log = log::LogStore::recover(&raft_dir.join("log"), encryption.clone(), snapshot)?;
         let wal = opts.data_dir.join("objects.wal");
         let mut migrated = false;
         if fresh && opts.cluster_init && wal.exists() {
-            anyhow::ensure!(state_machine.snapshot_index() == 0, "cannot replace an indexed Raft snapshot with a WAL seed");
+            anyhow::ensure!(snapshot.is_none(), "cannot replace an indexed Raft snapshot with a WAL seed");
             let (objects, rv) = Store::read_wal(&wal)?;
             eprintln!("apiserver: moving {} objects (resourceVersion {rv}) from {} into the cluster", objects.len(), wal.display());
             store.restore(objects, rv);
