@@ -42,6 +42,7 @@ use crate::kube::service::{self, PortKind, has_node_ports, port_number};
 pub(crate) type InPodDial = Arc<dyn Fn(String, u16) -> futures_util::future::BoxFuture<'static, Option<ExecSession>> + Send + Sync>;
 
 pub(crate) const CHAIN: &str = "LITEK8S-SERVICES";
+const LOCAL_EXTERNAL_CHAIN: &str = "LITEK8S-LOCAL-EXTERNAL";
 const PROXY_SYNC_DEADLINE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -142,6 +143,30 @@ fn affinity_seconds(svc: &Value) -> Option<u64> {
         .then(|| svc.pointer("/spec/sessionAffinityConfig/clientIP/timeoutSeconds").and_then(Value::as_u64).unwrap_or(10800))
 }
 
+fn dnat_backends(out: &mut String, chain: &str, matching: &str, target: (&str, u64), backends: &[Backend], affinity: Option<u64>) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let tag = |backend: &Backend| {
+        let mut hasher = DefaultHasher::new();
+        (target.0, target.1, &backend.ip, backend.port).hash(&mut hasher);
+        format!("LK{:016X}", hasher.finish())
+    };
+    if let Some(seconds) = affinity {
+        for backend in backends {
+            let _ = writeln!(out, "-A {chain} {matching} -m recent --name {} --rcheck --seconds {seconds} --reap --rsource -j DNAT --to-destination {}:{}", tag(backend), backend.ip, backend.port);
+        }
+    }
+    for (index, backend) in backends.iter().enumerate() {
+        let _ = write!(out, "-A {chain} {matching}");
+        if index + 1 < backends.len() {
+            let _ = write!(out, " -m statistic --mode random --probability {:.5}", 1.0 / (backends.len() - index) as f64);
+        }
+        if affinity.is_some() {
+            let _ = write!(out, " -m recent --name {} --set --rsource", tag(backend));
+        }
+        let _ = writeln!(out, " -j DNAT --to-destination {}:{}", backend.ip, backend.port);
+    }
+}
+
 impl Proxy {
     pub(crate) fn new(node: String, node_ip: &str) -> Self {
         Self { node, node_ip: node_ip.parse().ok(), ..Self::default() }
@@ -179,8 +204,8 @@ impl Proxy {
             !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
         }).collect();
         let mut networks = self.pod_networks.lock().unwrap();
-        networks.peers = peers;
-        if networks.node_destinations != destinations {
+        if networks.peers != peers || networks.node_destinations != destinations {
+            networks.peers = peers;
             networks.node_destinations = destinations;
             self.changed.notify_one();
         }
@@ -258,10 +283,11 @@ impl Proxy {
     /// kube-proxy does): without it the SYN goes nowhere and the client
     /// waits for its TCP timeout (about two minutes on Linux), an app that
     /// starts before its database included.
-    fn rules(&self) -> String {
+    fn rules(&self, external_ports: Option<&BTreeMap<u16, PortKind>>) -> String {
         let mut out = format!("*nat\n:{CHAIN} - [0:0]\n");
         let mut reject = String::new();
-        for ((ns, name), (svc, eps)) in self.services.lock().unwrap().entries.iter() {
+        let services = self.services.lock().unwrap();
+        for ((ns, name), (svc, eps)) in &services.entries {
             // Pods reach the API server at its own address (what
             // kubernetes.default.svc resolves to) on the Service's port
             // (443, in clients that hardcode https://kubernetes.default.svc).
@@ -287,43 +313,63 @@ impl Proxy {
                 }
                 let Some(svc_port) = port.get("port").and_then(Value::as_u64) else { continue };
                 let backends = backends(port, eps.as_ref(), None);
-                let n = backends.len();
-                if n == 0 {
-                    let _ = writeln!(reject, "-A {CHAIN} -d {ip}/32 -p {protocol} -m {protocol} --dport {svc_port} -j REJECT");
+                let matching = format!("-d {ip}/32 -p {protocol} -m {protocol} --dport {svc_port}");
+                if backends.is_empty() {
+                    let _ = writeln!(reject, "-A {CHAIN} {matching} -j REJECT");
                 }
-                // sessionAffinity ClientIP: a client sticks to the backend it
-                // was first sent to (xt_recent, as kube-proxy does).
-                let affinity = affinity_seconds(svc);
-                let tag = |b: &Backend| {
-                    use std::hash::{DefaultHasher, Hash, Hasher};
-                    let mut h = DefaultHasher::new();
-                    (ip, svc_port, &b.ip, b.port).hash(&mut h);
-                    format!("LK{:016X}", h.finish())
-                };
-                if let Some(secs) = affinity {
-                    for b in &backends {
-                        let _ = writeln!(
-                            out,
-                            "-A {CHAIN} -d {ip}/32 -p {protocol} -m {protocol} --dport {svc_port} -m recent --name {} --rcheck --seconds {secs} --reap --rsource -j DNAT --to-destination {}:{}",
-                            tag(b), b.ip, b.port
-                        );
-                    }
-                }
-                for (i, b) in backends.iter().enumerate() {
-                    let _ = write!(out, "-A {CHAIN} -d {ip}/32 -p {protocol} -m {protocol} --dport {svc_port}");
-                    if i + 1 < n {
-                        let _ = write!(out, " -m statistic --mode random --probability {:.5}", 1.0 / (n - i) as f64);
-                    }
-                    if affinity.is_some() {
-                        let _ = write!(out, " -m recent --name {} --set --rsource", tag(b));
-                    }
-                    let _ = writeln!(out, " -j DNAT --to-destination {}:{}", b.ip, b.port);
-                }
+                dnat_backends(&mut out, CHAIN, &matching, (ip, svc_port), &backends, affinity_seconds(svc));
             }
+        }
+        if let Some(bound) = external_ports {
+            self.local_external_rules(&mut out, &services, bound);
         }
         out.push_str("COMMIT\n");
         let _ = write!(out, "*filter\n:{CHAIN} - [0:0]\n{reject}COMMIT\n");
         out
+    }
+
+    /// External Local traffic to a bundled crun node can go straight to a
+    /// local endpoint. Conntrack preserves its source address and reverses
+    /// the destination translation on the reply. Node and pod sources
+    /// continue to use the listeners' cluster-wide routing.
+    fn local_external_rules(&self, out: &mut String, services: &Services, bound: &BTreeMap<u16, PortKind>) {
+        let _ = writeln!(out, ":{LOCAL_EXTERNAL_CHAIN} - [0:0]");
+        if bound.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "-A {CHAIN} -m addrtype --dst-type LOCAL ! --src-type LOCAL -j {LOCAL_EXTERNAL_CHAIN}");
+        {
+            let networks = self.pod_networks.lock().unwrap();
+            for &(ip, bits) in networks.local.iter().chain(&networks.peers) {
+                let ip = Ipv4Addr::from(ip);
+                let _ = writeln!(out, "-A {LOCAL_EXTERNAL_CHAIN} -s {ip}/{bits} -j RETURN");
+            }
+        }
+        for (svc, endpoints) in services.entries.values() {
+            if !service::external_traffic_local(svc) {
+                continue;
+            }
+            for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
+                if !matches!(s(port, "/protocol"), "" | "TCP") {
+                    continue;
+                }
+                let node_port = port_number(port, "/nodePort").filter(|port| {
+                    has_node_ports(svc) && bound.get(port) == Some(&PortKind::NodePort)
+                });
+                let load_balancer = port_number(port, "/port").filter(|port| {
+                    service::owned_load_balancer(svc, services.owner)
+                        && bound.get(port) == Some(&PortKind::LoadBalancer)
+                });
+                let backends: Vec<_> = backends(port, endpoints.as_ref(), Some(&self.node))
+                    .into_iter()
+                    .filter(|backend| backend.ip.parse::<Ipv4Addr>().is_ok())
+                    .collect();
+                for published in [node_port, load_balancer].into_iter().flatten() {
+                    let matching = format!("-p tcp -m tcp --dport {published}");
+                    dnat_backends(out, LOCAL_EXTERNAL_CHAIN, &matching, ("external", u64::from(published)), &backends, affinity_seconds(svc));
+                }
+            }
+        }
     }
 
     /// Resolve the current target at accept time so a listener can be reused
@@ -410,7 +456,13 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
             sync_ports(&proxy, true, true, false);
         }
         let mut failures = false;
-        let rules = proxy.rules();
+        let bound = cidr.as_ref().map(|_| {
+            proxy.node_ports.lock().unwrap().iter()
+                .filter(|(_, listener)| !listener.task.is_finished())
+                .map(|(port, listener)| (*port, listener.kind))
+                .collect()
+        });
+        let rules = proxy.rules(bound.as_ref());
         if rules != applied && (!applied.is_empty() || rules.contains(" -j DNAT ") || rules.contains(" -j REJECT")) {
             match rt.apply_service_rules(&rules).await {
                 Ok(()) => applied = rules,
@@ -636,17 +688,17 @@ mod tests {
         let svc = json!({"spec": {"clusterIP": "10.43.0.1", "ports": [{"name": "https", "port": 443, "protocol": "TCP"}]}});
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.1"}], "ports": [{"name": "https", "port": 6443}]}]});
         proxy.update("default".into(), "kubernetes".into(), Some(svc.clone()), Some(eps));
-        let rules = proxy.rules();
+        let rules = proxy.rules(None);
         assert!(rules.contains("-A LITEK8S-SERVICES -d 10.42.0.1/32 -p tcp -m tcp --dport 443 -j DNAT --to-destination 10.42.0.1:6443\n"), "{rules}");
         assert!(rules.contains("-d 10.43.0.1/32 -p tcp -m tcp --dport 443 -j DNAT --to-destination 10.42.0.1:6443"));
         // Listening on 443 itself: nothing to redirect.
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.1"}], "ports": [{"name": "https", "port": 443}]}]});
         proxy.update("default".into(), "kubernetes".into(), Some(svc.clone()), Some(eps.clone()));
-        assert!(!proxy.rules().contains("-d 10.42.0.1/32"));
+        assert!(!proxy.rules(None).contains("-d 10.42.0.1/32"));
         // Only the API server's Service gets this.
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.9"}], "ports": [{"name": "https", "port": 6443}]}]});
         proxy.update("ns".into(), "kubernetes".into(), Some(svc), Some(eps));
-        assert!(!proxy.rules().contains("-d 10.42.0.9/32"));
+        assert!(!proxy.rules(None).contains("-d 10.42.0.9/32"));
     }
 
     #[test]
@@ -655,7 +707,7 @@ mod tests {
         let svc = json!({"spec": {"clusterIP": "10.43.0.20", "type": "NodePort", "ports": [{"name": "http", "port": 80, "protocol": "TCP", "nodePort": 30080}]}});
         let eps = json!({"subsets": [{"addresses": [{"ip": "192.168.1.2"}, {"ip": "192.168.1.3"}], "ports": [{"name": "http", "port": 8080}]}]});
         proxy.update("ns".into(), "web".into(), Some(svc), Some(eps));
-        let rules = proxy.rules();
+        let rules = proxy.rules(None);
         assert!(rules.contains("-d 10.43.0.20/32 -p tcp -m tcp --dport 80 -m statistic --mode random --probability 0.50000 -j DNAT --to-destination 192.168.1.2:8080"));
         assert!(rules.contains("-j DNAT --to-destination 192.168.1.3:8080\n"));
         assert!(rules.ends_with("COMMIT\n"));
@@ -663,7 +715,34 @@ mod tests {
         assert_eq!(proxy.wanted_ports(true), BTreeMap::from([(30080, PortKind::NodePort)]));
         assert_eq!(proxy.port_target(30080, PortKind::NodePort, [192, 0, 2, 1].into(), None).0.len(), 2);
         proxy.update("ns".into(), "web".into(), None, None);
-        assert!(!proxy.rules().contains("DNAT"));
+        assert!(!proxy.rules(None).contains("DNAT"));
+    }
+
+    #[test]
+    fn local_external_nat_uses_bound_ports_and_ready_local_backends() {
+        let proxy = Proxy::new("local".into(), "192.0.2.10");
+        proxy.recognize_pod_networks(["10.42.0.0/16"]);
+        proxy.replace_peers(["198.18.0.0/24"], []);
+        let svc = json!({"spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "clusterIP": "10.43.0.4", "ports": [
+            {"name": "web", "port": 80, "nodePort": 30080}, {"name": "unbound", "port": 81, "nodePort": 30081}
+        ]}});
+        let endpoints = json!({"subsets": [{"addresses": [
+            {"ip": "10.42.1.8", "nodeName": "local"},
+            {"ip": "10.42.2.8", "nodeName": "remote"}
+        ], "ports": [{"name": "web", "port": 8080}, {"name": "unbound", "port": 8081}]}]});
+        proxy.update("default".into(), "web".into(), Some(svc), Some(endpoints));
+        let bound = BTreeMap::from([(80, PortKind::LoadBalancer), (30080, PortKind::NodePort), (30090, PortKind::HealthCheck)]);
+        let rules = proxy.rules(Some(&bound));
+        assert!(rules.contains("--dst-type LOCAL ! --src-type LOCAL -j LITEK8S-LOCAL-EXTERNAL"));
+        assert!(rules.contains("-A LITEK8S-LOCAL-EXTERNAL -s 10.42.0.0/16 -j RETURN"));
+        assert!(rules.contains("-A LITEK8S-LOCAL-EXTERNAL -s 198.18.0.0/24 -j RETURN"));
+        for port in [80, 30080] {
+            assert!(rules.contains(&format!("-A LITEK8S-LOCAL-EXTERNAL -p tcp -m tcp --dport {port} -j DNAT --to-destination 10.42.1.8:8080")));
+        }
+        for line in rules.lines().filter(|line| line.starts_with("-A LITEK8S-LOCAL-EXTERNAL")) {
+            assert!(!line.contains("10.42.2.8") && !line.contains("--dport 30081") && !line.contains("--dport 30090"));
+        }
+        assert!(!proxy.rules(None).contains(LOCAL_EXTERNAL_CHAIN));
     }
 
     #[test]
@@ -671,14 +750,14 @@ mod tests {
         let proxy = Proxy::default();
         let svc = json!({"spec": {"clusterIP": "10.43.0.11", "ports": [{"port": 5432, "protocol": "TCP"}, {"name": "dns", "port": 53, "protocol": "UDP"}]}});
         proxy.update("ns".into(), "db".into(), Some(svc.clone()), None);
-        let rules = proxy.rules();
+        let rules = proxy.rules(None);
         assert!(rules.contains("*filter\n:LITEK8S-SERVICES - [0:0]\n-A LITEK8S-SERVICES -d 10.43.0.11/32 -p tcp -m tcp --dport 5432 -j REJECT\n"), "{rules}");
         assert!(rules.contains("-A LITEK8S-SERVICES -d 10.43.0.11/32 -p udp -m udp --dport 53 -j REJECT\n"), "{rules}");
         assert!(!rules.contains("DNAT"));
         // Ready: routed, no longer rejected.
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.7"}], "ports": [{"port": 5432}, {"name": "dns", "port": 53, "protocol": "UDP"}]}]});
         proxy.update("ns".into(), "db".into(), Some(svc), Some(eps));
-        let rules = proxy.rules();
+        let rules = proxy.rules(None);
         assert!(rules.contains("--dport 5432 -j DNAT --to-destination 10.42.0.7:5432"), "{rules}");
         assert!(!rules.contains("REJECT"), "{rules}");
         assert!(rules.ends_with("*filter\n:LITEK8S-SERVICES - [0:0]\nCOMMIT\n"), "the filter chain is emptied: {rules}");
@@ -841,7 +920,7 @@ mod tests {
             )), "{rules}");
         }
         assert!(!rules.contains("32001") && !rules.contains("32002"), "{rules}");
-        assert!(!proxy.rules().contains("32000"));
+        assert!(!proxy.rules(None).contains("32000"));
         proxy.replace_peers(["10.42.2.0/24"], [external]);
         let rules = proxy.peer_node_port_rules(cidr, &bound);
         assert!(!rules.contains(&internal.to_string()) && rules.contains(&external.to_string()), "{rules}");
