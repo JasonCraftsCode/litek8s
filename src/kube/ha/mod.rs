@@ -141,10 +141,10 @@ struct BootstrapData {
     peer: Option<PeerBootstrap>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PeerBootstrap {
     id: u64,
-    voters: BTreeMap<u64, String>,
+    voters: BTreeMap<u64, ServerNode>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -250,18 +250,29 @@ pub(crate) async fn fetch_bootstrap(data_dir: &Path, server: &str, token: &str, 
     let token = crate::kube::join::Token::parse(token)?;
     let addr = authority(server);
     let ca = crate::kube::join::fetch_ca(&addr, &token).await.with_context(|| format!("cannot reach {server}"))?;
-    let peers = Peers::with_peer_tls(&ca, &token.secret, peer_tls)?;
+    let mut peers = Peers::with_peer_tls(&ca, &token.secret, peer_tls)?;
+    peers.allow_enrollment_dial();
     let data: BootstrapData = peers
         .call_json(&addr, Method::POST, "/bootstrap", &json!({}), Duration::from_secs(30))
         .await
         .context("the server refused to bootstrap this one (wrong token?)")?;
-    std::fs::create_dir_all(data_dir)?;
+    let key = base64::engine::general_purpose::STANDARD.decode(&data.sa_key)?;
     if peers.uses_mtls() {
+        anyhow::ensure!(token.ca_hash.is_some(), "server enrollment requires a pinned API CA");
+        let signer = crate::kube::sa_token::TokenSigner::from_key(&key)?;
+        let local = peers.peer_tls.as_ref().context("missing peer TLS configuration")?.local_identity();
+        let invite = enrollment::Invitation::verify(&signer, &token.secret, local)
+            .context("the returned service account signer does not match the enrollment invitation")?;
         let peer = data.peer.as_ref().context("the server did not assign a peer identity")?;
-        anyhow::ensure!(!peer.voters.is_empty() && peer.id != 0, "invalid bootstrap membership");
+        anyhow::ensure!(peer.id == invite.id && !peer.voters.is_empty(), "invalid bootstrap membership");
+        crate::kube::tls::ServerTls::validate_bootstrap_identity(data.tls.as_bytes(), &ca)?;
+        let returned = crate::kube::join::Token::parse(&data.token)?;
+        anyhow::ensure!(returned.ca_hash == token.ca_hash, "the returned join token does not pin the API CA");
+    }
+    std::fs::create_dir_all(data_dir)?;
+    if peers.uses_mtls() && let Some(peer) = &data.peer {
         crate::kube::server::write_private(&data_file(data_dir, "peer-bootstrap.json"), &serde_json::to_vec(peer)?)?;
     }
-    let key = base64::engine::general_purpose::STANDARD.decode(&data.sa_key)?;
     crate::kube::server::write_private(&data_file(data_dir, "tls.json"), data.tls.as_bytes())?;
     crate::kube::server::write_private(&data_file(data_dir, "sa.key"), &key)?;
     crate::kube::server::write_private(&data_file(data_dir, "join-token"), data.token.as_bytes())?;
@@ -423,7 +434,7 @@ impl Cluster {
             .await
             .context("raft runtime")?
             .context("failed to start raft")?;
-        peers.set_membership(raft.metrics());
+        peers.set_membership(raft.metrics(), id, peer_bootstrap.clone(), raft_dir.join("joined"));
         // The log store pauses ticks while it saves a vote.
         let _ = raft_slot.set(raft.clone());
         let me = ServerNode { name: opts.name.clone(), addr: opts.advertise.clone(), raft: opts.advertise_raft.clone(), mutation: types::MULTI_MUTATION_GUARD, single_guard_declared: false, enforces_precondition: true };
@@ -537,11 +548,13 @@ impl Cluster {
             enforces_precondition: true,
         };
         let mut delay = Duration::from_secs(1);
+        let mut seeds = self.peer_bootstrap.iter().flat_map(|bootstrap| bootstrap.voters.values().map(|node| node.addr.as_str())).cycle();
         loop {
+            let target = seeds.next().unwrap_or(&seed);
             let addr = if self.peers.uses_mtls() {
-                self.peers.call_json::<ClusterStatus>(&seed, Method::GET, "/servers", &json!({}), Duration::from_secs(5))
+                self.peers.call_json::<ClusterStatus>(target, Method::GET, "/servers", &json!({}), Duration::from_secs(5))
                     .await.ok().and_then(|status| status.servers.into_iter().find(|peer| peer.leader).map(|peer| peer.addr))
-                    .unwrap_or_else(|| seed.clone())
+                    .unwrap_or_else(|| target.to_string())
             } else { seed.clone() };
             match self.peers.call_json::<Value>(&addr, Method::POST, "/members", &req, Duration::from_secs(900)).await {
                 Ok(_) => break,
@@ -552,7 +565,8 @@ impl Cluster {
                 }
             }
         }
-        std::fs::write(&marker, b"")?;
+        crate::kube::server::write_private(&marker, b"")?;
+        std::fs::File::open(&self.raft_dir)?.sync_all()?;
         eprintln!("apiserver: joined the cluster as a voter (id {:x})", self.id);
         Ok(())
     }
@@ -652,16 +666,16 @@ impl Cluster {
             return Some(id);
         }
         if membership.get_node(&self.id).is_none() && !self.raft_dir.join("joined").exists() {
-            return self.peer_bootstrap.as_ref()?.voters.iter().find(|(_, voter)| voter.as_str() == name).map(|(id, _)| *id);
+            return self.peer_bootstrap.as_ref()?.voters.iter().find(|(_, voter)| voter.name == name).map(|(id, _)| *id);
         }
         None
     }
 
-    fn peer_voters(&self) -> BTreeMap<u64, String> {
+    fn peer_voters(&self) -> BTreeMap<u64, ServerNode> {
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow();
         let membership = metrics.membership_config.membership();
-        membership.voter_ids().filter_map(|id| Some((id, membership.get_node(&id)?.name.clone()))).collect()
+        membership.voter_ids().filter_map(|id| Some((id, membership.get_node(&id)?.clone()))).collect()
     }
 
     fn raft_addr_of(&self, id: u64) -> Option<String> {
@@ -1585,32 +1599,52 @@ pub(crate) async fn serve_peer(
     let sender = if raft_rpc { peer.and_then(|peer| cluster.raft_sender(&peer.name)) } else { None };
     let auth = parts.headers.get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let bearer = auth.strip_prefix("Bearer ").unwrap_or_default().trim();
-    if !public {
-        let presented = bearer;
-        let presented = crate::kube::join::Token::parse(presented).map(|t| t.secret).unwrap_or_default();
-        let legacy = conn.encrypted && constant_time_eq(presented.as_bytes(), cluster.peers.secret().as_bytes());
-        let mut authorized = match (peer, path.as_str()) {
+    let removal = method == Method::DELETE && path.starts_with("/servers/");
+    let legacy = || {
+        conn.encrypted && cluster.accepts_legacy_peer()
+            && crate::kube::join::Token::parse(bearer).is_ok_and(|token| {
+                constant_time_eq(token.secret.as_bytes(), cluster.peers.secret().as_bytes())
+            })
+    };
+    if removal {
+        // Authenticate cluster administrators at the leader using the original
+        // API credential. A peer certificate only authenticates replication.
+        if !conn.encrypted || raft_listener || peer.is_some() {
+            return error(StatusCode::UNAUTHORIZED, "server removal requires an administrative API credential over TLS");
+        }
+        if !cluster.is_leader() {
+            if legacy() && !cluster.peers.uses_mtls() && let Some(addr) = cluster.leader_addr() {
+                return relay(&cluster, &addr, Method::DELETE, &path, Default::default(), Duration::from_secs(60)).await;
+            }
+            return not_leader(&cluster);
+        }
+        if cluster.read_barrier().await.is_err() {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "cannot confirm server administration privileges");
+        }
+        if !legacy() {
+            let attrs = crate::kube::rbac::Attributes::non_resource("delete", parts.uri.path());
+            let user = crate::kube::authn::authenticate(state, &parts.headers, conn).await.ok().flatten();
+            let Some(user) = user else {
+                return error(StatusCode::UNAUTHORIZED, "invalid administrative API credential");
+            };
+            if !state.rbac.policy(state).authorize(&user, &attrs).allowed {
+                return error(StatusCode::FORBIDDEN, "server removal requires administrative authorization");
+            }
+        }
+    } else if !public {
+        let authorized = match (peer, path.as_str()) {
             (Some(_), "/bootstrap") => true, // the scoped invitation is required below
             (Some(_), "/members") => true, // request body and certificate are checked together below
             (Some(_), _) if raft_rpc => sender.is_some(),
             (Some(peer), _) => cluster.peer_member(&peer.name).is_some(),
-            (None, _) => legacy && cluster.accepts_legacy_peer(),
+            (None, _) => legacy(),
         };
-        if !authorized && peer.is_none() && conn.encrypted && !raft_listener
-            && method == Method::DELETE && path.starts_with("/servers/")
-        {
-            if cluster.read_barrier().await.is_err() {
-                return error(StatusCode::SERVICE_UNAVAILABLE, "cannot confirm server administration privileges");
-            }
-            let attrs = crate::kube::rbac::Attributes::non_resource("delete", parts.uri.path());
-            authorized = crate::kube::authn::authenticate(state, &parts.headers, conn).await.ok().flatten()
-                .is_some_and(|user| state.rbac.policy(state).authorize(&user, &attrs).allowed);
-        }
         if !authorized {
             return error(StatusCode::UNAUTHORIZED, "invalid control-plane credential");
         }
     }
-    if let Some(peer) = peer && matches!(path.as_str(), "/security" | "/tunnel") {
+    let current_membership_required = matches!(path.as_str(), "/security" | "/tunnel" | "/status" | "/podcidr" | "/members/capability");
+    if let Some(peer) = peer && current_membership_required {
         if cluster.read_barrier().await.is_err() {
             return error(StatusCode::SERVICE_UNAVAILABLE, "cannot confirm peer membership");
         }
@@ -1749,6 +1783,14 @@ pub(crate) async fn serve_peer(
                 Ok(r) => r,
                 Err(r) => return r,
             };
+            if let Some(peer) = peer {
+                if cluster.peer_member(&peer.name) != Some(req.id) {
+                    return error(StatusCode::FORBIDDEN, "capability request does not belong to its peer certificate");
+                }
+                if !cluster.is_leader() {
+                    return not_leader(&cluster);
+                }
+            }
             if let Some(addr) = cluster.leader_addr() {
                 return relay(
                     &cluster,
@@ -1793,9 +1835,6 @@ pub(crate) async fn serve_peer(
         }
         (Method::DELETE, p) if p.starts_with("/servers/") => {
             let name = p.trim_start_matches("/servers/").to_string();
-            if let Some(addr) = cluster.leader_addr() {
-                return relay(&cluster, &addr, Method::DELETE, p, Default::default(), Duration::from_secs(60)).await;
-            }
             match cluster.remove_member(&name).await {
                 Ok(()) => json_reply(StatusCode::OK, &cluster.status()),
                 Err(e) => error(StatusCode::BAD_REQUEST, format!("{e:#}")),
@@ -1838,14 +1877,21 @@ pub(crate) async fn serve_peer(
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            if let Some(addr) = cluster.leader_addr() {
-                return relay(&cluster, &addr, Method::POST, "/podcidr", bytes, Duration::from_secs(30)).await;
-            }
             let req: Value = match parse(&bytes) {
                 Ok(r) => r,
                 Err(r) => return r,
             };
             let node = req["node"].as_str().unwrap_or_default();
+            if let Some(peer) = peer {
+                if peer.name != node {
+                    return error(StatusCode::FORBIDDEN, "Pod CIDR requests are restricted to the authenticated server's own node");
+                }
+                if !cluster.is_leader() {
+                    return not_leader(&cluster);
+                }
+            } else if let Some(addr) = cluster.leader_addr() {
+                return relay(&cluster, &addr, Method::POST, "/podcidr", bytes, Duration::from_secs(30)).await;
+            }
             let provided_node_ip = req["providedNodeIP"].as_str().and_then(|ip| ip.parse().ok());
             match crate::kube::join::allocate_pod_cidr(state, node, req["requested"].as_str(), provided_node_ip) {
                 Ok(cidr) => json_reply(StatusCode::OK, &json!({"cidr": cidr})),

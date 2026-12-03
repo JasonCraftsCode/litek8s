@@ -23,7 +23,7 @@ use openraft::{Snapshot, Vote};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::types::{ServerNode, TypeConfig};
+use super::{PeerBootstrap, types::{ServerNode, TypeConfig}};
 use super::peer_tls::{self, Mode, PeerTls};
 
 pub type ClientBody = BoxBody<Bytes, std::io::Error>;
@@ -71,7 +71,14 @@ pub enum Lane {
     Raft,
 }
 
-type PoolKey = (String, Lane, Option<String>);
+type PoolKey = (String, Lane, Option<(u64, String)>);
+
+struct Membership {
+    metrics: tokio::sync::watch::Receiver<openraft::RaftMetrics<u64, ServerNode>>,
+    local: u64,
+    enrollment: Option<PeerBootstrap>,
+    joined_marker: std::path::PathBuf,
+}
 
 struct Connection {
     sender: SendRequest<ClientBody>,
@@ -84,7 +91,8 @@ pub struct Peers {
     raft_tls: Arc<rustls::ClientConfig>,
     secret: String,
     pub(crate) peer_tls: Option<Arc<PeerTls>>,
-    membership: std::sync::OnceLock<tokio::sync::watch::Receiver<openraft::RaftMetrics<u64, ServerNode>>>,
+    membership: std::sync::OnceLock<Membership>,
+    enrollment_dial: bool,
     pool: Mutex<HashMap<PoolKey, Vec<Connection>>>,
     /// Peers this server cannot reach: a network partition, for tests.
     blocked: RwLock<HashSet<String>>,
@@ -113,6 +121,7 @@ impl Peers {
             secret: secret.to_string(),
             peer_tls,
             membership: std::sync::OnceLock::new(),
+            enrollment_dial: false,
             pool: Mutex::default(),
             blocked: RwLock::default(),
             raft_runtime: std::sync::OnceLock::new(),
@@ -124,8 +133,15 @@ impl Peers {
         self.peer_tls.as_ref().is_some_and(|tls| tls.mode != Mode::Prepare)
     }
 
-    pub(crate) fn set_membership(&self, metrics: tokio::sync::watch::Receiver<openraft::RaftMetrics<u64, ServerNode>>) {
-        let _ = self.membership.set(metrics);
+    pub(super) fn allow_enrollment_dial(&mut self) {
+        self.enrollment_dial = true;
+    }
+
+    pub(super) fn set_membership(
+        &self, metrics: tokio::sync::watch::Receiver<openraft::RaftMetrics<u64, ServerNode>>,
+        local: u64, enrollment: Option<PeerBootstrap>, joined_marker: std::path::PathBuf,
+    ) {
+        let _ = self.membership.set(Membership { metrics, local, enrollment, joined_marker });
     }
 
     pub fn set_raft_runtime(&self, handle: tokio::runtime::Handle) {
@@ -153,18 +169,30 @@ impl Peers {
 
     /// `addr` is the address to dial: a server's API address (Api lane) or
     /// its Raft address (Raft lane).
-    fn key(&self, addr: &str, lane: Lane) -> PoolKey {
-        let expected = self.membership.get().filter(|_| self.uses_mtls()).and_then(|metrics| {
-            let metrics = metrics.borrow();
-            metrics.membership_config.membership().nodes().find(|(_, node)| {
-                if lane == Lane::Raft { node.raft_addr() == addr } else { node.addr == addr }
-            }).map(|(_, node)| node.name.clone())
-        });
-        (addr.to_owned(), lane, expected)
+    fn key(&self, addr: &str, lane: Lane, target: Option<u64>) -> Result<PoolKey> {
+        if !self.uses_mtls() || self.enrollment_dial && lane == Lane::Api {
+            return Ok((addr.to_owned(), lane, None));
+        }
+        let missing = || NotSent(format!("{addr} has no matching peer in current membership"));
+        let membership = self.membership.get().ok_or_else(missing)?;
+        let metrics = membership.metrics.borrow();
+        let nodes = metrics.membership_config.membership();
+        let matches = |id: u64, node: &ServerNode| {
+            target.is_none_or(|target| id == target)
+                && if lane == Lane::Raft { node.raft_addr() == addr } else { node.addr == addr }
+        };
+        let mut peer = nodes.nodes().find(|(id, node)| matches(**id, node));
+        if peer.is_none() && nodes.get_node(&membership.local).is_none() && !membership.joined_marker.exists()
+            && let Some(enrollment) = &membership.enrollment
+        {
+            peer = enrollment.voters.iter().find(|(id, node)| matches(**id, node));
+        }
+        let (id, node) = peer.ok_or_else(missing)?;
+        Ok((addr.to_owned(), lane, Some((*id, node.name.clone()))))
     }
 
     async fn connect(&self, key: &PoolKey) -> Result<Connection> {
-        let (addr, lane, expected) = (&key.0, key.1, &key.2);
+        let (addr, lane, expected) = (&key.0, key.1, key.2.as_ref().map(|(_, name)| name));
         let use_mtls = self.uses_mtls();
         let tls = if let Some(peer) = self.peer_tls.as_ref().filter(|_| use_mtls) {
             peer.client.clone()
@@ -173,11 +201,11 @@ impl Peers {
         let dialed = match (lane, self.raft_runtime.get()) {
             (Lane::Raft, Some(rt)) => {
                 let addr = addr.to_string();
-                let expected = expected.clone();
+                let expected = expected.cloned();
                 rt.spawn(async move { dial(&addr, tls, blocked, use_mtls, expected.as_deref()).await })
                     .await.map_err(|e| anyhow::anyhow!("{e}")).and_then(|r| r)
             }
-            _ => dial(addr, tls, blocked, use_mtls, expected.as_deref()).await,
+            _ => dial(addr, tls, blocked, use_mtls, expected.map(String::as_str)).await,
         };
         dialed.map_err(|e| anyhow::Error::new(NotSent(format!("{e:#}"))))
     }
@@ -238,13 +266,13 @@ impl Peers {
     /// one heartbeat): the connection then finishes the exchange and goes
     /// back to the pool instead of being torn down and dialed again.
     pub async fn call_on(self: &Arc<Self>, lane: Lane, addr: &str, method: Method, path: &str, payload: Bytes, timeout: Duration) -> Result<(StatusCode, Bytes)> {
-        self.call_raft(lane, addr, "", method, path, payload, timeout).await
+        self.call_raft(lane, addr, None, "", method, path, payload, timeout).await
     }
 
     /// [`call_on`](Self::call_on) counting against the in-flight slots of
     /// `class` (heartbeats get their own: requests stuck on a slow peer
     /// must not keep the heartbeats that stop its elections from going out).
-    pub async fn call_raft(self: &Arc<Self>, lane: Lane, addr: &str, class: &str, method: Method, path: &str, payload: Bytes, timeout: Duration) -> Result<(StatusCode, Bytes)> {
+    async fn call_raft(self: &Arc<Self>, lane: Lane, addr: &str, target: Option<u64>, class: &str, method: Method, path: &str, payload: Bytes, timeout: Duration) -> Result<(StatusCode, Bytes)> {
         if lane == Lane::Api {
             return self.call_api(addr, method, path, payload, timeout).await;
         }
@@ -257,7 +285,7 @@ impl Peers {
         let task = async move {
             let _permit = permit;
             let (parts, bytes) = me
-                .send_on(Lane::Raft, &addr_owned, Duration::from_secs(30), || me.build(&addr_owned, method.clone(), &path, &[], body(payload.clone())))
+                .send_to(Lane::Raft, &addr_owned, target, Duration::from_secs(30), || me.build(&addr_owned, method.clone(), &path, &[], body(payload.clone())))
                 .await?;
             Ok::<_, anyhow::Error>((parts.status, bytes))
         };
@@ -279,17 +307,27 @@ impl Peers {
     }
 
     pub async fn send_on(&self, lane: Lane, addr: &str, timeout: Duration, make: impl Fn() -> Result<Request<ClientBody>>) -> Result<(hyper::http::response::Parts, Bytes)> {
+        self.send_to(lane, addr, None, timeout, make).await
+    }
+
+    async fn send_to(
+        &self, lane: Lane, addr: &str, target: Option<u64>, timeout: Duration,
+        make: impl Fn() -> Result<Request<ClientBody>>,
+    ) -> Result<(hyper::http::response::Parts, Bytes)> {
         let attempt = async {
             if self.is_blocked(addr) {
                 return Err(anyhow::Error::new(NotSent(format!("{addr} is unreachable (partitioned)"))));
             }
-            let key = self.key(addr, lane);
+            let key = self.key(addr, lane, target)?;
             for fresh in [false, true] {
                 let pooled = if fresh { None } else { self.take_pooled(&key) };
                 let mut conn = match pooled {
                     Some(c) => c,
                     None => self.connect(&key).await?,
                 };
+                if self.uses_mtls() && self.key(addr, lane, target)? != key {
+                    return Err(NotSent(format!("{addr} changed peer identity before the request")).into());
+                }
                 let resp = match conn.sender.send_request(make()?).await {
                     Ok(r) => r,
                     // The connection closed before the request went out.
@@ -325,7 +363,15 @@ impl Peers {
     }
 
     pub async fn open_on(&self, lane: Lane, addr: &str, req: Request<ClientBody>) -> Result<Response<Incoming>> {
-        let mut conn = self.connect(&self.key(addr, lane)).await?;
+        self.open_to(lane, addr, None, req).await
+    }
+
+    async fn open_to(&self, lane: Lane, addr: &str, target: Option<u64>, req: Request<ClientBody>) -> Result<Response<Incoming>> {
+        let key = self.key(addr, lane, target)?;
+        let mut conn = self.connect(&key).await?;
+        if self.uses_mtls() && self.key(addr, lane, target)? != key {
+            return Err(NotSent(format!("{addr} changed peer identity before the request")).into());
+        }
         Ok(conn.sender.send_request(req).await?)
     }
 
@@ -416,7 +462,7 @@ impl Conn {
     async fn send_rpc_as<Resp: DeserializeOwned, E: std::error::Error + DeserializeOwned>(&self, path: &str, class: &str, bytes: Vec<u8>, option: &RPCOption) -> Result<Resp, RpcErr<E>> {
         let (status, body) = self
             .peers
-            .call_raft(Lane::Raft, &self.addr, class, Method::POST, &format!("{PREFIX}/raft/{path}"), bytes.into(), option.hard_ttl())
+            .call_raft(Lane::Raft, &self.addr, Some(self.target), class, Method::POST, &format!("{PREFIX}/raft/{path}"), bytes.into(), option.hard_ttl())
             .await
             .map_err(|e| {
                 let io = std::io::Error::other(format!("{e:#}"));
@@ -476,7 +522,7 @@ impl RaftNetwork<TypeConfig> for Conn {
             .request(&self.addr, Method::POST, &format!("{PREFIX}/raft/snapshot"), &[(SNAPSHOT_HEADER, header)], BodyExt::boxed(StreamBody::new(stream)))
             .map_err(unreachable)?;
         let send = async {
-            let resp = self.peers.open_on(Lane::Raft, &self.addr, req).await?;
+            let resp = self.peers.open_to(Lane::Raft, &self.addr, Some(self.target), req).await?;
             let status = resp.status();
             let bytes = resp.into_body().collect().await?.to_bytes();
             if !status.is_success() {

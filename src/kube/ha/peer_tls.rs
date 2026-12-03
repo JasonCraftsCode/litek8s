@@ -98,6 +98,10 @@ impl PeerTls {
         Ok(Self { mode: config.mode, client: Arc::new(client), server: Arc::new(server), verifier, local })
     }
 
+    pub(super) fn local_identity(&self) -> &Identity {
+        &self.local
+    }
+
     /// Peer enrollment cannot advertise an address outside the verified certificate.
     pub(crate) fn verify_address(&self, identity: &Identity, authority: &str) -> Result<()> {
         self.verifier.verify_server_cert(&identity.chain[0], &identity.chain[1..],

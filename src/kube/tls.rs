@@ -136,6 +136,27 @@ impl ServerTls {
         Self::from_stored(stored, None, signer)
     }
 
+    pub(super) fn validate_bootstrap_identity(identity: &[u8], pinned_ca: &str) -> Result<()> {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::{ServerName, UnixTime};
+
+        let stored: Stored = serde_json::from_slice(identity)?;
+        anyhow::ensure!(stored.ca_pem == pinned_ca, "the returned serving identity uses a different API CA");
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let ca = CertificateDer::from(b64.decode(&stored.ca_der)?);
+        anyhow::ensure!(ca == CertificateDer::from_pem_slice(pinned_ca.as_bytes())?, "the returned API CA encodings disagree");
+        let cert = CertificateDer::from(b64.decode(&stored.cert_der)?);
+        let key = PrivatePkcs8KeyDer::from(b64.decode(&stored.key_der)?);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.clone())?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build()?;
+        verifier.verify_server_cert(&cert, &[], &ServerName::try_from(super::join::SERVER_NAME)?, &[], UnixTime::now())?;
+        rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?
+            .with_no_client_auth().with_single_cert(vec![cert, ca], key.into())?;
+        Ok(())
+    }
+
     fn from_stored(stored: Stored, data_dir: Option<&Path>, signer: &super::sa_token::TokenSigner) -> Result<Self> {
         let b64 = base64::engine::general_purpose::STANDARD;
         let cert = CertificateDer::from(b64.decode(&stored.cert_der)?);

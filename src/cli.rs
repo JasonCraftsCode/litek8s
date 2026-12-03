@@ -901,8 +901,8 @@ enum ServerCommand {
     Remove {
         #[arg(help = "Its name, as `litek8s server list` shows it")]
         name: String,
-        #[arg(long, default_value = "https://127.0.0.1:6443", value_name = "URL", help = "Any API server of the cluster")]
-        server: String,
+        #[arg(long, requires = "token", conflicts_with = "context", value_name = "URL", help = "API server for legacy token authentication (defaults to https://127.0.0.1:6443)")]
+        server: Option<String>,
         #[arg(long, env = "LITEK8S_TOKEN", hide_env_values = true, help = "The cluster's join token")]
         token: Option<String>,
         #[arg(long, help = "Use this kubeconfig context for verified server administration")]
@@ -1129,7 +1129,7 @@ pub async fn run() -> Result<()> {
             }
             ServerCommand::Remove { name, server, token, context } => {
                 if let Some(token) = token.filter(|_| context.is_none()) {
-                    crate::kube::ha::lb::remove(&server, &token, &name).await
+                    crate::kube::ha::lb::remove(server.as_deref().unwrap_or("https://127.0.0.1:6443"), &token, &name).await
                 } else {
                     let endpoint = crate::ui::resolve_verified_kube(context.as_deref())?;
                     crate::kube::ha::lb::remove_authenticated(&endpoint, &name).await

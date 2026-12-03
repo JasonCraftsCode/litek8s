@@ -141,7 +141,8 @@ admitted, restart it with the same data directory and current peer
 certificate.
 
 Use `litek8s server remove NAME --context CONTEXT` with an administrator
-kubeconfig over verified HTTPS. Removal retires the old peer name.
+kubeconfig that addresses the current leader over verified HTTPS. Removal
+retires the old peer name.
 Provision a replacement under a fresh name and certificate. Membership and
 certificate expiry are checked on requests over existing connections.
 Already accepted watches and upgraded streams continue until they close.
