@@ -13,13 +13,14 @@ use futures_util::stream::{self, BoxStream, StreamExt};
 use hyper::body::Bytes;
 use prost::Message;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::crun::{image, net::Subnet, sys};
 use super::runtime::{
     self, ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_ATTEMPT, LABEL_CONTAINER,
     LABEL_HASH, LABEL_NODE, LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LABEL_ROLE,
-    LABEL_TMPFS, LogOptions, MachineInfo, MountSource, MountSpec, PodRuntime, Propagation,
+    LABEL_SERVICE_ENV_HASH, LABEL_TMPFS, LogOptions, MachineInfo, MountSource, MountSpec, PodRuntime, Propagation,
     RuntimeContainer, RuntimeContainerState, SandboxInfo, SandboxSpec,
 };
 use crate::kube::grpc::{GrpcClient, GrpcStatus};
@@ -320,6 +321,50 @@ impl CriPods {
 
     fn sandbox_dir(&self, uid: &str) -> Result<PathBuf> {
         Ok(self.inner.root.join("sandboxes").join(component(uid)?))
+    }
+
+    async fn remove_workload(&self, id: &str, status: Option<api::ContainerStatus>) -> Result<()> {
+        let _: api::RemoveContainerResponse = self
+            .runtime(
+                "RemoveContainer",
+                api::RemoveContainerRequest {
+                    container_id: id.into(),
+                },
+                START_TIMEOUT,
+            )
+            .await?;
+        if let Some(status) = status
+            && let Some(log) = status.labels.get(LOG_PATH)
+            && Path::new(log).starts_with(self.inner.root.join("logs"))
+            && Path::new(log).is_file()
+            && self.last_log_owner(id, log).await
+        {
+            let path = PathBuf::from(log);
+            if let Err(error) = crate::obs::logs::archive(
+                &self.inner.log_archive,
+                &status.labels,
+                std::slice::from_ref(&path),
+            ) {
+                eprintln!("node-agent: archiving CRI log for {id}: {error:#}");
+            }
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(())
+    }
+
+    fn start_marker(&self, uid: &str, id: &str) -> Result<PathBuf> {
+        let key = hex::encode(Sha256::digest(id.as_bytes()));
+        Ok(self.sandbox_dir(uid)?.join(format!("start-{key}")))
+    }
+
+    fn unstarted_service_env_hash<'a>(&self, id: &str, status: &'a api::ContainerStatus) -> Option<&'a str> {
+        if container_state(status.state) != RuntimeContainerState::Created || status.started_at != 0 {
+            return None;
+        }
+        let hash = status.labels.get(LABEL_SERVICE_ENV_HASH)?;
+        let path = self.start_marker(&status.labels[LABEL_POD_UID], id).ok()?;
+        let missing = matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+        (missing && path.parent().is_some_and(Path::is_dir)).then_some(hash.as_str())
     }
 
     fn sandbox_ip_status(&self, status: &api::PodSandboxStatus) -> Result<Option<String>> {
@@ -1049,7 +1094,7 @@ impl PodRuntime for CriPods {
         if let Some(container) = matching {
             self.remember(RuntimeContainer {
                 id: container.id.clone(),
-                labels,
+                labels: container.labels,
                 state: container_state(container.state),
             });
             return Ok(container.id);
@@ -1129,10 +1174,28 @@ impl PodRuntime for CriPods {
                 ..Default::default()
             }));
         }
-        Ok(self.container_status(id).await?.map(container_info))
+        let Some(status) = self.container_status(id).await? else { return Ok(None) };
+        let state = container_state(status.state);
+        let unstarted_service_env_hash = self.unstarted_service_env_hash(id, &status).map(str::to_owned);
+        if state == RuntimeContainerState::Created {
+            self.remember(RuntimeContainer { id: id.into(), state, labels: status.labels.clone() });
+        }
+        Ok(Some(ContainerInfo { unstarted_service_env_hash, ..container_info(status) }))
     }
 
     async fn start_created(&self, id: &str) -> Result<()> {
+        let uid = {
+            let known = self.inner.known.lock().unwrap();
+            let item = known.get(id).context("CRI container is no longer tracked")?;
+            item.labels.contains_key(LABEL_SERVICE_ENV_HASH).then(|| item.labels[LABEL_POD_UID].clone())
+        };
+        if let Some(uid) = uid {
+            // Once a start can reach the runtime, a delayed reply or a stale
+            // Created observation must not make the attempt replaceable.
+            let path = self.start_marker(&uid, id)?;
+            write_atomic(&path, b"").context("record CRI start attempt")?;
+            std::fs::File::open(self.sandbox_dir(&uid)?)?.sync_all()?;
+        }
         let _: api::StartContainerResponse = self
             .runtime(
                 "StartContainer",
@@ -1169,34 +1232,21 @@ impl PodRuntime for CriPods {
             Some(true) => self.remove_sandbox(id).await?,
             Some(false) => {
                 let status = self.container_status(id).await?;
-                let _: api::RemoveContainerResponse = self
-                    .runtime(
-                        "RemoveContainer",
-                        api::RemoveContainerRequest {
-                            container_id: id.into(),
-                        },
-                        START_TIMEOUT,
-                    )
-                    .await?;
-                if let Some(status) = status
-                    && let Some(log) = status.labels.get(LOG_PATH)
-                    && Path::new(log).starts_with(self.inner.root.join("logs"))
-                    && Path::new(log).is_file()
-                    && self.last_log_owner(id, log).await
-                {
-                    let path = PathBuf::from(log);
-                    if let Err(error) = crate::obs::logs::archive(
-                        &self.inner.log_archive,
-                        &status.labels,
-                        std::slice::from_ref(&path),
-                    ) {
-                        eprintln!("node-agent: archiving CRI log for {id}: {error:#}");
-                    }
-                    let _ = std::fs::remove_file(path);
-                }
+                self.remove_workload(id, status).await?;
             }
             None => {}
         }
+        self.inner.known.lock().unwrap().remove(id);
+        Ok(())
+    }
+
+    async fn remove_unstarted(&self, id: &str) -> Result<()> {
+        let Some(status) = self.container_status(id).await? else { return Ok(()) };
+        ensure!(
+            self.unstarted_service_env_hash(id, &status).is_some(),
+            "CRI container is no longer confirmed unstarted"
+        );
+        self.remove_workload(id, Some(status)).await?;
         self.inner.known.lock().unwrap().remove(id);
         Ok(())
     }
@@ -1676,6 +1726,7 @@ fn container_info(status: api::ContainerStatus) -> ContainerInfo {
             status.image_ref
         },
         error: (!status.message.is_empty()).then_some(status.message),
+        unstarted_service_env_hash: None,
     }
 }
 
@@ -2060,6 +2111,7 @@ mod observed_state_tests {
                 (LABEL_CONTAINER.into(), "app".into()),
                 (LABEL_ATTEMPT.into(), "0".into()),
                 (LABEL_HASH.into(), "test-spec".into()),
+                (LABEL_SERVICE_ENV_HASH.into(), "old-service-environment".into()),
             ]),
             ..Default::default()
         };
@@ -2122,10 +2174,24 @@ mod observed_state_tests {
         assert_eq!(created.state, RuntimeContainerState::Created);
         assert_eq!(created.exit_code, None);
         assert_eq!(created.started_at, None);
+        assert_eq!(created.unstarted_service_env_hash.as_deref(), Some("old-service-environment"));
 
         let error = pods.start_created("attempt").await.unwrap_err();
         assert_eq!(error.downcast_ref::<GrpcStatus>().unwrap().code, 4);
-        assert_eq!(pods.inspect("attempt").await?.unwrap().state, RuntimeContainerState::Created);
+        // Rebuilding the runtime's in-memory cache must not clear the
+        // uncertainty left by the timed-out StartContainer.
+        pods.inner.known.lock().unwrap().clear();
+        let created = pods.inspect("attempt").await?.unwrap();
+        assert_eq!(created.state, RuntimeContainerState::Created);
+        assert_eq!(created.unstarted_service_env_hash, None);
+        for state in [
+            api::ContainerState::ContainerCreated,
+            api::ContainerState::ContainerUnknown,
+            api::ContainerState::ContainerRunning,
+        ] {
+            observed.lock().unwrap().0 = state;
+            assert!(pods.remove_unstarted("attempt").await.is_err());
+        }
         observed.lock().unwrap().0 = api::ContainerState::ContainerExited;
         let exited = pods.inspect("attempt").await?.unwrap();
         assert_eq!(exited.state, RuntimeContainerState::Exited);

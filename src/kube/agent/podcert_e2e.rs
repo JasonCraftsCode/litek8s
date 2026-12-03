@@ -42,6 +42,8 @@ pub(super) struct FakeRuntime {
     /// Test hook for the runtime exit stream. Filled when `exits` is taken.
     pub(super) exit_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
     pub(super) create_calls: Mutex<Vec<String>>,
+    pub(super) create_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    pub(super) split_start: std::sync::atomic::AtomicBool,
     pub(super) start_calls: Mutex<Vec<String>>,
     pub(super) start_results: Mutex<VecDeque<Result<()>>>,
     pub(super) exec_calls: Mutex<Vec<(String, Vec<String>)>>,
@@ -109,15 +111,37 @@ impl PodRuntime for FakeRuntime {
         Ok(())
     }
     async fn run_container(&self, _: &str, spec: &ContainerSpec) -> Result<String> {
-        let id = format!("c-{}", spec.name);
+        let split = self.split_start.load(std::sync::atomic::Ordering::Relaxed);
+        let id = {
+            let mut calls = self.create_calls.lock().unwrap();
+            let id = if split { format!("c-{}-{}", spec.name, calls.len()) } else { format!("c-{}", spec.name) };
+            calls.push(id.clone());
+            id
+        };
         self.started.lock().unwrap().push((id.clone(), spec.env.clone()));
-        self.create_calls.lock().unwrap().push(id.clone());
         self.containers.lock().unwrap().insert(id.clone(), spec.clone());
+        if split {
+            self.listed.lock().unwrap().push(RuntimeContainer {
+                id: id.clone(),
+                labels: spec.labels.clone(),
+                state: RuntimeContainerState::Created,
+            });
+        }
+        let gate = self.create_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
         Ok(id)
     }
     async fn start_created(&self, id: &str) -> Result<()> {
         self.start_calls.lock().unwrap().push(id.to_string());
-        self.start_results.lock().unwrap().pop_front().unwrap_or(Ok(()))
+        self.start_results.lock().unwrap().pop_front().unwrap_or(Ok(()))?;
+        if self.split_start.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(container) = self.listed.lock().unwrap().iter_mut().find(|container| container.id == id)
+        {
+            container.state = RuntimeContainerState::Running;
+        }
+        Ok(())
     }
     async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
         if let Some(result) = self.inspect_results.lock().unwrap().get_mut(id).and_then(VecDeque::pop_front) {
@@ -126,9 +150,9 @@ impl PodRuntime for FakeRuntime {
         if self.inspect_fails.load(std::sync::atomic::Ordering::Relaxed) {
             bail!("container status unavailable");
         }
-        let listed = self.listed.lock().unwrap().iter().find(|c| c.id == id).map(|c| c.state);
-        let mut state = match listed {
-            Some(state) => state,
+        let listed = self.listed.lock().unwrap().iter().find(|c| c.id == id).cloned();
+        let mut state = match &listed {
+            Some(container) => container.state,
             None if self.containers.lock().unwrap().contains_key(id) => RuntimeContainerState::Running,
             None => return Ok(None),
         };
@@ -143,8 +167,14 @@ impl PodRuntime for FakeRuntime {
         if self.state_unknown.load(std::sync::atomic::Ordering::Relaxed) {
             state = RuntimeContainerState::Unknown;
         }
+        let unstarted_service_env_hash = listed.filter(|_| {
+            self.split_start.load(std::sync::atomic::Ordering::Relaxed)
+                && state == RuntimeContainerState::Created
+                && !self.start_calls.lock().unwrap().iter().any(|started| started == id)
+        }).and_then(|mut container| container.labels.remove(LABEL_SERVICE_ENV_HASH));
         Ok(Some(ContainerInfo {
             state,
+            unstarted_service_env_hash,
             started_at: (state == RuntimeContainerState::Running).then(|| "2026-01-01T00:00:00Z".into()),
             ..Default::default()
         }))
@@ -233,6 +263,11 @@ impl PodRuntime for FakeRuntime {
             .unwrap()
             .retain(|container| !gone.iter().any(|id| id == &container.id));
         Ok(())
+    }
+    async fn remove_unstarted(&self, id: &str) -> Result<()> {
+        let Some(info) = self.inspect(id).await? else { return Ok(()) };
+        anyhow::ensure!(info.unstarted_service_env_hash.is_some(), "container is no longer confirmed unstarted");
+        self.remove(id).await
     }
     async fn list(&self) -> Result<Vec<RuntimeContainer>> {
         let call = {

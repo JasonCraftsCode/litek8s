@@ -40,6 +40,7 @@ pub const LABEL_CONTAINER: &str = "litek8s.container.name";
 pub const LABEL_ROLE: &str = "litek8s.role";
 pub const LABEL_ATTEMPT: &str = "litek8s.container.attempt";
 pub const LABEL_HASH: &str = "litek8s.container.hash";
+pub(super) const LABEL_SERVICE_ENV_HASH: &str = "litek8s.container.service-env-hash";
 /// The node whose agent made a container or volume (several agents may
 /// share one runtime).
 pub const LABEL_NODE: &str = "litek8s.node";
@@ -321,6 +322,8 @@ pub struct ContainerInfo {
     pub finished_at: Option<String>,
     pub image_id: String,
     pub error: Option<String>,
+    /// Service environment captured at creation, if Start has never been issued.
+    pub unstarted_service_env_hash: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +396,10 @@ pub trait PodRuntime: Send + Sync + 'static {
         self.stop(id, Duration::from_secs(1))
     }
     fn remove(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Remove an attempt only if it is still Created and no Start was issued.
+    fn remove_unstarted(&self, _id: &str) -> impl Future<Output = Result<()>> + Send {
+        async { bail!("runtime cannot remove an unstarted container") }
+    }
     /// Containers carrying the pod label (sandboxes and pod containers).
     fn list(&self) -> impl Future<Output = Result<Vec<RuntimeContainer>>> + Send;
     fn exec(&self, id: &str, command: Vec<String>, tty: bool, stdin: bool) -> impl Future<Output = Result<ExecSession>> + Send;
@@ -1095,6 +1102,7 @@ impl PodRuntime for DockerPods {
             finished_at: clean(state.finished_at),
             image_id: details.image.unwrap_or_default(),
             error: state.error.filter(|e| !e.is_empty()),
+            unstarted_service_env_hash: None,
         }))
     }
 
@@ -1464,6 +1472,9 @@ impl PodRuntime for NodeRuntime {
     }
     async fn remove(&self, id: &str) -> Result<()> {
         each!(self, rt => rt.remove(id).await)
+    }
+    async fn remove_unstarted(&self, id: &str) -> Result<()> {
+        each!(self, rt => rt.remove_unstarted(id).await)
     }
     async fn list(&self) -> Result<Vec<RuntimeContainer>> {
         each!(self, rt => rt.list().await)
