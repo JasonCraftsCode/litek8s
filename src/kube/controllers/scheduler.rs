@@ -50,6 +50,11 @@ pub(super) fn needs_scheduling(api: &ApiState, pod: &Value) -> bool {
         && pod["spec"]["schedulingGates"].as_array().is_none_or(Vec::is_empty)
 }
 
+pub(super) fn nominated_node<'a>(api: &ApiState, pod: &'a Value) -> Option<&'a str> {
+    let node = s(pod, "/status/nominatedNodeName");
+    (!node.is_empty() && needs_scheduling(api, pod)).then_some(node)
+}
+
 fn is_daemon_pod(pod: &Value) -> bool {
     pod.pointer("/metadata/ownerReferences")
         .and_then(Value::as_array)
@@ -350,17 +355,17 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     use super::dra;
     let (pod, dra_claims) = if dra::has_claims(&pod) {
         if !api.integrations().enable_dra {
-            return unschedulable(api, &pod, "Dynamic Resource Allocation is disabled");
+            return blocked_by_prerequisite(api, &pod, "Dynamic Resource Allocation is disabled");
         }
         let pod = match dra::resolve_templates(api, &pod)? {
             Ok(pod) => pod,
-            Err(reason) => return unschedulable(api, &pod, &reason),
+            Err(reason) => return blocked_by_prerequisite(api, &pod, &reason),
         };
         let claims = match dra::Claims::load(api, &pod) {
             Ok(claims) => claims,
             Err(reason) => {
                 dra::unreserve_pending(api, &pod)?;
-                return unschedulable(api, &pod, &reason);
+                return blocked_by_prerequisite(api, &pod, &reason);
             }
         };
         (pod, Some(claims))
@@ -381,18 +386,18 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             continue;
         }
         let Some(mut pvc) = api.get_object("", "persistentvolumeclaims", ns, claim) else {
-            return unschedulable(api, &pod, &format!("persistentvolumeclaim \"{claim}\" not found"));
+            return blocked_by_prerequisite(api, &pod, &format!("persistentvolumeclaim \"{claim}\" not found"));
         };
         if util::is_deleting(&pvc) {
-            return unschedulable(api, &pod, "persistentvolumeclaim is being deleted");
+            return blocked_by_prerequisite(api, &pod, "persistentvolumeclaim is being deleted");
         }
         let pv_name = s(&pvc, "/spec/volumeName");
         if pv_name.is_empty() && local_volume::binding_completed(&pvc) {
-            return unschedulable(api, &pod, "bound persistentvolumeclaim has lost its volume reference");
+            return blocked_by_prerequisite(api, &pod, "bound persistentvolumeclaim has lost its volume reference");
         }
         let mut pv = (!pv_name.is_empty()).then(|| api.get_object("", "persistentvolumes", "", pv_name)).flatten();
         if !pv_name.is_empty() && pv.is_none() {
-            return unschedulable(api, &pod, &format!("persistentvolume {pv_name:?} not found"));
+            return blocked_by_prerequisite(api, &pod, &format!("persistentvolume {pv_name:?} not found"));
         }
         // A named PV determines the backing even if its class has changed.
         let class = if pv.is_none() { super::csi::class(api, &pvc) } else { None };
@@ -404,60 +409,60 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                     super::csi::uses_volume(other, claim) && util::uid(other) != util::uid(&pod)
                 })
             {
-                return unschedulable(api, &pod, "ReadWriteOncePod persistentvolumeclaim is in use");
+                return blocked_by_prerequisite(api, &pod, "ReadWriteOncePod persistentvolumeclaim is in use");
             }
             if let Some(pv) = pv.as_ref().filter(|p| !super::csi::driver(p).is_empty()) {
                 if !util::claim_bound_to_volume(&pvc, pv)
                     || super::csi::volume_mode(&pvc) != super::csi::volume_mode(pv)
                     || s(pv, "/status/phase") != "Bound"
                 {
-                    return unschedulable(api, &pod, "pod has an unbound CSI persistentvolumeclaim");
+                    return blocked_by_prerequisite(api, &pod, "pod has an unbound CSI persistentvolumeclaim");
                 }
                 external_bound.push(pv.clone());
                 continue;
             }
             if let Some(class) = class.as_ref().filter(|class| super::csi::external_class(class)) {
                 if s(class, "/volumeBindingMode") != "WaitForFirstConsumer" {
-                    return unschedulable(api, &pod, "pod has an unbound immediate persistentvolumeclaim");
+                    return blocked_by_prerequisite(api, &pod, "pod has an unbound immediate persistentvolumeclaim");
                 }
                 external_waiting.push((pvc, class.clone()));
                 continue;
             }
         }
         if !local_volume::binding_completed(&pvc) && crate::kube::defaults::snapshot_source(&pvc).is_some() {
-            return unschedulable(api, &pod, "snapshot restore requires a CSI provisioner");
+            return blocked_by_prerequisite(api, &pod, "snapshot restore requires a CSI provisioner");
         }
         if super::csi::volume_mode(&pvc) == "Block" {
-            return unschedulable(api, &pod, "raw block volumes require a CSI driver");
+            return blocked_by_prerequisite(api, &pod, "raw block volumes require a CSI driver");
         }
         if pv.is_none() && let Some(reserved) = local_volume::reserved_volume(api, &pvc) {
             let name = util::name(&reserved);
             local_volume::bind(api, &pvc, reserved)?;
             let Some(current) = api.get_object("", "persistentvolumeclaims", ns, claim)
                 .filter(|current| s(current, "/spec/volumeName") == name && !util::is_deleting(current)) else {
-                return unschedulable(api, &pod, "persistentvolumeclaim has an incompatible volume reservation");
+                return blocked_by_prerequisite(api, &pod, "persistentvolumeclaim has an incompatible volume reservation");
             };
             pvc = current;
             pv = api.get_object("", "persistentvolumes", "", &name);
             if pv.is_none() {
-                return unschedulable(api, &pod, &format!("persistentvolume {name:?} not found"));
+                return blocked_by_prerequisite(api, &pod, &format!("persistentvolume {name:?} not found"));
             }
         }
         if let Some(pv) = pv {
             match local_volume::backing(&pv) {
-                None => return unschedulable(api, &pod, "persistentvolume has unsupported backing"),
+                None => return blocked_by_prerequisite(api, &pod, "persistentvolume has unsupported backing"),
                 Some(local_volume::Backing::UnselectedLocal) => {
-                    return unschedulable(api, &pod, "persistentvolume is waiting for local backing selection");
+                    return blocked_by_prerequisite(api, &pod, "persistentvolume is waiting for local backing selection");
                 }
                 Some(_) => {}
             }
             if !local_volume::bound_to(&pv, &pvc) {
-                return unschedulable(api, &pod, "pod has an unbound local persistentvolumeclaim");
+                return blocked_by_prerequisite(api, &pod, "pod has an unbound local persistentvolumeclaim");
             }
             local_volumes.push(pv);
         } else {
             if api.integrations().local_provisioner == crate::integrations::LocalProvisioner::Disabled {
-                return unschedulable(api, &pod, "pod has an unbound persistentvolumeclaim and local provisioning is disabled");
+                return blocked_by_prerequisite(api, &pod, "pod has an unbound persistentvolumeclaim and local provisioning is disabled");
             }
             let Some(class) = class else {
                 let class_name = s(&pvc, "/spec/storageClassName");
@@ -466,14 +471,14 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                 } else {
                     format!("storageclass {class_name:?} not found")
                 };
-                return unschedulable(api, &pod, &message);
+                return blocked_by_prerequisite(api, &pod, &message);
             };
             if !supports_local_provisioning(&class, &pvc) {
-                return unschedulable(api, &pod, "pod has an unbound local persistentvolumeclaim");
+                return blocked_by_prerequisite(api, &pod, "pod has an unbound local persistentvolumeclaim");
             }
             if let Some(existing) = api.get_object("", "persistentvolumes", "", &format!("pvc-{}", util::uid(&pvc))) {
                 if !local_volume::provisioned_for(&existing, &pvc) {
-                    return unschedulable(api, &pod, "existing persistentvolume does not belong to this claim");
+                    return blocked_by_prerequisite(api, &pod, "existing persistentvolume does not belong to this claim");
                 }
                 local_volumes.push(existing);
             }
@@ -491,15 +496,11 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         let node = s(peer, "/spec/nodeName");
         if !node.is_empty() {
             placements.assigned.entry(node).or_default().push(peer);
-        } else {
-            let nominated_node = s(peer, "/status/nominatedNodeName");
-            if !nominated_node.is_empty()
-                && priority(peer) >= incoming_priority
-                && s(peer, "/metadata/uid") != incoming_uid
-                && needs_scheduling(api, peer)
-            {
-                placements.nominations.entry(nominated_node).or_default().push(peer);
-            }
+        } else if let Some(nominated_node) = nominated_node(api, peer)
+            && priority(peer) >= incoming_priority
+            && s(peer, "/metadata/uid") != incoming_uid
+        {
+            placements.nominations.entry(nominated_node).or_default().push(peer);
         }
     }
     let spread = topology::Spread::new(&pod, &nodes, &pods);
@@ -660,7 +661,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         let message = format!("0/{} nodes are available: {}.", nodes.len(), reasons.join(", "));
         let updated = if dra_claims.is_some() {
             dra::unreserve_pending(api, &pod)?;
-            None
+            set_nomination(api, &pod, "")?
         } else {
             preempt(api, &pod, &nodes, &placements, |node| volume_constraints(node).is_ok(),
                 Some(&mut affinity), hard_spread)?
@@ -683,11 +684,11 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                 super::csi::choose_node(api, claim, node)?;
             }
         }
-        return unschedulable(api, &pod, "waiting for CSI volume binding");
+        return blocked_by_prerequisite(api, &pod, "waiting for CSI volume binding");
     }
     for (pvc, _) in unbound {
         if !provision(api, &pvc, node)? {
-            return unschedulable(api, &pod, "pod has an unbound local persistentvolumeclaim");
+            return blocked_by_prerequisite(api, &pod, "pod has an unbound local persistentvolumeclaim");
         }
     }
     let mut pod = pod;
@@ -720,6 +721,11 @@ fn unschedulable(api: &ApiState, pod: &Value, message: &str) -> Result<Outcome, 
     Ok(Outcome::Unschedulable)
 }
 
+fn blocked_by_prerequisite(api: &ApiState, pod: &Value, message: &str) -> Result<Outcome, ApiError> {
+    let updated = set_nomination(api, pod, "")?;
+    unschedulable(api, updated.as_ref().unwrap_or(pod), message)
+}
+
 fn priority(pod: &Value) -> i64 {
     util::i(pod, "/spec/priority").unwrap_or(0)
 }
@@ -737,7 +743,7 @@ fn preempt<'a>(
     spread: Option<&topology::Spread<'_>>,
 ) -> Result<Option<Value>, ApiError> {
     if s(pod, "/spec/preemptionPolicy") == "Never" {
-        return Ok(None);
+        return set_nomination(api, pod, "");
     }
     let spec = pod.get("spec").cloned().unwrap_or_else(|| json!({}));
     let daemon = is_daemon_pod(pod);
@@ -878,7 +884,11 @@ fn preempt<'a>(
         api.delete_named_with_uid("", "pods", &vns, &vname, Some(s(victim, "/metadata/uid")))?;
         util::record_event(api, victim, "Normal", "Preempted", &format!("Preempted by pod {}", util::uid(pod)), "default-scheduler");
     }
-    if node == nominated {
+    set_nomination(api, pod, &node)
+}
+
+fn set_nomination(api: &ApiState, pod: &Value, node: &str) -> Result<Option<Value>, ApiError> {
+    if node == s(pod, "/status/nominatedNodeName") {
         return Ok(None);
     }
     // The original resourceVersion guards the nomination against replacement
@@ -2141,6 +2151,61 @@ mod tests {
         schedule(&api, "default", "higher").unwrap();
         assert!(evicted(&api, "occupant"));
         assert_eq!(s(&get_pod(&api, "higher").unwrap(), "/status/nominatedNodeName"), "a");
+    }
+
+    #[test]
+    fn deleting_claim_releases_the_pods_nomination() {
+        let api = new_api();
+        add_node(&api, node("a"));
+        let mut claim = pvc("data", "local-path", "");
+        claim["metadata"]["finalizers"] = json!(["example.com/hold"]);
+        api.create_object("", "persistentvolumeclaims", Some("default"), claim).unwrap();
+        add_pod(&api, "nominee", json!({
+            "priority": 4, "containers": [container("2", "1Mi")],
+            "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}],
+        }));
+        let nominee = get_pod(&api, "nominee").unwrap();
+        util::write_status(&api, "", "pods", &nominee, json!({"nominatedNodeName": "a"})).unwrap();
+        add_pod(&api, "waiting", json!({"priority": 1, "containers": [container("1", "1Mi")]}));
+        schedule(&api, "default", "waiting").unwrap();
+        assert_eq!(node_of(&api, "waiting"), "");
+
+        api.delete_named("", "persistentvolumeclaims", "default", "data").unwrap();
+        let claim = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+        assert!(util::is_deleting(&claim));
+        schedule(&api, "default", "nominee").unwrap();
+        let nominee = get_pod(&api, "nominee").unwrap();
+        assert_eq!(nominated_node(&api, &nominee), None);
+        assert_eq!(scheduled_message(&api, "nominee"), "persistentvolumeclaim is being deleted");
+        schedule(&api, "default", "waiting").unwrap();
+        assert_eq!(node_of(&api, "waiting"), "a");
+    }
+
+    #[tokio::test]
+    async fn binding_on_another_node_requeues_a_waiter_blocked_by_nomination() {
+        let api = Arc::new(new_api());
+        add_node(&api, node("a"));
+        add_node(&api, node("b"));
+        add_pod(&api, "nominee", json!({"priority": 4, "containers": [container("2", "1Mi")]}));
+        let nominee = get_pod(&api, "nominee").unwrap();
+        util::write_status(&api, "", "pods", &nominee, json!({"nominatedNodeName": "a"})).unwrap();
+        add_pod(&api, "waiting", json!({
+            "priority": 1, "nodeSelector": {"kubernetes.io/hostname": "a"}, "containers": [container("1", "1Mi")],
+        }));
+
+        let mut manager = Manager::new(api.clone());
+        let waiting = WorkKey::new(Kind::Schedule, "default", "waiting");
+        assert!(manager.reconcile(&waiting).await.is_none());
+        assert!(manager.unschedulable.contains(&("default".into(), "waiting".into())));
+        assert_eq!(node_of(&api, "waiting"), "");
+        let rv = api.store().current_rv();
+        api.bind_scheduled_pod(get_pod(&api, "nominee").unwrap(), "b").unwrap();
+        let changes = api.store().subscribe(Some(rv)).unwrap();
+        let [event] = changes.backlog.as_slice() else { panic!("expected only the Pod binding") };
+        manager.observe(event);
+        assert!(manager.queue.contains(&waiting));
+        manager.process().await;
+        assert_eq!(node_of(&api, "waiting"), "a");
     }
 
     #[test]

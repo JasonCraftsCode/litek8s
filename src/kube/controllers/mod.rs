@@ -561,8 +561,16 @@ impl Manager {
                     self.affinity_blocked.remove(&key);
                     self.topology_blocked.remove(&key);
                 }
-                // A pod going away or finishing frees room on its node.
-                let freed = event.event == EventType::Deleted || util::is_terminal(obj);
+                // A previous nomination can release room when the Pod moves,
+                // binds, or stops waiting for a node.
+                let freed = event.event == EventType::Deleted || util::is_terminal(obj)
+                    || (event.event == EventType::Modified
+                        && !(self.unschedulable.is_empty() && self.topology_blocked.is_empty() && self.affinity_blocked.is_empty())
+                        && self.api.store().previous_object(event).is_none_or(|old| {
+                            scheduler::nominated_node(&self.api, &old).is_some_and(|node| {
+                                Some(node) != scheduler::nominated_node(&self.api, obj)
+                            })
+                        }));
                 if freed {
                     self.retry_unschedulable();
                 } else if !node.is_empty() {
