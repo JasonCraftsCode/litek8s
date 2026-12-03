@@ -54,6 +54,38 @@ and JSON object encoding. Move data between backends using the documented
    [compaction procedure](#compact-before-removing-a-reader) before
    removing the plaintext reader.
 
+## Resolve Event rewrite errors
+
+If `rewrite-etcd` reports reversed legacy import authority, keep all API
+frontends stopped. Run `storage import-etcd --repair-event-order` with the
+original archive, the same prefix, and a policy that can read all live values.
+The rewrite leaves both original Event rows available for the repair. Use
+all old readers when retrying the rewrite because other rows may already
+have been rotated. If an earlier binary rewrote the pair and the repair
+rejects those rows, restore a pre-rewrite backup to an isolated etcd cluster.
+[Offline Event repair](kubernetes-integrations.md#offline-cutover)
+
+The etcd `--max-request-bytes` default is 1,572,864 bytes (1.5 MiB).
+A paired request must fit both encoded values, including encryption
+headers, plus both key paths, revision and writer comparisons, and etcd's
+internal Raft request header. Two values that fit separately can exceed
+this limit together. When a paired request fails, the error names the
+Event in both API groups and reports the protobuf transaction size before
+etcd adds its internal envelope.
+
+For a size rejection, increase `--max-request-bytes` on all serving etcd
+members to above the reported size with room for the Raft envelope and
+any auth metadata. Ensure proxies on the etcd connection accept the full
+gRPC request as well. Apply the setting through the etcd maintenance
+procedure, then rerun the same offline command with the same prefix,
+policy and readers, and the same archive and repair flag for an import.
+A size rejection commits neither copy. A retry skips completed rewrites
+and resumes an import from its existing progress marker. Raising etcd's
+limit still requires the transaction to fit litek8s's 16 MiB gRPC message
+limit. Keep the existing readers if the rewrite cannot finish.
+[etcd request size limit](https://etcd.io/docs/v3.6/dev-guide/limit/) ·
+[etcd 3.6.5 request handling](https://github.com/etcd-io/etcd/blob/v3.6.5/server/etcdserver/v3_server.go#L683-L712)
+
 ## Compact before removing a reader
 
 After the rewrite, read the raw etcd revision from the header of a

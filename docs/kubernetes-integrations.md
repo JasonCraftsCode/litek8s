@@ -320,8 +320,11 @@ To repair Event ordering from a completed legacy etcd import, stop the API
 server and rerun `storage import-etcd` with `--repair-event-order`, the
 original archive, and the same prefix. The repair verifies the archive
 against the current contents and checks that each Event copy it would
-rewrite is still its original import record. If interrupted, repeat with
-the same flag and archive before restarting the server.
+rewrite is still its original import record. Run the repair before
+rewriting encryption if `rewrite-etcd` reports reversed legacy import
+Event authority. If interrupted, repeat with the same flag and archive
+before restarting the server.
+[Event rewrite errors and recovery](etcd-encryption.md#resolve-event-rewrite-errors)
 
 To return to WAL, stop the etcd-backed API server. For an encrypted
 source, pass a policy that can read every current object value. The

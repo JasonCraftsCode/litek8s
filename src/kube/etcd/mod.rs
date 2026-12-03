@@ -113,8 +113,11 @@ impl Client {
         compare: Vec<wire::Compare>,
         success: Vec<wire::Op>,
     ) -> Result<wire::TxnResponse> {
-        self.rpc("/etcdserverpb.KV/Txn", wire::Txn { compare, success })
-            .await
+        self.txn_request(wire::Txn { compare, success }).await
+    }
+
+    async fn txn_request(&self, request: wire::Txn) -> Result<wire::TxnResponse> {
+        self.rpc("/etcdserverpb.KV/Txn", request).await
     }
 
     async fn keep_alive(&self, id: i64) -> Result<i64> {
