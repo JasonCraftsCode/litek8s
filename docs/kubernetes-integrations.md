@@ -349,8 +349,60 @@ its backup through validation. To roll back the default, promote
 `--local-provisioner=enabled` to resume local provisioning. Keep the
 CSI driver and sidecars running for claims already on CSI.
 
-CSI filesystem PVs are the initial profile. Raw block, expansion,
-ephemeral CSI and CSI `subPath` mounts are follow-up work.
+CSI filesystem PVs support whole-volume mounts, `subPath` and
+`subPathExpr` on crun and containerd. Raw block, expansion and inline ephemeral
+CSI are follow-up work.
+
+CSI subpath preparation requires Linux `openat2` (Linux 5.6 or newer).
+Automatic creation copies the volume root's permissions and publishes each
+new directory with `renameat2(RENAME_NOREPLACE)` after verifying the mode.
+If a set-ID bit differs from the mode Linux would inherit, the agent uses the kernel's
+directory creation event to restore permissions on the created inode.
+On a kernel or filesystem that cannot report and open that inode by
+handle, precreate that subdirectory with the required permissions.
+It supports directories and regular files, creates missing directories
+inside writable publications, and expands expressions from the container's
+resolved environment. Absolute paths, `..` components, absolute symlinks
+and nested mount crossings are rejected. Relative symlinks can resolve
+within the published mount. The agent binds the opened inode to a
+node-owned target before the runtime creates the container. It preserves
+the target across agent restart and removes it before calling
+`NodeUnpublishVolume`. A busy bind keeps CSI cleanup pending.
+
+### CSI subpath gate
+
+Use `kubectl` v1.33.13 and Helm v3.18.6 on the disposable Spec 12 fixtures.
+Set `BENCH_WORK` and `KUBECONFIG` for each profile. Enable CSI on both the
+litek8s server and worker as described below. Run the same chart and
+assertions against both clusters with the pinned hostpath v1.15.0 driver,
+provisioner v5.2.0, attacher v4.8.0 and registrar v2.13.0.
+
+```sh
+# litek8s
+CSI_DRIVER_NODE=lk2 bench/csi-integration-e2e.sh "$KUBECONFIG" --setup-only
+bench/csi-subpath-e2e.sh "$KUBECONFIG" bench/spec12-csi-hook.sh
+
+# Stock Kubernetes v1.33.13
+CSI_DRIVER_NODE=lk2 bench/csi-integration-e2e.sh "$KUBECONFIG" --reference-setup-only
+bench/csi-subpath-e2e.sh "$KUBECONFIG" bench/spec12-csi-hook.sh --reference
+```
+
+The gate checks literal and environment-expanded directories, a read-only
+file, and stable checksums across agent restart, container restart and Pod
+replacement. It checks that the worker rejects outside symlinks and
+outside expanded paths, and counts bind and publish mounts before and
+after Pod deletion. The fixture also waits for attachment deletion and
+Delete reclaim. It leaves the shared driver fixture available for later
+cases.
+
+Run `cargo test csi_subpath` on Linux for the focused tests. Run
+`sudo cargo test csi_subpath_bind_pins_inode_and_cleans_up -- --ignored`
+on a disposable Linux test host for the bind test in a private mount
+namespace. It checks that replacing a pathname after resolution leaves
+the bind on the opened inode. Kubernetes v1.33.13 likewise passes a bind
+of the opened subpath to the runtime. Its resolver permits absolute
+symlinks that resolve inside the volume and can cross nested mounts.
+[Kubernetes Linux subpath implementation](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/volume/util/subpath/subpath_linux.go)
 
 ### CSI ownership and restart gate
 

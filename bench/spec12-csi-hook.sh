@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Restart operations for the CSI handoff gate on disposable Spec 12 VMs.
+# CSI restart and mount checks on disposable Spec 12 VMs.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=spec12-vm-state.sh
@@ -34,6 +34,14 @@ case "${1:-}:${2:-}:${3:-}" in
         [[ $# == 3 ]]
         "$vm" ssh "$3" "sudo systemctl $2 $unit"
         ;;
+    mounts:count:lk2|mounts:count:lk3)
+        [[ $# == 4 && "$4" =~ ^[a-z0-9-]+$ ]]
+        "$vm" ssh "$3" "awk -v pod=/var/lib/kubelet/pods/$4/ '
+            index(\$5, pod \"volume-subpaths/\") == 1 { subpaths++ }
+            index(\$5, pod \"volumes/kubernetes.io~csi/\") == 1 { published++ }
+            END { print subpaths+0, published+0 }
+        ' /proc/self/mountinfo"
+        ;;
     local:enabled:|local:disabled:)
         [[ $# == 2 && "$profile" == bundled ]]
         "$vm" ssh lk1 "sudo bash -s -- '$2'" <<'GUEST'
@@ -53,7 +61,7 @@ GUEST
         exit 1
         ;;
     *)
-        echo 'usage: spec12-csi-hook.sh local enabled|disabled, or agent stop|start NODE' >&2
+        echo 'usage: spec12-csi-hook.sh local enabled|disabled, agent stop|start NODE, or mounts count NODE POD_UID' >&2
         exit 2
         ;;
 esac

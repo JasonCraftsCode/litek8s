@@ -43,7 +43,7 @@ pub mod runtime;
 mod volumes;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -448,6 +448,87 @@ async fn image_requests_share_only_matching_in_flight_pulls() {
     assert_eq!(pulls.last(), Some(&true));
 }
 
+/// CSI publishes under `/var/lib/kubelet/pods`. That is the directory this
+/// sweep deletes when `--node-dir` is the kubelet root.
+fn pod_dir_overlaps_kubelet(root: &Path) -> bool {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let kubelet = canonical(Path::new("/var/lib/kubelet"));
+    let pods = canonical(&canonical(root).join("pods"));
+    pods.starts_with(&kubelet) || kubelet.starts_with(&pods)
+}
+
+fn remove_pod_dir(path: &Path, check_mounts: bool, removal_confirmed: bool) -> anyhow::Result<()> {
+    if check_mounts {
+        anyhow::ensure!(removal_confirmed, "container removal has not finished");
+        csi::ensure_unmounted_tree(path)?;
+    }
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+/// `journal` is `None` when the mount journal cannot be read. An overlapping
+/// pod directory stays until a later sweep can tell a leftover from a mount.
+/// `retained` includes pods whose container removal failed.
+fn orphan_pod_dir_may_be_removed(
+    name: &str,
+    known: &HashSet<String>,
+    retained: &HashSet<String>,
+    overlaps_kubelet: bool,
+    journal: Option<&HashSet<String>>,
+) -> bool {
+    if known.contains(name) {
+        return false;
+    }
+    if overlaps_kubelet {
+        let Some(journal) = journal else {
+            return false;
+        };
+        if journal.contains(name) || retained.contains(name) {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn overlapping_kubelet_sweep_keeps_pending_mounts_and_failed_removals() {
+    assert!(pod_dir_overlaps_kubelet(Path::new("/var/lib/kubelet")));
+    assert!(!pod_dir_overlaps_kubelet(Path::new(
+        "/var/lib/litek8s/node-agent"
+    )));
+    let known = HashSet::from(["live-pod".into()]);
+    let retained = HashSet::from(["live-pod".into(), "remove-failed".into()]);
+    let journal = HashSet::from(["pending-mount".into()]);
+    let keep = |name, overlaps, mounts: Option<&HashSet<String>>| {
+        !orphan_pod_dir_may_be_removed(name, &known, &retained, overlaps, mounts)
+    };
+    assert!(keep("live-pod", true, Some(&journal)));
+    assert!(keep("remove-failed", true, Some(&journal)));
+    assert!(keep("pending-mount", true, Some(&journal)));
+    assert!(!keep("gone", true, Some(&journal)));
+    assert!(keep("gone", true, None));
+    // Disjoint node data does not contain the kubelet mounts. The journal
+    // file is outside the pod directory and is not part of this sweep.
+    assert!(!keep("pending-mount", false, Some(&journal)));
+    assert!(!keep("remove-failed", false, Some(&journal)));
+}
+
+#[test]
+fn overlapping_worker_dir_stays_after_failed_removal_without_mounts() {
+    let root = tempfile::tempdir().unwrap();
+    let pod = root.path().join("pods/worker");
+    std::fs::create_dir_all(&pod).unwrap();
+    let file = pod.join("runtime-data");
+    std::fs::write(&file, "in use").unwrap();
+
+    assert!(remove_pod_dir(&pod, true, false).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "in use");
+    remove_pod_dir(&pod, true, true).unwrap();
+    assert!(!pod.exists());
+}
+
 impl<R: PodRuntime> Agent<R> {
     pub fn new(rt: R, config: AgentConfig) -> Arc<Self> {
         Self::with_overlay(rt, config, None)
@@ -774,11 +855,24 @@ impl<R: PodRuntime> Agent<R> {
             }
         }
         let pods_dir = self.config.root_dir.join("pods");
+        // `--node-dir /var/lib/kubelet` puts this directory on the CSI publish
+        // and subpath mounts. remove_dir_all would follow a bind that is still
+        // journaled or still held by a container remove that has to be retried.
+        // The journal file itself stays at the node root either way.
+        let overlaps = pod_dir_overlaps_kubelet(&self.config.root_dir);
+        let journal = if overlaps {
+            self.csi.as_ref().map_or_else(|| Some(HashSet::new()), |csi| csi.journal_pods())
+        } else {
+            None
+        };
         if let Ok(entries) = std::fs::read_dir(&pods_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !known.contains(&name) {
-                    let _ = std::fs::remove_dir_all(entry.path());
+                let workers = self.workers.lock().unwrap();
+                if !workers.contains_key(&name)
+                    && orphan_pod_dir_may_be_removed(&name, &known, &live, overlaps, journal.as_ref())
+                {
+                    let _ = remove_pod_dir(&entry.path(), overlaps, true);
                 }
             }
         }

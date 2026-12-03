@@ -2,6 +2,8 @@
 //! so cleanup can repeat idempotent operations after a restart.
 
 pub(super) mod server;
+#[cfg(target_os = "linux")]
+mod subpath;
 mod wire;
 
 use std::collections::{BTreeMap, HashSet};
@@ -48,6 +50,14 @@ struct Mount {
     staging: String,
     target: String,
     unpublished: bool,
+}
+
+pub(super) fn ensure_unmounted_tree(path: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    subpath::ensure_unmounted_tree(path)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+    Ok(())
 }
 
 pub(super) struct NodeVolumes {
@@ -330,22 +340,59 @@ impl NodeVolumes {
             },
         )
         .await?;
-        if cfg!(target_os = "linux") {
-            let target = path_str(&target)?;
-            let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
-            ensure!(
-                mounts
-                    .lines()
-                    .any(|line| line.split_ascii_whitespace().nth(4) == Some(target)),
-                "CSI NodePublishVolume completed but its mount is not visible on the node"
-            );
-        }
+        // The calling thread's mount namespace, not the process leader's.
+        // The opened directory's mount id has to be the mount at this path.
+        #[cfg(target_os = "linux")]
+        subpath::ensure_published(&target)?;
         Ok(target)
     }
 
     pub async fn cleanup_pod(&self, uid: &str) -> Result<()> {
         let _operation = self.operations.lock().await;
         self.unpublish(uid).await
+    }
+
+    pub async fn prepare_subpath(
+        &self,
+        uid: &str,
+        source: (&Path, bool),
+        volume: &str,
+        container: &str,
+        index: usize,
+        relative: &Path,
+    ) -> Result<PathBuf> {
+        let (published, read_only) = source;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (
+                uid, published, volume, container, index, relative, read_only,
+            );
+            bail!("CSI subPath requires Linux");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            ensure!(
+                [uid, volume, container].into_iter().all(safe_component),
+                "invalid CSI subPath mount identity"
+            );
+            let _operation = self.operations.lock().await;
+            ensure!(
+                self.load()?.iter().any(|mount| {
+                    mount.pod == uid && Path::new(&mount.target) == published && !mount.unpublished
+                }),
+                "CSI subPath requires a published volume"
+            );
+            let parent = self.subpath_dir(uid).join(volume).join(container);
+            checked_dir(&self.kubelet, &parent)?;
+            let target = parent.join(index.to_string());
+            subpath::prepare(published, relative, &target, read_only)?;
+            Ok(target)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn subpath_dir(&self, uid: &str) -> PathBuf {
+        self.kubelet.join("pods").join(uid).join("volume-subpaths")
     }
 
     async fn unpublish(&self, uid: &str) -> Result<()> {
@@ -355,6 +402,13 @@ impl NodeVolumes {
             .filter(|m| m.pod == uid)
             .map(|m| m.target.clone())
             .collect();
+        ensure!(safe_component(uid), "invalid CSI pod UID in journal");
+        #[cfg(target_os = "linux")]
+        if !targets.is_empty() {
+            // The publish intent is durable before a subpath can be bound.
+            // Sweep the pod's bind targets even after an interrupted start.
+            subpath::cleanup(&self.subpath_dir(uid))?;
+        }
         for target in targets {
             let index = journal
                 .iter()
@@ -369,8 +423,7 @@ impl NodeVolumes {
                 .cloned()
                 .context("CSI driver is not registered for cleanup")?;
             ensure!(
-                safe_component(uid)
-                    && Path::new(&mount.target).starts_with(self.kubelet.join("pods").join(uid)),
+                Path::new(&mount.target).starts_with(self.kubelet.join("pods").join(uid)),
                 "unexpected CSI publish path in journal"
             );
             if !mount.unpublished {
@@ -383,9 +436,12 @@ impl NodeVolumes {
                     },
                 )
                 .await?;
+                ensure_unmounted_tree(Path::new(&mount.target))?;
                 journal[index].unpublished = true;
                 self.save(&journal)?;
                 let _ = std::fs::remove_dir(&mount.target);
+            } else {
+                ensure_unmounted_tree(Path::new(&mount.target))?;
             }
             let shared = journal.iter().enumerate().any(|(i, other)| {
                 i != index && other.driver == mount.driver && other.id == mount.id
@@ -408,6 +464,7 @@ impl NodeVolumes {
                     },
                 )
                 .await?;
+                ensure_unmounted_tree(Path::new(&mount.staging))?;
                 let _ = std::fs::remove_dir(&mount.staging);
             }
             journal.remove(index);
@@ -439,6 +496,14 @@ impl NodeVolumes {
     pub fn has_mounts(&self, uid: &str) -> bool {
         self.load()
             .map_or(true, |journal| journal.iter().any(|m| m.pod == uid))
+    }
+
+    /// Pods that still have a mount journal entry. `None` means the journal
+    /// could not be read and cleanup must not guess that it is empty.
+    pub(super) fn journal_pods(&self) -> Option<HashSet<String>> {
+        self.load()
+            .ok()
+            .map(|journal| journal.into_iter().map(|mount| mount.pod).collect())
     }
 
     fn load(&self) -> Result<Vec<Mount>> {
@@ -592,4 +657,35 @@ fn string_map(object: Option<&Value>) -> BTreeMap<String, String> {
         .flatten()
         .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn journal_pods_keeps_pending_mounts_until_the_file_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes = NodeVolumes::new(dir.path());
+        assert_eq!(volumes.journal_pods(), Some(HashSet::new()));
+        volumes
+            .save(&[Mount {
+                pod: "pod-1".into(),
+                driver: "example.csi".into(),
+                id: "vol-1".into(),
+                staging: String::new(),
+                target: "/var/lib/kubelet/pods/pod-1/volumes/kubernetes.io~csi/data/mount".into(),
+                unpublished: false,
+            }])
+            .unwrap();
+        assert_eq!(
+            volumes.journal_pods().unwrap(),
+            HashSet::from(["pod-1".into()])
+        );
+        std::fs::write(dir.path().join("csi-mounts.json"), b"{").unwrap();
+        assert!(volumes.journal_pods().is_none());
+        assert!(dir.path().join("csi-mounts.json").is_file());
+    }
 }
