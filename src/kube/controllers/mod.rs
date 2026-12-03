@@ -764,4 +764,234 @@ mod tests {
         assert!(csi::reconcile_namespace(&api, namespace).unwrap().is_none());
         assert!(api.get_object("", "namespaces", "", namespace).is_none());
     }
+
+    #[test]
+    fn pending_restores_are_deleted_with_protected_holders() {
+        const SNAPSHOTS: &str = "volumesnapshots";
+        const SNAPSHOT_GROUP: &str = "snapshot.storage.k8s.io";
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.set_enable_csi(true);
+        let api = Arc::new(api);
+        api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": format!("{SNAPSHOTS}.{SNAPSHOT_GROUP}")},
+            "spec": {
+                "group": SNAPSHOT_GROUP,
+                "scope": "Namespaced",
+                "names": {"plural": SNAPSHOTS, "singular": "volumesnapshot", "kind": "VolumeSnapshot"},
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": {"openAPIV3Schema": {"type": "object", "properties": {"spec": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}}}}
+                }]
+            }
+        })).unwrap();
+        let namespace = "snap-reserved";
+        api.create_object(
+            "",
+            "namespaces",
+            None,
+            json!({"metadata": {"name": namespace}}),
+        )
+        .unwrap();
+        api.create_object(
+            "",
+            "namespaces",
+            None,
+            json!({"metadata": {"name": "holders"}}),
+        )
+        .unwrap();
+        let owner = api
+            .create_object(
+                "",
+                "persistentvolumeclaims",
+                Some("holders"),
+                json!({
+                    "metadata": {"name": "owner"},
+                    "spec": {
+                        "accessModes": ["ReadWriteOnce"],
+                        "resources": {"requests": {"storage": "1Gi"}},
+                        "storageClassName": "",
+                        "volumeName": "taken",
+                    }
+                }),
+            )
+            .unwrap();
+        let source =
+            json!({"apiGroup": SNAPSHOT_GROUP, "kind": "VolumeSnapshot", "name": "backup"});
+        let claim = |name: &str, volume: &str| {
+            json!({
+                "metadata": {"name": name},
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}},
+                    "storageClassName": "",
+                    "volumeName": volume,
+                    "dataSource": source.clone(),
+                }
+            })
+        };
+        api.create_object(SNAPSHOT_GROUP, SNAPSHOTS, Some(namespace), json!({
+            "metadata": {"name": "backup", "finalizers": ["snapshot.storage.kubernetes.io/volumesnapshot-bound-protection"]},
+            "spec": {"source": {"persistentVolumeClaimName": "source"}},
+        })).unwrap();
+        api.create_object(
+            "",
+            "persistentvolumes",
+            None,
+            json!({
+                "metadata": {"name": "taken"},
+                "spec": {
+                    "capacity": {"storage": "1Gi"},
+                    "accessModes": ["ReadWriteOnce"],
+                    "persistentVolumeReclaimPolicy": "Retain",
+                    "storageClassName": "",
+                    "hostPath": {"path": "/mnt/taken"},
+                    "claimRef": {"namespace": "holders", "name": "owner", "uid": util::uid(&owner)},
+                }
+            }),
+        )
+        .unwrap();
+        api.create_object(
+            "",
+            "persistentvolumes",
+            None,
+            json!({
+                "metadata": {"name": "free"},
+                "spec": {
+                    "capacity": {"storage": "1Gi"},
+                    "accessModes": ["ReadWriteOnce"],
+                    "persistentVolumeReclaimPolicy": "Retain",
+                    "storageClassName": "",
+                    "hostPath": {"path": "/mnt/free"},
+                }
+            }),
+        )
+        .unwrap();
+        let taken = api
+            .create_object(
+                "",
+                "persistentvolumeclaims",
+                Some(namespace),
+                claim("pending-taken", "taken"),
+            )
+            .unwrap();
+        let free = api
+            .create_object(
+                "",
+                "persistentvolumeclaims",
+                Some(namespace),
+                claim("pending-free", "free"),
+            )
+            .unwrap();
+        let mine = api
+            .create_object(
+                "",
+                "persistentvolumeclaims",
+                Some(namespace),
+                claim("pending-mine", "mine"),
+            )
+            .unwrap();
+        api.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name": "mine"},
+            "spec": {
+                "capacity": {"storage": "1Gi"},
+                "accessModes": ["ReadWriteOnce"],
+                "persistentVolumeReclaimPolicy": "Retain",
+                "storageClassName": "",
+                "hostPath": {"path": "/mnt/mine"},
+                "claimRef": {"namespace": namespace, "name": "pending-mine", "uid": util::uid(&mine)},
+            }
+        })).unwrap();
+        let missing = api
+            .create_object(
+                "",
+                "persistentvolumeclaims",
+                Some(namespace),
+                claim("pending-missing", "missing-disk"),
+            )
+            .unwrap();
+        let mut held = api
+            .create_object(
+                "",
+                "persistentvolumeclaims",
+                Some(namespace),
+                json!({
+                    "metadata": {"name": "held", "finalizers": [csi::CLAIM_PROTECTION]},
+                    "spec": {
+                        "accessModes": ["ReadWriteOnce"],
+                        "resources": {"requests": {"storage": "1Gi"}},
+                        "storageClassName": "",
+                    }
+                }),
+            )
+            .unwrap();
+        held["status"] = json!({"phase": "Bound"});
+        let held = api
+            .update_status("", "persistentvolumeclaims", held)
+            .unwrap();
+        assert!(taken.pointer("/metadata/finalizers").is_none());
+        assert_eq!(taken["status"]["phase"], "Pending");
+        assert_eq!(free["status"]["phase"], "Pending");
+        assert_eq!(missing["status"]["phase"], "Pending");
+        assert_eq!(
+            held["metadata"]["finalizers"],
+            json!([csi::CLAIM_PROTECTION])
+        );
+        let pod = |name: &str, claim_name: &str| {
+            api.create_object("", "pods", Some(namespace), json!({
+                "metadata": {"name": name},
+                "spec": {
+                    "containers": [{"name": "app", "image": "busybox"}],
+                    "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": claim_name}}]
+                }
+            })).unwrap();
+        };
+        pod("using-taken", "pending-taken");
+        pod("using-free", "pending-free");
+        api.delete_named("", "namespaces", "", namespace).unwrap();
+
+        let claim_of = |name: &str| api.get_object("", "persistentvolumeclaims", namespace, name);
+        for _ in 0..2 {
+            assert!(csi::reconcile_namespace(&api, namespace).unwrap().is_some());
+            assert!(claim_of("pending-taken").is_none());
+            assert!(claim_of("pending-missing").is_none());
+            assert!(
+                api.get_object("", "pods", namespace, "using-taken")
+                    .is_none()
+            );
+            assert!(claim_of("pending-free").is_none());
+            assert!(claim_of("pending-mine").is_none());
+            assert!(
+                api.get_object("", "pods", namespace, "using-free")
+                    .is_none()
+            );
+            let held_claim = claim_of("held").unwrap();
+            assert!(held_claim["metadata"].get("deletionTimestamp").is_some());
+            assert_eq!(
+                held_claim["metadata"]["finalizers"],
+                json!([csi::CLAIM_PROTECTION])
+            );
+            let snapshot = api
+                .get_object(SNAPSHOT_GROUP, SNAPSHOTS, namespace, "backup")
+                .unwrap();
+            assert!(snapshot["metadata"].get("deletionTimestamp").is_some());
+            assert_eq!(
+                snapshot["metadata"]["finalizers"],
+                json!(["snapshot.storage.kubernetes.io/volumesnapshot-bound-protection"])
+            );
+            let volume = api
+                .get_object("", "persistentvolumes", "", "taken")
+                .unwrap();
+            assert_eq!(volume["spec"]["claimRef"]["name"], "owner");
+            assert_eq!(volume["spec"]["claimRef"]["uid"], util::uid(&owner));
+            assert!(
+                api.get_object("", "persistentvolumeclaims", "holders", "owner")
+                    .is_some()
+            );
+            assert!(api.get_object("", "namespaces", "", namespace).is_some());
+        }
+    }
 }

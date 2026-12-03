@@ -2108,6 +2108,17 @@ fn project_claim(rt: &ResourceType, mut object: Value) -> Value {
     object
 }
 
+/// Status dry-run never reaches the committed response, which is where a
+/// legacy claim gains its sibling snapshot field. Project it here so the
+/// dry-run body has the same spec shape as the write it previews.
+fn dry_run_object(rt: &ResourceType, sub: Option<&str>, object: Value) -> Value {
+    if sub == Some("status") {
+        project_claim(rt, object)
+    } else {
+        object
+    }
+}
+
 fn serve_client_object(rt: &ResourceType, object: Value) -> Value {
     project_claim(rt, serve_builtin(rt, object))
 }
@@ -2657,11 +2668,6 @@ impl ApiState {
         let obj = parse_body(req)?;
         self.strict_fields(rt, req, &obj, false)?;
         let key = key_for(rt, ns, name);
-        let old = self
-            .store
-            .get(&key)
-            .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
-        let old = self.served_as(rt, vec![old]).await?.remove(0);
         let expected = meta(&obj)
             .get("resourceVersion")
             .and_then(Value::as_str)
@@ -2669,31 +2675,49 @@ impl ApiState {
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
         let incoming = obj.pointer("/metadata/managedFields").cloned();
-        let new = self.prepare_update(rt, &old, obj, sub, name)?;
-        let attrs = admission::Attributes {
-            rt,
-            operation: "UPDATE",
-            namespace: ns.unwrap_or_default(),
-            name,
-            sub,
-            old: Some(&old),
-            dry_run: req.dry_run(),
-            user: req.user.as_ref(),
-        };
-        let mut new = admission::admit(self, &attrs, new).await?;
-        new = self.finalize_admitted_pvc(rt, Some(&old), sub, new)?;
-        self.check_rbac_escalation(rt, ns, &new, req)?;
-        self.track_fields(rt, Some(&old), &mut new, incoming, req, sub);
-        if req.dry_run() {
-            return Ok(json_response(StatusCode::OK, &new));
+        // A status PUT with no resourceVersion still has to commit the spec
+        // that is live after admission. The spec copied before a webhook
+        // returns is stale once a bind or resize lands in that window.
+        // Retry against the new spec; a resourceVersion the client did send
+        // stays a single precondition.
+        let retry_live_spec = expected.is_none() && is_pvc(rt) && sub == Some("status");
+        for _attempt in 0..8 {
+            let old = self
+                .store
+                .get(&key)
+                .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
+            let old = self.served_as(rt, vec![old]).await?.remove(0);
+            let live_rv = resource_version(&old);
+            let new = self.prepare_update(rt, &old, obj.clone(), sub, name)?;
+            let attrs = admission::Attributes {
+                rt,
+                operation: "UPDATE",
+                namespace: ns.unwrap_or_default(),
+                name,
+                sub,
+                old: Some(&old),
+                dry_run: req.dry_run(),
+                user: req.user.as_ref(),
+            };
+            let mut new = admission::admit(self, &attrs, new).await?;
+            new = self.finalize_admitted_pvc(rt, Some(&old), sub, new)?;
+            self.check_rbac_escalation(rt, ns, &new, req)?;
+            self.track_fields(rt, Some(&old), &mut new, incoming.clone(), req, sub);
+            if req.dry_run() {
+                return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
+            }
+            let new = self.to_storage(rt, new).await?;
+            let guard = expected.or(if retry_live_spec { live_rv } else { None });
+            match self.commit_http_update(rt, key.clone(), new, guard).await {
+                Ok(stored) => {
+                    let stored = project_claim(rt, self.served_as(rt, vec![stored]).await?.remove(0));
+                    return Ok(json_response(StatusCode::OK, &stored));
+                }
+                Err(StoreError::Conflict) if retry_live_spec => continue,
+                Err(e) => return Err(ApiError::from_store(e, rt, name)),
+            }
         }
-        let new = self.to_storage(rt, new).await?;
-        let stored = self
-            .commit_http_update(rt, key, new, expected)
-            .await
-            .map_err(|e| ApiError::from_store(e, rt, name))?;
-        let stored = project_claim(rt, self.served_as(rt, vec![stored]).await?.remove(0));
-        Ok(json_response(StatusCode::OK, &stored))
+        Err(ApiError::from_store(StoreError::Conflict, rt, name))
     }
 
     async fn patch(
@@ -2813,7 +2837,7 @@ impl ApiState {
                 None => self.track_fields(rt, Some(prior), &mut new, incoming, req, sub),
             }
             if req.dry_run() {
-                return Ok(json_response(StatusCode::OK, &new));
+                return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
             }
             let new = self.to_storage(rt, new).await?;
             let expected = explicit_rv.or(stored_rv);
@@ -5376,7 +5400,7 @@ fn scale_of(obj: &Value) -> Value {
 mod tests {
     use http_body_util::BodyExt;
     use hyper::body::Bytes;
-    use hyper::Method;
+    use hyper::{Method, StatusCode};
 
     use super::*;
 
@@ -5550,9 +5574,56 @@ mod tests {
 
         let mut local = legacy_remote;
         local["spec"]["dataSource"] = snapshot.clone();
-        local["spec"]["dataSourceRef"] = snapshot;
+        local["spec"]["dataSourceRef"] = snapshot.clone();
         let error = api.update_object("", CLAIMS, local).unwrap_err();
         assert!(error.message.contains("snapshot source is immutable"), "{}", error.message);
+
+        // The mismatch text does not name either snapshot, so ratcheting it
+        // must not allow either side of a stored conflict to move.
+        let mut split = json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "split-source", "namespace": "default", "uid": "uid-split"},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "64Mi"}},
+                "volumeMode": "Filesystem",
+                "dataSource": snapshot,
+                "dataSourceRef": other,
+            },
+            "status": {"phase": "Pending"},
+        });
+        split = api
+            .store()
+            .create(ObjectKey::new("", CLAIMS, "default", "split-source"), split)
+            .unwrap();
+        split["metadata"]["labels"] = json!({"updated": "yes"});
+        let split = api.update_object("", CLAIMS, split).unwrap();
+        assert_eq!(split["metadata"]["labels"]["updated"], "yes");
+        assert_eq!(split["spec"]["dataSource"]["name"], "backup");
+        assert_eq!(split["spec"]["dataSourceRef"]["name"], "other");
+
+        let mut retarget_ref = split.clone();
+        retarget_ref["spec"]["dataSourceRef"]["name"] = json!("third");
+        let error = api.update_object("", CLAIMS, retarget_ref).unwrap_err();
+        assert!(
+            error.message.contains("snapshot source is immutable"),
+            "{}",
+            error.message
+        );
+        let mut retarget_source = split.clone();
+        retarget_source["spec"]["dataSource"] = other;
+        let error = api.update_object("", CLAIMS, retarget_source).unwrap_err();
+        assert!(
+            error.message.contains("snapshot source is immutable"),
+            "{}",
+            error.message
+        );
+        let stored = api
+            .get_object("", CLAIMS, "default", "split-source")
+            .unwrap();
+        assert_eq!(stored["spec"]["dataSource"]["name"], "backup");
+        assert_eq!(stored["spec"]["dataSourceRef"]["name"], "other");
     }
 
     #[test]
@@ -6310,6 +6381,274 @@ mod tests {
         assert_eq!(internal["spec"], spec);
         assert_eq!(internal["metadata"]["annotations"]["rewritten"], "yes");
         assert_eq!(internal["status"]["phase"], "Pending");
+    }
+
+    async fn status_race_webhook(api: Arc<ApiState>) -> HookServer {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let api = api.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let svc = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let api = api.clone();
+                            async move {
+                                let bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|collected| collected.to_bytes())
+                                    .unwrap_or_default();
+                                let body: Value =
+                                    serde_json::from_slice(&bytes).unwrap_or_default();
+                                let name = body
+                                    .pointer("/request/name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let sub = body
+                                    .pointer("/request/subResource")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let dry_run =
+                                    body.pointer("/request/dryRun").and_then(Value::as_bool)
+                                        == Some(true);
+                                let races = name == "racy-status" || name == "guarded-status";
+                                if races && sub == "status" && !dry_run {
+                                    let key = ObjectKey::new(
+                                        "",
+                                        "persistentvolumeclaims",
+                                        "default",
+                                        name,
+                                    );
+                                    if let Some(mut current) = api.store().get(&key) {
+                                        if current["spec"].get("volumeName").is_none() {
+                                            current["spec"]["volumeName"] = json!("bound-disk");
+                                            current["spec"]["resources"]["requests"]["storage"] =
+                                                json!("2Gi");
+                                            let rv = resource_version(&current);
+                                            api.store().update(key, current, rv).unwrap();
+                                        }
+                                    }
+                                }
+                                let ops = if races && sub == "status" {
+                                    json!([
+                                        {"op": "add", "path": "/metadata/annotations", "value": {"admitted": "yes"}},
+                                        {"op": "add", "path": "/spec/dataSource", "value": {"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "stolen"}},
+                                    ])
+                                } else {
+                                    json!([])
+                                };
+                                let mut response = json!({"uid": body.pointer("/request/uid").cloned().unwrap_or_default(), "allowed": true});
+                                if ops.as_array().is_some_and(|ops| !ops.is_empty()) {
+                                    response["patchType"] = json!("JSONPatch");
+                                    response["patch"] = json!(
+                                        base64::engine::general_purpose::STANDARD
+                                            .encode(serde_json::to_vec(&ops).unwrap())
+                                    );
+                                }
+                                let review = json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": response});
+                                let reply = Bytes::from(serde_json::to_vec(&review).unwrap());
+                                Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                    http_body_util::Full::new(reply),
+                                ))
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+        HookServer {
+            port,
+            ca: base64::engine::general_purpose::STANDARD.encode(ca.pem()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unconditional_status_put_keeps_the_live_pvc_spec() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        api.adopt();
+        let hook = status_race_webhook(api.clone()).await;
+        api.create_object("admissionregistration.k8s.io", "mutatingwebhookconfigurations", None, json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingWebhookConfiguration",
+            "metadata": {"name": "status-race"},
+            "webhooks": [{
+                "name": "status.example.com",
+                "sideEffects": "None",
+                "admissionReviewVersions": ["v1"],
+                "timeoutSeconds": 5,
+                "clientConfig": {"url": format!("https://localhost:{}/", hook.port), "caBundle": hook.ca},
+                "rules": [{"operations": ["UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["persistentvolumeclaims/status"]}]
+            }]
+        })).unwrap();
+        let claims = api.resource("", "persistentvolumeclaims").unwrap();
+        let source = snapshot_pair();
+        let mut legacy = legacy_claim("racy-status", "default", source.clone(), "dataSourceRef");
+        legacy = api
+            .store()
+            .create(
+                ObjectKey::new("", "persistentvolumeclaims", "default", "racy-status"),
+                legacy,
+            )
+            .unwrap();
+        let stored_before = legacy.clone();
+        let mut dry_body = legacy.clone();
+        dry_body["status"]["capacity"] = json!({"storage": "64Mi"});
+        dry_body["spec"]["dataSource"] = json!({"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "stolen"});
+        let dry_put = response_json(
+            api.update(
+                &claims,
+                Some("default"),
+                "racy-status",
+                Some("status"),
+                &request(
+                    Method::PUT,
+                    dry_body,
+                    "application/json",
+                    &[("dryRun", "All")],
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(dry_put["spec"]["dataSource"], source);
+        assert_eq!(dry_put["spec"]["dataSourceRef"], source);
+        assert_eq!(dry_put["status"]["capacity"]["storage"], "64Mi");
+        assert_eq!(dry_put["metadata"]["annotations"]["admitted"], "yes");
+        assert!(dry_put["spec"].get("volumeName").is_none());
+        assert_eq!(
+            api.get_object("", "persistentvolumeclaims", "default", "racy-status")
+                .unwrap(),
+            stored_before
+        );
+
+        let dry_patch = response_json(
+            api.patch(
+                &claims,
+                Some("default"),
+                "racy-status",
+                Some("status"),
+                &request(
+                    Method::PATCH,
+                    json!({"status": {"phase": "Pending", "capacity": {"storage": "32Mi"}}}),
+                    "application/merge-patch+json",
+                    &[("dryRun", "All")],
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(dry_patch["spec"]["dataSource"], source);
+        assert_eq!(dry_patch["spec"]["dataSourceRef"], source);
+        assert_eq!(dry_patch["status"]["capacity"]["storage"], "32Mi");
+        assert_eq!(dry_patch["metadata"]["annotations"]["admitted"], "yes");
+        assert_eq!(
+            api.get_object("", "persistentvolumeclaims", "default", "racy-status")
+                .unwrap(),
+            stored_before
+        );
+
+        let mut unconditional = stored_before.clone();
+        unconditional["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resourceVersion");
+        unconditional["status"]["capacity"] = json!({"storage": "64Mi"});
+        unconditional["spec"]["dataSource"] = json!({"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "stolen"});
+        unconditional["spec"]["resources"]["requests"]["storage"] = json!("64Mi");
+        let put = response_json(
+            api.update(
+                &claims,
+                Some("default"),
+                "racy-status",
+                Some("status"),
+                &request(Method::PUT, unconditional, "application/json", &[]),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(put["spec"]["dataSource"], source);
+        assert_eq!(put["spec"]["dataSourceRef"], source);
+        assert_eq!(put["spec"]["volumeName"], "bound-disk");
+        assert_eq!(put["spec"]["resources"]["requests"]["storage"], "2Gi");
+        assert_eq!(put["status"]["capacity"]["storage"], "64Mi");
+        assert_eq!(put["metadata"]["annotations"]["admitted"], "yes");
+        let stored = api
+            .get_object("", "persistentvolumeclaims", "default", "racy-status")
+            .unwrap();
+        assert!(stored["spec"].get("dataSource").is_none());
+        assert_eq!(stored["spec"]["dataSourceRef"], source);
+        assert_eq!(stored["spec"]["volumeName"], "bound-disk");
+        assert_eq!(stored["spec"]["resources"]["requests"]["storage"], "2Gi");
+        assert_eq!(stored["status"]["capacity"]["storage"], "64Mi");
+        assert_eq!(stored["metadata"]["annotations"]["admitted"], "yes");
+
+        let mut guarded =
+            legacy_claim("guarded-status", "default", source.clone(), "dataSourceRef");
+        guarded = api
+            .store()
+            .create(
+                ObjectKey::new("", "persistentvolumeclaims", "default", "guarded-status"),
+                guarded,
+            )
+            .unwrap();
+        guarded["status"]["capacity"] = json!({"storage": "64Mi"});
+        let conflict = api
+            .update(
+                &claims,
+                Some("default"),
+                "guarded-status",
+                Some("status"),
+                &request(Method::PUT, guarded, "application/json", &[]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.code, StatusCode::CONFLICT);
+        let guarded = api
+            .get_object("", "persistentvolumeclaims", "default", "guarded-status")
+            .unwrap();
+        assert_eq!(guarded["spec"]["volumeName"], "bound-disk");
+        assert_eq!(guarded["spec"]["resources"]["requests"]["storage"], "2Gi");
+        assert!(guarded["spec"].get("dataSource").is_none());
+        assert_eq!(guarded["spec"]["dataSourceRef"], source);
+        assert!(guarded["status"].get("capacity").is_none());
+        assert!(guarded["metadata"].get("annotations").is_none());
     }
 
     #[test]

@@ -90,9 +90,10 @@ pub(crate) fn protected_child(key: &crate::kube::store::ObjectKey, object: &Valu
 
 /// Pending claims that restore a snapshot this namespace is still waiting on.
 ///
-/// They have no PVC protection finalizer when nothing can bind them, but
-/// snapshot-controller v8.2.0 still treats `spec.dataSource` as a restore in
-/// progress and keeps the snapshot finalizer until the claim is gone.
+/// Snapshot-controller v8.2.0 treats a Pending claim's `spec.dataSource`
+/// as a restore in progress. Namespace deletion requests deletion of those
+/// claims even when they could eventually bind. The normal PVC delete path
+/// honors any protection finalizer already installed.
 fn pending_restore_claims(api: &ApiState, namespace: &str, snapshots: &BTreeSet<String>) -> Vec<crate::kube::store::ObjectKey> {
     if snapshots.is_empty() {
         return Vec::new();
@@ -111,10 +112,6 @@ fn pending_restore_claims(api: &ApiState, namespace: &str, snapshots: &BTreeSet<
         if phase != "Pending" && !phase.is_empty() {
             return None;
         }
-        let volume = s(&claim, "/spec/volumeName");
-        if !volume.is_empty() && api.get_object("", "persistentvolumes", "", volume).is_some() {
-            return None;
-        }
         Some(crate::kube::store::ObjectKey::new("", "persistentvolumeclaims", namespace, &util::name(&claim)))
     }).collect()
 }
@@ -131,10 +128,9 @@ pub(crate) fn reconcile_namespace(
     }
     let mut children = protected_children(api, namespace);
     // Snapshot controller v8.2.0 will not drop a snapshot finalizer while a
-    // Pending restore claim still names that snapshot. An empty storage
-    // class and no PV never receives the PVC protection finalizer, so the
-    // claim has to be deleted with the snapshot or the namespace waits
-    // across every resync.
+    // Pending restore claim still names the snapshot. Those claims join the
+    // deletion list with their Pods so namespace deletion can proceed even
+    // if provisioning or binding never completes.
     let snapshots = children
         .iter()
         .filter(|child| child.group == "snapshot.storage.k8s.io" && child.resource == "volumesnapshots")

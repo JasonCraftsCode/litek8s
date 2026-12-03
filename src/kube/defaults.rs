@@ -373,22 +373,49 @@ pub(crate) fn normalize_snapshot_source(obj: &mut Value) {
     set_default(spec, "dataSourceRef", local);
 }
 
-/// The snapshot source immutability compares. A same-namespace source has no
-/// namespace; a legacy cross-namespace `dataSourceRef` keeps its namespace.
-/// Name alone is not enough: `other/backup` and a local `backup` are different
-/// sources, as are two different namespaces with the same snapshot name.
-pub(crate) fn snapshot_source_identity(claim: &Value) -> Option<Value> {
-    let source = snapshot_source(claim)?;
+fn snapshot_reference_identity(source: &Value) -> Option<Value> {
+    if source.is_null()
+        || source["apiGroup"] != "snapshot.storage.k8s.io"
+        || source["kind"] != "VolumeSnapshot"
+    {
+        return None;
+    }
     let mut identity = serde_json::Map::new();
     for key in ["apiGroup", "kind", "name"] {
         if let Some(value) = source.get(key).filter(|value| !value.is_null()) {
             identity.insert(key.to_string(), value.clone());
         }
     }
-    if let Some(namespace) = source.get("namespace").and_then(Value::as_str).filter(|namespace| !namespace.is_empty()) {
+    if let Some(namespace) = source
+        .get("namespace")
+        .and_then(Value::as_str)
+        .filter(|namespace| !namespace.is_empty())
+    {
         identity.insert("namespace".into(), json!(namespace));
     }
     Some(Value::Object(identity))
+}
+
+/// The snapshot source immutability compares. A same-namespace source has no
+/// namespace; a legacy cross-namespace `dataSourceRef` keeps its namespace.
+/// Name alone is not enough: `other/backup` and a local `backup` are different
+/// sources, as are two different namespaces with the same snapshot name.
+///
+/// A legacy claim can store both fields naming different snapshots. The
+/// mismatch error is one string for every pair, so ratcheting that error
+/// would let a later update retarget either side. Both identities are part
+/// of the comparison. A pair that agrees still compares as one source, which
+/// is what a claim stored with only one of the fields becomes after defaulting.
+pub(crate) fn snapshot_source_identity(claim: &Value) -> Option<Value> {
+    let source = claim.pointer("/spec/dataSource").and_then(snapshot_reference_identity);
+    let reference = claim.pointer("/spec/dataSourceRef").and_then(snapshot_reference_identity);
+    match (source, reference) {
+        (Some(source), Some(reference)) if source != reference => {
+            Some(json!({"dataSource": source, "dataSourceRef": reference}))
+        }
+        (Some(source), _) | (_, Some(source)) => Some(source),
+        (None, None) => None,
+    }
 }
 
 /// Put the spec that was stored back. Status admission can see a webhook
