@@ -2216,14 +2216,21 @@ fn service_needs_health_port(spec: &Value) -> bool {
     spec["type"] == "LoadBalancer" && spec["externalTrafficPolicy"] == "Local"
 }
 
-fn clear_service_health_port(spec: &mut Value, old: Option<&Value>) {
-    if !service_needs_health_port(spec)
-        && old.is_some_and(|old| {
-            service_needs_health_port(&old["spec"])
-                && old["spec"]["healthCheckNodePort"] == spec["healthCheckNodePort"]
-        })
-        && let Some(spec) = spec.as_object_mut()
-    {
+fn service_health_port(spec: &Value) -> Option<i64> {
+    spec.get("healthCheckNodePort").and_then(Value::as_i64).filter(|port| *port != 0)
+}
+
+fn settle_service_health_port(spec: &mut Value, old: Option<&Value>) {
+    let Some(old) = old.map(|old| &old["spec"]).filter(|old| service_needs_health_port(old)) else {
+        return;
+    };
+    let prior = service_health_port(old);
+    let port = service_health_port(spec);
+    if service_needs_health_port(spec) {
+        if port.is_none() && let Some(prior) = prior {
+            spec["healthCheckNodePort"] = json!(prior);
+        }
+    } else if port == prior && let Some(spec) = spec.as_object_mut() {
         spec.remove("healthCheckNodePort");
     }
 }
@@ -4891,13 +4898,13 @@ impl ApiState {
             object["spec"] = old["spec"].clone();
         }
         if attrs.sub.is_none() && let Some(spec) = object.get_mut("spec") {
-            clear_service_health_port(spec, attrs.old);
+            settle_service_health_port(spec, attrs.old);
         }
         if let Some(allocation) = allocation && attrs.sub.is_none() {
             let current = super::store::service_port_uses(object);
             let old = attrs.old.map(super::store::service_port_numbers).unwrap_or_default();
             let mut held = allocation.pool.lock().unwrap();
-            for requested in current {
+            for requested in &current {
                 if old.contains(&requested.port) {
                     continue;
                 }
@@ -4912,6 +4919,16 @@ impl ApiState {
                     held.insert(claim.clone());
                     allocation.reserved.push(claim);
                 }
+            }
+            let spec = &mut object["spec"];
+            if service_needs_health_port(spec) && service_health_port(spec).is_none() {
+                let mut used = self.used_node_ports();
+                used.extend(current.iter().map(|port| port.port));
+                used.extend(held.iter().filter_map(|claim| claim.strip_prefix("port:")?.parse::<i64>().ok()));
+                spec["healthCheckNodePort"] = json!(allocate_service_port(
+                    i64::from(self.node_port_offset), allocation.dry_run, &old,
+                    &mut held, &mut allocation.reserved, &mut used,
+                )?);
             }
         }
         let key = key_for(attrs.rt, Some(attrs.namespace), attrs.name);
@@ -4932,7 +4949,7 @@ impl ApiState {
             spec["type"] = json!("ClusterIP");
         }
         let svc_type = spec["type"].as_str().unwrap_or("ClusterIP").to_string();
-        clear_service_health_port(spec, old);
+        settle_service_health_port(spec, old);
         if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
             for port in ports {
                 if port.get("protocol").is_none() {
@@ -5034,22 +5051,8 @@ impl ApiState {
                     *port,
                 );
             }
-            let health_required = service_needs_health_port(spec);
-            let old_health = old
-                .and_then(|old| old.pointer("/spec/healthCheckNodePort"))
-                .and_then(Value::as_i64)
-                .filter(|port| *port != 0);
-            let mut requested_health = spec
-                .get("healthCheckNodePort")
-                .and_then(Value::as_i64)
-                .filter(|port| *port != 0);
-            if requested_health.is_none() && health_required
-                && old.is_some_and(|old| service_needs_health_port(&old["spec"]))
-                && let Some(port) = old_health
-            {
-                spec["healthCheckNodePort"] = json!(port);
-                requested_health = Some(port);
-            }
+            let old_health = old.and_then(|old| service_health_port(&old["spec"]));
+            let requested_health = service_health_port(spec);
             if let Some(port) = requested_health {
                 if old_health != Some(port) && used.contains(&port) {
                     return Err(occupied_service_port(rt, &name, None, port));
@@ -5139,11 +5142,6 @@ impl ApiState {
                     used.insert(np);
                     port["nodePort"] = json!(np);
                 }
-            }
-            if health_required && requested_health.is_none() {
-                spec["healthCheckNodePort"] = json!(allocate_service_port(
-                    offset, *dry_run, &old_numbers, &mut pool, reserved, &mut used,
-                )?);
             }
         }
         if let Some(error) = super::store::introduced_service_port_conflict(obj, old) {
@@ -5761,30 +5759,28 @@ impl ApiState {
     /// Webhooks are awaited on this thread (`block_in_place`), so a
     /// controller waits for them as it would for an API call.
     fn admit_internal(
-        &self, write: &InternalAdmission<'_>, obj: Value, allocation: Option<&mut ServiceAllocation<'_>>,
+        &self, write: &InternalAdmission<'_>, mut obj: Value, allocation: Option<&mut ServiceAllocation<'_>>,
     ) -> Result<Value, ApiError> {
         let user = super::rbac::UserInfo { username: INTERNAL_USER.into(), ..Default::default() }.authenticated();
         let attrs = admission::Attributes {
             rt: write.rt, operation: write.operation, namespace: write.namespace, name: write.name,
             sub: write.sub, old: write.old, dry_run: false, user: Some(&user),
         };
-        if !admission::webhooks_configured(self) {
-            admission::validating_policies(self, &attrs, &obj)?;
-            return Ok(obj);
+        if admission::webhooks_configured(self)
+            && let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            return tokio::task::block_in_place(|| handle.block_on(async {
+                match allocation {
+                    Some(allocation) => admission::admit_allocated(&me, &attrs, obj, allocation).await,
+                    None => admission::admit(&me, &attrs, obj).await,
+                }
+            }));
         }
-        let me = self.me.get().and_then(std::sync::Weak::upgrade);
-        let handle = tokio::runtime::Handle::try_current().ok().filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-        let (Some(me), Some(handle)) = (me, handle) else {
-            // Only tests run the server this way.
-            admission::validating_policies(self, &attrs, &obj)?;
-            return Ok(obj);
-        };
-        tokio::task::block_in_place(|| handle.block_on(async {
-            match allocation {
-                Some(allocation) => admission::admit_allocated(&me, &attrs, obj, allocation).await,
-                None => admission::admit(&me, &attrs, obj).await,
-            }
-        }))
+        self.finalize_service_admission(&attrs, &mut obj, allocation)?;
+        admission::validating_policies(self, &attrs, &obj)?;
+        Ok(obj)
     }
 
     fn internal_rt(&self, group: &str, plural: &str) -> Result<ResourceType, ApiError> {
@@ -6361,6 +6357,47 @@ mod tests {
             "spec": {"type": "NodePort", "ports": [{"port": 81, "nodePort": 30080}]}
         })).unwrap();
         assert_eq!(reused["spec"]["ports"][0]["nodePort"], 30080);
+    }
+
+    #[tokio::test]
+    async fn admitted_local_service_preserves_or_allocates_its_health_port() {
+        use super::super::admission::tests::{review, server, url_hook, webhook_config};
+        use base64::Engine;
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let rt = api.builtin("", "services");
+        for (name, policy) in [("existing", "Local"), ("new-local", "Cluster")] {
+            api.create_object("", "services", Some("default"), json!({
+                "metadata": {"name": name},
+                "spec": {"type": "LoadBalancer", "externalTrafficPolicy": policy, "ports": [{"port": 80}]}
+            })).unwrap();
+        }
+        let key = |name| ObjectKey::new("", "services", "default", name);
+        let existing = service_health_port(&api.store.get(&key("existing")).unwrap()["spec"]).unwrap();
+        let hook = server(Duration::ZERO, Box::new(|_, request| {
+            let patch = base64::engine::general_purpose::STANDARD.encode(
+                br#"[{"op":"replace","path":"/spec/externalTrafficPolicy","value":"Local"}]"#);
+            review(request, json!({"allowed": true, "patchType": "JSONPatch", "patch": patch}))
+        })).await;
+        webhook_config(&api, true, "make-local", json!([url_hook("local.spec12.test", &hook, "/local", json!({
+            "rules": [{"operations": ["UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["services"]}]
+        }))]));
+
+        for name in ["existing", "new-local"] {
+            let mut patch = request(Method::PATCH, &format!("/api/v1/namespaces/default/services/{name}"));
+            patch.content_type = "application/merge-patch+json".into();
+            patch.body = Bytes::from_static(br#"{"spec":{"externalTrafficPolicy":"Cluster"}}"#);
+            assert_eq!(api.patch(&rt, Some("default"), name, None, &patch).await.unwrap().status(), StatusCode::OK);
+            let service = api.store.get(&key(name)).unwrap();
+            assert_eq!(service["spec"]["externalTrafficPolicy"], "Local");
+            let port = service_health_port(&service["spec"]).unwrap();
+            if name == "existing" {
+                assert_eq!(port, existing);
+            } else {
+                assert_ne!(port, existing);
+                assert_ne!(service["spec"]["ports"][0]["nodePort"], port);
+            }
+        }
     }
 
     #[tokio::test]
