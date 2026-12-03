@@ -197,14 +197,15 @@ start_home() { # name
 }
 
 tunnel() {
-  local pidfile="$STATE/tunnel.pid" key cluster
+  local pidfile="$STATE/tunnel.pid" key cluster port
   [[ -f "$pidfile" ]] && kill "$(cat "$pidfile")" 2>/dev/null || true
   key="$("$VM" key)"
+  port=$(cat "$WORK/vms/$SERVER/port")
   (
     while true; do
       ssh -i "$key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
         -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
-        -N -L "127.0.0.1:$KPORT:127.0.0.1:6443" -p "$(ssh_port "$SERVER")" bench@127.0.0.1 || true
+        -N -L "127.0.0.1:$KPORT:127.0.0.1:6443" -p "$port" bench@127.0.0.1 || true
       sleep 2
     done
   ) >/dev/null 2>&1 &
