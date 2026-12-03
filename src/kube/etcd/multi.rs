@@ -268,17 +268,23 @@ impl Multi {
                 range_end: keys.end(),
                 ..modification(&keys.objects, upper_bound)
             };
+            let mut writes = vec![put(&keys.identity, serde_json::to_vec(&candidate)?, 0)];
+            let signer = TokenSigner::from_key(&candidate.sa_key)?;
+            if let Some(record) = super::super::tls::client_ca_rotation::seed_shared(dir, &candidate.tls, &signer)? {
+                writes.push(put(&keys.human_client_ca, record, 0));
+            }
             let result = backend
                 .client
                 .txn(
                     vec![
                         version(&keys.identity, 0),
+                        version(&keys.human_client_ca, 0),
                         version(&keys.writer, 0),
                         version(&keys.importing, 0),
                         modification(&keys.revision_base, base_revision),
                         snapshot_fence,
                     ],
-                    vec![put(&keys.identity, serde_json::to_vec(&candidate)?, 0)],
+                    writes,
                 )
                 .await;
             if let Ok(response) = &result {

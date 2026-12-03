@@ -20,6 +20,7 @@ const STATE_FILE: &str = "client-ca-state.json";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct State {
     generation: u64,
+    prior_records: Vec<String>,
     active_seed: String,
     overlap: Option<Overlap>,
 }
@@ -66,6 +67,7 @@ impl State {
     fn original(stored: &Stored, signer: &TokenSigner) -> Self {
         Self {
             generation: 0,
+            prior_records: Vec::new(),
             active_seed: stored.client_ca_seed.clone().unwrap_or_else(|| STANDARD.encode(signer.seed("client-ca"))),
             overlap: None,
         }
@@ -96,6 +98,7 @@ impl State {
         let active = state.active()?;
         ensure!(
             matches!((state.generation % 3, &state.overlap), (0, None) | (1, Some(Overlap::Staged(_))) | (2, Some(Overlap::Retiring(_))))
+                && u64::try_from(state.prior_records.len()) == Ok(state.generation)
                 && state.generation != 0 && state.overlap_certificate()?.as_ref() != Some(&active.cert_der),
             "invalid human client CA rotation phase"
         );
@@ -109,8 +112,18 @@ impl State {
         }
     }
 
+    fn record_hash(&self) -> Result<String> {
+        Ok(fingerprint(&serde_json::to_vec(self)?))
+    }
+
+    fn descends_from(&self, previous: &Self) -> Result<bool> {
+        let index = usize::try_from(previous.generation).context("invalid prior client CA generation")?;
+        let hash = previous.record_hash()?;
+        Ok(self.prior_records.get(index) == Some(&hash))
+    }
+
     fn follows(&self, previous: &Self) -> Result<bool> {
-        if previous.generation.checked_add(1) != Some(self.generation) {
+        if previous.generation.checked_add(1) != Some(self.generation) || !self.descends_from(previous)? {
             return Ok(false);
         }
         Ok(match (&previous.overlap, &self.overlap) {
@@ -145,10 +158,7 @@ pub(crate) fn install_bootstrap(
     if let Some(bytes) = record {
         let incoming = State::parse(bytes, &stored, signer)?;
         ensure!(
-            local == incoming
-                || local.generation == 0
-                || incoming.follows(&local)?
-                || incoming.generation / 3 > local.generation / 3,
+            local == incoming || incoming.descends_from(&local)?,
             "the enrollment server has older or conflicting human client CA state"
         );
         if local != incoming {
@@ -177,13 +187,25 @@ pub(crate) fn reconcile(
     let shared = decode(shared)?;
     if local == shared {
         Ok(Reconcile::Unchanged)
-    } else if local.generation < shared.generation {
+    } else if shared.descends_from(&local)? {
         Ok(Reconcile::Receive)
     } else if local.follows(&shared)? {
         Ok(Reconcile::Publish)
     } else {
         anyhow::bail!("local and shared human client CA state disagree; stage each phase on all frontends before advancing")
     }
+}
+
+/// Seed the canonical etcd identity with a rotation from its existing
+/// standalone frontend. A fresh directory has no additional state to seed.
+pub(crate) fn seed_shared(data: &Path, identity: &[u8], signer: &TokenSigner) -> Result<Option<Vec<u8>>> {
+    let record = read_record(data)?;
+    if let Some(bytes) = &record {
+        let stored: Stored = serde_json::from_slice(identity)?;
+        let state = State::parse(bytes, &stored, signer)?;
+        ensure!(state.descends_from(&State::original(&stored, signer))?, "human client CA state does not match the original issuer");
+    }
+    Ok(record)
 }
 
 pub(crate) fn lock(data: &Path) -> Result<File> {
@@ -232,6 +254,7 @@ pub(crate) fn rotate(data: &Path, action: Action<'_>) -> Result<()> {
     let next_fingerprint = fingerprint(&next.cert_der);
     ensure!(bundle.previous != next_fingerprint, "rotation bundle repeats the previous issuer");
     let staged = Overlap::Staged(STANDARD.encode(&next.cert_der));
+    let previous_record = state.record_hash()?;
     match action {
         Action::Stage(_) => {
             ensure!(active_fingerprint == bundle.previous, "rotation bundle does not match the active issuer");
@@ -261,6 +284,7 @@ pub(crate) fn rotate(data: &Path, action: Action<'_>) -> Result<()> {
         Action::Generate(_) => unreachable!(),
     }
     state.generation = state.generation.checked_add(1).context("human client CA rotation generation exhausted")?;
+    state.prior_records.push(previous_record);
     let authentication = hex::encode(hmac::sign(&state_key(&stored, &signer), &serde_json::to_vec(&state)?).as_ref());
     save(data, &serde_json::to_vec(&Record { state, authentication })?)
 }

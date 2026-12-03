@@ -970,7 +970,7 @@ mod tests {
 
     #[tokio::test]
     async fn rotates_the_built_in_client_ca_without_rotating_cluster_keys() -> Result<()> {
-        use client_ca_rotation::{Action, Reconcile, install_bootstrap, read_record, reconcile, rotate};
+        use client_ca_rotation::{Action, Reconcile, install_bootstrap, read_record, reconcile, rotate, seed_shared};
 
         let directory = tempfile::tempdir()?;
         let data = directory.path();
@@ -991,11 +991,21 @@ mod tests {
         let staged = ServerTls::load_or_create(Some(data), &signer)?;
         assert_eq!(staged.client_ca().cert_pem(), original.cert_pem());
         let other = tempfile::tempdir()?;
-        for name in ["tls.json", "sa.key"] {
-            std::fs::copy(data.join(name), other.path().join(name))?;
+        let divergent = tempfile::tempdir()?;
+        for dest in [other.path(), divergent.path()] {
+            for name in ["tls.json", "sa.key"] {
+                std::fs::copy(data.join(name), dest.join(name))?;
+            }
         }
+        let other_bundle = divergent.path().join("rotation.json");
+        rotate(divergent.path(), Action::Generate(&other_bundle))?;
+        rotate(divergent.path(), Action::Stage(&other_bundle))?;
+        rotate(divergent.path(), Action::Activate(&other_bundle))?;
+        rotate(divergent.path(), Action::Retire(&other_bundle))?;
+        let divergent_record = read_record(divergent.path())?.unwrap();
         let staged_record = read_record(data)?.unwrap();
         install_bootstrap(other.path(), Some(&staged_record), &serving, &signer)?;
+        assert!(install_bootstrap(other.path(), Some(&divergent_record), &serving, &signer).is_err());
         assert!(matches!(reconcile(&serving, &signer, Some(&staged_record), None)?, Reconcile::Publish));
         let other_signer = crate::kube::sa_token::TokenSigner::load_or_create(None)?;
         assert!(reconcile(&serving, &other_signer, None, Some(&staged_record)).is_err());
@@ -1028,6 +1038,7 @@ mod tests {
         assert!(matches!(reconcile(&serving, &signer, None, Some(&retired_record))?, Reconcile::Receive));
         assert!(matches!(reconcile(&serving, &signer, Some(&activated_record), Some(&retired_record))?, Reconcile::Receive));
         assert!(reconcile(&serving, &signer, Some(&retired_record), None).is_err());
+        assert_eq!(seed_shared(data, &serving, &signer)?, Some(retired_record.clone()));
         install_bootstrap(other.path(), Some(&retired_record), &serving, &signer)?;
         let retired = ServerTls::load_or_create(Some(data), &signer)?;
         assert!(!accepted(&retired, original).await?);
@@ -1035,6 +1046,14 @@ mod tests {
         assert_eq!(serving, std::fs::read(data.join("tls.json"))?);
         let after = crate::kube::sa_token::TokenSigner::load_or_create(Some(data))?;
         assert_eq!(after.verify(&token, false).unwrap()["sub"], "system:serviceaccount:default:default");
+
+        let second_rotation = data.join("another-rotation.json");
+        rotate(data, Action::Generate(&second_rotation))?;
+        rotate(data, Action::Stage(&second_rotation))?;
+        rotate(data, Action::Activate(&second_rotation))?;
+        let later = read_record(data)?.unwrap();
+        install_bootstrap(other.path(), Some(&later), &serving, &signer)?;
+        assert_eq!(read_record(other.path())?, Some(later));
         Ok(())
     }
 
