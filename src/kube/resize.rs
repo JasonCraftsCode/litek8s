@@ -352,10 +352,12 @@ pub(crate) fn request_map(resources: &Value) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-pub(crate) fn cpu_request(resources: &Value) -> Option<i64> {
+/// Kubernetes allocates minimum CPU shares when no request is specified.
+pub(crate) fn cpu_request(resources: &Value) -> i64 {
     resources
         .pointer("/requests/cpu")
         .and_then(quantity::nonnegative_milli_value)
+        .unwrap_or_default()
 }
 
 pub(crate) fn cpu_limit(resources: &Value) -> Option<i64> {

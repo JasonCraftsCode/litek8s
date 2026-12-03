@@ -886,7 +886,7 @@ impl CrunPods {
 fn resize_settings(actual: &Value, desired: &Value, interrupted: &[String]) -> Value {
     use crate::kube::resize;
     let settings = |resources| {
-        spec::workload_resources(resize::memory_limit(resources), resize::cpu_limit(resources), resize::cpu_request(resources))
+        spec::workload_resources(resize::memory_limit(resources), resize::cpu_limit(resources), Some(resize::cpu_request(resources)))
     };
     let old = settings(actual);
     let new = settings(desired);
@@ -922,6 +922,8 @@ fn pod_resize_cgroup_settings_handle_equivalence_and_memory_usage() -> Result<()
     let cpu = |req, limit| json!({"requests":{"cpu":req}, "limits":{"cpu":limit}});
     // Both configurations hit the minimum effective quota.
     assert_eq!(resize_settings(&cpu("2m", "10m"), &cpu("1m", "5m"), &[]), json!({}));
+    assert_eq!(resize_settings(&json!({"requests":{"cpu":"250m"}}), &json!({}), &[]), json!({"cpu":{"shares":2}}));
+    assert_eq!(resize_settings(&json!({}), &json!({"requests":{"cpu":"1m"}}), &[]), json!({}));
     let desired = json!({"requests":{"cpu":"250m"}, "limits":{"cpu":"500m", "memory":"32Mi"}});
     let settings = resize_settings(&json!({}), &desired, &[]);
     assert_eq!(settings, json!({

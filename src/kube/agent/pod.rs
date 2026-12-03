@@ -2846,7 +2846,7 @@ impl<R: PodRuntime> Worker<R> {
                 limit("cpu").map(|m| (m * 1_000_000) as i64)
             },
             cpu_request_milli: if let Some(resources) = &resources {
-                resize::cpu_request(resources)
+                Some(resize::cpu_request(resources))
             } else {
                 spec.pointer("/resources/requests/cpu")
                     .or_else(|| spec.pointer("/resources/limits/cpu"))
