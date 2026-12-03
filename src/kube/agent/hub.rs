@@ -11,7 +11,8 @@
 //! (after a grace period, so a laptop that sleeps or a node that restarts
 //! quickly keeps its pods).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,12 +25,16 @@ use tokio::sync::mpsc;
 
 use super::device_plugin::{self, Resources};
 use super::netpol::{self, PodRules};
-use super::overlay::{ANNOTATION_ENDPOINT, ANNOTATION_PUBLIC_KEY, NodePeer};
-use super::relay::{self, MeshNode, Route};
+use super::overlay::{
+    ANNOTATION_ENDPOINT, ANNOTATION_HOST_SOURCE, ANNOTATION_HOST_SOURCE_SESSION,
+    ANNOTATION_HOST_SOURCES_APPLIED, ANNOTATION_PUBLIC_KEY, HostSourceMapping, NodePeer,
+};
 use super::protocol::{Frame, Message, read_frame, write_frame};
+use super::relay::{self, MeshNode, Route};
+use crate::integrations::CloudProvider;
 use crate::kube::certificates;
 use crate::kube::controllers::{local_volume, util};
-use crate::kube::server::ApiState;
+use crate::kube::server::{ApiError, ApiState};
 use crate::kube::store::EventType;
 
 /// What a relayed stream delivers to the API handler.
@@ -201,7 +206,7 @@ impl AgentHub {
             Ok(Ok(Some(Frame::Control(Message::Hello { node, features })))) => (node, features),
             _ => bail!("agent did not say hello"),
         };
-        let (node, features) = node;
+        let (mut node, features) = node;
         let local_backing = features.iter().any(|feature| feature == super::protocol::LOCAL_BACKING_FEATURE);
         let node_name = util::name(&node);
         if node_name.is_empty() {
@@ -215,15 +220,32 @@ impl AgentHub {
         if network_profile != expected {
             bail!("agent Pod network profile {network_profile} does not match cluster profile {expected}");
         }
+        let bundled_routes = api.integrations().pod_routes_owner.is_bundled();
+        let overlay_feature = features.iter().any(|f| f == super::OVERLAY_STATUS_FEATURE);
+        if !bundled_routes && (overlay_feature || node["metadata"]["annotations"].get(ANNOTATION_PUBLIC_KEY).is_some()) {
+            bail!("node {node_name} has WireGuard enabled but the cluster uses external Pod routes; rejoin without WireGuard");
+        }
         let service_dataplane = api.node_integrations.service_dataplane;
         let announced = node.pointer("/metadata/annotations").and_then(|a| a.get(super::ANNOTATION_SERVICE_DATAPLANE)).and_then(Value::as_str).unwrap_or("builtin");
         if announced != service_dataplane.name() {
             bail!("agent Service dataplane {announced} does not match cluster dataplane {}", service_dataplane.name());
         }
+        if service_dataplane.is_builtin()
+            && api.integrations().loadbalancer_owner == crate::integrations::LoadBalancerOwner::External
+            && !features.iter().any(|f| f == super::protocol::LOAD_BALANCER_OWNER_FEATURE)
+        {
+            eprintln!("apiserver: upgrade node {node_name} to enforce external LoadBalancer ownership on its listeners");
+        }
         if api.integrations().enable_csi && !features.iter().any(|feature| feature == super::csi::FEATURE)
             && api.get_object(crate::kube::controllers::csi::GROUP, "csinodes", "", &node_name).is_some()
         {
             super::csi::server::update_node(&api, &node_name, &[])?;
+        }
+        // A confirmation belongs to the connection that installed the rules.
+        // Ignore any applied state supplied as part of a Node registration.
+        let source_session = bundled_routes.then(|| host_source_session(&node)).flatten();
+        if let Some(annotations) = node["metadata"]["annotations"].as_object_mut() {
+            annotations.remove(ANNOTATION_HOST_SOURCES_APPLIED);
         }
         if expected == super::kube_router::PROFILE {
             let mut initial = node.clone();
@@ -268,12 +290,14 @@ impl AgentHub {
                 cluster_dns: dns_ip.is_some(),
                 cluster_dns_ip: dns_ip.filter(|ip| !ip.is_unspecified() && !ip.is_loopback()),
                 obs: api.obs.get().filter(|_| features.iter().any(|f| f == "metrics")).map(|o| o.settings()),
-                overlay_status: features.iter().any(|f| f == super::OVERLAY_STATUS_FEATURE),
+                overlay_status: bundled_routes && overlay_feature,
+                host_source_ack: source_session.is_some(),
                 network_policy: features.iter().any(|f| f == netpol::FEATURE),
                 pod_events: features.iter().any(|f| f == super::protocol::POD_EVENTS_FEATURE),
                 csi_enabled: api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE),
                 service_snapshot,
                 device_plugin_reports,
+                loadbalancer_owner: Some(api.integrations().loadbalancer_owner),
             }))
             .await;
         let policies = features.iter().any(|f| f == netpol::FEATURE);
@@ -329,7 +353,17 @@ impl AgentHub {
                             obs.ingest_node(&node_name, ts, series, values, &mut metric_ids);
                         }
                     }
-                    Frame::Control(Message::OverlayStatus { peers }) => overlay_report(&api, &node_name, &peers),
+                    Frame::Control(Message::OverlayStatus { peers }) => {
+                        if bundled_routes {
+                            overlay_report(&api, &node_name, &peers);
+                        }
+                    }
+                    Frame::Control(Message::HostSourcesApplied { sources }) => {
+                        if let Some(session) = source_session {
+                            record_host_sources(&api, &node_name, session, &sources);
+                        }
+                    }
+
                     Frame::Control(Message::PodEvent { namespace, name, uid, event_type, reason, message }) => {
                         // Only for a pod this node runs, and the same instance.
                         if let Some(pod) = api.get_object("", "pods", &namespace, &name).filter(|p| util::uid(p) == uid && util::s(p, "/spec/nodeName") == node_name) {
@@ -363,6 +397,9 @@ impl AgentHub {
                 nodes.remove(&node_name);
             }
         }
+        if let Some(session) = source_session {
+            record_host_sources(&api, &node_name, session, &BTreeMap::new());
+        }
         streams.lock().unwrap().clear();
         if let Some(obs) = api.obs.get() {
             obs.node_gone(&node_name);
@@ -372,12 +409,34 @@ impl AgentHub {
     }
 }
 
-/// Create or refresh the Node object an agent describes, keeping labels,
-/// taints and other fields users set on it.
-fn register_node(api: &ApiState, node: &Value) -> Result<()> {
+/// Create or refresh the Node an agent describes. Retry against the latest
+/// object if a controller writes between the read and either update.
+fn register_node(api: &ApiState, node: &Value) -> Result<(), ApiError> {
     let name = util::name(node);
-    let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
-    let current = match api.get_object("", "nodes", "", &name) {
+    let external_cloud = api.integrations().cloud_provider == CloudProvider::External;
+    let mut node = node.clone();
+    let provided_ip = node.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut)
+        .and_then(|annotations| annotations.remove(crate::kube::join::PROVIDED_NODE_IP));
+    let provided_ip = provided_ip.as_ref().and_then(Value::as_str)
+        .filter(|address| crate::kube::join::valid_provided_node_ip_annotation(address));
+    if external_cloud && let Some(labels) = node.pointer_mut("/metadata/labels").and_then(Value::as_object_mut) {
+        labels.retain(|key, _| {
+            !matches!(key.as_str(), "node.kubernetes.io/instance-type" | "beta.kubernetes.io/instance-type")
+                && !key.starts_with("topology.kubernetes.io/")
+                && !key.starts_with("failure-domain.beta.kubernetes.io/")
+        });
+    }
+    let mut retries = 7;
+    loop {
+        match refresh_node(api, &name, &node, external_cloud, provided_ip) {
+            Err(e) if retries > 0 && (e.is_conflict() || e.is_already_exists() || e.is_not_found()) => retries -= 1,
+            result => return result,
+        }
+    }
+}
+
+fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool, provided_ip: Option<&str>) -> Result<(), ApiError> {
+    let current = match api.get_object("", "nodes", "", name) {
         Some(existing) => {
             let mut updated = existing.clone();
             for field in ["labels", "annotations"] {
@@ -386,7 +445,12 @@ fn register_node(api: &ApiState, node: &Value) -> Result<()> {
                         updated["metadata"][field] = json!({});
                     }
                     for (k, v) in values {
-                        updated["metadata"][field][k] = v.clone();
+                        let agent_annotation = field == "annotations" && k.starts_with("litek8s.dev/");
+                        let agent_label = field == "labels"
+                            && matches!(k.as_str(), "kubernetes.io/arch" | "kubernetes.io/os" | "beta.kubernetes.io/arch" | "beta.kubernetes.io/os");
+                        if !external_cloud || agent_annotation || agent_label || updated["metadata"][field].get(k).is_none() {
+                            updated["metadata"][field][k] = v.clone();
+                        }
                     }
                 }
             }
@@ -395,24 +459,65 @@ fn register_node(api: &ApiState, node: &Value) -> Result<()> {
             {
                 annotations.remove(super::ANNOTATION_SERVICE_DATAPLANE);
             }
-            // A node's pod CIDR is the one it joined with.
-            if util::s(&updated, "/spec/podCIDR").is_empty() {
-                if let Some(cidr) = node.pointer("/spec/podCIDR") {
-                    updated["spec"]["podCIDR"] = cidr.clone();
-                    updated["spec"]["podCIDRs"] = node.pointer("/spec/podCIDRs").cloned().unwrap_or_else(|| json!([cidr]));
+            // The current agent announces this capability on every connection.
+            if let Some(annotations) = updated["metadata"]["annotations"].as_object_mut() {
+                if node["metadata"]["annotations"].get(ANNOTATION_HOST_SOURCE).is_none() {
+                    annotations.remove(ANNOTATION_HOST_SOURCE);
+                }
+                if host_source_session(node).is_none() {
+                    annotations.remove(ANNOTATION_HOST_SOURCE_SESSION);
+                }
+                annotations.remove(ANNOTATION_HOST_SOURCES_APPLIED);
+            }
+            if !api.integrations().pod_routes_owner.is_bundled()
+                && let Some(annotations) = updated.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut)
+            {
+                for key in [ANNOTATION_PUBLIC_KEY, ANNOTATION_ENDPOINT, relay::ANNOTATION_PEERS, relay::ANNOTATION_ROUTES, ANNOTATION_HOST_SOURCE, ANNOTATION_HOST_SOURCE_SESSION] {
+                    annotations.remove(key);
                 }
             }
+            // A node's pod CIDR is the one it joined with.
+            if util::s(&updated, "/spec/podCIDR").is_empty() && let Some(cidr) = node.pointer("/spec/podCIDR") {
+                updated["spec"]["podCIDR"] = cidr.clone();
+                updated["spec"]["podCIDRs"] = node.pointer("/spec/podCIDRs").cloned().unwrap_or_else(|| json!([cidr]));
+            }
+            if external_cloud && crate::kube::join::cloud_uninitialized(&updated) {
+                crate::kube::join::advertise_provided_node_ip(&mut updated, provided_ip);
+            }
             if updated != existing {
-                api.update_object("", "nodes", updated).map_err(|e| anyhow::anyhow!("{e}"))?
+                api.update_object("", "nodes", updated)?
             } else {
                 existing
             }
         }
-        None => api
-            .create_object("", "nodes", None, node.clone())
-            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        None => crate::kube::join::create_agent_node(api, node.clone(), provided_ip)?,
     };
-    util::write_status(api, "", "nodes", &current, status).map_err(|e| anyhow::anyhow!("{e}"))
+    let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
+    util::write_status(api, "", "nodes", &current, node_status(api, &current, status))
+}
+
+fn node_status(api: &ApiState, current: &Value, mut announced: Value) -> Value {
+    let external_cloud = api.integrations().cloud_provider == CloudProvider::External;
+    if !external_cloud && api.integrations().pod_routes_owner.is_bundled() {
+        return announced;
+    }
+    let Some(fields) = announced.as_object_mut() else { return current["status"].clone() };
+    if external_cloud && current["status"]["addresses"].as_array().is_some_and(|addresses| !addresses.is_empty()) {
+        fields.insert("addresses".into(), current["status"]["addresses"].clone());
+    }
+    if let Some(previous) = current["status"].as_object() {
+        for (field, value) in previous {
+            fields.entry(field).or_insert_with(|| value.clone());
+        }
+    }
+    if let (Some(conditions), Some(previous)) = (fields.get_mut("conditions").and_then(Value::as_array_mut), current["status"]["conditions"].as_array()) {
+        for condition in previous {
+            if !conditions.iter().any(|new| new["type"] == condition["type"]) {
+                conditions.push(condition.clone());
+            }
+        }
+    }
+    announced
 }
 
 fn write_device_resources(api: &ApiState, node: &str, previous: &Resources, resources: &Resources) -> Result<()> {
@@ -505,7 +610,7 @@ fn ensure_ready(api: &ApiState, node: &str, announced: &Value) -> bool {
         c["lastHeartbeatTime"] = json!(now);
         c["lastTransitionTime"] = json!(now);
     }
-    util::write_status(api, "", "nodes", &current, status).is_ok()
+    util::write_status(api, "", "nodes", &current, node_status(api, &current, status)).is_ok()
 }
 
 fn mark_runtime_unready(api: &ApiState, node: &str) {
@@ -530,6 +635,58 @@ fn set_runtime_unready(status: &mut Value) -> bool {
     true
 }
 
+fn peer_node_ips(node: &Value) -> Vec<Ipv4Addr> {
+    let mut internal = BTreeSet::new();
+    let mut external = BTreeSet::new();
+    for address in node.pointer("/status/addresses").and_then(Value::as_array).into_iter().flatten() {
+        let Ok(ip) = util::s(address, "/address").parse::<Ipv4Addr>() else { continue };
+        match util::s(address, "/type") {
+            "InternalIP" => {
+                internal.insert(ip);
+            }
+            "ExternalIP" => {
+                external.insert(ip);
+            }
+            _ => {}
+        }
+    }
+    external.retain(|ip| !internal.contains(ip));
+    internal.into_iter().chain(external).collect()
+}
+
+#[derive(PartialEq, Eq)]
+struct PeerSnapshot {
+    overlay: Vec<NodePeer>,
+    relay: bool,
+    node_port_ips: Vec<Ipv4Addr>,
+}
+
+impl PeerSnapshot {
+    fn message(&self, service_sync: bool) -> Message {
+        Message::Peers {
+            peers: self.overlay.clone(),
+            relay: self.relay,
+            node_port_ips: self.node_port_ips.clone(),
+            service_sync,
+        }
+    }
+}
+
+fn peer_snapshot(api: &ApiState, node: &str) -> PeerSnapshot {
+    if api.integrations().pod_routes_owner.is_bundled() {
+        let (overlay, relay) = overlay_peers(api, node);
+        return PeerSnapshot { overlay, relay, node_port_ips: Vec::new() };
+    }
+    let mut node_port_ips = BTreeSet::new();
+    if api.node_integrations.service_dataplane.is_builtin() {
+        let (nodes, _) = api.store().list("", "nodes", None);
+        for peer in nodes.iter().filter(|peer| util::name(peer) != node) {
+            node_port_ips.extend(peer_node_ips(peer));
+        }
+    }
+    PeerSnapshot { overlay: Vec::new(), relay: false, node_port_ips: node_port_ips.into_iter().collect() }
+}
+
 /// The overlay as `node` should set it up: every other node (key,
 /// endpoints, CIDR, and the relay to go through when there is no direct
 /// path), and whether `node` relays for others.
@@ -539,7 +696,7 @@ fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
     let mesh: Vec<MeshNode> = members.iter().filter_map(|n| MeshNode::from_node(n)).collect();
     let routes = relay::routes_for(&mesh, node);
     let relays = mesh.iter().find(|m| m.name == node).is_some_and(|m| m.relay);
-    let peers = members
+    let mut peers: Vec<_> = members
         .iter()
         .filter_map(|n| {
             let annotation = |k: &str| n.pointer("/metadata/annotations").and_then(|a| a.get(k)).and_then(Value::as_str).map(str::to_string);
@@ -548,10 +705,20 @@ fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
                 Some(Route::Via(r)) => Some(r.clone()),
                 _ => None,
             };
+            let node_ips = peer_node_ips(n);
+            let host_source = annotation(ANNOTATION_HOST_SOURCE).and_then(|ip| ip.parse().ok())
+                .filter(|ip| node_ips.contains(ip) && super::overlay::usable_node_ip(*ip));
             Some(NodePeer {
                 public_key: annotation(ANNOTATION_PUBLIC_KEY)?,
                 endpoint: annotation(ANNOTATION_ENDPOINT)?,
                 pod_cidr: util::s(n, "/spec/podCIDR").to_string(),
+                node_ips,
+                host_source,
+                host_source_session: host_source_session(n),
+                confirmed_host_source: host_source_session(n).and_then(|session| {
+                    let applied: AppliedHostSources = serde_json::from_str(&annotation(ANNOTATION_HOST_SOURCES_APPLIED)?).ok()?;
+                    (applied.session == session).then(|| applied.sources.get(node).copied()).flatten()
+                }),
                 endpoints: relay::observed_endpoints(&mesh, &name),
                 via,
                 server: mesh.iter().any(|m| m.name == name && m.server),
@@ -559,7 +726,49 @@ fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
             })
         })
         .collect();
+    let origin = peers.iter().find(|peer| peer.name == node).and_then(NodePeer::host_source_mapping);
+    for peer in &mut peers {
+        if peer.confirmed_host_source != origin {
+            peer.confirmed_host_source = None;
+        }
+    }
     (peers, relays)
+}
+
+fn host_source_session(node: &Value) -> Option<u64> {
+    node.pointer("/metadata/annotations")?.get(ANNOTATION_HOST_SOURCE_SESSION)?.as_str()?.parse().ok()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AppliedHostSources<T = BTreeMap<String, HostSourceMapping>> {
+    session: u64,
+    sources: T,
+}
+
+/// Publish via the Node so agents attached to different HA servers see the
+/// same confirmations. A replaced or disconnected session cannot overwrite
+/// the new connection's report.
+fn record_host_sources(api: &ApiState, node: &str, session: u64, sources: &BTreeMap<String, HostSourceMapping>) {
+    let value = (!sources.is_empty()).then(|| serde_json::to_string(&AppliedHostSources { session, sources }).unwrap());
+    for _ in 0..5 {
+        let Some(mut obj) = api.get_object("", "nodes", "", node) else { return };
+        if host_source_session(&obj) != Some(session) {
+            return;
+        }
+        let Some(annotations) = obj["metadata"]["annotations"].as_object_mut() else { return };
+        if annotations.get(ANNOTATION_HOST_SOURCES_APPLIED).and_then(Value::as_str) == value.as_deref() {
+            return;
+        }
+        match &value {
+            Some(value) => annotations.insert(ANNOTATION_HOST_SOURCES_APPLIED.into(), json!(value)),
+            None => annotations.remove(ANNOTATION_HOST_SOURCES_APPLIED),
+        };
+        match api.update_object("", "nodes", obj) {
+            Ok(_) => return,
+            Err(e) if e.is_conflict() => continue,
+            Err(e) => return eprintln!("apiserver: could not record host sources on {node}: {e}"),
+        }
+    }
 }
 
 /// Set an annotation of a Node unless it already has that value.
@@ -789,8 +998,8 @@ async fn feed_pods(
     csi: bool,
 ) {
     let mut sent: HashMap<String, Value> = HashMap::new();
-    let track_services = api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
     let bundled_services = api.node_integrations.service_dataplane.is_builtin();
+    let track_services = bundled_services || api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
     let mut service_names = HashSet::new();
     let mut observed_rv = api.store().current_rv();
     'resync: loop {
@@ -814,8 +1023,8 @@ async fn feed_pods(
         let mut previous_pods = std::mem::take(&mut sent);
         // Pods on this node per namespace, to forward only relevant changes.
         let mut namespaces: HashMap<String, usize> = HashMap::new();
-        let mut peers = overlay_peers(&api, &node);
-        if tx.send(Frame::Control(Message::Peers { peers: peers.0.clone(), relay: peers.1 })).await.is_err() {
+        let mut peers = peer_snapshot(&api, &node);
+        if tx.send(Frame::Control(peers.message(true))).await.is_err() {
             return;
         }
         let mut policy = policies.map(|guards| PolicyFeed { guards, ..Default::default() });
@@ -1016,12 +1225,12 @@ async fn feed_pods(
                     service_update(&api, &event.key.namespace, &event.key.name, bundled_services)
                 }
                 ("", "nodes") => {
-                    let now = overlay_peers(&api, &node);
+                    let now = peer_snapshot(&api, &node);
                     if now == peers {
                         continue;
                     }
                     peers = now;
-                    Message::Peers { peers: peers.0.clone(), relay: peers.1 }
+                    peers.message(false)
                 }
                 ("", resource @ ("configmaps" | "secrets" | "persistentvolumeclaims"))
                     if event.event != EventType::Deleted
@@ -1867,6 +2076,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_service_resync_is_bracketed_by_the_feed() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let (tx, mut rx) = mpsc::channel(32);
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            // Finish the first sync, then install a store snapshot without
+            // Services. The same connection sends a new full sync.
+            while !matches!(rx.recv().await.unwrap(), Frame::Control(Message::SyncDone)) {}
+            api.store().restore(Vec::new(), api.store().current_rv() + 1);
+            assert!(matches!(rx.recv().await.unwrap(), Frame::Control(Message::Peers { service_sync: true, .. })));
+            while let Some(frame) = rx.recv().await {
+                match frame {
+                    Frame::Control(Message::ServiceUpdate { service: Some(_), .. }) => panic!("nonempty Service snapshot"),
+                    Frame::Control(Message::SyncDone) => return,
+                    _ => {}
+                }
+            }
+            panic!("feed stopped during resync");
+        }).await.unwrap();
+        feed.abort();
+    }
+
+    #[tokio::test]
+    async fn host_source_confirmations_follow_the_current_origin_and_destination_sessions() {
+        async fn connect(
+            api: &Arc<ApiState>, name: &str, index: u8, session: Option<u64>,
+        ) -> (tokio::io::ReadHalf<tokio::io::DuplexStream>, tokio::io::WriteHalf<tokio::io::DuplexStream>) {
+            let ip = format!("192.0.2.{index}");
+            let key = crate::vpn::KeyPair::generate().public().into_inner();
+            let mut node = json!({
+                "metadata": {"name": name, "annotations": {
+                    ANNOTATION_PUBLIC_KEY: key,
+                    ANNOTATION_ENDPOINT: format!("{ip}:51820"),
+                    ANNOTATION_HOST_SOURCE: ip,
+                }},
+                "spec": {"podCIDR": format!("10.42.{index}.0/24")},
+                "status": {"addresses": [{"type": "InternalIP", "address": ip}]},
+            });
+            if let Some(session) = session {
+                node["metadata"]["annotations"][ANNOTATION_HOST_SOURCE_SESSION] = json!(session.to_string());
+            }
+            let (agent, server) = tokio::io::duplex(1 << 16);
+            tokio::spawn(AgentHub::serve_agent(api.clone(), server, "192.0.2.10".into(), 6443, None));
+            let (mut r, mut w) = tokio::io::split(agent);
+            write_frame(&mut w, &Frame::Control(Message::Hello { node, features: vec![] })).await.unwrap();
+            let messages = until(&mut r, |msg| matches!(msg, Message::SyncDone)).await;
+            assert!(matches!(messages[0], Message::Welcome { host_source_ack, .. } if host_source_ack == session.is_some()));
+            (r, w)
+        }
+
+        async fn confirm(
+            r: &mut tokio::io::ReadHalf<tokio::io::DuplexStream>,
+            w: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            mapping: HostSourceMapping,
+        ) {
+            let sources = BTreeMap::from([("origin".into(), mapping)]);
+            write_frame(w, &Frame::Control(Message::HostSourcesApplied { sources })).await.unwrap();
+            write_frame(w, &Frame::Control(Message::Heartbeat)).await.unwrap();
+            while !matches!(read_frame(r).await.unwrap().unwrap(), Frame::Control(Message::HeartbeatAck)) {}
+        }
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let (mut origin, _origin_write) = connect(&api, "origin", 1, Some(10)).await;
+            let (_legacy_dest, _legacy_write) = connect(&api, "dest", 2, None).await;
+            let destination = || overlay_peers(&api, "origin").0.into_iter().find(|peer| peer.name == "dest").unwrap();
+            assert!(destination().host_source.is_some());
+            assert_eq!(destination().confirmed_host_source, None);
+
+            let (mut old_dest, mut old_write) = connect(&api, "dest", 2, Some(20)).await;
+            let mapping = HostSourceMapping { overlay: [10, 42, 1, 0].into(), source: [192, 0, 2, 1].into(), session: 10 };
+            confirm(&mut old_dest, &mut old_write, mapping).await;
+            until(&mut origin, |msg| matches!(msg, Message::Peers { peers, .. }
+                if peers.iter().any(|peer| peer.name == "dest" && peer.confirmed_host_source == Some(mapping)))).await;
+
+            let (_new_origin, _new_origin_write) = connect(&api, "origin", 1, Some(11)).await;
+            assert_eq!(destination().confirmed_host_source, None);
+            let next = HostSourceMapping { session: 11, ..mapping };
+            let (mut dest, mut dest_write) = connect(&api, "dest", 2, Some(21)).await;
+            confirm(&mut old_dest, &mut old_write, next).await;
+            assert_eq!(destination().confirmed_host_source, None);
+            confirm(&mut dest, &mut dest_write, next).await;
+            assert_eq!(destination().confirmed_host_source, Some(next));
+            confirm(&mut old_dest, &mut old_write, mapping).await;
+            assert_eq!(destination().confirmed_host_source, Some(next));
+
+            let (_legacy_replacement, _legacy_replacement_write) = connect(&api, "dest", 2, None).await;
+            assert_eq!(destination().confirmed_host_source, None);
+            confirm(&mut dest, &mut dest_write, next).await;
+            assert_eq!(destination().confirmed_host_source, None);
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_lagged_feed_recovers_explicit_zero_grace_from_history() {
         let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
         api.create_object("", "namespaces", None, json!({"metadata": {"name": "shop"}})).unwrap();
@@ -2170,5 +2473,23 @@ mod tests {
         assert!(matches!(msgs[0], Message::Welcome { network_policy: false, .. }));
         assert!(!msgs.iter().any(|m| rules_of(m).is_some()));
         server.abort();
+    }
+
+    #[test]
+    fn peer_node_ips_orders_internal_before_external() {
+        let node = json!({
+            "status": {
+                "addresses": [
+                    {"type": "ExternalIP", "address": "20.0.0.1"},
+                    {"type": "Hostname", "address": "lk1"},
+                    {"type": "InternalIP", "address": "192.168.77.81"},
+                    {"type": "ExternalIP", "address": "192.168.77.81"}
+                ]
+            }
+        });
+        assert_eq!(
+            peer_node_ips(&node),
+            [Ipv4Addr::new(192, 168, 77, 81), Ipv4Addr::new(20, 0, 0, 1)]
+        );
     }
 }

@@ -102,6 +102,8 @@ pub struct Cluster {
     session: u64,
     seq: AtomicU64,
     inflight: Mutex<BTreeSet<u64>>,
+    store: std::sync::Weak<Store>,
+    service_writes: tokio::sync::Mutex<()>,
     reads: ReadBatcher,
     leader: watch::Receiver<bool>,
     /// Serialize membership changes with the submission of guarded entries.
@@ -436,6 +438,8 @@ impl Cluster {
             session: sm::rand_u64(),
             seq: AtomicU64::new(0),
             inflight: Mutex::default(),
+            store: Arc::downgrade(&store),
+            service_writes: Default::default(),
             reads: ReadBatcher::default(),
             leader: leader_rx,
             membership_lock: Default::default(),
@@ -634,7 +638,32 @@ impl Cluster {
         }
     }
 
+    async fn propose_with_service_ports(&self, mutation: Mutation, object: Value) -> Result<Value, StoreError> {
+        // The whole HTTP request already runs on the leader. Serialize the
+        // allocation check and proposal there. Every replica, including older
+        // versions, can then apply the same legacy mutation.
+        let _guard = self.service_writes.lock().await;
+        let unavailable = |why: &str| StoreError::Unavailable(why.into());
+        let metrics = self.raft.metrics();
+        let term = metrics.borrow().current_term;
+        let index = tokio::time::timeout(READ_TIMEOUT, self.leader_read_index()).await
+            .map_err(|_| unavailable("timed out confirming the Service writer"))?
+            .map_err(StoreError::Unavailable)?;
+        // A prior proposal could have outlived its HTTP request. Include all
+        // entries already in the local log in the allocation check.
+        if !self.wait_applied(index, READ_TIMEOUT).await {
+            return Err(unavailable("timed out waiting for pending Service writes"));
+        }
+        let store = self.store.upgrade().ok_or_else(|| unavailable("this server is shutting down"))?;
+        store.check_service_ports(&mutation.key, &object)?;
+        self.propose_in_term(mutation, true, Some(term)).await
+    }
+
     async fn propose(&self, mutation: Mutation, leader_only: bool) -> Result<Value, StoreError> {
+        self.propose_in_term(mutation, leader_only, None).await
+    }
+
+    async fn propose_in_term(&self, mutation: Mutation, leader_only: bool, expected_term: Option<u64>) -> Result<Value, StoreError> {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let acked = {
             let mut inflight = self.inflight.lock().unwrap();
@@ -642,12 +671,12 @@ impl Cluster {
             *inflight.first().unwrap()
         };
         let cmd = Command { session: self.session, seq, acked, mutation };
-        let result = self.propose_command(cmd, leader_only).await;
+        let result = self.propose_command(cmd, leader_only, expected_term).await;
         self.inflight.lock().unwrap().remove(&seq);
         result
     }
 
-    async fn propose_command(&self, cmd: Command, leader_only: bool) -> Result<Value, StoreError> {
+    async fn propose_command(&self, cmd: Command, leader_only: bool, expected_term: Option<u64>) -> Result<Value, StoreError> {
         let event_guarded = types::event_guard_generation(&cmd.mutation) != 0;
         if types::mutation_generation(&cmd.mutation) != 0 {
             // Guarded writes were constructed against a local snapshot. A
@@ -659,7 +688,11 @@ impl Cluster {
                 if m.current_leader != Some(self.id) {
                     return Err(StoreError::Unavailable("this server is not the leader".into()));
                 }
-                cmd.mutation.term.unwrap_or(m.current_term)
+                let term = cmd.mutation.term.or(expected_term).unwrap_or(m.current_term);
+                if expected_term.is_some_and(|expected| expected != term) {
+                    return Err(StoreError::Unavailable("Service allocation leadership changed, retry the request".into()));
+                }
+                term
             };
             return tokio::time::timeout(PROPOSE_TIMEOUT, self.write_guarded_command(cmd, term))
                 .await.map_err(|_| StoreError::Unavailable("timed out waiting for the write to commit".into()))??
@@ -673,10 +706,17 @@ impl Cluster {
                 return Err(StoreError::Unavailable(format!("timed out: {last_error}")));
             }
             let remaining = deadline - now;
+            if let Some(term) = expected_term {
+                let metrics = self.raft.metrics();
+                let metrics = metrics.borrow();
+                if metrics.current_term != term || metrics.current_leader != Some(self.id) {
+                    return Err(StoreError::Unavailable("Service allocation leadership changed, retry the request".into()));
+                }
+            }
             let leader = self.leader_id();
             if leader == Some(self.id) {
                 if event_guarded {
-                    let term = self.raft.metrics().borrow().current_term;
+                    let term = expected_term.unwrap_or_else(|| self.raft.metrics().borrow().current_term);
                     return tokio::time::timeout(remaining, self.write_guarded_command(cmd, term))
                         .await.map_err(|_| StoreError::Unavailable("timed out waiting for the write to commit".into()))??
                         .result;
@@ -1194,8 +1234,16 @@ impl Replicator for Cluster {
         let Some(me) = self.me.upgrade() else {
             return Err(shutting_down());
         };
-        wait_for(async move { me.propose(mutation, leader_only).await })
-            .unwrap_or_else(|| Err(shutting_down()))
+        wait_for(async move {
+            if mutation.key.group.is_empty() && mutation.key.resource == "services"
+                && let Some(object) = mutation.object.as_ref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+                && super::service::allocated_ports(&object).next().is_some()
+            {
+                return me.propose_with_service_ports(mutation, object).await;
+            }
+            me.propose(mutation, leader_only).await
+        }).unwrap_or_else(|| Err(shutting_down()))
     }
 }
 
@@ -1537,7 +1585,8 @@ pub async fn serve(state: &Arc<ApiState>, mut req: Request<Incoming>) -> Respons
                 Err(r) => return r,
             };
             let node = req["node"].as_str().unwrap_or_default();
-            match crate::kube::join::allocate_pod_cidr(state, node, req["requested"].as_str()) {
+            let provided_node_ip = req["providedNodeIP"].as_str().and_then(|ip| ip.parse().ok());
+            match crate::kube::join::allocate_pod_cidr(state, node, req["requested"].as_str(), provided_node_ip) {
                 Ok(cidr) => json_reply(StatusCode::OK, &json!({"cidr": cidr})),
                 Err(e) => error(StatusCode::CONFLICT, e.to_string()),
             }

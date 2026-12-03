@@ -198,6 +198,15 @@ pub fn strategic_merge_patch(target: &mut Value, patch: &Value) {
             target_map.remove(key);
             continue;
         }
+        // PatchNodeStatus appends this marker because Node addresses can
+        // have more than one entry of the same type.
+        if key == "addresses"
+            && let Some(addresses) = value.as_array().filter(|addresses| addresses.iter().any(|a| a["$patch"] == "replace"))
+        {
+            let replacement = addresses.iter().filter(|a| a["$patch"] != "replace").cloned().collect();
+            target_map.insert(key.clone(), Value::Array(replacement));
+            continue;
+        }
         let existing = target_map.entry(key.clone()).or_insert(Value::Null);
         match (existing, value) {
             (Value::Array(current), Value::Array(incoming)) => {

@@ -4,7 +4,7 @@
 //! - A node whose Lease (renewed by its agent's heartbeats) has not changed
 //!   for the grace period (`--node-monitor-grace-period`, or the node's own
 //!   `litek8s.dev/node-monitor-grace-period` when longer: a laptop that
-//!   sleeps) gets its conditions set to Unknown, the
+//!   sleeps) gets its kubelet conditions set to Unknown, the
 //!   `node.kubernetes.io/unreachable` NoSchedule and NoExecute taints, and
 //!   its pods' Ready condition set to False (so Services stop routing there).
 //!   Time is measured from when this controller last saw the Lease change,
@@ -32,6 +32,7 @@ use crate::kube::server::{ApiError, ApiState};
 
 pub(crate) const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
 pub(crate) const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
+const TAINT_NETWORK_UNAVAILABLE: &str = "node.kubernetes.io/network-unavailable";
 
 /// Heartbeat grace and the default eviction delays.
 #[derive(Debug, Clone)]
@@ -129,7 +130,9 @@ pub(crate) fn reconcile(api: &ApiState, name: &str, health: Option<&Health>) -> 
             let mut status = node.get("status").cloned().unwrap_or_else(|| json!({}));
             let mut conditions = util::conditions_of(&node);
             for c in conditions.iter_mut() {
-                if s(c, "/status") != "Unknown" {
+                if matches!(s(c, "/type"), "Ready" | "MemoryPressure" | "DiskPressure" | "PIDPressure")
+                    && s(c, "/status") != "Unknown"
+                {
                     c["status"] = json!("Unknown");
                     c["reason"] = json!("NodeStatusUnknown");
                     c["message"] = json!("Kubelet stopped posting node status.");
@@ -149,11 +152,18 @@ pub(crate) fn reconcile(api: &ApiState, name: &str, health: Option<&Health>) -> 
     // healthy (no evictions when the whole cluster looks down).
     let (nodes, _) = api.store().list("", "nodes", None);
     let any_healthy = nodes.iter().any(healthy);
-    let wanted = wanted_taints(&node, any_healthy);
+    let mut wanted = wanted_taints(&node, any_healthy);
+    let external_routes = !api.integrations().pod_routes_owner.is_bundled();
+    if external_routes && util::condition_true(&node, "NetworkUnavailable") {
+        wanted.push(json!({"key": TAINT_NETWORK_UNAVAILABLE, "effect": "NoSchedule"}));
+    }
     let current = node.pointer("/spec/taints").and_then(Value::as_array).cloned().unwrap_or_default();
-    let ours = |t: &Value| matches!(s(t, "/key"), TAINT_UNREACHABLE | TAINT_NOT_READY);
+    let ours = |t: &Value| {
+        matches!(s(t, "/key"), TAINT_UNREACHABLE | TAINT_NOT_READY)
+            || (external_routes && s(t, "/key") == TAINT_NETWORK_UNAVAILABLE && s(t, "/effect") == "NoSchedule")
+    };
     let mut taints: Vec<Value> = current.iter().filter(|t| !ours(t)).cloned().collect();
-    taints.extend(wanted.iter().cloned());
+    taints.extend(wanted);
     let same = taints.len() == current.len() && taints.iter().all(|t| current.contains(t));
     if !same {
         let mut updated = node.clone();
@@ -164,10 +174,9 @@ pub(crate) fn reconcile(api: &ApiState, name: &str, health: Option<&Health>) -> 
         } else {
             updated["spec"]["taints"] = json!(taints);
         }
-        node = api.update_object("", "nodes", updated)?;
+        api.update_object("", "nodes", updated)?;
     }
 
-    let _ = node;
     Ok(requeue)
 }
 

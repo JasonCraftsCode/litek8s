@@ -697,6 +697,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             address,
             endpoint,
             token: config.token.clone(),
+            loadbalancer_owner: config.integrations.loadbalancer_owner,
+            cloud_provider: config.integrations.cloud_provider,
+            pod_routes_owner: config.integrations.pod_routes_owner,
             settings: json!({
                 "clusterCIDR": config.network.cluster_cidr,
                 "nodeCIDRMask": config.network.node_mask,
@@ -929,7 +932,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             .or_else(|| config.data_dir.as_ref().map(|d| d.join("node-agent")));
         let node_name = node_name.clone();
         let previous = node_dir.as_deref().and_then(super::agent::saved_network);
-        let mut pod_cidrs = state.allocate_local_pod_cidrs(&node_name, previous.as_ref()).await?;
+        let mut pod_cidrs = state.allocate_local_pod_cidrs(&node_name, previous.as_ref(), config.node_ip, config.node_ip_v6).await?;
         join::mark_control_plane(&state, &node_name);
         let network = super::agent::NodeNetwork {
             pod_cidr: pod_cidrs.remove(0),
@@ -939,6 +942,8 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             service_cidr_v6: state.network.service_cidr_v6.clone(),
             node_ip: node_ip.clone(),
             node_ip_v6: config.node_ip_v6,
+            pod_routes_owner: state.integrations.pod_routes_owner,
+            provided_node_ip: config.node_ip,
             wireguard_port: config.wireguard_port.filter(|_| config.node_integrations.pod_network == super::agent::PodNetworkMode::Builtin),
             external_ip: config.node_external_ip.map(|ip| ip.to_string()),
             loadbalancer_ports: config.loadbalancer_ports,
@@ -2713,18 +2718,51 @@ fn service_health_port(spec: &Value) -> Option<i64> {
     spec.get("healthCheckNodePort").and_then(Value::as_i64).filter(|port| *port != 0)
 }
 
+fn service_health_port_unset(spec: &Value) -> bool {
+    spec.get("healthCheckNodePort").is_none_or(|v| v.is_null() || v.as_i64() == Some(0))
+}
+
 fn settle_service_health_port(spec: &mut Value, old: Option<&Value>) {
     let Some(old) = old.map(|old| &old["spec"]).filter(|old| service_needs_health_port(old)) else {
         return;
     };
     let prior = service_health_port(old);
-    let port = service_health_port(spec);
     if service_needs_health_port(spec) {
-        if port.is_none() && let Some(prior) = prior {
+        if service_health_port_unset(spec) && let Some(prior) = prior {
             spec["healthCheckNodePort"] = json!(prior);
         }
-    } else if port == prior && let Some(spec) = spec.as_object_mut() {
+    } else if spec.get("healthCheckNodePort") == old.get("healthCheckNodePort")
+        && let Some(spec) = spec.as_object_mut()
+    {
         spec.remove("healthCheckNodePort");
+    }
+}
+
+const CLIENT_IP_AFFINITY_SECONDS: i64 = 10800;
+
+/// Fill a missing ClientIP timeout. An explicit timeout, including one a
+/// webhook just wrote, stays as it is.
+fn default_client_ip_timeout(spec: &mut serde_json::Map<String, Value>) {
+    match spec.get("sessionAffinity").and_then(Value::as_str) {
+        Some("ClientIP") => {}
+        Some("None") => {
+            spec.remove("sessionAffinityConfig");
+            return;
+        }
+        _ => return,
+    }
+    let config = spec.entry("sessionAffinityConfig").or_insert_with(|| json!({}));
+    if config.is_null() {
+        *config = json!({});
+    }
+    let Some(config) = config.as_object_mut() else { return };
+    let client = config.entry("clientIP").or_insert_with(|| json!({}));
+    if client.is_null() {
+        *client = json!({});
+    }
+    let Some(client) = client.as_object_mut() else { return };
+    if client.get("timeoutSeconds").is_none_or(|value| value.is_null()) {
+        client.insert("timeoutSeconds".into(), json!(CLIENT_IP_AFFINITY_SECONDS));
     }
 }
 
@@ -2864,6 +2902,9 @@ pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Op
             "enableCsi": state.integrations.enable_csi,
             "hpaController": state.integrations.hpa_controller,
             "scheduler": state.integrations.scheduler,
+            "loadBalancerOwner": state.integrations.loadbalancer_owner,
+            "cloudProvider": state.integrations.cloud_provider,
+            "podRoutesOwner": state.integrations.pod_routes_owner,
             "enableRolloutPolicy": state.integrations.enable_rollout_policy,
         }))),
         ["version"] if get => Ok(json_response(StatusCode::OK, &discovery::version())),
@@ -5014,6 +5055,7 @@ impl ApiState {
             // contents. New requests cannot create in the terminating namespace.
             marked = self.store.update(key.clone(), marked, Some(current))?;
         }
+        let services = self.builtin("", "services");
         let claims = self.builtin("", "persistentvolumeclaims");
         let mut protected = false;
         let mut children = Vec::new();
@@ -5024,6 +5066,15 @@ impl ApiState {
                 match self.delete_object(&claims, &child, object, None) {
                     Ok(claim) => protected |= has_finalizers(&claim),
                     Err(StoreError::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            } else if child.group.is_empty() && child.resource == "services" {
+                // A load balancer can outlive its namespace's other contents.
+                // Use the Service DELETE path so CCM observes the timestamp
+                // and the allocation is kept until the last finalizer clears.
+                let observed = resource_version(&object);
+                match self.delete_object(&services, &child, object, observed) {
+                    Ok(_) | Err(StoreError::NotFound) => {}
                     Err(error) => return Err(error),
                 }
             } else {
@@ -5258,7 +5309,7 @@ impl ApiState {
                 }
                 let gone = self.store.delete_fenced(&key, expected, fence)?;
                 self.after_delete(rt, &gone);
-                Ok(gone)
+                Ok(if is_service(rt) { new } else { gone })
             }
             UpdateAction::Write => {
                 let stored = if peer.is_some() {
@@ -5308,9 +5359,9 @@ impl ApiState {
         } else {
             None
         };
-        let (kind, object) = match action {
-            UpdateAction::Delete => (MutationKind::Delete, None),
-            UpdateAction::Write => (MutationKind::Update, Some(new)),
+        let (kind, object, service_response) = match action {
+            UpdateAction::Delete => (MutationKind::Delete, None, is_service(rt).then_some(new)),
+            UpdateAction::Write => (MutationKind::Update, Some(new), None),
             UpdateAction::Unchanged(current) => return self.confirm_unchanged_event(&key, current, peer),
         };
         if let Some(deletion) = deletion {
@@ -5324,7 +5375,7 @@ impl ApiState {
         } else {
             self.after_write(rt, &stored, peer)?;
         }
-        Ok(stored)
+        Ok(service_response.unwrap_or(stored))
     }
 
     fn prepare_update_mutation(
@@ -5629,8 +5680,11 @@ impl ApiState {
         if sub == Some("status") {
             let mut result = old.clone();
             // Status writes may change labels and annotations too.
-            for field in ["labels", "annotations"] {
-                match new.pointer(&format!("/metadata/{field}")) {
+            // The stock cloud Service controller uses /status for its
+            // LoadBalancer cleanup finalizer as well as ingress status.
+            let fields: &[&str] = if is_service(rt) { &["labels", "annotations", "finalizers"] } else { &["labels", "annotations"] };
+            for &field in fields {
+                match new.get("metadata").and_then(|metadata| metadata.get(field)) {
                     Some(v) if !v.is_null() => result["metadata"][field] = v.clone(),
                     _ => {
                         if let Some(m) = result.get_mut("metadata").and_then(Value::as_object_mut) {
@@ -6571,6 +6625,30 @@ impl ApiState {
         if !is_service(rt) {
             return Ok(());
         }
+        let finalizers = match meta(obj).get("finalizers").filter(|value| !value.is_null()) {
+            Some(value) => value.as_array().filter(|list| list.iter().all(Value::is_string))
+                .ok_or_else(|| ApiError::bad_request("metadata.finalizers must be an array of strings"))?
+                .as_slice(),
+            None => &[],
+        };
+        let mut errors = Vec::new();
+        for finalizer in finalizers.iter().filter_map(Value::as_str) {
+            for error in super::cel::lib::is_qualified_name(finalizer) {
+                errors.push(format!("metadata.finalizers: Invalid value: {finalizer}: {error}"));
+            }
+        }
+        if finalizers.iter().any(|f| f == "orphan") && finalizers.iter().any(|f| f == "foregroundDeletion") {
+            errors.push("metadata.finalizers: Invalid value: finalizer orphan and foregroundDeletion cannot be both set".into());
+        }
+        if let Some(old) = old.filter(|old| meta(old).contains_key("deletionTimestamp")) {
+            let existing = meta(old).get("finalizers").and_then(Value::as_array);
+            if finalizers.iter().any(|finalizer| !existing.is_some_and(|list| list.contains(finalizer))) {
+                errors.push("metadata.finalizers: Forbidden: no new finalizers can be added if the object is being deleted".into());
+            }
+        }
+        if !errors.is_empty() {
+            return Err(ApiError::invalid_fields(rt, name, &errors));
+        }
         if let (Some(old), Some("status")) = (old, sub) {
             defaults::restore_stored_spec(old, obj);
             return Ok(());
@@ -6587,6 +6665,11 @@ impl ApiState {
             .map_err(|error| ApiError::from_store(error, rt, name))
     }
 
+    pub(super) fn default_service_fields(rt: &ResourceType, obj: &mut Value) -> Result<(), ApiError> {
+        let name = name_of(obj);
+        Self::default_service_spec(obj).map(|_| ()).map_err(|e| ApiError::invalid(rt, &name, e))
+    }
+
     fn default_service_spec(obj: &mut Value) -> Result<&mut Value, String> {
         let object = obj.as_object_mut().ok_or("the Service must be an object")?;
         let spec = object.entry("spec").or_insert_with(|| json!({}));
@@ -6599,7 +6682,7 @@ impl ApiState {
             Value::String(_) => {}
             _ => return Err("spec.type must be a string".into()),
         }
-        if spec["type"] != "ExternalName" && spec.get("sessionAffinity").is_none() {
+        if spec.get("sessionAffinity").is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
             spec["sessionAffinity"] = json!("None");
         }
         if let Some(ports) = spec.get_mut("ports") {
@@ -6608,7 +6691,7 @@ impl ApiState {
                 if !port.is_object() {
                     return Err("spec.ports must contain objects".into());
                 }
-                if port.get("protocol").is_none() {
+                if port.get("protocol").is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
                     port["protocol"] = json!("TCP");
                 }
                 // Unset, 0 or "" (protobuf clients always send one) means the port.
@@ -6616,6 +6699,18 @@ impl ApiState {
                     port["targetPort"] = port.get("port").cloned().unwrap_or(Value::Null);
                 }
             }
+        }
+        let spec_fields = spec.as_object_mut().unwrap();
+        default_client_ip_timeout(spec_fields);
+        if spec["type"] == "LoadBalancer"
+            && spec.get("allocateLoadBalancerNodePorts").is_none_or(Value::is_null)
+        {
+            spec["allocateLoadBalancerNodePorts"] = json!(true);
+        }
+        if super::service::externally_accessible_spec(spec)
+            && spec.get("externalTrafficPolicy").is_none_or(|p| p.is_null() || p.as_str() == Some(""))
+        {
+            spec["externalTrafficPolicy"] = json!("Cluster");
         }
         Ok(spec)
     }
@@ -6628,9 +6723,30 @@ impl ApiState {
         allocation: &mut ServiceAllocation<'_>,
     ) -> Result<(), ApiError> {
         let name = name_of(obj);
-        let spec = Self::default_service_spec(obj).map_err(|error| ApiError::invalid(rt, &name, error))?;
+        Self::default_service_fields(rt, obj)?;
+        let load_balancer = super::service::is_load_balancer(obj);
+        let externally_accessible = super::service::externally_accessible(obj);
+        obj["status"] = old.and_then(|old| old.get("status")).cloned()
+            .unwrap_or_else(|| json!({"loadBalancer": {}}));
+        if !load_balancer && let Some(status) = obj["status"].as_object_mut() {
+            status.insert("loadBalancer".into(), json!({}));
+        }
+        let spec = &mut obj["spec"];
+        if !load_balancer && old.is_some_and(super::service::is_load_balancer) {
+            for field in ["loadBalancerClass", "allocateLoadBalancerNodePorts"] {
+                if spec.get(field) == old.and_then(|o| o["spec"].get(field)) {
+                    spec.as_object_mut().unwrap().remove(field);
+                }
+            }
+        }
+        if !externally_accessible && old.is_some_and(super::service::externally_accessible)
+            && spec.get("externalTrafficPolicy") == old.and_then(|o| o["spec"].get("externalTrafficPolicy"))
+        {
+            spec.as_object_mut().unwrap().remove("externalTrafficPolicy");
+        }
         let svc_type = spec["type"].as_str().unwrap();
         let uses_node_ports = matches!(svc_type, "NodePort" | "LoadBalancer");
+        let auto = !load_balancer || spec.get("allocateLoadBalancerNodePorts").and_then(Value::as_bool) != Some(false);
         settle_service_health_port(spec, old);
         // Drop fields that are unused by the effective Service type.
         if !uses_node_ports {
@@ -6640,9 +6756,6 @@ impl ApiState {
                         m.remove("nodePort");
                     }
                 }
-            }
-            if let Some(m) = spec.as_object_mut() {
-                m.remove("healthCheckNodePort");
             }
         }
         if spec["type"] == "ExternalName" {
@@ -6657,6 +6770,9 @@ impl ApiState {
             .map_err(|error| ApiError::invalid(rt, &name, error))?;
         if uses_node_ports {
             let old_ports: Vec<Value> = old
+                .filter(|old| super::service::has_node_ports(old)
+                    && (!super::service::is_load_balancer(old)
+                        || old.pointer("/spec/allocateLoadBalancerNodePorts").and_then(Value::as_bool) != Some(false)))
                 .and_then(|o| o.pointer("/spec/ports"))
                 .and_then(Value::as_array)
                 .cloned()
@@ -6713,7 +6829,7 @@ impl ApiState {
                 }
                 reserve_service_port(*dry_run, &old_numbers, &mut pool, reserved, &mut used, port);
             }
-            if old.is_none() {
+            if auto && old.is_none() {
                 let mut hinted: HashMap<i64, i64> = HashMap::new();
                 if let Some(ports) = spec.get("ports").and_then(Value::as_array) {
                     for port in ports {
@@ -6755,7 +6871,7 @@ impl ApiState {
                         chosen.insert(number, np);
                     }
                 }
-            } else if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
+            } else if auto && let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
                 // The last stored port of a name keeps that NodePort, including "".
                 let mut by_name: HashMap<String, i64> = HashMap::new();
                 for old_port in &old_ports {
@@ -6797,7 +6913,7 @@ impl ApiState {
                     port["nodePort"] = json!(np);
                 }
             }
-            if service_needs_health_port(spec) && requested_health.is_none() {
+            if service_needs_health_port(spec) && service_health_port_unset(spec) {
                 spec["healthCheckNodePort"] = json!(allocate_service_port(
                     offset,
                     *dry_run,
@@ -6808,13 +6924,10 @@ impl ApiState {
                 )?);
             }
         }
-        if old.is_none() {
-            obj["status"] = json!({"loadBalancer": {}});
-        }
         Ok(())
     }
 
-    fn service_allocation(&self, dry_run: bool) -> ServiceAllocation<'_> {
+    pub(super) fn service_allocation(&self, dry_run: bool) -> ServiceAllocation<'_> {
         ServiceAllocation {
             pool: &self.allocated,
             reserved: Vec::new(),
@@ -8004,20 +8117,21 @@ impl ApiState {
 
     /// The pod CIDR of a server's own node: allocated by the leader in HA,
     /// so two servers never hand out the same block.
-    async fn allocate_local_pod_cidrs(&self, node: &str, previous: Option<&join::JoinResponse>) -> Result<Vec<String>> {
+    async fn allocate_local_pod_cidrs(&self, node: &str, previous: Option<&join::JoinResponse>, provided_node_ip: Option<std::net::IpAddr>, provided_node_ip_v6: Option<std::net::Ipv6Addr>) -> Result<Vec<String>> {
         let requested = previous.map(|j| j.pod_cidr.as_str());
         if let Some(cluster) = self.ha() {
             if let Some(addr) = cluster.leader_addr() {
                 let v: Value = cluster
                     .peers
-                    .call_json(&addr, Method::POST, "/podcidr", &json!({"node": node, "requested": requested}), Duration::from_secs(30))
+                    .call_json(&addr, Method::POST, "/podcidr", &json!({"node": node, "requested": requested, "providedNodeIP": provided_node_ip}), Duration::from_secs(30))
                     .await?;
                 // The Node the leader just wrote, here too (it gets labeled next).
                 let _ = cluster.read_barrier().await;
                 return v["cidr"].as_str().map(|cidr| vec![cidr.to_string()]).context("the leader allocated no Pod CIDR");
             }
         }
-        join::allocate_pod_cidrs(self, node, requested, previous.and_then(|j| j.pod_cidr_v6.as_deref())).map_err(|e| anyhow::anyhow!("{e}"))
+        let annotation = join::provided_node_ip_annotation(provided_node_ip, provided_node_ip_v6);
+        join::allocate_pod_cidrs(self, node, requested, previous.and_then(|j| j.pod_cidr_v6.as_deref()), annotation.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     /// The server a node's agent is connected to (HA), from its Lease.
@@ -8152,7 +8266,7 @@ impl ApiState {
     }
 
     /// Run built-in write rules between mutating and validating admission.
-    async fn admit_write(
+    pub(super) async fn admit_write(
         self: &Arc<Self>, attrs: &admission::Attributes<'_>, mut obj: Value, allocation: &mut ServiceAllocation<'_>,
     ) -> Result<Value, ApiError> {
         admission::mutate(self, attrs, &mut obj).await?;
@@ -8830,6 +8944,373 @@ mod tests {
     use hyper::{Method, StatusCode};
 
     use super::*;
+    use crate::kube::agent::protocol::{Frame, Message, read_frame, write_frame};
+
+    async fn mock_agent(api: Arc<ApiState>, node: Value) -> anyhow::Result<(tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>)> {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let connection = tokio::spawn(AgentHub::serve_agent(api, server, "127.0.0.1".into(), 6443, None));
+        write_frame(&mut client, &Frame::Control(Message::Hello { node, features: vec![] })).await?;
+        Ok((client, connection))
+    }
+
+    async fn mock_agent_until(client: &mut tokio::io::DuplexStream, done: impl Fn(Message) -> bool) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = read_frame(client).await? {
+                if let Frame::Control(message) = frame && done(message) {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("mock agent disconnected")
+        }).await?
+    }
+
+    #[tokio::test]
+    async fn external_cloud_node_bootstraps_and_keeps_ccm_state_on_reconnect() -> anyhow::Result<()> {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.integrations.cloud_provider = crate::integrations::CloudProvider::External;
+        let api = Arc::new(api);
+        let auth = format!("Bearer {}", api.join_secret());
+        let password = "0123456789abcdef0123";
+        let join = || join::handle_join(&api, &auth, password, br#"{"node":"worker","providedNodeIP":"192.0.2.1"}"#);
+        let joined = join::handle_join(&api, &auth, password, br#"{"node":"worker"}"#)?;
+        let get = || api.get_object("", "nodes", "", "worker").unwrap();
+        assert!(get()["metadata"]["annotations"][join::PROVIDED_NODE_IP].is_null());
+        assert_eq!(join()?["podCidr"], joined["podCidr"]);
+        assert_eq!(get()["metadata"]["annotations"][join::PROVIDED_NODE_IP], "192.0.2.1");
+        let uninitialized = json!({"key": "node.cloudprovider.kubernetes.io/uninitialized", "value": "true", "effect": "NoSchedule"});
+        assert_eq!(get()["spec"]["taints"], json!([uninitialized]));
+        let mut announced = json!({
+            "metadata": {
+                "name": "worker",
+                "labels": {"node.kubernetes.io/instance-type": "litek8s",
+                    "kubernetes.io/arch": "amd64", "beta.kubernetes.io/arch": "amd64",
+                    "kubernetes.io/os": "linux", "beta.kubernetes.io/os": "linux"},
+                "annotations": {"provider.example/instance": "stale"},
+            },
+            "spec": {"podCIDR": joined["podCidr"]},
+            "status": {
+                "capacity": {"cpu": "2", "memory": "2Gi", "pods": "110"},
+                "allocatable": {"cpu": "2", "memory": "2Gi", "pods": "110"},
+                "addresses": [{"type": "InternalIP", "address": "192.0.2.1"}],
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        });
+        let (mut client, connection) = mock_agent(api.clone(), announced.clone()).await?;
+        mock_agent_until(&mut client, |m| matches!(m, Message::SyncDone)).await?;
+        let mut cloud = get();
+        assert_eq!(cloud["spec"]["taints"], json!([uninitialized]));
+        assert!(cloud["metadata"]["labels"].get("node.kubernetes.io/instance-type").is_none());
+        assert_eq!(cloud["status"]["conditions"][0]["status"], "True");
+
+        cloud["spec"]["providerID"] = json!("mock://42");
+        cloud["spec"]["taints"] = json!([{"key": "operator.example/keep", "effect": "PreferNoSchedule"}]);
+        cloud["metadata"]["labels"]["node.kubernetes.io/instance-type"] = json!("mock-standard");
+        cloud["metadata"]["labels"]["topology.kubernetes.io/zone"] = json!("mock-zone");
+        cloud["metadata"]["labels"]["cloud.example/keep"] = json!("provider");
+        cloud["metadata"]["labels"]["kubernetes.io/os"] = json!("stale");
+        cloud["metadata"]["labels"]["beta.kubernetes.io/os"] = json!("stale");
+        cloud["metadata"]["annotations"]["provider.example/instance"] = json!("42");
+        let mut cloud = api.update_object("", "nodes", cloud)?;
+        let addresses = json!([
+            {"type": "InternalIP", "address": "192.0.2.2"},
+            {"type": "InternalIP", "address": "2001:db8::2"},
+            {"type": "ExternalIP", "address": "198.51.100.2"},
+        ]);
+        let network = json!({"type": "NetworkUnavailable", "status": "False", "reason": "RouteCreated"});
+        cloud["status"]["addresses"] = addresses.clone();
+        cloud["status"]["conditions"].as_array_mut().unwrap().push(network.clone());
+        let initialized = api.update_status("", "nodes", cloud)?;
+        drop(client);
+        connection.await??;
+
+        // Reconnect while the mock controller is down.
+        assert_eq!(join()?["podCidr"], joined["podCidr"]);
+        announced["metadata"]["labels"]["kubernetes.io/arch"] = json!("arm64");
+        announced["metadata"]["labels"]["beta.kubernetes.io/arch"] = json!("arm64");
+        announced["metadata"]["labels"]["cloud.example/keep"] = json!("stale");
+        announced["metadata"]["annotations"][join::PROVIDED_NODE_IP] = json!("192.0.2.3");
+        let mut expected_labels = initialized["metadata"]["labels"].clone();
+        for key in ["kubernetes.io/arch", "beta.kubernetes.io/arch", "kubernetes.io/os", "beta.kubernetes.io/os"] {
+            expected_labels[key] = announced["metadata"]["labels"][key].clone();
+        }
+        let (mut client, connection) = mock_agent(api.clone(), announced.clone()).await?;
+        mock_agent_until(&mut client, |m| matches!(m, Message::SyncDone)).await?;
+        let check_provider = |node: &Value| {
+            assert_eq!(node["metadata"]["uid"], initialized["metadata"]["uid"]);
+            assert_eq!(node["metadata"]["labels"], expected_labels);
+            assert_eq!(node["metadata"]["annotations"], initialized["metadata"]["annotations"]);
+            assert_eq!(node["spec"], initialized["spec"]);
+            assert_eq!(node["status"]["addresses"], addresses);
+            assert!(node["status"]["conditions"].as_array().unwrap().contains(&network));
+        };
+        let mut stale = get();
+        check_provider(&stale);
+        stale["status"]["conditions"][0]["status"] = json!("Unknown");
+        api.update_status("", "nodes", stale)?;
+        write_frame(&mut client, &Frame::Control(Message::Heartbeat)).await?;
+        mock_agent_until(&mut client, |m| matches!(m, Message::HeartbeatAck)).await?;
+        let ready = get();
+        assert_eq!(ready["status"]["conditions"][0]["status"], "True");
+        check_provider(&ready);
+        drop(client);
+        connection.await??;
+
+        // If the Node was deleted while the agent was disconnected, Hello
+        // must publish the explicit address on the new bootstrap object.
+        api.store().delete(&ObjectKey::new("", "nodes", "", "worker"), None).unwrap();
+        let (mut client, connection) = mock_agent(api.clone(), announced).await?;
+        mock_agent_until(&mut client, |m| matches!(m, Message::SyncDone)).await?;
+        let recreated = get();
+        assert_ne!(recreated["metadata"]["uid"], initialized["metadata"]["uid"]);
+        assert!(join::cloud_uninitialized(&recreated));
+        assert_eq!(recreated["metadata"]["annotations"][join::PROVIDED_NODE_IP], "192.0.2.3");
+        drop(client);
+        connection.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_cloud_dual_stack_provided_node_ip_survives_join_and_recreation() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mut api = ApiState::open(None, addr.to_string(), false)?;
+        api.integrations.cloud_provider = crate::integrations::CloudProvider::External;
+        api.network.cluster_cidr_v6 = Some("fd42:42:42::/56".into());
+        api.network.service_cidr_v6 = Some("fd42:43:43::/112".into());
+        let api = Arc::new(api);
+        let server = tokio::spawn(serve_listener(api.clone(), listener));
+        let dir = tempfile::tempdir()?;
+        let mut client = join::Client::new(&format!("https://{addr}"), &api.join_token(), "worker", dir.path())?;
+        let get = || api.get_object("", "nodes", "", "worker").unwrap();
+        let key = join::PROVIDED_NODE_IP;
+        let options = Default::default();
+        let ipv4 = Some("192.0.2.4".parse()?);
+
+        let joined = client.join_with_network(&options, ipv4, Some("2001:db8::4".parse()?)).await?;
+        let cidrs = json!([joined.pod_cidr, joined.pod_cidr_v6.as_deref().unwrap()]);
+        let initial = get();
+        assert!(join::cloud_uninitialized(&initial));
+        assert_eq!(initial["metadata"]["annotations"][key], "192.0.2.4,2001:db8::4");
+        assert_eq!(initial["spec"]["podCIDRs"], cidrs);
+        assert_eq!(initial["spec"]["podCIDR"], joined.pod_cidr);
+
+        let rejoined = client.join_with_network(&options, ipv4, Some("2001:db8::5".parse()?)).await?;
+        assert_eq!(rejoined.pod_cidr, joined.pod_cidr);
+        assert_eq!(rejoined.pod_cidr_v6, joined.pod_cidr_v6);
+        let mut initialized = get();
+        assert_eq!(initialized["metadata"]["annotations"][key], "192.0.2.4,2001:db8::5");
+        initialized["spec"]["taints"] = json!([]);
+        initialized["spec"]["providerID"] = json!("mock://dual-stack");
+        api.update_object("", "nodes", initialized)?;
+
+        client.join_with_network(&options, ipv4, Some("2001:db8::6".parse()?)).await?;
+        let announced = json!({
+            "metadata": {"name": "worker", "annotations": {(key): "192.0.2.4,2001:db8::6"}},
+            "spec": {"podCIDR": joined.pod_cidr, "podCIDRs": cidrs},
+        });
+        let (mut stream, connection) = mock_agent(api.clone(), announced.clone()).await?;
+        mock_agent_until(&mut stream, |m| matches!(m, Message::SyncDone)).await?;
+        assert_eq!(get()["metadata"]["annotations"][key], "192.0.2.4,2001:db8::5");
+        assert_eq!(get()["spec"]["providerID"], "mock://dual-stack");
+        drop(stream);
+        connection.await??;
+
+        api.store().delete(&ObjectKey::new("", "nodes", "", "worker"), None).unwrap();
+        let (mut stream, connection) = mock_agent(api.clone(), announced).await?;
+        mock_agent_until(&mut stream, |m| matches!(m, Message::SyncDone)).await?;
+        let recreated = get();
+        assert_ne!(recreated["metadata"]["uid"], initial["metadata"]["uid"]);
+        assert!(join::cloud_uninitialized(&recreated));
+        assert_eq!(recreated["metadata"]["annotations"][key], "192.0.2.4,2001:db8::6");
+        assert_eq!(recreated["spec"]["podCIDRs"], cidrs);
+        assert_eq!(recreated["spec"]["podCIDR"], joined.pod_cidr);
+        drop(stream);
+        connection.await??;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn embedded_node_ip_is_available_before_external_cloud_initialization() -> anyhow::Result<()> {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let ip = "2001:db8::15".parse()?;
+        let annotation = |node: &Value| node["metadata"]["annotations"][join::PROVIDED_NODE_IP].clone();
+        api.allocate_local_pod_cidrs("plain", None, Some(ip), None).await?;
+        assert!(annotation(&api.get_object("", "nodes", "", "plain").unwrap()).is_null());
+
+        api.integrations.cloud_provider = crate::integrations::CloudProvider::External;
+        api.allocate_local_pod_cidrs("configured", None, Some(ip), None).await?;
+        api.allocate_local_pod_cidrs("detected", None, None, None).await?;
+        api.allocate_local_pod_cidrs("unspecified", None, Some("::".parse()?), None).await?;
+        assert_eq!(annotation(&api.get_object("", "nodes", "", "configured").unwrap()), "2001:db8::15");
+        for name in ["detected", "unspecified"] {
+            assert!(annotation(&api.get_object("", "nodes", "", name).unwrap()).is_null());
+        }
+        api.network.cluster_cidr_v6 = Some("fd42:42:42::/56".into());
+        let cidrs = api.allocate_local_pod_cidrs("dual", None, Some("192.0.2.15".parse()?), Some("2001:db8::15".parse()?)).await?;
+        let dual = api.get_object("", "nodes", "", "dual").unwrap();
+        assert_eq!(annotation(&dual), "192.0.2.15,2001:db8::15");
+        assert!(join::cloud_uninitialized(&dual));
+        assert_eq!(dual["spec"]["podCIDRs"], json!(cidrs));
+        assert_eq!(cidrs.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lease_expiry_preserves_route_conditions_and_network_taint() -> anyhow::Result<()> {
+        use crate::kube::controllers::util;
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.integrations.cloud_provider = crate::integrations::CloudProvider::External;
+        api.integrations.pod_routes_owner = crate::integrations::PodRoutesOwner::External;
+        api.lifecycle.grace = Duration::from_secs(1);
+        let api = Arc::new(api);
+        let announced = json!({
+            "metadata": {"name": "worker"},
+            "status": {"conditions": [
+                {"type": "Ready", "status": "True"},
+                {"type": "MemoryPressure", "status": "False"},
+                {"type": "DiskPressure", "status": "False"},
+                {"type": "PIDPressure", "status": "False"},
+            ]},
+        });
+        let (mut client, connection) = mock_agent(api.clone(), announced.clone()).await?;
+        mock_agent_until(&mut client, |m| matches!(m, Message::SyncDone)).await?;
+        let get = || api.get_object("", "nodes", "", "worker").unwrap();
+        let network = json!({"type": "NetworkUnavailable", "status": "True", "reason": "NoRouteCreated",
+            "lastTransitionTime": "2026-01-01T00:00:00Z"});
+        let custom = json!({"type": "ProviderHealthy", "status": "True", "reason": "Healthy"});
+        let mut node = get();
+        node["status"]["conditions"].as_array_mut().unwrap().extend([network.clone(), custom.clone()]);
+        api.update_status("", "nodes", node)?;
+        let controllers = tokio::spawn(crate::kube::controllers::run(api.clone()));
+        let tainted = |node: &Value| {
+            node["spec"]["taints"].as_array().is_some_and(|taints| taints.contains(
+                &json!({"key": "node.kubernetes.io/network-unavailable", "effect": "NoSchedule"})))
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !tainted(&get()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+        assert!(util::condition_true(&get(), "Ready"));
+
+        drop(client);
+        connection.await??;
+        let expired = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let node = get();
+                if util::condition(&node, "Ready").is_some_and(|c| c["status"] == "Unknown") {
+                    break node;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+        for kind in ["Ready", "MemoryPressure", "DiskPressure", "PIDPressure"] {
+            assert_eq!(util::condition(&expired, kind).unwrap()["status"], "Unknown");
+        }
+        assert_eq!(util::condition(&expired, "NetworkUnavailable"), Some(&network));
+        assert_eq!(util::condition(&expired, "ProviderHealthy"), Some(&custom));
+        assert!(tainted(&expired));
+
+        let (mut client, connection) = mock_agent(api.clone(), announced).await?;
+        mock_agent_until(&mut client, |m| matches!(m, Message::SyncDone)).await?;
+        let mut ready = get();
+        assert!(util::condition_true(&ready, "Ready"));
+        assert_eq!(util::condition(&ready, "NetworkUnavailable"), Some(&network));
+        for condition in ready["status"]["conditions"].as_array_mut().unwrap() {
+            if condition["type"] == "NetworkUnavailable" {
+                condition["status"] = json!("False");
+                condition["reason"] = json!("RouteCreated");
+            }
+        }
+        api.update_status("", "nodes", ready)?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tainted(&get()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+        drop(client);
+        connection.await??;
+        controllers.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_pod_routes_feed_node_ports_without_enabling_wireguard() -> anyhow::Result<()> {
+        use super::super::agent::overlay::{ANNOTATION_ENDPOINT, ANNOTATION_PUBLIC_KEY};
+        let source_session = "litek8s.dev/wireguard-host-source-session";
+
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.integrations.pod_routes_owner = crate::integrations::PodRoutesOwner::External;
+        let api = Arc::new(api);
+        let auth = format!("Bearer {}", api.join_secret());
+        let answer = join::handle_join(&api, &auth, "0123456789abcdef0123", br#"{"node":"worker"}"#)?;
+        assert_eq!(answer["podRoutesOwner"], "external");
+        let joined: join::JoinResponse = serde_json::from_value(answer)?;
+        assert!(!joined.pod_routes_owner.is_bundled());
+        let mut worker = api.get_object("", "nodes", "", "worker").unwrap();
+        assert!(worker.pointer("/spec/taints").is_none());
+        worker["status"]["addresses"] = json!([{"type": "InternalIP", "address": "192.0.2.10"}]);
+        worker["metadata"]["annotations"][source_session] = json!("42");
+        let mut stale = worker.clone();
+        stale["metadata"]["annotations"][ANNOTATION_PUBLIC_KEY] = json!("stale");
+        api.update_object("", "nodes", stale)?;
+        api.create_object("", "nodes", None, json!({
+            "metadata": {"name": "peer", "annotations": {
+                (ANNOTATION_PUBLIC_KEY): "stale", (ANNOTATION_ENDPOINT): "192.0.2.11:51820",
+                "litek8s.dev/wireguard-host-source": "192.0.2.11", (source_session): "99",
+            }},
+            "spec": {"podCIDR": "10.42.1.0/24"},
+        }))?;
+        let mut peer = api.get_object("", "nodes", "", "peer").unwrap();
+        peer["status"]["addresses"] = json!([
+            {"type": "InternalIP", "address": "192.0.2.11"},
+            {"type": "ExternalIP", "address": "198.51.100.11"},
+        ]);
+        api.update_status("", "nodes", peer)?;
+
+        let mut old_agent = worker.clone();
+        old_agent["metadata"]["annotations"][ANNOTATION_PUBLIC_KEY] = json!("old");
+        let (_client, connection) = mock_agent(api.clone(), old_agent).await?;
+        assert!(connection.await?.unwrap_err().to_string().contains("external Pod routes"));
+
+        let (mut client, connection) = mock_agent(api.clone(), worker).await?;
+        mock_agent_until(&mut client, |m| match m {
+            Message::Welcome { overlay_status, host_source_ack, .. } => {
+                assert!(!overlay_status && !host_source_ack);
+                true
+            }
+            _ => false,
+        }).await?;
+        mock_agent_until(&mut client, |m| match m {
+            Message::Peers { peers, relay, node_port_ips, service_sync: true } => {
+                assert!(peers.is_empty() && !relay);
+                assert_eq!(node_port_ips, [std::net::Ipv4Addr::new(192, 0, 2, 11), std::net::Ipv4Addr::new(198, 51, 100, 11)]);
+                true
+            }
+            _ => false,
+        }).await?;
+        mock_agent_until(&mut client, |m| matches!(m, Message::SyncDone)).await?;
+        let current = api.get_object("", "nodes", "", "worker").unwrap();
+        for key in [ANNOTATION_PUBLIC_KEY, source_session] {
+            assert!(current["metadata"]["annotations"].get(key).is_none());
+        }
+
+        let mut peer = api.get_object("", "nodes", "", "peer").unwrap();
+        peer["status"]["addresses"] = json!([{"type": "InternalIP", "address": "192.0.2.22"}]);
+        api.update_status("", "nodes", peer)?;
+        mock_agent_until(&mut client, |m| match m {
+            Message::Peers { peers, relay, node_port_ips, service_sync: false } => {
+                assert!(peers.is_empty() && !relay);
+                assert_eq!(node_port_ips, [std::net::Ipv4Addr::new(192, 0, 2, 22)]);
+                true
+            }
+            _ => false,
+        }).await?;
+        drop(client);
+        connection.await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn apf_openapi_render_keeps_its_seat_when_the_caller_cancels() -> anyhow::Result<()> {
@@ -8863,7 +9344,7 @@ mod tests {
 
     #[tokio::test]
     async fn apf_body_read_is_bounded_by_its_deadline() {
-        let stalled = StreamBody::new(futures_util::stream::pending::<Result<Frame<Bytes>, Infallible>>());
+        let stalled = StreamBody::new(futures_util::stream::pending::<Result<hyper::body::Frame<Bytes>, Infallible>>());
         let received = Instant::now() - Duration::from_secs(5);
         let deadline = ordinary_request_deadline(received, Some("3s")).unwrap();
         assert_eq!(deadline.into_std(), received + Duration::from_secs(3));
@@ -9324,7 +9805,7 @@ mod tests {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
         api.create_object("", "services", Some("default"), json!({
             "metadata": {"name": "held"},
-            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30050, "ports": [{"port": 80, "nodePort": 30080}]}
+            "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "healthCheckNodePort": 30050, "ports": [{"port": 80, "nodePort": 30080}]}
         }))
         .unwrap();
         let auto = api
@@ -9348,7 +9829,7 @@ mod tests {
         let health = api
             .create_object("", "services", Some("default"), json!({
                 "metadata": {"name": "health"},
-                "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30080, "ports": [{"port": 83, "nodePort": 30081}]}
+                "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "healthCheckNodePort": 30080, "ports": [{"port": 83, "nodePort": 30081}]}
             }))
             .unwrap_err();
         assert!(
@@ -9372,12 +9853,12 @@ mod tests {
         );
         api.create_object("", "services", Some("default"), json!({
             "metadata": {"name": "health-udp"},
-            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30111, "ports": [{"name": "dns", "port": 53, "protocol": "UDP", "nodePort": 30110}]}
+            "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "healthCheckNodePort": 30111, "ports": [{"name": "dns", "port": 53, "protocol": "UDP", "nodePort": 30110}]}
         }))
         .unwrap();
         let health_on_udp = api.create_object("", "services", Some("default"), json!({
             "metadata": {"name": "health-on-udp"},
-            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30110, "ports": [{"name": "dns", "port": 54, "protocol": "UDP", "nodePort": 30113}]}
+            "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "healthCheckNodePort": 30110, "ports": [{"name": "dns", "port": 54, "protocol": "UDP", "nodePort": 30113}]}
         }))
         .unwrap_err();
         assert!(
@@ -9389,7 +9870,7 @@ mod tests {
         );
         let matched = api.create_object("", "services", Some("default"), json!({
             "metadata": {"name": "matched"},
-            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30111, "ports": [{"port": 84, "protocol": "TCP", "nodePort": 30112}]}
+            "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "healthCheckNodePort": 30111, "ports": [{"port": 84, "protocol": "TCP", "nodePort": 30112}]}
         }))
         .unwrap_err();
         assert!(matched.message.contains("spec.healthCheckNodePort: Invalid value: 30111: provided port is already allocated"), "{}", matched.message);
@@ -12939,6 +13420,58 @@ mod tests {
         assert!(csi::reconcile_namespace(&api, "localns").unwrap().is_none());
         assert!(api.get_object("", "namespaces", "", "localns").is_none());
         assert!(api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, "localns", "backup").is_none());
+    }
+
+    #[test]
+    fn service_defaults_fill_client_ip_timeout_and_empty_protocol_before_allocation() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let rt = api.resource("", "services").unwrap();
+        let mut plain = json!({
+            "metadata": {"name": "plain", "namespace": "default"},
+            "spec": {"ports": [{"name": "http", "port": 80, "protocol": ""}]},
+        });
+        ApiState::default_service_fields(&rt, &mut plain).unwrap();
+        assert_eq!(plain["spec"]["sessionAffinity"], "None");
+        assert!(plain["spec"].get("sessionAffinityConfig").is_none(), "{}", plain["spec"]);
+        assert_eq!(plain["spec"]["ports"][0]["protocol"], "TCP");
+        assert!(plain["spec"].get("externalTrafficPolicy").is_none(), "{}", plain["spec"]);
+        assert!(plain["spec"]["ports"][0].get("nodePort").is_none(), "{}", plain["spec"]);
+
+        let mut obj = json!({
+            "metadata": {"name": "svc", "namespace": "default"},
+            "spec": {
+                "type": "LoadBalancer",
+                "sessionAffinity": "ClientIP",
+                "sessionAffinityConfig": {"clientIP": {"timeoutSeconds": null}},
+                "ports": [
+                    {"name": "http", "port": 80, "protocol": ""},
+                    {"name": "dns", "port": 53, "protocol": "UDP"}
+                ]
+            }
+        });
+        ApiState::default_service_fields(&rt, &mut obj).unwrap();
+        assert_eq!(obj["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"], 10800);
+        assert_eq!(obj["spec"]["ports"][0]["protocol"], "TCP");
+        assert_eq!(obj["spec"]["ports"][1]["protocol"], "UDP");
+        assert_eq!(obj["spec"]["externalTrafficPolicy"], "Cluster");
+        assert_eq!(obj["spec"]["allocateLoadBalancerNodePorts"], true);
+        assert!(obj["spec"]["ports"][0].get("nodePort").is_none(), "allocation stays later: {}", obj["spec"]);
+
+        obj["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"] = json!(30);
+        obj["spec"]["ports"][0]["protocol"] = json!("");
+        ApiState::default_service_fields(&rt, &mut obj).unwrap();
+        assert_eq!(obj["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"], 30);
+        assert_eq!(obj["spec"]["ports"][0]["protocol"], "TCP");
+
+        let mut allocation = api.service_allocation(false);
+        api.default_service(&rt, &mut obj, None, &mut allocation).unwrap();
+        let node_port = obj["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+        let dns_port = obj["spec"]["ports"][1]["nodePort"].as_i64().unwrap();
+        assert!((30000..=32767).contains(&node_port) && (30000..=32767).contains(&dns_port) && node_port != dns_port);
+        assert_eq!(obj["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"], 30);
+        assert_eq!(obj["spec"]["ports"][0]["protocol"], "TCP");
+        assert_eq!(obj["spec"]["ports"][1]["protocol"], "UDP");
+        assert!(obj["spec"]["clusterIP"].as_str().unwrap().starts_with("10.43."));
     }
 
     fn scale_req(method: Method, content_type: &str, body: &str) -> Req {

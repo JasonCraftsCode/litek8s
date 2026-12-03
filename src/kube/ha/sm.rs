@@ -637,6 +637,32 @@ mod tests {
         (objs.into_iter().map(|(k, r, j)| (k, r, j.to_vec())).collect(), rv)
     }
 
+    #[tokio::test]
+    async fn replay_preserves_legacy_services_with_overlapping_node_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(None).unwrap());
+        let mut sm = StateMachine::open(dir.path(), store.clone()).unwrap();
+        let service = |seq, name| {
+            let mut command = cmd(1, seq, MutationKind::Create, name, None, None);
+            command.mutation.key = ObjectKey::new("", "services", "default", name);
+            command.mutation.object = Some(serde_json::value::to_raw_value(&json!({
+                "metadata": {"name": name, "namespace": "default"},
+                "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 32080}]}
+            })).unwrap());
+            command
+        };
+        let first = service(1, "first");
+        let second = service(2, "second");
+        let cm = cmd(1, 3, MutationKind::Create, "after", None, Some(1));
+        let replies = sm.apply(entries(vec![first, second, cm], 1)).await.unwrap();
+        for (reply, expected) in replies.into_iter().zip(1..=3) {
+            let object = reply.0.unwrap().unwrap();
+            assert_eq!(store::resource_version(&object), Some(expected));
+        }
+        assert_eq!(store.current_rv(), 3);
+        assert!(store.get(&ObjectKey::new("", "services", "default", "second")).is_some());
+    }
+
     /// A deterministic pseudo-random workload.
     fn workload(seed: u64, n: usize) -> Vec<Command> {
         let mut x = seed;

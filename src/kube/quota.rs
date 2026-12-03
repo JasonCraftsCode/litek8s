@@ -126,11 +126,15 @@ pub fn usage_of(quota: &Value, group: &str, plural: &str, obj: &Value, resource:
         ("", "pods", r) if r.starts_with("requests.") && r != "requests.storage" => pod_resource(obj, "requests", &r["requests.".len()..]),
         ("", "pods", r) if r.starts_with("limits.") => pod_resource(obj, "limits", &r["limits.".len()..]),
         ("", "services", "services.nodeports") => {
-            if matches!(s(obj, "/spec/type"), "NodePort" | "LoadBalancer") {
-                obj.pointer("/spec/ports").and_then(Value::as_array).map_or(0, |p| p.len() as i128 * 1000)
-            } else {
-                0
-            }
+            let ports = obj.pointer("/spec/ports").and_then(Value::as_array).map_or(0, Vec::len);
+            let count = match s(obj, "/spec/type") {
+                "LoadBalancer" if obj.pointer("/spec/allocateLoadBalancerNodePorts").and_then(Value::as_bool) == Some(false) => {
+                    super::service::allocated_ports(obj).filter(|(_, index)| index.is_some()).count()
+                }
+                "NodePort" | "LoadBalancer" => ports,
+                _ => 0,
+            };
+            count as i128 * 1000
         }
         ("", "services", "services.loadbalancers") => {
             if s(obj, "/spec/type") == "LoadBalancer" { 1000 } else { 0 }

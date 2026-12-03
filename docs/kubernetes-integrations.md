@@ -17,6 +17,9 @@ Each option below selects a specific external dependency or controller.
 | `--local-provisioner=enabled\|disabled` | apiserver | enabled |
 | `--hpa-controller=disabled\|builtin` | apiserver | disabled |
 | `--scheduler=builtin\|external` | apiserver | builtin |
+| `--loadbalancer-owner=bundled\|external` | apiserver | bundled |
+| `--cloud-provider=none\|external` | apiserver | none |
+| `--pod-routes-owner=bundled\|external` | apiserver | bundled |
 | `--enable-rollout-policy` | apiserver | off |
 
 Use the service flags with `litek8s install server|agent`. In cluster
@@ -35,6 +38,7 @@ integrations:
   hpaController: builtin
   enableRolloutPolicy: true
   localProvisioner: enabled
+  loadbalancerOwner: bundled
 ```
 
 Use privileged Linux hosts or isolated Linux guests for the external node
@@ -42,6 +46,11 @@ profiles. Keep the node runtime and networking mode through restarts.
 To change them, drain the node, finish Pod and network teardown, then
 replace its node data directory and rejoin. The API server and all
 joining nodes must agree on the Pod-network and policy profile.
+
+See [LoadBalancer Services](networking.md#loadbalancer-services-on-servers-and-nodes)
+for mixed ownership and changing the owner of classless Services.
+See [External cloud controller manager](cloud-controller-manager.md) for node
+initialization, Pod route ownership and the disposable Hetzner Cloud profile.
 
 ## External scheduler
 
@@ -130,7 +139,8 @@ variables remain available, including the Kubernetes API's ClusterIP and
 port in external mode. In external mode, litek8s skips Service
 iptables rules, NodePort listeners, and the bundled LoadBalancer
 listeners and status publication. A separate LoadBalancer controller
-can manage ingress addresses. Check `serviceDataplane` in
+can manage ingress addresses. See [LoadBalancer Services](networking.md#loadbalancer-services-on-servers-and-nodes)
+for mixed ownership and changing the owner of classless Services. Check `serviceDataplane` in
 `/litek8s/v1/integrations` and `litek8s.dev/service-dataplane=external`
 on connected Nodes.
 

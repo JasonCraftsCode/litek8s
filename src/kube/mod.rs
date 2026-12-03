@@ -43,6 +43,7 @@ pub mod registry;
 pub mod sa_token;
 pub mod selector;
 pub mod server;
+pub(crate) mod service;
 pub(crate) mod spdy;
 mod events;
 pub mod store;

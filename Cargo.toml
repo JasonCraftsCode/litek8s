@@ -85,6 +85,8 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 
 # The macOS dev VM (`litek8s dev up` on a Mac) uses Apple's
 # Virtualization.framework.
+tempfile = "3.18.0"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 dispatch2 = "0.3"

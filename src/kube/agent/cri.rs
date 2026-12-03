@@ -1378,8 +1378,8 @@ impl PodRuntime for CriPods {
         }))
     }
 
-    async fn apply_service_rules(&self, rules: &str) -> Result<()> {
-        runtime::apply_rules_on_host(rules, Some(self.inner.subnet)).await
+    async fn apply_service_rules(&self, update: runtime::RuleUpdate<'_>) -> Result<()> {
+        runtime::apply_rules_on_host(update, Some(self.inner.subnet)).await
     }
 
     async fn host_gateway_ip(&self) -> Result<String> {
