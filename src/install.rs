@@ -893,6 +893,8 @@ fn unmount_under(dirs: &[PathBuf]) {
 
 /// The pod network: bridge, WireGuard interface, iptables chains.
 fn clean_network() {
+    #[cfg(target_os = "linux")]
+    crate::kube::agent::cleanup_peer_node_ports();
     for link in ["litek8s0", "litek8s-wg"] {
         let _ = std::process::Command::new("ip")
             .args(["link", "delete", link])

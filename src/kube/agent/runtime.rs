@@ -340,7 +340,7 @@ pub trait PodRuntime: Send + Sync + 'static {
 
     /// The Pod subnet on the bundled bridge, where the proxy can intercept
     /// Pod connections before they leave the node.
-    fn bundled_pod_subnet(&self) -> Option<super::crun::net::Subnet> {
+    fn bundled_pod_cidr(&self) -> Option<String> {
         None
     }
     /// The address containers reach the host at (Docker's `host-gateway`).
@@ -602,6 +602,11 @@ pub(crate) async fn apply_rules_on_host(rules: &str, external_subnet: Option<sup
     }
     let status = Command::new("sh").arg("-c").arg(setup).status().await.context("failed to run iptables")?;
     anyhow::ensure!(status.success(), "failed to set up iptables service chains: {status}");
+    restore_rules(&rules).await
+}
+
+pub(super) async fn restore_rules(rules: &str) -> Result<()> {
+    use tokio::process::Command;
     let mut child = Command::new("iptables-restore")
         .arg("--noflush")
         .stdin(std::process::Stdio::piped())
@@ -1370,8 +1375,8 @@ impl PodRuntime for NodeRuntime {
     async fn apply_service_rules(&self, rules: &str) -> Result<()> {
         each!(self, rt => rt.apply_service_rules(rules).await)
     }
-    fn bundled_pod_subnet(&self) -> Option<super::crun::net::Subnet> {
-        each!(self, rt => rt.bundled_pod_subnet())
+    fn bundled_pod_cidr(&self) -> Option<String> {
+        each!(self, rt => rt.bundled_pod_cidr())
     }
     async fn host_gateway_ip(&self) -> Result<String> {
         each!(self, rt => rt.host_gateway_ip().await)

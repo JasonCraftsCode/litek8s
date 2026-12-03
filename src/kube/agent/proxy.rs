@@ -18,6 +18,10 @@
 //!   When the node cannot reach the endpoint's address (Docker in a VM, see
 //!   `probe.rs`), the relay goes through the pod's sandbox instead.
 
+mod transparent;
+#[cfg(target_os = "linux")]
+pub(crate) use transparent::cleanup as cleanup_peer_node_ports;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
@@ -29,7 +33,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use super::crun::net::{BRIDGE, Subnet};
 use super::runtime::{ExecSession, PodRuntime};
 use crate::integrations::LoadBalancerOwner;
 use crate::kube::service::{self, PortKind, has_node_ports, port_number};
@@ -49,7 +52,13 @@ struct Services {
     stale: HashSet<(String, String)>,
 }
 
-type Listeners = Mutex<HashMap<u16, (PortKind, JoinHandle<()>)>>;
+struct PortListener {
+    kind: PortKind,
+    task: JoinHandle<()>,
+    transparent: bool,
+}
+
+type Listeners = Mutex<HashMap<u16, PortListener>>;
 
 #[derive(Default)]
 struct PodNetworks {
@@ -249,28 +258,10 @@ impl Proxy {
     /// kube-proxy does): without it the SYN goes nowhere and the client
     /// waits for its TCP timeout (about two minutes on Linux), an app that
     /// starts before its database included.
-    fn rules(&self, bundled_subnet: Option<Subnet>) -> String {
+    fn rules(&self) -> String {
         let mut out = format!("*nat\n:{CHAIN} - [0:0]\n");
         let mut reject = String::new();
-        let node_destinations = self.pod_networks.lock().unwrap().node_destinations.clone();
         for ((ns, name), (svc, eps)) in self.services.lock().unwrap().entries.iter() {
-            if let Some(subnet) = bundled_subnet.filter(|_| service::external_traffic_local(svc) && has_node_ports(svc)) {
-                // Send Pod traffic to another node's Local-policy TCP NodePort
-                // through this node's listener while the Pod source is still
-                // available. Conntrack presents the dialed peer address on
-                // replies. Health ports and host traffic take the normal route.
-                let cidr = subnet.cidr();
-                let gateway = subnet.gateway();
-                for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
-                    if matches!(s(port, "/protocol"), "" | "TCP")
-                        && let Some(port) = port_number(port, "/nodePort")
-                    {
-                        for ip in &node_destinations {
-                            let _ = writeln!(out, "-A {CHAIN} -i {BRIDGE} -s {cidr} -d {ip}/32 -p tcp -m tcp --dport {port} -j DNAT --to-destination {gateway}:{port}");
-                        }
-                    }
-                }
-            }
             // Pods reach the API server at its own address (what
             // kubernetes.default.svc resolves to) on the Service's port
             // (443, in clients that hardcode https://kubernetes.default.svc).
@@ -380,84 +371,129 @@ impl Proxy {
         let services = self.services.lock().unwrap();
         service::listener_ports(services.entries.values().map(|(svc, _)| svc), services.owner, publish_lb)
     }
+
+    fn peer_node_port_rules(&self, cidr: &str, bound: &BTreeSet<u16>) -> String {
+        let destinations = self.pod_networks.lock().unwrap().node_destinations.clone();
+        let services = self.services.lock().unwrap();
+        let ports = services.entries.values().map(|(svc, _)| svc)
+            .filter(|svc| service::external_traffic_local(svc) && has_node_ports(svc))
+            .flat_map(|svc| svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten())
+            .filter(|port| matches!(s(port, "/protocol"), "" | "TCP"))
+            .filter_map(|port| port_number(port, "/nodePort"))
+            .filter(|port| bound.contains(port))
+            .collect::<BTreeSet<_>>();
+        transparent::rules(cidr, &destinations, &ports)
+    }
 }
 
 /// Keep the node's rules and listeners in line with the Services, forever.
 pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
-    let bundled_subnet = rt.bundled_pod_subnet();
+    let cidr = rt.bundled_pod_cidr();
     let mut applied = String::new();
+    let mut applied_peer_rules = None;
+    let mut retry = false;
     loop {
-        proxy.changed.notified().await;
+        if retry {
+            tokio::select! {
+                _ = proxy.changed.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+        } else {
+            proxy.changed.notified().await;
+        }
         // Debounce: a rollout changes many endpoints at once.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let rules = proxy.rules(bundled_subnet);
-        let retry = proxy.pending_sync.lock().unwrap().is_some();
-        // Nothing to route yet: do not set anything up on the node.
-        if !retry && applied.is_empty() && !rules.contains(" -j DNAT ") && !rules.contains(" -j REJECT") {
-            sync_node_ports(&proxy);
-            continue;
+        let dev = crate::dev::broker::installed();
+        let publish = proxy.publish_lb.load(std::sync::atomic::Ordering::Relaxed);
+        let listener_retry = sync_ports(&proxy, false, !dev && publish, cidr.is_some());
+        if dev {
+            sync_ports(&proxy, true, true, false);
         }
-        if retry || rules != applied {
-            proxy.pending_sync.lock().unwrap().get_or_insert_with(Instant::now);
+        let mut failures = false;
+        let rules = proxy.rules();
+        if rules != applied && (!applied.is_empty() || rules.contains(" -j DNAT ") || rules.contains(" -j REJECT")) {
             match rt.apply_service_rules(&rules).await {
-                Ok(()) => {
-                    applied = rules;
-                    *proxy.pending_sync.lock().unwrap() = None;
-                }
+                Ok(()) => applied = rules,
                 Err(e) => {
                     eprintln!("node-agent: service rules not applied: {e:#}");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    proxy.changed.notify_one();
+                    failures = true;
                 }
             }
         }
-        sync_node_ports(&proxy);
+        if let Some(cidr) = &cidr {
+            let ports = proxy.node_ports.lock().unwrap().iter()
+                .filter(|(_, listener)| listener.kind == PortKind::NodePort && listener.transparent && !listener.task.is_finished())
+                .map(|(port, _)| *port).collect();
+            let rules = proxy.peer_node_port_rules(cidr, &ports);
+            if applied_peer_rules.as_ref() != Some(&rules) {
+                match transparent::apply(&rules).await {
+                    Ok(()) => applied_peer_rules = Some(rules),
+                    Err(e) => {
+                        eprintln!("node-agent: peer NodePort rules not applied: {e:#}");
+                        failures = true;
+                    }
+                }
+            }
+        }
+        let mut pending = proxy.pending_sync.lock().unwrap();
+        if failures || listener_retry {
+            pending.get_or_insert_with(Instant::now);
+        } else {
+            *pending = None;
+        }
+        retry = failures || listener_retry;
     }
 }
 
-fn sync_node_ports(proxy: &Arc<Proxy>) {
-    let dev = crate::dev::broker::installed();
-    let publish_lb = proxy.publish_lb.load(std::sync::atomic::Ordering::Relaxed);
-    sync_ports(proxy, false, !dev && publish_lb);
-    if dev {
-        sync_ports(proxy, true, true);
-    }
-}
-
-fn sync_ports(proxy: &Arc<Proxy>, host: bool, publish_lb: bool) {
+fn sync_ports(proxy: &Arc<Proxy>, host: bool, publish_lb: bool, transparent: bool) -> bool {
     let wanted = proxy.wanted_ports(publish_lb);
+    let mut retry = false;
     let mut listeners = proxy.listeners(host).lock().unwrap();
-    listeners.retain(|port, (kind, task)| {
-        if let Some(want) = wanted.get(port).filter(|_| !task.is_finished()) {
-            *kind = *want;
+    listeners.retain(|port, listener| {
+        if let Some(want) = wanted.get(port).filter(|_| !listener.task.is_finished()) {
+            listener.kind = *want;
             true
         } else {
-            task.abort();
+            listener.task.abort();
             false
         }
     });
     for (port, kind) in wanted {
-        listeners.entry(port).or_insert_with(|| {
-            let proxy = proxy.clone();
-            (kind, tokio::spawn(async move {
-                let listener = if host {
-                    let bound = tokio::task::spawn_blocking(move || crate::dev::broker::bind_host_port(port)).await;
-                    bound.ok().flatten().and_then(|l| TcpListener::from_std(l).ok())
-                } else {
-                    match TcpListener::bind(("0.0.0.0", port)).await {
-                        Ok(listener) => Some(listener),
-                        Err(e) => {
-                            eprintln!("node-agent: {kind:?} port {port} unavailable: {e}");
-                            None
-                        }
-                    }
-                };
-                if let Some(listener) = listener {
-                    serve_port(proxy, listener, port, host).await;
+        let std::collections::hash_map::Entry::Vacant(slot) = listeners.entry(port) else { continue };
+        let proxy = proxy.clone();
+        let (task, transparent) = if host {
+            (tokio::spawn(async move {
+                let bound = tokio::task::spawn_blocking(move || crate::dev::broker::bind_host_port(port)).await;
+                if let Some(listener) = bound.ok().flatten().and_then(|l| TcpListener::from_std(l).ok()) {
+                    serve_port(proxy, listener, port, true).await;
                 }
-            }))
-        });
+            }), false)
+        } else {
+            match bind_node_port(port, transparent) {
+                Ok((listener, transparent)) => (tokio::spawn(serve_port(proxy, listener, port, false)), transparent),
+                Err(error) => {
+                    eprintln!("node-agent: {kind:?} port {port} unavailable: {error}");
+                    retry |= kind == PortKind::NodePort;
+                    continue;
+                }
+            }
+        };
+        slot.insert(PortListener { kind, task, transparent });
     }
+    retry
+}
+
+fn bind_node_port(port: u16, transparent: bool) -> std::io::Result<(TcpListener, bool)> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    #[cfg(target_os = "linux")]
+    let transparent = transparent && transparent::enable(&socket);
+    #[cfg(not(target_os = "linux"))]
+    let transparent = { let _ = transparent; false };
+    socket.bind(&std::net::SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
+    socket.listen(1024)?;
+    Ok((TcpListener::from_std(socket.into())?, transparent))
 }
 
 impl Proxy {
@@ -495,7 +531,7 @@ async fn serve_port(proxy: Arc<Proxy>, listener: TcpListener, port: u16, host: b
     loop {
         let Ok((mut client, peer)) = listener.accept().await else { continue };
         let arrived_on = client.local_addr().ok().map(|addr| addr.ip());
-        let kind = proxy.listeners(host).lock().unwrap().get(&port).map(|(kind, _)| *kind);
+        let kind = proxy.listeners(host).lock().unwrap().get(&port).map(|listener| listener.kind);
         let Some(kind) = kind else { continue };
         if kind == PortKind::HealthCheck {
             tokio::spawn(serve_health_check(proxy.clone(), client, port));
@@ -600,17 +636,17 @@ mod tests {
         let svc = json!({"spec": {"clusterIP": "10.43.0.1", "ports": [{"name": "https", "port": 443, "protocol": "TCP"}]}});
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.1"}], "ports": [{"name": "https", "port": 6443}]}]});
         proxy.update("default".into(), "kubernetes".into(), Some(svc.clone()), Some(eps));
-        let rules = proxy.rules(None);
+        let rules = proxy.rules();
         assert!(rules.contains("-A LITEK8S-SERVICES -d 10.42.0.1/32 -p tcp -m tcp --dport 443 -j DNAT --to-destination 10.42.0.1:6443\n"), "{rules}");
         assert!(rules.contains("-d 10.43.0.1/32 -p tcp -m tcp --dport 443 -j DNAT --to-destination 10.42.0.1:6443"));
         // Listening on 443 itself: nothing to redirect.
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.1"}], "ports": [{"name": "https", "port": 443}]}]});
         proxy.update("default".into(), "kubernetes".into(), Some(svc.clone()), Some(eps.clone()));
-        assert!(!proxy.rules(None).contains("-d 10.42.0.1/32"));
+        assert!(!proxy.rules().contains("-d 10.42.0.1/32"));
         // Only the API server's Service gets this.
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.9"}], "ports": [{"name": "https", "port": 6443}]}]});
         proxy.update("ns".into(), "kubernetes".into(), Some(svc), Some(eps));
-        assert!(!proxy.rules(None).contains("-d 10.42.0.9/32"));
+        assert!(!proxy.rules().contains("-d 10.42.0.9/32"));
     }
 
     #[test]
@@ -619,7 +655,7 @@ mod tests {
         let svc = json!({"spec": {"clusterIP": "10.43.0.20", "type": "NodePort", "ports": [{"name": "http", "port": 80, "protocol": "TCP", "nodePort": 30080}]}});
         let eps = json!({"subsets": [{"addresses": [{"ip": "192.168.1.2"}, {"ip": "192.168.1.3"}], "ports": [{"name": "http", "port": 8080}]}]});
         proxy.update("ns".into(), "web".into(), Some(svc), Some(eps));
-        let rules = proxy.rules(None);
+        let rules = proxy.rules();
         assert!(rules.contains("-d 10.43.0.20/32 -p tcp -m tcp --dport 80 -m statistic --mode random --probability 0.50000 -j DNAT --to-destination 192.168.1.2:8080"));
         assert!(rules.contains("-j DNAT --to-destination 192.168.1.3:8080\n"));
         assert!(rules.ends_with("COMMIT\n"));
@@ -627,7 +663,7 @@ mod tests {
         assert_eq!(proxy.wanted_ports(true), BTreeMap::from([(30080, PortKind::NodePort)]));
         assert_eq!(proxy.port_target(30080, PortKind::NodePort, [192, 0, 2, 1].into(), None).0.len(), 2);
         proxy.update("ns".into(), "web".into(), None, None);
-        assert!(!proxy.rules(None).contains("DNAT"));
+        assert!(!proxy.rules().contains("DNAT"));
     }
 
     #[test]
@@ -635,14 +671,14 @@ mod tests {
         let proxy = Proxy::default();
         let svc = json!({"spec": {"clusterIP": "10.43.0.11", "ports": [{"port": 5432, "protocol": "TCP"}, {"name": "dns", "port": 53, "protocol": "UDP"}]}});
         proxy.update("ns".into(), "db".into(), Some(svc.clone()), None);
-        let rules = proxy.rules(None);
+        let rules = proxy.rules();
         assert!(rules.contains("*filter\n:LITEK8S-SERVICES - [0:0]\n-A LITEK8S-SERVICES -d 10.43.0.11/32 -p tcp -m tcp --dport 5432 -j REJECT\n"), "{rules}");
         assert!(rules.contains("-A LITEK8S-SERVICES -d 10.43.0.11/32 -p udp -m udp --dport 53 -j REJECT\n"), "{rules}");
         assert!(!rules.contains("DNAT"));
         // Ready: routed, no longer rejected.
         let eps = json!({"subsets": [{"addresses": [{"ip": "10.42.0.7"}], "ports": [{"port": 5432}, {"name": "dns", "port": 53, "protocol": "UDP"}]}]});
         proxy.update("ns".into(), "db".into(), Some(svc), Some(eps));
-        let rules = proxy.rules(None);
+        let rules = proxy.rules();
         assert!(rules.contains("--dport 5432 -j DNAT --to-destination 10.42.0.7:5432"), "{rules}");
         assert!(!rules.contains("REJECT"), "{rules}");
         assert!(rules.ends_with("*filter\n:LITEK8S-SERVICES - [0:0]\nCOMMIT\n"), "the filter chain is emptied: {rules}");
@@ -787,7 +823,7 @@ mod tests {
     #[test]
     fn bundled_bridge_redirects_only_pod_traffic_to_current_local_policy_node_ports() {
         let proxy = Proxy::new("local".into(), "192.168.77.81");
-        let subnet = Subnet::parse("10.42.1.0/24").unwrap();
+        let cidr = "10.42.1.0/24";
         let internal = Ipv4Addr::new(192, 168, 77, 90);
         let external = Ipv4Addr::new(203, 0, 113, 9);
         proxy.replace_peers(["10.42.2.0/24"], [internal, external]);
@@ -796,19 +832,36 @@ mod tests {
             "healthCheckNodePort":32001, "ports":[{"port":80, "nodePort":32000, "protocol":"TCP"},
             {"port":53, "nodePort":32002, "protocol":"UDP"}]}});
         proxy.update("ns".into(), "front".into(), Some(service.clone()), None);
-        let rules = proxy.rules(Some(subnet));
+        assert!(!proxy.peer_node_port_rules(cidr, &BTreeSet::new()).contains(" -j TPROXY "));
+        let bound = BTreeSet::from([32000, 32001, 32002]);
+        let rules = proxy.peer_node_port_rules(cidr, &bound);
         for ip in [internal, external] {
             assert!(rules.contains(&format!(
-                "-i litek8s0 -s 10.42.1.0/24 -d {ip}/32 -p tcp -m tcp --dport 32000 -j DNAT --to-destination 10.42.1.1:32000"
+                "-i litek8s0 -s 10.42.1.0/24 -d {ip}/32 -p tcp -m tcp --dport 32000 -j TPROXY --tproxy-mark 0x40000000/0x40000000 --on-port 32000"
             )), "{rules}");
         }
         assert!(!rules.contains("32001") && !rules.contains("32002"), "{rules}");
-        assert!(!proxy.rules(None).contains("32000"));
+        assert!(!proxy.rules().contains("32000"));
         proxy.replace_peers(["10.42.2.0/24"], [external]);
-        let rules = proxy.rules(Some(subnet));
+        let rules = proxy.peer_node_port_rules(cidr, &bound);
         assert!(!rules.contains(&internal.to_string()) && rules.contains(&external.to_string()), "{rules}");
         service["spec"]["externalTrafficPolicy"] = json!("Cluster");
         proxy.update("ns".into(), "front".into(), Some(service), None);
-        assert!(!proxy.rules(Some(subnet)).contains("32000"));
+        assert!(!proxy.peer_node_port_rules(cidr, &bound).contains("32000"));
+    }
+
+    #[tokio::test]
+    async fn node_port_bind_conflict_is_retried_without_claiming_the_port() {
+        let occupied = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let proxy = Arc::new(Proxy::new("local".into(), "192.168.77.81"));
+        proxy.update("ns".into(), "front".into(), Some(json!({
+            "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": port}]}
+        })), None);
+        assert!(sync_ports(&proxy, false, false, false));
+        assert!(!proxy.node_ports.lock().unwrap().contains_key(&port));
+        drop(occupied);
+        assert!(!sync_ports(&proxy, false, false, false));
+        assert!(proxy.node_ports.lock().unwrap().contains_key(&port));
     }
 }

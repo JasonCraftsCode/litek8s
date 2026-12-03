@@ -36,6 +36,8 @@ mod podcert_e2e;
 pub(crate) mod probe;
 pub mod protocol;
 mod proxy;
+#[cfg(target_os = "linux")]
+pub(crate) use proxy::cleanup_peer_node_ports;
 mod pull_secrets;
 pub mod relay;
 mod rtt;

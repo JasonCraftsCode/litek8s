@@ -1283,8 +1283,8 @@ impl PodRuntime for CrunPods {
         super::runtime::apply_rules_on_host(rules, self.inner.cni.as_ref().map(|_| self.inner.subnet)).await
     }
 
-    fn bundled_pod_subnet(&self) -> Option<net::Subnet> {
-        self.inner.cni.is_none().then_some(self.inner.subnet)
+    fn bundled_pod_cidr(&self) -> Option<String> {
+        self.inner.cni.is_none().then(|| self.inner.subnet.cidr())
     }
 
     async fn host_gateway_ip(&self) -> Result<String> {
