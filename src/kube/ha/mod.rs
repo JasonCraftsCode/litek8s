@@ -981,7 +981,7 @@ impl Cluster {
                         enforces_precondition: node.enforces_precondition,
                         ..old.clone()
                     };
-                    self.record_joining_server(req.id, updated, term, &_one_at_a_time).await?;
+                    self.record_server_node(req.id, updated, term, &_one_at_a_time).await?;
                 }
                 return Ok(());
             }
@@ -1012,7 +1012,7 @@ impl Cluster {
                     }
                 }
                 eprintln!("apiserver: adding server {} ({}) as a learner", req.name, req.addr);
-                let registered = self.record_joining_server(req.id, node.clone(), term, &_one_at_a_time).await?;
+                let registered = self.record_server_node(req.id, node.clone(), term, &_one_at_a_time).await?;
                 (term, registered, snapshot_floor.unwrap_or(0).max(registered.index))
             }
         };
@@ -1058,7 +1058,7 @@ impl Cluster {
         Ok(())
     }
 
-    async fn record_joining_server(
+    async fn record_server_node(
         &self,
         id: u64,
         node: ServerNode,
@@ -1124,33 +1124,24 @@ impl Cluster {
     }
 
     async fn note_precondition_support(&self, id: u64) -> Result<()> {
-        let _one_at_a_time = self.membership_lock.lock().await;
-        let membership = self
-            .raft
-            .metrics()
-            .borrow()
-            .membership_config
-            .membership()
-            .clone();
-        let Some(node) = membership
-            .nodes()
-            .find(|(nid, _)| **nid == id)
-            .map(|(_, node)| node.clone())
+        let membership = self.membership_lock.lock().await;
+        let Some((term, mut node)) = self.member_record(id).await?
         else {
             bail!("server {id:x} is not a cluster member");
         };
         if node.enforces_precondition {
             return Ok(());
         }
-        let mut updated = node;
-        updated.enforces_precondition = true;
-        self.raft
-            .change_membership(
-                ChangeMembers::SetNodes(BTreeMap::from([(id, updated)])),
-                false,
-            )
-            .await?;
+        node.enforces_precondition = true;
+        self.record_server_node(id, node, term, &membership).await?;
         Ok(())
+    }
+
+    async fn member_record(&self, id: u64) -> Result<Option<(u64, ServerNode)>> {
+        Ok(self.raft.with_raft_state(move |state| {
+            let node = state.membership_state.effective().membership().get_node(&id)?;
+            Some((state.vote_ref().leader_id.term, node.clone()))
+        }).await?)
     }
 
     async fn publish_precondition_support(weak: Weak<Self>) {
@@ -1238,13 +1229,11 @@ impl Cluster {
 }
 
 impl Cluster {
-    /// Publish this process's guard generation. `SetNodes` replaces this
-    /// member's record and leaves every other member in place.
+    /// Publish this process's guard generation in the term that read its
+    /// member record.
     async fn advertise_mutation_guard(&self) -> Result<()> {
-        let _membership = self.membership_lock.lock().await;
-        let metrics = self.raft.metrics().borrow().clone();
-        let membership = metrics.membership_config.membership();
-        let Some(mut node) = membership.nodes().find(|(id, _)| **id == self.id).map(|(_, node)| node.clone()) else {
+        let membership = self.membership_lock.lock().await;
+        let Some((term, mut node)) = self.member_record(self.id).await? else {
             return Ok(());
         };
         if node.mutation >= types::MULTI_MUTATION_GUARD {
@@ -1252,7 +1241,7 @@ impl Cluster {
         }
         node.mutation = types::MULTI_MUTATION_GUARD;
         node.single_guard_declared = false;
-        self.raft.change_membership(ChangeMembers::SetNodes(BTreeMap::from([(self.id, node)])), false).await?;
+        self.record_server_node(self.id, node, term, &membership).await?;
         Ok(())
     }
 }
@@ -1808,15 +1797,26 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stale_new_learner_registration_cannot_start_replication() -> Result<()> {
-        stale_learner_registration(false).await
+        stale_learner_change(LearnerChange::Register).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stale_learner_replacement_cannot_start_replication() -> Result<()> {
-        stale_learner_registration(true).await
+        stale_learner_change(LearnerChange::Replace).await
     }
 
-    async fn stale_learner_registration(replacing: bool) -> Result<()> {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_capability_announcement_cannot_readmit_removed_learner() -> Result<()> {
+        stale_learner_change(LearnerChange::AnnounceCapability).await
+    }
+
+    enum LearnerChange {
+        Register,
+        Replace,
+        AnnounceCapability,
+    }
+
+    async fn stale_learner_change(change: LearnerChange) -> Result<()> {
         let identity = crate::kube::tls::ServerTls::generate_identity()?;
         let leader_dir = tempfile::tempdir()?;
         let other_dir = tempfile::tempdir()?;
@@ -1830,9 +1830,12 @@ mod tests {
         let (learner, learner_api, learner_listener) = peer(learner_dir.path(), "legacy", &identity, false).await?;
         let learner_store = learner_api.store_arc();
         let request = || member(&learner, types::SINGLE_MUTATION_GUARD);
-        if replacing {
+        let existing = !matches!(change, LearnerChange::Register);
+        let announce = matches!(change, LearnerChange::AnnounceCapability);
+        if existing {
             let mut previous = request();
             previous.raft = "127.0.0.1:0".into();
+            previous.enforces_precondition = !announce;
             let error = first.add_member_wait(previous, Duration::from_millis(50)).await.unwrap_err();
             assert!(error.to_string().contains("learner catches up"), "{error:#}");
         }
@@ -1843,17 +1846,23 @@ mod tests {
         *first.before_learner_registration.lock().unwrap() = Some((checked, paused));
         let mut pending = tokio::spawn({
             let (first, req) = (first.clone(), request());
-            async move { first.add_member(req).await }
+            async move {
+                if announce {
+                    first.note_precondition_support(req.id).await
+                } else {
+                    first.add_member(req).await
+                }
+            }
         });
         tokio::select! {
             checked = tokio::time::timeout(READ_TIMEOUT, check_finished) => checked??,
             result = &mut pending => panic!("join bypassed the registration pause: {result:?}"),
         }
         let metrics = first.raft.metrics();
-        assert_eq!(metrics.borrow().membership_config.membership().get_node(&learner.id).is_some(), replacing);
+        assert_eq!(metrics.borrow().membership_config.membership().get_node(&learner.id).is_some(), existing);
 
         elect(&other, &first).await?;
-        if replacing {
+        if existing {
             // The prior registration would otherwise block generation 2.
             other.remove_member(&learner.name).await?;
         }
