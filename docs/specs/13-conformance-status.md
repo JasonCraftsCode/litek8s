@@ -16,7 +16,7 @@ The fixed comparison revision is the final accepted Spec 12 `main` at `5e3332fc4
 | Additional stable API resources | Both ARM64 runs passed all five stable DRA CRUD cases, plus `VolumeAttributesClass` and `StorageVersionMigration`. The separate pinned driver workflow passed with `--enable-dra`. | Repeat on amd64 after ARM64 qualification. |
 | Live upgrade | The standard ARM64 candidate `1e80735` preserved the workload process, CRD, PVC and checksum through upgrade, restarts, and Pod replacement. Its Raft check also preserved an acknowledged write and resumed the watch after failover. | Repeat with the selected release configuration if it changes. |
 | Bundled Linux footprint | ARM64 discovery and the initial candidate smoke test passed both 512 MiB shapes. | The shared workload benchmarks record resource usage. The historical amd64/KVM comparison awaits native hardware. |
-| Final PGO and release qualification | The standard ARM64 build `1e80735` reports `v1.37.3+litek8s` and passed the full suite twice. The benchmark branch now uses the five-role fixture from `main`. | The 30 matched real-Pod PGO trials completed. Finish the PGO conformance runs and paired API benchmark, then run amd64 checks and both requested reviews. |
+| Final PGO and release qualification | The standard ARM64 build `1e80735` reports `v1.37.3+litek8s` and passed the full suite twice. The benchmark branch now uses the five-role fixture from `main`. | The matched PGO build passed 462/462 twice and completed the 30 real-Pod trials. Qualify the updated release build from merged main, then run amd64 and the requested reviews. |
 
 ## ARM64 standard candidate
 
@@ -47,8 +47,10 @@ API cases. Its bundled workflow score was 92/100 with HPA disabled and
 100/100 with `--hpa-controller=builtin`. Both profiles passed every
 required workflow. The same binary passed live upgrade, macOS dev guest
 smoke, the pinned DRA driver workflow, combined CSI/CRI/CNI and APF, and
-the bundled 512 MiB functional checks on both CPU shapes. Two independent
-conformance runs are in progress.
+the bundled 512 MiB functional checks on both CPU shapes. Two fresh
+ARM64 clusters each passed 462/462 Kubernetes v1.37.3 cases with zero
+failures, runtime skips, or missing cases.
+[PGO conformance records](../../bench/results/2026-12-03-spec13-arm64/conformance/benchmark-pgo/README.md) ·
 [Workflow scorecards](../../bench/results/2026-12-03-spec13-arm64/workflows/README.md) ·
 [Upgrade](../../target/spec13/pgo-arm64-smoke.f7GXNP/upgrade/result.txt) ·
 [macOS and upgrade results](../../target/spec13/pgo-arm64-smoke.f7GXNP/stages.txt) ·

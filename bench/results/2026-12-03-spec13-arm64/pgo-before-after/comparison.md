@@ -116,4 +116,5 @@ Spec 13 PGO Service probe errors during failover and rejoin: 5/376.
 
 | Executable size (bytes) | Pre-Spec 13 PGO | Spec 13 PGO | Change |
 |---|---:|---:|---:|
-| File size | 44065560 | 44655416 | +589856 |
+| Stripped | 44065560 | 44655416 | +589856 |
+| Unstripped | 65142024 | 65818400 | +676376 |

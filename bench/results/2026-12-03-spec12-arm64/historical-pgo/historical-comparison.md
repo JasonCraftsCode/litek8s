@@ -27,8 +27,8 @@ executables. The static musl trials ran the stripped builds. The
 | [Pre-Spec 12 role-weighted PGO](role-weighted-dec1/report.md) | GNU | 38,756,872 bytes (36.96 MiB) | 53,072,032 bytes (50.61 MiB) |
 | [Pre-Spec 13 PGO refresh](refreshed-dec3/report.md) | GNU | 45,769,864 bytes (43.65 MiB) | 62,125,888 bytes (59.25 MiB) |
 | [Pre-Spec 13 five-role PGO smoke](../five-profile-smoke/binaries.sha256) | GNU | 45,704,328 bytes (43.59 MiB) | 62,082,624 bytes (59.21 MiB) |
-| Pre-Spec 13 five-role PGO rebuild (`5e3332fc`) | Static musl | 44,065,560 bytes (42.02 MiB) | Pending |
-| Spec 13 five-role PGO (`1e807359`) | Static musl | 44,655,416 bytes (42.59 MiB) | Pending |
+| Pre-Spec 13 five-role PGO rebuild (`5e3332fc`) | Static musl | 44,065,560 bytes (42.02 MiB) | 65,142,024 bytes (62.12 MiB) |
+| Spec 13 five-role PGO (`1e807359`) | Static musl | 44,655,416 bytes (42.59 MiB) | 65,818,400 bytes (62.77 MiB) |
 
 Spec 13 adds 589,856 bytes, or 1.34%, to the stripped musl executable in the
-matched PGO builds.
+matched PGO builds. With symbols retained, it adds 676,376 bytes (1.04%).
