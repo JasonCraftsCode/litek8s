@@ -382,10 +382,10 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn prune_pod_files(&self, _keep: impl Fn(&str) -> bool) {}
     fn run_sandbox(&self, spec: &SandboxSpec) -> impl Future<Output = Result<SandboxInfo>> + Send;
     fn sandbox_ip(&self, id: &str) -> impl Future<Output = Result<Option<String>>> + Send;
-    /// Make volume directories the sandbox mounts (targets as in
-    /// `SandboxSpec::mounts`, optionally with a sub path) world-writable,
-    /// creating them as needed.
-    fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<String>, subdirs: Vec<String>) -> impl Future<Output = Result<()>> + Send;
+    /// Make named volume roots world-writable. Each root gives its
+    /// sandbox mount target and validated runtime volume name. Subdirectories
+    /// use sandbox mount paths.
+    fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<(String, String)>, subdirs: Vec<String>) -> impl Future<Output = Result<()>> + Send;
     /// Create a container, starting it on runtimes that combine both operations.
     fn run_container(&self, sandbox: &str, spec: &ContainerSpec) -> impl Future<Output = Result<String>> + Send;
     fn inspect(&self, id: &str) -> impl Future<Output = Result<Option<ContainerInfo>>> + Send;
@@ -819,9 +819,9 @@ impl PodRuntime for DockerPods {
         })
     }
 
-    async fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<String>, subdirs: Vec<String>) -> Result<()> {
+    async fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<(String, String)>, subdirs: Vec<String>) -> Result<()> {
         let mut script = String::new();
-        for target in &world_writable {
+        for (target, _) in &world_writable {
             script.push_str(&format!("chmod 0777 '{}'; ", target.replace('\'', "")));
         }
         for dir in &subdirs {
@@ -1456,7 +1456,7 @@ impl PodRuntime for NodeRuntime {
     async fn sandbox_ip(&self, id: &str) -> Result<Option<String>> {
         each!(self, rt => rt.sandbox_ip(id).await)
     }
-    async fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<String>, subdirs: Vec<String>) -> Result<()> {
+    async fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<(String, String)>, subdirs: Vec<String>) -> Result<()> {
         each!(self, rt => rt.prepare_sandbox_dirs(sandbox, world_writable, subdirs).await)
     }
     async fn run_container(&self, sandbox: &str, spec: &ContainerSpec) -> Result<String> {

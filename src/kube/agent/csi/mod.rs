@@ -59,6 +59,8 @@ struct Mount {
     unpublished: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     block_pv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pv_uid: Option<String>,
     #[serde(default)]
     inline: bool,
 }
@@ -224,10 +226,11 @@ impl NodeVolumes {
         let block = crate::kube::controllers::csi::volume_mode(pv) == "Block";
         let uid = s(pod, "/metadata/uid");
         let pv_name = s(pv, "/metadata/name");
+        let pv_uid = s(pv, "/metadata/uid");
         let driver_name = s(pv, "/spec/csi/driver");
         let id = s(pv, "/spec/csi/volumeHandle").to_owned();
         ensure!(
-            [uid, pv_name, driver_name]
+            [uid, pv_name, pv_uid, driver_name]
                 .iter()
                 .all(|part| safe_component(part))
                 && !id.is_empty(),
@@ -242,14 +245,16 @@ impl NodeVolumes {
             .context("CSI driver is not registered on this node")?;
         let _operation = self.operations.lock().await;
 
-        let [standard, alternate] = self.persistent_targets(uid, pv_name, driver_name, &id, block);
+        let [standard, alternate] =
+            self.persistent_targets(uid, pv_name, Some(pv_uid), driver_name, &id, block);
         let journal = self.load()?;
         // Keep the original publication for containers that still use it.
-        // Once recorded, reuse the alternate even if cleanup freed the
-        // standard path before a restart.
+        // Older journals cannot establish a PV UID for the standard path.
+        // Reuse a recorded alternate even if the standard path is now free.
         let target = if journal.iter().any(|mount| Path::new(&mount.target) == alternate)
             || journal.iter().any(|mount| {
-                Path::new(&mount.target) == standard && (mount.driver != driver_name || mount.id != id)
+                Path::new(&mount.target) == standard
+                    && (mount.pv_uid.as_deref() != Some(pv_uid) || mount.driver != driver_name || mount.id != id)
             })
         {
             alternate
@@ -275,6 +280,7 @@ impl NodeVolumes {
             target: path_str(&target)?.into(),
             unpublished: false,
             block_pv: block.then(|| pv_name.to_owned()),
+            pv_uid: Some(pv_uid.to_owned()),
             inline: false,
         };
         self.record_mount(&intent)?;
@@ -336,7 +342,8 @@ impl NodeVolumes {
                     && old.id == intent.id
                     && old.staging == intent.staging
                     && old.inline == intent.inline
-                    && old.block_pv == intent.block_pv,
+                    && old.block_pv == intent.block_pv
+                    && old.pv_uid == intent.pv_uid,
                 "CSI mount path belongs to a different volume"
             );
             old.unpublished = false;
@@ -346,8 +353,17 @@ impl NodeVolumes {
         self.save(&journal)
     }
 
-    fn persistent_targets(&self, uid: &str, pv: &str, driver: &str, id: &str, block: bool) -> [PathBuf; 2] {
+    fn persistent_targets(
+        &self, uid: &str, pv: &str, pv_uid: Option<&str>, driver: &str, id: &str, block: bool,
+    ) -> [PathBuf; 2] {
         let mut identity = Sha256::new();
+        // The leading separator distinguishes the new digest from the
+        // legacy one, still used when replaying older journal entries.
+        if let Some(pv_uid) = pv_uid {
+            identity.update([0]);
+            identity.update(pv_uid);
+            identity.update([0]);
+        }
         // PV and driver names cannot contain the separators.
         identity.update(pv);
         identity.update([0]);
@@ -463,7 +479,9 @@ impl NodeVolumes {
                     [uid, pv, &mount.driver].into_iter().all(safe_component),
                     "invalid CSI block identity in journal"
                 );
-                let targets = self.persistent_targets(uid, pv, &mount.driver, &mount.id, true);
+                let targets = self.persistent_targets(
+                    uid, pv, mount.pv_uid.as_deref(), &mount.driver, &mount.id, true,
+                );
                 let staging = self.staging_path(&mount.driver, &mount.id, true);
                 ensure!(
                     targets.iter().any(|target| target == Path::new(&mount.target))
@@ -849,6 +867,7 @@ mod tests {
                 target: "/var/lib/kubelet/pods/pod-1/volumes/kubernetes.io~csi/data/mount".into(),
                 unpublished: false,
                 block_pv: None,
+                pv_uid: None,
                 inline: false,
             }])
             .unwrap();

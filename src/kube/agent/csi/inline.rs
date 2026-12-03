@@ -51,6 +51,7 @@ impl NodeVolumes {
             unpublished: false,
             inline: true,
             block_pv: None,
+            pv_uid: None,
         };
         self.record_mount(&intent)?;
 
@@ -277,6 +278,7 @@ mod tests {
             unpublished,
             inline: true,
             block_pv: None,
+            pv_uid: None,
         };
         node.save(&[mount(false)])?;
         let pending = node.cleanup_pod(UID).await.unwrap_err();

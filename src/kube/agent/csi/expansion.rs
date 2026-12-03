@@ -411,8 +411,9 @@ impl NodeVolumes {
         };
         let driver_name = csi::driver(&plan.pv);
         let handle = s(&plan.pv, "/spec/csi/volumeHandle");
+        let pv_uid = s(&plan.pv, "/metadata/uid");
         let targets = self.persistent_targets(
-            &request.consumer.uid, s(&plan.pv, "/metadata/name"), driver_name, handle, false,
+            &request.consumer.uid, s(&plan.pv, "/metadata/name"), Some(pv_uid), driver_name, handle, false,
         );
         ensure!(
             targets.iter().any(|target| target == path),
@@ -438,6 +439,7 @@ impl NodeVolumes {
                     && !m.unpublished
                     && m.driver == driver_name
                     && m.id == handle
+                    && m.pv_uid.as_deref() == Some(pv_uid)
             })
             .cloned()
             .context("CSI publish record for expansion is unavailable")?;
@@ -851,6 +853,7 @@ mod tests {
             target: "/var/lib/kubelet/pods/pod/volumes/kubernetes.io~csi/disk/mount".into(),
             unpublished: false,
             block_pv: None,
+            pv_uid: Some("pv-uid".into()),
             inline: false,
         };
         let mut other = super::super::Mount { pod: "other".into(),

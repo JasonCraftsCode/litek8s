@@ -2,9 +2,10 @@
 
 mod logs;
 mod streaming;
+mod volumes;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -485,15 +486,13 @@ impl CriPods {
                 subpath: Some(_), ..
             } => bail!(runtime::DAEMON_HOST_SUBPATH_LIMIT),
             MountSource::Volume { name, subpath } => {
-                let path = self.volume_dir(name)?.canonicalize()?;
+                let path = self.volume_dir(name)?;
+                let root = volumes::open_root(&path)?;
                 let path = if let Some(subpath) = subpath {
-                    // Use the container's validated source. A reused sandbox
-                    // may still describe the PVC's previous runtime volume.
-                    let path = checked_subpath(&path, subpath)?;
-                    if !path.try_exists()? {
-                        prepare_volume_dir(&path)?;
-                    }
-                    path
+                    // The container's validated volume can differ from the
+                    // PVC backing mounted by earlier attempts in this sandbox.
+                    volumes::prepare_subpath(&root, Path::new(subpath))?;
+                    path.join(subpath)
                 } else {
                     path
                 };
@@ -606,30 +605,6 @@ fn component(name: &str) -> Result<&str> {
         "invalid CRI state path component"
     );
     Ok(name)
-}
-
-fn checked_subpath(base: &Path, sub: &str) -> Result<PathBuf> {
-    let mut path = base.to_path_buf();
-    for item in Path::new(sub).components() {
-        let Component::Normal(item) = item else {
-            bail!("invalid CRI volume subpath")
-        };
-        path.push(item);
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "CRI volume subpath traverses a symlink"
-            );
-        }
-    }
-    Ok(path)
-}
-
-fn prepare_volume_dir(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))?;
-    Ok(())
 }
 
 fn timestamp(nanos: i64) -> Option<String> {
@@ -983,15 +958,6 @@ impl PodRuntime for CriPods {
             ..Default::default()
         };
         write_atomic(&config_path, &config.encode_to_vec())?;
-        let volumes: HashMap<&str, &str> = spec
-            .mounts
-            .iter()
-            .filter_map(|mount| match &mount.source {
-                MountSource::Volume { name, .. } => Some((mount.target.as_str(), name.as_str())),
-                _ => None,
-            })
-            .collect();
-        write_atomic(&dir.join("volumes.json"), &serde_json::to_vec(&volumes)?)?;
         let response: api::RunPodSandboxResponse = self
             .runtime(
                 "RunPodSandbox",
@@ -1032,27 +998,14 @@ impl PodRuntime for CriPods {
 
     async fn prepare_sandbox_dirs(
         &self,
-        sandbox: &str,
-        world_writable: Vec<String>,
+        _sandbox: &str,
+        world_writable: Vec<(String, String)>,
         _subdirs: Vec<String>,
     ) -> Result<()> {
-        if world_writable.is_empty() {
-            return Ok(());
-        }
-        let status = self
-            .sandbox_status(sandbox)
-            .await?
-            .context("CRI sandbox does not exist")?;
-        let uid = status
-            .labels
-            .get(LABEL_POD_UID)
-            .context("CRI sandbox has no pod UID")?;
-        let volumes: HashMap<String, String> =
-            serde_json::from_slice(&std::fs::read(self.sandbox_dir(uid)?.join("volumes.json"))?)?;
-        for target in world_writable {
-            if let Some(name) = volumes.get(&target) {
-                prepare_volume_dir(&self.volume_dir(name)?.canonicalize()?)?;
-            }
+        use std::os::unix::fs::PermissionsExt;
+        for (_, name) in world_writable {
+            let root = volumes::open_root(&self.volume_dir(&name)?)?;
+            root.set_permissions(std::fs::Permissions::from_mode(0o777))?;
         }
         Ok(())
     }
@@ -2122,22 +2075,34 @@ mod observed_state_tests {
         }
     }
 
-    #[test]
-    fn cri_subpaths_prepare_the_rebound_local_volume() -> Result<()> {
+    #[tokio::test]
+    async fn cri_subpaths_prepare_the_rebound_local_volume() -> Result<()> {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let dir = tempfile::tempdir()?;
-        let pods = test_pods(dir.path(), dir.path().join("unused.sock"));
+        let pods = test_pods(&dir.path().canonicalize()?, dir.path().join("unused.sock"));
         let old = pods.volume_dir("local-pv-old")?;
         let current = pods.volume_dir("local-pv-current")?;
         std::fs::create_dir_all(old.join("nested/expanded"))?;
         std::fs::set_permissions(old.join("nested/expanded"), std::fs::Permissions::from_mode(0o700))?;
         std::fs::create_dir_all(&current)?;
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o750))?;
+        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o700))?;
         let sandbox = pods.sandbox_dir("test-pod")?;
         std::fs::create_dir_all(&sandbox)?;
         let snapshot = sandbox.join("volumes.json");
         let original = br#"{"/.litek8s/volumes/data":"local-pv-old"}"#;
         std::fs::write(&snapshot, original)?;
+        pods.prepare_sandbox_dirs(
+            "ready-sandbox",
+            vec![("/.litek8s/volumes/data".into(), "local-pv-current".into())],
+            Vec::new(),
+        ).await?;
+        let mode = |path: &Path| -> Result<u32> {
+            Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+        };
+        assert_eq!(mode(&current)?, 0o777);
+        assert_eq!(mode(&old)?, 0o750);
 
         // Both Pod subpath forms become a resolved named-volume mount in CRI.
         let mount = |subpath: &str| pods.mount(&MountSpec {
@@ -2153,7 +2118,12 @@ mod observed_state_tests {
             assert!(!current.join(subpath).exists());
             let source = mount(subpath)?.host_path;
             assert_eq!(Path::new(&source), current.canonicalize()?.join(subpath));
-            assert_eq!(std::fs::metadata(source)?.permissions().mode() & 0o777, 0o777);
+            assert!(Path::new(&source).is_dir());
+            #[cfg(target_os = "linux")]
+            assert_eq!(mode(Path::new(&source))?, 0o777);
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o750))?;
+            mount(subpath)?;
+            assert_eq!(mode(Path::new(&source))?, 0o750);
         }
         assert!(!old.join("nested/literal").exists());
         assert_eq!(std::fs::metadata(old.join("nested/expanded"))?.permissions().mode() & 0o777, 0o700);
@@ -2162,6 +2132,7 @@ mod observed_state_tests {
         std::fs::write(current.join("existing-file"), b"keep")?;
         assert_eq!(std::fs::read(mount("existing-file")?.host_path)?, b"keep");
         symlink(&old, current.join("escape"))?;
+        assert!(mount("escape").is_err());
         assert!(mount("escape/untouched").is_err());
         assert!(!old.join("untouched").exists());
         Ok(())

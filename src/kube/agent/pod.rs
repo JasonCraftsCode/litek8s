@@ -1283,7 +1283,7 @@ impl<R: PodRuntime> Worker<R> {
         }
         // The sandbox mounts the pod's runtime volumes to prepare them.
         let mut mounts = Vec::new();
-        let mut fresh: Vec<String> = Vec::new();
+        let mut fresh = Vec::new();
         for (name, prepared) in self.volumes.iter_mut().flatten() {
             if matches!(prepared, Prepared::Named { claim: Some(_), .. }) {
                 self.agent.refresh_claim_mount(&self.pod, name, prepared).await.map_err(anyhow::Error::msg)?;
@@ -1292,7 +1292,7 @@ impl<R: PodRuntime> Worker<R> {
                 let target = format!("/.litek8s/volumes/{name}");
                 mounts.push(MountSpec { source: MountSource::Volume { name: volume.clone(), subpath: None }, target: target.clone(), read_only: false, propagation: Propagation::Private });
                 if *is_fresh || claim.is_none() {
-                    fresh.push(target);
+                    fresh.push((target, volume.clone()));
                 }
             }
         }
@@ -1366,7 +1366,14 @@ impl<R: PodRuntime> Worker<R> {
             }
         }
         if !fresh.is_empty() || !subdirs.is_empty() {
-            let _ = self.agent.runtime().prepare_sandbox_dirs(&sandbox.id, fresh, subdirs).await;
+            let result = self.agent.runtime().prepare_sandbox_dirs(&sandbox.id, fresh, subdirs).await;
+            if result.is_ok() && self.agent.runtime().scheme() == "containerd" {
+                for (_, prepared) in self.volumes.iter_mut().flatten() {
+                    if let Prepared::Named { fresh, .. } = prepared {
+                        *fresh = false;
+                    }
+                }
+            }
         }
         Ok(sandbox)
     }
@@ -1649,6 +1656,17 @@ impl<R: PodRuntime> Worker<R> {
         for name in used {
             let prepared = volumes.get_mut(name).ok_or_else(|| format!("volume {name:?} not found"))?;
             self.agent.refresh_claim_mount(&self.pod, name, prepared).await?;
+            if self.agent.runtime().scheme() == "containerd"
+                && let Some(sandbox) = &self.sandbox
+                && let Prepared::Named { volume, fresh, .. } = prepared
+                && *fresh
+            {
+                // A Ready sandbox can outlive a claim's initial backing.
+                self.agent.runtime().prepare_sandbox_dirs(
+                    &sandbox.id, vec![(format!("/.litek8s/volumes/{name}"), volume.clone())], Vec::new(),
+                ).await.map_err(|e| format!("prepare volume {name:?}: {e:#}"))?;
+                *fresh = false;
+            }
         }
         Ok(())
     }
@@ -4205,7 +4223,8 @@ mod tests {
                     "resources": {"requests": {"storage": "1Gi"}}},
                 "status": {"phase": "Bound"},
             })).unwrap();
-            let runtime = FakeRuntime::default();
+            let mut runtime = FakeRuntime::default();
+            runtime.cri = true;
             runtime.split_start.store(true, Ordering::Relaxed);
             let recorded_pv = if same_root { new_pv } else { old_pv };
             for pv in [old_pv, new_pv] {
@@ -4308,6 +4327,10 @@ mod tests {
             } else {
                 until("a validated attempt to start", || !runtime.start_calls.lock().unwrap().is_empty()).await;
                 let started = runtime.start_calls.lock().unwrap()[0].clone();
+                assert_eq!(
+                    *runtime.prepared_volume_roots.lock().unwrap(),
+                    [("sandbox".into(), volumes::pv_volume_name(new_pv))],
+                );
                 if same_root {
                     assert_eq!(started, id);
                     assert!(runtime.removed.lock().unwrap().is_empty());

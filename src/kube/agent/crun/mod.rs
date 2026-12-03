@@ -1152,7 +1152,7 @@ impl PodRuntime for CrunPods {
         Ok(meta.ip)
     }
 
-    async fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<String>, subdirs: Vec<String>) -> Result<()> {
+    async fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<(String, String)>, subdirs: Vec<String>) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let meta = self.sandbox_meta(sandbox).context("sandbox not found")?;
         let host_path = |target: &str| -> Option<PathBuf> {
@@ -1161,7 +1161,7 @@ impl PodRuntime for CrunPods {
                 (rest.is_empty() || rest.starts_with('/')).then(|| PathBuf::from(host).join(rest.trim_start_matches('/')))
             })
         };
-        for target in world_writable.iter().chain(subdirs.iter()) {
+        for target in world_writable.iter().map(|(target, _)| target).chain(&subdirs) {
             if target.split('/').any(|s| s == "..") {
                 continue;
             }

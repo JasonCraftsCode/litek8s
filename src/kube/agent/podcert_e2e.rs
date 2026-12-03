@@ -22,6 +22,8 @@ type ScriptedInspections = HashMap<String, VecDeque<Result<Option<ContainerInfo>
 /// Containers "run" forever; their specs are kept for the test to look at.
 #[derive(Default)]
 pub(super) struct FakeRuntime {
+    pub(super) cri: bool,
+    pub(super) prepared_volume_roots: Mutex<Vec<(String, String)>>,
     pub(super) containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
     pub(super) stops: Mutex<Vec<(String, Duration)>>,
@@ -75,6 +77,9 @@ impl FakeRuntime {
 }
 
 impl PodRuntime for FakeRuntime {
+    fn scheme(&self) -> &'static str {
+        if self.cri { "containerd" } else { "docker" }
+    }
     async fn machine(&self) -> Result<MachineInfo> {
         Ok(MachineInfo { cpus: 2, memory: 4 << 30, arch: "amd64".into(), os: "linux".into(), ..Default::default() })
     }
@@ -111,7 +116,10 @@ impl PodRuntime for FakeRuntime {
     async fn sandbox_ip(&self, _: &str) -> Result<Option<String>> {
         Ok(Some("10.42.0.2".into()))
     }
-    async fn prepare_sandbox_dirs(&self, _: &str, _: Vec<String>, _: Vec<String>) -> Result<()> {
+    async fn prepare_sandbox_dirs(&self, sandbox: &str, roots: Vec<(String, String)>, _: Vec<String>) -> Result<()> {
+        self.prepared_volume_roots.lock().unwrap().extend(
+            roots.into_iter().map(|(_, volume)| (sandbox.to_owned(), volume)),
+        );
         Ok(())
     }
     async fn run_container(&self, _: &str, spec: &ContainerSpec) -> Result<String> {
