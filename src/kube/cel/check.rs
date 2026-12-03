@@ -325,10 +325,14 @@ pub struct Checked {
 
 /// SemVer library visible in one Kubernetes 1.33.13 CEL environment.
 ///
-/// The default compatibility version is 1.32. New CRD rules therefore have
-/// no SemVer library. Fresh DRA selectors still have library version 0
-/// (strict `semver` / `isSemver` only). Stored expressions, CRD and DRA,
-/// have library version 1, which adds the normalize overload.
+/// `DefaultCompatibilityVersion` is 1.32. New CRD rules and new admission
+/// expressions (webhook `matchConditions`, validating admission policies)
+/// therefore have no SemVer library. Fresh DRA selectors still have library
+/// version 0, the strict one-argument overloads: the DRA compiler's version
+/// 0 library is removed at 1.33, and the base version 1 library is not in
+/// the new-expression environment yet. Stored expressions — CRD, admission,
+/// and DRA — have library version 1, which adds the normalize overload.
+/// `cel.bind` is not part of this library; DRA enables it on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SemverLib {
     /// New CRD rules: `semver` is not declared.
@@ -586,6 +590,14 @@ impl Checker<'_> {
             }
             Kind::Call { target, func, args } => self.call(e, target.as_deref(), func, args),
             Kind::Comp(c) => self.comprehension(e, c),
+            Kind::Bind { name, init, result } => {
+                let init_ty = self.check(init);
+                let init_decl = self.decls.get(&init.id).cloned();
+                self.scope.push((name.clone(), Var { ty: init_ty, decl: init_decl }));
+                let result_ty = self.check(result);
+                self.scope.pop();
+                result_ty
+            }
         }
     }
 

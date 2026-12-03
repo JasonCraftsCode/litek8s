@@ -64,14 +64,18 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
             }
         }
         ("admissionregistration.k8s.io", "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration") => {
+            let stored = webhook_match_expressions(old.unwrap_or(&Value::Null));
             for (i, hook) in obj.get("webhooks").and_then(Value::as_array).into_iter().flatten().enumerate() {
                 for (j, cond) in hook.get("matchConditions").and_then(Value::as_array).into_iter().flatten().enumerate() {
                     let expr = cond.get("expression").and_then(Value::as_str).unwrap_or_default();
-                    if let Err(e) = super::cel::compile(expr) {
+                    if let Err(e) = admission_expression(expr, stored.iter().any(|old| *old == expr), super::cel::AdmissionResult::Bool) {
                         errs.push(format!("webhooks[{i}].matchConditions[{j}].expression: Invalid value: \"{expr}\": compilation failed: {e}"));
                     }
                 }
             }
+        }
+        ("admissionregistration.k8s.io", "ValidatingAdmissionPolicy") => {
+            validate_admission_policy(obj, old, &mut errs);
         }
         ("scheduling.k8s.io", "PriorityClass") => {
             if let Some(old) = old {
@@ -167,6 +171,67 @@ fn name_rule(group: &str, kind: &str) -> Option<fn(&str) -> Vec<String>> {
 
 /// `ValidateObjectMeta`: the name (and generateName) by the kind's rule,
 /// label and annotation keys and values.
+fn webhook_match_expressions(obj: &Value) -> Vec<&str> {
+    obj.get("webhooks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|hook| hook.get("matchConditions").and_then(Value::as_array).into_iter().flatten())
+        .filter_map(|cond| cond.get("expression").and_then(Value::as_str))
+        .collect()
+}
+
+fn policy_strings<'a>(obj: &'a Value, pointer: &str, field: &str) -> Vec<&'a str> {
+    obj.pointer(pointer)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get(field).and_then(Value::as_str).filter(|text| !text.is_empty()))
+        .collect()
+}
+
+/// New admission expressions use the 1.32 compatibility environment, which
+/// has no SemVer library. An expression whose text is already stored keeps
+/// SemVer version 1. Rule text and message text are separate identities.
+fn admission_expression(expr: &str, stored: bool, result: super::cel::AdmissionResult) -> Result<(), String> {
+    let semver = if stored { super::cel::check::SemverLib::Normalize } else { super::cel::check::SemverLib::Absent };
+    super::cel::compile_admission(expr, semver, result).map(|_| ())
+}
+
+fn validate_admission_policy(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
+    let old = old.unwrap_or(&Value::Null);
+    let validations = policy_strings(old, "/spec/validations", "expression");
+    let messages = policy_strings(old, "/spec/validations", "messageExpression");
+    let conditions = policy_strings(old, "/spec/matchConditions", "expression");
+    let variables = policy_strings(old, "/spec/variables", "expression");
+    let check = |errs: &mut Vec<String>, path: String, expr: &str, stored: bool, result: super::cel::AdmissionResult| {
+        if let Err(e) = admission_expression(expr, stored, result) {
+            errs.push(format!("{path}: Invalid value: \"{expr}\": compilation failed: {e}"));
+        }
+    };
+    for (i, item) in obj.pointer("/spec/validations").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let expr = item.get("expression").and_then(Value::as_str).unwrap_or_default();
+        check(errs, format!("spec.validations[{i}].expression"), expr, validations.contains(&expr), super::cel::AdmissionResult::Bool);
+        if let Some(message) = item.get("messageExpression").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+            check(
+                errs,
+                format!("spec.validations[{i}].messageExpression"),
+                message,
+                messages.contains(&message),
+                super::cel::AdmissionResult::String,
+            );
+        }
+    }
+    for (i, item) in obj.pointer("/spec/matchConditions").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let expr = item.get("expression").and_then(Value::as_str).unwrap_or_default();
+        check(errs, format!("spec.matchConditions[{i}].expression"), expr, conditions.contains(&expr), super::cel::AdmissionResult::Bool);
+    }
+    for (i, item) in obj.pointer("/spec/variables").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let expr = item.get("expression").and_then(Value::as_str).unwrap_or_default();
+        check(errs, format!("spec.variables[{i}].expression"), expr, variables.contains(&expr), super::cel::AdmissionResult::Any);
+    }
+}
+
 fn object_meta(group: &str, kind: &str, obj: &Value, errs: &mut Vec<String>) {
     let meta = obj.get("metadata");
     let field = |f: &str| meta.and_then(|m| m.get(f));
@@ -723,5 +788,37 @@ mod tests {
         let mut over = json!({"spec": {"containers": [{"name": "a", "resources": {"requests": {"cpu": "600m"}}}]}});
         assert!(apply_limit_ranges(&mut over, &[lr]).is_empty());
         assert!(!validate("", "Pod", &over, None).is_empty());
+    }
+
+    #[test]
+    fn admission_semver_is_absent_until_the_expression_is_stored() {
+        let hook = |expr: &str| {
+            json!({
+                "metadata": {"name": "hook.example.com"},
+                "webhooks": [{"name": "hook.example.com", "matchConditions": [{"name": "in", "expression": expr}]}]
+            })
+        };
+        let fresh = validate("admissionregistration.k8s.io", "ValidatingWebhookConfiguration", &hook("isSemver('1.2.3')"), None);
+        assert!(fresh.iter().any(|err| err.contains("undeclared reference to 'isSemver'")), "{fresh:?}");
+        let normalized = validate("admissionregistration.k8s.io", "ValidatingWebhookConfiguration", &hook("isSemver('v1', true)"), None);
+        assert!(normalized.iter().any(|err| err.contains("undeclared reference to 'isSemver'")), "{normalized:?}");
+        let stored = hook("isSemver('v1', true)");
+        assert!(validate("admissionregistration.k8s.io", "ValidatingWebhookConfiguration", &stored, Some(&stored)).is_empty());
+        let bind = validate("admissionregistration.k8s.io", "ValidatingWebhookConfiguration", &hook("cel.bind(x, true, x)"), None);
+        assert!(bind.iter().any(|err| err.contains("undeclared reference to 'cel'")), "{bind:?}");
+
+        let policy = json!({
+            "metadata": {"name": "p"},
+            "spec": {"validations": [{"expression": "isSemver('v1', true)", "messageExpression": "'ok'"}]}
+        });
+        let created = validate("admissionregistration.k8s.io", "ValidatingAdmissionPolicy", &policy, None);
+        assert!(created.iter().any(|err| err.contains("validations[0].expression") && err.contains("undeclared reference to 'isSemver'")), "{created:?}");
+        assert!(validate("admissionregistration.k8s.io", "ValidatingAdmissionPolicy", &policy, Some(&policy)).is_empty());
+        let moved = json!({
+            "metadata": {"name": "p"},
+            "spec": {"validations": [{"expression": "true", "messageExpression": "isSemver('v1', true)"}]}
+        });
+        let errs = validate("admissionregistration.k8s.io", "ValidatingAdmissionPolicy", &moved, Some(&policy));
+        assert!(errs.iter().any(|err| err.contains("messageExpression") && err.contains("undeclared reference to 'isSemver'")), "{errs:?}");
     }
 }

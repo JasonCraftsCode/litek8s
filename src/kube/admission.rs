@@ -56,6 +56,12 @@ pub(crate) fn webhooks_configured(api: &ApiState) -> bool {
         .any(|plural| !api.store().keys_of_resource("admissionregistration.k8s.io", plural).is_empty())
 }
 
+/// Evaluate an expression that is already stored. Kubernetes compiles those
+/// with `StoredExpressions`: SemVer library version 1, no DRA `cel.bind`.
+fn eval_stored(src: &str, env: &cel::Env) -> Result<cel::Val, String> {
+    cel::compile_admission(src, cel::check::SemverLib::Normalize, cel::AdmissionResult::Any).and_then(|program| program.eval(env))
+}
+
 fn strings(v: Option<&Value>) -> Vec<&str> {
     v.and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
@@ -131,7 +137,9 @@ fn webhook_matches(api: &ApiState, hook: &Value, a: &Attributes, obj: &Value) ->
     if let Some(conds) = conds {
         let env = cel_env(a, obj);
         for c in conds {
-            let r = cel::compile(util::s(c, "/expression")).and_then(|p| p.eval(&env));
+            // Stored match conditions run in the stored base environment.
+            // New expressions are rejected at admission, where SemVer is absent.
+            let r = eval_stored(util::s(c, "/expression"), &env);
             if r == Ok(cel::Val::Bool(false)) {
                 return false;
             }
@@ -333,7 +341,7 @@ pub(crate) fn validating_policies(api: &ApiState, a: &Attributes<'_>, obj: &Valu
             }
         }
         env.vars.insert("params".into(), params);
-        let eval = |src: &str, env: &cel::Env| cel::compile(src).and_then(|p| p.eval(env));
+        let eval = |src: &str, env: &cel::Env| eval_stored(src, env);
         let mut failure = None;
         let mut variables = std::collections::BTreeMap::new();
         for var in policy.pointer("/spec/variables").and_then(Value::as_array).into_iter().flatten() {
@@ -1690,5 +1698,17 @@ mod tests {
         let mut ok = deployment_pod("web-2");
         ok["metadata"]["labels"]["app"] = json!("b");
         api.create_object("", "pods", Some("default"), ok).unwrap();
+    }
+
+    #[test]
+    fn stored_policy_evaluates_normalized_semver() {
+        let api = api();
+        let pods = api.resource("", "pods").unwrap();
+        policy(&api, "p", json!({"validations": [{"expression": "!isSemver('v1', true)", "message": "normalized"}]}));
+        binding(&api, "b", json!({"policyName": "p"}));
+        assert_eq!(
+            denial(&api, &attrs(&pods, "CREATE"), &pod()).unwrap().2,
+            "ValidatingAdmissionPolicy 'p' with binding 'b' denied request: normalized"
+        );
     }
 }

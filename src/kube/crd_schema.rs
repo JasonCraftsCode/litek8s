@@ -104,6 +104,7 @@ fn uses_old_self(e: &cel::Expr) -> bool {
             uses_old_self(&c.range)
                 || (c.v1 != "oldSelf" && c.v2.as_deref() != Some("oldSelf") && c.args.iter().any(uses_old_self))
         }
+        Kind::Bind { name, init, result } => uses_old_self(init) || (name != "oldSelf" && uses_old_self(result)),
     }
 }
 
@@ -438,13 +439,13 @@ pub fn validate_crd(crd: &Value, old: Option<&Value>) -> Vec<String> {
                                 c.cel_errs.push(format!("{at}.messageExpression: Invalid value: {}: messageExpression must evaluate to a string", rule_repr(r)));
                             }
                             let me_cost = cost::estimate(&p, &ch).max.saturating_mul(max_card);
-                            if me_cost > PER_RULE_COST_LIMIT && !preexisting {
+                            if me_cost > PER_RULE_COST_LIMIT && !message_stored {
                                 c.cel_errs.push(format!(
                                     "{at}.messageExpression: Forbidden: {}",
                                     cost::exceeds_message("estimated messageExpression cost", me_cost, PER_RULE_COST_LIMIT)
                                 ));
                             }
-                            if !preexisting {
+                            if !message_stored {
                                 observe(format!("{at}.messageExpression"), me_cost, &mut total);
                             }
                         }
@@ -466,23 +467,60 @@ pub fn validate_crd(crd: &Value, old: Option<&Value>) -> Vec<String> {
     errs
 }
 
+fn record_rules(s: &Value, rules: &mut Vec<String>, messages: &mut Vec<String>) {
+    for r in rules_of(s) {
+        rules.push(str_of(r, "rule").to_string());
+        if let Some(message) = r.get("messageExpression").and_then(Value::as_str) {
+            messages.push(message.to_string());
+        }
+    }
+}
+
+/// Walk schema children by structural role, matching
+/// `apiextensions/validation.SchemaHas`. Property names such as `default`
+/// stay schemas. The schema keywords `default`, `enum`, and `example` are
+/// values, not schemas. Rule text and messageExpression text stay in
+/// separate sets so one cannot grandfather the other.
 fn collect_rules(s: &Value, rules: &mut Vec<String>, messages: &mut Vec<String>) {
-    match s {
-        Value::Object(m) => {
-            for r in rules_of(s) {
-                rules.push(str_of(r, "rule").to_string());
-                if let Some(message) = r.get("messageExpression").and_then(Value::as_str) {
-                    messages.push(message.to_string());
-                }
-            }
-            for (k, v) in m {
-                if k != "x-kubernetes-validations" && k != "default" && k != "enum" && k != "example" {
-                    collect_rules(v, rules, messages);
-                }
+    let Some(obj) = s.as_object() else {
+        if let Some(items) = s.as_array() {
+            items.iter().for_each(|item| collect_rules(item, rules, messages));
+        }
+        return;
+    };
+    record_rules(s, rules, messages);
+    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+        for child in props.values() {
+            collect_rules(child, rules, messages);
+        }
+    }
+    for key in ["items", "additionalProperties", "additionalItems", "not"] {
+        if let Some(child) = obj.get(key) {
+            collect_rules(child, rules, messages);
+        }
+    }
+    for key in ["allOf", "anyOf", "oneOf"] {
+        if let Some(items) = obj.get(key).and_then(Value::as_array) {
+            for child in items {
+                collect_rules(child, rules, messages);
             }
         }
-        Value::Array(a) => a.iter().for_each(|v| collect_rules(v, rules, messages)),
-        _ => {}
+    }
+    for key in ["patternProperties", "definitions"] {
+        if let Some(map) = obj.get(key).and_then(Value::as_object) {
+            for child in map.values() {
+                collect_rules(child, rules, messages);
+            }
+        }
+    }
+    if let Some(deps) = obj.get("dependencies").and_then(Value::as_object) {
+        for child in deps.values() {
+            if let Some(schema) = child.get("schema") {
+                collect_rules(schema, rules, messages);
+            } else if child.is_object() {
+                collect_rules(child, rules, messages);
+            }
+        }
     }
 }
 
@@ -1065,6 +1103,31 @@ mod tests {
         let old = json!({"type": "string", "x-kubernetes-validations": [{"rule": "self == self"}]});
         let errs = validate_crd(&crd(added), Some(&crd(old)));
         assert!(errs.iter().any(|err| err.contains("undeclared reference to 'semver'")), "{errs:?}");
+    }
+
+    #[test]
+    fn stored_semver_survives_a_property_named_default() {
+        let schema = json!({"type": "object", "properties": {
+            "default": {"type": "string", "x-kubernetes-validations": [
+                {"rule": "isSemver(self, true)", "messageExpression": "'ok'"}
+            ]},
+            "enum": {"type": "string", "x-kubernetes-validations": [
+                {"rule": "self == self", "messageExpression": "isSemver('v1', true) ? 'yes' : 'no'"}
+            ]}
+        }});
+        let existing = crd(schema);
+        assert!(validate_crd(&existing, Some(&existing)).is_empty(), "{:?}", validate_crd(&existing, Some(&existing)));
+        // A new message whose text equals a stored rule is still a fresh expression.
+        let moved = json!({"type": "object", "properties": {
+            "default": {"type": "string", "x-kubernetes-validations": [
+                {"rule": "isSemver(self, true)", "messageExpression": "isSemver(self, true)"}
+            ]},
+            "enum": {"type": "string", "x-kubernetes-validations": [
+                {"rule": "self == self", "messageExpression": "isSemver('v1', true) ? 'yes' : 'no'"}
+            ]}
+        }});
+        let errs = validate_crd(&crd(moved), Some(&existing));
+        assert!(errs.iter().any(|err| err.contains("messageExpression") && err.contains("undeclared reference to 'isSemver'")), "{errs:?}");
     }
 
     #[test]

@@ -159,10 +159,47 @@ impl fmt::Display for Val {
     }
 }
 
-/// Parse an expression for untyped evaluation (admission policies,
-/// `matchConditions`): syntax errors only, type errors surface at runtime.
+/// Parse an expression for untyped evaluation. Syntax errors only.
 pub fn compile(src: &str) -> Result<Program, String> {
     parse::parse(src).map_err(|e| e.render(src))
+}
+
+/// Result required of an admission expression.
+#[derive(Clone, Copy)]
+pub enum AdmissionResult {
+    /// Validations and match conditions.
+    Bool,
+    /// `messageExpression`.
+    String,
+    /// Variables, and evaluation of an expression already stored.
+    Any,
+}
+
+/// Type-check an admission expression against the Kubernetes 1.33.13 base
+/// environment. New expressions use [`check::SemverLib::Absent`] (compatibility
+/// 1.32). Stored expressions use [`check::SemverLib::Normalize`]. Objects are
+/// dynamic. `cel.bind` is not declared here; it belongs to DRA selectors.
+pub fn compile_admission(src: &str, semver: check::SemverLib, result: AdmissionResult) -> Result<Program, String> {
+    let program = parse::parse(src).map_err(|e| e.render(src))?;
+    let mut vars = BTreeMap::new();
+    for name in ["object", "oldObject", "request", "namespaceObject", "params", "variables", "authorizer"] {
+        vars.insert(name.to_string(), check::Var { ty: check::Ty::Dyn, decl: None });
+    }
+    let checked = check::check_with(&program, &vars, semver)?;
+    let ok = match result {
+        AdmissionResult::Any => true,
+        AdmissionResult::Bool => matches!(checked.result, check::Ty::Bool | check::Ty::Dyn),
+        AdmissionResult::String => matches!(checked.result, check::Ty::Str | check::Ty::Dyn),
+    };
+    if !ok {
+        let want = match result {
+            AdmissionResult::Bool => "bool",
+            AdmissionResult::String => "string",
+            AdmissionResult::Any => "dyn",
+        };
+        return Err(format!("must evaluate to {want} but got {}", checked.result.name()));
+    }
+    Ok(program)
 }
 
 #[cfg(test)]

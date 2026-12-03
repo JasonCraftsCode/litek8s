@@ -3417,10 +3417,12 @@ impl ApiState {
                 super::controllers::hpa::api::preserve_subresource_annotations(old, &mut result, true);
             }
             self.enforce_crd_schema(rt, &mut result, Some(old))?;
-            if rt.group == super::controllers::dra::GROUP && rt.plural == super::controllers::dra::CLAIMS
-                && result.get("status").is_some_and(|status| !status.is_object() && !status.is_null())
-            {
-                return Err(ApiError::invalid(rt, url_name, "status must be an object"));
+            if rt.group == super::controllers::dra::GROUP && rt.plural == super::controllers::dra::CLAIMS {
+                if result.get("status").is_some_and(|status| !status.is_object() && !status.is_null()) {
+                    return Err(ApiError::invalid(rt, url_name, "status must be an object"));
+                }
+                super::controllers::dra::validate_new_allocation(&result, old)
+                    .map_err(|error| ApiError::invalid(rt, url_name, error))?;
             }
             if rt.group == super::certificates::GROUP && rt.kind == "PodCertificateRequest" {
                 let errs = super::certificates::validate_pcr_status(&result, old, chrono::Utc::now().timestamp());
@@ -3490,8 +3492,24 @@ impl ApiState {
             // Ratcheting: what the stored object already got wrong (stored
             // before a check existed) does not block its updates, its
             // controller's status writes among them.
+            let update_errs = errs.clone();
             let before = super::validation::validate(&rt.group, &rt.kind, old, None);
             errs.retain(|e| !before.contains(e));
+            // A changed DeviceClass selector list is validated entirely as
+            // new expressions. The same stored-only expression can also fail
+            // when the old object is checked as a create, and string
+            // ratcheting would drop that error.
+            if rt.group == super::controllers::dra::GROUP
+                && rt.kind == "DeviceClass"
+                && new.pointer("/spec/selectors") != old.pointer("/spec/selectors")
+            {
+                for err in update_errs {
+                    let selector = err.contains("spec.selectors[") && err.contains(".cel.expression");
+                    if selector && !errs.iter().any(|kept| kept == &err) {
+                        errs.push(err);
+                    }
+                }
+            }
         }
         if !errs.is_empty() {
             return Err(ApiError::invalid_fields(rt, url_name, &errs));

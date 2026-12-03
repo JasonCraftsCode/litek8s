@@ -66,6 +66,18 @@ fn libraries() {
     t("[1, 2].first().value() == 1 && [].last().hasValue() == false");
     t("type(1) == int && type('a') == string && string(1.5) == '1.5' && int('42') == 42 && bool('true')");
     t("strings.quote('a\"b') == '\"a\\\\\"b\"'");
+    // types.Int(uint64) wraps. 2^63 becomes MinInt64.
+    assert_eq!(run("semver('9223372036854775808.0.0').major()", json!(null)), Ok(Val::Int(i64::MIN)));
+    assert_eq!(run("semver('0.9223372036854775808.0').minor()", json!(null)), Ok(Val::Int(i64::MIN)));
+    assert_eq!(run("semver('0.0.9223372036854775808').patch()", json!(null)), Ok(Val::Int(i64::MIN)));
+}
+
+#[test]
+fn dra_bind_macro_is_opt_in() {
+    let bound = parse::parse_bindings("cel.bind(x, 1, x + 1)", true).unwrap();
+    assert_eq!(bound.eval(&Env::default()).unwrap(), Val::Int(2));
+    let plain = parse::parse("cel.bind(x, 1, x + 1)").unwrap();
+    assert!(plain.eval(&Env::default()).unwrap_err().contains("undeclared reference to 'cel'"));
 }
 
 fn decl(schema: Json) -> std::rc::Rc<check::Decl> {

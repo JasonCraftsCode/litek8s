@@ -223,6 +223,13 @@ pub(super) fn eval(e: &Expr, env: &Env, scope: &mut Scope) -> Result<Val, String
             call(target.as_deref(), func, args, env, scope)
         }
         Kind::Comp(c) => comprehension(c, env, scope),
+        Kind::Bind { name, init, result } => {
+            let value = eval(init, env, scope)?;
+            scope.push((name.clone(), value));
+            let result = eval(result, env, scope);
+            scope.pop();
+            result
+        }
     }
 }
 
@@ -1054,9 +1061,11 @@ pub(super) fn call_values(recv: Option<Val>, name: &str, args: &[Val]) -> Result
             let s = str_arg(a0, name)?;
             Ok(Bool(if bool_arg(a1, name)? { lib::Semver::parse_normalized(s).is_ok() } else { lib::Semver::parse(s).is_ok() }))
         }
-        (Some(Val::Semver(v)), "major", 0) => i64::try_from(v.major).map(Int).map_err(|_| "integer overflow".into()),
-        (Some(Val::Semver(v)), "minor", 0) => i64::try_from(v.minor).map(Int).map_err(|_| "integer overflow".into()),
-        (Some(Val::Semver(v)), "patch", 0) => i64::try_from(v.patch).map(Int).map_err(|_| "integer overflow".into()),
+        // semverlib.go converts the uint64 component with `types.Int`, which
+        // truncates to int64. A component above MaxInt64 wraps.
+        (Some(Val::Semver(v)), "major", 0) => Ok(Int(v.major as i64)),
+        (Some(Val::Semver(v)), "minor", 0) => Ok(Int(v.minor as i64)),
+        (Some(Val::Semver(v)), "patch", 0) => Ok(Int(v.patch as i64)),
         (Some(Val::Semver(v)), "isGreaterThan", 1) => Ok(Bool(v.cmp(semver_arg(a0, name)?).is_gt())),
         (Some(Val::Semver(v)), "isLessThan", 1) => Ok(Bool(v.cmp(semver_arg(a0, name)?).is_lt())),
         (Some(Val::Semver(v)), "compareTo", 1) => Ok(Int(match v.cmp(semver_arg(a0, name)?) {

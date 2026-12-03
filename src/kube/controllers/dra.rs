@@ -316,7 +316,7 @@ fn selector_programs(selectors: &[Value]) -> Result<Vec<cel::Program>, String> {
             if source.is_empty() || source.len() > 10_240 {
                 return Err("unsupported DRA selector".into());
             }
-            cel::parse::parse(source).map_err(|err| err.render(source))
+            cel::parse::parse_bindings(source, true).map_err(|err| err.render(source))
         })
         .collect()
 }
@@ -382,31 +382,40 @@ fn device_env(id: DeviceId<'_>, device: &Value) -> Result<cel::Env, String> {
                 ("capacity".into(), capacity),
             ])),
         )]),
-        cost_limit: 10_000,
+        cost_limit: SELECTOR_COST_LIMIT,
         ..Default::default()
     })
 }
 
 const SELECTOR_MAX_LENGTH: usize = 10 * 1024;
+/// `resource.k8s.io/v1beta1.CELSelectorExpressionMaxCost`. One expression, not
+/// one device. The scheduler also applies it at runtime.
+const SELECTOR_COST_LIMIT: u64 = 1_000_000;
+const DEVICE_MAP_MAX: u64 = 32;
+const ATTRIBUTE_VALUE_MAX: u64 = 64;
 
 fn device_vars() -> BTreeMap<String, cel::check::Var> {
     use std::rc::Rc;
 
     use cel::check::{Decl, DeclKind, Ty, Var};
-    fn scalar(ty: Ty) -> Rc<Decl> {
-        Rc::new(Decl { name: ty.name(), kind: DeclKind::Scalar(ty), max_elements: 0, min_size: 0 })
+    fn scalar(ty: Ty, max_elements: u64) -> Rc<Decl> {
+        Rc::new(Decl { name: ty.name(), kind: DeclKind::Scalar(ty), max_elements, min_size: 0 })
     }
     fn map_type(key: Rc<Decl>, value: Rc<Decl>) -> Rc<Decl> {
         let name = format!("map({}, {})", key.name, value.name);
-        Rc::new(Decl { name, kind: DeclKind::Map(key, value), max_elements: 0, min_size: 0 })
+        Rc::new(Decl { name, kind: DeclKind::Map(key, value), max_elements: DEVICE_MAP_MAX, min_size: 0 })
     }
-    let string = scalar(Ty::Str);
-    let attributes = map_type(string.clone(), map_type(string.clone(), scalar(Ty::Dyn)));
-    let capacity = map_type(string.clone(), map_type(string.clone(), scalar(Ty::Quantity)));
+    // Sizes match v1beta1 DeviceMaxDomainLength, DeviceMaxIDLength,
+    // DeviceAttributeMaxValueLength, DriverNameMaxLength, and
+    // ResourceSliceMaxAttributesAndCapacitiesPerDevice.
+    let domain = scalar(Ty::Str, 63);
+    let id = scalar(Ty::Str, 32);
+    let attributes = map_type(domain.clone(), map_type(id.clone(), scalar(Ty::Dyn, ATTRIBUTE_VALUE_MAX)));
+    let capacity = map_type(domain, map_type(id, scalar(Ty::Quantity, 0)));
     let device = Rc::new(Decl {
         name: "kubernetes.DRADevice".into(),
         kind: DeclKind::Object(BTreeMap::from([
-            ("driver".into(), string),
+            ("driver".into(), scalar(Ty::Str, 63)),
             ("attributes".into(), attributes),
             ("capacity".into(), capacity),
         ])),
@@ -423,11 +432,18 @@ fn compile_selector(expression: &str, stored: bool) -> Result<(), String> {
     if expression.len() > SELECTOR_MAX_LENGTH {
         return Err(format!("Too long: may not be more than {SELECTOR_MAX_LENGTH} bytes"));
     }
-    let program = cel::parse::parse(expression).map_err(|err| format!("compilation failed: {}", err.render(expression)))?;
+    // DRA enables cel.bind in both the fresh and stored selector environments.
+    let program = cel::parse::parse_bindings(expression, true).map_err(|err| format!("compilation failed: {}", err.render(expression)))?;
     let semver = if stored { cel::check::SemverLib::Normalize } else { cel::check::SemverLib::Strict };
     let checked = cel::check::check_with(&program, &device_vars(), semver).map_err(|err| format!("compilation failed: {err}"))?;
     if !matches!(checked.result, cel::check::Ty::Bool | cel::check::Ty::Dyn) {
         return Err(format!("must evaluate to bool or the unknown type, not {}", checked.result.name()));
+    }
+    // Kubernetes estimates cost for both new and stored selectors and rejects
+    // a single expression above CELSelectorExpressionMaxCost.
+    let cost = cel::cost::estimate(&program, &checked).max;
+    if cost > SELECTOR_COST_LIMIT {
+        return Err("Forbidden: too complex, exceeds cost limit".into());
     }
     Ok(())
 }
@@ -437,7 +453,7 @@ fn validate_selector_list(selectors: Option<&Value>, path: &str, stored: bool, e
         let expression = selector.pointer("/cel/expression").and_then(Value::as_str).unwrap_or("");
         let at = format!("{path}[{i}].cel.expression");
         if let Err(err) = compile_selector(expression, stored) {
-            if err.starts_with("Too long:") {
+            if err.starts_with("Too long:") || err.starts_with("Forbidden:") {
                 errs.push(format!("{at}: {err}"));
             } else {
                 errs.push(format!("{at}: Invalid value: \"{expression}\": {err}"));
@@ -485,6 +501,23 @@ pub(crate) fn validate_expressions(kind: &str, obj: &Value, old: Option<&Value>)
     errs
 }
 
+/// A newly written allocation may not exceed the per-claim result cap.
+/// An allocation already stored with that status is left alone.
+pub(crate) fn validate_new_allocation(obj: &Value, old: &Value) -> Result<(), String> {
+    let new_alloc = obj.pointer("/status/allocation");
+    let old_alloc = old.pointer("/status/allocation");
+    if new_alloc.is_none() || new_alloc == old_alloc {
+        return Ok(());
+    }
+    let count = list(obj, "/status/allocation/devices/results").len();
+    if count > MAX_CLAIM_RESULTS {
+        return Err(format!(
+            "status.allocation.devices.results: Too many: {count}: must have at most {MAX_CLAIM_RESULTS} items"
+        ));
+    }
+    Ok(())
+}
+
 struct Request {
     name: String,
     selectors: Vec<cel::Program>,
@@ -495,6 +528,15 @@ struct PendingClaim {
     claim: Value,
     requests: Vec<Request>,
     config: Vec<Value>,
+}
+
+/// Why allocation for one node stopped.
+pub(crate) enum AllocationError {
+    /// The node cannot satisfy the claims. Another node may.
+    Unschedulable(String),
+    /// A selector failed to compile, convert, or evaluate. Kubernetes aborts
+    /// the scheduling cycle instead of binding some other node.
+    Failed(String),
 }
 
 pub(super) struct Claims {
@@ -659,14 +701,15 @@ impl Claims {
         })
     }
 
-    pub fn on_node(&self, node: &Value) -> Result<Vec<Value>, String> {
+    pub fn on_node(&self, node: &Value) -> Result<Vec<Value>, AllocationError> {
+        let reject = |reason: String| Err(AllocationError::Unschedulable(reason));
         if node
             .pointer("/metadata/annotations")
             .and_then(|annotations| annotations.get(NODE_ENABLED))
             .and_then(Value::as_str)
             != Some("true")
         {
-            return Err("node does not have Dynamic Resource Allocation enabled".into());
+            return reject("node does not have Dynamic Resource Allocation enabled".into());
         }
         let mut plan = self.allocated.clone();
         for claim in &plan {
@@ -674,11 +717,11 @@ impl Claims {
             if selector
                 .is_none_or(|selector| !super::scheduler::node_selector_matches(selector, node))
             {
-                return Err("node does not match allocated ResourceClaim topology".into());
+                return reject("node does not match allocated ResourceClaim topology".into());
             }
             let count = list(claim, "/status/allocation/devices/results").len();
             if count > MAX_CLAIM_RESULTS {
-                return Err(format!(
+                return reject(format!(
                     "a ResourceClaim may allocate at most {MAX_CLAIM_RESULTS} DRA devices"
                 ));
             }
@@ -705,16 +748,28 @@ impl Claims {
                     if request.count.is_some() && used.contains(&id) {
                         continue;
                     }
-                    let env = device_env(id, device)?;
+                    // Versions are converted only once a selector is evaluated.
+                    // A selector-free claim ignores an unparseable version.
+                    if request.selectors.is_empty() {
+                        matches.push(id);
+                        continue;
+                    }
+                    let env = device_env(id, device).map_err(AllocationError::Failed)?;
                     let mut selected = true;
                     for program in &request.selectors {
-                        match program.eval(&env)? {
-                            Val::Bool(true) => {}
-                            Val::Bool(false) => {
+                        env.cost.set(0);
+                        match program.eval(&env) {
+                            Ok(Val::Bool(true)) => {}
+                            Ok(Val::Bool(false)) => {
                                 selected = false;
                                 break;
                             }
-                            _ => return Err("DRA selector did not return a boolean".into()),
+                            Ok(_) => {
+                                return Err(AllocationError::Failed(
+                                    "DRA selector did not return a boolean".into(),
+                                ))
+                            }
+                            Err(err) => return Err(AllocationError::Failed(err)),
                         }
                     }
                     if selected {
@@ -723,11 +778,11 @@ impl Claims {
                 }
                 let count = request.count.unwrap_or(matches.len());
                 if count == 0 || matches.len() < count {
-                    return Err("insufficient Dynamic Resource Allocation devices".into());
+                    return reject("insufficient Dynamic Resource Allocation devices".into());
                 }
                 claim_results = claim_results.saturating_add(count);
                 if claim_results > MAX_CLAIM_RESULTS {
-                    return Err(format!(
+                    return reject(format!(
                         "a ResourceClaim may allocate at most {MAX_CLAIM_RESULTS} DRA devices"
                     ));
                 }
@@ -737,7 +792,7 @@ impl Claims {
         let mut selected = vec![Vec::new(); candidates.len()];
         let mut remaining = MAX_SEARCH_STEPS;
         if !choose(&candidates, &mut selected, &mut used, 0, 0, &mut remaining) {
-            return Err("insufficient compatible Dynamic Resource Allocation devices".into());
+            return reject("insufficient compatible Dynamic Resource Allocation devices".into());
         }
         let mut selected = selected.into_iter();
         for pending in &self.pending {
@@ -1489,9 +1544,21 @@ mod tests {
     }
 
     #[test]
-    fn dra_unparseable_version_fails_before_the_selector() {
+    fn dra_selector_version_conversion_aborts_scheduling() {
         let api = api(None);
         setup(&api);
+        create(
+            &api,
+            GROUP,
+            "resourceslices",
+            None,
+            json!({
+                "metadata": {"name": "good"},
+                "spec": {"nodeName": "node-a", "driver": "gpu.example.com",
+                    "pool": {"name": "node-a", "generation": 1, "resourceSliceCount": 1},
+                    "devices": [device("ok", json!({}))]},
+            }),
+        );
         create(
             &api,
             GROUP,
@@ -1504,13 +1571,181 @@ mod tests {
             "gpu",
             json!({"devices": {"requests": [{
                 "name": "gpu", "deviceClassName": "gpu.example.com",
-                "selectors": [{"cel": {"expression": "!has(device.attributes['gpu.example.com'].driverVersion)"}}],
+                "selectors": [{"cel": {"expression": "true"}}],
             }]}}),
         );
         pod_for(&api, "consumer", &["gpu"]);
-        schedule(&api, "consumer");
+        let err = match super::super::scheduler::schedule(&api, "default", "consumer") {
+            Err(err) => err,
+            Ok(_) => panic!("selector conversion should abort scheduling"),
+        };
+        assert!(err.to_string().contains("parse semantic version"), "{err}");
         assert!(api.get_object("", "pods", "default", "consumer").unwrap()["spec"]["nodeName"].is_null());
-        assert!(message(&api, "consumer").contains("parse semantic version"), "{}", message(&api, "consumer"));
         assert!(api.get_object(GROUP, CLAIMS, "default", "gpu").unwrap().pointer("/status/allocation").is_none());
+    }
+
+    #[test]
+    fn dra_selector_free_claim_ignores_an_unparseable_version() {
+        let api = api(None);
+        setup(&api);
+        create(
+            &api,
+            GROUP,
+            "deviceclasses",
+            None,
+            json!({"metadata": {"name": "any"}, "spec": {}}),
+        );
+        create(
+            &api,
+            GROUP,
+            "resourceslices",
+            None,
+            slice_with("gpus", vec![device("bad", json!({"attributes": {"driverVersion": {"version": "v1.2.0"}}}))]),
+        );
+        claim(
+            &api,
+            "gpu",
+            json!({"devices": {"requests": [{"name": "gpu", "deviceClassName": "any"}]}}),
+        );
+        pod_for(&api, "consumer", &["gpu"]);
+        let bound = schedule(&api, "consumer");
+        assert_eq!(bound["spec"]["nodeName"], "node-b", "{}", message(&api, "consumer"));
+    }
+
+    #[test]
+    fn dra_changed_selector_list_keeps_the_fresh_semver_error() {
+        let api = api(None);
+        setup(&api);
+        api.store()
+            .create(
+                ObjectKey::new(GROUP, "deviceclasses", "", "legacy"),
+                json!({
+                    "metadata": {"name": "legacy"},
+                    "spec": {"selectors": [{"cel": {"expression": "isSemver('v1', true)"}}]}
+                }),
+            )
+            .unwrap();
+        let class = api.get_object(GROUP, "deviceclasses", "", "legacy").unwrap();
+        let mut kept = class.clone();
+        kept["metadata"]["labels"] = json!({"kept": "yes"});
+        api.update_object(GROUP, "deviceclasses", kept).unwrap();
+        let mut changed = class;
+        changed["spec"]["selectors"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"cel": {"expression": "device.driver == 'gpu.example.com'"}}));
+        let error = api.update_object(GROUP, "deviceclasses", changed).unwrap_err();
+        assert!(error.to_string().contains("no matching overload for 'isSemver'"), "{error}");
+    }
+
+    #[test]
+    fn dra_selector_accepts_cel_bind_and_rejects_excessive_cost() {
+        let api = api(None);
+        setup(&api);
+        create(
+            &api,
+            GROUP,
+            "resourceslices",
+            None,
+            slice_with(
+                "gpus",
+                vec![
+                    device("plain", json!({})),
+                    device("gpu", json!({"attributes": {"model": {"string": "A100"}}})),
+                ],
+            ),
+        );
+        claim(
+            &api,
+            "gpu",
+            json!({"devices": {"requests": [{
+                "name": "gpu", "deviceClassName": "gpu.example.com",
+                "selectors": [{"cel": {"expression": "cel.bind(gpu, device.attributes['gpu.example.com'], has(gpu.model) && gpu.model == 'A100')"}}],
+            }]}}),
+        );
+        pod_for(&api, "consumer", &["gpu"]);
+        let bound = schedule(&api, "consumer");
+        assert_eq!(bound["spec"]["nodeName"], "node-b", "{}", message(&api, "consumer"));
+        let allocated = api.get_object(GROUP, CLAIMS, "default", "gpu").unwrap();
+        assert_eq!(allocated["status"]["allocation"]["devices"]["results"][0]["device"], "gpu");
+
+        let nested = "device.attributes['d'].all(a, device.attributes['d'].all(b, device.attributes['d'].all(c, device.attributes['d'].all(e, true))))";
+        let error = api
+            .create_object(
+                GROUP,
+                "deviceclasses",
+                None,
+                json!({"metadata": {"name": "costly"}, "spec": {"selectors": [{"cel": {"expression": nested}}]}}),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("exceeds cost limit"), "{error}");
+    }
+
+    #[test]
+    fn dra_selector_runtime_cost_is_per_expression() {
+        let api = api(None);
+        setup(&api);
+        // Each selector stays under the 1_000_000 runtime limit. Together they
+        // pass it, so a shared per-device budget would reject the second one.
+        let values = (0..55).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let expression = format!("cel.bind(xs, [{values}], xs.all(a, xs.all(b, xs.all(c, true))))");
+        api.store()
+            .create(
+                ObjectKey::new(GROUP, "deviceclasses", "", "budget"),
+                json!({
+                    "metadata": {"name": "budget"},
+                    "spec": {"selectors": [{"cel": {"expression": expression}}]}
+                }),
+            )
+            .unwrap();
+        create(
+            &api,
+            GROUP,
+            "resourceslices",
+            None,
+            slice_with("gpus", vec![device("gpu", json!({}))]),
+        );
+        claim(
+            &api,
+            "gpu",
+            json!({"devices": {"requests": [{
+                "name": "gpu", "deviceClassName": "budget",
+                "selectors": [{"cel": {"expression": expression}}],
+            }]}}),
+        );
+        pod_for(&api, "consumer", &["gpu"]);
+        let bound = schedule(&api, "consumer");
+        assert_eq!(bound["spec"]["nodeName"], "node-b", "{}", message(&api, "consumer"));
+    }
+
+    #[test]
+    fn dra_status_rejects_a_new_allocation_over_32() {
+        let api = api(None);
+        setup(&api);
+        let mut claim = claim(&api, "wide", claim_spec());
+        let results = |count: usize| {
+            (0..count)
+                .map(|index| json!({"driver": "gpu.example.com", "pool": "node-b", "device": format!("d{index}"), "request": "gpu"}))
+                .collect::<Vec<_>>()
+        };
+        claim["status"]["allocation"] = json!({"devices": {"results": results(33)}});
+        let error = api.update_status(GROUP, CLAIMS, claim.clone()).unwrap_err();
+        assert!(error.to_string().contains("at most 32"), "{error}");
+        claim["status"]["allocation"] = json!({"devices": {"results": results(32)}});
+        api.update_status(GROUP, CLAIMS, claim).unwrap();
+
+        api.store()
+            .create(
+                ObjectKey::new(GROUP, CLAIMS, "default", "legacy"),
+                json!({
+                    "metadata": {"name": "legacy", "namespace": "default"},
+                    "spec": {"devices": {"requests": [{"name": "gpu", "deviceClassName": "gpu.example.com"}]}},
+                    "status": {"allocation": {"devices": {"results": results(33)}}}
+                }),
+            )
+            .unwrap();
+        let mut legacy = api.get_object(GROUP, CLAIMS, "default", "legacy").unwrap();
+        legacy["metadata"]["labels"] = json!({"touch": "yes"});
+        api.update_status(GROUP, CLAIMS, legacy).unwrap();
     }
 }

@@ -8,6 +8,7 @@
 //! requested cpu, then the fewest pods. Claims still unbound
 //! (WaitForFirstConsumer) are provisioned on the chosen node.
 
+use hyper::StatusCode;
 use serde_json::{Value, json};
 
 use super::util::{self, s};
@@ -429,6 +430,19 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         let load = cpu_cap.map(|cap| (used_cpu + want_cpu) as f64 / cap.max(1) as f64).unwrap_or(0.0);
         let siblings = owner.as_ref().map_or(0, |o| on_node.iter().filter(|p| controller_uid(p).as_ref() == Some(o)).count());
         let score = (siblings, load, on_node.len());
+        // Every feasible node is checked. A selector conversion or evaluation
+        // failure aborts the cycle, including when another node already fits.
+        let plan = match dra_claims.as_ref().map(|claims| claims.on_node(node)) {
+            None => Vec::new(),
+            Some(Ok(plan)) => plan,
+            Some(Err(dra::AllocationError::Unschedulable(reason))) => {
+                reasons.push(reason);
+                continue;
+            }
+            Some(Err(dra::AllocationError::Failed(reason))) => {
+                return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", reason));
+            }
+        };
         let better = best.as_ref().is_none_or(|placement| {
             let other = placement.score;
             score.0 < other.0
@@ -436,13 +450,6 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                     && (score.1 < other.1 || (score.1 == other.1 && score.2 < other.2)))
         });
         if better {
-            let plan = match dra_claims.as_ref().map(|claims| claims.on_node(node)).transpose() {
-                Ok(plan) => plan.unwrap_or_default(),
-                Err(reason) => {
-                    reasons.push(reason);
-                    continue;
-                }
-            };
             best = Some(Placement { score, node: node_name, claims: plan });
         }
     }
