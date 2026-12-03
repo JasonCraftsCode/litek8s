@@ -199,7 +199,13 @@ spec:
 EOF
 }
 
-ready() { k -n "$ns" wait --for=condition=Ready "pod/$1" --timeout=55s; }
+ready() {
+    if ! k -n "$ns" wait --for=condition=Ready "pod/$1" --timeout=55s; then
+        k -n "$ns" describe "pod/$1" >&2 || true
+        k -n "$ns" get pvc -o wide >&2 || true
+        return 1
+    fi
+}
 pod_digest() { k -n "$ns" exec "$1" -- sha256sum /data/sentinel | awk 'NR == 1 {print $1}'; }
 host_digest() { r "$worker" "sudo -n sha256sum -- '$1/sentinel'" | awk 'NR == 1 {print $1}'; }
 pv_choice() { k get "pv/$1" -o "go-template={{index .metadata.annotations \"$annotation\"}}"; }
@@ -342,8 +348,16 @@ if [[ "$choice" == legacy-runtime ]]; then
     restart_hostpath_container
     expect "$(object_uid pod/legacy-hostpath)" "$external_pod_uid" "external hostPath Pod UID after restart"
     check_hostpath
-    k -n "$ns" exec legacy-hostpath -- sh -ec 'test ! -w /data && test ! -w /file' ||
-        fail "external hostPath subPath ignored PVC readOnly"
+    # BusyBox test -w checks ownership and mode bits. Check the kernel's
+    # per-mount flags while keeping the source permissions intact.
+    k -n "$ns" exec legacy-hostpath -- awk '
+        $5 == "/full" || $5 == "/data" || $5 == "/file" {
+            print $5, $6
+            seen[$5] = 1
+            if ($6 !~ /(^|,)ro(,|$)/) writable = 1
+        }
+        END { exit (writable || !seen["/full"] || !seen["/data"] || !seen["/file"]) }
+    ' /proc/self/mountinfo || fail "external hostPath mount ignored PVC readOnly"
     expect "$(r "$worker" "sudo -n stat -c '%u:%g:%a' '$declared/mount-here' '$declared/mount-here/contents'")" \
         $'12345:12346:750\n12345:12346:640' "external host directory and file ownership after restart"
     k delete "pv/$external" --wait=false
