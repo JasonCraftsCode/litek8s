@@ -43,6 +43,7 @@ WORK="${BENCH_WORK:-$HERE/.work}"
 VM="$HERE/vm.sh"
 STATE="$WORK/nat-e2e"
 KPORT="${E2E_KUBE_PORT:-16472}"
+SSH_BASE="${E2E_SSH_BASE:-2451}"
 export BENCH_LAN_PORT="${BENCH_LAN_PORT:-47750}"
 KCFG="$STATE/kubeconfig"
 SERVER_KCFG=/var/lib/litek8s/apiserver/nat-admin.kubeconfig
@@ -55,7 +56,7 @@ log() { echo "[nat-e2e $(date +%H:%M:%S)] $*" >&2; }
 fail() { log "FAIL: $*"; exit 1; }
 k() { kubectl --kubeconfig "$KCFG" --request-timeout=15s "$@"; }
 r() { "$VM" ssh "$@"; }
-ssh_port() { echo $((2450 + ${1#lkn})); }
+ssh_port() { echo $((SSH_BASE + ${1#lkn} - 1)); }
 lan_ip() { echo "192.168.77.$((50 + ${1#lkn}))"; }
 distinct_home_ip() { echo "10.99.0.$((50 + ${1#lkn}))"; }
 is_home() { [[ " ${HOMES[*]} " == *" $1 "* ]]; }
@@ -121,7 +122,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Environment=LITEK8S_HOME=/var/lib/litek8s/home
-ExecStart=/usr/local/bin/litek8s apiserver --listen 0.0.0.0:6443 --data-dir /var/lib/litek8s/apiserver --kubeconfig $SERVER_KCFG --node-ip $(lan_ip "$name") --runtime crun --node-monitor-grace-period 40s
+ExecStart=/usr/local/bin/litek8s apiserver --listen 0.0.0.0:6443 --data-dir /var/lib/litek8s/apiserver --kubeconfig $SERVER_KCFG --node-ip $(lan_ip "$name") --cluster-dns $(lan_ip "$name"):53 --runtime crun --node-monitor-grace-period 40s
 Restart=always
 RestartSec=2
 KillMode=process
@@ -448,6 +449,17 @@ phase_distinct_node_ips() {
   for n in "${HOMES[@]}"; do advertise_home_ip "$n" "$HOME_IP"; done
 }
 
+nodes_ready() {
+  k get nodes -o json | python3 -c '
+import json, sys
+nodes = json.load(sys.stdin)["items"]
+ready = {node["metadata"]["name"] for node in nodes if any(
+    c["type"] == "Ready" and c["status"] == "True"
+    for c in node["status"].get("conditions", []))}
+sys.exit(len(nodes) != 3 or ready != {"lkn1", "lkn2", "lkn3"})
+'
+}
+
 cmd_run() {
   local n
   : >"$STATE/results"
@@ -462,7 +474,7 @@ cmd_run() {
   start_server
   for n in "${HOMES[@]}"; do start_home "$n"; done
   tunnel
-  wait_until 180 "3 Ready nodes" bash -c "[[ \$(kubectl --kubeconfig '$KCFG' get nodes --no-headers 2>/dev/null | awk '\$2==\"Ready\"' | wc -l) == 3 ]]"
+  wait_until 180 "3 Ready nodes" nodes_ready
   k get nodes -o wide >&2
   run_phases
   [[ "${E2E_KEEP:-}" == 1 ]] || cmd_down
