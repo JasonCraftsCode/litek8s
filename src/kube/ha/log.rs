@@ -1188,6 +1188,17 @@ mod tests {
         sm.get_snapshot_builder().await.build_snapshot().await.unwrap();
     }
 
+    async fn assert_replayed_through(cluster: &Cluster, expected: LogId<NodeId>) {
+        // The Raft core publishes its first metrics after startup returns.
+        let metrics = cluster
+            .raft
+            .wait(Some(std::time::Duration::from_secs(5)))
+            .applied_index(Some(expected.index), "publish recovered applied log ID")
+            .await
+            .unwrap();
+        assert_eq!(metrics.last_applied, Some(expected));
+    }
+
     #[tokio::test]
     async fn raft_recovery_requires_verified_coverage_of_committed_index_zero() {
         let dir = tempfile::tempdir().unwrap();
@@ -1218,7 +1229,7 @@ mod tests {
 
         snapshot_at_zero(&snap_dir).await;
         let cluster = restart_cluster(dir.path()).await.unwrap();
-        assert_eq!(cluster.raft.metrics().borrow().last_applied, Some(entry(1, 0).log_id));
+        assert_replayed_through(&cluster, entry(1, 0).log_id).await;
         match std::fs::read(&segment) {
             Ok(repaired) => assert_eq!(repaired, vec![0; before.len()]),
             Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
@@ -1266,7 +1277,7 @@ mod tests {
 
         std::fs::write(&segment, &complete).unwrap();
         let cluster = restart_cluster(dir.path()).await.unwrap();
-        assert_eq!(cluster.raft.metrics().borrow().last_applied, Some(entry(1, 3).log_id));
+        assert_replayed_through(&cluster, entry(1, 3).log_id).await;
         assert!(staged.iter().all(|path| !path.exists()));
         assert_eq!(std::fs::read(&segment).unwrap(), complete);
         assert_eq!(std::fs::read(&snapshot).unwrap(), snapshot_bytes);
