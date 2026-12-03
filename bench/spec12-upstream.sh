@@ -127,7 +127,33 @@ GUEST
 }
 
 init_control_plane() {
-  local token="$1"
+  local token="$1" dra_api="" dra_components=""
+  if [[ "${SPEC12_ENABLE_DRA:-0}" == 1 ]]; then
+    dra_api=$(cat <<'DRA'
+  extraArgs:
+  - name: feature-gates
+    value: DynamicResourceAllocation=true
+  - name: runtime-config
+    value: resource.k8s.io/v1beta1=true
+DRA
+)
+    dra_components=$(cat <<'DRA'
+controllerManager:
+  extraArgs:
+  - name: feature-gates
+    value: DynamicResourceAllocation=true
+scheduler:
+  extraArgs:
+  - name: feature-gates
+    value: DynamicResourceAllocation=true
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+featureGates:
+  DynamicResourceAllocation: true
+DRA
+)
+  fi
   log "Initializing the upstream control plane on lk1"
   "$VM" ssh lk1 'sudo kubeadm init --config /dev/stdin --skip-token-print' >&2 <<EOF
 apiVersion: kubeadm.k8s.io/v1beta4
@@ -155,6 +181,8 @@ networking:
 apiServer:
   certSANs:
   - 127.0.0.1
+$dra_api
+$dra_components
 EOF
 }
 

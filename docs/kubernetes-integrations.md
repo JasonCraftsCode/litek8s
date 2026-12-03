@@ -455,7 +455,7 @@ its backup through validation. To roll back the default, promote
 CSI driver and sidecars running for claims already on CSI.
 
 CSI filesystem PVs support whole-volume mounts, `subPath` and
-`subPathExpr` on crun and containerd. Inline ephemeral CSI is follow-up work.
+`subPathExpr` on crun and containerd.
 
 CSI subpath preparation requires Linux `openat2` (Linux 5.6 or newer).
 Automatic creation copies the volume root's permissions and publishes each
@@ -542,6 +542,66 @@ driver's loop device. The worker needs `losetup` from util-linux,
 `/dev/loop-control` and Linux loop devices. litek8s uses a read-only
 loop device to pin each publication across agent restarts and releases it
 before unpublishing.
+
+### Inline ephemeral CSI
+
+For a Pod's `volumes[].csi` source, the registered driver must declare
+`Ephemeral` in `CSIDriver.spec.volumeLifecycleModes`. The Linux agent
+publishes the filesystem directly to a target for the Pod UID and volume
+name. It passes the source's filesystem type, read-only flag, volume
+attributes and optional `nodePublishSecretRef` from the Pod's namespace.
+Set `podInfoOnMount: true` for drivers that use Pod identity or the
+`csi.storage.k8s.io/ephemeral` context key.
+
+The driver owns allocation and deletion in `NodePublishVolume` and
+`NodeUnpublishVolume`. Mounts survive an agent restart, and a replacement
+Pod gets new storage even if it has the same name. Keep the driver and
+the agent's `csi-mounts.json` through teardown and node restarts. The
+litek8s Pod cleanup finalizer waits for confirmation from the node.
+
+A Pod that already has the older named scratch volume for the same
+`volumes[].csi` entry keeps that volume until the Pod is deleted. The
+agent does not publish a second store beside it. Creating a new Pod is
+the recreation boundary, including a replacement with the same name.
+Only an init container, app container, or ephemeral container mount
+causes a volume to be published, so an unused inline volume does not
+wait on the driver. After `NodeUnpublishVolume` is recorded in
+`csi-mounts.json`, local inline path removal does not need the driver
+to be registered. A pending unpublish or unstage still does.
+
+Pod `fsGroup` still changes ownership of projected files only. Inline
+and persistent CSI mounts do not apply `CSIDriver.spec.fsGroupPolicy`
+or pass a mount group to the driver. That ownership limit belongs to
+the persistent mounter. At terminal phase, the agent removes a Docker
+sandbox or stops a crun or CRI sandbox to release its networking. Exited
+workload containers remain available for logs.
+
+These checks are covered in process. The parent Linux workflow still
+needs `bench/csi-inline-e2e.sh` for the bundled fixture and again with
+`--reference`. That gate passed on the predecessor and was not rerun
+for this correction.
+
+On the disposable Spec 12 bundled fixture, enable CSI on the server and
+workers and run the gate with the fixture's `BENCH_WORK` and `KUBECONFIG`.
+
+```sh
+bench/csi-inline-e2e.sh "$KUBECONFIG"
+```
+
+Use `--reference` on the stock Kubernetes v1.33.13 fixture.
+
+```sh
+bench/csi-inline-e2e.sh "$KUBECONFIG" --reference
+```
+
+Both profiles use Hostpath CSI v1.15.0 and the node-driver registrar
+v2.13.0. The gate compares opt-in, volume isolation, read-only mounts, and
+deletion both normally and while the agent or kubelet is stopped. It
+checks that node targets and driver backing directories disappear, and
+that the surviving Pod keeps its data through restart. litek8s prefixes
+the node directory with `inline~` to keep inline names distinct from PV
+names. Both profiles use the same driver-visible volume handles.
+[Kubernetes CSI mounter v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/volume/csi/csi_mounter.go)
 
 ### CSI ownership and restart gate
 

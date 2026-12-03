@@ -329,7 +329,7 @@ impl Backend {
                         store,
                         dir,
                         options,
-                        config.enable_csi,
+                        config,
                         base_revision,
                     )
                     .await?,

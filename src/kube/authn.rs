@@ -444,6 +444,15 @@ fn authentication_attempt(headers: &HeaderMap, query: &HashMap<String, String>, 
     }
 }
 
+/// The configured authorizer's decision, without the HTTP request's
+/// public-path or audit-mode routing exceptions.
+pub(super) fn authorization_decision(state: &ApiState, user: &UserInfo, attrs: &Attributes) -> rbac::Decision {
+    match state.authz.mode {
+        Mode::AlwaysAllow => rbac::Decision { allowed: true, reason: String::new() },
+        Mode::Rbac | Mode::RbacAudit => state.rbac.snapshot(state).authorize(user, attrs),
+    }
+}
+
 /// The attributes without the object name (one log line per kind of access).
 fn attrs_key(a: &Attributes) -> String {
     if a.resource_request {

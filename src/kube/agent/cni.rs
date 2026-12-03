@@ -449,6 +449,26 @@ async fn execute(
 }
 
 #[cfg(test)]
+pub(super) fn test_attachment(container_id: &str) -> Attachment {
+    Attachment {
+        config: Config {
+            name: "test".into(),
+            cni_version: "1.0.0".into(),
+            disable_check: true,
+            plugins: vec![json!({"type": "bridge"})],
+        },
+        bin_dir: PathBuf::from("/tmp/cni"),
+        container_id: container_id.into(),
+        netns: PathBuf::from("/tmp/netns"),
+        args: String::new(),
+        port_mappings: Vec::new(),
+        attempted: 0,
+        result: None,
+        complete: true,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

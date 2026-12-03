@@ -362,15 +362,13 @@ impl Devices {
     }
 
     /// `count` devices of `kind` for pod `uid`: the ones it already holds,
-    /// or free ones. Pods for which `live` says false give theirs back first
-    /// (a pod deleted while the agent was down).
-    pub fn allocate(&self, uid: &str, kind: &str, count: usize, live: &dyn Fn(&str) -> bool) -> Result<Vec<String>> {
+    /// or free ones. Runtime cleanup explicitly releases allocations.
+    pub fn allocate(&self, uid: &str, kind: &str, count: usize) -> Result<Vec<String>> {
         let Some(all) = self.inventory.get(kind) else { bail!("this node has no {kind} (no CDI spec for it)") };
         let mut held = self.held.lock().unwrap();
         if let Some(names) = held.get(uid).and_then(|k| k.get(kind)).filter(|n| n.len() >= count) {
             return Ok(names[..count].to_vec());
         }
-        held.retain(|u, _| u == uid || live(u));
         let mut mine = held.get(uid).and_then(|k| k.get(kind)).cloned().unwrap_or_default();
         let taken: Vec<&String> = held.iter().filter(|(u, _)| *u != uid).filter_map(|(_, k)| k.get(kind)).flatten().collect();
         for name in all {
@@ -387,6 +385,16 @@ impl Devices {
         held.entry(uid.to_string()).or_default().insert(kind.to_string(), mine.clone());
         self.save(&held);
         Ok(mine)
+    }
+
+    /// Whether `uid` currently holds any CDI device allocation.
+    pub fn holds(&self, uid: &str) -> bool {
+        self.held.lock().unwrap().contains_key(uid)
+    }
+
+    /// Allocation owners, including Pods whose workers have yet to recover.
+    pub fn owners(&self) -> Vec<String> {
+        self.held.lock().unwrap().keys().cloned().collect()
     }
 
     /// Give back the pod's devices.
@@ -575,20 +583,20 @@ devices:
         let reg = registry(&[NVIDIA]);
         let devices = Devices::new(&reg, file.clone());
         assert_eq!(devices.capacity(), BTreeMap::from([("nvidia.com/gpu".to_string(), 2)]));
-        let live = |_: &str| true;
-        assert_eq!(devices.allocate("a", "nvidia.com/gpu", 1, &live).unwrap(), ["0"]);
-        assert_eq!(devices.allocate("a", "nvidia.com/gpu", 1, &live).unwrap(), ["0"]);
-        assert_eq!(devices.allocate("b", "nvidia.com/gpu", 1, &live).unwrap(), ["1"]);
-        let err = devices.allocate("c", "nvidia.com/gpu", 1, &live).unwrap_err().to_string();
+        assert_eq!(devices.allocate("a", "nvidia.com/gpu", 1).unwrap(), ["0"]);
+        assert_eq!(devices.allocate("a", "nvidia.com/gpu", 1).unwrap(), ["0"]);
+        assert_eq!(devices.allocate("b", "nvidia.com/gpu", 1).unwrap(), ["1"]);
+        let err = devices.allocate("c", "nvidia.com/gpu", 1).unwrap_err().to_string();
         assert!(err.contains("Insufficient nvidia.com/gpu"), "{err}");
         // An agent restart hands back the same devices.
         let again = Devices::new(&reg, file.clone());
-        assert_eq!(again.allocate("b", "nvidia.com/gpu", 1, &live).unwrap(), ["1"]);
-        // A pod that is gone gives its device up to one that needs it.
-        assert_eq!(again.allocate("c", "nvidia.com/gpu", 1, &|u| u != "a").unwrap(), ["0"]);
+        assert_eq!(again.allocate("b", "nvidia.com/gpu", 1).unwrap(), ["1"]);
+        assert!(again.allocate("c", "nvidia.com/gpu", 1).is_err());
+        again.release("a");
+        assert_eq!(again.allocate("c", "nvidia.com/gpu", 1).unwrap(), ["0"]);
         again.release("b");
-        assert_eq!(again.allocate("d", "nvidia.com/gpu", 1, &live).unwrap(), ["1"]);
-        assert!(again.allocate("e", "amd.com/gpu", 1, &live).is_err());
+        assert_eq!(again.allocate("d", "nvidia.com/gpu", 1).unwrap(), ["1"]);
+        assert!(again.allocate("e", "amd.com/gpu", 1).is_err());
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! format of the real API server (`spec.x: Invalid value: "y": reason`) so
 //! clients matching on the message behave the same.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 
 use super::cel::lib::{is_dns1035_label, is_dns1123_label, is_dns1123_subdomain, is_label_value, is_qualified_name, mask_trailing_dash};
@@ -66,14 +68,18 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
             }
         }
         ("admissionregistration.k8s.io", "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration") => {
+            let stored = webhook_match_expressions(old.unwrap_or(&Value::Null));
             for (i, hook) in obj.get("webhooks").and_then(Value::as_array).into_iter().flatten().enumerate() {
                 for (j, cond) in hook.get("matchConditions").and_then(Value::as_array).into_iter().flatten().enumerate() {
                     let expr = cond.get("expression").and_then(Value::as_str).unwrap_or_default();
-                    if let Err(e) = super::cel::compile(expr) {
+                    if let Err(e) = admission_expression(expr, stored.contains(&expr), super::cel::AdmissionResult::Bool, false, None) {
                         errs.push(format!("webhooks[{i}].matchConditions[{j}].expression: Invalid value: \"{expr}\": compilation failed: {e}"));
                     }
                 }
             }
+        }
+        ("admissionregistration.k8s.io", "ValidatingAdmissionPolicy") => {
+            validate_admission_policy(obj, old, &mut errs);
         }
         ("scheduling.k8s.io", "PriorityClass") => {
             if let Some(old) = old {
@@ -86,6 +92,9 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
             }
         }
         (super::certificates::GROUP, kind) => errs.extend(super::certificates::validate(kind, obj, old)),
+        ("resource.k8s.io", "DeviceClass" | "ResourceClaim" | "ResourceClaimTemplate") => {
+            errs.extend(super::controllers::dra::validate_expressions(kind, obj, old));
+        }
         ("", "Pod") if old.is_none() => {
             errs.extend(super::certificates::projection_errors(obj));
             for field in ["initContainers", "containers"] {
@@ -183,9 +192,74 @@ fn name_rule(group: &str, kind: &str) -> Option<fn(&str) -> Vec<String>> {
     })
 }
 
-/// `ValidateObjectMeta`: the name (and generateName) by the kind's rule,
-/// label and annotation keys and values.
-fn object_meta(group: &str, kind: &str, obj: &Value, errs: &mut Vec<String>) {
+fn webhook_match_expressions(obj: &Value) -> Vec<&str> {
+    obj.get("webhooks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|hook| hook.get("matchConditions").and_then(Value::as_array).into_iter().flatten())
+        .filter_map(|cond| cond.get("expression").and_then(Value::as_str))
+        .collect()
+}
+
+fn policy_strings<'a>(obj: &'a Value, pointer: &str, field: &str) -> Vec<&'a str> {
+    obj.pointer(pointer)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get(field).and_then(Value::as_str).filter(|text| !text.is_empty()))
+        .collect()
+}
+
+/// New admission expressions use the 1.32 compatibility environment, which
+/// has no SemVer library. An expression whose text is already stored keeps
+/// SemVer version 1. Rule text and message text are separate identities.
+fn admission_expression(expr: &str, stored: bool, result: super::cel::AdmissionResult, params: bool, variables: Option<&BTreeMap<String, super::cel::check::Ty>>) -> Result<super::cel::check::Ty, String> {
+    let semver = if stored { super::cel::check::SemverLib::Normalize } else { super::cel::check::SemverLib::Absent };
+    let env = super::cel::AdmissionEnv { params, variables };
+    super::cel::compile_admission(expr, semver, result, env).map(|(_, ty)| ty)
+}
+
+fn validate_admission_policy(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
+    use super::cel::AdmissionResult;
+    let old = old.unwrap_or(&Value::Null);
+    let validations = policy_strings(old, "/spec/validations", "expression");
+    let messages = policy_strings(old, "/spec/validations", "messageExpression");
+    let conditions = policy_strings(old, "/spec/matchConditions", "expression");
+    let variables = policy_strings(old, "/spec/variables", "expression");
+    let params = obj.pointer("/spec/paramKind").is_some_and(Value::is_object);
+    let mut check = |path: String, expr: &str, stored: bool, result: AdmissionResult, vars: Option<&BTreeMap<String, super::cel::check::Ty>>| {
+        match admission_expression(expr, stored, result, params, vars) {
+            Ok(ty) => ty,
+            Err(e) => {
+                errs.push(format!("{path}: Invalid value: \"{expr}\": compilation failed: {e}"));
+                super::cel::check::Ty::Dyn
+            }
+        }
+    };
+    let mut declared = BTreeMap::new();
+    for (i, item) in obj.pointer("/spec/variables").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let expr = item.get("expression").and_then(Value::as_str).unwrap_or_default();
+        let ty = check(format!("spec.variables[{i}].expression"), expr, variables.contains(&expr), AdmissionResult::Any, Some(&declared));
+        if let Some(name) = item.get("name").and_then(Value::as_str) {
+            declared.insert(name.to_string(), ty);
+        }
+    }
+    for (i, item) in obj.pointer("/spec/validations").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let expr = item.get("expression").and_then(Value::as_str).unwrap_or_default();
+        check(format!("spec.validations[{i}].expression"), expr, validations.contains(&expr), AdmissionResult::Bool, Some(&declared));
+        if let Some(message) = item.get("messageExpression").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+            check(format!("spec.validations[{i}].messageExpression"), message, messages.contains(&message), AdmissionResult::String, Some(&declared));
+        }
+    }
+    for (i, item) in obj.pointer("/spec/matchConditions").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let expr = item.get("expression").and_then(Value::as_str).unwrap_or_default();
+        check(format!("spec.matchConditions[{i}].expression"), expr, conditions.contains(&expr), AdmissionResult::Bool, None);
+    }
+}
+
+/// Validate the name and generateName by the kind's rule, plus labels and annotations.
+pub(super) fn object_meta(group: &str, kind: &str, obj: &Value, errs: &mut Vec<String>) {
     let meta = obj.get("metadata");
     let field = |f: &str| meta.and_then(|m| m.get(f));
     if let Some(rule) = name_rule(group, kind) {
@@ -339,6 +413,21 @@ fn pod_spec(spec: Option<&Value>, path: &str, errs: &mut Vec<String>) {
             }
         }
     }
+    for (i, volume) in list("volumes").iter().enumerate() {
+        let Some(csi) = volume.get("csi").filter(|source| !source.is_null()) else { continue };
+        let field = format!("{path}.volumes[{i}].csi.driver");
+        let driver = csi.get("driver").and_then(Value::as_str).unwrap_or_default();
+        if driver.is_empty() {
+            errs.push(format!("{field}: Required value"));
+            continue;
+        }
+        if driver.len() > 63 {
+            errs.push(format!("{field}: Too long: may not be more than 63 bytes"));
+        }
+        for msg in is_dns1123_subdomain(&kubernetes_driver_lower(driver)) {
+            errs.push(format!("{field}: Invalid value: {}: {msg}", quote(driver)));
+        }
+    }
     match spec.and_then(|s| s.get("restartPolicy")).and_then(Value::as_str) {
         // Unset or empty is defaulted, or left to the Job's own check.
         None | Some("" | "Always" | "OnFailure" | "Never") => {}
@@ -347,6 +436,23 @@ fn pod_spec(spec: Option<&Value>, path: &str, errs: &mut Vec<String>) {
             quote(other)
         )),
     }
+}
+
+/// `strings.ToLower` for CSI driver names. Rust's `to_lowercase` expands
+/// U+0130 (`İ`) into `i` plus a combining dot, so `İ.example` fails the
+/// DNS check. Go's simple lowercase of that character is ASCII `i`, which
+/// Kubernetes accepts. No other full-case expansion changes whether a
+/// name matches DNS1123.
+fn kubernetes_driver_lower(driver: &str) -> String {
+    let mut lowered = String::with_capacity(driver.len());
+    for ch in driver.chars() {
+        if ch == '\u{0130}' {
+            lowered.push('i');
+        } else {
+            lowered.extend(ch.to_lowercase());
+        }
+    }
+    lowered
 }
 
 fn port_number(port: i64, path: &str, errs: &mut Vec<String>) {
@@ -872,6 +978,27 @@ mod tests {
     }
 
     #[test]
+    fn pod_and_template_validate_inline_csi_driver() {
+        let spec = |driver: Value| json!({
+            "containers": [{"name": "app", "image": "busybox"}],
+            "volumes": [{"name": "data", "csi": {"driver": driver}}]
+        });
+        for driver in [json!(null), json!(""), json!("invalid/driver"), json!("a".repeat(64))] {
+            let pod = json!({"metadata": {"name": "sample"}, "spec": spec(driver.clone())});
+            assert!(validate("", "Pod", &pod, None).iter().any(|err| err.starts_with("spec.volumes[0].csi.driver:")));
+            let template = json!({"metadata": {"name": "sample"}, "template": {"spec": spec(driver)}});
+            assert!(validate("", "PodTemplate", &template, None).iter().any(|err| err.starts_with("template.spec.volumes[0].csi.driver:")));
+        }
+        for driver in ["Inline.Example", "\u{0130}.example", "ex\u{0130}mple.test"] {
+            let pod = json!({"metadata": {"name": "sample"}, "spec": spec(json!(driver))});
+            assert!(validate("", "Pod", &pod, None).is_empty(), "{driver}: {:?}", validate("", "Pod", &pod, None));
+        }
+        // The Rust expansion of U+0130 is not itself a driver Go accepts.
+        let expanded = json!({"metadata": {"name": "sample"}, "spec": spec(json!("i\u{0307}.example"))});
+        assert!(validate("", "Pod", &expanded, None).iter().any(|err| err.starts_with("spec.volumes[0].csi.driver:")));
+    }
+
+    #[test]
     fn mount_propagation() {
         let pod = |mode: &str, privileged: bool| json!({"spec": {"containers": [{"name": "c", "image": "x", "securityContext": {"privileged": privileged},
             "volumeMounts": [{"name": "v", "mountPath": "/v", "mountPropagation": mode}]}]}});
@@ -1046,5 +1173,76 @@ mod tests {
         let mut over = json!({"spec": {"containers": [{"name": "a", "resources": {"requests": {"cpu": "600m"}}}]}});
         assert!(apply_limit_ranges(&mut over, &[lr]).is_empty());
         assert!(!validate("", "Pod", &over, None).is_empty());
+    }
+
+    #[test]
+    fn policy_expressions_use_the_declarations_for_their_site() {
+        let policy = json!({
+            "metadata": {"name": "p"},
+            "spec": {
+                "variables": [
+                    {"name": "first", "expression": "variables.later"},
+                    {"name": "later", "expression": "object.metadata.name"}
+                ],
+                "matchConditions": [{"name": "condition", "expression": "variables.later == 'fixture'"}],
+                "validations": [{"expression": "params != null", "messageExpression": "string(authorizer)"}]
+            }
+        });
+        let errors = validate("admissionregistration.k8s.io", "ValidatingAdmissionPolicy", &policy, None);
+        for (path, problem) in [
+            ("variables[0].expression", "later"),
+            ("matchConditions[0].expression", "variables"),
+            ("validations[0].expression", "params"),
+            ("validations[0].messageExpression", "authorizer"),
+        ] {
+            assert!(errors.iter().any(|e| e.contains(path) && e.contains(problem)), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn admission_rejects_dynamic_results_at_typed_sites() {
+        let policy = json!({
+            "metadata": {"name": "p"},
+            "spec": {
+                "matchConditions": [{"name": "condition", "expression": "object.metadata.labels.enabled"}],
+                "validations": [{"expression": "object.metadata.labels.valid", "messageExpression": "object.metadata.name"}]
+            }
+        });
+        let errors = validate("admissionregistration.k8s.io", "ValidatingAdmissionPolicy", &policy, None);
+        for (path, ty) in [("matchConditions[0].expression", "bool"), ("validations[0].expression", "bool"), ("validations[0].messageExpression", "string")] {
+            assert!(errors.iter().any(|e| e.contains(path) && e.contains(&format!("must evaluate to {ty} but got dyn"))), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn admission_semver_is_absent_until_the_expression_is_stored() {
+        let hook = |expr: &str| {
+            json!({
+                "metadata": {"name": "hook.example.com"},
+                "webhooks": [{"name": "hook.example.com", "matchConditions": [{"name": "in", "expression": expr}]}]
+            })
+        };
+        let fresh = validate("admissionregistration.k8s.io", "ValidatingWebhookConfiguration", &hook("isSemver('1.2.3')"), None);
+        assert!(fresh.iter().any(|err| err.contains("undeclared reference to 'isSemver'")), "{fresh:?}");
+        let normalized = validate("admissionregistration.k8s.io", "ValidatingWebhookConfiguration", &hook("isSemver('v1', true)"), None);
+        assert!(normalized.iter().any(|err| err.contains("undeclared reference to 'isSemver'")), "{normalized:?}");
+        let stored = hook("isSemver('v1', true)");
+        assert!(validate("admissionregistration.k8s.io", "ValidatingWebhookConfiguration", &stored, Some(&stored)).is_empty());
+        let bind = validate("admissionregistration.k8s.io", "ValidatingWebhookConfiguration", &hook("cel.bind(x, true, x)"), None);
+        assert!(bind.iter().any(|err| err.contains("undeclared reference to 'cel'")), "{bind:?}");
+
+        let policy = json!({
+            "metadata": {"name": "p"},
+            "spec": {"validations": [{"expression": "isSemver('v1', true)", "messageExpression": "'ok'"}]}
+        });
+        let created = validate("admissionregistration.k8s.io", "ValidatingAdmissionPolicy", &policy, None);
+        assert!(created.iter().any(|err| err.contains("validations[0].expression") && err.contains("undeclared reference to 'isSemver'")), "{created:?}");
+        assert!(validate("admissionregistration.k8s.io", "ValidatingAdmissionPolicy", &policy, Some(&policy)).is_empty());
+        let moved = json!({
+            "metadata": {"name": "p"},
+            "spec": {"validations": [{"expression": "true", "messageExpression": "isSemver('v1', true)"}]}
+        });
+        let errs = validate("admissionregistration.k8s.io", "ValidatingAdmissionPolicy", &moved, Some(&policy));
+        assert!(errs.iter().any(|err| err.contains("messageExpression") && err.contains("undeclared reference to 'isSemver'")), "{errs:?}");
     }
 }

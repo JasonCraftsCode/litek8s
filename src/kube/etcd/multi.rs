@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, watch};
 
-use crate::integrations::{CloudProvider, LoadBalancerOwner, PodRoutesOwner};
+use crate::integrations::{CloudProvider, LoadBalancerOwner, PodRoutesOwner, ServerIntegrations};
 
-use super::super::{controllers::csi, ha::net::Peers, join, sa_token::TokenSigner, store::{ObjectKey, Store}, tls::ServerTls};
+use super::super::{ha::net::Peers, join, sa_token::TokenSigner, store::{ObjectKey, Store}, tls::ServerTls};
 use super::{Backend, modification, point, put, uuid, version, wire};
 
 pub(crate) const TERM_HEADER: &str = "x-litek8s-etcd-writer";
@@ -242,7 +242,7 @@ impl Multi {
         store: &Store,
         dir: &Path,
         opts: Options,
-        enable_csi: bool,
+        integrations: &ServerIntegrations,
         base_revision: i64,
     ) -> Result<Self> {
         check_authority(&opts.address)?;
@@ -256,9 +256,7 @@ impl Multi {
         let identity: Identity = if let Some(kv) = read().await? {
             serde_json::from_slice(&kv.value)?
         } else {
-            if !enable_csi {
-                csi::verify_disabled(store)?;
-            }
+            super::super::server::verify_disabled_integrations(integrations, store)?;
             let candidate = Identity::candidate(dir, &opts, store.stats().objects != 0)?;
             // A legacy writer may acquire and release its lease while we check
             // the snapshot. Require the surviving objects to be no newer than

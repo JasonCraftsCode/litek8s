@@ -1180,7 +1180,8 @@ mod tests {
             cluster_init: false,
             join: None,
         };
-        let tls = ServerTls::load_or_create(None, [0; 32])?;
+        let signer = crate::kube::sa_token::TokenSigner::load_or_create(None)?;
+        let tls = ServerTls::load_or_create(None, &signer)?;
         Cluster::start(&opts, Arc::new(Store::open(None)?), tls.ca_pem(), "fixture", None).await
     }
 

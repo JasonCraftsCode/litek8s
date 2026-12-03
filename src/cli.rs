@@ -931,6 +931,7 @@ pub async fn run() -> Result<()> {
             obs,
         } => {
             integrations.enable_csi = node_integrations.enable_csi;
+            integrations.enable_dra = node_integrations.enable_dra;
             crate::kube::encryption::validate_backend(
                 encryption_provider_config.as_deref(),
                 data_dir.as_deref(),

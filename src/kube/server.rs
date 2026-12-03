@@ -159,6 +159,16 @@ pub(crate) struct ImageLoader {
     pub load: Box<dyn Fn(PathBuf) -> futures_util::future::BoxFuture<'static, Result<Vec<String>>> + Send + Sync>,
 }
 
+pub(super) fn verify_disabled_integrations(integrations: &crate::integrations::ServerIntegrations, store: &Store) -> Result<()> {
+    if !integrations.enable_csi {
+        super::controllers::csi::verify_disabled(store)?;
+    }
+    if !integrations.enable_dra {
+        super::controllers::dra::verify_disabled(store)?;
+    }
+    Ok(())
+}
+
 pub struct ApiState {
     store: Arc<Store>,
     pub(crate) node_integrations: super::agent::NodeIntegrationOptions,
@@ -693,6 +703,25 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
                 SocketAddr::new(ip, addr.port()).to_string()
             }
         };
+        let mut settings = json!({
+            "clusterCIDR": config.network.cluster_cidr,
+            "nodeCIDRMask": config.network.node_mask,
+            "nodePortOffset": config.node_port_offset,
+            "networkProfile": config.node_integrations.network_profile(),
+            "nodeMonitorGrace": config.lifecycle.grace,
+            "notReadyToleration": config.lifecycle.not_ready_toleration_secs,
+            "unreachableToleration": config.lifecycle.unreachable_toleration_secs,
+            "csi": config.integrations.enable_csi,
+            "hpa": config.integrations.hpa_controller,
+            "localProvisioner": config.integrations.local_provisioner,
+            "rolloutPolicy": config.integrations.enable_rollout_policy,
+            "authorizationMode": config.authorization_mode.as_str(),
+            "kubernetesAuthentication": config.token_auth.kubernetes_authentication,
+        });
+        // Existing clusters recorded their identity before the DRA flag existed.
+        if config.integrations.enable_dra {
+            settings["dra"] = json!(true);
+        }
         super::etcd::multi::Options {
             address,
             endpoint,
@@ -700,21 +729,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             loadbalancer_owner: config.integrations.loadbalancer_owner,
             cloud_provider: config.integrations.cloud_provider,
             pod_routes_owner: config.integrations.pod_routes_owner,
-            settings: json!({
-                "clusterCIDR": config.network.cluster_cidr,
-                "nodeCIDRMask": config.network.node_mask,
-                "nodePortOffset": config.node_port_offset,
-                "networkProfile": config.node_integrations.network_profile(),
-                "nodeMonitorGrace": config.lifecycle.grace,
-                "notReadyToleration": config.lifecycle.not_ready_toleration_secs,
-                "unreachableToleration": config.lifecycle.unreachable_toleration_secs,
-                "csi": config.integrations.enable_csi,
-                "hpa": config.integrations.hpa_controller,
-                "localProvisioner": config.integrations.local_provisioner,
-                "rolloutPolicy": config.integrations.enable_rollout_policy,
-                "authorizationMode": config.authorization_mode.as_str(),
-                "kubernetesAuthentication": config.token_auth.kubernetes_authentication,
-            }),
+            settings,
         }
     });
     let etcd_multi = multi.is_some();
@@ -747,9 +762,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     } else {
         None
     };
-    if !ha_mode && !config.integrations.enable_csi
-        && let Err(error) = super::controllers::csi::verify_disabled(&store)
-    {
+    if !ha_mode && let Err(error) = verify_disabled_integrations(&config.integrations, &store) {
         if let Some(backend) = &etcd {
             backend.revoke().await;
         }
@@ -767,6 +780,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     state.network = config.network.clone();
     state.node_integrations = config.node_integrations.clone();
     state.integrations = config.integrations;
+    if state.integrations.enable_dra {
+        state.registry.enable_dra();
+    }
     state.etcd = etcd;
     if !ha_mode && !etcd_multi && let Err(error) = state.bootstrap() {
         if let Some(backend) = &state.etcd {
@@ -870,9 +886,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
                 }
             }
         }
-        if !state.integrations.enable_csi
-            && let Err(error) = super::controllers::csi::verify_disabled(state.store())
-        {
+        if let Err(error) = verify_disabled_integrations(&state.integrations, state.store()) {
             if let Some(serving) = serving.take() {
                 serving.abort();
             }
@@ -1626,7 +1640,7 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, "BadRequest", message)
     }
 
-    fn invalid(rt: &ResourceType, name: &str, message: impl Into<String>) -> Self {
+    pub(super) fn invalid(rt: &ResourceType, name: &str, message: impl Into<String>) -> Self {
         let mut e = Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Invalid",
@@ -1841,6 +1855,19 @@ fn percent_decode(s: &str) -> Option<String> {
         i += 1;
     }
     Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+tokio::task_local! {
+    static REQUEST_WARNINGS: std::cell::RefCell<Vec<String>>;
+}
+
+pub(super) fn add_warning(warning: String) {
+    let _ = REQUEST_WARNINGS.try_with(|warnings| {
+        let mut warnings = warnings.borrow_mut();
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    });
 }
 
 async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::authn::Conn, peer: IpAddr) -> Response<Body> {
@@ -2102,10 +2129,19 @@ async fn handle_http(
             _ => route(&state, &path, &req, seat).await,
         }
     };
-    let mut resp = match before_deadline(deadline, routed).await {
-        Ok(resp) => resp,
-        Err(error) => error.into_response(),
-    };
+    let mut resp = REQUEST_WARNINGS.scope(Default::default(), async {
+        let mut resp = match before_deadline(deadline, routed).await {
+            Ok(resp) => resp,
+            Err(error) => error.into_response(),
+        };
+        for warning in REQUEST_WARNINGS.with(|warnings| warnings.take()) {
+            let escaped = warning.replace('\\', "\\\\").replace('"', "\\\"").replace(['\n', '\r'], " ");
+            if let Ok(value) = HeaderValue::from_str(&format!("299 - \"{escaped}\"")) {
+                resp.headers_mut().append(hyper::header::WARNING, value);
+            }
+        }
+        resp
+    }).await;
     if let Some(cluster) = state.ha() {
         // A write another server forwarded: tell it how far to catch up.
         if parts.headers.contains_key(super::ha::net::FORWARDED_HEADER) {
@@ -2900,6 +2936,7 @@ pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Op
             "serviceDataplane": state.node_integrations.service_dataplane,
             "localProvisioner": state.integrations.local_provisioner,
             "enableCsi": state.integrations.enable_csi,
+            "enableDra": state.integrations.enable_dra,
             "hpaController": state.integrations.hpa_controller,
             "scheduler": state.integrations.scheduler,
             "loadBalancerOwner": state.integrations.loadbalancer_owner,
@@ -3344,7 +3381,11 @@ fn validate_builtin(rt: &ResourceType, obj: &Value, old: Option<&Value>, name: &
     if !errs.is_empty() && let Some(old) = old {
         // Ratchet errors already present on objects written by older servers.
         let before = super::validation::validate(&rt.group, &rt.kind, old, None);
-        errs.retain(|e| !before.contains(e));
+        errs.retain(|e| {
+            // DRA selector validation already chooses the fresh or stored
+            // environment. Errors from either environment remain actionable.
+            (rt.group == super::controllers::dra::GROUP && e.contains(".cel.expression")) || !before.contains(e)
+        });
     }
     if !errs.is_empty() {
         return Err(ApiError::invalid_fields(rt, name, &errs));
@@ -3362,6 +3403,31 @@ fn is_default_service_cidr(rt: &ResourceType, name: &str) -> bool {
 
 fn is_pods(rt: &ResourceType) -> bool {
     rt.group.is_empty() && rt.plural == "pods"
+}
+
+pub(super) fn is_dra_claim_status(rt: &ResourceType, sub: Option<&str>) -> bool {
+    sub == Some("status") && is_dra_claim(rt)
+}
+
+pub(super) fn is_dra_claim(rt: &ResourceType) -> bool {
+    rt.group == super::controllers::dra::GROUP && rt.plural == super::controllers::dra::CLAIMS
+}
+
+pub(super) fn claim_resource_version_has_wrong_type(obj: &Value) -> bool {
+    obj.pointer("/metadata/resourceVersion").is_some_and(|rv| !rv.is_null() && !rv.is_string())
+}
+
+const DRA_STATUS_RESET_METADATA: &[&str] = &[
+    "deletionTimestamp", "generation", "selfLink", "labels", "annotations", "finalizers", "ownerReferences",
+];
+
+fn copy_metadata_fields(source: &Value, target: &mut serde_json::Map<String, Value>, fields: &[&str]) {
+    for &field in fields {
+        match meta(source).get(field) {
+            Some(value) => { target.insert(field.into(), value.clone()); }
+            None => { target.remove(field); }
+        }
+    }
 }
 
 fn versioned_builtin(rt: &ResourceType) -> bool {
@@ -4170,6 +4236,8 @@ impl ApiState {
             if !pod_scheduling_gates(&pod).is_empty() {
                 return Err(conflict("pod has scheduling gates"));
             }
+            super::controllers::dra::validate_external_binding(&pod)
+                .map_err(|error| ApiError::invalid(rt, name, error))?;
             let expected = resource_version(&pod);
             pod["spec"]["nodeName"] = json!(node);
             if let Some(annotations) = annotations.filter(|map| !map.is_empty()) {
@@ -4325,10 +4393,11 @@ impl ApiState {
         let obj = parse_resource_body(req, rt, sub)?;
         self.strict_fields(rt, req, &obj, false)?;
         let key = key_for(rt, ns, name);
+        let claim = is_dra_claim(rt);
         let requested = meta(&obj)
             .get("resourceVersion")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !claim && !s.is_empty())
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
         let uid = meta(&obj).get("uid").and_then(Value::as_str).filter(|uid| !uid.is_empty());
@@ -4336,7 +4405,7 @@ impl ApiState {
         let fenced_storage = is_persistent_volume_claim(rt) || !publication_keys.is_empty();
         let protected = is_pod_spec_preserving_subresource(rt, sub);
         let allow_zero_rv = protected || fenced_storage || is_service(rt);
-        let fenced = is_pods(rt) || fenced_storage || is_service(rt);
+        let fenced = claim || is_pods(rt) || fenced_storage || is_service(rt);
         let requested = requested.filter(|rv| *rv != 0 || !allow_zero_rv);
         let incoming = obj.pointer("/metadata/managedFields").cloned();
         for _ in 0..8 {
@@ -4452,10 +4521,8 @@ impl ApiState {
             self.strict_fields(rt, req, &body, true)?;
         }
         let key = key_for(rt, ns, name);
-        let explicit_rv = body
-            .pointer("/metadata/resourceVersion")
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse::<u64>().ok());
+        let claim = is_dra_claim(rt);
+        let explicit_rv = if claim { None } else { resource_version(&body) };
 
         for _ in 0..8 {
             let Some((storage_key, old, peer)) = self.observe_api_object(key.clone())
@@ -4480,12 +4547,20 @@ impl ApiState {
                         dry_run: req.dry_run(),
                         user: req.user.as_ref(),
                     };
+                    let entries = if rt.group == super::controllers::dra::GROUP {
+                        set_managed_fields(&mut obj, entries);
+                        None
+                    } else {
+                        Some(entries)
+                    };
                     let mut obj = self.admit_write(&attrs, obj, &mut allocation).await?;
                     obj = self.finalize_admitted_pvc(rt, None, None, obj)?;
                     prepare_volume_create(rt, &mut obj)?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
                     finish_pod_create(rt, name, &mut obj)?;
-                    set_managed_fields(&mut obj, entries);
+                    if let Some(entries) = entries {
+                        set_managed_fields(&mut obj, entries);
+                    }
                     if is_persistent_volume_claim(rt) {
                         super::controllers::csi::restore_claim_reservations("", &mut obj);
                     }
@@ -4555,7 +4630,13 @@ impl ApiState {
             let incoming = target.pointer("/metadata/managedFields").cloned().filter(|m| Some(m) != prior.pointer("/metadata/managedFields"));
             let mut allocation = self.service_allocation(req.dry_run());
             let prepared = self.prepare_update_with_peer(rt, prior, target, sub, name, peer)?;
-            let new = prepared.object;
+            let mut new = prepared.object;
+            // DRA apply sends the managed fields calculated by apply
+            // through admission with the candidate object.
+            let dra_apply = is_apply && rt.group == super::controllers::dra::GROUP;
+            if dra_apply && let Some(entries) = applied.take() {
+                set_managed_fields(&mut new, entries);
+            }
             let attrs = admission::Attributes {
                 rt,
                 operation: "UPDATE",
@@ -4581,7 +4662,8 @@ impl ApiState {
             self.finish_volume_assignment(rt, ns.unwrap_or_default(), Some(&old), &mut new, sub, req.dry_run())?;
             match applied {
                 Some(entries) => set_managed_fields(&mut new, entries),
-                None => self.track_fields(rt, Some(prior), &mut new, incoming, req, sub),
+                None if !dra_apply => self.track_fields(rt, Some(prior), &mut new, incoming, req, sub),
+                None => {}
             }
             if req.dry_run() {
                 self.validate_cleanup_update(&storage_key, &old, &new).map_err(|e| ApiError::from_store(e, rt, name))?;
@@ -5039,7 +5121,7 @@ impl ApiState {
     }
 
     fn delete_namespace(&self, key: &ObjectKey, old: Value, expected: Option<u64>) -> Result<Value, StoreError> {
-        use super::controllers::{csi, local_volume};
+        use super::controllers::{csi, dra, local_volume};
         let _cascade = self.namespace_cleanup.try_lock().map_err(|_| StoreError::Conflict)?;
         let current = self.store.resource_version_of(key).ok_or(StoreError::NotFound)?;
         if expected.or_else(|| resource_version(&old)) != Some(current) {
@@ -5058,6 +5140,7 @@ impl ApiState {
         let services = self.builtin("", "services");
         let claims = self.builtin("", "persistentvolumeclaims");
         let mut protected = false;
+        let mut dra_protected = false;
         let mut children = Vec::new();
         for (child, object) in self.store.objects_in_namespace(&key.name) {
             if child.group.is_empty() && child.resource == "persistentvolumeclaims" {
@@ -5079,11 +5162,18 @@ impl ApiState {
                 }
             } else {
                 protected |= csi::protected_child(&child, &object, self.integrations.enable_csi);
+                dra_protected |= self.integrations.enable_dra && dra::protected_child(&child, &object);
                 children.push((child, object));
             }
         }
-        if protected {
-            let finalizer = if self.integrations.enable_csi { csi::NAMESPACE_PROTECTION } else { local_volume::NAMESPACE_PROTECTION };
+        let protection = if protected {
+            Some(if self.integrations.enable_csi { csi::NAMESPACE_PROTECTION } else { local_volume::NAMESPACE_PROTECTION })
+        } else if dra_protected {
+            Some(dra::NAMESPACE_PROTECTION)
+        } else {
+            None
+        };
+        if let Some(finalizer) = protection {
             let mut finalizers = meta(&marked).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default();
             if !finalizers.iter().any(|entry| entry == finalizer) {
                 finalizers.push(json!(finalizer));
@@ -5221,9 +5311,9 @@ impl ApiState {
         self.store.update(key.clone(), marked, expected).map(Some)
     }
 
-    /// A stopped Pod can relinquish storage before its object is deleted.
-    pub(crate) fn finish_pod_deletion(&self, node: &str, ns: &str, name: &str, uid: &str, csi_released: bool) {
-        use super::controllers::{csi, util};
+    /// A stopped Pod can relinquish storage and devices before its object is deleted.
+    pub(crate) fn finish_pod_deletion(&self, node: &str, ns: &str, name: &str, uid: &str, csi_released: bool, dra_released: bool) {
+        use super::controllers::{csi, dra, util};
         let key = ObjectKey::new("", "pods", ns, name);
         let rt = self.builtin("", "pods");
         for _ in 0..4 {
@@ -5235,14 +5325,15 @@ impl ApiState {
             }
             let deleting = util::is_deleting(&pod);
             let expected = resource_version(&pod);
-            let result = if csi::pod_protected(&pod) {
-                if !csi_released || (!deleting && !util::is_terminal(&pod)) {
-                    return;
-                }
-                pod["metadata"]["finalizers"]
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|f| f != csi::POD_PROTECTION);
+            if !deleting && !util::is_terminal(&pod) {
+                return;
+            }
+            let release_csi = csi_released && csi::pod_protected(&pod);
+            let release_dra = dra_released && dra::pod_protected(&pod);
+            let result = if release_csi || release_dra {
+                pod["metadata"]["finalizers"].as_array_mut().unwrap().retain(|f| {
+                    !(release_csi && f == csi::POD_PROTECTION || release_dra && f == dra::POD_PROTECTION)
+                });
                 self.commit_update(&rt, key.clone(), pod, expected, None)
             } else if deleting && !has_finalizers(&pod) {
                 self.store.delete(&key, expected)
@@ -5591,7 +5682,12 @@ impl ApiState {
             meta.insert("generation".into(), json!(1));
             map.remove("status");
         }
+        self.validate_dra_shape(rt, obj, None, None)?;
         self.default_by_kind(rt, obj, None)?;
+        if is_pods(rt) {
+            super::controllers::dra::validate_pod(obj, None, self.integrations.enable_dra)
+                .map_err(|error| ApiError::invalid(rt, &name, error))?;
+        }
         self.enforce_crd_schema(rt, obj, None)?;
         if !is_service(rt) {
             validate_builtin(rt, obj, None, &name_of(obj))?;
@@ -5609,6 +5705,72 @@ impl ApiState {
                 "Forbidden",
                 format!("{} \"{}\" is forbidden: {msg}", qualified(rt), name_of(obj)),
             ));
+        }
+        Ok(())
+    }
+
+    fn validate_dra_shape(&self, rt: &ResourceType, obj: &Value, old: Option<&Value>, sub: Option<&str>) -> Result<(), ApiError> {
+        if rt.group == super::controllers::dra::GROUP {
+            let field = if sub == Some("status") { "status" } else { "spec" };
+            let errors = super::protobuf::collection_errors(&rt.api_version(), &rt.kind, obj, old, field);
+            if !errors.is_empty() {
+                return Err(ApiError::invalid_fields(rt, &name_of(obj), &errors));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_dra_after_mutation(&self, a: &admission::Attributes<'_>, obj: &mut Value, mutated: bool) -> Result<(), ApiError> {
+        if a.rt.group != super::controllers::dra::GROUP || !matches!(a.operation, "CREATE" | "UPDATE") {
+            return Ok(());
+        }
+        let claim_status = is_dra_claim_status(a.rt, a.sub);
+        let updating_claim = a.old.filter(|_| is_dra_claim(a.rt));
+        if let Some(old) = updating_claim {
+            // Admission can supply a resourceVersion even on an unconditional
+            // request. Check it against the same object used to prepare the write.
+            let requested = effective_claim_resource_version(obj)?;
+            if requested.is_some() && requested != resource_version(old) {
+                return Err(ApiError::from_store(StoreError::Conflict, a.rt, a.name));
+            }
+            let metadata = obj.get_mut("metadata").and_then(Value::as_object_mut)
+                .ok_or_else(|| ApiError::invalid(a.rt, a.name, "metadata must be an object"))?;
+            if requested.is_none() {
+                copy_metadata_fields(old, metadata, &["resourceVersion"]);
+            }
+            if claim_status {
+                copy_metadata_fields(old, metadata, DRA_STATUS_RESET_METADATA);
+            }
+        }
+        if !mutated && updating_claim.is_none() {
+            return Ok(());
+        }
+        let map = obj.as_object_mut().ok_or_else(|| ApiError::invalid(a.rt, a.name, "object must be an object"))?;
+        if is_dra_claim(a.rt) {
+            let field = if claim_status { "spec" } else { "status" };
+            match a.old.and_then(|old| old.get(field)) {
+                Some(value) => { map.insert(field.into(), value.clone()); }
+                None => { map.remove(field); }
+            }
+            let mut errors = Vec::new();
+            super::validation::object_meta(&a.rt.group, &a.rt.kind, obj, &mut errors);
+            if !errors.is_empty() {
+                return Err(ApiError::invalid_fields(a.rt, a.name, &errors));
+            }
+        }
+        self.validate_dra_shape(a.rt, obj, a.old, a.sub)?;
+        if claim_status && let Some(old) = a.old {
+            return super::controllers::dra::validate_claim_status(obj, old)
+                .map_err(|error| ApiError::invalid(a.rt, a.name, error));
+        }
+        if matches!(a.rt.kind.as_str(), "ResourceClaim" | "ResourceClaimTemplate")
+            && a.old.is_some_and(|old| obj.get("spec") != old.get("spec"))
+        {
+            return Err(ApiError::invalid(a.rt, a.name, "spec is immutable"));
+        }
+        let errors = super::controllers::dra::validate_expressions(&a.rt.kind, obj, a.old);
+        if !errors.is_empty() {
+            return Err(ApiError::invalid_fields(a.rt, a.name, &errors));
         }
         Ok(())
     }
@@ -5642,6 +5804,9 @@ impl ApiState {
         }
         if is_pods(rt) && sub.is_none() {
             defaults::normalize_pod_affinity_values(&mut new);
+        }
+        if is_dra_claim(rt) && claim_resource_version_has_wrong_type(&new) {
+            return Err(ApiError::bad_request("invalid resourceVersion"));
         }
         if !rt.custom {
             super::fields::drop_typed_nulls(&rt.group, &rt.plural, &mut new);
@@ -5679,31 +5844,45 @@ impl ApiState {
         }
         if sub == Some("status") {
             let mut result = old.clone();
-            // Status writes may change labels and annotations too.
-            // The stock cloud Service controller uses /status for its
-            // LoadBalancer cleanup finalizer as well as ingress status.
-            let fields: &[&str] = if is_service(rt) { &["labels", "annotations", "finalizers"] } else { &["labels", "annotations"] };
-            for &field in fields {
-                match new.get("metadata").and_then(|metadata| metadata.get(field)) {
-                    Some(v) if !v.is_null() => result["metadata"][field] = v.clone(),
-                    _ => {
-                        if let Some(m) = result.get_mut("metadata").and_then(Value::as_object_mut) {
-                            m.remove(field);
-                        }
-                    }
-                }
+            let result_fields = result.as_object_mut().unwrap();
+            if let Some(status) = new.as_object_mut().unwrap().remove("status") {
+                result_fields.insert("status".into(), status);
+            } else {
+                result_fields.remove("status");
             }
-            match new.get("status") {
-                Some(status) => result["status"] = status.clone(),
-                None => {
-                    if let Some(m) = result.as_object_mut() {
-                        m.remove("status");
+            if is_dra_claim(rt) {
+                // Mutating admission sees the submitted spec and metadata.
+                // The status strategy restores the stored values afterwards.
+                if let Some(mut spec) = new.as_object_mut().unwrap().remove("spec") {
+                    if rt.version == "v1beta1" {
+                        defaults::dra_claim_status_spec(&mut spec);
                     }
+                    result_fields.insert("spec".into(), spec);
+                } else {
+                    result_fields.remove("spec");
+                }
+                let metadata = result["metadata"].as_object_mut().expect("stored object metadata");
+                copy_metadata_fields(&new, metadata, DRA_STATUS_RESET_METADATA);
+                copy_metadata_fields(&new, metadata, &["resourceVersion"]);
+                return Ok(PreparedUpdate {
+                    object: result,
+                    peer: None,
+                });
+            }
+            // The stock cloud Service controller owns its cleanup finalizer
+            // through /status along with LoadBalancer ingress.
+            let fields: &[&str] = if is_service(rt) { &["labels", "annotations", "finalizers"] } else { &["labels", "annotations"] };
+            let metadata = result["metadata"].as_object_mut().expect("stored object metadata");
+            for &field in fields {
+                match meta(&new).get(field).filter(|v| !v.is_null()) {
+                    Some(v) => { metadata.insert(field.into(), v.clone()); }
+                    None => { metadata.remove(field); }
                 }
             }
             if super::controllers::hpa::api::versioned(rt) && rt.version == "v1" {
                 super::controllers::hpa::api::preserve_subresource_annotations(old, &mut result, true);
             }
+            self.validate_dra_shape(rt, &result, Some(old), sub)?;
             self.enforce_crd_schema(rt, &mut result, Some(old))?;
             if rt.group == super::certificates::GROUP && rt.kind == "PodCertificateRequest" {
                 let errs = super::certificates::validate_pcr_status(&result, old, chrono::Utc::now().timestamp());
@@ -5747,11 +5926,20 @@ impl ApiState {
                     None => m.remove(preserved),
                 };
             }
-            m.remove("resourceVersion");
+            if !is_dra_claim(rt) {
+                m.remove("resourceVersion");
+            }
             m.remove("managedFields");
         }
         if is_pods(rt) && sub.is_none() {
             defaults::preserve_pod_affinity(&mut new, old);
+        }
+        if is_dra_claim(rt) {
+            // The typed claim carries an empty status when omitted. The
+            // strategy restores the stored status after mutating admission.
+            new.as_object_mut().unwrap().entry("status").or_insert_with(|| json!({}));
+            new["metadata"]["generation"] = json!(old_meta.get("generation").and_then(Value::as_i64).unwrap_or(1));
+            return Ok(PreparedUpdate { object: new, peer });
         }
         if rt.has_status {
             match old.get("status") {
@@ -5779,6 +5967,17 @@ impl ApiState {
             new["metadata"]["generation"] = json!(bumped);
         }
         self.default_by_kind(rt, &mut new, Some(old))?;
+        if is_pods(rt) {
+            super::controllers::dra::validate_pod(&new, Some(old), self.integrations.enable_dra)
+                .map_err(|error| ApiError::invalid(rt, url_name, error))?;
+        }
+        if rt.group == super::controllers::dra::GROUP
+            && rt.plural == "resourceclaimtemplates"
+            && new.get("spec") != old.get("spec")
+        {
+            return Err(ApiError::invalid(rt, url_name, "spec is immutable"));
+        }
+        self.validate_dra_shape(rt, &new, Some(old), sub)?;
         self.enforce_crd_schema(rt, &mut new, Some(old))?;
         if !is_service(rt) {
             validate_builtin(rt, &new, Some(old), url_name)?;
@@ -6173,6 +6372,16 @@ impl ApiState {
         if let Some(m) = live.as_mut().and_then(|l| l.get_mut("metadata")).and_then(Value::as_object_mut) {
             m.remove("managedFields");
         }
+        let submitted_spec = config.get("spec");
+        let scoped_config = is_dra_claim(rt).then(|| {
+            let mut config = config.clone();
+            let field = if sub == Some("status") { "spec" } else { "status" };
+            if let Some(map) = config.as_object_mut() {
+                map.remove(field);
+            }
+            config
+        });
+        let config = scoped_config.as_ref().unwrap_or(config);
         let force = req.q("force") == Some("true");
         let mut result = super::managed::apply(live.as_ref(), config, base.clone(), &request, force, ty);
         // Moving from client-side to server-side apply: conflicts only with
@@ -6193,7 +6402,17 @@ impl ApiState {
                 }
             }
         }
-        result.map_err(apply_error)
+        let (mut merged, entries) = result.map_err(apply_error)?;
+        // Include the merged spec in the /status admission candidate. The
+        // apply calculation above excludes spec from ownership and conflicts.
+        if is_dra_claim_status(rt, sub) && let Some(submitted) = submitted_spec {
+            let spec = super::managed::merge(live.as_ref().and_then(|obj| obj.get("spec")), Some(submitted), ty.field("spec"))
+                .map_err(|error| ApiError::invalid(rt, &name_of(&merged), error))?;
+            if let Some(spec) = spec {
+                merged["spec"] = spec;
+            }
+        }
+        Ok((merged, entries))
     }
 
     /// Custom resources: drop fields the schema does not declare, fill in
@@ -8227,6 +8446,7 @@ impl ApiState {
         };
         let mut without_webhooks = |mut obj: Value| {
             self.settle_admitted_write(&attrs, &mut obj, allocation)?;
+            self.prepare_dra_after_mutation(&attrs, &mut obj, false)?;
             admission::settle_pvc_admission(self, &attrs, &mut obj)?;
             admission::validating_policies(self, &attrs, &obj)?;
             Ok(obj)
@@ -8277,6 +8497,12 @@ impl ApiState {
 
     fn internal_rt(&self, group: &str, plural: &str) -> Result<ResourceType, ApiError> {
         self.resource(group, plural).ok_or_else(ApiError::not_found_path)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_dra_for_test(&mut self) {
+        self.integrations.enable_dra = true;
+        self.registry.enable_dra();
     }
 
     pub(crate) fn get_object(&self, group: &str, plural: &str, ns: &str, name: &str) -> Option<Value> {
@@ -8465,6 +8691,8 @@ impl ApiState {
                 return Err(ApiError::from_store(StoreError::Conflict, &rt, &name));
             }
             observed
+        } else if is_dra_claim(&rt) {
+            resource_version(&old)
         } else {
             pod_subresource_version(&rt, sub, &name, &old, requested)?
         };
@@ -8653,6 +8881,23 @@ fn apply_error(e: super::managed::ApplyError) -> ApiError {
             err
         }
     }
+}
+
+fn effective_claim_resource_version(obj: &Value) -> Result<Option<u64>, ApiError> {
+    let invalid = || ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "Internal error occurred: invalid resourceVersion");
+    let version = match obj.pointer("/metadata/resourceVersion") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(version)) => version,
+        Some(_) => return Err(invalid()),
+    };
+    if version.is_empty() {
+        return Ok(None);
+    }
+    if !version.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let rv: u64 = version.parse().map_err(|_| invalid())?;
+    Ok((rv != 0).then_some(rv))
 }
 
 /// Store managedFields on an object (none if empty).
@@ -11719,6 +11964,131 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn dra_claim_ordinary_writes_preserve_status_and_its_owner() {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.enable_dra_for_test();
+        let api = Arc::new(api);
+        let rt = api.resource("resource.k8s.io", "resourceclaims").unwrap();
+        let request = |method, content_type: &str, manager: &str, body: Value| Req {
+            method,
+            path: String::new(),
+            query: HashMap::from([("fieldManager".into(), manager.into())]),
+            raw_query: String::new(),
+            watching: false, deadline: None, audit: None,
+            accept: String::new(),
+            content_type: content_type.into(),
+            body: Bytes::from(body.to_string()),
+            headers: hyper::HeaderMap::new(),
+            upgrade: std::sync::Mutex::new(None),
+            user: None,
+            impersonator: None, etcd_forwarded: false,
+        };
+        let spec = json!({"devices": {"requests": [{"name": "gpu", "deviceClassName": "gpu.example.com"}]}});
+        let wanted = json!({"allocation": {"devices": {"results": [
+            {"driver": "gpu.example.com", "pool": "pool", "device": "a", "request": "gpu"}
+        ]}}});
+        let create = request(Method::POST, "application/json", "creator", json!({
+            "metadata": {"name": "claim"}, "spec": spec, "status": wanted
+        }));
+        api.create(&rt, Some("default"), &create).await.unwrap();
+        let read = || api.get_object("resource.k8s.io", "resourceclaims", "default", "claim").unwrap();
+        assert!(read().get("status").is_none());
+
+        let mut claim = read();
+        claim["status"] = wanted.clone();
+        api.update_status("resource.k8s.io", "resourceclaims", claim).unwrap();
+        let applied = request(Method::PATCH, "application/apply-patch+yaml", "owner", json!({
+            "apiVersion": "resource.k8s.io/v1beta1", "kind": "ResourceClaim",
+            "metadata": {"name": "claim", "labels": {"project": "fixture"}},
+            "status": {"allocation": null}
+        }));
+        api.patch(&rt, Some("default"), "claim", None, &applied).await.unwrap();
+        assert_eq!(read()["status"], wanted);
+
+        let replace = request(Method::PUT, "application/json", "editor", json!({
+            "metadata": {"name": "claim", "labels": {"project": "edited"}}, "spec": spec
+        }));
+        api.update(&rt, Some("default"), "claim", None, &replace).await.unwrap();
+        let merge = request(Method::PATCH, "application/merge-patch+json", "editor", json!({
+            "metadata": {"annotations": {"note": "ordinary patch"}}, "status": null
+        }));
+        api.patch(&rt, Some("default"), "claim", None, &merge).await.unwrap();
+        let claim = read();
+        assert_eq!(claim["status"], wanted);
+        let fields = claim["metadata"]["managedFields"].as_array().unwrap();
+        assert!(fields.iter().any(|entry| entry["subresource"] == "status" && entry["fieldsV1"].get("f:status").is_some()));
+        assert!(fields.iter().filter(|entry| entry["subresource"] != "status").all(|entry| entry["fieldsV1"].get("f:status").is_none()));
+    }
+
+    #[tokio::test]
+    async fn dra_claim_explicit_versions_are_checked_even_on_dry_run() {
+        const GROUP: &str = "resource.k8s.io";
+        let mut state = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        state.enable_dra_for_test();
+        let api = Arc::new(state);
+        let rt = api.resource(GROUP, "resourceclaims").unwrap();
+        let mut old = api.create_object(GROUP, "resourceclaims", Some("default"), json!({
+            "metadata": {"name": "claim"},
+            "spec": {"devices": {"requests": [{"name": "gpu", "deviceClassName": "gpu.example.com"}]}}
+        })).unwrap();
+        let stale = old["metadata"]["resourceVersion"].clone();
+        old["metadata"]["labels"] = json!({"project": "current"});
+        let expected = api.update_object(GROUP, "resourceclaims", old).unwrap();
+        let current_rv = expected["metadata"]["resourceVersion"].clone();
+        let future_rv = json!((resource_version(&expected).unwrap() + 1).to_string());
+        for (version, matches) in [(stale, false), (future_rv, false), (current_rv, true)] {
+            for (method, content_type, body) in [
+                (Method::PUT, "application/json", json!({
+                    "metadata": {"name": "claim", "resourceVersion": version, "labels": {"project": "dry-run"}},
+                    "spec": expected["spec"]
+                })),
+                (Method::PATCH, "application/merge-patch+json", json!({
+                    "metadata": {"resourceVersion": version, "labels": {"project": "dry-run"}}
+                })),
+                (Method::PATCH, "application/json-patch+json", json!([
+                    {"op": "replace", "path": "/metadata/resourceVersion", "value": version},
+                    {"op": "replace", "path": "/metadata/labels/project", "value": "dry-run"}
+                ])),
+                (Method::PATCH, "application/apply-patch+yaml", json!({
+                    "apiVersion": "resource.k8s.io/v1beta1", "kind": "ResourceClaim",
+                    "metadata": {"name": "claim", "resourceVersion": version, "labels": {"project": "dry-run"}},
+                    "spec": expected["spec"]
+                })),
+            ] {
+                let req = Req {
+                    method: method.clone(),
+                    path: String::new(),
+                    query: HashMap::from([("dryRun".into(), "All".into()), ("fieldManager".into(), "tester".into()), ("force".into(), "true".into())]),
+                    raw_query: String::new(),
+                    watching: false, deadline: None, audit: None,
+                    accept: String::new(),
+                    content_type: content_type.into(),
+                    body: Bytes::from(body.to_string()),
+                    headers: hyper::HeaderMap::new(),
+                    upgrade: std::sync::Mutex::new(None),
+                    user: None,
+                    impersonator: None, etcd_forwarded: false,
+                };
+                let result = if method == Method::PUT {
+                    api.update(&rt, Some("default"), "claim", None, &req).await
+                } else {
+                    api.patch(&rt, Some("default"), "claim", None, &req).await
+                };
+                if matches {
+                    let response = result.unwrap();
+                    assert_eq!(response.status(), StatusCode::OK, "{content_type}");
+                    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body["metadata"]["resourceVersion"], version, "{content_type}");
+                } else {
+                    assert_eq!(result.unwrap_err().code, StatusCode::CONFLICT, "{content_type}");
+                }
+                assert_eq!(api.get_object(GROUP, "resourceclaims", "default", "claim").unwrap(), expected);
+            }
+        }
+    }
+
     #[test]
     fn preassigned_pod_writes_a_claim_reservation_and_preserves_its_assignment() -> anyhow::Result<()> {
         use super::super::controllers::{csi, util};
@@ -11874,7 +12244,7 @@ mod tests {
         assert!(get_claim().is_some());
         assert!(api.get_object("", "namespaces", "", "work").is_some());
 
-        api.finish_pod_deletion("worker", "work", "consumer", &util::uid(&pod), false);
+        api.finish_pod_deletion("worker", "work", "consumer", &util::uid(&pod), false, false);
         super::super::controllers::local_volume::reconcile_claim(&api, "work", "data")?;
         assert!(get_claim().is_none());
         csi::reconcile_namespace(&api, "work")?;
@@ -11918,6 +12288,51 @@ mod tests {
         assert_eq!(query["fieldSelector"], "metadata.name=first");
         let query = parse_query(Some("watch=false;broken=1&watch=true"));
         assert_eq!(query["watch"], "true");
+    }
+
+    #[tokio::test]
+    async fn crd_ratcheted_message_cost_warns_and_stops_evaluation() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let mut crd = api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, json!({
+            "metadata": {"name": "widgets.example.dev"},
+            "spec": {
+                "group": "example.dev", "scope": "Namespaced",
+                "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+                "versions": [{"name": "v1", "served": true, "storage": true}]
+            }
+        })).unwrap();
+        let values = vec!["a".repeat(20); 725];
+        api.create_object("example.dev", "widgets", Some("default"), json!({
+            "metadata": {"name": "widget"}, "spec": {"values": values}
+        })).unwrap();
+        // Install stored rules directly so the runtime limit can be tested
+        // independently of CRD creation's static cost limit.
+        crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"] = json!({
+            "type": "object", "properties": {"spec": {"type": "object", "properties": {"values": {
+                "type": "array", "items": {"type": "string"},
+                "x-kubernetes-validations": [
+                    {"rule": "false", "messageExpression": "self.all(x, self.all(y, y == x)) ? 'expensive' : 'other'"},
+                    {"rule": "self != oldSelf", "message": "later transition must not run"}
+                ]
+            }}}}
+        });
+        let key = ObjectKey::new("apiextensions.k8s.io", "customresourcedefinitions", "", "widgets.example.dev");
+        api.store.update(key, crd.clone(), resource_version(&crd)).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = crate::ui::client::Endpoint::parse_http(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        tokio::spawn(serve_listener(api, listener));
+        let path = "/apis/example.dev/v1/namespaces/default/widgets/widget";
+        let response = endpoint.send(Method::PATCH, path, Some("application/merge-patch+json"),
+            br#"{"metadata":{"labels":{"edited":"true"}}}"#.to_vec()).await.unwrap();
+        let warning = response.headers()[hyper::header::WARNING].to_str().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(warning.starts_with("299 - \"spec.values: Invalid value:"), "{warning}");
+        assert!(warning.contains("no further validation rules will be run due to call cost exceeds limit for messageExpression"), "{warning}");
+
+        let changed = json!({"spec": {"values": vec!["b".repeat(20); 725]}});
+        let error = endpoint.json_typed(Method::PATCH, path, "application/merge-patch+json", Some(&changed)).await.unwrap_err();
+        assert!(error.to_string().contains("no further validation rules will be run due to call cost exceeds limit for messageExpression"), "{error}");
     }
 
     #[tokio::test]
@@ -12401,6 +12816,40 @@ mod tests {
         let pod = api.get_object("", "pods", "default", "pending").unwrap();
         assert_eq!(pod.pointer("/spec/nodeName"), None);
     }
+
+    #[tokio::test]
+    async fn pod_binding_rejects_resource_claims_even_on_dry_run() {
+        use super::super::controllers::dra;
+
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.enable_dra_for_test();
+        let api = Arc::new(api);
+        let rt = api.builtin("", "pods");
+        for (name, entry, finalizers) in [
+            ("direct", json!({"name": "gpu", "resourceClaimName": "gpu"}), json!([])),
+            ("template", json!({"name": "gpu", "resourceClaimTemplateName": "gpu"}), json!([dra::POD_PROTECTION])),
+        ] {
+            let original = api.create_object("", "pods", Some("default"), json!({
+                "metadata": {"name": name, "finalizers": finalizers},
+                "spec": {"containers": [{"name": "app", "image": "busybox"}], "resourceClaims": [entry]},
+            })).unwrap();
+            let binding = json!({
+                "apiVersion": "v1", "kind": "Binding",
+                "metadata": {"name": name, "uid": original["metadata"]["uid"],
+                    "resourceVersion": original["metadata"]["resourceVersion"],
+                    "annotations": {"example.com/binding": "must not be stored"}},
+                "target": {"kind": "Node", "name": "worker"},
+            });
+            for query in ["dryRun=All", ""] {
+                let req = Req::for_test(Method::POST, query, "application/json", binding.to_string().as_bytes());
+                let error = api.bind(&rt, "default", name, &req).await.unwrap_err();
+                assert_eq!(error.code, StatusCode::UNPROCESSABLE_ENTITY);
+                assert!(error.message.contains("must be bound by the DRA scheduler"), "{}", error.message);
+                assert_eq!(api.get_object("", "pods", "default", name).unwrap(), original);
+            }
+        }
+    }
+
     fn snapshot_request(method: Method, body: Value, content_type: &str, query: &[(&str, &str)]) -> Req {
         let query = query.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("&");
         Req::for_test(method, &query, content_type, &serde_json::to_vec(&body).unwrap())

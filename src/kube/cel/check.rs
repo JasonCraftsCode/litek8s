@@ -34,10 +34,12 @@ pub enum Ty {
     Opt(Box<Ty>),
     Type(Box<Ty>),
     Quantity,
+    Semver,
     Url,
     Ip,
     Cidr,
     Format,
+    Authz(super::authz::Kind),
 }
 
 impl Ty {
@@ -59,10 +61,12 @@ impl Ty {
             Ty::Opt(t) => format!("optional_type({})", t.name()),
             Ty::Type(t) => format!("type({})", t.name()),
             Ty::Quantity => "kubernetes.Quantity".into(),
+            Ty::Semver => "kubernetes.Semver".into(),
             Ty::Url => "kubernetes.URL".into(),
             Ty::Ip => "net.IP".into(),
             Ty::Cidr => "net.CIDR".into(),
             Ty::Format => "kubernetes.NamedFormat".into(),
+            Ty::Authz(kind) => kind.name(),
         }
     }
 
@@ -85,6 +89,7 @@ pub fn assignable(a: &Ty, b: &Ty) -> bool {
         (Ty::Map(k1, v1), Ty::Map(k2, v2)) => assignable(k1, k2) && assignable(v1, v2),
         (Ty::Opt(x), Ty::Opt(y)) => assignable(x, y),
         (Ty::Type(_), Ty::Type(_)) => true,
+        (Ty::Authz(x), Ty::Authz(y)) => x == y,
         (Ty::Obj(x), Ty::Obj(y)) => Rc::ptr_eq(x, y) || x.name == y.name,
         (Ty::Null, Ty::Obj(_) | Ty::Opt(_) | Ty::Null) | (Ty::Obj(_) | Ty::Opt(_), Ty::Null) => true,
         (x, y) => x.same_kind(y) && !matches!(x, Ty::List(_) | Ty::Map(..) | Ty::Opt(_) | Ty::Obj(_) | Ty::Type(_)),
@@ -321,6 +326,26 @@ pub struct Checked {
     pub self_max: u64,
 }
 
+/// SemVer library visible in one Kubernetes 1.33.13 CEL environment.
+///
+/// `DefaultCompatibilityVersion` is 1.32. New CRD rules and new admission
+/// expressions (webhook `matchConditions`, validating admission policies)
+/// therefore have no SemVer library. Fresh DRA selectors still have library
+/// version 0, the strict one-argument overloads: the DRA compiler's version
+/// 0 library is removed at 1.33, and the base version 1 library is not in
+/// the new-expression environment yet. Stored expressions — CRD, admission,
+/// and DRA — have library version 1, which adds the normalize overload.
+/// `cel.bind` is not part of this library; DRA enables it on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemverLib {
+    /// New CRD rules: `semver` is not declared.
+    Absent,
+    /// Fresh DRA selectors: strict one-argument parsing only.
+    Strict,
+    /// Stored expressions: `semver(text, normalize)` and `isSemver(text, normalize)`.
+    Normalize,
+}
+
 struct Checker<'a> {
     vars: &'a BTreeMap<String, Var>,
     scope: Vec<(String, Var)>,
@@ -328,6 +353,7 @@ struct Checker<'a> {
     types: HashMap<u32, Ty>,
     decls: HashMap<u32, Rc<Decl>>,
     refs: Vec<String>,
+    semver: SemverLib,
 }
 
 const TYPE_IDENTS: &[(&str, Ty)] = &[
@@ -346,7 +372,7 @@ const FUNCTIONS: &[&str] = &[
     "size", "contains", "startsWith", "endsWith", "matches", "charAt", "indexOf", "lastIndexOf", "lowerAscii", "upperAscii", "replace",
     "split", "substring", "trim", "join", "format", "strings.quote", "find", "findAll", "isSorted", "sum", "min", "max", "first", "last",
     "sets.contains", "sets.equivalent", "sets.intersects", "url", "isURL", "getScheme", "getHost", "getHostname", "getPort",
-    "getEscapedPath", "getQuery", "quantity", "isQuantity", "isInteger", "asInteger", "asApproximateFloat", "add", "sub",
+    "getEscapedPath", "getQuery", "quantity", "isQuantity", "semver", "isSemver", "major", "minor", "patch", "isInteger", "asInteger", "asApproximateFloat", "add", "sub",
     "isGreaterThan", "isLessThan", "compareTo", "sign", "ip", "isIP", "ip.isCanonical", "family", "isUnspecified", "isLoopback",
     "isLinkLocalMulticast", "isLinkLocalUnicast", "isGlobalUnicast", "cidr", "isCIDR", "containsIP", "containsCIDR", "masked",
     "prefixLength", "format.named", "format.dns1123Label", "format.dns1123Subdomain", "format.dns1035Label", "format.qualifiedName",
@@ -355,6 +381,8 @@ const FUNCTIONS: &[&str] = &[
     "optional.ofNonZeroValue", "hasValue", "value", "orValue", "or", "duration", "timestamp", "getHours", "getMinutes", "getSeconds",
     "getMilliseconds", "getFullYear", "getMonth", "getDayOfYear", "getDayOfMonth", "getDate", "getDayOfWeek", "string", "bytes", "int",
     "uint", "double", "bool", "dyn", "type",
+    "path", "group", "serviceAccount", "resource", "subresource", "namespace", "name", "fieldSelector", "labelSelector",
+    "check", "allowed", "reason", "errored", "error",
 ];
 
 fn is_num(t: &Ty) -> bool {
@@ -440,6 +468,11 @@ impl Checker<'_> {
                     b => (b, false),
                 };
                 let ft = match &base {
+                    Ty::Authz(super::authz::Kind::Authorizer)
+                        if field == "requestResource" && matches!(&operand.kind, Kind::Ident(name) if name == "authorizer") =>
+                    {
+                        Ty::Authz(super::authz::Kind::ResourceCheck)
+                    }
                     Ty::Obj(d) => match d.field(field) {
                         Some(fd) => {
                             if !optional && !opt_base {
@@ -567,6 +600,14 @@ impl Checker<'_> {
             }
             Kind::Call { target, func, args } => self.call(e, target.as_deref(), func, args),
             Kind::Comp(c) => self.comprehension(e, c),
+            Kind::Bind { name, init, result } => {
+                let init_ty = self.check(init);
+                let init_decl = self.decls.get(&init.id).cloned();
+                self.scope.push((name.clone(), Var { ty: init_ty, decl: init_decl }));
+                let result_ty = self.check(result);
+                self.scope.pop();
+                result_ty
+            }
         }
     }
 
@@ -669,6 +710,9 @@ impl Checker<'_> {
     fn call(&mut self, e: &Expr, target: Option<&Expr>, func: &str, args: &[Expr]) -> Ty {
         let recv = target.map(|t| self.check(t));
         let arg_types: Vec<Ty> = args.iter().map(|a| self.check(a)).collect();
+        if self.semver == SemverLib::Absent && matches!(func, "semver" | "isSemver" | "major" | "minor" | "patch") {
+            return self.err(e.pos, format!("undeclared reference to '{func}' (in container '')"));
+        }
         if !FUNCTIONS.contains(&func) {
             return self.err(e.pos, format!("undeclared reference to '{func}' (in container '')"));
         }
@@ -711,7 +755,12 @@ impl Checker<'_> {
             }
             _ => {}
         }
-        match call_type(recv.as_ref(), func, &arg_types) {
+        // Library version 0 has no normalize overload. Stored expressions do.
+        let strict_only = self.semver == SemverLib::Strict
+            && target.is_none()
+            && matches!(func, "semver" | "isSemver")
+            && args.len() == 2;
+        match if strict_only { None } else { call_type(recv.as_ref(), func, &arg_types) } {
             Some(t) => t,
             None => {
                 let types: Vec<String> = arg_types.iter().map(Ty::name).collect();
@@ -789,6 +838,9 @@ fn binary_type(op: &str, a: &Ty, b: &Ty) -> Option<Ty> {
 /// fits.
 pub fn call_type(recv: Option<&Ty>, func: &str, args: &[Ty]) -> Option<Ty> {
     use Ty::*;
+    if let Some(Authz(kind)) = recv {
+        return super::authz::result(*kind, func, args);
+    }
     let s = |t: &Ty| fits(t, &Str);
     let int = |t: &Ty| fits(t, &Int) && !matches!(t, Uint | Double);
     let is = |t: &Ty, want: &Ty| t.is_dyn() || t.same_kind(want);
@@ -840,6 +892,13 @@ pub fn call_type(recv: Option<&Ty>, func: &str, args: &[Ty]) -> Option<Ty> {
         (Some(r), "add" | "sub", [a]) if is(r, &Quantity) && (is(a, &Quantity) || int(a)) => Some(Quantity),
         (Some(r), "isGreaterThan" | "isLessThan", [a]) if is(r, &Quantity) && is(a, &Quantity) => Some(Bool),
         (Some(r), "compareTo", [a]) if is(r, &Quantity) && is(a, &Quantity) => Some(Int),
+        (None, "semver", [a]) if s(a) => Some(Semver),
+        (None, "semver", [a, b]) if s(a) && is(b, &Bool) => Some(Semver),
+        (None, "isSemver", [a]) if s(a) => Some(Bool),
+        (None, "isSemver", [a, b]) if s(a) && is(b, &Bool) => Some(Bool),
+        (Some(r), "major" | "minor" | "patch", []) if is(r, &Semver) => Some(Int),
+        (Some(r), "isGreaterThan" | "isLessThan", [a]) if is(r, &Semver) && is(a, &Semver) => Some(Bool),
+        (Some(r), "compareTo", [a]) if is(r, &Semver) && is(a, &Semver) => Some(Int),
         (None, "ip", [a]) if s(a) => Some(Ip),
         (None, "isIP" | "ip.isCanonical", [a]) if s(a) => Some(Bool),
         (Some(r), "family", []) if is(r, &Ip) => Some(Int),
@@ -886,10 +945,15 @@ pub fn call_type(recv: Option<&Ty>, func: &str, args: &[Ty]) -> Option<Ty> {
     }
 }
 
-/// Type-check `program` with these variables. Errors are rendered the
-/// cel-go way (`ERROR: <input>:1:5: undefined field 'foo'` ...).
+/// Type-check `program` as a newly submitted CRD rule (no SemVer library).
 pub fn check(program: &Program, vars: &BTreeMap<String, Var>) -> Result<Checked, String> {
-    let mut c = Checker { vars, scope: Vec::new(), errors: Vec::new(), types: HashMap::new(), decls: HashMap::new(), refs: Vec::new() };
+    check_with(program, vars, SemverLib::Absent)
+}
+
+/// Type-check `program` with these variables and this SemVer library.
+/// Errors are rendered the cel-go way (`ERROR: <input>:1:5: undefined field 'foo'` ...).
+pub fn check_with(program: &Program, vars: &BTreeMap<String, Var>, semver: SemverLib) -> Result<Checked, String> {
+    let mut c = Checker { vars, scope: Vec::new(), errors: Vec::new(), types: HashMap::new(), decls: HashMap::new(), refs: Vec::new(), semver };
     let result = c.check(&program.root);
     if !c.errors.is_empty() {
         c.errors.sort_by_key(|e| e.pos);

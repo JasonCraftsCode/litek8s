@@ -1,0 +1,861 @@
+//! Register Linux DRA drivers and keep a durable write-ahead record of each
+//! claim that a driver might have prepared.
+
+mod wire;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Write;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use futures_util::{StreamExt, stream};
+use prost::Message;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::{Mutex, RwLock};
+
+use super::{Agent, PodRuntime};
+use crate::kube::grpc::GrpcClient;
+
+pub(super) const FEATURE: &str = "dra-node-v1beta1";
+// Kubelet plugin registration uses the short service identifier. The
+// protobuf RPC service name includes the package.
+const REGISTRATION_SERVICE: &str = "v1beta1.DRAPlugin";
+pub(super) const JOURNAL: &str = "dra-claims.json";
+const TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SOCKETS: usize = 128;
+
+#[derive(Deserialize)]
+pub(super) struct ClaimContext {
+    alias: String,
+    #[serde(flatten)]
+    claim: wire::Claim,
+    drivers: BTreeSet<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    claim: wire::Claim,
+    pods: BTreeSet<String>,
+    #[serde(default)]
+    unpreparing: bool,
+    /// None records a driver that may have seen Prepare before a crash or
+    /// timeout. Unprepare also covers these entries.
+    drivers: BTreeMap<String, Option<Vec<wire::Device>>>,
+}
+
+type Journal = BTreeMap<String, Entry>;
+
+#[derive(Default)]
+pub(super) struct Prepared(BTreeMap<String, Vec<wire::Device>>);
+
+impl Prepared {
+    pub fn cdi_devices(&self, container: &Value) -> Vec<String> {
+        let mut devices = BTreeSet::new();
+        for claim in container
+            .pointer("/resources/claims")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let alias = claim["name"].as_str().unwrap_or_default();
+            let request = claim["request"].as_str().unwrap_or_default();
+            if let Some(prepared) = self.0.get(alias) {
+                devices.extend(
+                    prepared
+                        .iter()
+                        .filter(|device| {
+                            request.is_empty()
+                                || device.request_names.is_empty()
+                                || device
+                                    .request_names
+                                    .iter()
+                                    .any(|r| r.split('/').next() == Some(request))
+                        })
+                        .flat_map(|device| device.cdi_devices.iter().cloned()),
+                );
+            }
+        }
+        devices.into_iter().collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SocketId {
+    dev: u64,
+    inode: u64,
+    ctime: (i64, i64),
+}
+
+impl SocketId {
+    fn of(path: &Path) -> Result<Self> {
+        let meta = std::fs::symlink_metadata(path)?;
+        ensure!(
+            meta.file_type().is_socket(),
+            "{} is not a Unix socket",
+            path.display()
+        );
+        Ok(Self {
+            dev: meta.dev(),
+            inode: meta.ino(),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+struct Plugin {
+    name: String,
+    endpoint: PathBuf,
+    endpoint_id: SocketId,
+    client: GrpcClient,
+}
+
+pub(super) struct NodeResources {
+    kubelet: PathBuf,
+    journal: PathBuf,
+    operations: Mutex<()>,
+    registered: RwLock<BTreeMap<String, Arc<Plugin>>>,
+    enabled: AtomicBool,
+}
+
+impl NodeResources {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            kubelet: "/var/lib/kubelet".into(),
+            journal: root.join(JOURNAL),
+            operations: Mutex::new(()),
+            registered: RwLock::new(BTreeMap::new()),
+            enabled: AtomicBool::new(false),
+        }
+    }
+
+    pub fn welcomed(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn verify_disabled(root: &Path) -> Result<()> {
+        ensure!(
+            Self::new(root).load()?.is_empty(),
+            "node data still holds DRA claims; release them before disabling DRA"
+        );
+        Ok(())
+    }
+
+    fn load(&self) -> Result<Journal> {
+        match std::fs::read(&self.journal) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("invalid DRA claim journal"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn save(&self, journal: &Journal) -> Result<()> {
+        let tmp = self.journal.with_extension("json.tmp");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        serde_json::to_writer(&mut file, journal)?;
+        file.flush()?;
+        file.sync_all()?;
+        std::fs::rename(tmp, &self.journal)?;
+        std::fs::File::open(self.journal.parent().context("DRA journal has no parent")?)?
+            .sync_all()?;
+        Ok(())
+    }
+
+    async fn plugin(&self, name: &str) -> Result<Arc<Plugin>> {
+        let drivers = self.registered.read().await;
+        let plugin = drivers
+            .get(name)
+            .with_context(|| format!("DRA driver {name:?} is not registered"))?;
+        ensure!(
+            SocketId::of(&plugin.endpoint).ok() == Some(plugin.endpoint_id),
+            "DRA driver {name:?} has disconnected"
+        );
+        Ok(plugin.clone())
+    }
+
+    pub async fn prepare(&self, pod: &str, contexts: Vec<ClaimContext>) -> Result<Prepared> {
+        ensure!(
+            self.enabled.load(Ordering::Acquire),
+            "DRA is disabled on the API server"
+        );
+        ensure!(!contexts.is_empty(), "Pod has no resolved DRA claims");
+        let _guard = self.operations.lock().await;
+        let mut journal = self.load()?;
+        let mut changed = false;
+        for ctx in &contexts {
+            let entry = journal
+                .entry(ctx.claim.uid.clone())
+                .or_insert_with(|| Entry {
+                    claim: ctx.claim.clone(),
+                    pods: BTreeSet::new(),
+                    unpreparing: false,
+                    drivers: ctx
+                        .drivers
+                        .iter()
+                        .map(|name| (name.clone(), None))
+                        .collect(),
+                });
+            ensure!(
+                entry.claim == ctx.claim && entry.drivers.keys().eq(&ctx.drivers),
+                "DRA claim identity or drivers changed"
+            );
+            changed |= entry.pods.insert(pod.into());
+            if entry.unpreparing {
+                // An interrupted unprepare invalidates any cached CDI IDs.
+                entry
+                    .drivers
+                    .values_mut()
+                    .for_each(|devices| *devices = None);
+                entry.unpreparing = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(&journal)?;
+        }
+        let mut prepared = Prepared::default();
+        for context in contexts {
+            let uid = &context.claim.uid;
+            let mut devices = Vec::new();
+            for name in context.drivers {
+                if let Some(cached) = journal[uid].drivers[&name].as_ref() {
+                    devices.extend(cached.iter().cloned());
+                    continue;
+                }
+                let plugin = self.plugin(&name).await?;
+                let response: wire::PrepareResponse = rpc(
+                    &plugin.client,
+                    "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodePrepareResources",
+                    wire::Claims {
+                        claims: vec![context.claim.clone()],
+                    },
+                )
+                .await
+                .with_context(|| format!("DRA driver {name:?} NodePrepareResources"))?;
+                let result = claim_result(response.claims, uid)?;
+                ensure!(
+                    result.error.is_empty(),
+                    "DRA driver {name:?}: {}",
+                    result.error
+                );
+                ensure!(
+                    result.devices.iter().all(|device| {
+                        !device.pool_name.is_empty()
+                            && !device.device_name.is_empty()
+                            && device.cdi_devices.iter().all(|id| {
+                                id.split_once('=').is_some_and(|(kind, name)| {
+                                    kind.split_once('/').is_some_and(|(vendor, class)| {
+                                        !vendor.is_empty() && !class.is_empty()
+                                    }) && !name.is_empty()
+                                })
+                            })
+                    }),
+                    "DRA driver {name:?} returned invalid device data"
+                );
+                devices.extend(result.devices.iter().cloned());
+                journal
+                    .get_mut(uid)
+                    .unwrap()
+                    .drivers
+                    .insert(name, Some(result.devices));
+                self.save(&journal)?;
+            }
+            prepared.0.insert(context.alias, devices);
+        }
+        Ok(prepared)
+    }
+
+    pub async fn cleanup(&self, pod: &str, still_live: impl FnOnce() -> bool) -> Result<()> {
+        let _guard = self.operations.lock().await;
+        if still_live() {
+            return Ok(());
+        }
+        let mut journal = self.load()?;
+        let claims: Vec<_> = journal
+            .iter()
+            .filter(|(_, entry)| entry.pods.contains(pod))
+            .map(|(uid, _)| uid.clone())
+            .collect();
+        for uid in claims {
+            if journal[&uid].pods.len() > 1 {
+                journal.get_mut(&uid).unwrap().pods.remove(pod);
+                self.save(&journal)?;
+                continue;
+            }
+            if !journal[&uid].unpreparing {
+                journal.get_mut(&uid).unwrap().unpreparing = true;
+                self.save(&journal)?;
+            }
+            // Leave the complete entry until all drivers have acknowledged.
+            // The RPCs are idempotent and must tolerate an interrupted retry.
+            for name in journal[&uid].drivers.keys() {
+                let plugin = self.plugin(name).await?;
+                let response: wire::UnprepareResponse = rpc(
+                    &plugin.client,
+                    "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodeUnprepareResources",
+                    wire::Claims {
+                        claims: vec![journal[&uid].claim.clone()],
+                    },
+                )
+                .await
+                .with_context(|| format!("DRA driver {name:?} NodeUnprepareResources"))?;
+                let result = claim_result(response.claims, &uid)?;
+                ensure!(
+                    result.error.is_empty(),
+                    "DRA driver {name:?}: {}",
+                    result.error
+                );
+            }
+            journal.remove(&uid);
+            self.save(&journal)?;
+        }
+        Ok(())
+    }
+
+    pub async fn orphans(&self, live: &HashSet<String>, worker_exists: impl Fn(&str) -> bool) {
+        let journal = {
+            let _guard = self.operations.lock().await;
+            self.load()
+        };
+        let journal = match journal {
+            Ok(journal) => journal,
+            Err(error) => {
+                eprintln!("node-agent: read DRA journal: {error:#}");
+                return;
+            }
+        };
+        let pods: BTreeSet<_> = journal.into_values().flat_map(|entry| entry.pods).collect();
+        for pod in pods.iter().filter(|pod| !live.contains(*pod)) {
+            if let Err(error) = self.cleanup(pod, || worker_exists(pod)).await {
+                eprintln!("node-agent: cleanup orphaned DRA claims for {pod}: {error:#}");
+            }
+        }
+    }
+
+    async fn register(&self, socket: PathBuf) -> Result<Option<Plugin>> {
+        let registrar = GrpcClient::unix(socket);
+        let info: wire::PluginInfo = rpc(
+            &registrar,
+            "/pluginregistration.Registration/GetInfo",
+            wire::Empty {},
+        )
+        .await?;
+        // CSI uses the same registrar directory and RPCs.
+        if info.kind != "DRAPlugin" {
+            return Ok(None);
+        }
+        let plugin = self.connect_driver(info);
+        let _: wire::Empty = rpc(
+            &registrar,
+            "/pluginregistration.Registration/NotifyRegistrationStatus",
+            wire::Registration {
+                registered: plugin.is_ok(),
+                error: plugin
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+            },
+        )
+        .await?;
+        plugin.map(Some)
+    }
+
+    fn connect_driver(&self, info: wire::PluginInfo) -> Result<Plugin> {
+        ensure!(
+            !info.name.is_empty()
+                && info
+                    .services
+                    .iter()
+                    .any(|service| service == REGISTRATION_SERVICE),
+            "DRA registrar does not advertise {REGISTRATION_SERVICE}"
+        );
+        let root = self.kubelet.join("plugins").canonicalize()?;
+        let endpoint = PathBuf::from(info.endpoint)
+            .canonicalize()
+            .context("DRA endpoint is unavailable")?;
+        ensure!(
+            endpoint.starts_with(root),
+            "DRA endpoint must be under the kubelet plugins directory"
+        );
+        let endpoint_id = SocketId::of(&endpoint)?;
+        let client = GrpcClient::unix(endpoint.clone());
+        Ok(Plugin {
+            name: info.name,
+            endpoint,
+            endpoint_id,
+            client,
+        })
+    }
+}
+
+fn claim_result<T>(mut claims: BTreeMap<String, T>, uid: &str) -> Result<T> {
+    let result = claims
+        .remove(uid)
+        .context("DRA response omitted the requested claim")?;
+    ensure!(
+        claims.is_empty(),
+        "DRA response contains an unknown claim UID"
+    );
+    Ok(result)
+}
+
+async fn rpc<T: Message + Default>(
+    client: &GrpcClient,
+    path: &str,
+    msg: impl Message,
+) -> Result<T> {
+    let response = client.unary(path, msg.encode_to_vec(), TIMEOUT).await?;
+    Ok(T::decode(response)?)
+}
+
+pub(super) async fn run<R: PodRuntime>(agent: Arc<Agent<R>>) {
+    let Some(dra) = &agent.dra else { return };
+    let mut cache: BTreeMap<PathBuf, (SocketId, Option<Arc<Plugin>>)> = BTreeMap::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(3));
+    loop {
+        tick.tick().await;
+        if !dra.enabled.load(Ordering::Acquire) {
+            continue;
+        }
+        let registry = dra.kubelet.join("plugins_registry");
+        let sockets = match std::fs::read_dir(&registry) {
+            Ok(entries) => entries
+                .flatten()
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    Some((SocketId::of(&path).ok()?, path))
+                })
+                .take(MAX_SOCKETS)
+                .map(|(id, path)| (path, id))
+                .collect::<BTreeMap<_, _>>(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => {
+                eprintln!("node-agent: scan DRA registrars: {error:#}");
+                continue;
+            }
+        };
+        cache.retain(|path, (id, plugin)| {
+            sockets.get(path) == Some(id)
+                && plugin.as_ref().is_none_or(|plugin| {
+                    SocketId::of(&plugin.endpoint).ok() == Some(plugin.endpoint_id)
+                })
+        });
+        let new: Vec<_> = sockets
+            .into_iter()
+            .filter(|(path, _)| !cache.contains_key(path))
+            .collect();
+        let mut registrations = stream::iter(new)
+            .map(|(path, id)| async move {
+                let result = tokio::time::timeout(TIMEOUT, dra.register(path.clone())).await;
+                (path, id, result)
+            })
+            .buffer_unordered(8);
+        while let Some((path, id, result)) = registrations.next().await {
+            match result {
+                Ok(Ok(plugin)) => {
+                    cache.insert(path, (id, plugin.map(Arc::new)));
+                }
+                Ok(Err(error)) => {
+                    eprintln!("node-agent: DRA registrar {}: {error:#}", path.display())
+                }
+                Err(_) => eprintln!("node-agent: DRA registrar {} timed out", path.display()),
+            }
+        }
+        let mut by_name = BTreeMap::new();
+        let mut duplicates = BTreeSet::new();
+        for plugin in cache.values().filter_map(|(_, plugin)| plugin.as_ref()) {
+            if by_name
+                .insert(plugin.name.clone(), plugin.clone())
+                .is_some()
+            {
+                duplicates.insert(plugin.name.clone());
+            }
+        }
+        for duplicate in duplicates {
+            by_name.remove(&duplicate);
+        }
+        *dra.registered.write().await = by_name;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Response, body::Bytes, service::service_fn};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use serde_json::json;
+    use std::convert::Infallible;
+    use std::sync::atomic::AtomicUsize;
+
+    fn context(alias: &str) -> ClaimContext {
+        serde_json::from_value(json!({
+            "alias": alias, "name": "claim", "namespace": "default", "uid": "claim-uid",
+            "drivers": ["gpu.example.com"],
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn terminal_pod_releases_dra_after_runtime_stops_despite_csi_failure() {
+        assert_terminal_pod_releases_dra(false).await;
+    }
+
+    #[tokio::test]
+    async fn deleting_terminal_pod_releases_dra_despite_csi_failure() {
+        assert_terminal_pod_releases_dra(true).await;
+    }
+
+    async fn assert_terminal_pod_releases_dra(deleting: bool) {
+        use crate::kube::agent::protocol::{Frame, Message};
+        use crate::kube::agent::runtime::{ContainerSpec, LABEL_POD_UID};
+        use crate::kube::agent::{AgentConfig, Link, pod::PodMsg, podcert_e2e::FakeRuntime};
+        use crate::kube::controllers::{csi, dra};
+
+        let root = tempfile::tempdir().unwrap();
+        let pod_uid = "test-terminal-csi-dra";
+        let devices = if deleting {
+            let allocation = json!({"allocations": { (pod_uid): {
+                "app": {"devices.example.com/fpga": {"ids": ["device-1"], "edits": {
+                    "envs": {}, "mounts": [], "devices": [], "annotations": {}, "cdi_devices": []
+                }}}
+            }}, "resources": ["devices.example.com/fpga"]});
+            std::fs::write(root.path().join("device-plugin-allocations.json"), allocation.to_string()).unwrap();
+            let registration = crate::kube::agent::device_plugin::Registration::start(
+                root.path().join("device-plugins"), root.path(), Default::default(),
+            ).await.unwrap();
+            assert!(registration.manager.has_allocations(pod_uid));
+            Some(registration)
+        } else {
+            None
+        };
+        let agent = Agent::with_overlay(
+            FakeRuntime::default(),
+            AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_owned(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.1".into(),
+                devices: Default::default(),
+                enable_csi: true,
+                enable_dra: true,
+                service_dataplane: Default::default(),
+            },
+            None,
+            devices,
+        );
+        let rt = agent.runtime();
+        if !deleting {
+            rt.state_unknown.store(true, Ordering::Relaxed);
+            rt.containers.lock().unwrap().insert(
+                "app".into(),
+                ContainerSpec {
+                    labels: [(LABEL_POD_UID.into(), pod_uid.into())].into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let (tx, mut messages) = tokio::sync::mpsc::channel(8);
+        agent.link.send_replace(Some(Arc::new(Link::new(tx))));
+
+        // The agent has restarted with a CSI publication whose driver has
+        // not registered and a prepared DRA claim whose driver is available.
+        let mount = json!([{"pod": pod_uid, "driver": "missing.csi.example.com", "id": "volume",
+            "staging": "", "target": format!("/var/lib/kubelet/pods/{pod_uid}/volume"), "unpublished": false}]);
+        std::fs::write(root.path().join("csi-mounts.json"), mount.to_string()).unwrap();
+        let resources = agent.dra.as_ref().unwrap();
+        let claim = context("gpu").claim;
+        resources
+            .save(&BTreeMap::from([(
+                claim.uid.clone(),
+                Entry {
+                    claim: claim.clone(),
+                    pods: BTreeSet::from([pod_uid.into()]),
+                    unpreparing: false,
+                    drivers: BTreeMap::from([("gpu.example.com".into(), Some(vec![]))]),
+                },
+            )]))
+            .unwrap();
+        let path = root.path().join("gpu.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let plugin = Plugin {
+            name: "gpu.example.com".into(),
+            endpoint_id: SocketId::of(&path).unwrap(),
+            client: GrpcClient::unix(path.clone()),
+            endpoint: path,
+        };
+        resources
+            .registered
+            .write()
+            .await
+            .insert(plugin.name.clone(), Arc::new(plugin));
+        let unprepare = Arc::new(AtomicUsize::new(0));
+        let rpc_calls = unprepare.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                let claim = claim.clone();
+                let rpc_calls = rpc_calls.clone();
+                async move {
+                    assert_eq!(
+                        request.uri().path(),
+                        "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodeUnprepareResources"
+                    );
+                    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                    let claims = wire::Claims::decode(bytes.slice(5..)).unwrap();
+                    assert_eq!(claims.claims, std::slice::from_ref(&claim));
+                    rpc_calls.fetch_add(1, Ordering::Relaxed);
+                    let response = wire::UnprepareResponse {
+                        claims: BTreeMap::from([(
+                            claim.uid,
+                            wire::UnpreparedClaim {
+                                error: String::new(),
+                            },
+                        )]),
+                    }
+                    .encode_to_vec();
+                    let mut record = vec![0];
+                    record.extend_from_slice(&(response.len() as u32).to_be_bytes());
+                    record.extend(response);
+                    let mut trailers = hyper::HeaderMap::new();
+                    trailers.insert("grpc-status", "0".parse().unwrap());
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(
+                                Full::new(Bytes::from(record))
+                                    .with_trailers(async { Some(Ok(trailers)) }),
+                            )
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(socket), service)
+                .await;
+        });
+        let mut pod = json!({
+            "metadata": {"name": "test", "namespace": "default", "uid": pod_uid,
+                "finalizers": [csi::POD_PROTECTION, dra::POD_PROTECTION]},
+            "spec": {"containers": [{"name": "app", "image": "cached:test"}],
+                "resourceClaims": [{"name": "gpu", "resourceClaimName": "claim"}]},
+            "status": {"phase": "Succeeded"},
+        });
+        if deleting {
+            pod["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:01Z");
+        }
+        agent.upsert(pod);
+        let timeout = Duration::from_secs(5);
+        if !deleting {
+            tokio::time::timeout(timeout, async {
+                while rt.stop_attempts.load(Ordering::Relaxed) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("worker did not check that the Pod stopped");
+            assert!(!resources.load().unwrap()["claim-uid"].unpreparing);
+            assert_eq!(unprepare.load(Ordering::Relaxed), 0);
+
+            rt.containers.lock().unwrap().clear();
+            rt.state_unknown.store(false, Ordering::Relaxed);
+            agent.tell(pod_uid, PodMsg::Wake);
+        }
+        tokio::time::timeout(timeout, async {
+            while let Some(message) = messages.recv().await {
+                if let Frame::Control(Message::PodTerminated {
+                    uid,
+                    csi_released,
+                    dra_released,
+                    ..
+                }) = message
+                {
+                    assert_eq!(uid, pod_uid);
+                    assert!(!csi_released, "CSI unpublish did not complete");
+                    if dra_released {
+                        return;
+                    }
+                }
+            }
+            panic!("worker disconnected before reporting DRA release");
+        })
+        .await
+        .expect("worker did not report DRA release while CSI cleanup was failing");
+        assert_eq!(unprepare.load(Ordering::Relaxed), 1);
+        assert!(resources.load().unwrap().is_empty());
+        assert!(agent.csi.as_ref().unwrap().has_mounts(pod_uid));
+        if deleting {
+            assert!(!agent.device_plugins.as_ref().unwrap().manager.has_allocations(pod_uid));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dra_prepare_and_unprepare_resume_with_shared_claim_and_request_scoped_cdi() {
+        let root = tempfile::tempdir().unwrap();
+        let kubelet = root.path().join("kubelet");
+        let plugins = kubelet.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let path = plugins.join("gpu.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let prepare = Arc::new(AtomicUsize::new(0));
+        let unprepare = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let prepare = prepare.clone();
+            let unprepare = unprepare.clone();
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let prepare = prepare.clone();
+                    let unprepare = unprepare.clone();
+                    tokio::spawn(async move {
+                        let service = service_fn(
+                            move |request: hyper::Request<hyper::body::Incoming>| {
+                                let prepare = prepare.clone();
+                                let unprepare = unprepare.clone();
+                                async move {
+                                    let path = request.uri().path().to_string();
+                                    let body =
+                                        request.into_body().collect().await.unwrap().to_bytes();
+                                    let claims = wire::Claims::decode(body.slice(5..)).unwrap();
+                                    assert_eq!(claims.claims, [context("gpu").claim]);
+                                    let uid = claims.claims[0].uid.clone();
+                                    let message = match path.as_str() {
+                                        // Literal method paths from the upstream v1.33.13 Go bindings.
+                                        "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodePrepareResources" =>
+                                        {
+                                            let attempt = prepare.fetch_add(1, Ordering::Relaxed);
+                                            let result = if attempt == 0 {
+                                                wire::PreparedClaim {
+                                                    error: "interrupted".into(),
+                                                    devices: vec![],
+                                                }
+                                            } else {
+                                                wire::PreparedClaim {
+                                                    error: String::new(),
+                                                    devices: vec![wire::Device {
+                                                        request_names: vec!["selected".into()],
+                                                        pool_name: "node".into(),
+                                                        device_name: "gpu-0".into(),
+                                                        cdi_devices: vec![
+                                                            "gpu.example.com/gpu=gpu-0".into(),
+                                                        ],
+                                                    }],
+                                                }
+                                            };
+                                            wire::PrepareResponse {
+                                                claims: BTreeMap::from([(uid, result)]),
+                                            }
+                                            .encode_to_vec()
+                                        }
+                                        "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodeUnprepareResources" =>
+                                        {
+                                            let attempt = unprepare.fetch_add(1, Ordering::Relaxed);
+                                            let error = if attempt == 0 {
+                                                "interrupted".into()
+                                            } else {
+                                                String::new()
+                                            };
+                                            wire::UnprepareResponse {
+                                                claims: BTreeMap::from([(
+                                                    uid,
+                                                    wire::UnpreparedClaim { error },
+                                                )]),
+                                            }
+                                            .encode_to_vec()
+                                        }
+                                        _ => panic!("unexpected RPC {path}"),
+                                    };
+                                    let mut record = vec![0];
+                                    record.extend_from_slice(&(message.len() as u32).to_be_bytes());
+                                    record.extend(message);
+                                    let mut trailers = hyper::HeaderMap::new();
+                                    trailers.insert("grpc-status", "0".parse().unwrap());
+                                    let body = Full::new(Bytes::from(record))
+                                        .with_trailers(async { Some(Ok(trailers)) });
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .header("content-type", "application/grpc")
+                                            .body(body)
+                                            .unwrap(),
+                                    )
+                                }
+                            },
+                        );
+                        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(socket), service)
+                            .await
+                            .unwrap();
+                    });
+                }
+            })
+        };
+
+        let open = || async {
+            let mut manager = NodeResources::new(root.path());
+            manager.kubelet = kubelet.clone();
+            manager.welcomed(true);
+            let plugin = manager
+                .connect_driver(wire::PluginInfo {
+                    kind: "DRAPlugin".into(),
+                    name: "gpu.example.com".into(),
+                    endpoint: path.to_str().unwrap().into(),
+                    services: vec!["v1beta1.DRAPlugin".into()],
+                })
+                .unwrap();
+            manager
+                .registered
+                .write()
+                .await
+                .insert(plugin.name.clone(), Arc::new(plugin));
+            manager
+        };
+        let first = open().await;
+        assert!(first.prepare("pod-a", vec![context("gpu")]).await.is_err());
+        assert!(first.load().unwrap()["claim-uid"].drivers["gpu.example.com"].is_none());
+        drop(first);
+
+        let restarted = open().await;
+        let result = restarted
+            .prepare("pod-a", vec![context("gpu")])
+            .await
+            .unwrap();
+        assert_eq!(
+            result.cdi_devices(
+                &json!({"resources": {"claims": [{"name":"gpu","request":"selected"}]}})
+            ),
+            ["gpu.example.com/gpu=gpu-0"]
+        );
+        assert!(
+            result
+                .cdi_devices(&json!({"resources": {"claims": [{"name":"gpu","request":"other"}]}}))
+                .is_empty()
+        );
+        assert!(result.cdi_devices(&json!({})).is_empty());
+        restarted
+            .prepare("pod-b", vec![context("also-gpu")])
+            .await
+            .unwrap();
+        assert_eq!(prepare.load(Ordering::Relaxed), 2);
+        restarted.cleanup("pod-a", || false).await.unwrap();
+        assert_eq!(unprepare.load(Ordering::Relaxed), 0);
+        assert!(restarted.cleanup("pod-b", || false).await.is_err());
+        assert!(restarted.load().unwrap()["claim-uid"].unpreparing);
+        drop(restarted);
+
+        let restarted = open().await;
+        restarted.cleanup("pod-b", || false).await.unwrap();
+        assert_eq!(unprepare.load(Ordering::Relaxed), 2);
+        assert!(restarted.load().unwrap().is_empty());
+        server.abort();
+    }
+}

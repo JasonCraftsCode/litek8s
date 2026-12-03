@@ -2071,7 +2071,8 @@ mod tests {
             .enable_all()
             .build()?;
         let result = rt.block_on(async {
-            let tls = crate::kube::tls::ServerTls::load_or_create(Some(dir.path()), [7; 32])?;
+            let signer = crate::kube::sa_token::TokenSigner::load_or_create(Some(dir.path()))?;
+            let tls = crate::kube::tls::ServerTls::load_or_create(Some(dir.path()), &signer)?;
             let store = Arc::new(Store::open(None)?);
             let opts = Options {
                 name: "s1".into(),

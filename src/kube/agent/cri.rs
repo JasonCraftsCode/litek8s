@@ -2,9 +2,10 @@
 
 mod logs;
 mod streaming;
+mod volumes;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,14 +14,15 @@ use futures_util::stream::{self, BoxStream, StreamExt};
 use hyper::body::Bytes;
 use prost::Message;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::crun::{image, net::Subnet, sys};
 use super::runtime::{
     self, ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_ATTEMPT, LABEL_CONTAINER,
     LABEL_HASH, LABEL_NODE, LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LABEL_ROLE,
-    LABEL_TMPFS, LogOptions, MachineInfo, MountSource, MountSpec, PodRuntime, Propagation,
-    RuntimeContainer, SandboxInfo, SandboxSpec,
+    LABEL_SERVICE_ENV_HASH, LABEL_TMPFS, LABEL_VOLUME_SOURCES_HASH, LogOptions, MachineInfo, MountSource,
+    MountSpec, PodRuntime, Propagation, RuntimeContainer, RuntimeContainerState, SandboxInfo, SandboxSpec,
 };
 use crate::kube::grpc::{GrpcClient, GrpcStatus};
 
@@ -84,7 +86,12 @@ struct Inner {
     cgroup_parent: &'static str,
     version: String,
     streams: streaming::Streams,
-    known: Mutex<HashMap<String, RuntimeContainer>>,
+    known: Mutex<HashMap<String, KnownContainer>>,
+}
+
+struct KnownContainer {
+    labels: HashMap<String, String>,
+    awaiting_exit: bool,
 }
 
 impl CriPods {
@@ -299,16 +306,14 @@ impl CriPods {
             )
             .await,
         )?;
-        Ok(response
-            .map(|response| response.status.context("CRI ContainerStatus returned no status"))
-            .transpose()?
-            .filter(|status| self.owns(&status.labels)))
+        let status = response
+            .map(|response| response.status.context("CRI omitted container status"))
+            .transpose()?;
+        Ok(status.filter(|status| self.owns(&status.labels)))
     }
 
     fn remember(&self, item: RuntimeContainer) {
-        let mut known = self.inner.known.lock().unwrap();
-        let previous_running = known.get(&item.id).is_some_and(|old| old.running);
-        known.insert(item.id.clone(), note_cri_observation(previous_running, item));
+        remember_container(&mut self.inner.known.lock().unwrap(), item);
     }
 
     fn volume_dir(&self, name: &str) -> Result<PathBuf> {
@@ -317,6 +322,50 @@ impl CriPods {
 
     fn sandbox_dir(&self, uid: &str) -> Result<PathBuf> {
         Ok(self.inner.root.join("sandboxes").join(component(uid)?))
+    }
+
+    async fn remove_workload(&self, id: &str, status: Option<api::ContainerStatus>) -> Result<()> {
+        let _: api::RemoveContainerResponse = self
+            .runtime(
+                "RemoveContainer",
+                api::RemoveContainerRequest {
+                    container_id: id.into(),
+                },
+                START_TIMEOUT,
+            )
+            .await?;
+        if let Some(status) = status
+            && let Some(log) = status.labels.get(LOG_PATH)
+            && Path::new(log).starts_with(self.inner.root.join("logs"))
+            && Path::new(log).is_file()
+            && self.last_log_owner(id, log).await
+        {
+            let path = PathBuf::from(log);
+            if let Err(error) = crate::obs::logs::archive(
+                &self.inner.log_archive,
+                &status.labels,
+                std::slice::from_ref(&path),
+            ) {
+                eprintln!("node-agent: archiving CRI log for {id}: {error:#}");
+            }
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(())
+    }
+
+    fn start_marker(&self, uid: &str, id: &str) -> Result<PathBuf> {
+        let key = hex::encode(Sha256::digest(id.as_bytes()));
+        Ok(self.sandbox_dir(uid)?.join(format!("start-{key}")))
+    }
+
+    fn unstarted_service_env_hash<'a>(&self, id: &str, status: &'a api::ContainerStatus) -> Option<&'a str> {
+        if container_state(status.state) != RuntimeContainerState::Created || status.started_at != 0 {
+            return None;
+        }
+        let hash = status.labels.get(LABEL_SERVICE_ENV_HASH)?;
+        let path = self.start_marker(status.labels.get(LABEL_POD_UID)?, id).ok()?;
+        let missing = matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+        (missing && path.parent().is_some_and(Path::is_dir)).then_some(hash.as_str())
     }
 
     fn sandbox_ip_status(&self, status: &api::PodSandboxStatus) -> Result<Option<String>> {
@@ -399,6 +448,8 @@ impl CriPods {
     }
 
     async fn remove_sandbox(&self, id: &str) -> Result<()> {
+        // RemovePodSandbox also removes containers retained for logs.
+        // Terminal retirement only calls StopPodSandbox.
         self.stop_sandbox(id).await?;
         let _: api::RemovePodSandboxResponse = self
             .runtime(
@@ -435,10 +486,17 @@ impl CriPods {
                 subpath: Some(_), ..
             } => bail!(runtime::DAEMON_HOST_SUBPATH_LIMIT),
             MountSource::Volume { name, subpath } => {
-                let path = self.volume_dir(name)?.canonicalize()?;
-                checked_subpath(&path, subpath.as_deref().unwrap_or_default())?
-                    .to_string_lossy()
-                    .into_owned()
+                let path = self.volume_dir(name)?;
+                let root = volumes::open_root(&path)?;
+                let path = if let Some(subpath) = subpath {
+                    // The container's validated volume can differ from the
+                    // PVC backing mounted by earlier attempts in this sandbox.
+                    volumes::prepare_subpath(&root, Path::new(subpath))?;
+                    path.join(subpath)
+                } else {
+                    path
+                };
+                path.to_string_lossy().into_owned()
             }
             MountSource::Tmpfs => {
                 bail!("inline CRI tmpfs mounts are unsupported; use memory-backed emptyDir")
@@ -547,23 +605,6 @@ fn component(name: &str) -> Result<&str> {
         "invalid CRI state path component"
     );
     Ok(name)
-}
-
-fn checked_subpath(base: &Path, sub: &str) -> Result<PathBuf> {
-    let mut path = base.to_path_buf();
-    for item in Path::new(sub).components() {
-        let Component::Normal(item) = item else {
-            bail!("invalid CRI volume subpath")
-        };
-        path.push(item);
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "CRI volume subpath traverses a symlink"
-            );
-        }
-    }
-    Ok(path)
 }
 
 fn timestamp(nanos: i64) -> Option<String> {
@@ -843,8 +884,7 @@ impl PodRuntime for CriPods {
                     self.remember(RuntimeContainer {
                         id: existing.id.clone(),
                         labels: existing.labels,
-                        running: true,
-                        state_unknown: false,
+                        state: RuntimeContainerState::Running,
                     });
                     return Ok(SandboxInfo {
                         id: existing.id,
@@ -853,7 +893,17 @@ impl PodRuntime for CriPods {
                     });
                 }
             }
-            self.remove_sandbox(&existing.id).await?;
+            // RemovePodSandbox cascades to workloads. Keep a stopped
+            // sandbox while its exited attempts still serve container logs.
+            let children = self.containers(api::ContainerFilter {
+                pod_sandbox_id: existing.id.clone(),
+                ..Default::default()
+            }).await?;
+            if children.iter().any(|c| c.pod_sandbox_id == existing.id && c.state() == api::ContainerState::ContainerExited) {
+                self.stop_sandbox(&existing.id).await?;
+            } else {
+                self.remove_sandbox(&existing.id).await?;
+            }
         }
         let log_directory = self.inner.root.join("logs").join(component(&uid)?);
         std::fs::create_dir_all(&log_directory)?;
@@ -909,15 +959,6 @@ impl PodRuntime for CriPods {
             ..Default::default()
         };
         write_atomic(&config_path, &config.encode_to_vec())?;
-        let volumes: HashMap<&str, &str> = spec
-            .mounts
-            .iter()
-            .filter_map(|mount| match &mount.source {
-                MountSource::Volume { name, .. } => Some((mount.target.as_str(), name.as_str())),
-                _ => None,
-            })
-            .collect();
-        write_atomic(&dir.join("volumes.json"), &serde_json::to_vec(&volumes)?)?;
         let response: api::RunPodSandboxResponse = self
             .runtime(
                 "RunPodSandbox",
@@ -944,8 +985,7 @@ impl PodRuntime for CriPods {
         self.remember(RuntimeContainer {
             id: id.clone(),
             labels,
-            running: true,
-            state_unknown: false,
+            state: RuntimeContainerState::Running,
         });
         Ok(SandboxInfo { id, ip, ip_v6: None })
     }
@@ -959,32 +999,14 @@ impl PodRuntime for CriPods {
 
     async fn prepare_sandbox_dirs(
         &self,
-        sandbox: &str,
-        world_writable: Vec<String>,
-        subdirs: Vec<String>,
+        _sandbox: &str,
+        world_writable: Vec<(String, String)>,
+        _subdirs: Vec<String>,
     ) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let status = self
-            .sandbox_status(sandbox)
-            .await?
-            .context("CRI sandbox does not exist")?;
-        let uid = status
-            .labels
-            .get(LABEL_POD_UID)
-            .context("CRI sandbox has no pod UID")?;
-        let volumes: HashMap<String, String> =
-            serde_json::from_slice(&std::fs::read(self.sandbox_dir(uid)?.join("volumes.json"))?)?;
-        for target in world_writable.iter().chain(&subdirs) {
-            if let Some((name, sub)) = volumes.iter().find_map(|(prefix, name)| {
-                let sub = target.strip_prefix(prefix)?;
-                (sub.is_empty() || sub.starts_with('/'))
-                    .then(|| (name, sub.trim_start_matches('/')))
-            }) {
-                let base = self.volume_dir(name)?.canonicalize()?;
-                let path = checked_subpath(&base, sub)?;
-                std::fs::create_dir_all(&path)?;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777))?;
-            }
+        for (_, name) in world_writable {
+            let root = volumes::open_root(&self.volume_dir(&name)?)?;
+            root.set_permissions(std::fs::Permissions::from_mode(0o777))?;
         }
         Ok(())
     }
@@ -1023,14 +1045,19 @@ impl PodRuntime for CriPods {
             ..Default::default()
         };
         let mut existing = self.containers(filter.clone()).await?;
-        let matching = existing.iter().position(|container| {
-            container.labels.get(LABEL_HASH) == labels.get(LABEL_HASH)
-                && container.state() != api::ContainerState::ContainerExited
-        }).map(|index| existing.swap_remove(index));
+        existing.sort_by_key(|container| container_state(container.state) == RuntimeContainerState::Created);
+        let mut matching = None;
         let mut removed = HashSet::new();
         for container in existing {
-            self.remove(&container.id).await?;
-            removed.insert(container.id);
+            if matching.is_none()
+                && container.labels.get(LABEL_HASH) == labels.get(LABEL_HASH)
+                && container_state(container.state).is_active()
+            {
+                matching = Some(container);
+            } else {
+                self.remove(&container.id).await?;
+                removed.insert(container.id);
+            }
         }
         if !removed.is_empty() {
             let current = self.containers(filter).await?;
@@ -1040,12 +1067,11 @@ impl PodRuntime for CriPods {
             );
         }
         if let Some(container) = matching {
-            if container.state() == api::ContainerState::ContainerCreated {
-                self.start_container(&container.id, labels).await?;
-            } else {
-                let (running, state_unknown) = observed_container(container.state());
-                self.remember(RuntimeContainer { id: container.id.clone(), labels, running, state_unknown });
-            }
+            self.remember(RuntimeContainer {
+                id: container.id.clone(),
+                labels: container.labels,
+                state: container_state(container.state),
+            });
             return Ok(container.id);
         }
         let security = self.container_security(spec, &sandbox_config).await?;
@@ -1106,43 +1132,59 @@ impl PodRuntime for CriPods {
             )
             .await?;
         let id = response.container_id;
-        if id.is_empty() {
-            bail!("CRI returned an empty container ID");
-        }
-        if let Err(error) = self.start_container(&id, labels).await {
-            let _ = self.remove(&id).await;
-            return Err(error);
-        }
+        ensure!(!id.is_empty(), "CRI returned an empty container ID");
+        self.remember(RuntimeContainer {
+            id: id.clone(),
+            labels,
+            state: RuntimeContainerState::Created,
+        });
         Ok(id)
     }
 
     async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
         if self.known_role(id) == Some(true) {
             return Ok(self.sandbox_status(id).await?.map(|status| ContainerInfo {
-                running: status.state() == api::PodSandboxState::SandboxReady,
+                state: sandbox_state(status.state()),
                 started_at: timestamp(status.created_at),
                 ..Default::default()
             }));
         }
-        Ok(self.container_status(id).await?.map(|status| {
-            let state = status.state();
-            ContainerInfo {
-                running: state == api::ContainerState::ContainerRunning,
-                // CREATED is not a confirmed exit from an attempt we already started.
-                state_unknown: matches!(state, api::ContainerState::ContainerUnknown | api::ContainerState::ContainerCreated),
-                exit_code: (state == api::ContainerState::ContainerExited)
-                    .then_some(i64::from(status.exit_code)),
-                oom_killed: status.reason == "OOMKilled",
-                started_at: timestamp(status.started_at),
-                finished_at: timestamp(status.finished_at),
-                image_id: if !status.image_id.is_empty() {
-                    status.image_id
-                } else {
-                    status.image_ref
-                },
-                error: (!status.message.is_empty()).then_some(status.message),
-            }
-        }))
+        let Some(mut status) = self.container_status(id).await? else { return Ok(None) };
+        let state = container_state(status.state);
+        let unstarted_service_env_hash = self.unstarted_service_env_hash(id, &status).map(str::to_owned);
+        if state == RuntimeContainerState::Created {
+            self.remember(RuntimeContainer { id: id.into(), state, labels: status.labels.clone() });
+        }
+        let mut info = ContainerInfo { unstarted_service_env_hash, ..Default::default() };
+        if state == RuntimeContainerState::Created {
+            info.configured_mounts = std::mem::take(&mut status.mounts).into_iter()
+                .map(|m| (m.container_path, m.host_path)).collect();
+            info.volume_sources_hash = status.labels.remove(LABEL_VOLUME_SOURCES_HASH);
+        }
+        Ok(Some(container_info(status, info)))
+    }
+
+    async fn start_created(&self, id: &str) -> Result<()> {
+        let uid = {
+            let known = self.inner.known.lock().unwrap();
+            let item = known.get(id).context("CRI container is no longer tracked")?;
+            item.labels.contains_key(LABEL_SERVICE_ENV_HASH).then(|| item.labels[LABEL_POD_UID].clone())
+        };
+        if let Some(uid) = uid {
+            // Once a start can reach the runtime, a delayed reply or a stale
+            // Created observation must not make the attempt replaceable.
+            let path = self.start_marker(&uid, id)?;
+            write_atomic(&path, b"").context("record CRI start attempt")?;
+            std::fs::File::open(self.sandbox_dir(&uid)?)?.sync_all()?;
+        }
+        let _: api::StartContainerResponse = self
+            .runtime(
+                "StartContainer",
+                api::StartContainerRequest { container_id: id.into() },
+                START_TIMEOUT,
+            )
+            .await?;
+        Ok(())
     }
 
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
@@ -1171,34 +1213,21 @@ impl PodRuntime for CriPods {
             Some(true) => self.remove_sandbox(id).await?,
             Some(false) => {
                 let status = self.container_status(id).await?;
-                let _: api::RemoveContainerResponse = self
-                    .runtime(
-                        "RemoveContainer",
-                        api::RemoveContainerRequest {
-                            container_id: id.into(),
-                        },
-                        START_TIMEOUT,
-                    )
-                    .await?;
-                if let Some(status) = status
-                    && let Some(log) = status.labels.get(LOG_PATH)
-                    && Path::new(log).starts_with(self.inner.root.join("logs"))
-                    && Path::new(log).is_file()
-                    && self.last_log_owner(id, log).await
-                {
-                    let path = PathBuf::from(log);
-                    if let Err(error) = crate::obs::logs::archive(
-                        &self.inner.log_archive,
-                        &status.labels,
-                        std::slice::from_ref(&path),
-                    ) {
-                        eprintln!("node-agent: archiving CRI log for {id}: {error:#}");
-                    }
-                    let _ = std::fs::remove_file(path);
-                }
+                self.remove_workload(id, status).await?;
             }
             None => {}
         }
+        self.inner.known.lock().unwrap().remove(id);
+        Ok(())
+    }
+
+    async fn remove_unstarted(&self, id: &str) -> Result<()> {
+        let Some(status) = self.container_status(id).await? else { return Ok(()) };
+        ensure!(
+            self.unstarted_service_env_hash(id, &status).is_some(),
+            "CRI container is no longer confirmed unstarted"
+        );
+        self.remove_workload(id, Some(status)).await?;
         self.inner.known.lock().unwrap().remove(id);
         Ok(())
     }
@@ -1230,34 +1259,18 @@ impl PodRuntime for CriPods {
         )?;
         let items: Vec<_> = containers
             .into_iter()
-            .map(|c| {
-                let (running, state_unknown) = observed_container(c.state());
-                RuntimeContainer {
-                    id: c.id,
-                    labels: c.labels,
-                    running,
-                    state_unknown,
-                }
+            .map(|c| RuntimeContainer {
+                id: c.id,
+                labels: c.labels,
+                state: container_state(c.state),
             })
             .chain(sandboxes.into_iter().map(|s| {
-                let running = s.state() == api::PodSandboxState::SandboxReady;
-                RuntimeContainer {
-                    id: s.id,
-                    labels: s.labels,
-                    running,
-                    state_unknown: false,
-                }
+                let state = sandbox_state(s.state());
+                RuntimeContainer { id: s.id, labels: s.labels, state }
             }))
             .collect();
         let mut known = self.inner.known.lock().unwrap();
-        for item in &items {
-            let previous_running = known.get(&item.id).is_some_and(|old| old.running);
-            // An init container can exit before the first relist. Keep any
-            // previous running observation until the exit task consumes it.
-            // Cold UNKNOWN is unresolved too: a later exited or absent list
-            // must still be able to deliver that exit.
-            known.insert(item.id.clone(), note_cri_observation(previous_running, item.clone()));
-        }
+        record_listed_containers(&mut known, &items);
         Ok(items)
     }
 
@@ -1401,9 +1414,9 @@ impl PodRuntime for CriPods {
                 tokio::select! {
                     _ = tick.tick() => {}
                     Some(id) = rx.recv() => {
-                        // A CRI event prompts a relist. The current state or
-                        // confirmed absence decides whether to deliver the exit.
-                        if !rt.inner.known.lock().unwrap().get(&id).is_some_and(|item| item.running) {
+                        // Events prompt a relist. Keep tracking the attempt
+                        // until the runtime confirms it stopped or disappeared.
+                        if !rt.inner.known.lock().unwrap().get(&id).is_some_and(|item| item.awaiting_exit) {
                             continue;
                         }
                     }
@@ -1418,24 +1431,7 @@ impl PodRuntime for CriPods {
                     .collect::<HashSet<_>>();
                 let Ok(items) = rt.list().await else { continue };
                 let mut known = rt.inner.known.lock().unwrap();
-                let observed = items
-                    .iter()
-                    .map(|item| (item.id.as_str(), (item.running, item.state_unknown)))
-                    .collect::<HashMap<_, _>>();
-                pending.extend(known.values_mut().filter_map(|item| {
-                    if item.running
-                        && before.contains(&item.id)
-                        && list_entry_proves_stop(observed.get(item.id.as_str()).copied())
-                    {
-                        item.running = false;
-                        Some(item.id.clone())
-                    } else {
-                        None
-                    }
-                }));
-                // An object started after the List request might be absent
-                // from this response. Leave it to the next relist.
-                known.retain(|id, _| !before.contains(id) || observed.contains_key(id.as_str()));
+                pending.extend(reconcile_polled_exits(&mut known, &before, &items));
             }
         })
         .boxed()
@@ -1468,6 +1464,16 @@ impl PodRuntime for CriPods {
 }
 
 impl CriPods {
+    async fn last_log_owner(&self, removed: &str, log: &str) -> bool {
+        let mut selector = self.selector();
+        selector.insert(LOG_PATH.into(), log.into());
+        let listed = self.containers(api::ContainerFilter {
+            label_selector: selector,
+            ..Default::default()
+        }).await;
+        can_remove_log(listed, removed, log)
+    }
+
     async fn watch_exits(&self, tx: mpsc::Sender<String>) {
         const PATH: &str = "/runtime.v1.RuntimeService/GetContainerEvents";
         let mut delay = Duration::from_secs(1);
@@ -1511,32 +1517,6 @@ impl CriPods {
             }
             delay = (delay * 2).min(Duration::from_secs(30));
         }
-    }
-
-    async fn last_log_owner(&self, removed: &str, log: &str) -> bool {
-        let mut selector = self.selector();
-        selector.insert(LOG_PATH.into(), log.into());
-        let listed = self.containers(api::ContainerFilter { label_selector: selector, ..Default::default() }).await;
-        can_remove_log(listed, removed, log)
-    }
-
-    async fn start_container(&self, id: &str, labels: HashMap<String, String>) -> Result<()> {
-        let _: api::StartContainerResponse = self
-            .runtime(
-                "StartContainer",
-                api::StartContainerRequest {
-                    container_id: id.into(),
-                },
-                START_TIMEOUT,
-            )
-            .await?;
-        self.remember(RuntimeContainer {
-            id: id.into(),
-            labels,
-            running: true,
-            state_unknown: false,
-        });
-        Ok(())
     }
 
     async fn container_security(
@@ -1696,35 +1676,79 @@ fn can_remove_log(listed: Result<Vec<api::Container>>, removed: &str, log: &str)
 
 /// `(running, state_unknown)` for a CRI container state. `CONTAINER_UNKNOWN`
 /// is not an exit: stop and removal can fail while a relist still returns it.
-fn observed_container(state: api::ContainerState) -> (bool, bool) {
-    match state {
-        api::ContainerState::ContainerRunning => (true, false),
-        api::ContainerState::ContainerUnknown => (false, true),
-        _ => (false, false),
+fn container_state(state: i32) -> RuntimeContainerState {
+    match api::ContainerState::try_from(state) {
+        Ok(api::ContainerState::ContainerCreated) => RuntimeContainerState::Created,
+        Ok(api::ContainerState::ContainerRunning) => RuntimeContainerState::Running,
+        Ok(api::ContainerState::ContainerExited) => RuntimeContainerState::Exited,
+        Ok(api::ContainerState::ContainerUnknown) | Err(_) => RuntimeContainerState::Unknown,
     }
 }
 
-/// A list observation proves a previously running container stopped.
-/// `None` means the container was absent from that successful list.
-/// Unknown does not prove a stop, so the same exclusive device stays put.
-fn list_entry_proves_stop(observed: Option<(bool, bool)>) -> bool {
-    match observed {
-        Some((running, state_unknown)) => !running && !state_unknown,
-        None => true,
+fn sandbox_state(state: api::PodSandboxState) -> RuntimeContainerState {
+    if state == api::PodSandboxState::SandboxReady {
+        RuntimeContainerState::Running
+    } else {
+        RuntimeContainerState::Exited
     }
 }
 
-/// Remember a CRI observation for the exit watcher.
-///
-/// `running` on the stored entry means the exit has not been delivered yet.
-/// A cold `CONTAINER_UNKNOWN` adoption has to set it too: the watcher only
-/// looks at that bit, and a later exited or absent list is the progress
-/// from unknown to a proven stop.
-fn note_cri_observation(previous_running: bool, mut stored: RuntimeContainer) -> RuntimeContainer {
-    if previous_running || stored.state_unknown {
-        stored.running = true;
+fn container_info(status: api::ContainerStatus, info: ContainerInfo) -> ContainerInfo {
+    ContainerInfo {
+        state: container_state(status.state),
+        exit_code: (status.state == api::ContainerState::ContainerExited as i32)
+            .then_some(i64::from(status.exit_code)),
+        oom_killed: status.reason == "OOMKilled",
+        started_at: timestamp(status.started_at),
+        finished_at: timestamp(status.finished_at),
+        image_id: if !status.image_id.is_empty() {
+            status.image_id
+        } else {
+            status.image_ref
+        },
+        error: (!status.message.is_empty()).then_some(status.message),
+        ..info
     }
-    stored
+}
+
+fn remember_container(known: &mut HashMap<String, KnownContainer>, item: RuntimeContainer) {
+    // Created and Unknown may reach Exited between polls without ever being
+    // seen Running. Keep the pending notification until that exit is delivered.
+    let awaiting_exit = item.state.is_active() || known.get(&item.id).is_some_and(|old| old.awaiting_exit);
+    known.insert(item.id, KnownContainer { labels: item.labels, awaiting_exit });
+}
+
+fn record_listed_containers(known: &mut HashMap<String, KnownContainer>, items: &[RuntimeContainer]) {
+    for item in items.iter().cloned() {
+        remember_container(known, item);
+    }
+}
+
+fn reconcile_polled_exits(
+    known: &mut HashMap<String, KnownContainer>,
+    before: &HashSet<String>,
+    items: &[RuntimeContainer],
+) -> Vec<String> {
+    let observed = items
+        .iter()
+        .map(|item| (item.id.as_str(), item.state))
+        .collect::<HashMap<_, _>>();
+    let exited = known
+        .iter_mut()
+        .filter_map(|(id, item)| {
+            let confirmed_stopped = observed.get(id.as_str()).is_none_or(|state| !state.is_active());
+            if item.awaiting_exit && before.contains(id) && confirmed_stopped {
+                item.awaiting_exit = false;
+                Some(id.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    // An object started after the List request might be absent
+    // from this response. Leave it to the next relist.
+    known.retain(|id, _| !before.contains(id) || observed.contains_key(id.as_str()));
+    exited
 }
 
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
@@ -1869,8 +1893,7 @@ mod tests {
         cri.remember(RuntimeContainer {
             id: "container".into(),
             labels: HashMap::from([(LABEL_ROLE.into(), "container".into())]),
-            running: true,
-            state_unknown: false,
+            state: RuntimeContainerState::Running,
         });
 
         let runtime = Arc::new(super::runtime::NodeRuntime::Cri(cri.clone()));
@@ -1992,34 +2015,6 @@ mod observed_state_tests {
     use super::*;
 
     #[test]
-    fn unknown_container_state_is_not_a_confirmed_stop() {
-        assert_eq!(
-            observed_container(api::ContainerState::ContainerRunning),
-            (true, false)
-        );
-        assert_eq!(
-            observed_container(api::ContainerState::ContainerUnknown),
-            (false, true)
-        );
-        assert_eq!(
-            observed_container(api::ContainerState::ContainerExited),
-            (false, false)
-        );
-        assert_eq!(
-            observed_container(api::ContainerState::ContainerCreated),
-            (false, false)
-        );
-    }
-
-    #[test]
-    fn unknown_list_observation_does_not_prove_stop() {
-        assert!(!list_entry_proves_stop(Some((false, true))));
-        assert!(!list_entry_proves_stop(Some((true, false))));
-        assert!(list_entry_proves_stop(Some((false, false))));
-        assert!(list_entry_proves_stop(None));
-    }
-
-    #[test]
     fn device_plugin_cri_lists_plugin_devices_before_csi_devices_at_the_same_path() {
         let target = "/dev/shared".to_string();
         let spec = ContainerSpec {
@@ -2058,27 +2053,230 @@ mod observed_state_tests {
         assert!(can_remove_log(Ok(vec![]), "removed", log));
     }
 
-    #[test]
-    fn cold_unknown_observation_reaches_an_exit_or_absence() {
-        let unknown = RuntimeContainer {
-            id: "adopted".into(),
-            labels: HashMap::new(),
-            running: false,
-            state_unknown: true,
+
+    fn runtime_item(state: RuntimeContainerState) -> RuntimeContainer {
+        RuntimeContainer { id: "attempt".into(), labels: HashMap::new(), state }
+    }
+
+    fn test_pods(root: &Path, socket: PathBuf) -> CriPods {
+        CriPods {
+            inner: Arc::new(Inner {
+                client: GrpcClient::unix(socket),
+                root: root.to_path_buf(),
+                log_archive: root.join("archive"),
+                node: "test-node".into(),
+                owner: "test-owner".into(),
+                subnet: Subnet::parse("10.42.0.0/24").unwrap(),
+                node_ip: "10.0.0.5".into(),
+                cgroup_parent: "/litek8s",
+                version: "2.1.6".into(),
+                streams: streaming::Streams::new(([127, 0, 0, 1], 1).into()),
+                known: Default::default(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn cri_subpaths_prepare_the_rebound_local_volume() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir()?;
+        let pods = test_pods(&dir.path().canonicalize()?, dir.path().join("unused.sock"));
+        let old = pods.volume_dir("local-pv-old")?;
+        let current = pods.volume_dir("local-pv-current")?;
+        std::fs::create_dir_all(old.join("nested/expanded"))?;
+        std::fs::set_permissions(old.join("nested/expanded"), std::fs::Permissions::from_mode(0o700))?;
+        std::fs::create_dir_all(&current)?;
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o750))?;
+        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o700))?;
+        let sandbox = pods.sandbox_dir("test-pod")?;
+        std::fs::create_dir_all(&sandbox)?;
+        let snapshot = sandbox.join("volumes.json");
+        let original = br#"{"/.litek8s/volumes/data":"local-pv-old"}"#;
+        std::fs::write(&snapshot, original)?;
+        pods.prepare_sandbox_dirs(
+            "ready-sandbox",
+            vec![("/.litek8s/volumes/data".into(), "local-pv-current".into())],
+            Vec::new(),
+        ).await?;
+        let mode = |path: &Path| -> Result<u32> {
+            Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
         };
-        let stored = note_cri_observation(false, unknown.clone());
-        assert!(stored.running);
-        assert!(stored.state_unknown);
-        assert!(!list_entry_proves_stop(Some((false, true))));
+        assert_eq!(mode(&current)?, 0o777);
+        assert_eq!(mode(&old)?, 0o750);
 
-        let exited = RuntimeContainer { running: false, state_unknown: false, ..unknown.clone() };
-        let after_exit = note_cri_observation(stored.running, exited);
-        assert!(after_exit.running, "the unresolved bit survives until the exit is consumed");
-        assert!(list_entry_proves_stop(Some((false, false))));
-        assert!(list_entry_proves_stop(None), "absence after cold unknown is progress");
+        // Both Pod subpath forms become a resolved named-volume mount in CRI.
+        let mount = |subpath: &str| pods.mount(&MountSpec {
+            source: MountSource::Volume {
+                name: "local-pv-current".into(),
+                subpath: Some(subpath.into()),
+            },
+            target: "/data".into(),
+            read_only: false,
+            propagation: Propagation::Private,
+        });
+        for subpath in ["nested/literal", "nested/expanded"] {
+            assert!(!current.join(subpath).exists());
+            let source = mount(subpath)?.host_path;
+            assert_eq!(Path::new(&source), current.canonicalize()?.join(subpath));
+            assert!(Path::new(&source).is_dir());
+            #[cfg(target_os = "linux")]
+            assert_eq!(mode(Path::new(&source))?, 0o777);
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o750))?;
+            mount(subpath)?;
+            assert_eq!(mode(Path::new(&source))?, 0o750);
+        }
+        assert!(!old.join("nested/literal").exists());
+        assert_eq!(std::fs::metadata(old.join("nested/expanded"))?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::read(snapshot)?, original);
 
-        let still_unknown = note_cri_observation(stored.running, unknown);
-        assert!(still_unknown.running);
-        assert!(!list_entry_proves_stop(Some((false, true))));
+        std::fs::write(current.join("existing-file"), b"keep")?;
+        assert_eq!(std::fs::read(mount("existing-file")?.host_path)?, b"keep");
+        symlink(&old, current.join("escape"))?;
+        assert!(mount("escape").is_err());
+        assert!(mount("escape/untouched").is_err());
+        assert!(!old.join("untouched").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cri_created_attempt_is_returned_before_an_ambiguous_start() -> Result<()> {
+        use http_body_util::{BodyExt, StreamBody};
+        use hyper::body::Frame;
+        use hyper::server::conn::http2;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("cri.sock");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let pods = test_pods(dir.path(), socket);
+        let config_dir = pods.sandbox_dir("test-pod")?;
+        std::fs::create_dir_all(&config_dir)?;
+        std::fs::write(config_dir.join("config.pb"), api::PodSandboxConfig::default().encode_to_vec())?;
+        let spec = ContainerSpec {
+            labels: HashMap::from([
+                (LABEL_POD_UID.into(), "test-pod".into()),
+                (LABEL_CONTAINER.into(), "app".into()),
+                (LABEL_ATTEMPT.into(), "0".into()),
+                (LABEL_HASH.into(), "test-spec".into()),
+                (LABEL_SERVICE_ENV_HASH.into(), "old-service-environment".into()),
+            ]),
+            ..Default::default()
+        };
+        let mut labels = spec.labels.clone();
+        labels.extend(pods.selector());
+        let state = Arc::new(Mutex::new((api::ContainerState::ContainerCreated, 0)));
+        let observed = state.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                let labels = labels.clone();
+                let state = state.clone();
+                async move {
+                    let method = req.uri().path().rsplit('/').next().unwrap().to_owned();
+                    let body = req.into_body().collect().await?.to_bytes();
+                    let mut state = state.lock().unwrap();
+                    let payload = match method.as_str() {
+                        "PodSandboxStatus" => api::PodSandboxStatusResponse {
+                            status: Some(api::PodSandboxStatus { id: "sb".into(), labels, ..Default::default() }),
+                            ..Default::default()
+                        }.encode_to_vec(),
+                        "ListPodSandbox" => api::ListPodSandboxResponse::default().encode_to_vec(),
+                        "ListContainers" => api::ListContainersResponse {
+                            containers: vec![api::Container { id: "attempt".into(), state: state.0 as i32, labels, ..Default::default() }],
+                        }.encode_to_vec(),
+                        "ContainerStatus" => api::ContainerStatusResponse {
+                            status: Some(api::ContainerStatus {
+                                id: "attempt".into(), state: state.0 as i32, labels,
+                                mounts: vec![api::Mount {
+                                    container_path: "/data".into(), host_path: "/volume-a".into(), ..Default::default()
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }.encode_to_vec(),
+                        "StartContainer" => {
+                            assert_eq!(api::StartContainerRequest::decode(body.slice(5..)).unwrap().container_id, "attempt");
+                            state.1 += 1;
+                            return Ok::<_, hyper::Error>(hyper::Response::builder()
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", "4")
+                                .body(http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+                                .unwrap());
+                        }
+                        _ => panic!("unexpected CRI call: {method}"),
+                    };
+                    let mut data = vec![0];
+                    data.extend((payload.len() as u32).to_be_bytes());
+                    data.extend(payload);
+                    let mut trailers = hyper::HeaderMap::new();
+                    trailers.insert("grpc-status", "0".parse().unwrap());
+                    let frames = [Ok(Frame::data(Bytes::from(data))), Ok(Frame::trailers(trailers))];
+                    Ok(hyper::Response::builder()
+                        .header("content-type", "application/grpc")
+                        .body(BodyExt::boxed(StreamBody::new(stream::iter(frames))))
+                        .unwrap())
+                }
+            });
+            http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(socket), service).await
+        });
+
+        assert_eq!(pods.run_container("sb", &spec).await?, "attempt");
+        assert_eq!(observed.lock().unwrap().1, 0);
+        assert_eq!(pods.list().await?[0].state, RuntimeContainerState::Created);
+        let created = pods.inspect("attempt").await?.unwrap();
+        assert_eq!(created.state, RuntimeContainerState::Created);
+        assert_eq!(created.exit_code, None);
+        assert_eq!(created.started_at, None);
+        assert_eq!(created.unstarted_service_env_hash.as_deref(), Some("old-service-environment"));
+        assert_eq!(created.configured_mounts, [("/data".into(), "/volume-a".into())]);
+
+        let error = pods.start_created("attempt").await.unwrap_err();
+        assert_eq!(error.downcast_ref::<GrpcStatus>().unwrap().code, 4);
+        // Rebuilding the runtime's in-memory cache must not clear the
+        // uncertainty left by the timed-out StartContainer.
+        pods.inner.known.lock().unwrap().clear();
+        let created = pods.inspect("attempt").await?.unwrap();
+        assert_eq!(created.state, RuntimeContainerState::Created);
+        assert_eq!(created.unstarted_service_env_hash, None);
+        assert_eq!(created.configured_mounts, [("/data".into(), "/volume-a".into())]);
+        for state in [
+            api::ContainerState::ContainerCreated,
+            api::ContainerState::ContainerUnknown,
+            api::ContainerState::ContainerRunning,
+        ] {
+            observed.lock().unwrap().0 = state;
+            assert!(pods.remove_unstarted("attempt").await.is_err());
+        }
+        observed.lock().unwrap().0 = api::ContainerState::ContainerExited;
+        let exited = pods.inspect("attempt").await?.unwrap();
+        assert_eq!(exited.state, RuntimeContainerState::Exited);
+        assert_eq!(exited.exit_code, Some(0));
+        assert_eq!(observed.lock().unwrap().1, 1);
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn polled_exits_wait_for_exit_or_absence_through_created_and_unknown() {
+        use RuntimeContainerState::{Created, Exited, Running, Unknown};
+
+        let poll = |known: &mut HashMap<String, KnownContainer>, items: &[RuntimeContainer]| {
+            let before = known.keys().cloned().collect::<HashSet<_>>();
+            record_listed_containers(known, items);
+            reconcile_polled_exits(known, &before, items)
+        };
+        for path in [&[Created][..], &[Unknown, Created], &[Running, Unknown, Running], &[Running, Unknown, Created]] {
+            for final_inventory in [vec![runtime_item(Exited)], vec![]] {
+                let mut known = HashMap::new();
+                for &state in path {
+                    assert!(poll(&mut known, &[runtime_item(state)]).is_empty(), "{state:?}");
+                    assert!(known["attempt"].awaiting_exit);
+                }
+                assert_eq!(poll(&mut known, &final_inventory), ["attempt"]);
+                assert!(poll(&mut known, &final_inventory).is_empty());
+                assert!(!known.get("attempt").is_some_and(|item| item.awaiting_exit));
+            }
+        }
     }
 }

@@ -146,6 +146,13 @@ pub(super) struct Manager {
     bundled: Arc<cdi::Devices>,
 }
 
+#[derive(Clone, Copy)]
+enum Preparation {
+    Admission,
+    Start,
+    Resume,
+}
+
 impl Manager {
     fn new(root: &Path, bundled: Arc<cdi::Devices>) -> Result<Self> {
         let checkpoint = checkpoint(root);
@@ -407,8 +414,26 @@ impl Manager {
             return Ok(());
         }
         let _allocation = self.allocate.lock().await;
-        self.prepare_locked(uid, name, container, reusable_init, spec, true)
+        self.prepare_locked(uid, name, container, reusable_init, spec, Preparation::Start)
             .await
+    }
+
+    /// A Created container already has the original allocation's edits in
+    /// its runtime configuration. Verify those devices without allocating
+    /// replacements, and run the plugin's pre-start hook before resuming it.
+    pub(super) async fn resume(
+        &self,
+        uid: &str,
+        name: &str,
+        container: &serde_json::Value,
+    ) -> Result<()> {
+        if !self.requests_plugin_device(container) {
+            return Ok(());
+        }
+        let _allocation = self.allocate.lock().await;
+        self.prepare_locked(
+            uid, name, container, &[], &mut ContainerSpec::default(), Preparation::Resume,
+        ).await
     }
 
     /// Allocate every init and app container before any of them starts.
@@ -437,7 +462,7 @@ impl Manager {
         for &(name, container, sidecar) in init {
             let prior = reusable.clone();
             let mut spec = ContainerSpec::default();
-            self.prepare_locked(uid, name, container, &prior, &mut spec, false)
+            self.prepare_locked(uid, name, container, &prior, &mut spec, Preparation::Admission)
                 .await?;
             if !sidecar {
                 reusable.push(name);
@@ -445,7 +470,7 @@ impl Manager {
         }
         for &(name, container) in app {
             let mut spec = ContainerSpec::default();
-            self.prepare_locked(uid, name, container, &reusable, &mut spec, false)
+            self.prepare_locked(uid, name, container, &reusable, &mut spec, Preparation::Admission)
                 .await?;
         }
         Ok(())
@@ -482,7 +507,7 @@ impl Manager {
         container: &serde_json::Value,
         reusable_init: &[&str],
         spec: &mut ContainerSpec,
-        pre_start: bool,
+        preparation: Preparation,
     ) -> Result<()> {
         let requests = container
             .pointer("/resources/requests")
@@ -538,7 +563,7 @@ impl Manager {
         }
         for (kind, count) in wanted {
             let edits = self
-                .allocate_container(uid, name, kind, count, reusable_init, pre_start)
+                .allocate_container(uid, name, kind, count, reusable_init, preparation)
                 .await
                 .with_context(|| format!("device plugin allocation for {kind}"))?;
             apply_edits(spec, edits);
@@ -553,7 +578,7 @@ impl Manager {
         kind: &str,
         count: usize,
         reusable_init: &[&str],
-        pre_start: bool,
+        preparation: Preparation,
     ) -> Result<api::ContainerAllocateResponse> {
         let (client, options, previous, preferred, free) = {
             let state = self.state.lock().unwrap();
@@ -584,6 +609,10 @@ impl Manager {
                     Vec::new(),
                 )
             } else {
+                ensure!(
+                    !matches!(preparation, Preparation::Resume),
+                    "created container has no checkpointed device allocation"
+                );
                 let mut reuse = HashSet::new();
                 let mut taken = HashSet::new();
                 for (pod, containers) in &state.held {
@@ -672,7 +701,7 @@ impl Manager {
             assignment
         };
 
-        if pre_start && options.pre_start_required {
+        if !matches!(preparation, Preparation::Admission) && options.pre_start_required {
             let _: api::PreStartContainerResponse = rpc(
                 &client,
                 "/v1beta1.DevicePlugin/PreStartContainer",
@@ -681,7 +710,8 @@ impl Manager {
                 },
                 PRE_START_TIMEOUT,
             )
-            .await?;
+            .await
+            .context("device plugin PreStartContainer")?;
             verify_devices(&self.state.lock().unwrap(), kind, &client, &assignment.ids)?;
         }
         Ok(assignment.edits)

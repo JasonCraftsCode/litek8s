@@ -24,6 +24,7 @@ mod cni;
 mod cri;
 mod csi;
 mod device_plugin;
+mod dra;
 pub mod hub;
 mod kube_router;
 mod kubelet;
@@ -208,6 +209,9 @@ pub struct NodeIntegrationOptions {
     /// Let a device plugin advertise this resource even if a bundled CDI spec has that kind.
     #[arg(long = "device-plugin-resource", requires = "enable_device_plugins")]
     pub device_plugin_resources: Vec<String>,
+    /// Enable the Kubernetes v1beta1 Dynamic Resource Allocation profile.
+    #[arg(long)]
+    pub enable_dra: bool,
 }
 
 impl NodeIntegrationOptions {
@@ -243,7 +247,7 @@ impl NodeIntegrationOptions {
             anyhow::ensure!(runtime == RuntimeChoice::Cri && address.ip().is_loopback() && address.port() != 0, "--cri-stream-address requires --runtime=cri and a fixed loopback address");
         }
         anyhow::ensure!(self.pod_network == PodNetworkMode::Cni || (self.cni_config.is_none() && self.cni_bin_dir.is_none()), "CNI plugin paths require --pod-network=cni");
-        if self.pod_network != PodNetworkMode::Builtin || self.enable_csi || self.enable_device_plugins {
+        if self.pod_network != PodNetworkMode::Builtin || self.enable_csi || self.enable_device_plugins || self.enable_dra {
             anyhow::ensure!(cfg!(target_os = "linux"), "external node integrations require Linux");
         }
         if self.enable_csi {
@@ -260,6 +264,9 @@ impl NodeIntegrationOptions {
             }
         } else {
             anyhow::ensure!(self.device_plugin_dir.is_none() && self.device_plugin_resources.is_empty(), "device plugin options require --enable-device-plugins");
+        }
+        if self.enable_dra {
+            anyhow::ensure!(runtime != RuntimeChoice::Docker, "DRA requires the crun or CRI runtime");
         }
         Ok(())
     }
@@ -278,7 +285,7 @@ impl NodeIntegrationOptions {
     /// Check host prerequisites before installing or starting a selected node.
     pub fn check_node_host(&self, runtime: RuntimeChoice) -> Result<()> {
         use std::os::unix::fs::FileTypeExt;
-        if self.enable_csi || self.enable_device_plugins || self.pod_network != PodNetworkMode::Builtin {
+        if self.enable_csi || self.enable_device_plugins || self.enable_dra || self.pod_network != PodNetworkMode::Builtin {
             anyhow::ensure!(cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0, "external node integrations require privileged Linux");
             anyhow::ensure!(std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").is_file(), "external node integrations require cgroup v2");
         }
@@ -316,6 +323,7 @@ pub struct AgentConfig {
     pub devices: Arc<cdi::Devices>,
     pub enable_csi: bool,
     pub service_dataplane: ServiceDataplane,
+    pub enable_dra: bool,
 }
 
 /// Where pods reach the API server, as announced by the server.
@@ -374,6 +382,7 @@ impl Link {
 pub(crate) struct PodView {
     pub namespace: String,
     pub name: String,
+    pub terminal: bool,
     pub ip: Option<String>,
     /// The pod sandbox's runtime id; it owns the pod's network namespace.
     pub sandbox: Option<String>,
@@ -402,6 +411,7 @@ pub struct Agent<R: PodRuntime> {
     config: AgentConfig,
     csi: Option<csi::NodeVolumes>,
     device_plugins: Option<device_plugin::Registration>,
+    dra: Option<dra::NodeResources>,
     link: watch::Sender<Option<Arc<Link>>>,
     api: Mutex<Option<ApiEndpoint>>,
     workers: Mutex<HashMap<String, mpsc::UnboundedSender<pod::PodMsg>>>,
@@ -494,6 +504,7 @@ async fn image_requests_share_only_matching_in_flight_pulls() {
             node_ip: "10.0.0.1".into(),
             devices: Default::default(),
             enable_csi: false,
+            enable_dra: false,
             service_dataplane: ServiceDataplane::Builtin,
         },
     );
@@ -608,6 +619,7 @@ async fn csi_expansion_resync_wakes_existing_workers() {
             node_ip: "10.0.0.1".into(),
             devices: Default::default(),
             enable_csi: true,
+            enable_dra: false,
             service_dataplane: Default::default(),
         },
     );
@@ -649,6 +661,7 @@ impl<R: PodRuntime> Agent<R> {
             rt: Arc::new(rt),
             csi: config.enable_csi.then(|| csi::NodeVolumes::new(&config.root_dir)),
             device_plugins,
+            dra: config.enable_dra.then(|| dra::NodeResources::new(&config.root_dir)),
             config,
             link,
             api: Mutex::new(None),
@@ -699,6 +712,9 @@ impl<R: PodRuntime> Agent<R> {
         if agent.csi.is_some() {
             tokio::spawn(csi::run(agent.clone()));
         }
+        if agent.dra.is_some() {
+            tokio::spawn(dra::run(agent.clone()));
+        }
         if let Some(np) = agent.netpol.clone() {
             tokio::spawn(np.run());
         }
@@ -745,6 +761,15 @@ impl<R: PodRuntime> Agent<R> {
 
     pub(crate) fn subscribe_link(&self) -> watch::Receiver<Option<Arc<Link>>> {
         self.link.subscribe()
+    }
+
+    /// A connection that records outbound frames. Terminal-adoption tests use
+    /// it to see that a finished Pod's status is not reported again.
+    #[cfg(test)]
+    pub(crate) fn install_test_link(&self) -> mpsc::Receiver<Frame> {
+        let (tx, rx) = mpsc::channel(32);
+        self.link.send_replace(Some(Arc::new(Link::new(tx))));
+        rx
     }
 
     pub(crate) fn api_endpoint(&self) -> Option<ApiEndpoint> {
@@ -803,7 +828,6 @@ impl<R: PodRuntime> Agent<R> {
         &self.rt
     }
 
-    /// Whether a worker runs the pod with this uid.
     pub(crate) fn has_worker(&self, uid: &str) -> bool {
         self.workers.lock().unwrap().contains_key(uid)
     }
@@ -930,7 +954,6 @@ impl<R: PodRuntime> Agent<R> {
         tokio::spawn(async move {
             pod::run(agent.clone(), pod_obj, tx, rx).await;
             agent.workers.lock().unwrap().remove(&uid);
-            agent.config.devices.release(&uid);
             agent.views.lock().unwrap().remove(&uid);
             agent.claims.lock().unwrap().remove(&uid);
         });
@@ -940,6 +963,7 @@ impl<R: PodRuntime> Agent<R> {
     async fn cleanup_orphans(self: &Arc<Self>) {
         // List first: a pod worker started after the listing is known below,
         // so its new containers are never taken for orphans.
+        let device_owners = self.config.devices.owners();
         let Ok(containers) = self.rt.list().await else { return };
         let known: HashSet<String> = self.workers.lock().unwrap().keys().cloned().collect();
         let node = self.config.node_name.clone();
@@ -958,24 +982,57 @@ impl<R: PodRuntime> Agent<R> {
         // state the runtime cannot confirm. Keep its devices until a relist
         // shows it stopped.
         let Ok(remaining) = self.rt.list().await else { return };
-        for c in remaining {
+        for c in &remaining {
             if c.labels.get(runtime::LABEL_NODE).is_some_and(|n| *n != node) {
                 continue;
             }
-            if c.running || c.state_unknown {
+            if c.state.is_active() {
                 let uid = c.labels.get(runtime::LABEL_POD_UID).cloned().unwrap_or_default();
                 if !known.contains(&uid) {
                     live.insert(uid);
                 }
             }
         }
-        if let Some(csi) = &self.csi {
-            csi.orphans(&live, |uid| self.workers.lock().unwrap().contains_key(uid)).await;
+        {
+            let workers = self.workers.lock().unwrap();
+            for uid in device_owners {
+                if !live.contains(&uid) && !workers.contains_key(&uid)
+                    && !remaining.iter().any(|c| {
+                        c.labels.get(runtime::LABEL_POD_UID) == Some(&uid)
+                            && c.labels.get(runtime::LABEL_NODE).is_none_or(|n| *n == node)
+                    })
+                {
+                    self.config.devices.release(&uid);
+                }
+            }
         }
         if let Some(plugins) = &self.device_plugins {
             let workers = self.workers.lock().unwrap();
             plugins.manager.prune(|uid| live.contains(uid) || workers.contains_key(uid));
         }
+        tokio::join!(
+            async {
+                if let Some(csi) = &self.csi {
+                    csi.orphans(&live, |uid| self.has_worker(uid)).await;
+                }
+            },
+            async {
+                if let Some(dra) = &self.dra {
+                    let mut retained = live.clone();
+                    for c in &remaining {
+                        if c.labels.get(runtime::LABEL_NODE).is_none_or(|n| *n == node)
+                            && let Some(uid) = c.labels.get(runtime::LABEL_POD_UID)
+                        {
+                            retained.insert(uid.clone());
+                        }
+                    }
+                    dra.orphans(&retained, |uid| {
+                        self.has_worker(uid) || self.device_plugins.as_ref()
+                            .is_some_and(|plugins| plugins.manager.has_allocations(uid))
+                    }).await;
+                }
+            },
+        );
         {
             let workers = self.workers.lock().unwrap();
             self.rt.prune_pod_files(|uid| live.contains(uid) || workers.contains_key(uid));
@@ -1044,6 +1101,9 @@ impl<R: PodRuntime> Agent<R> {
         }
         if self.device_plugins.is_some() {
             features.push(device_plugin::FEATURE.into());
+        }
+        if self.dra.is_some() {
+            features.push(dra::FEATURE.into());
         }
         if self.netpol.is_some() {
             features.extend([netpol::FEATURE, netpol::GUARD_FEATURE].map(str::to_string));
@@ -1186,7 +1246,7 @@ impl<R: PodRuntime> Agent<R> {
 
     async fn handle(self: &Arc<Self>, link: &Arc<Link>, msg: Message) {
         match msg {
-            Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, host_source_ack, network_policy, pod_events, csi_enabled, service_snapshot, loadbalancer_owner, .. } => {
+            Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, host_source_ack, network_policy, pod_events, csi_enabled, dra_enabled, service_snapshot, loadbalancer_owner, .. } => {
                 if let Some(proxy) = &self.proxy {
                     proxy.welcome(loadbalancer_owner);
                     if loadbalancer_owner.is_some() {
@@ -1222,6 +1282,9 @@ impl<R: PodRuntime> Agent<R> {
                 self.pod_events.store(pod_events, Ordering::Relaxed);
                 if let Some(csi) = &self.csi {
                     csi.welcomed(csi_enabled);
+                }
+                if let Some(dra) = &self.dra {
+                    dra.welcomed(dra_enabled);
                 }
                 self.link.send_replace(Some(link.clone()));
                 obs::configure(self, obs);
@@ -1298,7 +1361,7 @@ impl<R: PodRuntime> Agent<R> {
                 }
             }
             Message::Exec { stream, pod_uid, container, command, stdin, tty } => {
-                let target = self.container_id(&pod_uid, &container, false);
+                let target = self.stream_container_id(&pod_uid, &container, false, true);
                 self.spawn_stream(link, stream, move |agent, link, input| {
                     exec_stream(agent, link, stream, target, command, stdin, tty, input)
                 });
@@ -1317,11 +1380,8 @@ impl<R: PodRuntime> Agent<R> {
                 self.spawn_stream(link, stream, move |agent, link, _input| obs::machine_report(agent, link, stream, what));
             }
             Message::PortForward { stream, pod_uid, port } => {
-                let (ip, sandbox) = self.views.lock().unwrap().get(&pod_uid).map(|v| (v.ip.clone(), v.sandbox.clone())).unwrap_or_default();
-                let host_network = sandbox.is_some() && ip.as_deref() == Some(self.config.node_ip.as_str());
-                // A hostNetwork pod's sandbox shares the node's (or Docker VM's) network.
-                let ip = if host_network { Some("127.0.0.1".to_string()) } else { ip };
-                self.spawn_stream(link, stream, move |agent, link, input| port_forward_stream(agent, link, stream, ip, sandbox, port, input));
+                let target = self.views.lock().unwrap().get(&pod_uid).and_then(|v| Some((v.sandbox.clone()?, v.ip.clone())));
+                self.spawn_stream(link, stream, move |agent, link, input| port_forward_stream(agent, link, stream, pod_uid, target, port, input));
             }
             Message::Resize { stream, width, height } => self.stream_input(stream, StreamInput::Resize(width, height)),
             Message::Cancel { stream } => {
@@ -1336,8 +1396,15 @@ impl<R: PodRuntime> Agent<R> {
     /// Resolve a pod container to a runtime container id, or the reason
     /// there is none (as the API server words it).
     fn container_id(&self, uid: &str, container: &str, previous: bool) -> Result<String, String> {
+        self.stream_container_id(uid, container, previous, false)
+    }
+
+    fn stream_container_id(&self, uid: &str, container: &str, previous: bool, exec: bool) -> Result<String, String> {
         let views = self.views.lock().unwrap();
         let view = views.get(uid).ok_or_else(|| "pod is not running on this node".to_string())?;
+        if exec && view.terminal {
+            return Err("pod is not running on this node".to_string());
+        }
         let name = if container.is_empty() {
             view.containers.keys().next().cloned().unwrap_or_default()
         } else {
@@ -1388,6 +1455,7 @@ async fn external_service_dataplane_keeps_service_links_without_a_proxy() {
             node_ip: "10.0.0.1".into(),
             devices: Default::default(),
             enable_csi: false,
+            enable_dra: false,
             service_dataplane: ServiceDataplane::External,
         },
     );
@@ -1440,6 +1508,7 @@ fn service_welcome(
         network_policy: false,
         pod_events: false,
         csi_enabled: false,
+        dra_enabled: false,
         service_snapshot,
         device_plugin_reports: false,
     }
@@ -1455,6 +1524,7 @@ async fn marked_bundled_service_sync_replaces_pod_links_at_sync_done() {
         node_ip: "10.0.0.1".into(),
         devices: Default::default(),
         enable_csi: false,
+        enable_dra: false,
         service_dataplane: ServiceDataplane::Builtin,
     });
     let (tx, _rx) = mpsc::channel(4);
@@ -1492,6 +1562,7 @@ async fn legacy_welcome_discards_an_interrupted_marked_service_sync() {
         node_ip: "10.0.0.1".into(),
         devices: Default::default(),
         enable_csi: false,
+        enable_dra: false,
         service_dataplane: ServiceDataplane::Builtin,
     });
     let (tx, _rx) = mpsc::channel(4);
@@ -1554,6 +1625,7 @@ async fn reconnect_with_service_updates(snapshots: bool) {
             node_ip: "10.0.0.1".into(),
             devices: Default::default(),
             enable_csi: false,
+            enable_dra: false,
             service_dataplane: ServiceDataplane::External,
         },
     );
@@ -1751,37 +1823,62 @@ async fn logs_stream<R: PodRuntime>(
     finish(&link, stream, None, None).await;
 }
 
+async fn check_port_forward_sandbox<R: PodRuntime>(agent: &Agent<R>, uid: &str, sandbox: &str) -> std::io::Result<()> {
+    let current = || {
+        agent.views.lock().unwrap().get(uid)
+            .is_some_and(|view| !view.terminal && view.sandbox.as_deref() == Some(sandbox))
+    };
+    let unavailable = |message| std::io::Error::new(std::io::ErrorKind::NotConnected, message);
+    if !current() {
+        return Err(unavailable("pod sandbox is no longer active".to_string()));
+    }
+    let info = agent.rt.inspect(sandbox).await.map_err(|error| unavailable(format!("cannot verify pod sandbox: {error:#}")))?;
+    if !current() || !info.is_some_and(|info| info.state == runtime::RuntimeContainerState::Running) {
+        return Err(unavailable("pod sandbox is no longer active".to_string()));
+    }
+    Ok(())
+}
+
 async fn port_forward_stream<R: PodRuntime>(
     agent: Arc<Agent<R>>,
     link: Arc<Link>,
     stream: u32,
-    ip: Option<String>,
-    sandbox: Option<String>,
+    pod_uid: String,
+    target: Option<(String, Option<String>)>,
     port: u16,
     input: mpsc::UnboundedReceiver<StreamInput>,
 ) {
-    if let Some(sandbox) = sandbox.as_deref() {
-        match agent.rt.forward(sandbox, port).await {
-            Ok(Some(session)) => return relay_runtime_stream(&agent, &link, stream, session, input).await,
-            Ok(None) => {}
-            Err(error) => return finish(&link, stream, None, Some(format!("{error:#}"))).await,
+    let Some((sandbox, ip)) = target else {
+        return finish(&link, stream, None, Some("pod has no active sandbox".into())).await;
+    };
+    let check = || check_port_forward_sandbox(&agent, &pod_uid, &sandbox);
+    if let Err(error) = check().await {
+        return finish(&link, stream, None, Some(error.to_string())).await;
+    }
+    match agent.rt.forward(&sandbox, port).await {
+        Ok(Some(session)) => {
+            if let Err(error) = check().await {
+                return finish(&link, stream, None, Some(error.to_string())).await;
+            }
+            return relay_runtime_stream(&agent, &link, stream, session, input).await;
         }
+        Ok(None) => {}
+        Err(error) => return finish(&link, stream, None, Some(format!("{error:#}"))).await,
     }
     let Some(ip) = ip else {
         return finish(&link, stream, None, Some("pod has no IP address yet".into())).await;
     };
+    // A hostNetwork pod's sandbox shares the node's (or Docker VM's) network.
+    let ip = if ip == agent.config.node_ip { "127.0.0.1" } else { ip.as_str() };
     // Dial inside the pod's network namespace when the runtime can (that also
     // reaches listeners bound to the pod's loopback), else the pod's address.
-    let dial = || {
-        let (agent, sandbox, ip) = (agent.clone(), sandbox.clone(), ip.clone());
-        async move {
-            if let Some(sb) = &sandbox {
-                if let Some(conn) = agent.rt.connect(sb, port).await? {
-                    return Ok(conn);
-                }
-            }
-            tokio::net::TcpStream::connect((ip.as_str(), port)).await
+    let dial = || async {
+        check().await?;
+        if let Some(conn) = agent.rt.connect(&sandbox, port).await? {
+            return Ok(conn);
         }
+        check().await?;
+        tokio::net::TcpStream::connect((ip, port)).await
     };
     // A container counts as started before its process listens: retry
     // refused connections briefly instead of failing the client's stream
@@ -1799,14 +1896,18 @@ async fn port_forward_stream<R: PodRuntime>(
             Ok(Err(e)) if retry && e.kind() == std::io::ErrorKind::ConnectionRefused => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            _ if sandbox.is_some() && !agent.rt.reaches_pods_directly() => break None,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotConnected => return finish(&link, stream, None, Some(e.to_string())).await,
+            _ if !agent.rt.reaches_pods_directly() => break None,
             Ok(Err(e)) => return finish(&link, stream, None, Some(format!("failed to connect to {ip}:{port}: {e}"))).await,
             Err(_) => return finish(&link, stream, None, Some(format!("timed out connecting to {ip}:{port}"))).await,
         }
     };
+    if let Err(error) = check().await {
+        return finish(&link, stream, None, Some(error.to_string())).await;
+    }
     let Some(conn) = conn else {
         let command = vec!["nc".to_string(), "127.0.0.1".to_string(), port.to_string()];
-        return exec_stream(agent, link, stream, Ok(sandbox.unwrap_or_default()), command, true, false, input).await;
+        return exec_stream(agent, link, stream, Ok(sandbox), command, true, false, input).await;
     };
     let mut input = input;
     let _ = conn.set_nodelay(true);
@@ -2096,6 +2197,10 @@ pub async fn node_agent_with_integrations(
     if !options.enable_csi && root_dir.join("csi-mounts.json").exists() {
         csi::NodeVolumes::verify_disabled(&root_dir)?;
     }
+    anyhow::ensure!(!options.enable_dra || use_crun || choice == RuntimeChoice::Cri, "DRA requires the crun or CRI runtime");
+    if !options.enable_dra && root_dir.join(dra::JOURNAL).exists() {
+        dra::NodeResources::verify_disabled(&root_dir)?;
+    }
     let node_name = node_name.unwrap_or_else(default_node_name);
     let node_ip = network.node_ip.clone();
     let dual_stack = network.pod_cidr_v6.is_some();
@@ -2228,7 +2333,7 @@ pub async fn node_agent_with_integrations(
     } else {
         None
     };
-    let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices, enable_csi: options.enable_csi, service_dataplane: options.service_dataplane }, overlay, device_plugins);
+    let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices, enable_csi: options.enable_csi, enable_dra: options.enable_dra, service_dataplane: options.service_dataplane }, overlay, device_plugins);
     if let Some(proxy) = &agent.proxy {
         proxy.recognize_pod_networks([&network.pod_cidr, &network.cluster_cidr]);
         proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);

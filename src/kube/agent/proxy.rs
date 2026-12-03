@@ -1704,6 +1704,7 @@ mod tests {
             node_ip: "192.0.2.10".into(),
             devices: Default::default(),
             enable_csi: false,
+            enable_dra: false,
             service_dataplane: ServiceDataplane::Builtin,
         });
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
@@ -1815,6 +1816,7 @@ mod tests {
             root_dir: root.path().to_owned(),
             devices: Default::default(),
             enable_csi: false,
+            enable_dra: false,
             service_dataplane: Default::default(),
         });
         let welcome: Message = serde_json::from_value(json!({

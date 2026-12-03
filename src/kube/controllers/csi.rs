@@ -89,7 +89,10 @@ pub(crate) fn protected_children(
     api.store()
         .objects_in_namespace(namespace)
         .into_iter()
-        .filter(|(key, object)| protected_child(key, object, enable_csi))
+        .filter(|(key, object)| {
+            protected_child(key, object, enable_csi)
+                || (api.integrations().enable_dra && super::dra::protected_child(key, object))
+        })
         .map(|(key, _)| key)
         .collect()
 }
@@ -174,7 +177,9 @@ pub(crate) fn reconcile_namespace(
         .map(|child| child.name.clone())
         .collect();
     for pod in api.store().list("", "pods", Some(namespace)).0 {
-        if claims(&pod).any(|name| claims_to_delete.contains(name)) {
+        if claims(&pod).any(|name| claims_to_delete.contains(name))
+            || (api.integrations().enable_dra && super::dra::has_claims(&pod))
+        {
             let key = crate::kube::store::ObjectKey::new("", "pods", namespace, &util::name(&pod));
             if !children.contains(&key) {
                 children.push(key);
@@ -751,7 +756,7 @@ fn update_if_changed(
     }
 }
 
-pub(super) fn protect(
+pub(crate) fn protect(
     api: &ApiState,
     resource: &str,
     mut object: Value,
@@ -2133,12 +2138,12 @@ mod tests {
         let mut terminal = get("first");
         terminal["status"]["phase"] = json!("Succeeded");
         api.update_status("", "pods", terminal)?;
-        api.finish_pod_deletion("node-a", "default", "first", &util::uid(&first), false);
+        api.finish_pod_deletion("node-a", "default", "first", &util::uid(&first), false, false);
         reconcile_volume(&api, "disk")?;
         assert_eq!(owner(), util::uid(&first));
         assert!(pod_protected(&get("first")));
         assert!(!pod_protected(&get("second")));
-        api.finish_pod_deletion("node-a", "default", "first", &util::uid(&first), true);
+        api.finish_pod_deletion("node-a", "default", "first", &util::uid(&first), true, false);
         reconcile_volume(&api, "disk")?;
         assert_eq!(owner(), util::uid(&second));
         assert!(!pod_protected(&get("first")));
@@ -2577,7 +2582,7 @@ mod tests {
 
         let pod = api.get_object("", "pods", "default", "consumer").unwrap();
         util::write_status(&api, "", "pods", &pod, json!({"phase": "Succeeded"}))?;
-        api.finish_pod_deletion("work", "default", "consumer", &util::uid(&pod), true);
+        api.finish_pod_deletion("work", "default", "consumer", &util::uid(&pod), true, false);
         assert!(!pod_protected(
             &api.get_object("", "pods", "default", "consumer").unwrap()
         ));
@@ -2628,12 +2633,12 @@ mod tests {
         assert!(recorded_pod_uids(&have).contains(&util::uid(&a).as_str()));
         let b = api.get_object("", "pods", "default", "b").unwrap();
         util::write_status(&api, "", "pods", &b, json!({"phase": "Succeeded"}))?;
-        api.finish_pod_deletion("work", "default", "b", &util::uid(&b), true);
+        api.finish_pod_deletion("work", "default", "b", &util::uid(&b), true, false);
         api.delete_named("", "persistentvolumeclaims", "default", "data")?;
 
         reconcile_volume(&api, "disk")?;
         assert_eq!(attachments().len(), 1);
-        api.finish_pod_deletion("work", "default", "a", &util::uid(&a), true);
+        api.finish_pod_deletion("work", "default", "a", &util::uid(&a), true, false);
         reconcile_volume(&api, "disk")?;
         assert!(attachments().is_empty());
         Ok(())
@@ -2667,7 +2672,7 @@ mod tests {
         assert!(legacy_publication_holder(&api, &get_volume()));
         let live = api.get_object("", "pods", "default", "consumer").unwrap();
         util::write_status(&api, "", "pods", &live, json!({"phase": "Succeeded"}))?;
-        api.finish_pod_deletion("work", "default", "consumer", &util::uid(&pod), true);
+        api.finish_pod_deletion("work", "default", "consumer", &util::uid(&pod), true, false);
         reconcile_volume(&api, "disk")?;
         assert_eq!(s(&get_volume(), "/status/phase"), "Released");
         Ok(())
@@ -2739,7 +2744,7 @@ mod tests {
 
         let pod = api.get_object("", "pods", "default", "consumer").unwrap();
         util::write_status(&api, "", "pods", &pod, json!({"phase": "Succeeded"}))?;
-        api.finish_pod_deletion("work", "default", "consumer", &util::uid(&pod), true);
+        api.finish_pod_deletion("work", "default", "consumer", &util::uid(&pod), true, false);
         reconcile_volume(&api, "disk")?;
         assert!(
             api.store()
