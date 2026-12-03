@@ -68,7 +68,7 @@ impl Server {
             run_node: false,
             node_name: Some(name.to_string()),
             node_dir: None,
-            cluster_dns: None,
+            cluster_dns: litek8s::kube::dns::Listen::Disabled,
             in_cluster_port: None,
             runtime: litek8s::kube::agent::RuntimeChoice::Docker,
             node_ip: Some([127, 0, 0, 1].into()),

@@ -1571,7 +1571,7 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
         run_node: true,
         node_name: Some(o.node_name.unwrap_or_else(|| guest::NODE_NAME.into())),
         node_dir: Some(o.data_dir.join("node")),
-        cluster_dns: Some(std::net::SocketAddr::from(([0, 0, 0, 0], 53))),
+        cluster_dns: crate::kube::dns::Listen::Default,
         in_cluster_port: Some(443),
         runtime: crate::kube::agent::RuntimeChoice::Crun,
         node_ip: None,

@@ -15,8 +15,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::{Context, Result};
 use serde_json::Value;
-use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, UdpSocket};
 
 use super::ip::{Cidr, pod_ips, service_ips};
 use super::controllers::util;
@@ -38,12 +39,62 @@ pub fn set_extra_resolver(r: ExtraResolver) {
     let _ = EXTRA_RESOLVER.set(r);
 }
 
-pub async fn bind(addr: SocketAddr) -> Option<UdpSocket> {
-    match UdpSocket::bind(addr).await {
-        Ok(s) => Some(s),
-        Err(e) => {
-            eprintln!("apiserver: cluster DNS disabled: cannot listen on udp {addr}: {e}");
-            None
+pub enum Listen {
+    Default,
+    Address(SocketAddr),
+    Disabled,
+}
+
+pub(super) async fn bind(
+    listen: Listen,
+    run_node: bool,
+    fallback: impl FnOnce() -> Option<IpAddr>,
+) -> Result<Option<(UdpSocket, Option<TcpListener>)>> {
+    let addr = match listen {
+        Listen::Disabled => return Ok(None),
+        Listen::Address(addr) => return bind_at(addr, !run_node, false).await.map(Some),
+        Listen::Default => SocketAddr::from(([0, 0, 0, 0], 53)),
+    };
+    bind_default(addr, run_node, fallback).await.map(Some)
+}
+
+async fn bind_default(
+    addr: SocketAddr,
+    run_node: bool,
+    fallback: impl FnOnce() -> Option<IpAddr>,
+) -> Result<(UdpSocket, Option<TcpListener>)> {
+    // A resolver stub on loopback can prevent the wildcard bind. On a
+    // dedicated server both protocols must use the address sent to workers.
+    match bind_at(addr, !run_node, run_node).await {
+        Ok(listeners) => Ok(listeners),
+        Err(wildcard_error) => {
+            let Some(ip) = fallback() else { return Err(wildcard_error) };
+            bind_at(SocketAddr::new(ip, addr.port()), !run_node, false)
+                .await
+                .with_context(|| format!("fallback after default bind failed ({wildcard_error:#})"))
+        }
+    }
+}
+
+async fn bind_at(
+    addr: SocketAddr,
+    require_tcp: bool,
+    loopback_tcp_fallback: bool,
+) -> Result<(UdpSocket, Option<TcpListener>)> {
+    let udp = UdpSocket::bind(addr).await.with_context(|| format!("cannot listen on udp {addr}"))?;
+    let addr = udp.local_addr()?;
+    let mut tcp = TcpListener::bind(addr).await;
+    // macOS's mDNSResponder can occupy tcp *:53 while VM-backed Docker
+    // forwards pod traffic to a more specific loopback listener.
+    if tcp.is_err() && loopback_tcp_fallback {
+        tcp = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], addr.port()))).await;
+    }
+    match tcp.with_context(|| format!("cannot listen on tcp {addr}")) {
+        Ok(tcp) => Ok((udp, Some(tcp))),
+        Err(error) if require_tcp => Err(error),
+        Err(error) => {
+            eprintln!("apiserver: cluster DNS over TCP disabled: {error:#}");
+            Ok((udp, None))
         }
     }
 }
@@ -467,6 +518,32 @@ fn build_reply(query: &[u8], question_end: usize, _qtype: u16, answers: Option<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dedicated_dns_recovers_from_wildcard_bind_conflicts() {
+        let stub_addr = SocketAddr::from(([127, 0, 0, 53], 0));
+        // A conflict on either protocol must select the same fallback for both.
+        let check_fallback = |port| async move {
+            let wildcard = SocketAddr::from(([0, 0, 0, 0], port));
+            let expected = SocketAddr::from(([127, 0, 0, 1], port));
+            let (udp, tcp) = bind_default(wildcard, false, || Some(expected.ip())).await.unwrap();
+            assert_eq!(udp.local_addr().unwrap(), expected);
+            assert_eq!(tcp.unwrap().local_addr().unwrap(), expected);
+        };
+        let udp_stub = UdpSocket::bind(stub_addr).await.unwrap();
+        check_fallback(udp_stub.local_addr().unwrap().port()).await;
+        drop(udp_stub);
+        let tcp_stub = TcpListener::bind(stub_addr).await.unwrap();
+        let addr = tcp_stub.local_addr().unwrap();
+        check_fallback(addr.port()).await;
+
+        let error = bind(Listen::Address(addr), false, || panic!("explicit DNS must not retry"))
+            .await.unwrap_err();
+        assert!(error.to_string().contains(&format!("cannot listen on tcp {addr}")), "{error:#}");
+        // The failed pair released its UDP socket.
+        UdpSocket::bind(addr).await.unwrap();
+    }
 
     fn query(name: &str, qtype: u16) -> Vec<u8> {
         let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];

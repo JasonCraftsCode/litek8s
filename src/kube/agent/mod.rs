@@ -1960,7 +1960,7 @@ pub fn local_addresses() -> Vec<String> {
     local_ipv4_addresses().into_iter().map(|ip| ip.to_string()).collect()
 }
 
-fn local_ipv4_addresses() -> std::collections::BTreeSet<std::net::Ipv4Addr> {
+pub(super) fn local_ipv4_addresses() -> std::collections::BTreeSet<std::net::Ipv4Addr> {
     let mut out = std::collections::BTreeSet::new();
     #[cfg(unix)]
     {

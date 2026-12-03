@@ -445,8 +445,8 @@ enum Command {
         node_name: Option<String>,
         #[arg(long, help = "Directory for the local node agent's pod files")]
         node_dir: Option<PathBuf>,
-        #[arg(long, default_value = "0.0.0.0:53", help = "UDP address for cluster DNS (pods use port 53)")]
-        cluster_dns: std::net::SocketAddr,
+        #[arg(long, help = "UDP and TCP address for cluster DNS (default 0.0.0.0:53, pods use port 53)")]
+        cluster_dns: Option<std::net::SocketAddr>,
         #[arg(long, help = "Do not serve cluster DNS")]
         no_cluster_dns: bool,
         #[arg(long, help = "Extra port on the listen address for pods (kubernetes.default.svc:443); 0 disables it. Default 443, none when this node listens on LoadBalancer ports (an ingress wants 443; pods reach the API through its ClusterIP)")]
@@ -970,7 +970,11 @@ pub async fn run() -> Result<()> {
                 run_node: !no_node,
                 node_name,
                 node_dir,
-                cluster_dns: (!no_cluster_dns).then_some(cluster_dns),
+                cluster_dns: match (no_cluster_dns, cluster_dns) {
+                    (true, _) => crate::kube::dns::Listen::Disabled,
+                    (false, Some(addr)) => crate::kube::dns::Listen::Address(addr),
+                    (false, None) => crate::kube::dns::Listen::Default,
+                },
                 in_cluster_port: in_cluster_port_for(in_cluster_port, !disable_loadbalancer_ports),
                 runtime,
                 integrations,
