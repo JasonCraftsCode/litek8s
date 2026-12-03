@@ -22,7 +22,7 @@ Unit tests live next to the code (`#[cfg(test)]`). `tests/kube_apiserver.rs` exe
 
 Kubernetes compatibility corpus (needs kubectl, perl, python3; L4 needs helm):
 ```bash
-dev/dev/cargo run --release -- apiserver --kubeconfig /tmp/litek8s.kubeconfig &
+dev/cargo run --release -- apiserver --kubeconfig /tmp/litek8s.kubeconfig &
 KUBECONFIG=/tmp/litek8s.kubeconfig compat/run.sh --tiers L0,L1
 compat/baseline-k3d.sh          # reference score on real k3s; every case must pass there
 ```
