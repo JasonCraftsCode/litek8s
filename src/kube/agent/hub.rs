@@ -201,7 +201,7 @@ impl AgentHub {
             Ok(Ok(Some(Frame::Control(Message::Hello { node, features })))) => (node, features),
             _ => bail!("agent did not say hello"),
         };
-        let (node, features) = node;
+        let (mut node, features) = node;
         let local_backing = features.iter().any(|feature| feature == super::protocol::LOCAL_BACKING_FEATURE);
         let node_name = util::name(&node);
         if node_name.is_empty() {
@@ -224,6 +224,10 @@ impl AgentHub {
             && api.get_object(crate::kube::controllers::csi::GROUP, "csinodes", "", &node_name).is_some()
         {
             super::csi::server::update_node(&api, &node_name, &[])?;
+        }
+        let dra_enabled = api.integrations().enable_dra && features.iter().any(|feature| feature == super::dra::FEATURE);
+        if api.integrations().enable_dra {
+            node["metadata"]["annotations"][crate::kube::controllers::dra::NODE_ENABLED] = json!(if dra_enabled { "true" } else { "false" });
         }
         if expected == super::kube_router::PROFILE {
             let mut initial = node.clone();
@@ -274,6 +278,7 @@ impl AgentHub {
                 csi_enabled: api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE),
                 service_snapshot,
                 device_plugin_reports,
+                dra_enabled,
             }))
             .await;
         let policies = features.iter().any(|f| f == netpol::FEATURE);
@@ -600,14 +605,18 @@ fn overlay_report(api: &ApiState, node: &str, report: &relay::Reports) {
 
 /// The part of a pod the agent acts on; status changes are not resent.
 fn pod_fingerprint(pod: &Value) -> Value {
-    json!({
+    let mut fingerprint = json!({
         "spec": pod.get("spec"),
         "deletionTimestamp": pod.pointer("/metadata/deletionTimestamp"),
         "deletionGracePeriodSeconds": pod.pointer("/metadata/deletionGracePeriodSeconds"),
         "labels": pod.pointer("/metadata/labels"),
         "annotations": pod.pointer("/metadata/annotations"),
         "csiProtected": crate::kube::controllers::csi::pod_protected(pod),
-    })
+    });
+    if crate::kube::controllers::dra::pod_protected(pod) {
+        fingerprint["draProtected"] = json!(true);
+    }
+    fingerprint
 }
 
 /// The NetworkPolicy rules of a node's pods as last sent to its agent, and
@@ -1148,8 +1157,8 @@ async fn handle_message(
         Message::PodStatus { namespace, name, uid, status } => {
             apply_pod_status(api, &namespace, &name, &uid, status);
         }
-        Message::PodTerminated { namespace, name, uid, csi_released } => {
-            api.finish_pod_deletion(node, &namespace, &name, &uid, csi_released);
+        Message::PodTerminated { namespace, name, uid, csi_released, dra_released } => {
+            api.finish_pod_deletion(node, &namespace, &name, &uid, csi_released, dra_released);
         }
         Message::VolumeReclaimed { name, uid } => {
             if let Err(error) = crate::kube::controllers::local_volume::complete_reclaim(api, node, &name, &uid) {
@@ -1202,6 +1211,17 @@ async fn handle_message(
 /// Objects an agent may read: only what pods need.
 fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &str) -> Option<Value> {
     match resource {
+        "dra-claim-context" if api.integrations().enable_dra => {
+            let request: Value = serde_json::from_str(name).ok()?;
+            let pod = api.get_object("", "pods", namespace, request.get("name")?.as_str()?)?;
+            if util::s(&pod, "/spec/nodeName") != node || pod["metadata"]["uid"] != request["uid"] {
+                return None;
+            }
+            Some(match crate::kube::controllers::dra::node_claims(api, &pod) {
+                Ok(claims) => json!({"claims": claims}),
+                Err(error) => json!({"error": error}),
+            })
+        }
         "csi-volume-context" if api.integrations().enable_csi => super::csi::server::volume_context(api, node, namespace, name),
         super::csi::expansion::RESOURCE if api.integrations().enable_csi => super::csi::expansion::handle(api, node, namespace, name),
         // `name`: a `clusterTrustBundle` projection (JSON).
@@ -1407,6 +1427,9 @@ fn apply_pod_status(api: &ApiState, ns: &str, name: &str, uid: &str, mut status:
             if let Some(q) = pod.pointer("/status/qosClass") {
                 status["qosClass"] = q.clone();
             }
+        }
+        if let Some(claims) = pod.pointer("/status/resourceClaimStatuses") {
+            status["resourceClaimStatuses"] = claims.clone();
         }
         let started = newly_started(&pod, &status);
         let waiting = waiting_events(&pod, &status);

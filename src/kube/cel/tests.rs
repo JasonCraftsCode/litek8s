@@ -33,6 +33,75 @@ fn expressions() {
 }
 
 #[test]
+fn bindings_are_lazy_memoized_and_lexically_scoped() {
+    let env = Env::default();
+    let eval = |source| parse::parse_bindings(source, true).unwrap().eval(&env);
+    assert_eq!(eval("cel.bind(unused, 1 / 0, true)"), Ok(Val::Bool(true)));
+    assert_eq!(eval("cel.bind(x, 3, cel.bind(y, x, cel.bind(x, 5, y)))"), Ok(Val::Int(3)));
+    assert_eq!(eval("cel.bind(x, 1 / 0, x == 0 || true)"), Ok(Val::Bool(true)));
+    env.cost.set(0);
+    assert_eq!(eval("cel.bind(x, 1 + 2, x == x)"), Ok(Val::Bool(true)));
+    assert_eq!(env.cost.get(), 4);
+}
+
+#[test]
+fn expression_budget_is_shared_and_cost_cancellation_is_terminal() {
+    let mut env = Env::default();
+    let mut remaining = 5;
+    let rule = compile("object == 3").unwrap();
+    env.vars.insert("object".into(), Val::Int(3));
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining), Ok(Val::Bool(true)));
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining), Ok(Val::Bool(true)));
+    let rule = compile("object + 1 == 4 || true").unwrap();
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining).unwrap_err(), eval::BUDGET_EXCEEDED);
+    assert_eq!(remaining, 0);
+    assert_eq!(env.eval_budgeted(&compile("true").unwrap(), &mut remaining), Ok(Val::Bool(true)));
+}
+
+#[test]
+fn replace_runtime_cost_uses_the_input_rune_count() {
+    let mut env = Env::default();
+    env.vars.insert("input".into(), Val::Str("é".repeat(26)));
+    let rule = compile("input.replace('é', 'longer replacement')").unwrap();
+    // v1.33.13 charges one identifier lookup and ceil(26 * 0.2).
+    let mut remaining = 7;
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining), Ok(Val::Str("longer replacement".repeat(26))));
+    assert_eq!(remaining, 0);
+    let mut remaining = 6;
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining).unwrap_err(), eval::BUDGET_EXCEEDED);
+}
+
+#[test]
+fn optional_comparison_charges_for_the_innermost_value() {
+    let mut env = Env::default();
+    let value = Val::Str("é".repeat(26));
+    let nested = Val::Optional(Some(Box::new(Val::Optional(Some(Box::new(value))))));
+    env.vars.insert("left".into(), nested.clone());
+    env.vars.insert("right".into(), nested);
+    let rule = compile("left == right").unwrap();
+    // Two identifier lookups and ceil(26 * 0.1) for the comparison.
+    let mut remaining = 5;
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining), Ok(Val::Bool(true)));
+    assert_eq!(remaining, 0);
+    let mut remaining = 4;
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining).unwrap_err(), eval::BUDGET_EXCEEDED);
+}
+
+#[test]
+fn composed_variables_have_their_own_call_limit_and_share_the_total() {
+    let mut env = Env { cost_limit: 3, ..Default::default() };
+    env.vars.insert("variables".into(), Val::Variables);
+    env.variables.insert("count".into(), eval::LazyVariable::new(compile("1 + 1 + 1")));
+    let rule = compile("variables.count == 3").unwrap();
+    assert_eq!(rule.eval(&env), Ok(Val::Bool(true)));
+
+    env.reset_variables();
+    let mut remaining = 4;
+    assert_eq!(env.eval_budgeted(&rule, &mut remaining).unwrap_err(), eval::BUDGET_EXCEEDED);
+    assert_eq!(remaining, 0);
+}
+
+#[test]
 fn libraries() {
     let n = json!(null);
     let t = |src: &str| assert_eq!(run(src, n.clone()), Ok(Val::Bool(true)), "{src}");
@@ -47,6 +116,12 @@ fn libraries() {
     t("url('https://example.com:8080/p').getPort() == '8080' && url('https://x.io/a?b=c&b=d').getQuery()['b'] == ['c', 'd']");
     t("!isURL('::') && !isURL('example.com') && isURL('/absolute/path')");
     t("quantity('1Gi').isGreaterThan(quantity('1G')) && quantity('500m').compareTo(quantity('0.5')) == 0");
+    t("semver('1.10.0').isGreaterThan(semver('1.9.0')) && !semver('1.9.0').isGreaterThan(semver('1.9.0'))");
+    t("semver('1.0.0-rc.1').isLessThan(semver('1.0.0')) && semver('1.0.0').compareTo(semver('1.0.0+build')) == 0");
+    t("semver('1.0.0+a') == semver('1.0.0+b') && semver('1.2.3').major() == 1 && semver('1.2.3').minor() == 2 && semver('1.2.3').patch() == 3");
+    t("isSemver('1.2.3-beta.1+build.1') && !isSemver('v1.0.0') && !isSemver('01.0.0') && !isSemver('1.2')");
+    t("isSemver('v1.0.0', true) && isSemver('v1.0', true) && isSemver('01.02.03', true) && isSemver('1.2', true) && semver('v01.02', true) == semver('1.2.0')");
+    t("!isSemver('', true) && !isSemver(' 1.0.0', true) && !isSemver('1.0-alpha', true) && !isSemver('1+build', true)");
     t("quantity('2').add(quantity('500m')) == quantity('2.5') && quantity('1k').asInteger() == 1000 && !isQuantity('1.2.3')");
     t("isIP('10.0.0.1') && ip('10.0.0.1').family() == 4 && ip('::1').isLoopback() && !isIP('::ffff:1.2.3.4')");
     t("cidr('10.0.0.0/8').containsIP('10.1.2.3') && !cidr('10.0.0.0/8').containsIP(ip('11.0.0.1')) && cidr('10.1.0.0/16').masked() == cidr('10.1.0.0/16')");
@@ -60,6 +135,18 @@ fn libraries() {
     t("[1, 2].first().value() == 1 && [].last().hasValue() == false");
     t("type(1) == int && type('a') == string && string(1.5) == '1.5' && int('42') == 42 && bool('true')");
     t("strings.quote('a\"b') == '\"a\\\\\"b\"'");
+    // types.Int(uint64) wraps. 2^63 becomes MinInt64.
+    assert_eq!(run("semver('9223372036854775808.0.0').major()", json!(null)), Ok(Val::Int(i64::MIN)));
+    assert_eq!(run("semver('0.9223372036854775808.0').minor()", json!(null)), Ok(Val::Int(i64::MIN)));
+    assert_eq!(run("semver('0.0.9223372036854775808').patch()", json!(null)), Ok(Val::Int(i64::MIN)));
+}
+
+#[test]
+fn dra_bind_macro_is_opt_in() {
+    let bound = parse::parse_bindings("cel.bind(x, 1, x + 1)", true).unwrap();
+    assert_eq!(bound.eval(&Env::default()).unwrap(), Val::Int(2));
+    let plain = parse::parse("cel.bind(x, 1, x + 1)").unwrap();
+    assert!(plain.eval(&Env::default()).unwrap_err().contains("undeclared reference to 'cel'"));
 }
 
 fn decl(schema: Json) -> std::rc::Rc<check::Decl> {
@@ -116,6 +203,49 @@ fn type_checks() {
     bad("math.greatest(1, 2) == 2", "1:1: undeclared reference to 'math'");
     bad("cel.bind(x, 1, x > 0)", "undeclared reference to 'cel'");
     bad("self.o['x'] == 'a'", "found no matching overload for '_[_]' applied to '(selfType1.o, string)'");
+    bad("semver('1.2.3').major() == 1", "undeclared reference to 'semver'");
+    bad("semver(1).major() == 1", "undeclared reference to 'semver'");
+}
+
+fn check_env(rule: &str, semver: check::SemverLib) -> Result<check::Checked, String> {
+    let d = decl(json!({"type": "object"}));
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert("self".to_string(), check::Var { ty: d.ty(), decl: Some(d) });
+    let p = parse::parse(rule).map_err(|e| e.render(rule))?;
+    check::check_with(&p, &vars, semver)
+}
+
+#[test]
+fn semver_library_follows_the_kubernetes_environment() {
+    let fresh = check_env("isSemver('v1', true)", check::SemverLib::Strict).err().expect("fresh normalize overload");
+    assert!(fresh.contains("no matching overload for 'isSemver'"), "{fresh}");
+    assert!(check_env("isSemver('1.2.3') && semver('1.2.3').major() == 1", check::SemverLib::Strict).is_ok());
+    assert!(check_env("isSemver('v1', true) && semver('v1.0', true) == semver('1.0.0')", check::SemverLib::Normalize).is_ok());
+    let crd = check_env("semver('1.2.3').major() == 1", check::SemverLib::Absent).err().expect("crd semver");
+    assert!(crd.contains("undeclared reference to 'semver'"), "{crd}");
+}
+
+#[test]
+fn absent_domain_presence_keeps_nested_guards() {
+    let attributes = Val::DefaultMap(
+        std::collections::BTreeMap::from([(
+            "known".into(),
+            Val::Map(std::collections::BTreeMap::from([("model".into(), Val::Str("A100".into()))])),
+        )]),
+        Box::new(Val::Map(std::collections::BTreeMap::new())),
+    );
+    let mut env = Env::default();
+    env.vars.insert(
+        "device".into(),
+        Val::Map(std::collections::BTreeMap::from([("attributes".into(), attributes)])),
+    );
+    let run = |src: &str| compile(src).unwrap().eval(&env).unwrap();
+    assert_eq!(run("has(device.attributes.vendor)"), Val::Bool(true));
+    assert_eq!(run("has(device.attributes.known)"), Val::Bool(true));
+    assert_eq!(run("has(device.attributes['vendor'].model)"), Val::Bool(false));
+    assert_eq!(run("has(device.attributes['known'].model)"), Val::Bool(true));
+    assert_eq!(run("'vendor' in device.attributes"), Val::Bool(false));
+    assert_eq!(run("device.attributes.vendor.size() == 0"), Val::Bool(true));
 }
 
 #[test]

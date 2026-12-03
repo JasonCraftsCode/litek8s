@@ -151,6 +151,7 @@ struct Worker<R: PodRuntime> {
     main: Vec<Container>,
     /// Set once every init container has completed.
     initialized: bool,
+    dra: Option<super::dra::Prepared>,
     failed: Option<(String, String)>,
     blocked: Option<(String, String)>,
     start_time: String,
@@ -213,6 +214,7 @@ pub(crate) async fn run<R: PodRuntime>(
             }))
             .collect(),
         initialized: false,
+        dra: None,
         uid,
         tx,
         volumes: None,
@@ -267,7 +269,7 @@ pub(crate) async fn run<R: PodRuntime>(
             // The terminal phase survived an agent restart. Finish cleanup
             // without running the pod again or rewriting its status.
             w.release_completed_devices().await;
-            w.release_completed_csi().await;
+            w.release_completed_resources().await;
         } else if adopted {
             let had_volumes = w.volumes.is_some();
             w.step().await;
@@ -279,7 +281,7 @@ pub(crate) async fn run<R: PodRuntime>(
             w.report().await;
             if matches!(w.phase(), "Succeeded" | "Failed") {
                 w.release_completed_devices().await;
-                w.release_completed_csi().await;
+                w.release_completed_resources().await;
                 resize_at = None;
             }
         }
@@ -415,7 +417,9 @@ impl<R: PodRuntime> Worker<R> {
                     return;
                 }
                 self.notify_stopped().await;
-                if !crate::kube::controllers::csi::pod_protected(&self.pod) {
+                if !crate::kube::controllers::csi::pod_protected(&self.pod)
+                    && !crate::kube::controllers::dra::pod_protected(&self.pod)
+                {
                     return;
                 }
             }
@@ -499,17 +503,43 @@ impl<R: PodRuntime> Worker<R> {
                     || super::csi::NodeVolumes::verify_disabled(&self.agent.config().root_dir).is_ok(),
                     |csi| !csi.has_mounts(&self.uid),
                 );
+            let dra_released = if crate::kube::controllers::dra::pod_protected(&self.pod) {
+                match self.release_dra().await {
+                    Ok(released) => released,
+                    Err(error) => {
+                        eprintln!("node-agent: DRA cleanup {}: {error:#}", self.uid);
+                        false
+                    }
+                }
+            } else {
+                false
+            };
             link.send(Message::PodTerminated {
                 namespace: self.ns.clone(),
                 name: self.name.clone(),
                 uid: self.uid.clone(),
                 csi_released,
+                dra_released,
             }).await;
         }
     }
 
-    async fn release_completed_csi(&mut self) {
-        if !crate::kube::controllers::csi::pod_protected(&self.pod) {
+    async fn release_dra(&self) -> anyhow::Result<bool> {
+        let Some(dra) = &self.agent.dra else { return Ok(false) };
+        let rt = self.agent.runtime();
+        let running = |container: &super::runtime::RuntimeContainer| {
+            (container.running || container.state_unknown) && container.labels.get(LABEL_POD_UID) == Some(&self.uid)
+        };
+        for container in rt.list().await?.iter().filter(|container| running(container)) {
+            rt.stop(&container.id, Duration::from_secs(1)).await?;
+        }
+        anyhow::ensure!(!rt.list().await?.iter().any(running), "Pod still has running containers");
+        dra.cleanup(&self.uid, || false).await?;
+        Ok(true)
+    }
+
+    async fn release_completed_resources(&mut self) {
+        if !crate::kube::controllers::csi::pod_protected(&self.pod) && !crate::kube::controllers::dra::pod_protected(&self.pod) {
             return;
         }
         let result = async {
@@ -537,6 +567,19 @@ impl<R: PodRuntime> Worker<R> {
     fn wake_in(&mut self, delay: Duration) {
         let at = Instant::now() + delay;
         self.wake_at = Some(self.wake_at.map_or(at, |w| w.min(at)));
+    }
+
+    async fn prepare_dra(&self) -> anyhow::Result<super::dra::Prepared> {
+        let dra = self.agent.dra.as_ref().context("DRA is disabled on this node")?;
+        let link = self.agent.link().context("not connected to the API server")?;
+        let request = json!({"name": self.name, "uid": self.uid});
+        let response = link.get("dra-claim-context", &self.ns, &request.to_string()).await?
+            .context("DRA claim context is unavailable")?;
+        if let Some(error) = response["error"].as_str() {
+            anyhow::bail!("{error}");
+        }
+        let claims = serde_json::from_value(response["claims"].clone()).context("invalid DRA claim context")?;
+        dra.prepare(&self.uid, claims).await
     }
 
     fn restart_policy(&self) -> &str {
@@ -810,6 +853,16 @@ impl<R: PodRuntime> Worker<R> {
                         self.wake_in(Duration::from_secs(3));
                         return;
                     }
+                }
+            }
+        }
+        if self.dra.is_none() && crate::kube::controllers::dra::has_claims(&self.pod) {
+            match self.prepare_dra().await {
+                Ok(prepared) => self.dra = Some(prepared),
+                Err(error) => {
+                    self.blocked = Some(("ContainerCreating".into(), format!("DRA preparation failed: {error:#}")));
+                    self.wake_in(Duration::from_secs(3));
+                    return;
                 }
             }
         }
@@ -1878,6 +1931,13 @@ impl<R: PodRuntime> Worker<R> {
         }
         let mut plugin_mounts = device_spec.mounts;
         plugin_mounts.append(&mut mounts);
+        if let Some(dra) = &self.dra {
+            for device in dra.cdi_devices(spec) {
+                if !device_spec.cdi_devices.contains(&device) {
+                    device_spec.cdi_devices.push(device);
+                }
+            }
+        }
         let mut labels = self.labels();
         labels.insert(LABEL_CONTAINER.into(), c.name.clone());
         labels.insert(LABEL_ATTEMPT.into(), c.attempts.to_string());
@@ -2546,6 +2606,7 @@ mod tests {
                 node_ip: "10.0.0.1".into(),
                 devices: Default::default(),
                 enable_csi: false,
+                enable_dra: false,
                 service_dataplane: Default::default(),
             },
         );

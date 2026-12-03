@@ -893,6 +893,7 @@ mod tests {
             node_name: "worker".into(), root_dir: root.path().to_owned(),
             node: json!({"metadata": {"name": "worker"}}), node_ip: "10.0.0.1".into(),
             devices: Default::default(), enable_csi: false,
+            enable_dra: false,
             service_dataplane: Default::default(),
         });
         let session = tokio::spawn(run_local(api.clone(), agent.clone(), 6443));

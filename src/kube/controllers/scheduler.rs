@@ -13,6 +13,7 @@ mod topology;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use hyper::StatusCode;
 use serde_json::{Value, json};
 
 use super::local_volume;
@@ -225,7 +226,7 @@ fn node_affinity_matches(spec: &Value, node: &Value) -> bool {
         .is_none_or(|required| node_selector_matches(required, node))
 }
 
-fn node_selector_matches(selector: &Value, node: &Value) -> bool {
+pub(super) fn node_selector_matches(selector: &Value, node: &Value) -> bool {
     let Some(terms) = selector.get("nodeSelectorTerms").and_then(Value::as_array) else {
         return false;
     };
@@ -340,6 +341,26 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     if !needs_scheduling(api, &pod) {
         return Ok(Outcome::Done);
     }
+    use super::dra;
+    let (pod, dra_claims) = if dra::has_claims(&pod) {
+        if !api.integrations().enable_dra {
+            return unschedulable(api, &pod, "Dynamic Resource Allocation is disabled");
+        }
+        let pod = match dra::resolve_templates(api, &pod)? {
+            Ok(pod) => pod,
+            Err(reason) => return unschedulable(api, &pod, &reason),
+        };
+        let claims = match dra::Claims::load(api, &pod) {
+            Ok(claims) => claims,
+            Err(reason) => {
+                dra::unreserve_pending(api, &pod)?;
+                return unschedulable(api, &pod, &reason);
+            }
+        };
+        (pod, Some(claims))
+    } else {
+        (pod, None)
+    };
     let spec = pod.get("spec").cloned().unwrap_or_else(|| json!({}));
     let daemon = is_daemon_pod(&pod);
 
@@ -478,7 +499,12 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let want_ext = extended_requests(&spec);
     let mut reasons: Vec<String> = Vec::new();
     let owner = controller_uid(&pod);
-    let mut best: Option<((usize, f64, usize), &Value)> = None;
+    struct Placement<'a> {
+        score: (usize, f64, usize),
+        node: &'a Value,
+        claims: Vec<Value>,
+    }
+    let mut best: Option<Placement> = None;
     let volume_constraints = |node: &Value| {
         let node_name = util::name(node);
         if local_volumes.iter().any(|pv| local_volume::backing(pv).is_none_or(|source| !source.fits_node(pv, node))) {
@@ -563,14 +589,27 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         let load = cpu_cap.map(|cap| (used_cpu + want_cpu) as f64 / cap.max(1) as f64).unwrap_or(0.0);
         let siblings = owner.as_ref().map_or(0, |o| on_node.iter().filter(|p| controller_uid(p).as_ref() == Some(o)).count());
         let score = (siblings, load, on_node.len());
+        // Every feasible node is checked. A selector conversion or evaluation
+        // failure aborts the cycle, including when another node already fits.
+        let plan = match dra_claims.as_ref().map(|claims| claims.on_node(node)) {
+            None => Vec::new(),
+            Some(Ok(plan)) => plan,
+            Some(Err(dra::AllocationError::Unschedulable(reason))) => {
+                reasons.push(reason);
+                continue;
+            }
+            Some(Err(dra::AllocationError::Failed(reason))) => {
+                return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", reason));
+            }
+        };
         if score_preferences {
-            candidates.push((score, node));
-        } else if best.as_ref().is_none_or(|(b, _)| score < *b) {
-            best = Some((score, node));
+            candidates.push(Placement { score, node, claims: plan });
+        } else if best.as_ref().is_none_or(|placement| score < placement.score) {
+            best = Some(Placement { score, node, claims: plan });
         }
     }
     if candidates.len() > 1 {
-        let candidate_nodes = || candidates.iter().map(|(_, node)| *node);
+        let candidate_nodes = || candidates.iter().map(|placement| placement.node);
         let spread_scores = soft_spread
             .map(|spread| spread.scores(&nodes, candidate_nodes()))
             .unwrap_or_default();
@@ -587,20 +626,25 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                 + affinity_scores.get(index).copied().unwrap_or(0)
         };
         best = candidates.into_iter().enumerate()
-            .min_by(|(i, (a, _)), (j, (b, _))| {
+            .min_by(|(i, a), (j, b)| {
                 preference(*j).cmp(&preference(*i))
-                    .then_with(|| a.partial_cmp(b).unwrap_or(Ordering::Equal))
+                    .then_with(|| a.score.partial_cmp(&b.score).unwrap_or(Ordering::Equal))
             })
             .map(|(_, candidate)| candidate);
     } else if score_preferences {
         best = candidates.pop();
     }
-    let Some((_, node)) = best else {
+    let Some(Placement { node, claims: dra_plan, .. }) = best else {
         reasons.sort();
         reasons.dedup();
         let message = format!("0/{} nodes are available: {}.", nodes.len(), reasons.join(", "));
-        let updated = preempt(api, &pod, &nodes, &assigned, |node| volume_constraints(node).is_ok(),
-                Some(&mut affinity), hard_spread)?;
+        let updated = if dra_claims.is_some() {
+            dra::unreserve_pending(api, &pod)?;
+            None
+        } else {
+            preempt(api, &pod, &nodes, &assigned, |node| volume_constraints(node).is_ok(),
+                Some(&mut affinity), hard_spread)?
+        };
         let outcome = unschedulable(api, updated.as_ref().unwrap_or(&pod), &message)?;
         return Ok(if topology_blocked || affinity_blocked {
             Outcome::PlacementBlocked { topology: topology_blocked, affinity: affinity_blocked }
@@ -625,6 +669,11 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         if !provision(api, &pvc, node)? {
             return unschedulable(api, &pod, "pod has an unbound local persistentvolumeclaim");
         }
+    }
+    let mut pod = pod;
+    if !dra_plan.is_empty() {
+        dra::reserve(api, &pod, dra_plan)?;
+        dra::protect_pod(&mut pod);
     }
     let bound = api.bind_scheduled_pod(pod, node)?;
     util::record_event(api, &bound, "Normal", "Scheduled", &format!("Successfully assigned {ns}/{name} to {node}"), "default-scheduler");
@@ -1447,7 +1496,7 @@ mod tests {
         schedule(&api, "default", "zero").unwrap();
         assert_eq!(node_of(&api, "zero"), "a");
 
-        api.finish_pod_deletion("a", "default", "holder", &util::uid(&holder), false);
+        api.finish_pod_deletion("a", "default", "holder", &util::uid(&holder), false, false);
         assert!(get_pod(&api, "holder").is_none());
         schedule(&api, "default", "waiting").unwrap();
         assert_eq!(node_of(&api, "waiting"), "a");

@@ -80,6 +80,10 @@ pub struct ServerIntegrations {
     #[arg(skip)]
     #[serde(skip)]
     pub enable_csi: bool,
+    /// DRA is also a node flag on servers with a local agent.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub enable_dra: bool,
 }
 
 impl ServerIntegrations {
