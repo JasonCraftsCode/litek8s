@@ -72,6 +72,7 @@ impl Server {
             in_cluster_port: None,
             runtime: litek8s::kube::agent::RuntimeChoice::Docker,
             node_ip: Some([127, 0, 0, 1].into()),
+            node_ip_v6: None,
             node_external_ip: None,
             loadbalancer_ports: false,
             advertise_address: Some("127.0.0.1".into()),

@@ -399,7 +399,7 @@ fn register_node(api: &ApiState, node: &Value) -> Result<()> {
             if util::s(&updated, "/spec/podCIDR").is_empty() {
                 if let Some(cidr) = node.pointer("/spec/podCIDR") {
                     updated["spec"]["podCIDR"] = cidr.clone();
-                    updated["spec"]["podCIDRs"] = json!([cidr]);
+                    updated["spec"]["podCIDRs"] = node.pointer("/spec/podCIDRs").cloned().unwrap_or_else(|| json!([cidr]));
                 }
             }
             if updated != existing {

@@ -289,11 +289,15 @@ impl Registry {
     }
 }
 
+/// Store records in this group have no public resource type.
+pub(super) const INTERNAL_GROUP: &str = "_litek8s";
+
 /// The resource types a CRD defines, one per served version.
 pub fn crd_types(crd: &Value) -> Result<Vec<ResourceType>> {
     let spec = crd.get("spec").context("CRD has no spec")?;
     let s = |v: &Value, path: &str| v.pointer(path).and_then(Value::as_str).map(str::to_string);
     let group = s(spec, "/group").context("CRD spec.group is required")?;
+    anyhow::ensure!(group != INTERNAL_GROUP, "CRD spec.group is reserved");
     let plural = s(spec, "/names/plural").context("CRD spec.names.plural is required")?;
     let kind = s(spec, "/names/kind").context("CRD spec.names.kind is required")?;
     let singular = s(spec, "/names/singular").unwrap_or_else(|| kind.to_lowercase());

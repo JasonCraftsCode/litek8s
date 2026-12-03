@@ -849,6 +849,7 @@ impl PodRuntime for CriPods {
                     return Ok(SandboxInfo {
                         id: existing.id,
                         ip,
+                        ip_v6: None,
                     });
                 }
             }
@@ -946,7 +947,7 @@ impl PodRuntime for CriPods {
             running: true,
             state_unknown: false,
         });
-        Ok(SandboxInfo { id, ip })
+        Ok(SandboxInfo { id, ip, ip_v6: None })
     }
 
     async fn sandbox_ip(&self, id: &str) -> Result<Option<String>> {

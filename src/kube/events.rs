@@ -1,5 +1,7 @@
 //! The two stored Event representations share a resourceVersion at the API.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use super::defaults::{event_to_core, event_to_v1};
@@ -127,8 +129,38 @@ pub(crate) fn logical(group: &str, own: Option<&Value>, peer: Option<&Value>) ->
                 object["metadata"][field] = value.clone();
             }
         }
+        carry_deletion_propagation(other, resource_version(source), &mut object);
     }
     Some(object)
+}
+
+/// Preserve GC propagation from the deleting row when an unmarked peer has
+/// a strictly newer version. Equal revisions keep the core Event's policy.
+pub(super) fn carry_deletion_propagation(marked: &Value, unmarked_revision: Option<u64>, target: &mut Value) {
+    if resource_version(marked) >= unmarked_revision {
+        return;
+    }
+    let is_propagation = |value: &Value| {
+        matches!(value.as_str(), Some("orphan" | "foregroundDeletion"))
+    };
+    let Some(original) = marked.pointer("/metadata/finalizers").and_then(Value::as_array) else {
+        return;
+    };
+    let mut propagation = original.iter().filter(|value| is_propagation(value)).peekable();
+    if propagation.peek().is_none() {
+        return;
+    }
+    let mut finalizers = target["metadata"]["finalizers"].as_array().cloned().unwrap_or_default();
+    finalizers.retain(|value| !is_propagation(value));
+    finalizers.extend(propagation.cloned());
+    target["metadata"]["finalizers"] = Value::Array(finalizers);
+}
+
+pub(super) type RawPair = [Option<Arc<[u8]>>; 2];
+
+pub(super) fn logical_raw(group: &str, pair: RawPair) -> Option<Value> {
+    let [own, peer] = pair.map(|raw| raw.and_then(|raw| serde_json::from_slice(&raw).ok()));
+    logical(group, own.as_ref(), peer.as_ref())
 }
 
 pub(crate) fn pending_delete(event: &Value) -> bool {

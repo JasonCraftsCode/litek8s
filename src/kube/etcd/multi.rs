@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, watch};
 
-use super::super::{controllers::csi, ha::net::Peers, join, sa_token::TokenSigner, store::Store, tls::ServerTls};
+use super::super::{controllers::csi, ha::net::Peers, join, sa_token::TokenSigner, store::{ObjectKey, Store}, tls::ServerTls};
 use super::{Backend, modification, point, put, uuid, version, wire};
 
 pub(crate) const TERM_HEADER: &str = "x-litek8s-etcd-writer";
@@ -228,6 +228,7 @@ impl Multi {
         base_revision: i64,
     ) -> Result<Self> {
         check_authority(&opts.address)?;
+        verify_single_stack(store)?;
         let keys = &backend.keys;
         let read = || async {
             let response = backend.client.range(point(&keys.identity)).await?;
@@ -407,6 +408,22 @@ impl Multi {
     }
 }
 
+fn verify_single_stack(store: &Store) -> Result<()> {
+    let legacy = ObjectKey::new("networking.k8s.io", "servicecidrs", "", "kubernetes");
+    let has_ipv6 = store.get(&legacy).is_some_and(|cidr| {
+        cidr["spec"]["cidrs"].as_array().is_some_and(|ranges| {
+            ranges.iter().filter_map(Value::as_str).any(|range| {
+                range.split_once('/').is_some_and(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok())
+            })
+        })
+    });
+    // The independent record is written only for the dual-stack profile.
+    // Check it before publishing an identity on a formerly standalone prefix.
+    ensure!(store.get(&join::service_network_profile_key()).is_none() && !has_ipv6,
+        "the stored external dual-stack profile requires a single API server");
+    Ok(())
+}
+
 pub(super) async fn elect(backend: Weak<Backend>) {
     let mut held = None;
     while let Some(backend) = backend.upgrade() {
@@ -442,5 +459,30 @@ impl Backend {
                 _ = multi.lost(term) => eprintln!("apiserver: lost etcd writer term {term}; stopped controllers"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn multi_server_identity_requires_a_single_stack_prefix() -> Result<()> {
+        let store = Store::open(None)?;
+        verify_single_stack(&store)?;
+        let service_cidr = ObjectKey::new("networking.k8s.io", "servicecidrs", "", "kubernetes");
+        let cidrs = |ranges: &[&str]| json!({"metadata": {"name": "kubernetes"}, "spec": {"cidrs": ranges}});
+        store.create(service_cidr.clone(), cidrs(&["10.43.0.0/16"])).unwrap();
+        verify_single_stack(&store)?;
+        store.update(service_cidr.clone(), cidrs(&["10.43.0.0/16", "fd43::/112"]), None).unwrap();
+        assert!(verify_single_stack(&store).is_err());
+        store.delete(&service_cidr, None).unwrap();
+        store.create(join::service_network_profile_key(), json!({
+            "metadata": {"name": "service-network"}, "profile": {"serviceCIDRs": ["10.43.0.0/16", "fd43::/112"]},
+        })).unwrap();
+        assert!(verify_single_stack(&store).is_err());
+        Ok(())
     }
 }

@@ -1575,6 +1575,7 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
         in_cluster_port: Some(443),
         runtime: crate::kube::agent::RuntimeChoice::Crun,
         node_ip: None,
+        node_ip_v6: None,
         node_external_ip: None,
         // The dev sandbox publishes them on the host's loopback (broker).
         loadbalancer_ports: false,
