@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -17,7 +17,7 @@ use super::{Requeue, util};
 use crate::kube::{
     selector::LabelSelector,
     server::{ApiError, ApiState, ScaleSnapshot},
-    store::{ObjectKey, RevisionGuard, resource_version},
+    store::{CommitFence, ObjectKey, RevisionGuard, resource_version},
 };
 use crate::obs::tsdb;
 use metrics::PodSamples;
@@ -29,6 +29,11 @@ const COMPONENT: &str = "horizontal-pod-autoscaler";
 const INTERVAL: Duration = Duration::from_secs(15);
 const AGGREGATE_POLL: Duration = Duration::from_millis(250);
 const MAX_AGGREGATE_REQUESTS: usize = 4;
+const MAX_EVENT_REQUESTS: usize = 4;
+const MAX_PENDING_EVENTS: usize = 64;
+const EVENT_ATTEMPTS: u32 = 3;
+const EVENT_RETRY_DELAY: Duration = Duration::from_millis(250);
+const EVENT_RETRY_WINDOW: Duration = Duration::from_secs(60);
 
 struct Request {
     version: Value,
@@ -47,7 +52,7 @@ struct ScaleSelection {
     group: String,
     version: String,
     plural: String,
-    definition_rv: Option<u64>,
+    definition: Option<RevisionGuard>,
 }
 
 impl ScaleSelection {
@@ -60,7 +65,7 @@ impl ScaleSelection {
             group: resource.group.clone(),
             version: resource.version.clone(),
             plural: resource.plural.clone(),
-            definition_rv: api.scale_definition_rv(resource),
+            definition: api.scale_definition_guard(resource),
         }
     }
 }
@@ -92,11 +97,14 @@ struct CompletedScale {
 
 impl CompletedScale {
     /// Check the storage identities without running a conversion webhook.
-    fn live_objects(&self, api: &ApiState, namespace: &str, name: &str) -> Option<(Value, RevisionGuard)> {
+    fn live_objects(&self, api: &ApiState, namespace: &str, name: &str) -> Option<(Value, CommitFence)> {
         let hpa = api::canonical(api.get_object(GROUP, PLURAL, namespace, name)?);
         let reference = &hpa["spec"]["scaleTargetRef"];
         let resource = api.hpa_scale_resource(reference)?;
-        if util::is_deleting(&hpa) || ScaleSelection::new(api, &hpa, reference, &resource) != self.selection {
+        if util::is_deleting(&hpa)
+            || (resource.custom && self.selection.definition.is_none())
+            || ScaleSelection::new(api, &hpa, reference, &resource) != self.selection
+        {
             return None;
         }
         let key = ObjectKey::new(&resource.group, &resource.plural, namespace, &self.selection.target_name);
@@ -104,22 +112,79 @@ impl CompletedScale {
         if util::is_deleting(&target) || util::uid(&target) != self.target_uid {
             return None;
         }
-        Some((hpa, RevisionGuard { key, rv: resource_version(&target)? }))
+        let fence = CommitFence {
+            guard: Some(RevisionGuard { key, rv: resource_version(&target)? }),
+            guards: self.selection.definition.iter().cloned().collect(),
+            ..CommitFence::default()
+        };
+        Some((hpa, fence))
     }
 }
 
 struct RescaleEvent {
-    hpa_uid: String,
     name: String,
     message: String,
 }
 
-impl RescaleEvent {
-    fn record(&self, api: &ApiState, hpa: &Value) -> bool {
-        match util::record_named_event(api, hpa, &self.name, "Normal", "SuccessfulRescale", &self.message, COMPONENT) {
-            Ok(()) => true,
-            Err(error) => error.is_already_exists(),
+/// Best-effort delivery owned by this leader's controller. Event admission
+/// and retries never occupy the shared reconciliation queue.
+struct EventDelivery {
+    pending: Vec<EventTask>,
+    slots: Arc<Semaphore>,
+}
+
+impl Default for EventDelivery {
+    fn default() -> Self {
+        Self { pending: Vec::new(), slots: Arc::new(Semaphore::new(MAX_EVENT_REQUESTS)) }
+    }
+}
+
+impl EventDelivery {
+    fn enqueue(&mut self, api: &Arc<ApiState>, key: &(String, String), hpa: &Value, event: RescaleEvent) {
+        self.pending.retain(|request| !request.task.is_finished());
+        if self.pending.len() >= MAX_PENDING_EVENTS {
+            return;
         }
+        let (namespace, name) = key.clone();
+        let object = util::event_object(hpa, &event.name, "Normal", "SuccessfulRescale", &event.message, COMPONENT);
+        let uid = util::uid(hpa);
+        let api = api.clone();
+        let slots = self.slots.clone();
+        let epoch = api.leader_epoch();
+        let task = crate::kube::ha::spawn_as_leader(async move {
+            let _ = tokio::time::timeout(EVENT_RETRY_WINDOW, async {
+                for attempt in 0..EVENT_ATTEMPTS {
+                    if attempt > 0 {
+                        tokio::time::sleep(EVENT_RETRY_DELAY * attempt).await;
+                    }
+                    let permit = slots.acquire().await.expect("Event delivery keeps its semaphore open");
+                    if !api.leads() || api.leader_epoch() != epoch
+                        || !api.get_object(GROUP, PLURAL, &namespace, &name)
+                            .is_some_and(|hpa| util::uid(&hpa) == uid && !util::is_deleting(&hpa))
+                        || api.get_object("", "events", &namespace, &event.name).is_some()
+                    {
+                        return;
+                    }
+                    let result = api.create_named_object_as_leader("", "events", &namespace, object.clone(), epoch).await;
+                    drop(permit);
+                    if result.is_ok() || result.is_err_and(|error| error.is_already_exists()) {
+                        return;
+                    }
+                }
+            }).await;
+        });
+        self.pending.push(EventTask { key: key.clone(), task });
+    }
+}
+
+struct EventTask {
+    key: (String, String),
+    task: JoinHandle<()>,
+}
+
+impl Drop for EventTask {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -163,14 +228,14 @@ pub(crate) struct Controller {
     scale_reads: HashMap<(String, String), ScaleRead>,
     scale_writes: HashMap<(String, String), ScaleWrite>,
     completed_scales: HashMap<(String, String), CompletedScale>,
-    pending_events: HashMap<(String, String), Vec<RescaleEvent>>,
+    events: EventDelivery,
 }
 
 impl Controller {
     pub(crate) fn forget(&mut self, namespace: &str, name: &str) {
         let key = (namespace.into(), name.into());
         self.forget_scale_work(&key);
-        self.pending_events.remove(&key);
+        self.events.pending.retain(|request| request.key != key);
     }
 
     fn forget_scale_work(&mut self, key: &(String, String)) {
@@ -232,19 +297,19 @@ impl Controller {
         Some((result, write))
     }
 
-    fn save_completed_scale(&mut self, api: &ApiState, key: &(String, String)) -> Result<Requeue, ApiError> {
+    fn save_completed_scale(&mut self, api: &Arc<ApiState>, key: &(String, String)) -> Result<Requeue, ApiError> {
         let completion = &self.completed_scales[key];
-        let Some((mut hpa, guard)) = completion.live_objects(api, &key.0, &key.1) else {
+        let Some((mut hpa, fence)) = completion.live_objects(api, &key.0, &key.1) else {
             self.completed_scales.remove(key);
             return Ok(Some(AGGREGATE_POLL));
         };
         if hpa.get("status") != Some(&completion.status) {
             hpa["status"] = completion.status.clone();
-            match api.update_status_guarded(GROUP, PLURAL, hpa, guard) {
+            match api.update_status_guarded(GROUP, PLURAL, hpa, fence) {
                 Ok(stored) => hpa = api::canonical(stored),
                 Err(error) if error.is_conflict() || error.is_not_found() => {
-                    // Admission can overlap updates to either object.
-                    // Retry with fresh revisions only for the same pair.
+                    // Retry with fresh object revisions only for the same
+                    // HPA, target and Scale definition.
                     if completion.live_objects(api, &key.0, &key.1).is_none() {
                         self.completed_scales.remove(key);
                     }
@@ -254,20 +319,8 @@ impl Controller {
             }
         }
         let event = self.completed_scales.remove(key).unwrap().event;
-        if !event.record(api, &hpa) {
-            self.pending_events.entry(key.clone()).or_default().push(event);
-        }
+        self.events.enqueue(api, key, &hpa, event);
         Ok(Some(INTERVAL))
-    }
-
-    fn retry_events(&mut self, api: &ApiState, key: &(String, String), hpa: &Value) {
-        if let Some(events) = self.pending_events.get_mut(key) {
-            let uid = util::uid(hpa);
-            events.retain(|event| event.hpa_uid == uid && !event.record(api, hpa));
-            if events.is_empty() {
-                self.pending_events.remove(key);
-            }
-        }
     }
 
     fn complete_scale(
@@ -275,7 +328,7 @@ impl Controller {
         key: (String, String),
         write: ScaleWrite,
         mut status: Status,
-        api: &ApiState,
+        api: &Arc<ApiState>,
         hpa: &Value,
     ) -> Result<Requeue, ApiError> {
         let now = tsdb::now_ms();
@@ -291,7 +344,6 @@ impl Controller {
             target_uid: write.target_uid.clone(),
             status: status.object(hpa, write.desired),
             event: RescaleEvent {
-                hpa_uid: write.selection.hpa_uid.clone(),
                 name: util::event_name(hpa),
                 message: format!("New size: {}; reason: {}", write.desired, write.reason),
             },
@@ -368,7 +420,6 @@ impl Controller {
         let hpa = api::canonical(hpa);
         let mut status = Status::new(&hpa);
         let key = (namespace.to_string(), name.to_string());
-        self.retry_events(api, &key, &hpa);
         if self.completed_scales.contains_key(&key) {
             return self.save_completed_scale(api, &key);
         }
@@ -1290,6 +1341,8 @@ mod tests {
         assert_eq!(hpa["status"]["desiredReplicas"], 3);
         assert!(hpa["status"]["lastScaleTime"].is_string());
         assert_eq!(hpa["metadata"]["annotations"]["test.example/note"], "edited after the scale commit");
+        let event = &mut controller.events.pending[0];
+        tokio::time::timeout(Duration::from_secs(2), &mut event.task).await??;
         let events = api.store().list("", "events", Some("default")).0;
         assert_eq!(events.iter().filter(|event| event["reason"] == "SuccessfulRescale"
             && event["involvedObject"]["uid"] == hpa["metadata"]["uid"]).count(), 1);
@@ -1353,10 +1406,11 @@ mod tests {
             assert_eq!(live["status"]["desiredReplicas"], 3);
             assert_eq!(live["metadata"]["annotations"]["test.example/note"], "edit during retry");
             assert!(controller.completed_scales.is_empty());
-            assert_eq!(controller.pending_events.len(), 1);
+            assert_eq!(controller.events.pending.len(), 1);
 
             assert_eq!(controller.reconcile(&api, "default", "web").await?, Some(INTERVAL));
-            assert!(controller.pending_events.is_empty());
+            let event = &mut controller.events.pending[0];
+            tokio::time::timeout(Duration::from_secs(2), &mut event.task).await??;
             assert_eq!(api.get_object("apps", "deployments", "default", "web").unwrap(), target);
             let after = api.get_object(GROUP, PLURAL, "default", "web").unwrap();
             assert_eq!(after["status"]["lastScaleTime"], live["status"]["lastScaleTime"]);
@@ -1444,7 +1498,7 @@ mod tests {
                     group: String::new(),
                     version: String::new(),
                     plural: String::new(),
-                    definition_rv: None,
+                    definition: None,
                 },
                 hpa_rv: None,
                 target_uid: String::new(),

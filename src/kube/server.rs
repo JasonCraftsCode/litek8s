@@ -4960,30 +4960,63 @@ impl ApiState {
         let generated = name_of(&obj).is_empty();
         self.prepare_create(&rt, ns, &mut obj, true)?;
         let name = name_of(&obj);
-        let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
-        if is_pods(&rt) {
+        let obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
+        self.persist_internal_create(&rt, ns, obj, generated)
+    }
+
+    /// Create a named controller object with cancellable webhook admission.
+    pub(crate) async fn create_named_object_as_leader(
+        self: &Arc<Self>,
+        group: &str,
+        plural: &str,
+        namespace: &str,
+        mut obj: Value,
+        epoch: Option<u64>,
+    ) -> Result<Value, ApiError> {
+        let rt = self.internal_rt(group, plural)?;
+        self.prepare_create(&rt, Some(namespace), &mut obj, true)?;
+        let name = name_of(&obj);
+        let user = controller_user();
+        let attrs = admission::Attributes {
+            rt: &rt, operation: "CREATE", namespace, name: &name, sub: None,
+            old: None, dry_run: false, user: Some(&user),
+        };
+        let obj = admission::admit(self, &attrs, obj).await?;
+        if name_of(&obj) != name {
+            return Err(ApiError::invalid(&rt, &name, "admission changed the object name"));
+        }
+        if !self.leads() || self.leader_epoch() != epoch {
+            return Err(ApiError::from_store(StoreError::Conflict, &rt, &name));
+        }
+        self.persist_internal_create(&rt, Some(namespace), obj, false)
+    }
+
+    fn persist_internal_create(
+        &self, rt: &ResourceType, ns: Option<&str>, mut obj: Value, generated: bool,
+    ) -> Result<Value, ApiError> {
+        if is_pods(rt) {
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
                     defaults::containers(list);
                 }
             }
         }
-        self.track_fields_as(&rt, None, &mut obj, None, CONTROLLER_MANAGER, None);
+        self.track_fields_as(rt, None, &mut obj, None, CONTROLLER_MANAGER, None);
         for _ in 0..5 {
             let name = name_of(&obj);
-            match self.store.create(key_for(&rt, ns, &name), obj.clone()) {
+            match self.store.create(key_for(rt, ns, &name), obj.clone()) {
                 Ok(stored) => {
-                    self.after_write(&rt, &stored);
+                    self.after_write(rt, &stored);
                     return Ok(stored);
                 }
                 Err(StoreError::AlreadyExists) if generated => {
                     let base = meta(&obj).get("generateName").and_then(Value::as_str).unwrap_or_default().to_string();
                     obj["metadata"]["name"] = json!(format!("{base}{}", random_suffix()));
                 }
-                Err(e) => return Err(ApiError::from_store(e, &rt, &name)),
+                Err(e) => return Err(ApiError::from_store(e, rt, &name)),
             }
         }
-        Err(ApiError::from_store(StoreError::AlreadyExists, &rt, &name_of(&obj)))
+        Err(ApiError::from_store(StoreError::AlreadyExists, rt, &name_of(&obj)))
     }
 
     /// Replace an object's spec and metadata (status is kept), guarded by
@@ -5002,9 +5035,8 @@ impl ApiState {
         group: &str,
         plural: &str,
         obj: Value,
-        guard: super::store::RevisionGuard,
+        fence: super::store::CommitFence,
     ) -> Result<Value, ApiError> {
-        let fence = super::store::CommitFence { guard: Some(guard), ..Default::default() };
         self.internal_update(group, plural, obj, Some("status"), fence)
     }
 

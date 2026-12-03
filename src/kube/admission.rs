@@ -827,6 +827,13 @@ mod tests {
 
     /// None when `bind` is not available (no IPv6 loopback).
     async fn server_on(bind: &str, delay: Duration, handler: Handler) -> Option<Server> {
+        gated_server_on(bind, delay, handler, None).await
+    }
+
+    async fn gated_server_on(
+        bind: &str, delay: Duration, handler: Handler,
+        gate: Option<(&'static str, Arc<tokio::sync::Semaphore>)>,
+    ) -> Option<Server> {
         use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
         let ca_key = KeyPair::generate().unwrap();
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -852,16 +859,19 @@ mod tests {
         tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else { return };
-                let (acceptor, handler, seen) = (acceptor.clone(), handler.clone(), recorded.clone());
+                let (acceptor, handler, seen, gate) = (acceptor.clone(), handler.clone(), recorded.clone(), gate.clone());
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(tcp).await else { return };
                     let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                        let (handler, seen) = (handler.clone(), seen.clone());
+                        let (handler, seen, gate) = (handler.clone(), seen.clone(), gate.clone());
                         async move {
                             let path = req.uri().to_string();
                             let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
                             let body: Value = serde_json::from_slice(&body).unwrap_or_default();
                             seen.lock().unwrap().push((path.clone(), body.clone()));
+                            if let Some((route, gate)) = gate && path.split('?').next() == Some(route) {
+                                drop(gate.acquire().await.unwrap());
+                            }
                             tokio::time::sleep(delay).await;
                             let (status, reply) = handler(&path, &body);
                             let bytes = Bytes::from(serde_json::to_vec(&reply).unwrap());
@@ -1841,11 +1851,26 @@ mod tests {
         use crate::kube::controllers::hpa::{Controller, GROUP, PLURAL};
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        for change in ["edit target", "replace target", "replace hpa", "retarget hpa"] {
+        for change in ["edit target", "replace target", "replace hpa", "retarget hpa", "remap scale"] {
             let api = api();
             api.adopt();
-            let (deployment, hpa) = deployment_below_hpa_minimum();
-            api.create_object("apps", "deployments", Some("default"), deployment.clone())?;
+            let (deployment, mut hpa) = deployment_below_hpa_minimum();
+            if change == "remap scale" {
+                api.create_object("apiextensions.k8s.io", "customresourcedefinitions", None, json!({
+                    "metadata": {"name": "widgets.race.example.test"},
+                    "spec": {"group": "race.example.test", "scope": "Namespaced",
+                        "names": {"plural": "widgets", "kind": "Widget"},
+                        "versions": [{"name": "v1", "served": true, "storage": true,
+                            "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}},
+                            "subresources": {"scale": {"specReplicasPath": ".spec.count", "statusReplicasPath": ".status.replicas"}}}]}
+                }))?;
+                api.create_object("race.example.test", "widgets", Some("default"), json!({
+                    "metadata": {"name": "web"}, "spec": {"count": 1, "other": 4}
+                }))?;
+                hpa["spec"]["scaleTargetRef"] = json!({"apiVersion": "race.example.test/v1", "kind": "Widget", "name": "web"});
+            } else {
+                api.create_object("apps", "deployments", Some("default"), deployment.clone())?;
+            }
             api.create_object(GROUP, PLURAL, Some("default"), hpa.clone())?;
             let hooked = api.clone();
             let once = AtomicBool::new(true);
@@ -1869,6 +1894,13 @@ mod tests {
                             let mut live = hooked.get_object(GROUP, PLURAL, "default", "web").unwrap();
                             live["spec"]["scaleTargetRef"]["name"] = json!("other");
                             hooked.update_object(GROUP, PLURAL, live).unwrap();
+                        }
+                        "remap scale" => {
+                            let group = "apiextensions.k8s.io";
+                            let plural = "customresourcedefinitions";
+                            let mut crd = hooked.get_object(group, plural, "", "widgets.race.example.test").unwrap();
+                            crd["spec"]["versions"][0]["subresources"]["scale"]["specReplicasPath"] = json!(".spec.other");
+                            hooked.update_object(group, plural, crd).unwrap();
                         }
                         _ => unreachable!(),
                     }
@@ -1898,17 +1930,27 @@ mod tests {
             if change == "edit target" {
                 assert!(live()["status"]["lastScaleTime"].is_string());
                 assert_eq!(live()["status"]["desiredReplicas"], 3);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while rescale_events() == 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await?;
                 assert_eq!(rescale_events(), 1);
             } else {
                 assert!(live()["status"]["lastScaleTime"].is_null(), "{change}");
                 assert_eq!(rescale_events(), 0, "{change}");
+            }
+            if change == "remap scale" {
+                let target = api.get_object("race.example.test", "widgets", "default", "web").unwrap();
+                assert_eq!(target["spec"], json!({"count": 3, "other": 4}));
+                assert_eq!(live()["status"]["currentReplicas"], 4);
             }
         }
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hpa_scale_continues_while_rescale_events_are_rejected() -> anyhow::Result<()> {
+    async fn hpa_scale_continues_while_rescale_event_admission_is_paused() -> anyhow::Result<()> {
         use crate::kube::controllers::hpa::{Controller, GROUP, PLURAL};
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1917,46 +1959,65 @@ mod tests {
         let (deployment, hpa) = deployment_below_hpa_minimum();
         api.create_object("apps", "deployments", Some("default"), deployment)?;
         api.create_object(GROUP, PLURAL, Some("default"), hpa)?;
-        let reject = Arc::new(AtomicBool::new(true));
-        let blocked = reject.clone();
-        let s = server(Duration::ZERO, Box::new(move |_, body| {
-            if body["request"]["object"]["reason"] == "SuccessfulRescale" && blocked.load(Ordering::Relaxed) {
-                return review(body, json!({"allowed": false, "status": {"code": 403, "message": "rescale Events are blocked"}}));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let reject_once = AtomicBool::new(true);
+        let s = gated_server_on("127.0.0.1:0", Duration::ZERO, Box::new(move |path, body| {
+            if path.starts_with("/events?") && reject_once.swap(false, Ordering::Relaxed) {
+                return review(body, json!({"allowed": false, "status": {"code": 403, "message": "retry this Event"}}));
             }
             review(body, json!({"allowed": true}))
-        })).await;
-        webhook_config(&api, false, "events", json!([url_hook("events.example.test", &s, "/events", json!({
-            "rules": [{"operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["events"]}]
-        }))]));
+        }), Some(("/pause", gate.clone()))).await.unwrap();
+        let rules = json!({"rules": [{"operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["events"]}]});
+        webhook_config(&api, false, "events", json!([
+            url_hook("pause.example.test", &s, "/pause", rules.clone()),
+            url_hook("events.example.test", &s, "/events", rules),
+        ]));
 
         let live = || api.get_object(GROUP, PLURAL, "default", "web").unwrap();
         let replicas = || api.get_object("apps", "deployments", "default", "web").unwrap()["spec"]["replicas"].clone();
+        let attempts = || -> Vec<Value> {
+            s.seen.lock().unwrap().iter().filter(|(path, body)| path.starts_with("/pause?")
+                && body["request"]["object"]["reason"] == "SuccessfulRescale")
+                .map(|(_, body)| body["request"]["object"]["metadata"]["name"].clone()).collect()
+        };
+        let rescale_events = || -> Vec<Value> {
+            api.store().list("", "events", Some("default")).0.into_iter()
+                .filter(|event| event["reason"] == "SuccessfulRescale").collect()
+        };
         let mut controller = Controller::default();
-        controller.reconcile(&api, "default", "web").await?;
+        tokio::time::timeout(Duration::from_secs(2), controller.reconcile(&api, "default", "web")).await??;
         assert_eq!(replicas(), 3);
         assert_eq!(live()["status"]["desiredReplicas"], 3);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while attempts().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+
         let mut hpa = live();
         hpa["spec"]["minReplicas"] = json!(4);
         api.update_object(GROUP, PLURAL, hpa)?;
-
-        controller.reconcile(&api, "default", "web").await?;
+        tokio::time::timeout(Duration::from_secs(2), controller.reconcile(&api, "default", "web")).await??;
         assert_eq!(replicas(), 4);
         assert_eq!(live()["status"]["desiredReplicas"], 4);
-        assert!(api.store().list("", "events", Some("default")).0.iter().all(|event| event["reason"] != "SuccessfulRescale"));
-        reject.store(false, Ordering::Relaxed);
-        controller.reconcile(&api, "default", "web").await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while attempts().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+        assert!(rescale_events().is_empty());
+        gate.add_permits(1);
 
-        let seen = s.seen.lock().unwrap();
-        let attempts: Vec<_> = seen.iter().map(|(_, body)| &body["request"]["object"])
-            .filter(|event| event["reason"] == "SuccessfulRescale")
-            .map(|event| &event["metadata"]["name"]).collect();
-        assert_eq!(attempts.len(), 5);
-        assert_eq!(attempts[0], attempts[1]);
-        assert_eq!(attempts[0], attempts[3]);
-        assert_eq!(attempts[2], attempts[4]);
-        assert_ne!(attempts[0], attempts[2]);
-        let events = api.store().list("", "events", Some("default")).0;
-        let rescale: Vec<_> = events.iter().filter(|event| event["reason"] == "SuccessfulRescale").collect();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while rescale_events().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+        let attempts = attempts();
+        assert_eq!(attempts.len(), 3);
+        assert_ne!(attempts[0], attempts[1]);
+        assert!(attempts[..2].contains(&attempts[2]));
+        let rescale = rescale_events();
         assert_eq!(rescale.len(), 2);
         assert!(rescale.iter().all(|event| event["involvedObject"]["uid"] == live()["metadata"]["uid"]));
         Ok(())

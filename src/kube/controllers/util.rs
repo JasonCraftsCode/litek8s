@@ -383,7 +383,10 @@ pub(crate) fn record_event_counted(api: &ApiState, obj: &Value, type_: &str, rea
 }
 
 pub(crate) fn record_event(api: &ApiState, obj: &Value, type_: &str, reason: &str, message: &str, component: &str) {
-    let _ = record_named_event(api, obj, &event_name(obj), type_, reason, message, component);
+    let ns = s(obj, "/metadata/namespace");
+    let ns = if ns.is_empty() { "default" } else { ns };
+    let event = event_object(obj, &event_name(obj), type_, reason, message, component);
+    let _ = api.create_object("", "events", Some(ns), event);
 }
 
 pub(crate) fn event_name(obj: &Value) -> String {
@@ -393,17 +396,14 @@ pub(crate) fn event_name(obj: &Value) -> String {
     format!("{}.{}", name(obj), hex::encode(suffix))
 }
 
-/// The caller can retry with the same name if the result of creation is uncertain.
-pub(crate) fn record_named_event(api: &ApiState, obj: &Value, event_name: &str, type_: &str, reason: &str, message: &str, component: &str) -> Result<(), ApiError> {
-    let (ns, name) = ns_name(obj);
-    let ns = if ns.is_empty() { "default".to_string() } else { ns };
+pub(crate) fn event_object(obj: &Value, event_name: &str, type_: &str, reason: &str, message: &str, component: &str) -> Value {
     let now = rfc3339(now());
-    let event = json!({
+    json!({
         "apiVersion": "v1",
         "kind": "Event",
         "metadata": {"name": event_name},
         "involvedObject": {
-            "apiVersion": s(obj, "/apiVersion"), "kind": s(obj, "/kind"), "name": name,
+            "apiVersion": s(obj, "/apiVersion"), "kind": s(obj, "/kind"), "name": name(obj),
             "namespace": s(obj, "/metadata/namespace"), "uid": uid(obj),
             "resourceVersion": s(obj, "/metadata/resourceVersion"),
         },
@@ -416,6 +416,5 @@ pub(crate) fn record_named_event(api: &ApiState, obj: &Value, event_name: &str, 
         "firstTimestamp": now,
         "lastTimestamp": now,
         "count": 1,
-    });
-    api.create_object("", "events", Some(&ns), event).map(|_| ())
+    })
 }

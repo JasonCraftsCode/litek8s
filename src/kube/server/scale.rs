@@ -96,11 +96,15 @@ impl ApiState {
         self.storage_version(rt).is_some_and(|(_, storage)| self.scale_webhook_required(rt, &storage))
     }
 
-    pub(crate) fn scale_definition_rv(&self, rt: &ResourceType) -> Option<u64> {
+    pub(crate) fn scale_definition_guard(&self, rt: &ResourceType) -> Option<RevisionGuard> {
         if !rt.custom {
             return None;
         }
-        self.crd(rt).as_deref().and_then(resource_version)
+        let crd = self.crd(rt)?;
+        Some(RevisionGuard {
+            key: ObjectKey::new("apiextensions.k8s.io", "customresourcedefinitions", "", &name_of(&crd)),
+            rv: resource_version(&crd)?,
+        })
     }
 
     /// A scale write that calls a conversion or admission webhook. Built-in
