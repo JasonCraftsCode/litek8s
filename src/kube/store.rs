@@ -149,6 +149,12 @@ impl CommitFence {
     }
 }
 
+struct LocalPreconditions<'a> {
+    expected_rv: Option<u64>,
+    peer_revision: Option<&'a (ObjectKey, u64)>,
+    absent: Option<&'a ObjectKey>,
+}
+
 /// One store mutation, self-contained: its preconditions are checked when
 /// it is applied. In HA mode this is what the Raft log carries, so every
 /// server applies the same mutations in the same order and assigns the same
@@ -862,7 +868,11 @@ impl Store {
                 mutation.precondition = precondition;
                 replicator.replicate(mutation)
             }
-            None => self.apply_local(kind, key, object, expected_rv, fence.revisions(), (precondition.as_ref(), None), true),
+            None => self.apply_local(kind, key, object, fence.revisions(), LocalPreconditions {
+                expected_rv,
+                peer_revision: precondition.as_ref(),
+                absent: None,
+            }, true),
         }
     }
 
@@ -888,9 +898,13 @@ impl Store {
             None => None,
         };
         self.apply_local(
-            mutation.kind, mutation.key.clone(), object, mutation.expected_rv,
+            mutation.kind, mutation.key.clone(), object,
             mutation.guard.iter().chain(&mutation.guards),
-            (mutation.precondition.as_ref(), mutation.absent.as_ref()),
+            LocalPreconditions {
+                expected_rv: mutation.expected_rv,
+                peer_revision: mutation.precondition.as_ref(),
+                absent: mutation.absent.as_ref(),
+            },
             check_ports,
         )
     }
@@ -900,13 +914,12 @@ impl Store {
         kind: MutationKind,
         key: ObjectKey,
         object: Option<Value>,
-        expected_rv: Option<u64>,
         guards: impl Iterator<Item = &'a RevisionGuard>,
-        (precondition, absent): (Option<&(ObjectKey, u64)>, Option<&ObjectKey>),
+        LocalPreconditions { expected_rv, peer_revision, absent }: LocalPreconditions<'_>,
         check_ports: bool,
     ) -> Result<Value, StoreError> {
         let mut inner = self.inner.lock().unwrap();
-        if let Some((other, rv)) = precondition
+        if let Some((other, rv)) = peer_revision
             && inner.objects.get(other).map(|stored| stored.rv) != Some(*rv)
         {
             return Err(StoreError::Conflict);
