@@ -205,7 +205,9 @@ CSI filesystem PVs support whole-volume mounts, `subPath` and
 and inline ephemeral CSI are follow-up work.
 
 CSI subpath preparation requires Linux `openat2` (Linux 5.6 or newer).
-Automatic creation copies the volume root's permissions. If a set-ID bit
+Automatic creation copies the volume root's permissions and publishes each
+new directory with `renameat2(RENAME_NOREPLACE)` after verifying the mode.
+If a set-ID bit
 differs from the mode Linux would inherit, the agent uses the kernel's
 directory creation event to restore permissions on the created inode.
 On a kernel or filesystem that cannot report and open that inode by

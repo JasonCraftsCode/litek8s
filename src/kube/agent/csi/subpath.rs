@@ -2,7 +2,7 @@
 //! to a node-owned path before handing it to the container runtime.
 
 use std::borrow::Cow;
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -169,6 +169,11 @@ fn directory_mode(mode: u32) -> libc::mode_t {
 }
 
 fn mkdir_with_mode(parent: &File, name: &OsStr, mode: libc::mode_t) -> io::Result<()> {
+    // Prepare the mode on a temporary sibling. A failed chmod, a lost
+    // notification or a parent mode change must never leave a partially
+    // created directory at the name another Pod will resolve.
+    let temporary = CString::new(format!(".litek8s-subpath-{}", super::super::crun::image::random_hex(16)))?;
+    let name = CString::new(name.as_encoded_bytes())?;
     let inherited = parent.metadata()?.mode() & libc::S_ISGID;
     let set_id = mode & (libc::S_ISUID | libc::S_ISGID);
     // mkdirat inherits setgid from the immediate parent and cannot set the
@@ -183,18 +188,43 @@ fn mkdir_with_mode(parent: &File, name: &OsStr, mode: libc::mode_t) -> io::Resul
     } else {
         None
     };
-    let name = CString::new(name.as_encoded_bytes())?;
-    // SAFETY: parent is a confined directory and name is one path component.
-    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) } != 0 {
-        let error = io::Error::last_os_error();
-        return if error.kind() == io::ErrorKind::AlreadyExists {
-            Ok(())
-        } else {
-            Err(error)
-        };
+    // SAFETY: parent is a confined directory and temporary is one component.
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), temporary.as_ptr(), mode) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    if let Some((mount, events)) = creation {
-        chmod_created(&mount, events, mode)?;
+    let result = (|| {
+        if let Some((mount, events)) = creation {
+            chmod_created(&mount, events, mode)?;
+        }
+        publish_directory(parent, &temporary, &name, mode)
+    })();
+    // The only cleanup is rmdir of our unique temporary name. Files and
+    // directories placed inside it by another process are left intact.
+    // SAFETY: temporary is a single generated name inside parent.
+    unsafe { libc::unlinkat(parent.as_raw_fd(), temporary.as_ptr(), libc::AT_REMOVEDIR) };
+    result
+}
+
+fn publish_directory(parent: &File, temporary: &CStr, name: &CStr, mode: libc::mode_t) -> io::Result<()> {
+    let staged = Path::new(OsStr::from_bytes(temporary.to_bytes()));
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    let staged = open_beneath(parent, staged, flags)?.metadata()?;
+    if directory_mode(staged.mode()) != mode {
+        return Err(io::Error::other("staged CSI subPath mode differs from the volume root"));
+    }
+    // SAFETY: both paths are individual names in the same pinned directory.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_renameat2, parent.as_raw_fd(), temporary.as_ptr(),
+            parent.as_raw_fd(), name.as_ptr(), libc::RENAME_NOREPLACE,
+        )
+    } < 0 {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(error) };
+    }
+    let published = open_beneath(parent, Path::new(OsStr::from_bytes(name.to_bytes())), flags)?.metadata()?;
+    if (staged.dev(), staged.ino()) != (published.dev(), published.ino()) || directory_mode(published.mode()) != mode {
+        return Err(io::Error::other("staged CSI subPath changed before publication"));
     }
     Ok(())
 }
@@ -233,11 +263,23 @@ fn watch_creation(parent: &File) -> io::Result<File> {
 
 fn chmod_created(parent: &File, mut events: File, mode: libc::mode_t) -> io::Result<()> {
     let mut buffer = [0; 8192];
-    let n = events.read(&mut buffer)?;
     // SAFETY: gettid takes no arguments and does not access user memory.
     let thread = unsafe { libc::gettid() };
-    let handle = created_directory_handle(&buffer[..n], thread)
-        .ok_or_else(|| io::Error::other("could not identify the created CSI subPath directory"))?;
+    // The creation event is queued before mkdir returns, potentially after
+    // events from other threads. Bound the number of reads under contention.
+    for _ in 0..512 {
+        let n = events.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(handle) = created_directory_handle(&buffer[..n], thread) {
+            return chmod_handle(parent, handle, mode);
+        }
+    }
+    Err(io::Error::other("could not identify the created CSI subPath directory"))
+}
+
+fn chmod_handle(parent: &File, handle: &[u8], mode: libc::mode_t) -> io::Result<()> {
     // SAFETY: handle contains the complete record, including its variable
     // bytes. open_by_handle_at reads the record and opens it on parent's mount.
     let fd = unsafe {
@@ -507,6 +549,25 @@ mod tests {
             directory_mode(fs::metadata(volume.join("fresh/nested")).unwrap().mode()),
             mode
         );
+    }
+
+    #[test]
+    fn csi_subpath_does_not_publish_a_directory_with_an_unexpected_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = File::open(dir.path()).unwrap();
+        let staged = dir.path().join("temporary");
+        let destination = dir.path().join("destination");
+        fs::create_dir(&staged).unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(publish_directory(&parent, c"temporary", c"destination", 0o2755).is_err());
+        assert!(!destination.exists());
+        assert!(staged.exists());
+
+        fs::create_dir(&destination).unwrap();
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).unwrap();
+        publish_directory(&parent, c"temporary", c"destination", 0o755).unwrap();
+        assert_eq!(directory_mode(fs::metadata(&destination).unwrap().mode()), 0o700);
+        assert!(staged.exists());
     }
 
     #[test]
