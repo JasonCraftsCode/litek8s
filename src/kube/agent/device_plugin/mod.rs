@@ -73,9 +73,8 @@ fn read_checkpoint(path: &Path) -> Result<Checkpoint> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Checkpoint::default()),
         Err(err) => return Err(err).context("read device plugin allocation checkpoint"),
     };
-    if bytes.is_empty() {
-        return Ok(Checkpoint::default());
-    }
+    // An empty or truncated file is a decode error. Treating it as "no
+    // owners" would let the next registration hand out a live device again.
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).context("decode device plugin allocation checkpoint")?;
     if let Some(object) = value.as_object()
@@ -233,11 +232,17 @@ impl Manager {
             "device plugin endpoint is not a Unix socket"
         );
         let client = Arc::new(GrpcClient::unix(socket));
-        let options = rpc(
+        // Stock kubelet applies its ten-second limit to dialing and calls
+        // GetDevicePluginOptions with a background context.
+        client
+            .establish(RPC_TIMEOUT)
+            .await
+            .context("dial device plugin")?;
+        let options = rpc_deadline(
             &client,
             "/v1beta1.DevicePlugin/GetDevicePluginOptions",
             api::Empty {},
-            RPC_TIMEOUT,
+            None,
         )
         .await?;
 
@@ -398,29 +403,39 @@ impl Manager {
         reusable_init: &[&str],
         spec: &mut ContainerSpec,
     ) -> Result<()> {
+        if !self.requests_plugin_device(container) {
+            return Ok(());
+        }
         let _allocation = self.allocate.lock().await;
         self.prepare_locked(uid, name, container, reusable_init, spec, true)
             .await
     }
 
     /// Allocate every init and app container before any of them starts.
-    /// Plain init containers lend their devices to later containers, matching
-    /// kubelet admission under the default topology policy. `PreStartContainer`
-    /// stays on the container start path.
+    /// A plain init lends its devices forward. A restartable init inherits
+    /// that loan, then keeps the device from later containers because it is
+    /// still running. `PreStartContainer` stays on the container start path.
+    /// Pods that do not request a plugin device never take the allocation
+    /// lock, so a stalled plugin RPC cannot block them.
     pub(super) async fn admit(
         &self,
         uid: &str,
         init: &[(&str, &serde_json::Value, bool)],
         app: &[(&str, &serde_json::Value)],
     ) -> Result<()> {
+        if init
+            .iter()
+            .all(|(_, container, _)| !self.requests_plugin_device(container))
+            && app
+                .iter()
+                .all(|(_, container)| !self.requests_plugin_device(container))
+        {
+            return Ok(());
+        }
         let _allocation = self.allocate.lock().await;
         let mut reusable = Vec::new();
         for &(name, container, sidecar) in init {
-            let prior: Vec<&str> = if sidecar {
-                Vec::new()
-            } else {
-                reusable.clone()
-            };
+            let prior = reusable.clone();
             let mut spec = ContainerSpec::default();
             self.prepare_locked(uid, name, container, &prior, &mut spec, false)
                 .await?;
@@ -434,6 +449,30 @@ impl Manager {
                 .await?;
         }
         Ok(())
+    }
+
+    fn requests_plugin_device(&self, container: &serde_json::Value) -> bool {
+        let requests = container
+            .pointer("/resources/requests")
+            .and_then(serde_json::Value::as_object);
+        let limits = container
+            .pointer("/resources/limits")
+            .and_then(serde_json::Value::as_object);
+        let mut names = limits
+            .into_iter()
+            .chain(requests)
+            .flat_map(|values| values.keys())
+            .filter(|kind| is_extended_resource(kind) && !self.bundled.provides(kind));
+        let state = self.state.lock().unwrap();
+        names.any(|kind| {
+            state.plugins.contains_key(kind)
+                || state.resources.contains(kind)
+                || state
+                    .held
+                    .values()
+                    .flat_map(|containers| containers.values())
+                    .any(|resources| resources.contains_key(kind))
+        })
     }
 
     async fn prepare_locked(

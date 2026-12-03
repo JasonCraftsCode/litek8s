@@ -43,6 +43,7 @@ struct Calls {
     empty_preference: AtomicBool,
     fail_allocate: AtomicBool,
     allocate_delay_ms: AtomicU64,
+    options_delay_ms: AtomicU64,
 }
 
 struct TestPlugin {
@@ -101,10 +102,20 @@ async fn handle(
     let (parts, body) = request.into_parts();
     let bytes = body.collect().await.unwrap().to_bytes().slice(5..);
     let body = match parts.uri.path().rsplit('/').next().unwrap() {
-        "GetDevicePluginOptions" => success(api::DevicePluginOptions {
-            pre_start_required: true,
-            get_preferred_allocation_available: true,
-        }),
+        "GetDevicePluginOptions" => {
+            assert!(
+                parts.headers.get("grpc-timeout").is_none(),
+                "GetDevicePluginOptions uses a background context"
+            );
+            let delay = calls.options_delay_ms.load(Ordering::Relaxed);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            success(api::DevicePluginOptions {
+                pre_start_required: true,
+                get_preferred_allocation_available: true,
+            })
+        }
         "ListAndWatch" => {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
@@ -1105,6 +1116,214 @@ async fn device_plugin_keeps_devices_while_runtime_state_is_unknown() -> Result<
     assert!(
         matches!(frame, Some(AgentFrame::Control(AgentMessage::PodTerminated { uid, .. })) if uid == "first-pod")
     );
+    assert!(!registration.manager.has_allocations("first-pod"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_plugin_rejects_an_empty_or_corrupt_checkpoint() {
+    let f = Fixture::new();
+    let path = f.root.path().join("device-plugin-allocations.json");
+    std::fs::write(&path, []).unwrap();
+    let empty = match Registration::start(f.dir.clone(), f.root.path(), Arc::default()).await {
+        Ok(_) => panic!("empty checkpoint was accepted"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{empty:#}").contains("decode device plugin allocation checkpoint"),
+        "{empty:#}"
+    );
+    std::fs::write(&path, b"{").unwrap();
+    let corrupt = match Registration::start(f.dir.clone(), f.root.path(), Arc::default()).await {
+        Ok(_) => panic!("corrupt checkpoint was accepted"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{corrupt:#}").contains("decode device plugin allocation checkpoint"),
+        "{corrupt:#}"
+    );
+    std::fs::write(&path, b"{}").unwrap();
+    let restored = Registration::start(f.dir.clone(), f.root.path(), Arc::default())
+        .await
+        .unwrap();
+    assert!(!restored.manager.has_allocations("pod"));
+}
+
+#[tokio::test]
+async fn device_plugin_restartable_init_inherits_a_plain_init_device() -> Result<()> {
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    plugin.health.send_replace(devices(true, false));
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&reg, 2, 1).await;
+    let init = json!({"name": "setup", "resources": {"limits": {RESOURCE: 1}}});
+    let side = json!({"name": "side", "resources": {"limits": {RESOURCE: 1}}});
+    let app = json!({"name": "app", "resources": {"limits": {RESOURCE: 1}}});
+    let error = reg
+        .manager
+        .admit(
+            "pod",
+            &[("setup", &init, false), ("side", &side, true)],
+            &[("app", &app)],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("insufficient healthy devices"),
+        "{error:#}"
+    );
+    assert_eq!(plugin.calls.allocations.load(Ordering::Relaxed), 2);
+    let mut setup = ContainerSpec::default();
+    let mut side_spec = ContainerSpec::default();
+    reg.manager
+        .prepare("pod", "setup", &init, &[], &mut setup)
+        .await?;
+    reg.manager
+        .prepare("pod", "side", &side, &["setup"], &mut side_spec)
+        .await?;
+    assert_eq!(setup.env, ["DEVICE_ID=a"]);
+    assert_eq!(side_spec.env, ["DEVICE_ID=a"]);
+    assert!(prepare(&reg, "pod", "app", &["setup"]).await.is_err());
+    assert!(prepare(&reg, "other", "app", &[]).await.is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_plugin_cpu_only_admission_ignores_a_stalled_plugin() -> Result<()> {
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    plugin
+        .calls
+        .allocate_delay_ms
+        .store(8_000, Ordering::Relaxed);
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&reg, 2, 2).await;
+    let device = json!({"name": "app", "resources": {"limits": {RESOURCE: 1}}});
+    let manager = Arc::clone(&reg.manager);
+    let slow = tokio::spawn(async move {
+        manager
+            .admit("slow", &[], &[("app", &device)])
+            .await
+            .expect("delayed allocation");
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while plugin.calls.allocations.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("stalled Allocate")?;
+    let cpu = json!({"name": "pause", "resources": {"requests": {"cpu": "100m"}}});
+    let started = std::time::Instant::now();
+    reg.manager.admit("cpu", &[], &[("pause", &cpu)]).await?;
+    let mut spec = ContainerSpec::default();
+    reg.manager
+        .prepare("cpu", "pause", &cpu, &[], &mut spec)
+        .await?;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(!reg.manager.has_allocations("cpu"));
+    slow.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_plugin_registration_options_wait_past_the_dial_deadline() -> Result<()> {
+    let f = Fixture::new();
+    let reg = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    plugin
+        .calls
+        .options_delay_ms
+        .store(10_250, Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    let _: api::Empty = rpc(
+        &GrpcClient::unix(f.dir.join("kubelet.sock")),
+        REGISTER,
+        api::RegisterRequest {
+            version: "v1beta1".into(),
+            endpoint: "sample.sock".into(),
+            resource_name: RESOURCE.into(),
+            options: None,
+        },
+        Duration::from_secs(30),
+    )
+    .await?;
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(20));
+    wait_resources(&reg, 2, 2).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_plugin_forced_removal_follows_a_failed_stop() -> Result<()> {
+    use crate::kube::agent::{
+        Agent, AgentConfig, Link,
+        podcert_e2e::FakeRuntime,
+        protocol::{Frame as AgentFrame, Message as AgentMessage},
+        runtime::{LABEL_POD_UID, PodRuntime},
+    };
+
+    let f = Fixture::new();
+    let registration = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    plugin.health.send_replace(devices(true, false));
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&registration, 2, 1).await;
+    let mut spec = prepare(&registration, "first-pod", "app", &[]).await?;
+    spec.labels.insert(LABEL_POD_UID.into(), "first-pod".into());
+    let agent = Agent::with_overlay(
+        FakeRuntime::default(),
+        AgentConfig {
+            node_name: "n1".into(),
+            root_dir: f.root.path().into(),
+            node: json!({"metadata": {"name": "n1"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: Default::default(),
+            enable_csi: false,
+        },
+        None,
+        Some(registration),
+    );
+    let runtime = agent.runtime();
+    runtime.run_container("sandbox", &spec).await?;
+    runtime.stop_fails.store(true, Ordering::Relaxed);
+    // Keep the container listed so deletion cannot finish in adopt().
+    runtime.removal_blocked.store(true, Ordering::Relaxed);
+    let (tx, mut frames) = tokio::sync::mpsc::channel(8);
+    agent.link.send_replace(Some(Arc::new(Link {
+        tx,
+        pending: Default::default(),
+        next_id: Default::default(),
+    })));
+    agent.upsert(json!({
+        "metadata": {
+            "uid": "first-pod", "namespace": "default", "name": "first",
+            "deletionTimestamp": "2026-01-01T00:00:00Z",
+        },
+        "spec": {
+            "nodeName": "n1",
+            "containers": [{"name": "app", "image": "x", "resources": {"limits": {(RESOURCE): 1}}}],
+        },
+    }));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while runtime.stop_attempts.load(Ordering::Relaxed) == 0
+            || runtime.remove_attempts.load(Ordering::Relaxed) < 2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("forced removal after stop failed")?;
+    let registration = agent.device_plugins.as_ref().unwrap();
+    assert!(registration.manager.has_allocations("first-pod"));
+    runtime.removal_blocked.store(false, Ordering::Relaxed);
+    let frame = tokio::time::timeout(Duration::from_secs(12), frames.recv()).await?;
+    assert!(
+        matches!(frame, Some(AgentFrame::Control(AgentMessage::PodTerminated { uid, .. })) if uid == "first-pod")
+    );
+    let registration = agent.device_plugins.as_ref().unwrap();
     assert!(!registration.manager.has_allocations("first-pod"));
     Ok(())
 }

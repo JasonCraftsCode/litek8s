@@ -361,7 +361,11 @@ impl<R: PodRuntime> Worker<R> {
             if !ids.is_empty() {
                 for id in &ids {
                     if remove {
-                        rt.stop(id, Duration::from_secs(1)).await?;
+                        // A stuck stop must still reach forced removal. The
+                        // devices stay allocated until that removal succeeds.
+                        if let Err(error) = rt.stop(id, Duration::from_secs(1)).await {
+                            eprintln!("node-agent: device plugin stop {id} failed, forcing removal: {error:#}");
+                        }
                         rt.remove(id).await?;
                     } else {
                         rt.stop(id, Duration::from_secs(1)).await?;
@@ -1287,6 +1291,12 @@ impl<R: PodRuntime> Worker<R> {
 
     async fn on_exit(&mut self, id: &str) {
         let info = self.agent.runtime().inspect(id).await.ok().flatten();
+        // A live workload, or a CRI state that does not prove an exit, keeps
+        // its attempt. Inventing exit code 137 here would start another one
+        // on the same exclusive device.
+        if info.as_ref().is_some_and(|info| info.running || info.state_unknown) {
+            return;
+        }
         if self.sandbox.as_ref().is_some_and(|s| s.id == id) {
             if self.sandbox_stopped {
                 return;

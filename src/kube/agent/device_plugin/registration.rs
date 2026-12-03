@@ -169,29 +169,31 @@ async fn register(
     let (status, message) = if request.method() != Method::POST || request.uri().path() != REGISTER
     {
         ("12", "unknown device plugin registration method")
+    } else if !request
+        .headers()
+        .get("content-type")
+        .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"))
+    {
+        ("3", "device plugin registration rejected")
     } else {
-        let result = tokio::time::timeout(RPC_TIMEOUT, async {
-            ensure!(
-                request
-                    .headers()
-                    .get("content-type")
-                    .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc")),
-                "registration requires a gRPC request"
-            );
-            let request = decode(request.into_body()).await?;
-            let manager = manager
-                .upgrade()
-                .context("device plugin registrar is stopping")?;
-            manager.register(&dir, request).await
-        })
-        .await;
-        match result {
-            Ok(Ok(())) => ("0", ""),
+        // Reading the Register request stays bounded. Dialing has its own
+        // limit inside register, and GetDevicePluginOptions does not.
+        match tokio::time::timeout(RPC_TIMEOUT, decode(request.into_body())).await {
+            Err(_) => ("4", "device plugin registration timed out"),
             Ok(Err(error)) => {
                 eprintln!("node-agent: device plugin registration rejected: {error:#}");
                 ("3", "device plugin registration rejected")
             }
-            Err(_) => ("4", "device plugin registration timed out"),
+            Ok(Ok(decoded)) => match manager.upgrade() {
+                None => ("3", "device plugin registration rejected"),
+                Some(manager) => match manager.register(&dir, decoded).await {
+                    Ok(()) => ("0", ""),
+                    Err(error) => {
+                        eprintln!("node-agent: device plugin registration rejected: {error:#}");
+                        ("3", "device plugin registration rejected")
+                    }
+                },
+            },
         }
     };
 

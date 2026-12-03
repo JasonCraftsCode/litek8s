@@ -1069,12 +1069,12 @@ impl PodRuntime for CriPods {
                 ..Default::default()
             }));
         }
-        Ok(self
-            .container_status(id)
-            .await?
-            .map(|status| ContainerInfo {
-                running: status.state() == api::ContainerState::ContainerRunning,
-                exit_code: (status.state() == api::ContainerState::ContainerExited)
+        Ok(self.container_status(id).await?.map(|status| {
+            let state = status.state();
+            ContainerInfo {
+                running: state == api::ContainerState::ContainerRunning,
+                state_unknown: state == api::ContainerState::ContainerUnknown,
+                exit_code: (state == api::ContainerState::ContainerExited)
                     .then_some(i64::from(status.exit_code)),
                 oom_killed: status.reason == "OOMKilled",
                 started_at: timestamp(status.started_at),
@@ -1085,7 +1085,8 @@ impl PodRuntime for CriPods {
                     status.image_ref
                 },
                 error: (!status.message.is_empty()).then_some(status.message),
-            }))
+            }
+        }))
     }
 
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
@@ -1319,9 +1320,10 @@ impl PodRuntime for CriPods {
                 tokio::select! {
                     _ = tick.tick() => {}
                     Some(id) = rx.recv() => {
-                        let mut known = rt.inner.known.lock().unwrap();
-                        if let Some(item) = known.get_mut(&id).filter(|item| item.running) {
-                            item.running = false;
+                        // Leave `running` set until a list proves the stop.
+                        // An unknown status can then still deliver the exit.
+                        let known = rt.inner.known.lock().unwrap();
+                        if known.get(&id).is_some_and(|item| item.running) {
                             pending.push_back(id);
                         }
                         continue;
@@ -1339,12 +1341,12 @@ impl PodRuntime for CriPods {
                 let mut known = rt.inner.known.lock().unwrap();
                 let observed = items
                     .iter()
-                    .map(|item| (item.id.as_str(), item.running))
+                    .map(|item| (item.id.as_str(), (item.running, item.state_unknown)))
                     .collect::<HashMap<_, _>>();
                 pending.extend(known.values_mut().filter_map(|item| {
                     if item.running
                         && before.contains(&item.id)
-                        && observed.get(item.id.as_str()) != Some(&true)
+                        && list_entry_proves_stop(observed.get(item.id.as_str()).copied())
                     {
                         item.running = false;
                         Some(item.id.clone())
@@ -1605,6 +1607,16 @@ fn observed_container(state: api::ContainerState) -> (bool, bool) {
     }
 }
 
+/// A list observation proves a previously running container stopped.
+/// `None` means the container was absent from that successful list.
+/// Unknown does not prove a stop, so the same exclusive device stays put.
+fn list_entry_proves_stop(observed: Option<(bool, bool)>) -> bool {
+    match observed {
+        Some((running, state_unknown)) => !running && !state_unknown,
+        None => true,
+    }
+}
+
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1648,5 +1660,13 @@ mod observed_state_tests {
             observed_container(api::ContainerState::ContainerCreated),
             (false, false)
         );
+    }
+
+    #[test]
+    fn unknown_list_observation_does_not_prove_stop() {
+        assert!(!list_entry_proves_stop(Some((false, true))));
+        assert!(!list_entry_proves_stop(Some((true, false))));
+        assert!(list_entry_proves_stop(Some((false, false))));
+        assert!(list_entry_proves_stop(None));
     }
 }

@@ -24,6 +24,8 @@ pub(super) struct FakeRuntime {
     pub(super) removal_blocked: std::sync::atomic::AtomicBool,
     pub(super) stop_attempts: std::sync::atomic::AtomicUsize,
     pub(super) remove_attempts: std::sync::atomic::AtomicUsize,
+    /// `stop` fails while the workload is still alive. Removal must still run.
+    pub(super) stop_fails: std::sync::atomic::AtomicBool,
     /// List reports the container, but not whether it is still running.
     pub(super) state_unknown: std::sync::atomic::AtomicBool,
 }
@@ -68,6 +70,9 @@ impl PodRuntime for FakeRuntime {
     }
     async fn stop(&self, _: &str, _: Duration) -> Result<()> {
         self.stop_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.stop_fails.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("container still has live processes");
+        }
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {

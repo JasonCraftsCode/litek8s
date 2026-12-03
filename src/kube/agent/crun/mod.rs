@@ -12,7 +12,8 @@
 //! - Lifecycle: one small shim process per container ([`shim`]) creates and
 //!   starts it with crun, owns its output (CRI log files, [`logs`]) and its
 //!   exit status, so containers and their exit codes survive an agent
-//!   restart. The agent learns about exits from a pidfd per shim.
+//!   restart. The agent learns about exits from a pidfd per shim, after the
+//!   workload cgroup is empty.
 //!
 //! State lives under `<node dir>/crun` (metadata, bundles, logs, volumes,
 //! images, address reservations) and `/run/litek8s` (crun's state, the IPC
@@ -409,9 +410,11 @@ impl CrunPods {
         });
     }
 
-    /// Tell the agent when the container's shim exits.
+    /// Tell the agent when the shim is gone and its workload cgroup is empty.
+    /// A dead shim with processes still in the cgroup is not an exit.
     fn watch_exit(&self, id: String, pid: i32) {
         let tx = self.inner.exits_tx.clone();
+        let cgroup = self.container_meta(&id).map(|meta| self.cgroup_dir(&meta.cgroup));
         #[cfg(target_os = "linux")]
         {
             match sys::pidfd_open(pid) {
@@ -420,17 +423,25 @@ impl CrunPods {
                         if let Ok(afd) = tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE) {
                             let _ = afd.readable().await;
                         }
+                        wait_until_cgroup_clear(cgroup).await;
                         let _ = tx.send(id);
                     });
                 }
                 Err(_) => {
-                    let _ = tx.send(id);
+                    tokio::spawn(async move {
+                        wait_until_cgroup_clear(cgroup).await;
+                        let _ = tx.send(id);
+                    });
                 }
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (pid, tx.send(id));
+            let _ = pid;
+            tokio::spawn(async move {
+                wait_until_cgroup_clear(cgroup).await;
+                let _ = tx.send(id);
+            });
         }
     }
 
@@ -706,6 +717,17 @@ impl CrunPods {
 
     fn cgroup_dir(&self, rel: &str) -> PathBuf {
         self.inner.cgroup_root.join(rel.trim_start_matches('/'))
+    }
+}
+
+/// A missing cgroup is empty. A read error is not proof that it stopped.
+async fn wait_until_cgroup_clear(cgroup: Option<PathBuf>) {
+    let Some(cgroup) = cgroup else { return };
+    loop {
+        match cgroup_populated(&cgroup) {
+            Ok(false) => return,
+            Ok(true) | Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
     }
 }
 
@@ -1063,9 +1085,7 @@ impl PodRuntime for CrunPods {
         }
         match std::fs::read_to_string(dir.join("shim.pid")).ok().and_then(|p| p.trim().parse().ok()) {
             Some(pid) => self.watch_exit(id.clone(), pid),
-            None => {
-                let _ = self.inner.exits_tx.send(id.clone());
-            }
+            None => self.watch_cgroup(id.clone(), self.cgroup_dir(&meta.cgroup)),
         }
         Ok(id)
     }
@@ -1468,6 +1488,50 @@ mod device_plugin_teardown_tests {
         assert!(tokio::time::timeout(Duration::from_millis(150), exits.recv()).await.is_err());
         std::fs::write(&events, "populated 0\nfrozen 0\n")?;
         let exited = tokio::time::timeout(Duration::from_secs(2), exits.recv()).await?.context("adopted workload exit")?;
+        assert_eq!(exited, id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn device_plugin_crun_waits_for_an_empty_cgroup_after_the_shim_dies() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (exits_tx, exits_rx) = mpsc::unbounded_channel();
+        let runtime = CrunPods {
+            inner: Arc::new(Inner {
+                root: root.path().into(),
+                cgroup_root: root.path().join("cgroups"),
+                crun: "/bin/sh".into(),
+                state_root: root.path().join("state"),
+                images: Arc::new(image::ImageStore::open(&root.path().join("images"))?),
+                ipam: None,
+                cni: None,
+                subnet: net::Subnet::parse("10.42.0.0/24")?,
+                mtu: 1500,
+                exits_tx,
+                exits_rx: Mutex::new(Some(exits_rx)),
+                execs: Mutex::default(),
+                hostports: tokio::sync::Mutex::default(),
+                apparmor: false,
+            }),
+        };
+        let id = "shim-dead";
+        let bundle = runtime.container_dir(id);
+        let cgroup = runtime.cgroup_dir("/litek8s/pod/shim-dead");
+        std::fs::create_dir_all(&bundle)?;
+        std::fs::create_dir_all(&cgroup)?;
+        let events = cgroup.join("cgroup.events");
+        std::fs::write(&events, "populated 1\nfrozen 0\n")?;
+        write_json(&bundle.join("meta.json"), &ContainerMeta {
+            id: id.into(), name: "app".into(), labels: HashMap::from([(LABEL_POD_UID.into(), "holding".into())]),
+            sandbox: "sandbox".into(), image_id: "image".into(), cgroup: "/litek8s/pod/shim-dead".into(), process: Value::Null,
+        })?;
+        let mut exits = runtime.inner.exits_rx.lock().unwrap().take().unwrap();
+        // The pid is already gone. The populated cgroup still owns the device.
+        runtime.watch_exit(id.into(), i32::MAX);
+        assert!(tokio::time::timeout(Duration::from_millis(150), exits.recv()).await.is_err());
+        assert!(runtime.container_running(&runtime.container_meta(id).unwrap())?);
+        std::fs::write(&events, "populated 0\nfrozen 0\n")?;
+        let exited = tokio::time::timeout(Duration::from_secs(2), exits.recv()).await?.context("shim exit after the cgroup cleared")?;
         assert_eq!(exited, id);
         Ok(())
     }

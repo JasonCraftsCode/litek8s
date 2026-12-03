@@ -132,6 +132,20 @@ impl GrpcClient {
         Ok(sender)
     }
 
+    /// Bound dialing the way kubelet bounds a device-plugin connection.
+    /// The RPC that follows can use a background context.
+    pub(crate) async fn establish(&self, timeout: Duration) -> Result<()> {
+        tokio::time::timeout(timeout, self.connect())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "timed out dialing gRPC endpoint after {}s",
+                    timeout.as_secs()
+                )
+            })?
+            .map(|_| ())
+    }
+
     async fn request(
         &self,
         path: &str,
