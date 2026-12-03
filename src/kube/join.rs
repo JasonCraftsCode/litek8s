@@ -43,6 +43,9 @@ use super::store::{CommitFence, Mutation, MutationKind, ObjectKey, RevisionGuard
 const TOKEN_PREFIX: &str = "K10";
 /// Header carrying the node password on join and connect.
 pub const PASSWORD_HEADER: &str = "x-litek8s-node-password";
+pub(super) const NEXT_PASSWORD_HEADER: &str = "x-litek8s-next-node-password";
+const WORKER_PASSWORD_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const NEXT_PASSWORD_FILE: &str = "node-password-next";
 /// Header naming the node whose password [`PASSWORD_HEADER`] carries, on
 /// API requests made with the agent token.
 pub const NODE_HEADER: &str = "x-litek8s-node";
@@ -360,6 +363,42 @@ pub(crate) fn authorize_connection(api: &ApiState, authorization: &str, node: &s
             && (kind != Some(TokenKind::WorkerPassword) || secret["metadata"]["annotations"][PASSWORD_AUTH] == "true")
     }).ok_or_else(unauthorized)?;
     Ok((uid, credential_revision))
+}
+
+/// Rotate the credential of this Node incarnation. The next credential is
+/// accepted solely as confirmation when the same rotation already committed.
+pub(super) fn renew_worker_password(
+    api: &ApiState, authorization: &str, node: &str, current: &str, next: &str,
+) -> Result<(), ApiError> {
+    use hyper::StatusCode;
+    let denied = || ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "worker credential no longer matches its Node");
+    if token_kind(api, bearer(authorization)) != Some(TokenKind::WorkerPassword) || !valid_node_name(node) {
+        return Err(denied());
+    }
+    if current.len() < 16 || next.len() != 48 || !next.bytes().all(|byte| byte.is_ascii_hexdigit()) || next == current {
+        return Err(ApiError::bad_request("invalid next worker credential"));
+    }
+    let node_key = ObjectKey::new("", "nodes", "", node);
+    let credential = worker_credential_key(node);
+    for _ in 0..5 {
+        let (node_record, stored) = api.store().event_pair(&node_key, &credential);
+        let (node_rv, object) = node_record.filter(|(_, node)| !util::is_deleting(node)).ok_or_else(denied)?;
+        let (rv, mut stored) = stored.ok_or_else(denied)?;
+        let uid = util::uid(&object);
+        if scoped_password_matches(&stored, next, &uid) {
+            return Ok(());
+        }
+        if !scoped_password_matches(&stored, current, &uid) {
+            return Err(denied());
+        }
+        stored["data"]["hash"] = json!(password_hash(next));
+        match api.store().update_guarded(credential.clone(), stored, Some(rv), RevisionGuard { key: node_key.clone(), rv: node_rv }) {
+            Ok(_) => return Ok(()),
+            Err(StoreError::Conflict) => continue,
+            Err(_) => return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "could not renew worker credential")),
+        }
+    }
+    Err(ApiError::new(StatusCode::CONFLICT, "Conflict", "worker credential changed during renewal"))
 }
 
 pub(crate) fn worker_credential_key(node: &str) -> super::store::ObjectKey {
@@ -727,6 +766,8 @@ pub struct JoinResponse {
     pub pod_routes_owner: crate::integrations::PodRoutesOwner,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worker_password_auth: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_password_renewal: bool,
 }
 
 /// Header of the agent connection's answer listing the API servers.
@@ -793,6 +834,7 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
         service_dataplane,
         pod_routes_owner: api.integrations().pod_routes_owner,
         worker_password_auth: scoped,
+        worker_password_renewal: scoped,
     };
     Ok(serde_json::to_value(response).unwrap_or_default())
 }
@@ -811,6 +853,7 @@ pub struct Client {
     pub node: String,
     password: String,
     worker_password_auth: bool,
+    worker_password_renewal: bool,
     tls: Option<Arc<rustls::ClientConfig>>,
     dir: PathBuf,
 }
@@ -959,6 +1002,8 @@ impl Client {
         let token = Token::parse(token)?;
         let worker_password_auth = token.secret.starts_with(WORKER_ENROLLMENT)
             && std::fs::read_to_string(dir.join("worker-auth")).is_ok_and(|saved| saved == node);
+        let worker_password_renewal = worker_password_auth
+            && std::fs::read_to_string(dir.join("worker-renewal")).is_ok_and(|saved| saved == node);
         Ok(Self {
             https,
             authority,
@@ -967,6 +1012,7 @@ impl Client {
             node: node.to_string(),
             password: load_or_create(&dir.join("node-password"), 24)?,
             worker_password_auth,
+            worker_password_renewal,
             tls: None,
             dir: dir.to_path_buf(),
         })
@@ -1070,6 +1116,52 @@ impl Client {
         vec![("authorization", format!("Bearer {bearer}")), (PASSWORD_HEADER, self.password.clone()), (NODE_HEADER, self.node.clone())]
     }
 
+    pub(crate) fn worker_password_renewal(&self) -> bool {
+        self.worker_password_auth && self.worker_password_renewal
+    }
+
+    async fn recover_worker_password(&mut self) -> Result<bool> {
+        let pending = self.dir.join(NEXT_PASSWORD_FILE);
+        let next = match super::server::read_private(&pending) {
+            Ok(bytes) => String::from_utf8(bytes)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        let attempt = async {
+            self.ensure_tls().await?;
+            let mut headers = self.credentials();
+            headers.push((NEXT_PASSWORD_HEADER, next.clone()));
+            let (status, _) = request(self.dial(self.tls.as_ref()).await?, &self.authority, "POST",
+                "/apis/agent.litek8s.dev/v1/renew", &headers, Vec::new()).await?;
+            anyhow::ensure!(status == 204, "worker credential renewal returned HTTP {status}");
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(8), attempt).await??;
+        let pending_file = std::fs::File::options().write(true).open(&pending)?;
+        pending_file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()))?;
+        pending_file.sync_all()?;
+        std::fs::rename(&pending, self.dir.join("node-password"))?;
+        self.password = next;
+        std::fs::File::open(&self.dir)?.sync_all()?;
+        Ok(true)
+    }
+
+    pub(crate) async fn renew_worker_password_if_due(&mut self) -> Result<bool> {
+        if !self.worker_password_renewal() {
+            return Ok(false);
+        }
+        let pending = self.dir.join(NEXT_PASSWORD_FILE);
+        if !pending.exists() {
+            let age = std::fs::metadata(self.dir.join("node-password"))?.modified()?.elapsed().unwrap_or_default();
+            if age < WORKER_PASSWORD_MAX_AGE {
+                return Ok(false);
+            }
+            super::server::write_private(&pending, random_hex(24).as_bytes())?;
+            std::fs::File::open(&self.dir)?.sync_all()?;
+        }
+        self.recover_worker_password().await
+    }
+
     /// Register with the server and learn the pod CIDR. Falls back to the
     /// result of an earlier join when the server is unreachable, so a node
     /// restarts without its control plane.
@@ -1083,6 +1175,11 @@ impl Client {
         let saved: Option<JoinResponse> = std::fs::read(&saved_path).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let profile = options.network_profile();
         let attempt = async {
+            if self.worker_password_auth && self.dir.join(NEXT_PASSWORD_FILE).exists() {
+                if let Err(err) = self.recover_worker_password().await {
+                    eprintln!("node-agent: unable to finish worker credential renewal: {err:#}");
+                }
+            }
             self.ensure_tls().await?;
             let io = self.dial(self.tls.as_ref()).await?;
             let body = json!({"node": self.node, "podCidr": saved.as_ref().map(|s| s.pod_cidr.clone()),
@@ -1121,6 +1218,10 @@ impl Client {
                 if response.worker_password_auth {
                     super::server::write_private(&self.dir.join("worker-auth"), self.node.as_bytes())?;
                     self.worker_password_auth = true;
+                    if response.worker_password_renewal {
+                        super::server::write_private(&self.dir.join("worker-renewal"), self.node.as_bytes())?;
+                        self.worker_password_renewal = true;
+                    }
                 }
                 std::fs::write(&saved_path, serde_json::to_vec(&response)?)?;
                 self.set_servers(&response.servers);
@@ -1142,6 +1243,11 @@ impl Client {
 
     /// Open the agent connection: one HTTP request upgraded to the protocol.
     pub async fn connect(&mut self) -> Result<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>> {
+        if self.worker_password_auth && self.dir.join(NEXT_PASSWORD_FILE).exists()
+            && let Err(err) = self.recover_worker_password().await
+        {
+            eprintln!("node-agent: unable to finish worker credential renewal: {err:#}");
+        }
         use hyper::body::Bytes;
         self.ensure_tls().await?;
         let io = self.dial(self.tls.as_ref()).await?;
@@ -1282,6 +1388,56 @@ mod tests {
         assert!(authorize_connection(&api, &worker, "worker-a", password).is_err());
         assert!(join(&worker, "worker-a").is_err());
         assert!(join(&auth, "worker-a").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_worker_recovers_when_its_renewal_reply_is_lost() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let worker_dir = root.path().join("worker");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+        let api = Arc::new(ApiState::open(Some(root.path()), addr.clone(), false)?);
+        let server = tokio::spawn(super::super::server::serve_listener(api.clone(), listener));
+        let token_path = root.path().join("enrollment");
+        write_worker_enrollment(root.path(), "w1", std::time::Duration::from_secs(300), &token_path)?;
+        let token = std::fs::read_to_string(token_path)?;
+        let mut client = Client::new(&addr, &token, "w1", &worker_dir)?;
+        assert!(client.join().await?.worker_password_renewal);
+        let current = client.password.clone();
+        let next = random_hex(24);
+        let auth = format!("Bearer {WORKER_PASSWORD}");
+        let credential_revision = authorize_connection(&api, &auth, "w1", &current)
+            .map_err(|error| anyhow::anyhow!(error.message))?.1;
+        assert!(renew_worker_password(&api, &auth, "other-node", &current, &next).is_err());
+        let legacy = format!("Bearer {}", api.agent_token());
+        assert!(renew_worker_password(&api, &legacy, "w1", &current, &next).is_err());
+
+        // The worker has persisted its next credential and the server has
+        // committed it. Recreate the client before it receives confirmation.
+        super::super::server::write_private(&worker_dir.join(NEXT_PASSWORD_FILE), next.as_bytes())?;
+        renew_worker_password(&api, &auth, "w1", &current, &next).map_err(|error| anyhow::anyhow!(error.message))?;
+        drop(client);
+        assert!(authorize_connection(&api, &auth, "w1", &current).is_err());
+        let mut restarted = Client::new(&addr, &token, "w1", &worker_dir)?;
+        assert_eq!(restarted.password, current);
+        assert!(restarted.worker_password_renewal());
+        restarted.join().await?;
+        assert_eq!(restarted.password, next);
+        assert_eq!(std::fs::read_to_string(worker_dir.join("node-password"))?, next);
+        assert!(!worker_dir.join(NEXT_PASSWORD_FILE).exists());
+        let renewed_revision = authorize_connection(&api, &auth, "w1", &next)
+            .map_err(|error| anyhow::anyhow!(error.message))?.1;
+        assert!(renewed_revision > credential_revision);
+        assert!(!restarted.renew_worker_password_if_due().await?);
+        let file = std::fs::File::options().write(true).open(worker_dir.join("node-password"))?;
+        let past = std::time::SystemTime::now() - WORKER_PASSWORD_MAX_AGE - std::time::Duration::from_secs(1);
+        file.set_times(std::fs::FileTimes::new().set_modified(past))?;
+        assert!(restarted.renew_worker_password_if_due().await?);
+        assert_ne!(restarted.password, next);
+        assert!(authorize_connection(&api, &auth, "w1", &next).is_err());
+        assert!(authorize_connection(&api, &auth, "w1", &restarted.password).is_ok());
+        server.abort();
         Ok(())
     }
 

@@ -3153,6 +3153,15 @@ pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Op
             join::handle_join(state, req.header("authorization"), req.header(join::PASSWORD_HEADER), &req.body)
                 .map(|v| json_response(StatusCode::OK, &v))
         }
+        ["apis", "agent.litek8s.dev", "v1", "renew"] if req.method == Method::POST => {
+            join::renew_worker_password(
+                state, req.header("authorization"), req.header(join::NODE_HEADER),
+                req.header(join::PASSWORD_HEADER), req.header(join::NEXT_PASSWORD_HEADER),
+            )?;
+            let mut response = Response::new(full(Vec::new()));
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            Ok(response)
+        }
         // The cluster CA, public, so joining nodes can check it against the
         // hash in their token (as k3s serves it).
         ["cacerts"] if get => match state.tls() {

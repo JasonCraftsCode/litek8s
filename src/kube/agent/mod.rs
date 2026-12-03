@@ -2336,6 +2336,7 @@ pub async fn node_agent_with_integrations(
         service_dataplane: options.service_dataplane,
         pod_routes_owner: network.pod_routes_owner,
         worker_password_auth: false,
+        worker_password_renewal: false,
     };
     let _ = std::fs::write(root_dir.join("join.json"), serde_json::to_vec(&saved)?);
     if !profile_path.exists() {
@@ -2549,6 +2550,8 @@ pub async fn run_remote<R: PodRuntime>(agent: Arc<Agent<R>>, mut client: crate::
                 let session = agent.session(io);
                 tokio::pin!(session);
                 let mut probe = tokio::time::interval(Duration::from_secs(2));
+                let mut renewal = tokio::time::interval(Duration::from_secs(60));
+                renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut unready = 0;
                 loop {
                     tokio::select! {
@@ -2557,6 +2560,16 @@ pub async fn run_remote<R: PodRuntime>(agent: Arc<Agent<R>>, mut client: crate::
                                 eprintln!("node-agent: session ended: {e:#}");
                             }
                             break;
+                        }
+                        _ = renewal.tick(), if client.worker_password_renewal() => {
+                            match client.renew_worker_password_if_due().await {
+                                Ok(true) => {
+                                    eprintln!("node-agent: renewed its worker credential; reconnecting");
+                                    break;
+                                }
+                                Ok(false) => {}
+                                Err(error) => eprintln!("node-agent: unable to renew worker credential: {error:#}"),
+                            }
                         }
                         _ = probe.tick(), if client.server_count() > 1 => {
                             unready = if client.ready().await { 0 } else { unready + 1 };
