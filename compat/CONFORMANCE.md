@@ -150,6 +150,12 @@ Results: `results/conformance-20261018-232802-litek8s-crd2/`,
   binary's inventory and phase split without cluster access. Use
   `--qualify` to require a passing result for every pinned spec.
   [Runner options and evidence](conformance-data/README.md)
+- **v1.37.3 Linux driver.** Run the Linux build of `e2e.test` for full
+  Linux qualification. Its Pod resize checks calculate Linux CPU quota
+  expectations from constants compiled into the client. The Darwin build
+  uses zero values for those constants. On a macOS host, the Spec 12 VM
+  fixture can run the suite from a separate Linux guest on the same LAN.
+  [Linux driver command](../docs/specs/13-kubernetes-1.37-conformance.md#linux-conformance-driver)
 - **litek8s.** `litek8s apiserver` (release build, in-memory store) with
   its controllers, scheduler, DNS and service proxy, plus a second node:
   `litek8s node-agent --server http://127.0.0.1:6443 --node-name <host>-2

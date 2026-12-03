@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Run released Linux e2e tools in a dedicated guest on a Spec 12 fixture LAN.
+set -euo pipefail
+umask 077
+
+if (($# < 1)); then
+    echo "Usage: $0 OUTPUT_DIR [compat/conformance.sh options]" >&2
+    exit 2
+fi
+: "${BENCH_WORK:?Set BENCH_WORK to the running Spec 12 fixture directory}"
+: "${KUBECONFIG:?Set KUBECONFIG to the fixture kubeconfig}"
+: "${BENCH_LAN_PORT:?Set BENCH_LAN_PORT to the fixture LAN hub port}"
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$here")
+vm="$here/vm.sh"
+fixture_config=$KUBECONFIG
+driver=spec13driver
+driver_ssh=${SPEC13_DRIVER_SSH_PORT:-28558}
+guest=/home/bench/spec13-conformance
+output=$1
+shift
+
+# shellcheck source=SCRIPTDIR/spec12-vm-state.sh
+source "$here/spec12-vm-state.sh"
+if spec12_owns "$BENCH_WORK" bundled; then
+    api_ip=192.168.77.81
+elif spec12_owns "$BENCH_WORK" reference-v1.37.3 || spec12_owns "$BENCH_WORK" reference; then
+    api_ip=192.168.77.11
+else
+    echo "A bundled or reference Spec 12 fixture must own BENCH_WORK" >&2
+    exit 1
+fi
+spec12_check_uid "$BENCH_WORK" "$fixture_config"
+if [[ -n "${BENCH_HOST_spec13driver:-}" || -e "$BENCH_WORK/vms/$driver" ]]; then
+    echo "The conformance driver needs a fresh, disposable local VM" >&2
+    exit 1
+fi
+
+mkdir -- "$output"
+output=$(cd "$output" && pwd)
+scratch=$(mktemp -d)
+driver_started=0
+# shellcheck disable=SC2329 # Invoked by the EXIT trap.
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [[ "$driver_started" == 1 ]]; then
+        "$vm" down "$driver" >>"$output/driver.log" 2>&1 || rc=1
+    fi
+    rm -rf -- "$scratch"
+    exit "$rc"
+}
+trap 'cleanup' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+kubectl --kubeconfig "$fixture_config" config view --flatten --minify --raw >"$scratch/kubeconfig"
+cluster=$(kubectl --kubeconfig "$scratch/kubeconfig" config view -o jsonpath='{.clusters[0].name}')
+kubectl --kubeconfig "$scratch/kubeconfig" config set-cluster "$cluster" --server="https://$api_ip:6443" >/dev/null
+printf '%s\0' "$@" --out "$guest/report" >"$scratch/arguments"
+tar -C "$root" -czf "$scratch/runner.tar.gz" compat/conformance.sh compat/conformance_runner.py \
+    compat/conformance_summary.py compat/conformance-data
+
+driver_started=1
+"$vm" up "$driver" "$driver_ssh" 3072 2 192.168.77.99 >"$output/driver.log" 2>&1
+"$vm" ssh "$driver" "umask 077 && mkdir '$guest'"
+for file in runner.tar.gz kubeconfig arguments; do
+    "$vm" scp "$driver" "$scratch/$file" "$guest/$file"
+done
+rc=0
+# shellcheck disable=SC2029
+"$vm" ssh "$driver" "cd '$guest' && bash -s" >"$output/runner.log" 2>&1 <<'GUEST' || rc=$?
+set -euo pipefail
+umask 077
+export KUBECONFIG="$PWD/kubeconfig"
+tar -xzf runner.tar.gz
+mapfile -d '' -t options <arguments
+compat/conformance.sh "${options[@]}"
+GUEST
+if "$vm" ssh "$driver" "test -d '$guest/report'"; then
+    # shellcheck disable=SC2029
+    "$vm" ssh "$driver" "tar -C '$guest' -czf - report" >"$output/report.tar.gz"
+    tar -C "$output" -xzf "$output/report.tar.gz"
+fi
+exit "$rc"

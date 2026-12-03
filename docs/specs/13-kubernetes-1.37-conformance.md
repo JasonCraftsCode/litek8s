@@ -31,6 +31,18 @@ Record the final accepted post-Spec 12 `main` revision (along with its workflow 
 3. Reuse the disposable Linux VM harness from the completed workflow baseline. Add a v1.37.3 reference profile with its own Kubernetes and add-on pins. Run unmodified v1.37.3 `e2e.test` and matching `kubectl` against that reference and an unchanged litek8s build on separate clusters with equivalent resources and at least two schedulable Linux nodes. Use distinct `LITEK8S_HOME`, data directories, and kubeconfig paths. Verify that the reference executes the expected inventory before attributing a failure to litek8s. [Upstream fixture](../../bench/spec12-upstream.sh) · [Conformance runner](../../compat/conformance.sh)
 4. Run a clearly identified lab build with v1.37 server and node version metadata. The current 1.33 metadata can hide cases requiring newer kubelet versions, including resize, image volumes, and certificates. Keep the unchanged build's results for comparison and record the lab build's revision and version settings. Use the retained results to assign every failure or skip to a fixture issue or a product change. Reproduce version-gated cases explicitly before estimating their implementation work. [Current version metadata](../../src/kube/discovery.rs) · [Node version reporting](../../src/kube/agent/mod.rs)
 
+### Linux conformance driver
+
+The v1.37.3 Pod resize tests use Linux CPU quota constants compiled into the test binary. The Darwin binary uses zero for those constants. Use the released Linux binaries for full Linux qualification. On macOS, run them on the same private LAN as the running Spec 12 fixture by exporting its `BENCH_WORK`, `BENCH_LAN_PORT`, `BENCH_VM_ARCH`, and `KUBECONFIG` and calling the driver with a new output directory.
+
+```sh
+bench/spec13-conformance-driver.sh "$result" --version v1.37.3 \
+  --qualify --target bundled --revision "$revision" --build-flags "$build_flags" \
+  --runtime crun --network-profile bundled-wireguard --nodes 2 --seed 137003
+```
+
+The driver boots a separate guest, keeps the fixture's three Kubernetes nodes, and copies the reports into `"$result/report"`. Set `SPEC13_DRIVER_SSH_PORT` for concurrent fixtures. Use `--list-only` on the host to validate the Darwin inventory and use the Darwin runner for focused checks that are independent of Linux-specific client constants. [Upstream non-Linux defaults](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/cm/helpers_unsupported.go)
+
 ## API, controller, and runtime work
 
 Use the baseline failures to order independent pieces after the runner lands. The source inventory names the following work areas and their acceptance checks. Run the entire suite again after integrating them because tests present in both release inventories can also change behavior.
