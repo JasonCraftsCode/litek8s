@@ -5972,6 +5972,13 @@ impl ApiState {
                     peer: None,
                 });
             }
+            if rt.group == "storagemigration.k8s.io" && rt.kind == "StorageVersionMigration" {
+                let errors = super::validation::storage_version_migration_status(&result, old);
+                if !errors.is_empty() {
+                    return Err(ApiError::invalid_fields(rt, url_name, &errors));
+                }
+                return Ok(PreparedUpdate { object: result, peer: None });
+            }
             // The stock cloud Service controller owns its cleanup finalizer
             // through /status along with LoadBalancer ingress.
             let fields: &[&str] = if is_service(rt) { &["labels", "annotations", "finalizers"] } else { &["labels", "annotations"] };

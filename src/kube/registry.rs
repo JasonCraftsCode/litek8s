@@ -130,6 +130,8 @@ const BUILTINS: &[Builtin] = &[
     ("storage.k8s.io", "v1", "CSINode", "csinodes", &[], false, false, false),
     ("storage.k8s.io", "v1", "CSIStorageCapacity", "csistoragecapacities", &[], true, false, false),
     ("storage.k8s.io", "v1", "VolumeAttachment", "volumeattachments", &[], false, true, false),
+    ("storage.k8s.io", "v1", "VolumeAttributesClass", "volumeattributesclasses", &["vac"], false, false, false),
+    ("storagemigration.k8s.io", "v1", "StorageVersionMigration", "storageversionmigrations", &[], false, true, false),
     ("coordination.k8s.io", "v1", "Lease", "leases", &[], true, false, false),
     ("scheduling.k8s.io", "v1", "PriorityClass", "priorityclasses", &["pc"], false, false, false),
     ("events.k8s.io", "v1", "Event", "events", &["ev"], true, false, false),

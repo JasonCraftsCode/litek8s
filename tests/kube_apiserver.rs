@@ -1151,6 +1151,54 @@ async fn patch_service(addr: &str, name: &str, subresource: &str, patch: Value) 
 }
 
 #[tokio::test]
+async fn stable_storage_resources_validate_spec_edits_and_migration_status() -> Result<()> {
+    const CLASSES: &str = "/apis/storage.k8s.io/v1/volumeattributesclasses";
+    const MIGRATIONS: &str = "/apis/storagemigration.k8s.io/v1/storageversionmigrations";
+    const STATUS: &str = "/apis/storagemigration.k8s.io/v1/storageversionmigrations/objects/status";
+    let addr = start().await?;
+
+    let (code, class) = post(&addr, CLASSES, json!({
+        "metadata": {"generateName": "fast-"}, "driverName": "example.test", "parameters": {"mode": "fast"},
+    })).await?;
+    assert_eq!(code, 201, "{class}");
+    assert_eq!(class["kind"], "VolumeAttributesClass");
+    let class_url = format!("{CLASSES}/{}", class["metadata"]["name"].as_str().unwrap());
+    let (code, labeled) = call(&addr, "PATCH", &class_url, "application/strategic-merge-patch+json",
+        r#"{"metadata":{"labels":{"speed":"fast"}}}"#).await?;
+    assert_eq!(code, 200, "{labeled}");
+    assert_eq!(labeled["metadata"]["labels"]["speed"], "fast");
+    assert_eq!(call(&addr, "PATCH", &class_url, "application/merge-patch+json",
+        r#"{"parameters":{"mode":"slow"}}"#).await?.0, 422);
+    assert_eq!(call(&addr, "DELETE", &format!("{CLASSES}?labelSelector=speed%3Dfast"), "application/json", "").await?.0, 200);
+    assert_eq!(get(&addr, &class_url).await?.0, 404);
+
+    let (code, migration) = post(&addr, MIGRATIONS, json!({
+        "metadata": {"name": "objects"}, "spec": {"resource": {"resource": "foo"}},
+        "status": {"resourceVersion": "42"},
+    })).await?;
+    assert_eq!(code, 201, "{migration}");
+    assert_eq!(migration["kind"], "StorageVersionMigration");
+    assert!(migration.pointer("/status/resourceVersion").is_none());
+    assert_eq!(call(&addr, "PATCH", &format!("{MIGRATIONS}/objects"), "application/merge-patch+json",
+        r#"{"spec":{"resource":{"resource":"secrets"}}}"#).await?.0, 422);
+    let status = json!({"status": {"conditions": [{
+        "type": "TestCondition", "status": "True", "reason": "TestReason", "message": "TestMessage",
+        "lastTransitionTime": "2026-01-01T00:00:00Z",
+    }], "resourceVersion": "42"}});
+    let (code, updated) = call(&addr, "PATCH", STATUS, "application/merge-patch+json", &status.to_string()).await?;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(updated["status"], status["status"]);
+    let (code, updated) = call(&addr, "PATCH", STATUS, "application/merge-patch+json",
+        r#"{"metadata":{"labels":{"ignored":"yes"}},"spec":{"resource":{"resource":"secrets"}}}"#).await?;
+    assert_eq!(code, 200, "{updated}");
+    assert!(updated.pointer("/metadata/labels/ignored").is_none());
+    assert_eq!(updated["spec"], migration["spec"]);
+    assert_eq!(call(&addr, "PATCH", STATUS, "application/merge-patch+json",
+        r#"{"status":{"resourceVersion":"43"}}"#).await?.0, 422);
+    Ok(())
+}
+
+#[tokio::test]
 async fn namespace_deletion_waits_for_ccm_service_cleanup_and_cross_group_events() -> Result<()> {
     const NS: &str = "/api/v1/namespaces/cloud-cleanup";
     const SERVICE: &str = "/api/v1/namespaces/cloud-cleanup/services/front";

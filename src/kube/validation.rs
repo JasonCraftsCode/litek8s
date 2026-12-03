@@ -32,6 +32,8 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         ("", "Pod") => pod_spec(obj.get("spec"), "spec", &mut errs),
         ("", "Service") => service(obj, old, &mut errs),
         ("", "PersistentVolumeClaim") => pvc_snapshot_source(obj, old, &mut errs),
+        ("storage.k8s.io", "VolumeAttributesClass") => volume_attributes_class(obj, old, &mut errs),
+        ("storagemigration.k8s.io", "StorageVersionMigration") => storage_version_migration(obj, old, &mut errs),
         ("autoscaling", "HorizontalPodAutoscaler") => errs.extend(super::controllers::hpa::api::validate(obj)),
         (super::apf::GROUP, kind) => errs.extend(super::apf::validate(kind, obj).err()),
         _ => {}
@@ -139,6 +141,124 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
             }
         }
         _ => {}
+    }
+    errs
+}
+
+fn volume_attributes_class(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
+    let driver = obj.get("driverName").and_then(Value::as_str).unwrap_or_default();
+    if driver.is_empty() {
+        errs.push("driverName: Required value".into());
+    } else if !is_qualified_name(&driver.to_lowercase()).is_empty() {
+        errs.push(format!("driverName: Invalid value: {}: must be a qualified name", quote(driver)));
+    }
+    match obj.get("parameters").and_then(Value::as_object) {
+        Some(parameters) if parameters.len() > 512 => {
+            errs.push("parameters: Too long: must have at most 512 entries".into());
+        }
+        Some(parameters) if !parameters.is_empty() => {
+            let mut size = 0;
+            for (key, value) in parameters {
+                if key.is_empty() {
+                    errs.push("parameters: Invalid value: \"\": field can not be empty".into());
+                }
+                if let Some(value) = value.as_str() {
+                    size += key.len() + value.len();
+                } else {
+                    errs.push(format!("parameters[{key}]: Invalid value: must be a string"));
+                }
+            }
+            if size > 256 * 1024 {
+                errs.push("parameters: Too long: keys and values must total at most 262144 bytes".into());
+            }
+        }
+        _ => errs.push("parameters: Required value: must contain at least one key/value pair".into()),
+    }
+    if let Some(old) = old {
+        for field in ["driverName", "parameters"] {
+            if old.get(field) != obj.get(field) {
+                errs.push(format!("{field}: Forbidden: updates to {field} are forbidden"));
+            }
+        }
+    }
+}
+
+fn storage_version_migration(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
+    let group = crate::kube::controllers::util::s(obj, "/spec/resource/group");
+    let resource = crate::kube::controllers::util::s(obj, "/spec/resource/resource");
+    if !group.is_empty() && !is_dns1123_subdomain(group).is_empty() {
+        errs.push(format!("spec.resource.group: Invalid value: {}: must be a DNS subdomain", quote(group)));
+    }
+    if resource.is_empty() {
+        errs.push("spec.resource.resource: Required value: resource is required to be set".into());
+    } else if !is_dns1035_label(resource).is_empty() {
+        errs.push(format!("spec.resource.resource: Invalid value: {}: must be a DNS-1035 label", quote(resource)));
+    }
+    if let Some(old) = old {
+        let old_group = crate::kube::controllers::util::s(old, "/spec/resource/group");
+        let old_resource = crate::kube::controllers::util::s(old, "/spec/resource/resource");
+        if (group, resource) != (old_group, old_resource) {
+            errs.push("spec: Invalid value: field is immutable".into());
+        }
+    }
+}
+
+pub(super) fn storage_version_migration_status(obj: &Value, old: &Value) -> Vec<String> {
+    use crate::kube::controllers::util::{condition, s};
+
+    let mut errs = Vec::new();
+    let rv = s(obj, "/status/resourceVersion");
+    if !rv.is_empty() && (rv.starts_with('0') || !rv.bytes().all(|byte| byte.is_ascii_digit())) {
+        errs.push("status.resourceVersion: Invalid value: must be a positive integer without leading zeros".into());
+    }
+    let previous = s(old, "/status/resourceVersion");
+    if !previous.is_empty() && rv != previous {
+        errs.push("status.resourceVersion: Invalid value: field is immutable".into());
+    }
+
+    let mut types = std::collections::HashSet::new();
+    for (index, value) in obj.pointer("/status/conditions").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let path = format!("status.conditions[{index}]");
+        let kind = s(value, "/type");
+        if !is_qualified_name(kind).is_empty() {
+            errs.push(format!("{path}.type: Invalid value: must be a qualified name"));
+        } else if !types.insert(kind) {
+            errs.push(format!("{path}: Duplicate value: {}", quote(kind)));
+        }
+        if !matches!(s(value, "/status"), "True" | "False" | "Unknown") {
+            errs.push(format!("{path}.status: Invalid value: must be True, False, or Unknown"));
+        }
+        if value.get("observedGeneration").and_then(Value::as_i64).is_some_and(|generation| generation < 0) {
+            errs.push(format!("{path}.observedGeneration: Invalid value: must be nonnegative"));
+        }
+        // Go's zero time is 0001-01-01T00:00:00Z.
+        const ZERO_TIME_SECONDS: i64 = -62_135_596_800;
+        if chrono::DateTime::parse_from_rfc3339(s(value, "/lastTransitionTime")).ok()
+            .is_none_or(|time| time.timestamp() == ZERO_TIME_SECONDS && time.timestamp_subsec_nanos() == 0)
+        {
+            errs.push(format!("{path}.lastTransitionTime: Required value: must be a nonzero timestamp"));
+        }
+        let reason = s(value, "/reason").as_bytes();
+        if reason.len() > 1024
+            || !reason.first().is_some_and(u8::is_ascii_alphabetic)
+            || !reason.last().is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            || !reason.iter().all(|byte| byte.is_ascii_alphanumeric() || b"_,:".contains(byte))
+        {
+            errs.push(format!("{path}.reason: Invalid value: must be a valid condition reason up to 1024 bytes"));
+        }
+        if s(value, "/message").len() > 32 * 1024 {
+            errs.push(format!("{path}.message: Too long: must have at most 32768 bytes"));
+        }
+    }
+
+    let has_condition = |object, kind| condition(object, kind).is_some_and(|value| value["status"] == "True");
+    if has_condition(obj, "Succeeded") && has_condition(obj, "Failed") {
+        errs.push("status.conditions: Invalid value: both success and failed conditions cannot be true".into());
+    }
+    for kind in ["Succeeded", "Failed"] {
+        if has_condition(old, kind) && !has_condition(obj, kind) {
+            errs.push(format!("status.conditions: Invalid value: {kind} cannot be set to false once it is true"));
+        }
     }
     errs
 }
