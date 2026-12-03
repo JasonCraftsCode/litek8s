@@ -229,9 +229,7 @@ mod tests {
     fn template_of_gives_back_the_recorded_template() {
         let (api, owner) = setup(None);
         let name = sync_image(&api, &owner, "v1", &[]);
-        let mut expected = template("v1");
-        expected["metadata"]["creationTimestamp"] = Value::Null;
-        assert_eq!(template_of(&api, "default", &name), Some(expected));
+        assert_eq!(template_of(&api, "default", &name), Some(template("v1")));
         assert_eq!(template_of(&api, "default", "missing"), None);
     }
 }
