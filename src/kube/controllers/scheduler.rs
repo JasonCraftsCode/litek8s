@@ -565,8 +565,11 @@ fn preempt<'a>(
             continue;
         }
         let alloc = |res: &str| node.pointer("/status/allocatable").and_then(|m| m.get(res)).and_then(quantity::milli_of);
+        // Succeeded and Failed Pods are not victims. Hard affinity still
+        // considers a nonterminal Pod that is already deleting, because that
+        // Pod remains an affinity peer.
         let mut on_node: Vec<&Value> = assigned.get(node_name.as_str()).into_iter().flatten().copied()
-            .filter(|p| check_affinity || util::is_active(p))
+            .filter(|p| !util::is_terminal(p) && (check_affinity || !util::is_deleting(p)))
             .collect();
         let fits = |on: &[&Value], victims: &[&Value]| {
             let active = || on.iter().filter(|p| util::is_active(p));
@@ -1504,6 +1507,41 @@ mod tests {
         assert!(evicted(&api, "anti-blocker") && evicted(&api, "spread-blocker"));
         assert!(!evicted(&api, "reprieved"));
         assert_eq!(s(&get_pod(&api, "high").unwrap(), "/status/nominatedNodeName"), "a");
+    }
+
+    #[test]
+    fn preemption_does_not_delete_a_completed_pod_counted_by_spread() {
+        let api = new_api();
+        for (name, zone) in [("a", "east"), ("b", "west")] {
+            let mut n = node(name);
+            n["metadata"]["labels"] = json!({
+                "topology.kubernetes.io/zone": zone,
+                "kubernetes.io/hostname": name,
+            });
+            add_node(&api, n);
+        }
+        add_spread_pod(&api, "east-live", json!({"nodeName": "a", "priority": 50, "containers": [container("100m", "1Mi")]}));
+        add_spread_pod(&api, "west-live", json!({"nodeName": "b", "priority": 50, "containers": [container("100m", "1Mi")]}));
+        add_spread_pod(&api, "east-done", json!({"nodeName": "a", "priority": 0, "containers": [container("100m", "1Mi")]}));
+        let done = get_pod(&api, "east-done").unwrap();
+        util::write_status(&api, "", "pods", &done, json!({"phase": "Succeeded"})).unwrap();
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "anchor", "labels": {"app": "anchor"}},
+            "spec": {"nodeName": "a", "priority": 50, "containers": [container("100m", "1Mi")]},
+        })).unwrap();
+        add_spread_pod(&api, "high", json!({
+            "priority": 10,
+            "nodeSelector": {"kubernetes.io/hostname": "a"},
+            "containers": [container("100m", "1Mi")],
+            "affinity": {"podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+                "topologyKey": "topology.kubernetes.io/zone",
+                "labelSelector": {"matchLabels": {"app": "anchor"}},
+            }]}},
+            "topologySpreadConstraints": [spread_rule("DoNotSchedule")],
+        }));
+        schedule(&api, "default", "high").unwrap();
+        assert!(!evicted(&api, "east-done"));
+        assert_eq!(node_of(&api, "high"), "a");
     }
 
     fn taint_node(api: &ApiState, taints: Value) {

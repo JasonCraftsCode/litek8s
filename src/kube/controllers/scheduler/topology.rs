@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use super::{SCHEDULING_TAINTS, node_selector_and_affinity_match, untolerated_taint};
-use crate::kube::controllers::util::{is_deleting, s};
+use crate::kube::controllers::util::{is_active, s};
 use crate::kube::selector::LabelSelector;
 
 const HOSTNAME: &str = "kubernetes.io/hostname";
@@ -143,7 +143,10 @@ impl<'a> Spread<'a> {
     }
 
     fn is_counted_peer(&self, pod: &Value) -> bool {
-        s(pod, "/metadata/namespace") == self.namespace && !is_deleting(pod)
+        // Succeeded and Failed Pods are outside the scheduler cache. A
+        // nonterminal Pod with deletionTimestamp is excluded here too;
+        // inter-pod affinity still counts that Pod.
+        s(pod, "/metadata/namespace") == self.namespace && is_active(pod)
     }
 
     fn pods_on(&self, node: &Value) -> &[&Value] {
@@ -355,10 +358,14 @@ mod tests {
         deleting["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
         let mut finished = peer("b", "test", "v2");
         finished["status"]["phase"] = json!("Succeeded");
+        let mut failed = peer("b", "test", "v2");
+        failed["status"]["phase"] = json!("Failed");
         let pods = [
             peer("a", "test", "v2"),
             peer("a", "test", "v2"),
+            peer("b", "test", "v2"),
             finished,
+            failed,
             peer("c", "test", "v1"),
             peer("c", "other", "v2"),
             deleting,

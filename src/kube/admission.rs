@@ -208,12 +208,12 @@ async fn webhooks(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value, muta
         configs.sort_by_key(util::name);
         for config in &configs {
             for hook in config.get("webhooks").and_then(Value::as_array).into_iter().flatten() {
-                if !webhook_matches(api, hook, a, &obj) {
+                if !webhook_matches(api, hook, a, obj) {
                     continue;
                 }
                 let hook_name = util::s(hook, "/name").to_string();
                 let fail_open = util::s(hook, "/failurePolicy") == "Ignore";
-                match call(api, hook, a, &obj).await {
+                match call(api, hook, a, obj).await {
                     Ok(response) => {
                         if response.get("allowed").and_then(Value::as_bool) != Some(true) {
                             // The API server's wording (webhookerrors.ToStatusErr).
@@ -1737,6 +1737,138 @@ mod tests {
         assert_eq!(
             created["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]["labelSelector"]["matchExpressions"],
             json!([{"key": "cohort", "operator": "In", "values": ["first"]}])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn effective_pod_affinity_is_checked_after_mutating_webhooks() {
+        let api = api();
+        api.adopt();
+        let s = server(Duration::ZERO, Box::new(|_: &str, body: &Value| {
+            let name = body.pointer("/request/object/metadata/name").and_then(Value::as_str).unwrap_or("");
+            let operation = body.pointer("/request/operation").and_then(Value::as_str).unwrap_or("");
+            let weight = |value: Value| json!([{
+                "op": "replace",
+                "path": "/spec/affinity/podAffinity/preferredDuringSchedulingIgnoredDuringExecution/0/weight",
+                "value": value,
+            }]);
+            let ops = match (operation, name) {
+                ("CREATE", "huge" | "huge-internal") => weight(json!(101)),
+                ("CREATE", "fraction" | "fraction-internal") => weight(json!(50.0)),
+                ("UPDATE", "kept" | "kept-internal") => json!([{
+                    "op": "replace",
+                    "path": "/spec/affinity/podAffinity/requiredDuringSchedulingIgnoredDuringExecution/0/topologyKey",
+                    "value": "rack",
+                }]),
+                _ => return review(body, json!({"allowed": true})),
+            };
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(ops)}))
+        })).await;
+        webhook_config(&api, true, "rewrite", json!([url_hook("rewrite.example.com", &s, "/", json!({}))]));
+
+        let preferred = |name: &str| json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": "default"},
+            "spec": {"containers": [{"name": "c", "image": "pause"}], "affinity": {"podAffinity": {
+                "preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 1, "podAffinityTerm": {"topologyKey": "zone", "labelSelector": {"matchLabels": {"app": "web"}}}}],
+            }}},
+        });
+        let required = |name: &str| json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": "default", "labels": {"cohort": "first"}},
+            "spec": {"containers": [{"name": "c", "image": "pause"}], "affinity": {"podAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": [{
+                    "topologyKey": "zone",
+                    "labelSelector": {"matchExpressions": [{"key": "track", "operator": "In", "values": ["yes"]}]},
+                    "matchLabelKeys": ["cohort"],
+                }],
+            }}},
+        });
+        let send = |method: hyper::Method, path: &str, query: &str, content_type: &str, body: Value| {
+            let api = api.clone();
+            let path = path.to_string();
+            let query = query.to_string();
+            let content_type = content_type.to_string();
+            async move {
+                let req = crate::kube::server::Req::for_test(method, &query, &content_type, &serde_json::to_vec(&body).unwrap());
+                crate::kube::server::route(&api, &path, &req).await
+            }
+        };
+        let http_err = send(hyper::Method::POST, "/api/v1/namespaces/default/pods", "", "application/json", preferred("huge")).await.unwrap_err();
+        assert!(http_err.message.contains("Invalid value: 101: must be in the range 1-100"), "{}", http_err.message);
+        let internal_err = api.create_object("", "pods", Some("default"), preferred("huge-internal")).unwrap_err();
+        assert!(internal_err.message.contains("Invalid value: 101: must be in the range 1-100"), "{}", internal_err.message);
+        let http_fraction = send(hyper::Method::POST, "/api/v1/namespaces/default/pods", "", "application/json", preferred("fraction")).await.unwrap_err();
+        assert!(http_fraction.message.contains("Invalid value: 50.0: must be in the range 1-100"), "{}", http_fraction.message);
+        let internal_fraction = api.create_object("", "pods", Some("default"), preferred("fraction-internal")).unwrap_err();
+        assert!(internal_fraction.message.contains("50.0"), "{}", internal_fraction.message);
+
+        let stable = required("stable");
+        assert_eq!(
+            send(hyper::Method::PATCH, "/api/v1/namespaces/default/pods/stable", "fieldManager=kubectl", "application/apply-patch+yaml", stable.clone()).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        let selector = api.get_object("", "pods", "default", "stable").unwrap()["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]["labelSelector"]["matchExpressions"].clone();
+        assert_eq!(selector, json!([
+            {"key": "track", "operator": "In", "values": ["yes"]},
+            {"key": "cohort", "operator": "In", "values": ["first"]},
+        ]));
+        let mut relabeled = stable;
+        relabeled["metadata"].as_object_mut().unwrap().remove("labels");
+        assert_eq!(
+            send(hyper::Method::PATCH, "/api/v1/namespaces/default/pods/stable", "fieldManager=kubectl", "application/apply-patch+yaml", relabeled).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let stored = api.get_object("", "pods", "default", "stable").unwrap();
+        assert_eq!(stored["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]["labelSelector"]["matchExpressions"], selector);
+        assert!(stored.pointer("/metadata/labels/cohort").is_none());
+
+        assert_eq!(
+            send(hyper::Method::POST, "/api/v1/namespaces/default/pods", "", "application/json", required("kept")).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        let edited = send(
+            hyper::Method::PATCH,
+            "/api/v1/namespaces/default/pods/kept",
+            "",
+            "application/merge-patch+json",
+            json!({"metadata": {"labels": {"team": "a"}}}),
+        ).await.unwrap_err();
+        assert!(edited.message.contains("pod updates may not change fields other than"), "{}", edited.message);
+        assert_eq!(
+            api.get_object("", "pods", "default", "kept").unwrap()["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]["topologyKey"],
+            "zone"
+        );
+
+        let created = api.create_object("", "pods", Some("default"), required("kept-internal")).unwrap();
+        let mut labeled = created;
+        labeled["metadata"]["labels"]["team"] = json!("b");
+        let internal_edit = api.update_object("", "pods", labeled).unwrap_err();
+        assert!(internal_edit.message.contains("pod updates may not change fields other than"), "{}", internal_edit.message);
+        assert_eq!(
+            api.get_object("", "pods", "default", "kept-internal").unwrap().pointer("/spec/affinity/podAffinity/requiredDuringSchedulingIgnoredDuringExecution/0/topologyKey"),
+            Some(&json!("zone"))
+        );
+
+        for (name, weight) in [("legacy", json!(50.0)), ("legacy-range", json!(101))] {
+            let mut pod = preferred(name);
+            pod["spec"]["affinity"]["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]["weight"] = weight;
+            pod["metadata"]["uid"] = json!(format!("{name}-uid"));
+            api.store().create(ObjectKey::new("", "pods", "default", name), pod).unwrap();
+        }
+        assert_eq!(
+            send(hyper::Method::PATCH, "/api/v1/namespaces/default/pods/legacy", "", "application/merge-patch+json", json!({"metadata": {"labels": {"team": "stored"}}})).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let legacy = api.get_object("", "pods", "default", "legacy").unwrap();
+        assert_eq!(legacy["metadata"]["labels"]["team"], "stored");
+        assert_eq!(legacy["spec"]["affinity"]["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]["weight"], json!(50.0));
+        let mut legacy_range = api.get_object("", "pods", "default", "legacy-range").unwrap();
+        legacy_range["metadata"]["labels"] = json!({"team": "stored"});
+        api.update_object("", "pods", legacy_range).unwrap();
+        assert_eq!(
+            api.get_object("", "pods", "default", "legacy-range").unwrap()["spec"]["affinity"]["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]["weight"],
+            json!(101)
         );
     }
 }

@@ -399,6 +399,26 @@ const POD_SPEC_IMMUTABLE: &str = "pod updates may not change fields other than \
     `spec.nodeSelector` (only additions, and only while the pod has scheduling gates),\
     `spec.affinity.nodeAffinity` (only while the pod has scheduling gates)";
 
+/// Preferred inter-pod affinity weights are a JSON integer in `1..=100`,
+/// the same int32 the apiserver admits. Floats such as `50.0`, strings,
+/// and values outside int32 are malformed even when the magnitude would
+/// have fallen in range.
+pub(crate) fn preferred_affinity_weight(weight: Option<&Value>) -> Option<i32> {
+    let value = i32::try_from(weight?.as_i64()?).ok()?;
+    (1..=100).contains(&value).then_some(value)
+}
+
+/// Weight and immutability errors for the effective Pod, after mutating
+/// admission. `old` is `None` on create.
+pub(crate) fn pod_affinity_errors(obj: &Value, old: Option<&Value>) -> Vec<String> {
+    let mut errs = Vec::new();
+    affinity_preference_weights(obj.get("spec"), "spec", &mut errs);
+    if let Some(old) = old && super::defaults::inter_pod_affinity_changed(obj, old) {
+        errs.push(format!("spec: Forbidden: {POD_SPEC_IMMUTABLE}"));
+    }
+    errs
+}
+
 /// Preferred inter-pod affinity weights are an int32 in 1..=100. A missing
 /// weight decodes as zero, which is the same invalid value.
 fn affinity_preference_weights(spec: Option<&Value>, path: &str, errs: &mut Vec<String>) {
@@ -406,7 +426,7 @@ fn affinity_preference_weights(spec: Option<&Value>, path: &str, errs: &mut Vec<
     for field in ["podAffinity", "podAntiAffinity"] {
         let terms = affinity.pointer(&format!("/{field}/preferredDuringSchedulingIgnoredDuringExecution"));
         for (index, term) in terms.and_then(Value::as_array).into_iter().flatten().enumerate() {
-            if preference_weight(term.get("weight")).is_some() {
+            if preferred_affinity_weight(term.get("weight")).is_some() {
                 continue;
             }
             let shown = match term.get("weight") {
@@ -419,15 +439,6 @@ fn affinity_preference_weights(spec: Option<&Value>, path: &str, errs: &mut Vec<
             ));
         }
     }
-}
-
-fn preference_weight(weight: Option<&Value>) -> Option<i64> {
-    let number = weight?.as_number()?;
-    if let Some(value) = number.as_i64() {
-        return (1..=100).contains(&value).then_some(value);
-    }
-    let value = number.as_f64()?;
-    (value.fract() == 0.0 && (1.0..=100.0).contains(&value)).then_some(value as i64)
 }
 
 /// `ValidateService`'s type and ports.
@@ -602,7 +613,17 @@ mod tests {
         assert!(errs.iter().any(|err| err.contains("podAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight: Invalid value: 0: must be in the range 1-100")), "{errs:?}");
         assert!(errs.iter().any(|err| err.contains("podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight: Invalid value: 0: must be in the range 1-100")), "{errs:?}");
         assert!(validate("", "Pod", &pod(json!(101), json!(1)), None)[0].contains("Invalid value: 101: must be in the range 1-100"));
+        let fractional = validate("", "Pod", &pod(json!(50.0), json!(1)), None);
+        assert!(fractional.iter().any(|err| err.contains("Invalid value: 50.0: must be in the range 1-100")), "{fractional:?}");
+        let text = validate("", "Pod", &pod(json!("50"), json!(1)), None);
+        assert!(text.iter().any(|err| err.contains("must be in the range 1-100")), "{text:?}");
+        assert!(validate("", "Pod", &pod(json!(3_000_000_000u64), json!(1)), None)[0].contains("must be in the range 1-100"));
         assert!(validate("", "Pod", &pod(json!(1), json!(100)), None).is_empty(), "{:?}", validate("", "Pod", &pod(json!(1), json!(100)), None));
+        let mut legacy = pod(json!(50.0), json!(100));
+        legacy["metadata"]["labels"] = json!({"team": "stored"});
+        let stored_errs = pod_affinity_errors(&legacy, None);
+        assert!(stored_errs.iter().any(|err| err.contains("50.0")), "{stored_errs:?}");
+        assert_eq!(pod_affinity_errors(&legacy, Some(&legacy)), stored_errs);
         let stored = pod(json!(1), json!(100));
         let mut edited = stored.clone();
         edited["spec"]["affinity"]["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]["weight"] = json!(2);

@@ -325,12 +325,10 @@ impl<'a> Cycle<'a> {
     }
 }
 
-/// Preferred weights outside 1–100 are ignored. A negative or overflowing
-/// stored weight must not flip affinity into anti-affinity or wrap the sum.
+/// The same int32 rule admission uses. A persisted float, string, or
+/// out-of-range weight contributes nothing and cannot change sign.
 fn signed_weight(weight: &Value, sign: i64) -> Option<i64> {
-    let weight = weight
-        .as_i64()
-        .filter(|weight| (1..=100).contains(weight))?;
+    let weight = i64::from(crate::kube::validation::preferred_affinity_weight(Some(weight))?);
     Some(weight.saturating_mul(sign))
 }
 
@@ -626,6 +624,10 @@ mod tests {
             json!(0),
             json!(-5),
             json!(101),
+            json!(50.0),
+            json!(1.5),
+            json!("50"),
+            json!(3_000_000_000u64),
             json!(i64::MAX),
             json!(i64::MIN),
         ] {
@@ -640,16 +642,18 @@ mod tests {
                 );
             }
         }
-        let mut huge = peer.clone();
-        huge["spec"]["affinity"] = preferred(json!(i64::MIN), true);
         let incoming = pod(
             "default",
             "",
             json!({"app": "peer"}),
             preferred(json!(10), false),
         );
-        let peers = [huge];
-        let cycle = Cycle::new(&api, &incoming, &nodes, &assigned(&peers));
-        assert_eq!(cycle.scores(nodes.iter()), vec![200, 0]);
+        for malformed in [json!(i64::MIN), json!(50.0), json!("50")] {
+            let mut huge = peer.clone();
+            huge["spec"]["affinity"] = preferred(malformed, true);
+            let peers = [huge];
+            let cycle = Cycle::new(&api, &incoming, &nodes, &assigned(&peers));
+            assert_eq!(cycle.scores(nodes.iter()), vec![200, 0]);
+        }
     }
 }

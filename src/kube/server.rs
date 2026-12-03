@@ -1109,6 +1109,22 @@ pub(crate) struct Req {
 }
 
 impl Req {
+    #[cfg(test)]
+    pub(crate) fn for_test(method: Method, query: &str, content_type: &str, body: &[u8]) -> Self {
+        Self {
+            method,
+            path: String::new(),
+            query: parse_query(Some(query)),
+            raw_query: query.to_string(),
+            accept: String::new(),
+            content_type: content_type.to_string(),
+            body: Bytes::from(body.to_vec()),
+            headers: hyper::HeaderMap::new(),
+            upgrade: std::sync::Mutex::new(None),
+            user: None,
+        }
+    }
+
     pub(crate) fn q(&self, key: &str) -> Option<&str> {
         self.query.get(key).map(String::as_str).filter(|v| !v.is_empty())
     }
@@ -1746,7 +1762,7 @@ async fn ha_route(state: &Arc<ApiState>, cluster: &super::ha::Cluster, path: &st
     Ok(None)
 }
 
-async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<Body>, ApiError> {
+pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<Body>, ApiError> {
     if let Some(cluster) = state.ha() {
         if let Some(resp) = ha_route(state, &cluster, path, req).await? {
             return Ok(resp);
@@ -2578,7 +2594,7 @@ impl ApiState {
             dry_run: req.dry_run(),
             user: req.user.as_ref(),
         };
-        let mut obj = self.admit_create(&attrs, obj).await?;
+        let mut obj = self.admit_write(&attrs, obj).await?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         if is_pods(rt) {
             // Mutating webhooks may add containers: default them too.
@@ -2655,7 +2671,7 @@ impl ApiState {
             dry_run: req.dry_run(),
             user: req.user.as_ref(),
         };
-        let mut new = admission::admit(self, &attrs, new).await?;
+        let mut new = self.admit_write(&attrs, new).await?;
         self.check_rbac_escalation(rt, ns, &new, req)?;
         self.track_fields(rt, Some(&old), &mut new, incoming, req, sub);
         if req.dry_run() {
@@ -2713,7 +2729,7 @@ impl ApiState {
                         dry_run: req.dry_run(),
                         user: req.user.as_ref(),
                     };
-                    let mut obj = self.admit_create(&attrs, obj).await?;
+                    let mut obj = self.admit_write(&attrs, obj).await?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
                     set_managed_fields(&mut obj, entries);
                     if req.dry_run() {
@@ -2773,7 +2789,7 @@ impl ApiState {
                 dry_run: req.dry_run(),
                 user: req.user.as_ref(),
             };
-            let mut new = admission::admit(self, &attrs, new).await?;
+            let mut new = self.admit_write(&attrs, new).await?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
             match applied {
                 Some(entries) => set_managed_fields(&mut new, entries),
@@ -3209,7 +3225,10 @@ impl ApiState {
         let current = scale_of(old);
         let mut desired = current.clone();
         desired["spec"]["replicas"] = json!(replicas);
-        let desired = self.admit_internal(&rt, "UPDATE", ns, &name, Some("scale"), Some(&current), desired)?;
+        let desired = self.admit_internal(
+            &InternalAdmission { rt: &rt, operation: "UPDATE", namespace: ns, name: &name, sub: Some("scale"), old: Some(&current) },
+            desired,
+        )?;
         if desired.pointer("/spec/replicas").and_then(Value::as_i64) != Some(replicas) {
             return Err(ApiError::bad_request("admission changed the autoscaler's replica decision"));
         }
@@ -4790,6 +4809,38 @@ fn expired_event(rv: u64, current: u64) -> Value {
 // In-process API for controllers, the scheduler and the agent hub. Same
 // defaulting and invariants as HTTP requests, without the HTTP.
 
+struct InternalAdmission<'a> {
+    rt: &'a ResourceType,
+    operation: &'static str,
+    namespace: &'a str,
+    name: &'a str,
+    sub: Option<&'a str>,
+    old: Option<&'a Value>,
+}
+
+/// Built-in Pod affinity checks on the object mutating admission returned.
+/// Create materializes matchLabelKeys first. An update keeps an error the
+/// stored object already had, and keeps a same-manager selector that
+/// `prepare_update` restored before the webhook ran.
+fn enforce_effective_pod_affinity(attrs: &admission::Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
+    if !is_pods(attrs.rt) || attrs.sub.is_some() || !matches!(attrs.operation, "CREATE" | "UPDATE") {
+        return Ok(());
+    }
+    if attrs.operation == "CREATE" {
+        defaults::pod_affinity_selectors(obj);
+    }
+    let mut errs = super::validation::pod_affinity_errors(obj, attrs.old);
+    if !errs.is_empty() && let Some(old) = attrs.old {
+        let prior = super::validation::pod_affinity_errors(old, None);
+        errs.retain(|err| !prior.contains(err));
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::invalid_fields(attrs.rt, &name_of(obj), &errs))
+    }
+}
+
 impl ApiState {
     pub fn store(&self) -> &Store {
         &self.store
@@ -4931,72 +4982,50 @@ impl ApiState {
     /// the API: the ValidatingAdmissionPolicies and webhooks that match.
     /// Webhooks are awaited on this thread (`block_in_place`), so a
     /// controller waits for them as it would for an API call.
-    #[allow(clippy::too_many_arguments)]
-    fn admit_internal(&self, rt: &ResourceType, operation: &'static str, ns: &str, name: &str, sub: Option<&str>, old: Option<&Value>, obj: Value) -> Result<Value, ApiError> {
-        self.admit_internal_phase(rt, operation, ns, name, sub, old, obj, true, true)
-    }
-
-    /// Mutating half of [`Self::admit_internal`]. Create expands Pod affinity
-    /// after this and before [`Self::validate_internal`].
-    fn mutate_internal(&self, rt: &ResourceType, operation: &'static str, ns: &str, name: &str, sub: Option<&str>, old: Option<&Value>, obj: Value) -> Result<Value, ApiError> {
-        self.admit_internal_phase(rt, operation, ns, name, sub, old, obj, true, false)
-    }
-
-    fn validate_internal(&self, rt: &ResourceType, operation: &'static str, ns: &str, name: &str, sub: Option<&str>, old: Option<&Value>, obj: &Value) -> Result<(), ApiError> {
-        self.admit_internal_phase(rt, operation, ns, name, sub, old, obj.clone(), false, true).map(|_| ())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn admit_internal_phase(
-        &self,
-        rt: &ResourceType,
-        operation: &'static str,
-        ns: &str,
-        name: &str,
-        sub: Option<&str>,
-        old: Option<&Value>,
-        obj: Value,
-        mutate: bool,
-        validate: bool,
-    ) -> Result<Value, ApiError> {
+    /// Pod affinity is checked on the object the mutating webhooks return,
+    /// before validating admission.
+    fn admit_internal(&self, admission: &InternalAdmission<'_>, obj: Value) -> Result<Value, ApiError> {
         let user = super::rbac::UserInfo { username: INTERNAL_USER.into(), ..Default::default() }.authenticated();
-        let attrs = admission::Attributes { rt, operation, namespace: ns, name, sub, old, dry_run: false, user: Some(&user) };
+        let attrs = admission::Attributes {
+            rt: admission.rt,
+            operation: admission.operation,
+            namespace: admission.namespace,
+            name: admission.name,
+            sub: admission.sub,
+            old: admission.old,
+            dry_run: false,
+            user: Some(&user),
+        };
+        let without_webhooks = |mut obj: Value| {
+            enforce_effective_pod_affinity(&attrs, &mut obj)?;
+            admission::validating_policies(self, &attrs, &obj)?;
+            Ok(obj)
+        };
         if !admission::webhooks_configured(self) {
-            if validate {
-                admission::validating_policies(self, &attrs, &obj)?;
-            }
-            return Ok(obj);
+            return without_webhooks(obj);
         }
         let me = self.me.get().and_then(std::sync::Weak::upgrade);
         let handle = tokio::runtime::Handle::try_current().ok().filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
         let (Some(me), Some(handle)) = (me, handle) else {
             // Only tests run the server this way.
-            if validate {
-                admission::validating_policies(self, &attrs, &obj)?;
-            }
-            return Ok(obj);
+            return without_webhooks(obj);
         };
         tokio::task::block_in_place(|| {
             handle.block_on(async {
                 let mut obj = obj;
-                if mutate {
-                    admission::mutate(&me, &attrs, &mut obj).await?;
-                }
-                if validate {
-                    admission::validate(&me, &attrs, &obj).await?;
-                }
+                admission::mutate(&me, &attrs, &mut obj).await?;
+                enforce_effective_pod_affinity(&attrs, &mut obj)?;
+                admission::validate(&me, &attrs, &obj).await?;
                 Ok(obj)
             })
         })
     }
 
-    /// HTTP create: mutating admission, then Pod matchLabelKeys expansion,
-    /// then validating admission.
-    async fn admit_create(self: &Arc<Self>, attrs: &admission::Attributes<'_>, mut obj: Value) -> Result<Value, ApiError> {
+    /// HTTP create, update, and apply: mutating admission, then the
+    /// effective Pod affinity, then validating admission.
+    async fn admit_write(self: &Arc<Self>, attrs: &admission::Attributes<'_>, mut obj: Value) -> Result<Value, ApiError> {
         admission::mutate(self, attrs, &mut obj).await?;
-        if is_pods(attrs.rt) {
-            defaults::pod_affinity_selectors(&mut obj);
-        }
+        enforce_effective_pod_affinity(attrs, &mut obj)?;
         admission::validate(self, attrs, &obj).await?;
         Ok(obj)
     }
@@ -5015,11 +5044,17 @@ impl ApiState {
         let generated = name_of(&obj).is_empty();
         self.prepare_create(&rt, ns, &mut obj, true)?;
         let name = name_of(&obj);
-        let mut obj = self.mutate_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
-        if is_pods(&rt) {
-            defaults::pod_affinity_selectors(&mut obj);
-        }
-        self.validate_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, &obj)?;
+        let mut obj = self.admit_internal(
+            &InternalAdmission {
+                rt: &rt,
+                operation: "CREATE",
+                namespace: ns.unwrap_or_default(),
+                name: &name,
+                sub: None,
+                old: None,
+            },
+            obj,
+        )?;
         if is_pods(&rt) {
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
@@ -5068,7 +5103,11 @@ impl ApiState {
         let old = if super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
         let expected = resource_version(&obj);
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
-        let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;
+        let namespace = ns.as_deref().unwrap_or_default();
+        let mut new = self.admit_internal(
+            &InternalAdmission { rt: &rt, operation: "UPDATE", namespace, name: &name, sub, old: Some(&old) },
+            new,
+        )?;
         self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
         self.commit_update(&rt, key, new, expected)
             .map_err(|e| ApiError::from_store(e, &rt, &name))
@@ -5083,7 +5122,10 @@ impl ApiState {
             .store
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, name))?;
-        self.admit_internal(&rt, "DELETE", ns, name, None, Some(&old), old.clone())?;
+        self.admit_internal(
+            &InternalAdmission { rt: &rt, operation: "DELETE", namespace: ns, name, sub: None, old: Some(&old) },
+            old.clone(),
+        )?;
         self.delete_object(&rt, &key, old, None)
             .map_err(|e| ApiError::from_store(e, &rt, name))
     }
