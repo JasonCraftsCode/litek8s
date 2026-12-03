@@ -1,4 +1,6 @@
-//! Scheduling and lifetime of node-local resource.k8s.io/v1beta1 devices.
+//! Scheduling and lifetime of node-local DRA devices.
+
+pub(crate) mod api;
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -136,17 +138,37 @@ pub(crate) fn protect_pod(pod: &mut Value) {
 pub(crate) fn protected_child(key: &ObjectKey, object: &Value) -> bool {
     match (key.group.as_str(), key.resource.as_str()) {
         ("", "pods") => pod_protected(object),
-        (GROUP, CLAIMS) => has_finalizer(object, CLAIM_PROTECTION),
+        (GROUP, CLAIMS) => has_finalizer(object, CLAIM_PROTECTION) || has_reservations(object),
         _ => false,
     }
 }
 
 pub(crate) fn verify_disabled(store: &Store) -> anyhow::Result<()> {
+    let active_claim = store.keys_of_resource(GROUP, CLAIMS).iter().any(|key| {
+        store.get(key).is_some_and(|claim| has_finalizer(&claim, CLAIM_PROTECTION)
+            || has_reservations(&claim)
+            || !list(&claim, "/status/allocation/devices/results").is_empty()
+            || !list(&claim, "/status/devices").is_empty())
+    });
+    let protected_pod = store.keys_of_resource("", "pods").iter().any(|key| {
+        store.get(key).as_ref().is_some_and(pod_protected)
+    });
     anyhow::ensure!(
-        store.keys_of_resource(GROUP, CLAIMS).is_empty(),
-        "the cluster still has ResourceClaims; finish DRA cleanup before disabling it"
+        !active_claim && !protected_pod,
+        "the cluster still has active DRA allocations or cleanup finalizers; finish DRA cleanup before disabling scheduling"
     );
     Ok(())
+}
+
+pub(crate) fn has_reservations(claim: &Value) -> bool {
+    !list(claim, "/status/reservedFor").is_empty()
+}
+
+/// Retain older claims whose consumers can still have prepared devices.
+pub(crate) fn protect_reserved_claim(claim: &mut Value) {
+    if has_reservations(claim) {
+        add_finalizer(claim, CLAIM_PROTECTION);
+    }
 }
 
 fn owned_by_pod(claim: &Value, pod: &Value) -> bool {
@@ -275,6 +297,7 @@ fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> Vec<(DeviceId<'a>,
                         .and_then(Value::as_bool)
                         != Some(true)
                     && list(slice, "/spec/sharedCounters").is_empty()
+                    && list(slice, "/spec/skipNodeOperations").is_empty()
             });
         if !complete {
             continue;
@@ -297,6 +320,10 @@ fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> Vec<(DeviceId<'a>,
                 "nodeName",
                 "nodeSelector",
                 "allNodes",
+                "bindingConditions",
+                "bindingFailureConditions",
+                "allowMultipleAllocations",
+                "nodeAllocatableResources",
             ]
             .iter()
             .any(|field| basic.contains_key(*field))
@@ -523,6 +550,12 @@ pub(crate) fn validate_claim_status(obj: &Value, old: &Value) -> Result<(), Stri
     }
     let new_alloc = allocation(obj);
     let old_alloc = allocation(old);
+    if util::is_deleting(old) {
+        let existing = list(old, "/status/reservedFor");
+        if list(obj, "/status/reservedFor").iter().any(|reservation| !existing.contains(reservation)) {
+            return Err("status.reservedFor: Forbidden: cannot add consumers to a deleting claim".into());
+        }
+    }
     if new_alloc.is_none() {
         if !list(obj, "/status/reservedFor").is_empty() {
             return Err("status.reservedFor: Forbidden: requires an allocation".into());
@@ -572,6 +605,7 @@ pub(super) struct Claims {
     allocated: Vec<Value>,
     all_claims: Vec<Value>,
     slices: Vec<Value>,
+    taint_rules: Vec<Value>,
 }
 
 fn config_entries(
@@ -649,6 +683,8 @@ impl Claims {
                     || !request_names.insert(req_name)
                     || !list(request, "/firstAvailable").is_empty()
                     || !list(request, "/tolerations").is_empty()
+                    || !list(request, "/derivedAttributes").is_empty()
+                    || request.get("capacity").is_some_and(|value| !value.is_null())
                     || request.get("adminAccess").and_then(Value::as_bool) == Some(true)
                 {
                     return Err(format!(
@@ -719,7 +755,8 @@ impl Claims {
         } else {
             (
                 api.store().list(GROUP, CLAIMS, None).0,
-                api.store().list(GROUP, "resourceslices", None).0,
+                api.store().list(GROUP, "resourceslices", None).0.into_iter()
+                    .map(|slice| api::convert("ResourceSlice", "v1beta1", slice)).collect(),
             )
         };
         Ok(Self {
@@ -727,6 +764,19 @@ impl Claims {
             allocated,
             all_claims,
             slices,
+            taint_rules: api.store().list(GROUP, "devicetaintrules", None).0,
+        })
+    }
+
+    fn tainted(&self, id: DeviceId<'_>) -> bool {
+        // This allocator does not support tolerations. Keep tainted devices
+        // out of new placements without disturbing already prepared Pods.
+        self.taint_rules.iter().any(|rule| {
+            matches!(s(rule, "/spec/taint/effect"), "NoSchedule" | "NoExecute")
+                && rule.pointer("/spec/deviceSelector").and_then(Value::as_object).is_some_and(|selector| {
+                    [("driver", id.driver), ("pool", id.pool), ("device", id.device)]
+                        .into_iter().all(|(key, want)| selector.get(key).and_then(Value::as_str).is_none_or(|v| v == want))
+                })
         })
     }
 
@@ -748,17 +798,22 @@ impl Claims {
             {
                 return reject("node does not match allocated ResourceClaim topology".into());
             }
-            let count = list(claim, "/status/allocation/devices/results").len();
+            let results = list(claim, "/status/allocation/devices/results");
+            let count = results.len();
             if count > MAX_CLAIM_RESULTS {
                 return reject(format!(
                     "a ResourceClaim may allocate at most {MAX_CLAIM_RESULTS} DRA devices"
                 ));
             }
+            if results.iter().any(|device| self.tainted(DeviceId::allocated(device))) {
+                return reject("allocated ResourceClaim devices are tainted".into());
+            }
         }
         if self.pending.is_empty() {
             return Ok(plan);
         }
-        let inventory = eligible_devices(&self.slices, node);
+        let mut inventory = eligible_devices(&self.slices, node);
+        inventory.retain(|(id, _)| !self.tainted(*id));
         let mut used: BTreeSet<_> = self
             .all_claims
             .iter()
@@ -1547,6 +1602,95 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("Dynamic Resource Allocation is disabled"), "{error}");
+    }
+
+    #[test]
+    fn dra_disabled_accepts_api_only_claims_but_requires_cleanup_of_active_state() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let key = ObjectKey::new(GROUP, CLAIMS, "default", "claim");
+        let mut claim = api.store().create(key.clone(), json!({
+            "apiVersion": "resource.k8s.io/v1beta1", "kind": "ResourceClaim",
+            "metadata": {"name": "claim", "namespace": "default"},
+            "status": {"allocation": {"devices": {}}}
+        })).unwrap();
+        verify_disabled(api.store()).unwrap();
+        for status in [
+            json!({"allocation": {"devices": {"results": [{"device": "gpu"}]}}}),
+            json!({"reservedFor": [{"uid": "consumer"}]}),
+        ] {
+            let rv = crate::kube::store::resource_version(&claim);
+            claim["status"] = status;
+            claim = api.store().update(key.clone(), claim, rv).unwrap();
+            assert!(verify_disabled(api.store()).is_err());
+        }
+        let rv = crate::kube::store::resource_version(&claim);
+        claim["status"] = json!({});
+        claim["metadata"]["finalizers"] = json!([CLAIM_PROTECTION]);
+        api.store().update(key, claim, rv).unwrap();
+        assert!(verify_disabled(api.store()).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dra_v1_inventory_and_claims_use_the_beta_driver_workflow() -> anyhow::Result<()> {
+        use crate::ui::client::Endpoint;
+        use hyper::Method;
+        use std::sync::Arc;
+
+        let api = Arc::new(api(None));
+        setup(&api);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = Endpoint::parse_http(&format!("http://{}", listener.local_addr()?), None)?;
+        let _server = tokio::spawn(crate::kube::server::serve_listener(api.clone(), listener));
+        let stable = "/apis/resource.k8s.io/v1";
+        let beta = "/apis/resource.k8s.io/v1beta1";
+        let slice = endpoint.json(Method::POST, &format!("{stable}/resourceslices"), Some(&json!({
+            "apiVersion": "resource.k8s.io/v1", "kind": "ResourceSlice",
+            "metadata": {"name": "inventory"},
+            "spec": {"driver": "gpu.example.com", "pool": {"name": "node-b", "generation": 1, "resourceSliceCount": 1},
+                "nodeName": "node-b", "devices": [{"name": "gpu", "capacity": {"memory": {"value": "80Gi"}}}]}
+        }))).await?;
+        let beta_slice_path = format!("{beta}/resourceslices/inventory");
+        let mut older = endpoint.json(Method::GET, &beta_slice_path, None).await?;
+        assert_eq!(older["spec"]["devices"][0]["basic"]["capacity"]["memory"]["value"], "80Gi");
+        older["spec"]["devices"][0]["basic"]["attributes"] = json!({"model": {"string": "gpu"}});
+        let older = endpoint.json(Method::PUT, &beta_slice_path, Some(&older)).await?;
+        let current = endpoint.json(Method::GET, &format!("{stable}/resourceslices/inventory"), None).await?;
+        assert_eq!(current["metadata"]["uid"], slice["metadata"]["uid"]);
+        assert_eq!(current["metadata"]["resourceVersion"], older["metadata"]["resourceVersion"]);
+        assert_eq!(current["spec"]["devices"][0]["attributes"]["model"]["string"], "gpu");
+        assert!(current["spec"]["devices"][0].get("basic").is_none());
+
+        let namespace = "namespaces/default";
+        let spec = api::convert("ResourceClaim", "v1", json!({"spec": claim_spec()}));
+        let claim = endpoint.json(Method::POST, &format!("{stable}/{namespace}/resourceclaims"), Some(&json!({
+            "apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaim",
+            "metadata": {"name": "gpu"}, "spec": spec["spec"]
+        }))).await?;
+        pod_for(&api, "consumer", &["gpu"]);
+        let rules = format!("{stable}/devicetaintrules");
+        endpoint.json(Method::POST, &rules, Some(&json!({
+            "metadata": {"name": "blocked"},
+            "spec": {"deviceSelector": {"driver": "gpu.example.com", "device": "gpu"},
+                "taint": {"key": "testing", "effect": "NoSchedule"}}
+        }))).await?;
+        assert!(schedule(&api, "consumer")["spec"]["nodeName"].is_null());
+        endpoint.json(Method::DELETE, &format!("{rules}/blocked"), None).await?;
+        let bound = schedule(&api, "consumer");
+        assert_eq!(bound["spec"]["nodeName"], "node-b");
+        assert_eq!(node_claims(&api, &bound).unwrap()[0]["drivers"], json!(["gpu.example.com"]));
+        let beta_claim_path = format!("{beta}/{namespace}/resourceclaims/gpu");
+        let beta_claim = endpoint.json(Method::GET, &beta_claim_path, None).await?;
+        assert_eq!(beta_claim["metadata"]["uid"], claim["metadata"]["uid"]);
+        assert_eq!(beta_claim["spec"]["devices"]["requests"][0]["deviceClassName"], "gpu.example.com");
+        assert_eq!(beta_claim["status"]["reservedFor"][0]["uid"], bound["metadata"]["uid"]);
+        let status_change = json!({"status": {"devices": [{"driver": "gpu.example.com", "pool": "node-b", "device": "gpu"}]}});
+        endpoint.json_typed(Method::PATCH, &format!("{beta_claim_path}/status"),
+            "application/merge-patch+json", Some(&status_change)).await?;
+        let status = endpoint.json(Method::GET, &format!("{stable}/{namespace}/resourceclaims/gpu/status"), None).await?;
+        assert_eq!(status["spec"], claim["spec"]);
+        assert_eq!(status["status"]["allocation"], beta_claim["status"]["allocation"]);
+        assert_eq!(status["status"]["devices"], status_change["status"]["devices"]);
+        Ok(())
     }
 
     #[test]

@@ -38,6 +38,7 @@ use super::admission;
 use super::agent::AgentHub;
 use super::apf;
 use super::audit::{self, RequestAudit};
+use super::controllers::dra::api as dra_api;
 use super::defaults;
 use super::discovery;
 use super::join;
@@ -3438,8 +3439,12 @@ fn copy_metadata_fields(source: &Value, target: &mut serde_json::Map<String, Val
     }
 }
 
+fn is_device_taint_rule(rt: &ResourceType) -> bool {
+    dra_api::versioned(rt) && rt.kind == "DeviceTaintRule"
+}
+
 fn versioned_builtin(rt: &ResourceType) -> bool {
-    super::certificates::versioned(rt) || super::controllers::hpa::api::versioned(rt)
+    super::certificates::versioned(rt) || super::controllers::hpa::api::versioned(rt) || dra_api::versioned(rt)
 }
 
 fn serve_builtin(rt: &ResourceType, mut object: Value) -> Value {
@@ -3448,6 +3453,8 @@ fn serve_builtin(rt: &ResourceType, mut object: Value) -> Value {
         object
     } else if super::controllers::hpa::api::versioned(rt) {
         super::controllers::hpa::api::serve_as(rt, object)
+    } else if dra_api::versioned(rt) {
+        dra_api::serve_as(rt, object)
     } else {
         super::certificates::serve_as(rt, object)
     }
@@ -4354,6 +4361,9 @@ impl ApiState {
 
     /// Custom resources are stored in their CRD's storage version.
     async fn to_storage(&self, rt: &ResourceType, obj: Value) -> Result<Value, ApiError> {
+        if dra_api::versioned(rt) {
+            return Ok(dra_api::canonical(rt, obj));
+        }
         if super::controllers::hpa::api::versioned(rt) {
             return Ok(super::controllers::hpa::api::canonical(obj));
         }
@@ -4466,7 +4476,10 @@ impl ApiState {
         let fenced_storage = is_persistent_volume_claim(rt) || !publication_keys.is_empty();
         let protected = is_pod_spec_preserving_subresource(rt, sub);
         let allow_zero_rv = protected || fenced_storage || is_service(rt);
-        let fenced = claim || is_pods(rt) || fenced_storage || is_service(rt);
+        let fenced = dra_api::versioned(rt) || is_pods(rt) || fenced_storage || is_service(rt);
+        if is_device_taint_rule(rt) && requested.is_none_or(|rv| rv == 0) {
+            return Err(ApiError::invalid(rt, name, "metadata.resourceVersion: must be specified for an update"));
+        }
         let requested = requested.filter(|rv| *rv != 0 || !allow_zero_rv);
         let incoming = obj.pointer("/metadata/managedFields").cloned();
         for _ in 0..8 {
@@ -4507,6 +4520,7 @@ impl ApiState {
                 user: req.user.as_ref(),
             };
             let (new, submitted) = self.admit_write_tracked(&attrs, new, &mut allocation).await?;
+            self.authorize_dra_status(&attrs, req, &new)?;
             let mut new = self.finalize_admitted_pvc(rt, Some(&old), sub, new)?;
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, expected)?;
@@ -4716,6 +4730,7 @@ impl ApiState {
                 user: req.user.as_ref(),
             };
             let (new, submitted) = self.admit_write_tracked(&attrs, new, &mut allocation).await?;
+            self.authorize_dra_status(&attrs, req, &new)?;
             let mut new = self.finalize_admitted_pvc(rt, Some(prior), sub, new)?;
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, explicit_rv.or(stored_rv))?;
@@ -4842,17 +4857,19 @@ impl ApiState {
         // Commit only against the object whose UID and contents were checked.
         let expected = expected.or(observed);
         let dry_run = req.dry_run() || opts.get("dryRun").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        let presented = dra_api::versioned(rt).then(|| dra_api::serve_as(rt, old.clone()));
+        let admitted = presented.as_ref().unwrap_or(&old);
         let attrs = admission::Attributes {
             rt,
             operation: "DELETE",
             namespace: ns.unwrap_or_default(),
             name,
             sub: None,
-            old: Some(&old),
+            old: Some(admitted),
             dry_run,
             user: req.user.as_ref(),
         };
-        admission::admit(self, &attrs, old.clone()).await?;
+        admission::admit(self, &attrs, admitted.clone()).await?;
         let _service_ips = if is_default_service_cidr(rt, name) { Some(self.service_write.lock().await) } else { None };
         self.check_default_service_cidr_delete(rt, name)?;
         if is_crd(rt) && !super::controllers::util::is_deleting(&old) {
@@ -4869,7 +4886,7 @@ impl ApiState {
             return Ok(json_response(status, &stored));
         }
         if dry_run {
-            return Ok(json_response(StatusCode::OK, &old));
+            return Ok(json_response(StatusCode::OK, admitted));
         }
         let policy = opts.get("propagationPolicy").and_then(Value::as_str).or(req.q("propagationPolicy"));
         let orphan = policy == Some("Orphan") || opts.get("orphanDependents").and_then(Value::as_bool) == Some(true);
@@ -4898,7 +4915,7 @@ impl ApiState {
         // the first deletion's propagation cannot be changed by either API.
         if let (Some(finalizer), false) = (finalizer, is_pods(rt) || deleting_event) {
             if deleting {
-                return Ok(json_response(StatusCode::OK, &old));
+                return Ok(json_response(StatusCode::OK, &self.delete_response_object(rt, old)));
             }
             let mut marked = old.clone();
             self.adopt_storage_protection(&key, &mut marked);
@@ -4919,7 +4936,7 @@ impl ApiState {
             let stored = self
                 .mark_for_deletion(&key, marked, expected, None, fence.as_ref())
                 .map_err(|e| ApiError::from_store(e, rt, name))?;
-            return Ok(json_response(StatusCode::OK, &self.event_api_version(rt, stored)));
+            return Ok(json_response(StatusCode::OK, &self.delete_response_object(rt, stored)));
         }
         let grace = opts
             .get("gracePeriodSeconds")
@@ -4931,7 +4948,11 @@ impl ApiState {
         let result = self
             .delete_object_observed(&storage_rt, &key, old, expected, grace, None, view.as_ref())
             .map_err(|e| ApiError::from_store(e, rt, name))?;
-        Ok(json_response(StatusCode::OK, &self.event_api_version(rt, result)))
+        Ok(json_response(StatusCode::OK, &self.delete_response_object(rt, result)))
+    }
+
+    fn delete_response_object(&self, rt: &ResourceType, object: Value) -> Value {
+        if dra_api::versioned(rt) { dra_api::serve_as(rt, object) } else { self.event_api_version(rt, object) }
     }
 
     async fn delete_collection(&self, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
@@ -4961,7 +4982,7 @@ impl ApiState {
         let mut deleted = Vec::new();
         for obj in items {
             if req.dry_run() {
-                deleted.push(obj);
+                deleted.push(self.delete_response_object(rt, obj));
                 continue;
             }
             let o_ns = meta(&obj).get("namespace").and_then(Value::as_str).map(str::to_string);
@@ -4984,7 +5005,7 @@ impl ApiState {
                 self.delete_object(rt, &key, obj, None)
             };
             match result {
-                Ok(item) => deleted.push(self.event_api_version(rt, item)),
+                Ok(item) => deleted.push(self.delete_response_object(rt, item)),
                 // A concurrent deletion already removed this item.
                 Err(StoreError::NotFound) => {}
                 Err(error) => return Err(ApiError::from_store(error, rt, &key.name)),
@@ -5133,7 +5154,10 @@ impl ApiState {
     }
 
     fn adopt_storage_protection(&self, key: &ObjectKey, object: &mut Value) {
-        use super::controllers::{local_volume, util};
+        use super::controllers::{dra, local_volume, util};
+        if key.group == dra::GROUP && key.resource == dra::CLAIMS && !util::is_deleting(object) {
+            dra::protect_reserved_claim(object);
+        }
         if key.group.is_empty() && !util::is_deleting(object) {
             // Persist protection in the same write that first marks an
             // older object deleting, even before the controller adopts it.
@@ -5842,12 +5866,14 @@ impl ApiState {
     }
 
     pub(super) fn prepare_dra_after_mutation(&self, a: &admission::Attributes<'_>, obj: &mut Value, mutated: bool) -> Result<(), ApiError> {
-        if a.rt.group != super::controllers::dra::GROUP || !matches!(a.operation, "CREATE" | "UPDATE") {
+        use super::controllers::dra;
+        if !dra_api::versioned(a.rt) || !matches!(a.operation, "CREATE" | "UPDATE") {
             return Ok(());
         }
-        let claim_status = is_dra_claim_status(a.rt, a.sub);
-        let updating_claim = a.old.filter(|_| is_dra_claim(a.rt));
-        if let Some(old) = updating_claim {
+        let status = a.sub == Some("status");
+        let claim = is_dra_claim(a.rt);
+        let rule = is_device_taint_rule(a.rt);
+        if let Some(old) = a.old.filter(|_| claim || rule) {
             // Admission can supply a resourceVersion even on an unconditional
             // request. Check it against the same object used to prepare the write.
             let requested = effective_claim_resource_version(obj)?;
@@ -5859,16 +5885,15 @@ impl ApiState {
             if requested.is_none() {
                 copy_metadata_fields(old, metadata, &["resourceVersion"]);
             }
-            if claim_status {
+            if status {
                 copy_metadata_fields(old, metadata, DRA_STATUS_RESET_METADATA);
             }
         }
-        if !mutated && updating_claim.is_none() {
-            return Ok(());
-        }
         let map = obj.as_object_mut().ok_or_else(|| ApiError::invalid(a.rt, a.name, "object must be an object"))?;
-        if is_dra_claim(a.rt) {
-            let field = if claim_status { "spec" } else { "status" };
+        map.insert("apiVersion".into(), json!(a.rt.api_version()));
+        map.insert("kind".into(), json!(a.rt.kind));
+        if claim || rule {
+            let field = if status { "spec" } else { "status" };
             match a.old.and_then(|old| old.get(field)) {
                 Some(value) => { map.insert(field.into(), value.clone()); }
                 None => { map.remove(field); }
@@ -5880,18 +5905,80 @@ impl ApiState {
             }
         }
         self.validate_dra_shape(a.rt, obj, a.old, a.sub)?;
-        if claim_status && let Some(old) = a.old {
-            return super::controllers::dra::validate_claim_status(obj, old)
-                .map_err(|error| ApiError::invalid(a.rt, a.name, error));
+        if dra_api::new_admin_request(a.rt, obj, a.old, status)
+            && !self.get_object("", "namespaces", "", a.namespace).is_some_and(|ns| {
+                ns.pointer("/metadata/labels/resource.kubernetes.io~1admin-access").and_then(Value::as_str) == Some("true")
+            })
+        {
+            return Err(ApiError::invalid(a.rt, a.name,
+                "admin access to devices requires the resource.kubernetes.io/admin-access=true namespace label"));
         }
+        if status && let Some(old) = a.old {
+            if claim {
+                dra_api::prepare_claim_status(obj, old);
+                dra::validate_claim_status(obj, old).map_err(|error| ApiError::invalid(a.rt, a.name, error))?;
+                if a.rt.version == "v1" {
+                    let errors = dra_api::validate_claim_status(obj, old);
+                    if !errors.is_empty() {
+                        return Err(ApiError::invalid_fields(a.rt, a.name, &errors));
+                    }
+                }
+            } else if rule {
+                let errors = dra_api::validate_taint_status(obj);
+                if !errors.is_empty() {
+                    return Err(ApiError::invalid_fields(a.rt, a.name, &errors));
+                }
+            }
+            return Ok(());
+        }
+        dra_api::defaults(a.rt, obj, a.old);
+        dra_api::set_generation(a.rt, obj, a.old);
         if matches!(a.rt.kind.as_str(), "ResourceClaim" | "ResourceClaimTemplate")
             && a.old.is_some_and(|old| obj.get("spec") != old.get("spec"))
         {
             return Err(ApiError::invalid(a.rt, a.name, "spec is immutable"));
         }
-        let errors = super::controllers::dra::validate_expressions(&a.rt.kind, obj, a.old);
+        if claim {
+            // A regular write cannot remove protection while consumers remain.
+            dra::protect_reserved_claim(obj);
+        }
+        let mut errors = dra_api::validate_spec(a.rt, obj, a.old);
+        if mutated || claim && a.old.is_some() {
+            errors.extend(dra::validate_expressions(&a.rt.kind, obj, a.old));
+        }
         if !errors.is_empty() {
             return Err(ApiError::invalid_fields(a.rt, a.name, &errors));
+        }
+        Ok(())
+    }
+
+    fn authorize_dra_status(self: &Arc<Self>, a: &admission::Attributes<'_>, req: &Req, obj: &Value) -> Result<(), ApiError> {
+        if !is_dra_claim_status(a.rt, a.sub) {
+            return Ok(());
+        }
+        let (Some(old), Some(user)) = (a.old, a.user) else { return Ok(()) };
+        let verb = if req.method == Method::PATCH { "patch" } else { "update" };
+        let authorize = |verb: &str, resource: &str, namespace: &str, name: &str| {
+            let attrs = super::rbac::Attributes::resource(verb, &a.rt.group, resource, namespace, name);
+            super::authn::authorize(self, user, &attrs)
+        };
+        let invalid = |field: &str, error: ApiError| ApiError::invalid(a.rt, a.name, format!("{field}: {}", error.message));
+        if ["allocation", "reservedFor"].iter().any(|key| obj["status"][key] != old["status"][key]) {
+            authorize(verb, "resourceclaims/binding", "", "").map_err(|error| invalid("status.allocation", error))?;
+        }
+        if !obj["status"]["allocation"].is_null() {
+            let associated_node = user.username.strip_prefix("system:serviceaccount:")
+                .and_then(|account| account.split_once(':')).is_some_and(|(ns, name)| !ns.is_empty() && !name.is_empty())
+                && user.extra.get("authentication.kubernetes.io/node-name").is_some_and(|nodes| {
+                    matches!(nodes.as_slice(), [node] if dra_api::allocated_node(obj) == Some(node.as_str()))
+                });
+            for driver in dra_api::changed_status_drivers(obj, old) {
+                if associated_node && authorize(&format!("associated-node:{verb}"), "resourceclaims/driver", a.namespace, driver).is_ok() {
+                    continue;
+                }
+                authorize(&format!("arbitrary-node:{verb}"), "resourceclaims/driver", a.namespace, driver)
+                    .map_err(|error| invalid("status.devices", error))?;
+            }
         }
         Ok(())
     }
@@ -5988,13 +6075,10 @@ impl ApiState {
                     result_fields.insert("status".into(), json!({"observedGeneration": generation}));
                 }
             }
-            if is_dra_claim(rt) {
+            if is_dra_claim(rt) || is_device_taint_rule(rt) {
                 // Mutating admission sees the submitted spec and metadata.
                 // The status strategy restores the stored values afterwards.
-                if let Some(mut spec) = new.as_object_mut().unwrap().remove("spec") {
-                    if rt.version == "v1beta1" {
-                        defaults::dra_claim_status_spec(&mut spec);
-                    }
+                if let Some(spec) = new.as_object_mut().unwrap().remove("spec") {
                     result_fields.insert("spec".into(), spec);
                 } else {
                     result_fields.remove("spec");
@@ -6002,6 +6086,7 @@ impl ApiState {
                 let metadata = result["metadata"].as_object_mut().expect("stored object metadata");
                 copy_metadata_fields(&new, metadata, DRA_STATUS_RESET_METADATA);
                 copy_metadata_fields(&new, metadata, &["resourceVersion"]);
+                dra_api::defaults(rt, &mut result, None);
                 return Ok(PreparedUpdate {
                     object: result,
                     peer: None,
@@ -6067,7 +6152,7 @@ impl ApiState {
                     None => m.remove(preserved),
                 };
             }
-            if !is_dra_claim(rt) {
+        if !is_dra_claim(rt) && !is_device_taint_rule(rt) {
                 m.remove("resourceVersion");
             }
             m.remove("managedFields");
@@ -6518,7 +6603,7 @@ impl ApiState {
             m.remove("managedFields");
         }
         let submitted_spec = config.get("spec");
-        let scoped_config = is_dra_claim(rt).then(|| {
+        let scoped_config = (is_dra_claim(rt) || is_device_taint_rule(rt)).then(|| {
             let mut config = config.clone();
             let field = if sub == Some("status") { "spec" } else { "status" };
             if let Some(map) = config.as_object_mut() {
@@ -6734,6 +6819,10 @@ impl ApiState {
             }
             ("autoscaling", "HorizontalPodAutoscaler") => super::controllers::hpa::api::defaults(obj),
             (group, kind) if admission::mutating::policy_kind(group, kind) => admission::mutating::defaults(kind, obj),
+            (super::controllers::dra::GROUP, _) if dra_api::versioned(rt) => {
+                dra_api::defaults(rt, obj, old);
+                dra_api::set_generation(rt, obj, old);
+            }
             (apf::GROUP, kind) => apf::default_kind(kind, obj),
             (super::certificates::GROUP, "PodCertificateRequest") if old.is_none() => super::certificates::default_pcr(obj),
             ("", "Node") => {
@@ -8720,6 +8809,11 @@ impl ApiState {
     }
 
     fn internal_rt(&self, group: &str, plural: &str) -> Result<ResourceType, ApiError> {
+        if group == super::controllers::dra::GROUP
+            && let Some(beta) = self.registry.find(group, "v1beta1", plural)
+        {
+            return Ok(beta);
+        }
         self.resource(group, plural).ok_or_else(ApiError::not_found_path)
     }
 
@@ -8730,7 +8824,11 @@ impl ApiState {
     }
 
     pub(crate) fn get_object(&self, group: &str, plural: &str, ns: &str, name: &str) -> Option<Value> {
-        self.store.get(&ObjectKey::new(group, plural, ns, name))
+        let object = self.store.get(&ObjectKey::new(group, plural, ns, name))?;
+        if group == super::controllers::dra::GROUP && let Ok(rt) = self.internal_rt(group, plural) {
+            return Some(dra_api::serve_as(&rt, object));
+        }
+        Some(object)
     }
 
     /// Create an object; `metadata.generateName` is honoured.
@@ -8773,6 +8871,9 @@ impl ApiState {
             let mut key = key_for(&rt, ns, &name);
             let mut input = obj.clone();
             let group = Self::event_create_storage(&mut key, &mut input);
+            if dra_api::versioned(&rt) {
+                input = dra_api::canonical(&rt, input);
+            }
             let absent = event_peer(&key);
             let committed = self
                 .commit_guarded(MutationKind::Create, key, Some(input), None, precondition.clone(), absent.clone())
@@ -8782,7 +8883,7 @@ impl ApiState {
                     let stored = self.finish_create(stored, group.as_deref(), absent, None)
                         .map_err(|error| ApiError::from_store(error, &rt, &name))?;
                     self.after_create(&rt, &stored).map_err(|e| ApiError::from_store(e, &rt, &name))?;
-                    return Ok(stored);
+                    return Ok(if dra_api::versioned(&rt) { dra_api::serve_as(&rt, stored) } else { stored });
                 }
                 Err(StoreError::AlreadyExists) if generated => {
                     let base = meta(&obj).get("generateName").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -8905,7 +9006,8 @@ impl ApiState {
             .store
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, &name))?;
-        let old = if is_pods(&rt) || super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
+        let dra = dra_api::versioned(&rt);
+        let old = if is_pods(&rt) || super::controllers::hpa::api::versioned(&rt) || dra { serve_builtin(&rt, old) } else { old };
         let requested = resource_version(&obj);
         let expected = if is_service(&rt) {
             let observed = resource_version(&old);
@@ -8952,8 +9054,12 @@ impl ApiState {
         }
         self.finish_volume_assignment(&rt, ns.as_deref().unwrap_or_default(), Some(&old), &mut new, sub, false)?;
         self.track_fields_as(&rt, Some(&old), &mut new, submitted, None, CONTROLLER_MANAGER, sub);
-        self.commit_update_guarded(&rt, key, new, expected, prepared.peer.as_ref(), fence)
-            .map_err(|e| ApiError::from_store(e, &rt, &name))
+        if dra {
+            new = dra_api::canonical(&rt, new);
+        }
+        let stored = self.commit_update_guarded(&rt, key, new, expected, prepared.peer.as_ref(), fence)
+            .map_err(|e| ApiError::from_store(e, &rt, &name))?;
+        Ok(if dra { dra_api::serve_as(&rt, stored) } else { stored })
     }
 
     fn admit_internal_update(
@@ -12278,7 +12384,7 @@ mod tests {
         let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
         api.enable_dra_for_test();
         let api = Arc::new(api);
-        let rt = api.resource("resource.k8s.io", "resourceclaims").unwrap();
+        let rt = api.registry.find("resource.k8s.io", "v1beta1", "resourceclaims").unwrap();
         let request = |method, content_type: &str, manager: &str, body: Value| Req {
             method,
             path: String::new(),
@@ -12336,7 +12442,7 @@ mod tests {
         let mut state = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
         state.enable_dra_for_test();
         let api = Arc::new(state);
-        let rt = api.resource(GROUP, "resourceclaims").unwrap();
+        let rt = api.registry.find(GROUP, "v1beta1", "resourceclaims").unwrap();
         let mut old = api.create_object(GROUP, "resourceclaims", Some("default"), json!({
             "metadata": {"name": "claim"},
             "spec": {"devices": {"requests": [{"name": "gpu", "deviceClassName": "gpu.example.com"}]}}

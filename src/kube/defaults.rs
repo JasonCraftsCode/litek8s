@@ -263,15 +263,20 @@ fn canonical(value: &Value) -> Value {
     }
 }
 
-/// v1beta1 device request defaults for the spec handed to /status admission.
-pub(super) fn dra_claim_status_spec(spec: &mut Value) {
+/// Device request defaults apply in either served layout.
+pub(super) fn dra_claim_spec(spec: &mut Value, beta: bool) {
     for request in spec.pointer_mut("/devices/requests").and_then(Value::as_array_mut)
         .into_iter().flatten().filter_map(Value::as_object_mut)
     {
-        if request.get("deviceClassName").and_then(Value::as_str).is_some_and(|name| !name.is_empty()) {
-            dra_request_allocation_defaults(request);
+        if beta {
+            if request.get("deviceClassName").and_then(Value::as_str).is_some_and(|name| !name.is_empty()) {
+                dra_request_allocation_defaults(request);
+            }
+            dra_request_toleration_defaults(request);
+        } else if let Some(exact) = request.get_mut("exactly").and_then(Value::as_object_mut) {
+            dra_request_allocation_defaults(exact);
+            dra_request_toleration_defaults(exact);
         }
-        dra_request_toleration_defaults(request);
         for subrequest in request.get_mut("firstAvailable").and_then(Value::as_array_mut)
             .into_iter().flatten().filter_map(Value::as_object_mut)
         {
@@ -282,21 +287,21 @@ pub(super) fn dra_claim_status_spec(spec: &mut Value) {
 }
 
 fn dra_request_allocation_defaults(request: &mut Map<String, Value>) {
-    if request.get("allocationMode").is_none_or(|v| v.as_str() == Some("")) {
+    if request.get("allocationMode").is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
         request.insert("allocationMode".into(), json!("ExactCount"));
     }
     if request.get("allocationMode").and_then(Value::as_str) == Some("ExactCount")
-        && request.get("count").is_none_or(|v| v.as_i64() == Some(0))
+        && request.get("count").is_none_or(|v| v.is_null() || v.as_i64() == Some(0))
     {
         request.insert("count".into(), json!(1));
     }
 }
 
-fn dra_request_toleration_defaults(request: &mut Map<String, Value>) {
+pub(super) fn dra_request_toleration_defaults(request: &mut Map<String, Value>) {
     for toleration in request.get_mut("tolerations").and_then(Value::as_array_mut)
         .into_iter().flatten().filter_map(Value::as_object_mut)
     {
-        if toleration.get("operator").is_none_or(|v| v.as_str() == Some("")) {
+        if toleration.get("operator").is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
             toleration.insert("operator".into(), json!("Equal"));
         }
     }

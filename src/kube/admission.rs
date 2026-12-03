@@ -1327,7 +1327,7 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dra_internal_claim_updates_check_the_version_after_mutation() {
-        use crate::kube::controllers::dra::{CLAIMS, GROUP};
+        use crate::kube::controllers::dra::{CLAIMS, GROUP, api as dra_api};
         use crate::kube::store::{ObjectKey, resource_version};
 
         let mut state = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
@@ -1377,7 +1377,7 @@ pub(super) mod tests {
                 let req = &seen[0].1["request"];
                 assert_eq!(req["userInfo"]["username"], "system:kube-controller-manager");
                 assert_eq!(req["object"]["metadata"]["resourceVersion"], "999999");
-                assert_eq!(req["oldObject"], before);
+                assert_eq!(req["oldObject"], dra_api::convert("ResourceClaim", "v1beta1", before.clone()));
                 match mode {
                     "leave" => {
                         assert!(updated.unwrap_err().is_conflict());
@@ -1388,7 +1388,7 @@ pub(super) mod tests {
                         assert_eq!(stored["metadata"]["annotations"]["mode"], "concurrent");
                     }
                     _ => {
-                        assert_eq!(updated.unwrap(), stored);
+                        assert_eq!(updated.unwrap(), dra_api::convert("ResourceClaim", "v1beta1", stored.clone()));
                         if status {
                             assert_eq!(stored["status"], json!({"reservedFor": []}));
                         } else {

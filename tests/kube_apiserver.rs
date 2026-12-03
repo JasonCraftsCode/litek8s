@@ -3502,3 +3502,257 @@ async fn pod_resize_strategic_patch_updates_only_container_cpu_and_memory() -> R
     assert_eq!(get(&addr, parent).await?.1["spec"], resized["spec"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn dra_v1_crud_is_available_without_a_driver() -> Result<()> {
+    let addr = start().await?;
+    let root = "/apis/resource.k8s.io/v1";
+    let group = get(&addr, "/apis/resource.k8s.io").await?.1;
+    assert_eq!(group["preferredVersion"]["version"], "v1");
+    assert_eq!(get(&addr, "/apis/resource.k8s.io/v1beta1").await?.0, 404);
+    let resources = get(&addr, root).await?.1;
+    let resources: Vec<_> = resources["resources"].as_array().unwrap().iter()
+        .map(|entry| entry["name"].as_str().unwrap()).collect();
+    assert_eq!(resources.len(), 7);
+
+    let request = json!({"name": "req-0", "exactly": {"deviceClassName": "dra.example.com"}});
+    let claim = json!({"devices": {"requests": [request]}});
+    let cases = [
+        ("deviceclasses", "DeviceClass", json!({"selectors": [{"cel": {"expression": "false"}}]}),
+            json!({"spec": {"selectors": [{"cel": {"expression": "1 == 0"}}]}})),
+        ("devicetaintrules", "DeviceTaintRule", json!({"taint": {"key": "testing", "effect": "None"}}),
+            json!({"spec": {"taint": {"effect": "NoExecute"}}})),
+        ("namespaces/default/resourceclaims", "ResourceClaim", claim.clone(),
+            json!({"metadata": {"labels": {"patched": "yes"}}})),
+        ("namespaces/default/resourceclaimtemplates", "ResourceClaimTemplate", json!({"spec": claim}),
+            json!({"metadata": {"labels": {"patched": "yes"}}})),
+        ("resourceslices", "ResourceSlice", json!({
+            "driver": "dra.example.com", "pool": {"name": "cluster", "generation": 1, "resourceSliceCount": 1},
+            "nodeName": "no-such-node"
+        }), json!({"spec": {"devices": [{"name": "device-0"}]}})),
+    ];
+    for (resource, kind, spec, patch) in cases {
+        let plural = resource.rsplit('/').next().unwrap();
+        assert!(resources.contains(&plural));
+        let path = format!("{root}/{resource}");
+        let mut body = json!({
+            "apiVersion": "resource.k8s.io/v1", "kind": kind,
+            "metadata": {"name": "test", "labels": {"e2e": "dra"}},
+            "spec": spec,
+        });
+        if kind == "ResourceClaim" {
+            body["status"] = json!({"allocation": {}});
+        }
+        let (code, created) = post(&addr, &format!("{path}?fieldValidation=Strict"), body).await?;
+        assert_eq!(code, 201, "{kind}: {created}");
+        assert_eq!(created["apiVersion"], "resource.k8s.io/v1");
+        let item = format!("{path}/test");
+        let (code, read) = get(&addr, &item).await?;
+        assert_eq!(code, 200);
+        assert_eq!(read, created);
+        let (_, list) = get(&addr, &format!("{path}?labelSelector=e2e=dra")).await?;
+        assert_eq!(list["items"], json!([created]));
+
+        let mut updated = created.clone();
+        updated["metadata"]["labels"]["updated"] = json!("yes");
+        let (code, response) = call(&addr, "PUT", &item, "application/json", &updated.to_string()).await?;
+        assert_eq!(code, 200, "{kind}: {response}");
+        assert_eq!(response["metadata"]["labels"]["updated"], "yes");
+        let (code, patched) = call(&addr, "PATCH", &item, "application/strategic-merge-patch+json", &patch.to_string()).await?;
+        assert_eq!(code, 200, "{kind}: {patched}");
+        assert_ne!(patched["metadata"]["resourceVersion"], created["metadata"]["resourceVersion"]);
+
+        let status = format!("{item}/status");
+        match kind {
+            "ResourceClaim" => {
+                assert!(resources.contains(&"resourceclaims/status"));
+                assert_eq!(created["status"], json!({}));
+                let exact = &created["spec"]["devices"]["requests"][0]["exactly"];
+                assert_eq!(exact["allocationMode"], "ExactCount");
+                assert_eq!(exact["count"], 1);
+                assert_eq!(call(&addr, "PATCH", &status, "application/merge-patch+json",
+                    r#"{"status":{"allocation":[]}}"#).await?.0, 422);
+                let condition = json!({"op": "add", "path": "/status/allocation", "value": {}});
+                let (code, response) = call(&addr, "PATCH", &status, "application/json-patch+json", &json!([condition]).to_string()).await?;
+                assert_eq!(code, 200, "{response}");
+                assert!(response["status"]["allocation"].is_object());
+                assert_eq!(response["spec"], created["spec"]);
+                let config = json!({"apiVersion": "resource.k8s.io/v1", "kind": kind,
+                    "metadata": {"name": "test", "labels": {"discard": "yes"}},
+                    "status": {"allocation": {}}
+                });
+                let (code, response) = call(&addr, "PATCH", &format!("{status}?fieldManager=allocator&force=true"),
+                    "application/apply-patch+yaml", &config.to_string()).await?;
+                assert_eq!(code, 200, "{response}");
+                assert!(response["metadata"]["labels"].get("discard").is_none());
+                let (code, invalid) = call(&addr, "PATCH", &status, "application/merge-patch+json",
+                    r#"{"status":{"allocation":{"devices":{"results":[{"request":"req-0","driver":"dra.example.com","pool":"cluster","device":"other"}]}}}}"#).await?;
+                assert_eq!(code, 422, "{invalid}");
+                assert!(invalid["message"].as_str().unwrap().contains("immutable"));
+            }
+            "DeviceTaintRule" => {
+                assert!(resources.contains(&"devicetaintrules/status"));
+                assert!(created["spec"]["taint"]["timeAdded"].is_string());
+                assert_eq!(patched["metadata"]["generation"], 2);
+                let mut update = patched.clone();
+                update["spec"]["taint"]["key"] = json!("ignored");
+                update["metadata"]["labels"]["discard"] = json!("yes");
+                update["status"] = json!({"conditions": [{
+                    "type": "Testing", "status": "True", "lastTransitionTime": "2026-01-01T00:00:00Z",
+                    "reason": "E2E_test_running", "message": "Testing"
+                }]});
+                let (code, response) = call(&addr, "PUT", &status, "application/json", &update.to_string()).await?;
+                assert_eq!(code, 200, "{response}");
+                assert_eq!(response["status"], update["status"]);
+                assert_eq!(response["spec"], patched["spec"]);
+                assert_eq!(response["metadata"]["labels"], patched["metadata"]["labels"]);
+                update["metadata"]["resourceVersion"] = response["metadata"]["resourceVersion"].clone();
+                update["status"]["conditions"][0]["status"] = json!("Invalid");
+                assert_eq!(call(&addr, "PUT", &status, "application/json", &update.to_string()).await?.0, 422);
+            }
+            "ResourceClaimTemplate" => {
+                assert_eq!(created["spec"]["spec"]["devices"]["requests"][0]["exactly"]["count"], 1);
+                assert_eq!(call(&addr, "PATCH", &item, "application/merge-patch+json",
+                    r#"{"spec":{"spec":{"devices":{"requests":[]}}}}"#).await?.0, 422);
+            }
+            "ResourceSlice" => {
+                assert_eq!(patched["spec"]["devices"], json!([{"name": "device-0"}]));
+                assert_eq!(patched["metadata"]["generation"], 2);
+                let (_, selected) = get(&addr, &format!("{path}?fieldSelector=spec.pool.name=cluster,spec.driver=dra.example.com")).await?;
+                assert_eq!(selected["items"], json!([patched]));
+            }
+            _ => {}
+        }
+        let (code, deleted) = call(&addr, "DELETE", &format!("{path}?labelSelector=e2e=dra"), "application/json", "").await?;
+        assert_eq!(code, 200, "{kind}: {deleted}");
+        assert_eq!(get(&addr, &item).await?.0, 404);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dra_v1_reads_legacy_wal_and_projects_list_watch_and_status() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let key = ObjectKey::new("resource.k8s.io", "resourceclaims", "default", "legacy");
+    let slice_key = ObjectKey::new("resource.k8s.io", "resourceslices", "", "legacy");
+    let allocation = json!({"devices": {"results": [{
+        "request": "gpu", "driver": "dra.example.com", "pool": "worker", "device": "a"
+    }]}});
+    let original_rv = {
+        let state = ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false)?;
+        let original = state.store().create(key.clone(), json!({
+            "apiVersion": "resource.k8s.io/v1beta1", "kind": "ResourceClaim",
+            "metadata": {"name": "legacy", "namespace": "default", "uid": "older",
+                "finalizers": ["resource.kubernetes.io/delete-protection"]},
+            "spec": {"devices": {"requests": [
+                {"name": "gpu", "deviceClassName": "dra.example.com"},
+                {"name": "alternatives", "firstAvailable": [{"name": "fallback", "deviceClassName": "dra.example.com"}]}
+            ]}},
+            "status": {"allocation": allocation, "reservedFor": [{"resource": "pods", "name": "holder", "uid": "holder"}]}
+        })).expect("store beta claim");
+        state.store().create(slice_key.clone(), json!({
+            "apiVersion": "resource.k8s.io/v1beta1", "kind": "ResourceSlice",
+            "metadata": {"name": "legacy", "uid": "old-slice"},
+            "spec": {"driver": "dra.example.com", "pool": {"name": "worker", "generation": 1, "resourceSliceCount": 1},
+                "nodeName": "worker", "devices": [{"name": "a", "basic": {"attributes": {"model": {"string": "gpu"}},
+                    "capacity": {"memory": {"value": "2Gi"}}}}]}
+        })).expect("store beta slice");
+        resource_version(&original).unwrap()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let state = Arc::new(ApiState::open(Some(dir.path()), addr.clone(), false)?);
+    let _server = tokio::spawn(serve_listener(state.clone(), listener));
+    let collection = "/apis/resource.k8s.io/v1/namespaces/default/resourceclaims";
+    let path = format!("{collection}/legacy");
+    let (code, before) = get(&addr, &path).await?;
+    assert_eq!(code, 200);
+    assert_eq!(resource_version(&before), Some(original_rv));
+    let requests = &before["spec"]["devices"]["requests"];
+    assert_eq!(requests[0]["exactly"]["deviceClassName"], "dra.example.com");
+    assert!(requests[0].get("deviceClassName").is_none());
+    assert_eq!(requests[1]["firstAvailable"][0]["count"], 1);
+    assert!(requests[1].get("exactly").is_none());
+    assert_eq!(before["status"]["allocation"], allocation);
+    let (_, list) = get(&addr, collection).await?;
+    assert_eq!(list["items"], json!([before]));
+    assert_eq!(state.store().get(&key).unwrap()["apiVersion"], "resource.k8s.io/v1beta1");
+    let watch_event = |watch: Value| -> Result<Value> {
+        match watch.as_str() {
+            Some(stream) => Ok(serde_json::from_str(stream.lines().next().context("watch event")?)?),
+            None => Ok(watch),
+        }
+    };
+    let (_, watch) = get(&addr, &format!("{collection}?watch=true&resourceVersion=0&timeoutSeconds=1")).await?;
+    let initial = watch_event(watch)?;
+    assert_eq!(initial["type"], "ADDED");
+    assert_eq!(initial["object"], before);
+
+    let slice = get(&addr, "/apis/resource.k8s.io/v1/resourceslices/legacy").await?.1;
+    let device = &slice["spec"]["devices"][0];
+    assert_eq!(device["attributes"]["model"]["string"], "gpu");
+    assert_eq!(device["capacity"]["memory"]["value"], "2Gi");
+    assert!(device.get("basic").is_none());
+    let watch_rv = state.store().current_rv();
+    let (code, updated) = call(&addr, "PATCH", &path, "application/merge-patch+json",
+        r#"{"metadata":{"labels":{"changed":"yes"},"finalizers":[]},"status":{"allocation":null}}"#).await?;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(updated["status"], before["status"]);
+    assert_eq!(updated["metadata"]["finalizers"], before["metadata"]["finalizers"]);
+    assert_eq!(state.store().get(&key).unwrap()["apiVersion"], "resource.k8s.io/v1");
+
+    let (_, watch) = get(&addr, &format!("{collection}?watch=true&resourceVersion={watch_rv}&timeoutSeconds=1")).await?;
+    let event = watch_event(watch)?;
+    assert_eq!(event["type"], "MODIFIED");
+    assert_eq!(event["object"], updated);
+    let (code, reported) = call(&addr, "PATCH", &format!("{path}/status"), "application/merge-patch+json",
+        r#"{"status":{"devices":[{"driver":"dra.example.com","pool":"worker","device":"a"}]}}"#).await?;
+    assert_eq!(code, 200, "{reported}");
+    assert_eq!(reported["spec"], before["spec"]);
+    assert_eq!(reported["status"]["allocation"], allocation);
+    let (code, invalid) = call(&addr, "PATCH", &format!("{path}/status"), "application/merge-patch+json",
+        r#"{"status":{"allocation":null}}"#).await?;
+    assert_eq!(code, 422, "{invalid}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dra_v1_status_requires_binding_permission_in_rbac_mode() -> Result<()> {
+    let (addr, admin, _) = start_authorized(litek8s::kube::rbac::Mode::Rbac).await?;
+    let token = sa_token(&addr, &admin, "default", "claim-status", &[]).await?;
+    let admin = bearer(&admin);
+    let token = bearer(&token);
+    let owner = [("Authorization", admin.as_str())];
+    let editor = [("Authorization", token.as_str())];
+    let rbac = "/apis/rbac.authorization.k8s.io/v1/namespaces/default";
+    let (code, response) = call_as(&addr, "POST", &format!("{rbac}/roles"), &owner, Some(json!({
+        "metadata": {"name": "claim-status"},
+        "rules": [{"apiGroups": ["resource.k8s.io"], "resources": ["resourceclaims/status"], "verbs": ["update"]}]
+    }))).await?;
+    assert_eq!(code, 201, "{response}");
+    let (code, response) = call_as(&addr, "POST", &format!("{rbac}/rolebindings"), &owner, Some(json!({
+        "metadata": {"name": "claim-status"},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "claim-status"},
+        "subjects": [{"kind": "ServiceAccount", "name": "claim-status", "namespace": "default"}]
+    }))).await?;
+    assert_eq!(code, 201, "{response}");
+
+    let claims = "/apis/resource.k8s.io/v1/namespaces/default/resourceclaims";
+    let (code, mut claim) = call_as(&addr, "POST", claims, &owner, Some(json!({
+        "metadata": {"name": "gpu"},
+        "spec": {"devices": {"requests": [{"name": "gpu", "exactly": {"deviceClassName": "dra.example.com"}}]}}
+    }))).await?;
+    assert_eq!(code, 201, "{claim}");
+    claim["status"]["allocation"] = json!({});
+    let status = format!("{claims}/gpu/status");
+    let (code, denied) = call_as(&addr, "PUT", &status, &editor, Some(claim.clone())).await?;
+    assert_eq!(code, 422, "{denied}");
+    assert!(denied["message"].as_str().unwrap().contains("resourceclaims/binding"));
+    let (_, unchanged) = call_as(&addr, "GET", &status, &owner, None).await?;
+    assert_eq!(unchanged["status"], json!({}));
+    let (code, allocated) = call_as(&addr, "PUT", &status, &owner, Some(claim)).await?;
+    assert_eq!(code, 200, "{allocated}");
+    assert!(allocated["status"]["allocation"].is_object());
+    Ok(())
+}
