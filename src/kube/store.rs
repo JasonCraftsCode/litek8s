@@ -534,20 +534,39 @@ impl Store {
     }
 
     pub(crate) fn list_events(&self, group: &str, namespace: Option<&str>) -> (Vec<Value>, u64) {
-        let (own, peer, rv) = {
+        let (pairs, rv) = self.raw_event_snapshot(group, namespace);
+        (pairs.filter_map(|pair| super::events::logical_raw(group, pair)).collect(), rv)
+    }
+
+    /// Capture both Event groups at the same revision. Pair their ordered
+    /// rows lazily so a watch can yield during merging and decoding.
+    pub(super) fn raw_event_snapshot(
+        &self, group: &str, namespace: Option<&str>,
+    ) -> (impl Iterator<Item = super::events::RawPair> + use<>, u64) {
+        let (mut own, mut peer, rv) = {
             let inner = self.inner.lock().unwrap();
             let entries = |group: &str| {
                 inner.objects.range(range_start(group, "events", namespace)..)
                     .take_while(|(k, _)| k.group == group && k.resource == "events" && namespace.is_none_or(|ns| k.namespace == ns))
-                    .map(|(_, entry)| entry.json.clone())
-                    .collect::<Vec<_>>()
+                    .map(|(key, entry)| ((key.namespace.clone(), key.name.clone()), entry.json.clone()))
+                    .collect::<Vec<_>>().into_iter().peekable()
             };
             let other = super::events::other_group(group, "events").unwrap();
             (entries(group), entries(other), inner.rv)
         };
-        let decode = |entries: Vec<Arc<[u8]>>| entries.into_iter()
-            .map(|json| serde_json::from_slice(&json).unwrap_or(Value::Null)).collect();
-        (super::events::list(group, decode(own), decode(peer)), rv)
+        let pairs = std::iter::from_fn(move || {
+            use std::cmp::Ordering;
+            let order = match (own.peek(), peer.peek()) {
+                (Some((a, _)), Some((b, _))) => a.cmp(b),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => return None,
+            };
+            let a = (order != Ordering::Greater).then(|| own.next().unwrap().1);
+            let b = (order != Ordering::Less).then(|| peer.next().unwrap().1);
+            Some([a, b])
+        });
+        (pairs, rv)
     }
 
     /// The version of `key` written at `rv`, while the object or the history

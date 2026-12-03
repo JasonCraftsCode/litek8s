@@ -1,5 +1,7 @@
 //! The two stored Event representations share a resourceVersion at the API.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use super::defaults::{event_to_core, event_to_v1};
@@ -112,6 +114,13 @@ pub(crate) fn logical(group: &str, own: Option<&Value>, peer: Option<&Value>) ->
         }
     }
     Some(object)
+}
+
+pub(super) type RawPair = [Option<Arc<[u8]>>; 2];
+
+pub(super) fn logical_raw(group: &str, pair: RawPair) -> Option<Value> {
+    let [own, peer] = pair.map(|raw| raw.and_then(|raw| serde_json::from_slice(&raw).ok()));
+    logical(group, own.as_ref(), peer.as_ref())
 }
 
 pub(crate) fn pending_delete(event: &Value) -> bool {

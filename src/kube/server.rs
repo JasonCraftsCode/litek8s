@@ -4561,27 +4561,29 @@ impl ApiState {
         // the dependents' references (also of ones created meanwhile).
         let finalizer = if policy == Some("Foreground") { Some("foregroundDeletion") } else if orphan { Some("orphan") } else { None };
         let storage_rt = self.event_storage_type(rt, &key);
-        let old = self.event_api_version(&storage_rt, old);
-        let pending_event = self.etcd.is_none() && event_peer(&key).is_some() && event_delete_pending(&old);
-        if let (Some(finalizer), false) = (finalizer, is_pods(rt) || pending_event) {
-            if view.is_none() && super::controllers::util::is_deleting(&old) {
+        let mut old = self.event_api_version(&storage_rt, old);
+        use super::controllers::util::is_deleting;
+        let deleting = is_deleting(&old);
+        let deleting_peer = view.as_ref().and_then(|view| view.same.as_ref()).filter(|peer| is_deleting(peer));
+        let deleting_event = view.is_some() && (deleting || deleting_peer.is_some());
+        if deleting_event {
+            old = self.confirm_unchanged_event(&key, old, view.as_ref())
+                .map_err(|e| ApiError::from_store(e, rt, name))?;
+            if let Some(peer) = deleting_peer.filter(|peer| !deleting && has_finalizers(peer)) {
+                // Only the peer has recorded deletion. Leave its finalizers
+                // for GC and Event reconciliation.
+                copy_event_deletion_meta(peer, old["metadata"].as_object_mut().unwrap());
+                return Ok(json_response(StatusCode::OK, &self.event_api_version(rt, old)));
+            }
+        }
+        // A retry can finish a pending delete or synchronize its mirror, but
+        // the first deletion's propagation cannot be changed by either API.
+        if let (Some(finalizer), false) = (finalizer, is_pods(rt) || deleting_event) {
+            if deleting {
                 return Ok(json_response(StatusCode::OK, &old));
             }
             let mut marked = old.clone();
             self.adopt_storage_protection(&key, &mut marked);
-            if let Some(view) = &view && let Some(peer) = &view.same {
-                if self.etcd.is_none() && event_delete_pending(peer) {
-                    return Err(ApiError::from_store(StoreError::Conflict, rt, name));
-                }
-                if !super::controllers::util::is_deleting(&marked)
-                    && super::controllers::util::is_deleting(peer)
-                {
-                    copy_event_deletion_meta(peer, marked["metadata"].as_object_mut().unwrap());
-                }
-                if view.peer_authoritative {
-                    carry_event_peer_finalizers(&old, peer, &mut marked);
-                }
-            }
             if !meta(&marked).contains_key("deletionTimestamp") {
                 marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
                 marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
@@ -4605,7 +4607,7 @@ impl ApiState {
             .get("gracePeriodSeconds")
             .and_then(Value::as_i64)
             .or_else(|| req.q("gracePeriodSeconds").and_then(|g| g.parse().ok()));
-        if orphan {
+        if orphan && !deleting_event {
             self.orphan_dependents(&old);
         }
         let result = self
@@ -7200,6 +7202,8 @@ impl ApiState {
     // Watch
 
     async fn watch(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, req: &Req, seat: Option<apf::Seat>) -> Result<Response<Body>, ApiError> {
+        const INITIAL_EVENT_BATCH_BYTES: usize = 256 * 1024;
+
         let timeout = req.q("timeoutSeconds")
             .and_then(|t| t.parse::<u64>().ok())
             .filter(|&seconds| seconds != 0)
@@ -7289,12 +7293,29 @@ impl ApiState {
                 // already covered by the list are skipped by rv below.
                 let sub = self.store.subscribe(None).map_err(|e| ApiError::from_store(e, rt, ""))?;
                 let list_rv = if is_event {
-                    let (items, list_rv) = self.store.list_events(&rt.group, filter_ns.as_deref());
-                    for obj in items.into_iter().filter(|obj| labels.matches(obj) && fields.matches(obj)) {
-                        if selective {
-                            seen.insert(item_cursor(&obj), true);
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(initialization_timeout());
+                    }
+                    let (pairs, list_rv) = self.store.raw_event_snapshot(&rt.group, filter_ns.as_deref());
+                    let mut work = 0;
+                    for (i, pair) in pairs.enumerate() {
+                        if work >= INITIAL_EVENT_BATCH_BYTES || (i > 0 && i % 128 == 0) {
+                            tokio::task::yield_now().await;
+                            work = 0;
                         }
-                        initial.push_back(json!({"type": "ADDED", "object": obj}));
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(initialization_timeout());
+                        }
+                        work += pair.iter().flatten().map(|raw| raw.len()).sum::<usize>();
+                        let Some(obj) = events::logical_raw(&rt.group, pair) else { continue };
+                        if labels.matches(&obj) && fields.matches(&obj) {
+                            if selective {
+                                seen.insert(item_cursor(&obj), true);
+                            }
+                            let mut event = json!({"type": "ADDED"});
+                            event["object"] = obj;
+                            initial.push_back(event);
+                        }
                     }
                     list_rv
                 } else {
@@ -7427,8 +7448,25 @@ impl ApiState {
                     }
                     initial = kept;
                 }
+                let mut work = 0;
                 for event in initial {
-                    if tx.send(encode(event)).await.is_err() {
+                    if is_event {
+                        if work >= INITIAL_EVENT_BATCH_BYTES {
+                            tokio::task::yield_now().await;
+                            work = 0;
+                        }
+                        if tx.is_closed() || tokio::time::Instant::now() >= deadline {
+                            return None;
+                        }
+                    }
+                    let line = encode(event);
+                    if is_event {
+                        if tokio::time::Instant::now() >= deadline {
+                            return None;
+                        }
+                        work += line.len();
+                    }
+                    if tx.send(line).await.is_err() {
                         return None;
                     }
                 }
@@ -9829,6 +9867,138 @@ mod tests {
             remove["metadata"]["finalizers"] = json!([]);
             api.update_object("events.k8s.io", "events", remove)?;
             assert!(api.store.get(&core).is_none() && api.store.get(&alternate).is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_delete_retries_preserve_cross_group_gc_propagation() -> anyhow::Result<()> {
+        for (first_group, first_policy, retry_group, retry_policy, finalizer) in [
+            ("", "Foreground", "events.k8s.io", "Orphan", "foregroundDeletion"),
+            ("events.k8s.io", "Orphan", "", "Foreground", "orphan"),
+        ] {
+            let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+            let ns = Some("default");
+            let name = "owner";
+            let owner = api.create_object("", "events", ns, json!({"metadata":{"name":name}}))?;
+            let refs = json!([{"apiVersion":"v1", "kind":"Event", "name":name,
+                "uid":owner["metadata"]["uid"], "blockOwnerDeletion":true}]);
+            let dependent = ObjectKey::new("", "configmaps", "default", "dependent");
+            api.create_object("", "configmaps", ns, json!({
+                "metadata":{"name":dependent.name, "ownerReferences":refs}
+            }))?;
+            let response = api.delete(&api.builtin(first_group, "events"), ns, name,
+                &event_request(Method::DELETE, json!({"propagationPolicy":first_policy}))).await?;
+            let first: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+            let response = api.delete(&api.builtin(retry_group, "events"), ns, name,
+                &event_request(Method::DELETE, json!({"propagationPolicy":retry_policy}))).await?;
+            let retry: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+            assert_eq!(retry["metadata"]["finalizers"], json!([finalizer]));
+            assert_eq!(retry["metadata"]["resourceVersion"], first["metadata"]["resourceVersion"]);
+            assert_eq!(retry["metadata"]["deletionTimestamp"], first["metadata"]["deletionTimestamp"]);
+            assert_eq!(api.store.get(&dependent).unwrap()["metadata"]["ownerReferences"], refs);
+
+            let controllers = tokio::spawn(super::super::controllers::run(api.clone()));
+            let done = tokio::time::timeout(Duration::from_secs(5), async {
+                while EVENT_GROUPS.iter().any(|group| api.store.get(&ObjectKey::new(group, "events", "default", name)).is_some()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+            controllers.abort();
+            done.context("controllers did not finish Event deletion")?;
+            if first_policy == "Foreground" {
+                assert!(api.store.get(&dependent).is_none());
+            } else {
+                let dependent = api.store.get(&dependent).context("orphaned dependent was deleted")?;
+                assert_eq!(dependent["metadata"]["ownerReferences"], json!([]));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_delete_uses_only_same_uid_peer_intent() -> anyhow::Result<()> {
+        for same_uid in [true, false] {
+            let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+            let core = ObjectKey::new("", "events", "default", "held");
+            let alternate = event_peer(&core).unwrap();
+            let mut core_event = json!({"apiVersion":"v1", "kind":"Event",
+                "metadata":{"name":"held", "namespace":"default", "uid":"owner"}});
+            let alternate_event = events::convert(&alternate.group, core_event.clone());
+            core_event["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+            core_event["metadata"]["finalizers"] = json!(["foregroundDeletion"]);
+            let marked = api.store.create(core.clone(), core_event).unwrap();
+            let mut alternate_event = alternate_event;
+            if !same_uid {
+                alternate_event["metadata"]["uid"] = json!("other-owner");
+            }
+            let unmarked = api.store.create(alternate.clone(), alternate_event).unwrap();
+            let req = event_request(Method::DELETE, json!({"propagationPolicy":"Orphan"}));
+            let rt = api.builtin(&alternate.group, "events");
+            let response = api.delete(&rt, Some("default"), "held", &req).await;
+            assert_eq!(api.store.get(&core).unwrap(), marked);
+            let current = api.store.get(&alternate).unwrap();
+            if same_uid {
+                let result: Value = serde_json::from_slice(&response?.into_body().collect().await?.to_bytes())?;
+                assert_eq!(current, unmarked);
+                assert_eq!(result["metadata"]["deletionTimestamp"], marked["metadata"]["deletionTimestamp"]);
+            } else {
+                // The existing mirror conflict follows the committed local mark.
+                assert_eq!(response.unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
+                assert_eq!(current["metadata"]["uid"], "other-owner");
+                assert_eq!(current["metadata"]["finalizers"], json!(["orphan"]));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_initial_watch_times_out_and_preserves_snapshot_handoff() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let ns = Some("default");
+        let rt = api.builtin("events.k8s.io", "events");
+        for i in 0..128 {
+            api.create_object("", "events", ns, json!({"metadata":{"name":format!("ignored-{i:03}")}}))?;
+        }
+        let before = api.create_object("", "events", ns, json!({"message":"before", "metadata":{"name":"target"}}))?;
+        let snapshot_rv = api.store.current_rv().to_string();
+        let apf = apf::Apf::default();
+        let attrs = super::super::rbac::Attributes::non_resource("get", "/openapi/v2");
+        let seat = apf.admit(api.store(), None, &attrs, None).await.1.unwrap().unwrap();
+        let executing = || {
+            let mut metrics = String::new();
+            apf.render(&mut metrics);
+            metrics.lines().any(|line| line.starts_with("litek8s_apf_executing_requests{") && line.ends_with(" 1"))
+        };
+        let query = "watch=true&sendInitialEvents=true&fieldSelector=metadata.name=target";
+        let req = Req::for_test(Method::GET, &format!("{query}&timeoutSeconds=1"), "", b"");
+        let mut expired = std::pin::pin!(api.watch(&rt, ns, &req, Some(seat)));
+        assert!(futures_util::poll!(&mut expired).is_pending());
+        assert!(executing());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(expired.await.unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
+        assert!(!executing());
+
+        let req = Req::for_test(Method::GET, &format!("{query}&timeoutSeconds=5"), "", b"");
+        let mut initializing = std::pin::pin!(api.watch(&rt, ns, &req, None));
+        assert!(futures_util::poll!(&mut initializing).is_pending());
+        // Change the selected Event before initialization reaches its pair.
+        // The initial stream sees the captured pair and then the live change.
+        let mut after = before.clone();
+        after["message"] = json!("after");
+        let after = api.update_object("", "events", after)?;
+        let mut watch = initializing.await?;
+        for (kind, object) in [("ADDED", Some(before)), ("BOOKMARK", None), ("MODIFIED", Some(after))] {
+            let frame = tokio::time::timeout(Duration::from_secs(2), watch.body_mut().frame())
+                .await?.context("watch ended")??;
+            let event: Value = serde_json::from_slice(&frame.into_data().unwrap())?;
+            assert_eq!(event["type"], kind);
+            if let Some(object) = object {
+                assert_eq!(event["object"], events::convert(&rt.group, object));
+            } else {
+                assert_eq!(event["object"]["metadata"]["resourceVersion"], snapshot_rv);
+                assert_eq!(event["object"]["metadata"]["annotations"]["k8s.io/initial-events-end"], "true");
+            }
         }
         Ok(())
     }
