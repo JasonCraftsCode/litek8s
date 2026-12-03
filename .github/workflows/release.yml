@@ -84,19 +84,19 @@ jobs:
 
       # In an Alpine container on the native runner: a static musl binary
       # without cross toolchains (ring and zstd build C code).
-      - name: Build (static, musl)
+      - name: Build (static musl, with PGO when available)
         run: |
           docker run --rm -v "$PWD:/work" -w /work \
             -e CARGO_TARGET_DIR=/work/target/musl \
             -e CARGO_PROFILE_RELEASE_STRIP=symbols \
             -e LITEK8S_RELEASE \
             "$RUST_MUSL_IMAGE" \
-            sh -c 'apk add -q musl-dev gcc g++ make perl >/dev/null && cargo build --release --locked'
+            sh -c 'apk add -q bash musl-dev gcc g++ make perl >/dev/null && dev/cargo build --release --locked'
           sudo chown -R "$(id -u):$(id -g)" target
 
       - name: Check the binary
         run: |
-          bin=target/musl/release/litek8s
+          bin=target/musl/${{ matrix.arch }}-unknown-linux-musl/release/litek8s
           file "$bin"
           file "$bin" | grep -Eq 'static(ally|-pie) linked' || { echo "::error::not a static binary"; exit 1; }
           "$bin" --version
@@ -106,7 +106,7 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
           TARGET: linux-${{ matrix.arch }}
-        run: dev/release/package.sh "$VERSION" "$TARGET" target/musl/release/litek8s
+        run: dev/release/package.sh "$VERSION" "$TARGET" target/musl/${{ matrix.arch }}-unknown-linux-musl/release/litek8s
 
       - uses: actions/upload-artifact@v4
         with:
@@ -119,7 +119,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: guest-binary
-          path: target/musl/release/litek8s
+          path: target/musl/aarch64-unknown-linux-musl/release/litek8s
           if-no-files-found: error
 
   macos:

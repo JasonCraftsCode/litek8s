@@ -163,9 +163,10 @@ linux_binary() {
 #   phase_kube docker  -> pods on Docker (dockerd + containerd + shims)
 #   phase_kube crun    -> pods on crun directly (no daemon; one small shim per container)
 phase_kube() {
-  local rt="${1:-docker}" tag vm bin port
+  local rt="${1:-docker}" tag vm bin binary_sha256 port
   if [[ "$rt" == crun ]]; then tag=kubecrun vm=kubecrun port="$PORT_KUBECRUN"; else tag=kube vm=kube port="$PORT_KUBE"; fi
   bin="$(linux_binary)"
+  binary_sha256=$(shasum -a 256 < "$bin")
   log "$tag: preparing VM"
   vm_prepare "$vm" "$port"
   rroot "$vm" "probe.py mem" | save $tag.baseline.mem.json
@@ -202,6 +203,7 @@ print(json.dumps({
   'disk_used_delta_kib': $disk1 - $disk0,
   'pkg_installed_delta_kib': $pkg1 - $pkg0,
   'litek8s_binary_kib': os.path.getsize('/usr/local/bin/litek8s')//1024,
+  'litek8s_binary_sha256': '${binary_sha256%% *}',
   'var_lib_docker_kib': du('/var/lib/docker'),
   'runtime': '$rt',
   'runtime_version': ver,

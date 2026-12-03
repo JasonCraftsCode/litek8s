@@ -36,17 +36,23 @@ fi
 # virtiofs share, a non-root uid sees directories as root's for a moment while
 # they change and cargo fails with EACCES (root is not checked).
 args=(--rm --platform "linux/${ARCH}" -v "${ROOT}:/work" -w /work)
-setup='apk add -q musl-dev gcc g++ make perl >/dev/null'
 [[ -n "${CARGO_BUILD_JOBS:-}" ]] && args+=(-e "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}")
 OWNER="$(id -u):$(id -g)"
+OUT="/work/$TARGET_DIR/release"
+mkdir -p "$ROOT/$TARGET_DIR/release"
 if [[ -n "${LITEK8S_BUILD_VOLUME:-}" ]]; then
-  mkdir -p "$ROOT/$TARGET_DIR/release"
-  docker run "${args[@]}" -v "${LITEK8S_BUILD_VOLUME}:/cache" \
-    -e CARGO_TARGET_DIR=/cache/target -e CARGO_HOME=/cache/cargo-home \
-    rust:1.90-alpine sh -c "${setup} && cargo build --release --locked && cp /cache/target/release/litek8s /work/${TARGET_DIR}/release/litek8s.tmp && chown ${OWNER} /work/${TARGET_DIR}/release/litek8s.tmp" >&2
-  mv "$ROOT/$TARGET_DIR/release/litek8s.tmp" "$ROOT/$TARGET_DIR/release/litek8s"
+  args+=(-v "${LITEK8S_BUILD_VOLUME}:/cache" -e CARGO_TARGET_DIR=/cache/target -e CARGO_HOME=/cache/cargo-home)
 else
-  docker run "${args[@]}" -e "CARGO_TARGET_DIR=/work/${TARGET_DIR}" \
-    rust:1.90-alpine sh -c "${setup} && cargo build --release --locked; rc=\$?; chown -R ${OWNER} /work/${TARGET_DIR}; exit \$rc" >&2
+  args+=(-e "CARGO_TARGET_DIR=/work/$TARGET_DIR")
 fi
+docker run "${args[@]}" rust:1.90-alpine sh -ec '
+  if [ "$CARGO_TARGET_DIR" != /cache/target ]; then
+    trap '\''chown -R "$1" "$2/.."'\'' EXIT
+  fi
+  apk add -q bash musl-dev gcc g++ make perl >/dev/null
+  dev/cargo build --release --locked
+  cp "$CARGO_TARGET_DIR/$(dev/cargo --print-target)/release/litek8s" "$2/litek8s.tmp"
+  chown "$1" "$2/litek8s.tmp"
+' sh "$OWNER" "$OUT" >&2
+mv "$ROOT/$TARGET_DIR/release/litek8s.tmp" "$ROOT/$TARGET_DIR/release/litek8s"
 echo "${ROOT}/${TARGET_DIR}/release/litek8s"

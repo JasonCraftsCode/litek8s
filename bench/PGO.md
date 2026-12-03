@@ -1,7 +1,32 @@
 # Kubernetes profile-guided optimization benchmark
 
-Compare the current `opt-level=3` release with an equally configured PGO
-release. Both run the same workloads on disposable Linux VMs on one host.
+Train the Linux release binary with Kubernetes workloads on disposable VMs.
+Use the same workload to train profiles for each revision when tracking
+resource use across releases.
+
+## Build and measure releases
+
+Place the merged `kubernetes.profdata` in `pgo/<Rust target>.profdata` in
+the checkout. For example, the ARM64 Linux path is
+`pgo/aarch64-unknown-linux-musl.profdata`. The Linux release workflow,
+`dev/cargo build --release`, and `bench/build-linux.sh` use that profile
+automatically. A clean CI checkout needs the profile in its `pgo/` directory
+before it builds. An explicit profile generation or usage flag takes
+precedence. The `stock` command follows the same release build defaults.
+
+For resource tracking, save the PGO binary from each revision and use the
+same checkout of the benchmark harness for both runs. The standard guest
+uses 2 vCPUs and 1 GiB of memory.
+
+```sh
+LITEK8S_COMMIT="$base_revision" LITEK8S_BIN="$base_binary" OUT="$results/base" bench/run.sh kube-crun
+LITEK8S_COMMIT="$head_revision" LITEK8S_BIN="$head_binary" OUT="$results/head" bench/run.sh kube-crun
+```
+
+Keep the toolchain, musl target, release flags, guest image, and workload
+settings matched. The raw results record the revision and binary checksum.
+Keep each profile checksum alongside the results so PSS, cgroup memory,
+guest `MemAvailable`, idle CPU, and Pod readiness can be traced to the build.
 
 ## Repeat the experiment
 
@@ -97,8 +122,8 @@ It reports idle PSS after an eight-second settle and 15-second CPU window,
 sampled peak PSS during the workload, and the reading before failover.
 Use the file-backed and anonymous breakdown to distinguish code residency
 from allocations. The Service probe counts errors throughout the workload.
-Compare rollout, recovery, and tail latency alongside memory before deciding
-whether to enable PGO in a release.
+Track rollout, recovery, and tail latency alongside memory when comparing
+PGO releases.
 
 ## Separate build comparisons
 

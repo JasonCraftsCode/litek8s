@@ -44,6 +44,12 @@ dev/cargo build                      # depuración
 dev/cargo build --release            # perfil de release
 ```
 
+Los builds de release, benchmarks y del guest de Linux usan
+`pgo/<target de Rust>.profdata` si el archivo está en el repositorio. Genera
+el perfil con la misma revisión, target y toolchain de Rust que el release.
+La [guía de PGO](../../bench/PGO.md) describe cómo medir el consumo de
+recursos entre revisiones.
+
 En macOS, `litek8s dev up` también necesita el guest de la VM de desarrollo (un
 build estático de litek8s para Linux más un kernel y un userland de Alpine):
 
