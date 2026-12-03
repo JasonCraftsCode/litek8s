@@ -288,8 +288,14 @@ pub(crate) async fn authenticate_bearer(
     Err(error.unwrap_or_else(|| "invalid bearer token".into()))
 }
 
-/// Authenticate and authorize a request. `Ok(user)`: go ahead, as `user`
-/// (`None`: no credentials under AlwaysAllow, the old unrestricted mode).
+#[derive(Default)]
+pub(crate) struct RequestIdentity {
+    pub user: Option<UserInfo>,
+    pub impersonator: Option<UserInfo>,
+}
+
+/// Authenticate and authorize a request, retaining the actor when an etcd
+/// peer will repeat impersonation at the writer.
 pub(crate) async fn check(
     state: &Arc<ApiState>,
     method: &Method,
@@ -298,10 +304,10 @@ pub(crate) async fn check(
     headers: &HeaderMap,
     conn: &Conn,
     mut audit: Option<&mut super::audit::RequestAudit>,
-) -> Result<Option<UserInfo>, ApiError> {
+) -> Result<RequestIdentity, ApiError> {
     let kubernetes = state.authz.tokens.kubernetes_authentication;
     if kubernetes && is_agent_rpc(method, path) {
-        return Ok(None);
+        return Ok(RequestIdentity::default());
     }
     let mode = state.authz.mode;
     let public = is_public(method, path)
@@ -333,12 +339,13 @@ pub(crate) async fn check(
             return Err(super::audit::unavailable());
         }
     }
+    let impersonating = headers.get("impersonate-user").and_then(|v| v.to_str().ok()).is_some_and(|name| !name.is_empty());
+    let impersonator = if impersonating && state.etcd_multi().is_some() { user.clone() } else { None };
+    let identity = |user| RequestIdentity { user, impersonator };
     let user = match user {
         Some(u) => {
             let effective = impersonate(state, u, headers)?;
-            if let Some(audit) = &mut audit
-                && headers.get("impersonate-user").and_then(|v| v.to_str().ok()).is_some_and(|name| !name.is_empty())
-            {
+            if let Some(audit) = &mut audit && impersonating {
                 audit.impersonated(&effective);
             }
             Some(effective)
@@ -349,7 +356,7 @@ pub(crate) async fn check(
         if let Some(audit) = &mut audit {
             audit.authorize("allow", if public { "public API path" } else { "AlwaysAllow" });
         }
-        return Ok(user);
+        return Ok(identity(user));
     }
     let Some(user) = user else {
         if mode == Mode::Rbac {
@@ -359,7 +366,7 @@ pub(crate) async fn check(
             audit.authorize("allow", "RBAC-audit: missing credentials");
         }
         log_once(state, format!("anon {method} {path}"), || format!("apiserver: RBAC-audit: would reject an anonymous request: {method} {path}"));
-        return Ok(Some(UserInfo::anonymous()));
+        return Ok(identity(Some(UserInfo::anonymous())));
     };
     let attrs = rbac::attributes_of(method.as_str(), path, query);
     let decision = state.rbac.policy(state).authorize(&user, &attrs);
@@ -375,12 +382,12 @@ pub(crate) async fn check(
             let key = format!("allow {} {}", user.username, attrs_key(&attrs));
             log_once(state, key, || format!("apiserver: RBAC-audit: ALLOW user={:?} {} ({})", user.username, attrs.describe(), decision.reason));
         }
-        return Ok(Some(user));
+        return Ok(identity(Some(user)));
     }
     match mode {
         Mode::RbacAudit => {
             eprintln!("apiserver: RBAC-audit: DENY user={:?} groups={:?} {}", user.username, user.groups, attrs.describe());
-            Ok(Some(user))
+            Ok(identity(Some(user)))
         }
         _ => {
             log_once(state, format!("deny {} {}", user.username, attrs_key(&attrs)), || {

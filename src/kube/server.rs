@@ -1322,6 +1322,8 @@ pub(crate) struct Req {
     audit: Option<audit::CaptureRequest>,
     /// Who sent it (`None`: no credentials, authorization mode AlwaysAllow).
     pub(crate) user: Option<super::rbac::UserInfo>,
+    impersonator: Option<super::rbac::UserInfo>,
+    etcd_forwarded: bool,
 }
 
 pub(crate) struct PendingUpgrade {
@@ -1352,6 +1354,8 @@ impl Req {
             upgrade: std::sync::Mutex::new(None),
             audit: None,
             user: None,
+            impersonator: None,
+            etcd_forwarded: false,
         }
     }
 
@@ -1406,9 +1410,13 @@ impl Req {
     }
 
     /// Preserve a proxied body as a stream at every audit level.
-    fn proxied(&self, response: Response<Body>) -> Response<Body> {
+    fn proxied(&self, mut response: Response<Body>) -> Response<Body> {
         if let Some(audit) = &self.audit {
             audit.skip_response();
+        }
+        response.headers_mut().remove(ETCD_PROXY_RESPONSE);
+        if self.etcd_forwarded {
+            response.headers_mut().insert(ETCD_PROXY_RESPONSE, HeaderValue::from_static("1"));
         }
         response
     }
@@ -1432,6 +1440,8 @@ impl Req {
             upgrade: std::sync::Mutex::new(None),
             audit: None,
             user: self.user.clone(),
+            impersonator: self.impersonator.clone(),
+            etcd_forwarded: self.etcd_forwarded,
         }
     }
 
@@ -1829,8 +1839,8 @@ async fn handle_http(
         }
         super::authn::check(&state, method, path, &query, headers, conn, audit.as_deref_mut()).await
     };
-    let user = match before_deadline(deadline, access).await {
-        Ok(user) => user,
+    let identity = match before_deadline(deadline, access).await {
+        Ok(identity) => identity,
         Err(e) => {
             if e.code == StatusCode::GATEWAY_TIMEOUT
                 && let Some(audit) = audit
@@ -1888,7 +1898,7 @@ async fn handle_http(
     } else {
         let received = tokio::time::Instant::from_std(started);
         let wait_until = received + deadline.map_or(apf::WAIT_LIMIT, |deadline| (deadline - received) / 4);
-        let admission = state.apf.admit(&state.store, user.as_ref(), &attrs, Some(wait_until));
+        let admission = state.apf.admit(&state.store, identity.user.as_ref(), &attrs, Some(wait_until));
         Some(admission.await)
     };
     let (classification, seat) = match apf {
@@ -1937,12 +1947,14 @@ async fn handle_http(
         headers: parts.headers.clone(),
         upgrade: std::sync::Mutex::new(upgrade),
         audit: capture,
-        user,
+        user: identity.user,
+        impersonator: identity.impersonator,
+        etcd_forwarded: forwarded_term.is_some(),
     };
     let mut seat = seat;
     let routed = async {
         let machine = is_machine_report(&req.method, &req.path);
-        let live_logs = req.path == "/litek8s/v1/logs" && matches!(req.method, Method::GET | Method::HEAD);
+        let live_logs = follows_live_log_writer(&req);
         let forward_machine = machine && machine_report_follows_writer(req.q("node"), &super::agent::default_node_name());
         if (forward_machine || live_logs || (machine && forwarded_term.is_some()))
             && let Some(multi) = state.etcd_multi()
@@ -2200,29 +2212,33 @@ async fn load_images(state: &Arc<ApiState>, mut body: Incoming) -> Response<Body
 
 /// Lease annotation naming the server a node's agent is connected to (HA).
 pub(crate) const NODE_SERVER_ANNOTATION: &str = "litek8s.dev/server";
+const ETCD_PROXY_RESPONSE: &str = "x-litek8s-etcd-proxy-response";
 
 fn forwarded_request(req: &Req, addr: &str, path: &str, peer_secret: &str, term: Option<i64>) -> Result<Request<super::ha::net::ClientBody>> {
     use super::authn::{FORWARDED_AUTH_HEADER, FORWARDED_USER_HEADER};
     let uri = if req.raw_query.is_empty() { path.to_string() } else { format!("{path}?{}", req.raw_query) };
     let upgrading = req.headers.contains_key(hyper::header::UPGRADE);
+    let impersonator = term.and(req.impersonator.as_ref());
+    let peer_user = impersonator.or(req.user.as_ref());
     let mut builder = Request::builder().method(req.method.clone()).uri(&uri);
     for (k, v) in req.headers.iter() {
         let hop = matches!(k.as_str(), "host" | "content-length" | "transfer-encoding" | "keep-alive" | "te" | "trailer" | "proxy-connection")
             || (k.as_str() == "connection" && !upgrading)
             || matches!(k.as_str(), FORWARDED_USER_HEADER | FORWARDED_AUTH_HEADER)
-            || (term.is_some() && (k.as_str().starts_with("impersonate-") || k.as_str() == super::etcd::multi::TERM_HEADER));
+            || term.is_some() && k.as_str() == super::etcd::multi::TERM_HEADER
+            || term.is_some() && impersonator.is_none() && k.as_str().starts_with("impersonate-");
         if !hop {
             builder = builder.header(k, v);
         }
     }
-    if let Some(user) = &req.user {
+    if let Some(user) = peer_user {
         let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(user)?);
         builder = builder.header(FORWARDED_USER_HEADER, encoded);
     }
     if let Some(term) = term {
         builder = builder.header(super::etcd::multi::TERM_HEADER, term);
     }
-    if term.is_some() || req.user.is_some() {
+    if term.is_some() || peer_user.is_some() {
         builder = builder.header(FORWARDED_AUTH_HEADER, peer_secret);
     }
     Ok(builder.header(hyper::header::HOST, addr).body(super::ha::net::body(req.body.clone()))?)
@@ -2254,7 +2270,8 @@ fn forward_error(addr: &str, error: anyhow::Error) -> (ApiError, bool) {
     (error, not_sent)
 }
 
-fn relay_response(req: &Req, mut resp: Response<Incoming>) -> Response<Body> {
+fn relay_response(req: &Req, mut resp: Response<Incoming>, skip_audit_response: bool) -> Response<Body> {
+    let proxied = resp.headers_mut().remove(ETCD_PROXY_RESPONSE).is_some();
     let upgrade = req.take_upgrade();
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         let peer = hyper::upgrade::on(&mut resp);
@@ -2270,7 +2287,8 @@ fn relay_response(req: &Req, mut resp: Response<Incoming>) -> Response<Body> {
         return Response::from_parts(parts, full(Bytes::new()));
     }
     let (parts, body) = resp.into_parts();
-    req.proxied(Response::from_parts(parts, body.map_err(std::io::Error::other).boxed_unsync()))
+    let response = Response::from_parts(parts, body.map_err(std::io::Error::other).boxed_unsync());
+    if proxied || skip_audit_response { req.proxied(response) } else { response }
 }
 
 fn etcd_unavailable(message: impl Into<String>) -> ApiError {
@@ -2437,6 +2455,10 @@ async fn remote_writer_ready(peers: &super::ha::net::Peers, address: &str, term:
     )
     .await;
     matches!(probed, Ok(Ok((parts, body))) if writer_probe_succeeded(parts.status, &body, term))
+}
+
+fn follows_live_log_writer(req: &Req) -> bool {
+    req.path == "/litek8s/v1/logs" && matches!(req.method, Method::GET | Method::HEAD | Method::POST)
 }
 
 /// Live log search reads the agent sessions owned by the writer. `Ok(None)`
@@ -6705,26 +6727,23 @@ impl ApiState {
             return Ok(Response::from_parts(parts, full(bytes)));
         }
         let resp = cluster.peers.open(addr, build().map_err(unreachable)?).await.map_err(unreachable)?;
-        Ok(relay_response(req, resp))
+        Ok(relay_response(req, resp, true))
     }
 
     async fn forward_etcd(&self, peers: &super::ha::net::Peers, writer: &super::etcd::multi::Writer, req: &Req) -> Result<Response<Body>, ApiError> {
         let addr = &writer.address;
         let build = || forwarded_request(req, addr, &req.path, peers.secret(), Some(writer.term));
         let timeout = Duration::from_secs(60);
-        if req.headers.contains_key(hyper::header::UPGRADE) || req.method == Method::GET || req.method == Method::HEAD {
-            let request = build().map_err(|e| forward_error(addr, e).0)?;
-            let resp = tokio::time::timeout(timeout, peers.open(addr, request)).await
-                .context("waiting for the etcd writer")
-                .and_then(|result| result)
-                .map_err(|e| forward_error(addr, e).0)?;
-            return Ok(relay_response(req, resp));
+        let request = build().map_err(|error| forward_error(addr, error).0)?;
+        let resp = tokio::time::timeout(timeout, peers.open(addr, request)).await
+            .context("waiting for the etcd writer")
+            .and_then(|result| result)
+            .map_err(|error| forward_error(addr, error).0)?;
+        let skip_audit_response = follows_live_log_writer(req) || matches!(req.method, Method::GET | Method::HEAD);
+        if !skip_audit_response && !resp.headers().contains_key(ETCD_PROXY_RESPONSE) {
+            capture_forwarded_write(req, resp.status());
         }
-        let (mut parts, bytes) = peers.send(addr, timeout, build).await.map_err(|e| forward_error(addr, e).0)?;
-        capture_forwarded_write(req, parts.status);
-        parts.headers.remove(hyper::header::TRANSFER_ENCODING);
-        parts.headers.remove(hyper::header::CONTENT_LENGTH);
-        Ok(Response::from_parts(parts, full(bytes)))
+        Ok(relay_response(req, resp, skip_audit_response))
     }
 
     pub(crate) fn resource(&self, group: &str, plural: &str) -> Option<ResourceType> {
@@ -7610,6 +7629,43 @@ mod tests {
     }
 
     #[test]
+    fn etcd_peer_replays_impersonation_with_the_original_actor() -> anyhow::Result<()> {
+        use super::super::authn::FORWARDED_USER_HEADER;
+        let mut req = writer_test_request(Method::POST, "/api/v1/namespaces/default/configmaps");
+        req.user = Some(super::super::rbac::UserInfo { username: "effective".into(), ..Default::default() });
+        req.impersonator = Some(super::super::rbac::UserInfo { username: "actor".into(), ..Default::default() });
+        req.headers.insert("impersonate-user", HeaderValue::from_static("effective"));
+        req.headers.append("impersonate-group", HeaderValue::from_static("example"));
+        req.headers.insert(FORWARDED_USER_HEADER, HeaderValue::from_static("ignored"));
+        let peer = forwarded_request(&req, "writer:6443", &req.path, "fixture-secret", Some(7))?;
+        let conveyed = base64::engine::general_purpose::STANDARD.decode(peer.headers()[FORWARDED_USER_HEADER].to_str()?)?;
+        let actor: super::super::rbac::UserInfo = serde_json::from_slice(&conveyed)?;
+        assert_eq!(actor.username, "actor");
+        assert_eq!(peer.headers()["impersonate-user"], "effective");
+        assert_eq!(peer.headers()["impersonate-group"], "example");
+
+        req.impersonator = None;
+        let peer = forwarded_request(&req, "writer:6443", &req.path, "fixture-secret", Some(7))?;
+        assert!(!peer.headers().contains_key("impersonate-user"));
+        assert!(!peer.headers().contains_key("impersonate-group"));
+        Ok(())
+    }
+
+    #[test]
+    fn etcd_proxy_response_marker_is_reserved_for_peer_responses() {
+        let mut req = writer_test_request(Method::POST, "/apis/example.test/v1/widgets");
+        let mut extension = Response::new(full(Bytes::new()));
+        extension.headers_mut().insert(ETCD_PROXY_RESPONSE, HeaderValue::from_static("extension"));
+        let public = req.proxied(extension);
+        assert!(!public.headers().contains_key(ETCD_PROXY_RESPONSE));
+        req.etcd_forwarded = true;
+        let peer = req.proxied(Response::new(full(Bytes::new())));
+        assert_eq!(peer.headers()[ETCD_PROXY_RESPONSE], "1");
+        assert!(follows_live_log_writer(&writer_test_request(Method::POST, "/litek8s/v1/logs")));
+        assert!(!follows_live_log_writer(&writer_test_request(Method::PUT, "/litek8s/v1/logs")));
+    }
+
+    #[test]
     fn peer_readiness_uses_the_internal_term() {
         use super::super::{
             authn::FORWARDED_AUTH_HEADER,
@@ -8084,7 +8140,7 @@ mod tests {
             method, path: String::new(), query: HashMap::new(), raw_query: String::new(),
             watching: false, deadline: None, audit: None,
             accept: String::new(), content_type: content_type.into(), body: Bytes::from(value.to_string()),
-            headers: hyper::HeaderMap::new(), upgrade: std::sync::Mutex::new(None), user: None,
+            headers: hyper::HeaderMap::new(), upgrade: std::sync::Mutex::new(None), user: None, impersonator: None, etcd_forwarded: false,
         }
     }
 
