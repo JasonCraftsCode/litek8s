@@ -41,6 +41,9 @@ pub struct ServerNode {
     /// Absent on a member started by an older binary.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub mutation: u32,
+    /// A generation 1 joiner explicitly declared its own capability.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_guard_declared: bool,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -50,7 +53,7 @@ fn is_zero(value: &u32) -> bool {
 /// Check all members, including learners, before proposing a guarded entry.
 pub fn every_member_applies<'a>(nodes: impl IntoIterator<Item = &'a ServerNode>, required: u32) -> bool {
     let mut nodes = nodes.into_iter().peekable();
-    nodes.peek().is_some() && nodes.all(|node| node.mutation >= required)
+    nodes.peek().is_some() && nodes.all(|node| node.guard_generation() >= required)
 }
 
 #[cfg(test)]
@@ -66,10 +69,12 @@ mod tests {
         let guard = RevisionGuard { key, rv: 1 };
         mutation.guard = Some(guard.clone());
         assert_eq!(mutation_generation(&mutation), SINGLE_MUTATION_GUARD);
-        let single = ServerNode { mutation: SINGLE_MUTATION_GUARD, ..Default::default() };
+        let single = ServerNode { mutation: SINGLE_MUTATION_GUARD, single_guard_declared: true, ..Default::default() };
+        let stamped: ServerNode = serde_json::from_str(r#"{"name":"stamped","addr":"10.0.0.4:6443","mutation":1}"#).unwrap();
         let current = ServerNode { mutation: MULTI_MUTATION_GUARD, ..Default::default() };
         let old: ServerNode = serde_json::from_str(r#"{"name":"old","addr":"10.0.0.3:6443"}"#).unwrap();
         assert!(every_member_applies([&current, &single], mutation_generation(&mutation)));
+        assert!(!every_member_applies([&current, &stamped], mutation_generation(&mutation)));
         assert!(!every_member_applies([&current, &old], mutation_generation(&mutation)));
         mutation.term = Some(4);
         assert_eq!(mutation_generation(&mutation), MULTI_MUTATION_GUARD);
@@ -83,6 +88,17 @@ mod tests {
 }
 
 impl ServerNode {
+    pub fn guard_generation(&self) -> u32 {
+        // Earlier leaders stamped generation 1 on every learner, even if
+        // the joining binary never declared support. Generation 2 records
+        // have always come from the member's own declaration.
+        if self.mutation >= MULTI_MUTATION_GUARD || self.single_guard_declared {
+            self.mutation
+        } else {
+            0
+        }
+    }
+
     pub fn raft_addr(&self) -> String {
         if !self.raft.is_empty() {
             return self.raft.clone();

@@ -112,9 +112,8 @@ pub enum MutationKind {
 ///
 /// Older voters deserialize the log with these fields absent and ignore
 /// them. They would commit the object at an index where a current voter
-/// returns conflict. A fence is written only when every member advertises
-/// [`crate::kube::ha::types::MUTATION_GUARD`] and applies `guard`, `guards`,
-/// and `term`. Until then a write that needs the fence is refused.
+/// returns conflict. The leader proposes a fenced write only when every
+/// member has advertised support for the checks that write uses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevisionGuard {
     pub key: ObjectKey,

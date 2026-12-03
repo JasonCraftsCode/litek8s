@@ -336,7 +336,7 @@ impl RaftNetworkFactory<TypeConfig> for Network {
     type Network = Conn;
 
     async fn new_client(&mut self, target: u64, node: &ServerNode) -> Conn {
-        Conn { peers: self.peers.clone(), target, addr: node.raft_addr(), mutation: node.mutation }
+        Conn { peers: self.peers.clone(), target, addr: node.raft_addr(), mutation: node.guard_generation() }
     }
 }
 

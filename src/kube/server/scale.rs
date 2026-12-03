@@ -8,7 +8,7 @@ use crate::kube::{aggregator, managed, registry::ScalePaths};
 
 #[derive(Clone, Copy)]
 enum ScaleWrite<'a> {
-    Http(&'a Req),
+    Http { req: &'a Req, epoch: Option<u64> },
     Hpa { hpa: &'a Value, epoch: Option<u64> },
 }
 
@@ -32,8 +32,8 @@ pub(crate) struct ScaleSnapshot {
     view: Value,
     paths: Option<ScalePaths>,
     definition: Option<(ObjectKey, u64)>,
-    /// specReplicasPath of every CRD version, keyed by its apiVersion.
-    replica_paths: HashMap<String, Vec<String>>,
+    /// Declared versions, with a path only for versions with Scale.
+    replica_paths: HashMap<String, Option<Vec<String>>>,
 }
 
 impl ScaleSnapshot {
@@ -227,6 +227,7 @@ impl ApiState {
         // An unconditional write can retry against a new version of the
         // same object. If it was replaced, stop even without a client UID.
         let mut first_uid = None;
+        let epoch = self.leader_epoch();
         for attempt in 0..64 {
             let snapshot = self.load_scale(rt, ns, name).await?;
             let current = &snapshot.view;
@@ -269,13 +270,19 @@ impl ApiState {
                 };
                 desired["spec"]["replicas"] = snapshot.scale_fields(rt).apply(
                     current, &body, &mut entries, &request, force,
-                ).map_err(apply_error)?;
+                ).map_err(apply_error)?.ok_or_else(|| {
+                    let path = snapshot.paths.as_ref().map(|paths| format!(".{}", paths.spec.join(".")));
+                    ApiError::bad_request(format!("the spec replicas field {:?} cannot be empty", path.as_deref().unwrap_or(".spec.replicas")))
+                })?;
                 Some(entries)
             } else {
                 None
             };
+            if rt.custom && (!self.leads() || self.leader_epoch() != epoch) {
+                return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+            }
             match self
-                .write_scale(rt, &snapshot, desired, ScaleWrite::Http(req), fields)
+                .write_scale(rt, &snapshot, desired, ScaleWrite::Http { req, epoch }, fields)
                 .await
             {
                 Ok(view) => return Ok(json_response(StatusCode::OK, &view)),
@@ -325,7 +332,7 @@ impl ApiState {
         let current = &snapshot.view;
         let hpa_user = controller_user();
         let (user, dry_run) = match write {
-            ScaleWrite::Http(req) => (req.user.as_ref(), req.dry_run()),
+            ScaleWrite::Http { req, .. } => (req.user.as_ref(), req.dry_run()),
             ScaleWrite::Hpa { .. } => {
                 if snapshot.is_deleting() {
                     return Err(conflict());
@@ -384,13 +391,18 @@ impl ApiState {
         if let Some(entries) = apply_fields {
             set_managed_fields(&mut new, entries);
         } else if current.pointer("/spec/replicas").and_then(Value::as_i64) == Some(replicas) {
-            // An ordinary update of the existing value leaves ownership alone.
-            if let Some(fields) = old.pointer("/metadata/managedFields") {
+            // A no-op leaves existing ownership in place, after dropping
+            // entries for versions that are no longer declared.
+            if rt.custom {
+                let mut entries = managed::decode(old);
+                snapshot.scale_fields(rt).retain_declared_versions(&mut entries);
+                set_managed_fields(&mut new, entries);
+            } else if let Some(fields) = old.pointer("/metadata/managedFields") {
                 new["metadata"]["managedFields"] = fields.clone();
             }
         } else {
             let manager = match write {
-                ScaleWrite::Http(req) => Self::manager_of(req),
+                ScaleWrite::Http { req, .. } => Self::manager_of(req),
                 ScaleWrite::Hpa { .. } => "horizontal-pod-autoscaler".into(),
             };
             let mut entries = managed::decode(old);
@@ -406,7 +418,8 @@ impl ApiState {
         // Admission and conversion may await other writers. The target's
         // revision is checked at commit, and definition or HPA changes
         // observed during the round trip invalidate the decision.
-        if snapshot
+        if matches!(write, ScaleWrite::Http { epoch, .. } if rt.custom && (!self.leads() || self.leader_epoch() != epoch))
+            || snapshot
             .definition
             .as_ref()
             .is_some_and(|(key, rv)| self.store.resource_version_of(key) != Some(*rv))
@@ -451,15 +464,13 @@ fn definition_moved(store: &Store, snapshot: &ScaleSnapshot) -> bool {
     snapshot.definition.as_ref().is_some_and(|(key, rv)| store.resource_version_of(key) != Some(*rv))
 }
 
-fn replica_paths_of(crd: &Value) -> HashMap<String, Vec<String>> {
+fn replica_paths_of(crd: &Value) -> HashMap<String, Option<Vec<String>>> {
     let group = crd.pointer("/spec/group").and_then(Value::as_str).unwrap_or("");
     let mut paths = HashMap::new();
     for version in crd.pointer("/spec/versions").and_then(Value::as_array).into_iter().flatten() {
         let Some(name) = version.get("name").and_then(Value::as_str) else { continue };
-        if let Ok(Some(scale)) = ScalePaths::of_version(version) {
-            let api_version = if group.is_empty() { name.to_string() } else { format!("{group}/{name}") };
-            paths.insert(api_version, scale.spec);
-        }
+        let api_version = if group.is_empty() { name.to_string() } else { format!("{group}/{name}") };
+        paths.insert(api_version, ScalePaths::of_version(version).ok().flatten().map(|scale| scale.spec));
     }
     paths
 }

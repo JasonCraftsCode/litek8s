@@ -1473,6 +1473,12 @@ async fn custom_scale_uses_discovered_paths_and_rejects_stale_writes() -> Result
     v2["storage"] = json!(false);
     v2["subresources"]["scale"]["specReplicasPath"] = json!(".spec.replicas");
     crd["spec"]["versions"].as_array_mut().unwrap().push(v2);
+    for name in ["v3", "v4"] {
+        crd["spec"]["versions"].as_array_mut().unwrap().push(json!({
+            "name":name, "served":true, "storage":false,
+            "schema":{"openAPIV3Schema":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}
+        }));
+    }
     let (code, response) = post(&addr, crds, crd).await?;
     assert_eq!(code, 201, "{response}");
     let (_, discovery) = get(&addr, version).await?;
@@ -1491,6 +1497,13 @@ async fn custom_scale_uses_discovered_paths_and_rejects_stale_writes() -> Result
     })).await?;
     assert_eq!(code, 201);
     assert_eq!(get(&addr, &scale_path).await?.0, 500);
+    let (_, before) = get(&addr, &target).await?;
+    let missing_replicas = r#"{"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"name":"workers"}}"#;
+    let (code, response) = call(&addr, "PATCH", &format!("{scale_path}?fieldManager=apply-scale"),
+        "application/apply-patch+yaml", missing_replicas).await?;
+    assert_eq!(code, 400, "{response}");
+    assert!(response["message"].as_str().unwrap().contains(".spec.capacity.desired"));
+    assert_eq!(get(&addr, &target).await?.1, before);
     let (code, repaired) = call(&addr, "PATCH", &scale_path, "application/merge-patch+json",
         r#"{"spec":{"replicas":1}}"#).await?;
     assert_eq!(code, 200, "{repaired}");
@@ -1520,6 +1533,20 @@ async fn custom_scale_uses_discovered_paths_and_rejects_stale_writes() -> Result
         .find(|m| m["manager"] == "scale-test" && m["subresource"] == "scale").unwrap();
     assert_eq!(fields["fieldsV1"], json!({"f:spec": {"f:capacity": {"f:desired": {}}}}));
 
+    for (version, manager) in [("v3", "declared-version"), ("v4", "removed-version")] {
+        let path = format!("{}?fieldManager={manager}", target.replace("/v1/", &format!("/{version}/")));
+        let patch = json!({"metadata":{"annotations":{(manager): "keep"}}});
+        let (code, response) = call(&addr, "PATCH", &path, "application/merge-patch+json", &patch.to_string()).await?;
+        assert_eq!(code, 200, "{response}");
+    }
+    let (code, response) = call(&addr, "PATCH", &format!("{crds}/workerpools.scaling.example.test"),
+        "application/json-patch+json", r#"[{"op":"remove","path":"/spec/versions/3"}]"#).await?;
+    assert_eq!(code, 200, "{response}");
+    let (_, stored) = get(&addr, &target).await?;
+    let entries = stored["metadata"]["managedFields"].as_array().unwrap();
+    assert!(entries.iter().any(|entry| entry["manager"] == "removed-version"));
+    let declared = entries.iter().find(|entry| entry["manager"] == "declared-version").unwrap().clone();
+
     // The v2 Scale sees v1's ownership of its logical replica field.
     let v2_scale = scale_path.replace("/v1/", "/v2/");
     let apply = format!("{v2_scale}?fieldManager=apply-scale");
@@ -1536,6 +1563,8 @@ spec: {replicas: 6}";
     assert_eq!(updated["spec"]["replicas"], 6);
     let (_, stored) = get(&addr, &target).await?;
     let entries = stored["metadata"]["managedFields"].as_array().unwrap();
+    assert!(entries.contains(&declared));
+    assert!(!entries.iter().any(|entry| entry["manager"] == "removed-version"));
     assert!(!entries.iter().any(|entry| entry["manager"] == "scale-test"));
     let applied = entries.iter().find(|entry| entry["manager"] == "apply-scale").unwrap();
     assert_eq!(applied["apiVersion"], "scaling.example.test/v2");
@@ -1546,6 +1575,13 @@ spec: {replicas: 6}";
         && entry["fieldsV1"].pointer("/f:spec/f:replicas").is_some()
         && entry["fieldsV1"].pointer("/f:spec/f:capacity/f:pool").is_some()));
     assert_eq!(stored["spec"]["capacity"], json!({"desired":2,"pool":"edited"}));
+
+    // Omitting a previously owned replica field prunes it to the Scale default.
+    let (code, pruned) = call(&addr, "PATCH", &apply, "application/apply-patch+yaml", missing_replicas).await?;
+    assert_eq!(code, 200, "{pruned}");
+    assert_eq!(pruned["spec"]["replicas"], 0);
+    assert!(!get(&addr, &target).await?.1["metadata"]["managedFields"].as_array().unwrap()
+        .iter().any(|entry| entry["manager"] == "apply-scale"));
 
     let (code, response) = call(&addr, "DELETE", &target, "application/json", "{}").await?;
     assert_eq!(code, 200, "{response}");

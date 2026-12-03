@@ -894,14 +894,20 @@ pub struct Request<'a> {
 
 /// Each parent manager owns replicas at the path of its own API version.
 pub struct ScaleFields<'a> {
-    pub version_paths: Option<&'a HashMap<String, Vec<String>>>,
+    pub version_paths: Option<&'a HashMap<String, Option<Vec<String>>>>,
 }
 
 impl ScaleFields<'_> {
     fn path_for(&self, api_version: &str) -> Option<Vec<Pe>> {
         match self.version_paths {
-            Some(paths) => Some(paths.get(api_version)?.iter().cloned().map(Pe::Field).collect()),
+            Some(paths) => Some(paths.get(api_version)?.as_ref()?.iter().cloned().map(Pe::Field).collect()),
             None => Some(vec![Pe::Field("spec".into()), Pe::Field("replicas".into())]),
+        }
+    }
+
+    pub fn retain_declared_versions(&self, entries: &mut Vec<Entry>) {
+        if let Some(paths) = self.version_paths {
+            entries.retain(|entry| paths.contains_key(&entry.api_version));
         }
     }
 
@@ -914,7 +920,8 @@ impl ScaleFields<'_> {
         entries: &mut Vec<Entry>,
         req: &Request,
         force: bool,
-    ) -> Result<Value, ApplyError> {
+    ) -> Result<Option<Value>, ApplyError> {
+        self.retain_declared_versions(entries);
         let replicas = [Pe::Field("spec".into()), Pe::Field("replicas".into())];
         let mut replica_set = Set::default();
         replica_set.insert(&replicas);
@@ -974,11 +981,16 @@ impl ScaleFields<'_> {
             }
         }
         entries.retain(|entry| !entry.set.is_empty());
-        Ok(merged.pointer("/spec/replicas").cloned().unwrap_or(json!(0)))
+        // The typed Scale defaults a pruned replica field to zero. A
+        // missing replica path on the original CR has no such default.
+        Ok(merged.pointer("/spec/replicas").cloned().or_else(|| {
+            current.pointer("/spec/replicas").filter(|replicas| !replicas.is_null()).map(|_| json!(0))
+        }))
     }
 
     /// Ordinary Scale updates take the replicas field when its value changes.
     pub fn claim(&self, entries: &mut Vec<Entry>, req: &Request) {
+        self.retain_declared_versions(entries);
         let mut me = Entry {
             manager: req.manager.into(),
             operation: "Update".into(),
@@ -1211,6 +1223,41 @@ mod tests {
     }
 
     #[test]
+    fn scale_preserves_declared_version_without_scale_and_drops_removed_version() {
+        let paths = HashMap::from([
+            ("example.test/v1".into(), Some(vec!["spec".into(), "replicas".into()])),
+            ("example.test/v2".into(), None),
+        ]);
+        let fields = ScaleFields { version_paths: Some(&paths) };
+        let mut set = Set::default();
+        set.insert(&[Pe::Field("spec".into()), Pe::Field("other".into())]);
+        let entry = |api_version: &str| Entry {
+            manager: api_version.into(),
+            api_version: api_version.into(),
+            operation: "Update".into(),
+            subresource: String::new(),
+            time: None,
+            set: set.clone(),
+        };
+        let original = vec![entry("example.test/v2"), entry("example.test/v3")];
+        let request = scale_request("scaler", "example.test/v1");
+
+        let mut applied = original.clone();
+        let replicas = fields.apply(
+            &json!({"spec":{"replicas":1}}), &json!({"spec":{"replicas":2}}), &mut applied, &request, true,
+        );
+        assert!(matches!(replicas, Ok(Some(value)) if value == 2));
+        let mut updated = original;
+        fields.claim(&mut updated, &request);
+        for entries in [applied, updated] {
+            assert!(entries.iter().all(|entry| entry.api_version != "example.test/v3"));
+            let preserved = entries.iter().find(|entry| entry.api_version == "example.test/v2").unwrap();
+            assert_eq!(preserved.set.to_fields_v1(), set.to_fields_v1());
+            assert_eq!(entries.len(), 2);
+        }
+    }
+
+    #[test]
     fn scale_update_transfers_replicas_across_versions() {
         let mut v1 = Set::default();
         v1.insert(&[Pe::Field("spec".into()), Pe::Field("count".into())]);
@@ -1224,8 +1271,8 @@ mod tests {
             set: v1,
         }];
         let paths = std::collections::HashMap::from([
-            ("example.test/v1".to_string(), vec!["spec".to_string(), "count".to_string()]),
-            ("example.test/v2".to_string(), vec!["spec".to_string(), "capacity".to_string()]),
+            ("example.test/v1".to_string(), Some(vec!["spec".to_string(), "count".to_string()])),
+            ("example.test/v2".to_string(), Some(vec!["spec".to_string(), "capacity".to_string()])),
         ]);
         ScaleFields { version_paths: Some(&paths) }
             .claim(&mut entries, &scale_request("horizontal-pod-autoscaler", "example.test/v2"));
