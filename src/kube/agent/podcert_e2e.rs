@@ -3,7 +3,7 @@
 //! records what it would run and a test signer issuing the requests
 //! through `/status` (docs/specs/09-pod-certificates.md).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 use super::runtime::*;
 use super::{Agent, AgentConfig};
 use crate::kube::{ApiState, certificates, x509};
+
+type ScriptedInspections = HashMap<String, VecDeque<Result<Option<ContainerInfo>>>>;
 
 /// Containers "run" forever; their specs are kept for the test to look at.
 #[derive(Default)]
@@ -35,6 +37,9 @@ pub(super) struct FakeRuntime {
     /// The next this many `stop` calls fail and leave the container running.
     pub(super) stop_errors: Mutex<usize>,
     pub(super) volume_queries: Mutex<Vec<String>>,
+    pub(super) inspect_results: Mutex<ScriptedInspections>,
+    pub(super) refused_connections: Mutex<Vec<String>>,
+    pub(super) connect_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 impl PodRuntime for FakeRuntime {
@@ -80,11 +85,22 @@ impl PodRuntime for FakeRuntime {
         Ok(id)
     }
     async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
+        if let Some(result) = self.inspect_results.lock().unwrap().get_mut(id).and_then(VecDeque::pop_front) {
+            return result;
+        }
         if self.listed.lock().unwrap().iter().any(|c| c.id == id && c.state_unknown) {
             return Ok(Some(ContainerInfo { state_unknown: true, ..Default::default() }));
         }
         let known = self.containers.lock().unwrap().contains_key(id);
         Ok(known.then(|| ContainerInfo { running: true, started_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() }))
+    }
+    async fn connect(&self, sandbox: &str, _: u16) -> std::io::Result<Option<tokio::net::TcpStream>> {
+        self.refused_connections.lock().unwrap().push(sandbox.into());
+        let gate = self.connect_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        Err(std::io::ErrorKind::ConnectionRefused.into())
     }
     async fn stop(&self, id: &str, _: Duration) -> Result<()> {
         self.stop_calls.lock().unwrap().push(id.to_string());

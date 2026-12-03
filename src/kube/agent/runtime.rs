@@ -323,6 +323,11 @@ pub trait PodRuntime: Send + Sync + 'static {
     /// Create and start a container in a sandbox's namespaces.
     fn run_container(&self, sandbox: &str, spec: &ContainerSpec) -> impl Future<Output = Result<String>> + Send;
     fn inspect(&self, id: &str) -> impl Future<Output = Result<Option<ContainerInfo>>> + Send;
+    /// Recheck a tracked start, allowing a runtime to resume a container
+    /// that still exists in its created state.
+    fn reconcile_start(&self, id: &str) -> impl Future<Output = Result<Option<ContainerInfo>>> + Send {
+        self.inspect(id)
+    }
     fn stop(&self, id: &str, grace: Duration) -> impl Future<Output = Result<()>> + Send;
     /// Release a terminal Pod sandbox after its workload containers stop.
     /// Runtimes with cascading sandbox removal must retain the sandbox for logs.
@@ -1359,6 +1364,9 @@ impl PodRuntime for NodeRuntime {
     }
     async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
         each!(self, rt => rt.inspect(id).await)
+    }
+    async fn reconcile_start(&self, id: &str) -> Result<Option<ContainerInfo>> {
+        each!(self, rt => rt.reconcile_start(id).await)
     }
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
         each!(self, rt => rt.stop(id, grace).await)

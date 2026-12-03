@@ -497,7 +497,8 @@ impl CrunPods {
 
     /// Report exit once the shim and every process in the workload cgroup are gone.
     fn watch_exit(&self, id: String, pid: Option<i32>, cgroup: PathBuf) {
-        let tx = self.inner.exits_tx.clone();
+        let pods = self.clone();
+        let exit_record = self.container_dir(&id).join("exit.json");
         tokio::spawn(async move {
             #[cfg(target_os = "linux")]
             if let Some(pid) = pid
@@ -506,12 +507,28 @@ impl CrunPods {
             {
                 let _ = fd.readable().await;
             }
-            while pid.is_some_and(|pid| pid_alive(pid, &id))
-                || !matches!(cgroup_populated(&cgroup), Ok(false))
-            {
+            let mut next_kill = tokio::time::Instant::now();
+            loop {
+                if !pid.is_some_and(|pid| pid_alive(pid, &id)) {
+                    match cgroup_populated(&cgroup) {
+                        Ok(false) => break,
+                        Ok(true) if tokio::time::Instant::now() >= next_kill && read_json::<ExitRecord>(&exit_record).is_some() => {
+                            // The shim recorded init's exit. Its descendants
+                            // can outlive it, including in a shared PID namespace.
+                            if kill_cgroup(&cgroup).is_err() {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(1),
+                                    pods.crun(&["kill", "--all", &id, "KILL"]),
+                                ).await;
+                            }
+                            next_kill = tokio::time::Instant::now() + Duration::from_secs(1);
+                        }
+                        _ => {}
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            let _ = tx.send(id);
+            let _ = pods.inner.exits_tx.send(id);
         });
     }
 
@@ -1522,8 +1539,16 @@ impl PodRuntime for CrunPods {
     }
 
     async fn connect(&self, sandbox: &str, port: u16) -> std::io::Result<Option<tokio::net::TcpStream>> {
-        let Some(meta) = self.sandbox_meta(sandbox) else { return Ok(None) };
-        let Some(netns) = meta.netns.filter(|_| !meta.stopped) else { return Ok(None) };
+        let meta = self.read_sandbox_meta_strict(sandbox).map_err(std::io::Error::other)?;
+        let Some(meta) = meta.filter(Self::sandbox_running) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "crun sandbox is no longer active"));
+        };
+        let Some(netns) = meta.netns else {
+            if meta.host_network {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "crun sandbox has no network namespace"));
+        };
         let stream = tokio::task::spawn_blocking(move || sys::connect_in_netns(PathBuf::from(netns), port))
             .await
             .map_err(std::io::Error::other)??;
@@ -1535,6 +1560,7 @@ impl PodRuntime for CrunPods {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
 
     fn open(root: &std::path::Path) -> CrunPods {
         std::fs::create_dir_all(root.join("sandboxes")).unwrap();
@@ -1736,6 +1762,73 @@ mod tests {
         std::fs::create_dir_all(pods.workload_cgroup(&meta).unwrap()).unwrap();
         assert!(pods.list().await.is_err(), "an existing cgroup with no events file is uncertain");
         assert!(committed_ctr.exists());
+    }
+
+    #[tokio::test]
+    async fn recorded_init_exit_cleans_descendants_before_reporting() {
+        let root = tempfile::tempdir().unwrap();
+        let pods = open(root.path());
+        let id = "ctr-descendant";
+        let dir = pods.container_dir(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = ContainerMeta {
+            id: id.into(),
+            name: "init".into(),
+            labels: HashMap::new(),
+            sandbox: "sb-1".into(),
+            image_id: "img".into(),
+            cgroup: format!("/litek8s/podsb_1/{id}"),
+            process: Value::Null,
+        };
+        write_json(&dir.join("meta.json"), &meta).unwrap();
+        let cgroup = pods.workload_cgroup(&meta).unwrap();
+        std::fs::create_dir_all(&cgroup).unwrap();
+        let events = cgroup.join("cgroup.events");
+        let kill = cgroup.join("cgroup.kill");
+        std::fs::write(&events, "populated 1\n").unwrap();
+        std::fs::write(&kill, "").unwrap();
+        std::fs::write(dir.join("log"), "2026-01-01T00:00:01Z stdout F init complete\n").unwrap();
+        let mut exits = pods.exits();
+        pods.watch_exit(id.into(), None, cgroup);
+        tokio::task::yield_now().await;
+        assert_eq!(std::fs::read_to_string(&kill).unwrap(), "");
+        write_json(&dir.join("exit.json"), &serde_json::json!({
+            "exitCode": 0, "finishedAt": "2026-01-01T00:00:01Z",
+        })).unwrap();
+        tokio::select! {
+            exit = exits.next() => panic!("exit reported while the cgroup was populated: {exit:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), async {
+                while std::fs::read_to_string(&kill).unwrap() != "1" {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => result.unwrap(),
+        }
+        assert!(pods.inspect(id).await.unwrap().unwrap().running);
+        assert_eq!(exits.next().now_or_never(), None);
+        std::fs::write(&events, "populated 0\n").unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), exits.next()).await.unwrap().as_deref(),
+            Some(id),
+        );
+        let info = pods.inspect(id).await.unwrap().unwrap();
+        assert!(!info.running);
+        assert_eq!(info.exit_code, Some(0));
+        assert!(dir.join("log").is_file());
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_retired_or_missing_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        let pods = open(root.path());
+        let id = "sb-old";
+        let dir = pods.sandbox_dir(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_json(&dir.join("meta.json"), &SandboxMeta {
+            id: id.into(), stopped: true, host_network: true, ..Default::default()
+        }).unwrap();
+        for sandbox in [id, "sb-missing"] {
+            assert_eq!(pods.connect(sandbox, 8080).await.unwrap_err().kind(), std::io::ErrorKind::NotConnected);
+        }
     }
 
     #[tokio::test]
