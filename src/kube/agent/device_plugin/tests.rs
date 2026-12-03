@@ -1671,19 +1671,21 @@ async fn device_plugin_keeps_the_old_attempt_until_its_removal_is_proven() -> Re
     assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), earlier_starts);
     runtime.removal_is_unconfirmed.store(false, Ordering::Relaxed);
     tokio::time::timeout(Duration::from_secs(8), async {
-        while runtime.containers.lock().unwrap().contains_key("old-attempt")
-            || plugin.calls.starts.load(Ordering::Relaxed) == earlier_starts
-        {
+        loop {
+            let replaced = {
+                let containers = runtime.containers.lock().unwrap();
+                !containers.contains_key("old-attempt")
+                    && containers.values().any(|spec| spec.env.iter().any(|entry| entry.starts_with("DEVICE_ID=")))
+            };
+            if replaced {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .context("fresh attempt after the old one was removed")?;
-    {
-        let containers = runtime.containers.lock().unwrap();
-        assert!(!containers.contains_key("old-attempt"));
-        assert!(containers.values().any(|spec| spec.env.iter().any(|entry| entry.starts_with("DEVICE_ID="))));
-    }
+    assert!(plugin.calls.starts.load(Ordering::Relaxed) > earlier_starts);
     assert!(registration.manager.has_allocations("first-pod"));
     assert!(prepare(registration, "second-pod", "app", &[]).await.is_err());
     Ok(())
