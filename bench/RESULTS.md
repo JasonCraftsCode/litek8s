@@ -867,7 +867,7 @@ python3 bench/report.py bench/results/<timestamp>      # tables from raw JSON
 ```
 
 Needs Homebrew `qemu` (aarch64 + edk2 firmware) and Docker (to cross-build the linux binary
-in the `rust:1.90` image, or pass `LITEK8S_BIN`). It downloads the Ubuntu 24.04 arm64 cloud
+in the `rust:1.90-alpine` image, or pass `LITEK8S_BIN`). It downloads the Ubuntu 24.04 arm64 cloud
 image once into `bench/.work/`. Files: `vm.sh` (throwaway VMs, or attach to real hosts),
 `run.sh` (phases), `node/probe.py` (in-guest sampler and time-to-ready),
 `report.py` (tables), `build-linux.sh` (cross-build).

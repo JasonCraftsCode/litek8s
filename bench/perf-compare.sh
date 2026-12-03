@@ -6,7 +6,7 @@
 #   bench/perf-compare.sh [--pairs N] [BASE_REF]      (default base: main)
 #
 # The base is checked out in a git worktree and runs its own
-# `cargo bench --bench api_load -- --save-baseline` into a temporary file
+# `dev/cargo bench --bench api_load -- --save-baseline` into a temporary file
 # (PERF_BASELINE); this checkout then runs against that file and fails on a
 # regression beyond PERF_TOLERANCE. Runners are noisy, so a regression is
 # measured again (base, then this checkout) and the job fails only when the
@@ -43,6 +43,7 @@ fi
 
 ROOT="$(git rev-parse --show-toplevel)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cargo="$ROOT/dev/cargo"
 BASE_REF="${1:-main}"
 WORK="${PERF_WORK:-$(mktemp -d)}"
 mkdir -p "$WORK"
@@ -74,9 +75,9 @@ run_bench() (
     "$WORK/api-load-$side" --bench "$@" 2>&1 | tee "$output"
   else
     if [ "$#" -gt 0 ]; then
-      cargo bench --bench api_load -- "$@" >"$output"
+      "$cargo" bench --bench api_load -- "$@" >"$output"
     else
-      cargo bench --bench api_load >"$output"
+      "$cargo" bench --bench api_load >"$output"
     fi
   fi
 )
@@ -88,7 +89,7 @@ build_bench() (
   # The benchmark writes next to its compile-time manifest. Include the
   # checkout path in its compiler arguments so Cargo can share dependencies
   # without reusing a benchmark compiled in the other checkout.
-  cargo rustc --profile bench --bench api_load --message-format=json -- \
+  "$cargo" rustc --profile bench --bench api_load --message-format=json -- \
     "--remap-path-prefix=$PWD=$PWD" >"$log"
   executable="$(python3 - "$log" <<'PY'
 import json
@@ -142,10 +143,11 @@ if [ -n "$PAIRS" ]; then
     printf '%s\n' "base_ref=$BASE_REF" "base_sha=$(git -C "$BASE" rev-parse HEAD)" \
       "head_sha=$(git -C "$ROOT" rev-parse HEAD)" "head_dirty=$head_dirty" \
       "host=$(uname -srm)" "pairs=$PAIRS" "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+      "target=$("$cargo" --print-target)" \
       "PERF_SECS=${PERF_SECS-3}" "PERF_RUNS=${PERF_RUNS-3}" "PERF_CONC=${PERF_CONC-32}" \
       "PERF_OBJECTS=${PERF_OBJECTS-1000}" "PERF_REPLICAS=${PERF_REPLICAS-100}" \
       "PERF_MEMORY=${PERF_MEMORY-0}" "PERF_TOLERANCE=$PERF_TOLERANCE" \
-      'build_command=cargo rustc --profile bench --bench api_load --message-format=json -- --remap-path-prefix=CHECKOUT=CHECKOUT' \
+      'build_command=dev/cargo rustc --profile bench --bench api_load --message-format=json -- --remap-path-prefix=CHECKOUT=CHECKOUT' \
       'base_command=api-load-base --bench --save-baseline' \
       'head_command=api-load-head --bench'
     tool_versions base "$BASE"
@@ -158,8 +160,8 @@ if [ -n "$PAIRS" ]; then
   build_bench "$BASE" base
   build_bench "$ROOT" head
 else
-  (cd "$BASE" && cargo bench --bench api_load --no-run)
-  (cd "$ROOT" && cargo bench --bench api_load --no-run)
+  (cd "$BASE" && "$cargo" bench --bench api_load --no-run)
+  (cd "$ROOT" && "$cargo" bench --bench api_load --no-run)
 fi
 
 summary "### API server speed: \`$head_sha\` vs base \`$base_sha\`" ""

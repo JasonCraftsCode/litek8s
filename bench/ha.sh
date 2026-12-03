@@ -20,7 +20,7 @@
 #   bench/ha.sh run <cmd...>       run a command on lk5 (KUBECONFIG set)
 #   bench/ha.sh down               stop every VM
 #
-# Env: LITEK8S_BIN (linux binary, default target/release/litek8s),
+# Env: LITEK8S_BIN (Linux binary, defaults to the static benchmark build),
 # HA_RAFT_HEARTBEAT_MS (litek8s Raft timers, see docs/ha.md),
 # K3S_VERSION (default v1.33.4+k3s1), HA_SERVER_MEM/CPUS, HA_RUNNER_MEM/CPUS.
 set -euo pipefail
@@ -32,13 +32,14 @@ VM="$HERE/vm.sh"
 STATE="$WORK/ha"
 mkdir -p "$STATE"
 K3S_VERSION="${K3S_VERSION:-v1.33.4+k3s1}"
+GUEST_ARCH="${BENCH_VM_ARCH:-$([[ "$(uname -m)" == x86_64 ]] && echo amd64 || echo arm64)}"
 
 log() { echo "[ha $(date +%H:%M:%S)] $*" >&2; }
 ssh_port() { echo $((2400 + $1)); }
 lan_ip() { echo "192.168.77.$((10 + $1))"; }
 servers_csv() { echo "$(lan_ip 1):6443,$(lan_ip 2):6443,$(lan_ip 3):6443"; }
 kind() { cat "$STATE/kind" 2>/dev/null || echo litek8s; }
-binary() { echo "${LITEK8S_BIN:-$ROOT/target/release/litek8s}"; }
+binary() { echo "${LITEK8S_BIN:-$ROOT/target/bench-linux-$GUEST_ARCH/release/litek8s}"; }
 
 r() { "$VM" ssh "$@"; }
 rroot() { local vm="$1"; shift; "$VM" ssh "$vm" "sudo bash -c $(printf '%q' "$*")"; }

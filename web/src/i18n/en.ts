@@ -369,12 +369,12 @@ export const en = {
     methods: [
       { id: 'brew', label: 'Homebrew', code: 'brew install jairoFernandez/tap/litek8s' },
       { id: 'script', label: 'Install script', code: 'curl -fsSL https://raw.githubusercontent.com/jairoFernandez/litek8s/main/install.sh | sh' },
-      { id: 'cargo', label: 'cargo', code: 'cargo install litek8s' },
+      { id: 'cargo', label: 'Cargo (macOS)', code: 'cargo install litek8s --locked' },
     ],
     notes: [
       'The script downloads the latest release for your OS and architecture, checks its SHA-256 and installs litek8s to ~/.local/bin.',
       'On Linux, dev clusters run rootless and need crun, uidmap, passt (or slirp4netns), iproute2 and iptables: `litek8s dev setup` checks everything and says what is missing.',
-      'From source with cargo: Rust ≥ 1.90; macOS also needs the VM guest.',
+      'Source builds need Rust ≥ 1.90. On Linux, follow the musl build instructions in the docs. On macOS, `litek8s dev` needs the VM guest.',
     ],
     quickstart: 'Quickstart',
     quick: [

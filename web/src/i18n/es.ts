@@ -178,7 +178,7 @@ export const es: Dict = {
     notes: [
       'El script descarga el último release para tu sistema y arquitectura, verifica su SHA-256 e instala litek8s en ~/.local/bin.',
       'En Linux, los clusters de desarrollo corren sin root y necesitan crun, uidmap, passt (o slirp4netns), iproute2 e iptables: `litek8s dev setup` revisa todo y dice qué falta.',
-      'Desde el código con cargo: Rust ≥ 1.90; macOS además necesita el guest de la VM.',
+      'Para compilar desde el código fuente necesitas Rust ≥ 1.90. En Linux, sigue las instrucciones de compilación con musl. En macOS, `litek8s dev` necesita el guest de la VM.',
     ],
     quickstart: 'Inicio rápido',
     quick: [

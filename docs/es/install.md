@@ -60,6 +60,8 @@ Autocompletado del shell: Homebrew lo instala; si no, `litek8s completion zsh`
 (o bash, fish, powershell, elvish) imprime el script, p. ej. `source <(litek8s
 completion zsh)` en `~/.zshrc`.
 
-Desde el código fuente: `cargo install litek8s` (crates.io) o `cargo install --git
-https://github.com/jairoFernandez/litek8s` (Rust ≥ 1.90; macOS también necesita
-el guest, ver [dev.md](../dev.md)).
+En Linux, clona el repositorio, instala las
+[dependencias de compilación con musl](contributing.md#compilar) y ejecuta
+`dev/cargo install --path . --locked --target "$(dev/cargo --print-target)"`.
+En macOS, `cargo install litek8s --locked` compila el binario del host. Para
+usar `litek8s dev`, prepara el guest de la VM según [dev.md](../dev.md).

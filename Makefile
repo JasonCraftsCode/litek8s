@@ -1,28 +1,30 @@
 .PHONY: help deps build release test test-one fmt lint check clean apiserver
 
+CARGO := ./dev/cargo
+
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-12s %s\n",$$1,$$2}'
 
 deps: ## fetch deps
-	cargo fetch
+	$(CARGO) fetch
 
 build: ## debug build
-	cargo build
+	$(CARGO) build
 
 release: ## release build
-	cargo build --release
+	$(CARGO) build --release
 
 test: ## unit and API tests (no Docker needed)
-	cargo test
+	$(CARGO) test
 
 test-one: ## run one test: make test-one T=name
-	cargo test $(T)
+	$(CARGO) test $(T)
 
 fmt: ## format
 	cargo fmt
 
 lint: ## clippy
-	cargo clippy --all-targets -- -D warnings
+	$(CARGO) clippy --all-targets -- -D warnings
 
 check: fmt lint test ## fmt+lint+test
 
@@ -30,4 +32,4 @@ clean: ## wipe target
 	cargo clean
 
 apiserver: ## API server + controllers + a local node; kubeconfig in /tmp/litek8s.kubeconfig
-	cargo run -- apiserver --kubeconfig /tmp/litek8s.kubeconfig
+	$(CARGO) run -- apiserver --kubeconfig /tmp/litek8s.kubeconfig

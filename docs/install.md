@@ -73,6 +73,8 @@ Shell completion: Homebrew installs it; otherwise `litek8s completion zsh`
 (or bash, fish, powershell, elvish) prints the script, e.g. `source <(litek8s
 completion zsh)` in `~/.zshrc`.
 
-From source: `cargo install litek8s` (crates.io) or `cargo install --git
-https://github.com/jairoFernandez/litek8s` (Rust ≥ 1.90; macOS also needs the
-guest, see [dev.md](dev.md)).
+To install from source on Linux, clone the repository, set up the
+[musl build prerequisites](../CONTRIBUTING.md#build), and run
+`dev/cargo install --path . --locked --target "$(dev/cargo --print-target)"`.
+On macOS, `cargo install litek8s --locked` builds the host binary. Set up
+the VM guest for `litek8s dev` as described in [dev.md](dev.md).

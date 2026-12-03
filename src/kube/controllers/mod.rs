@@ -1031,6 +1031,10 @@ mod tests {
         assert!(snapshot["metadata"].get("deletionTimestamp").is_some());
         assert!(!snapshot["metadata"]["finalizers"].as_array().unwrap().is_empty());
         assert!(api.get_object("", "namespaces", "", namespace).is_some());
+        // The background scan holds the store open until it finishes.
+        if let Some(scan) = started.gc_scan.take() {
+            scan.await.unwrap();
+        }
         drop(started);
         drop(api);
 

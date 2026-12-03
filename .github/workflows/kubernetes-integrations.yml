@@ -23,9 +23,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
       - uses: Swatinem/rust-cache@v2
       - name: Build litek8s
-        run: cargo build --locked --bin litek8s
+        run: dev/cargo build --locked --bin litek8s
 
       - name: Install pinned integration tools
         env:
@@ -59,11 +62,11 @@ jobs:
       - name: Test etcd persistence, fencing and migration
         if: matrix.profile == 'etcd'
         run: |
-          bench/etcd-integration-e2e.sh "$PWD/target/debug/litek8s"
+          bench/etcd-integration-e2e.sh "$PWD/target/x86_64-unknown-linux-musl/debug/litek8s"
 
       - name: Test multi-server etcd writer failover
         if: matrix.profile == 'etcd'
-        run: bench/etcd-integration-e2e.sh "$PWD/target/debug/litek8s" --multi-server-only
+        run: bench/etcd-integration-e2e.sh "$PWD/target/x86_64-unknown-linux-musl/debug/litek8s" --multi-server-only
 
       - name: Start isolated crun cluster
         if: matrix.profile == 'workloads'
@@ -75,7 +78,7 @@ jobs:
           mkdir -m 0700 "$work"
           sudo -n install -d -m 0755 /var/lib/kubelet/plugins /var/lib/kubelet/plugins_registry
           sudo -n systemd-run --unit=litek8s-spec11 --property=Delegate=yes \
-            --setenv="LITEK8S_HOME=$work/home" "$PWD/target/debug/litek8s" apiserver \
+            --setenv="LITEK8S_HOME=$work/home" "$PWD/target/x86_64-unknown-linux-musl/debug/litek8s" apiserver \
             --listen=127.0.0.1:16431 --data-dir="$work/data" --node-dir="$work/node" \
             --kubeconfig="$work/admin.conf" --node-name=spec11 --runtime=crun --no-wireguard \
             --cluster-dns=10.42.0.1:53 --enable-rollout-policy --hpa-controller=builtin --enable-csi
