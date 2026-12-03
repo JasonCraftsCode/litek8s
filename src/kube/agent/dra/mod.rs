@@ -524,7 +524,22 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let pod_uid = "test-terminal-csi-dra";
-        let agent = Agent::new(
+        let devices = if deleting {
+            let allocation = json!({"allocations": { (pod_uid): {
+                "app": {"devices.example.com/fpga": {"ids": ["device-1"], "edits": {
+                    "envs": {}, "mounts": [], "devices": [], "annotations": {}, "cdi_devices": []
+                }}}
+            }}, "resources": ["devices.example.com/fpga"]});
+            std::fs::write(root.path().join("device-plugin-allocations.json"), allocation.to_string()).unwrap();
+            let registration = crate::kube::agent::device_plugin::Registration::start(
+                root.path().join("device-plugins"), root.path(), Default::default(),
+            ).await.unwrap();
+            assert!(registration.manager.has_allocations(pod_uid));
+            Some(registration)
+        } else {
+            None
+        };
+        let agent = Agent::with_overlay(
             FakeRuntime::default(),
             AgentConfig {
                 node_name: "worker".into(),
@@ -536,6 +551,8 @@ mod tests {
                 enable_dra: true,
                 service_dataplane: Default::default(),
             },
+            None,
+            devices,
         );
         let rt = agent.runtime();
         if !deleting {
@@ -681,6 +698,9 @@ mod tests {
         assert_eq!(unprepare.load(Ordering::Relaxed), 1);
         assert!(resources.load().unwrap().is_empty());
         assert!(agent.csi.as_ref().unwrap().has_mounts(pod_uid));
+        if deleting {
+            assert!(!agent.device_plugins.as_ref().unwrap().manager.has_allocations(pod_uid));
+        }
         server.abort();
     }
 

@@ -2421,7 +2421,8 @@ impl<R: PodRuntime> Worker<R> {
             removal_confirmed &= rt.remove(&sb.id).await.is_ok();
             self.agent.untrack_container(&sb.id);
         }
-        if let Some(csi) = &self.agent.csi {
+        let agent = self.agent.clone();
+        if let Some(csi) = &agent.csi {
             while csi.has_mounts(&self.uid) {
                 let result = async {
                     // A runtime failure can leave a container using the
@@ -2429,10 +2430,15 @@ impl<R: PodRuntime> Worker<R> {
                     for container in rt.list().await?.into_iter().filter(|c| c.labels.get(super::runtime::LABEL_POD_UID) == Some(&self.uid)) {
                         rt.remove(&container.id).await?;
                     }
-                    let unpublish = csi.cleanup_pod(&self.uid);
-                    let dra = self.agent.dra.as_ref().filter(|_| {
+                    let dra = agent.dra.as_ref().filter(|_| {
                         terminal && crate::kube::controllers::dra::pod_protected(&self.pod)
                     });
+                    if dra.is_some() {
+                        // Terminal acknowledgement waits for checkpointed
+                        // device-plugin allocations as well as DRA cleanup.
+                        self.release_devices(true).await;
+                    }
+                    let unpublish = csi.cleanup_pod(&self.uid);
                     if let Some(dra) = dra {
                         // Terminal Pods can enter teardown before the completion
                         // loop has released their claims.
