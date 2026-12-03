@@ -3838,6 +3838,38 @@ fn mark_pod_scheduled(pod: &mut Value) {
     patch::merge_patch(pod, &json!({"status": {"conditions": conditions}}));
 }
 
+fn preserve_pod_observed_generation(old: &Value, status: &mut Value) {
+    if status.is_null() && old.pointer("/status/observedGeneration").is_some() {
+        *status = json!({});
+    }
+    let Some(fields) = status.as_object_mut() else { return };
+    if fields.get("observedGeneration").and_then(Value::as_i64).unwrap_or(0) == 0
+        && let Some(generation) = old.pointer("/status/observedGeneration")
+    {
+        fields.insert("observedGeneration".into(), generation.clone());
+    }
+    let Some(conditions) = fields.get_mut("conditions").and_then(Value::as_array_mut) else { return };
+    if conditions.iter().all(|condition| condition.get("observedGeneration").and_then(Value::as_i64).unwrap_or(0) != 0) {
+        return;
+    }
+    let mut generations = HashMap::<_, std::collections::VecDeque<_>>::new();
+    for condition in old.pointer("/status/conditions").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(kind) = condition.get("type").and_then(Value::as_str) {
+            generations.entry(kind).or_default().push_back(condition.get("observedGeneration"));
+        }
+    }
+    for condition in conditions {
+        let generation = condition.get("type").and_then(Value::as_str)
+            .and_then(|kind| generations.get_mut(kind))
+            .and_then(|values| values.pop_front().flatten());
+        if condition.get("observedGeneration").and_then(Value::as_i64).unwrap_or(0) == 0
+            && let Some(generation) = generation
+        {
+            condition["observedGeneration"] = generation.clone();
+        }
+    }
+}
+
 fn finish_pod_update(rt: &ResourceType, name: &str, old: &Value, new: &mut Value, scheduled_node: Option<&str>) -> Result<(), ApiError> {
     if !is_pods(rt) {
         return Ok(());
@@ -5367,6 +5399,11 @@ impl ApiState {
         let mut marked = old.clone();
         marked["metadata"]["deletionTimestamp"] = json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         marked["metadata"]["deletionGracePeriodSeconds"] = json!(grace);
+        if !meta(old).contains_key("deletionTimestamp")
+            && let Some(generation) = meta(old).get("generation").and_then(Value::as_i64).filter(|&generation| generation > 0)
+        {
+            marked["metadata"]["generation"] = json!(generation.saturating_add(1));
+        }
         self.store.update(key.clone(), marked, expected).map(Some)
     }
 
@@ -5908,6 +5945,13 @@ impl ApiState {
                 result_fields.insert("status".into(), status);
             } else {
                 result_fields.remove("status");
+            }
+            if is_pods(rt) {
+                if let Some(status) = result_fields.get_mut("status") {
+                    preserve_pod_observed_generation(old, status);
+                } else if let Some(generation) = old.pointer("/status/observedGeneration") {
+                    result_fields.insert("status".into(), json!({"observedGeneration": generation}));
+                }
             }
             if is_dra_claim(rt) {
                 // Mutating admission sees the submitted spec and metadata.
@@ -9780,6 +9824,37 @@ mod tests {
             .expect("delete with normalized grace");
         assert_eq!(marked["metadata"]["deletionGracePeriodSeconds"], 1);
         assert!(api.store().get(&key).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn pod_generation_changes_on_the_first_graceful_delete() -> anyhow::Result<()> {
+        use super::super::controllers::util;
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let node = api.create_object("", "nodes", None, json!({"metadata": {"name": "worker"}}))?;
+        util::write_status(&api, "", "nodes", &node, json!({"conditions": [{"type": "Ready", "status": "True"}]}))?;
+        let mut pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "example", "generation": 100},
+            "spec": {"nodeName": "worker", "containers": [{"name": "app", "image": "busybox"}]}
+        }))?;
+        assert_eq!(pod["metadata"]["generation"], 1);
+        pod["metadata"]["generation"] = json!(100);
+        pod["metadata"]["annotations"] = json!({"edited": "yes"});
+        let mut pod = api.update_object("", "pods", pod)?;
+        assert_eq!(pod["metadata"]["generation"], 1);
+        pod["spec"]["activeDeadlineSeconds"] = json!(5000);
+        let pod = api.update_object("", "pods", pod)?;
+        assert_eq!(pod["metadata"]["generation"], 2);
+
+        let key = ObjectKey::new("", "pods", "default", "example");
+        let rt = api.builtin("", "pods");
+        let expected = resource_version(&pod);
+        let marked = api.delete_object_grace(&rt, &key, pod, expected, Some(60), None).unwrap();
+        assert_eq!(marked["metadata"]["generation"], 3);
+        let expected = resource_version(&marked);
+        let shortened = api.delete_object_grace(&rt, &key, marked, expected, Some(30), None).unwrap();
+        assert_eq!(shortened["metadata"]["generation"], 3);
+        assert_eq!(shortened["metadata"]["deletionGracePeriodSeconds"], 30);
         Ok(())
     }
 

@@ -1620,11 +1620,20 @@ fn apply_pod_status(api: &ApiState, ns: &str, name: &str, uid: &str, mut status:
         if util::uid(&pod) != uid {
             return;
         }
-        let kept: Vec<Value> = util::conditions_of(&pod)
+        let observed = status.get("observedGeneration").and_then(Value::as_i64).filter(|&generation| generation > 0);
+        let previous = pod.pointer("/status/observedGeneration").and_then(Value::as_i64).unwrap_or(0);
+        if observed.is_some_and(|generation| generation < previous) {
+            return;
+        }
+        let mut conditions: Vec<Value> = util::conditions_of(&pod)
             .into_iter()
             .filter(|c| matches!(util::s(c, "/type"), "PodScheduled" | "DisruptionTarget"))
             .collect();
-        let mut conditions = kept;
+        if let Some(generation) = observed
+            && let Some(scheduled) = conditions.iter_mut().find(|condition| condition["type"] == "PodScheduled")
+        {
+            scheduled["observedGeneration"] = json!(generation);
+        }
         for c in status.get("conditions").and_then(Value::as_array).cloned().unwrap_or_default() {
             if !conditions.iter().any(|k| k["type"] == c["type"]) {
                 conditions.push(c);
@@ -1668,6 +1677,40 @@ fn apply_pod_status(api: &ApiState, ns: &str, name: &str, uid: &str, mut status:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pod_observed_generation_keeps_the_newest_report() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "app"}, "spec": {"containers": [{"name": "app", "image": "busybox"}]}
+        }))?;
+        let mut bound = api.bind_scheduled_pod(pod, "worker")?;
+        let uid = util::uid(&bound);
+        bound["spec"]["activeDeadlineSeconds"] = json!(5000);
+        let pod = api.update_object("", "pods", bound)?;
+        assert_eq!(pod["metadata"]["generation"], 2);
+        util::write_status(&api, "", "pods", &pod, json!({
+            "conditions": [{"type": "PodScheduled", "status": "True"}],
+        }))?;
+
+        apply_pod_status(&api, "default", "app", &uid, json!({
+            "observedGeneration": 2, "phase": "Running",
+            "conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}],
+        }));
+        apply_pod_status(&api, "default", "app", &uid, json!({"observedGeneration": 1, "phase": "Pending"}));
+        let current = api.get_object("", "pods", "default", "app").unwrap();
+        assert_eq!(current["status"]["phase"], "Running");
+
+        apply_pod_status(&api, "default", "app", &uid, json!({
+            "phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
+        }));
+        let current = api.get_object("", "pods", "default", "app").unwrap();
+        assert_eq!(current["status"]["observedGeneration"], 2);
+        for condition in ["PodScheduled", "Ready"] {
+            assert_eq!(util::condition(&current, condition).unwrap()["observedGeneration"], 2);
+        }
+        Ok(())
+    }
 
     #[test]
     fn mounting_agent_reads_current_labels_for_its_own_node() {

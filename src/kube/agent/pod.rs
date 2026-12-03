@@ -2794,7 +2794,7 @@ impl<R: PodRuntime> Worker<R> {
         let list = |what: &str, names: &[String]| (!names.is_empty()).then(|| format!("containers with {what} status: [{}]", names.join(" ")));
         let not_ready = if terminal { "PodCompleted" } else { "ContainersNotReady" };
         let unready_msg = list("unready", &unready);
-        let conditions = vec![
+        let mut conditions = vec![
             self.condition("PodReadyToStartContainers", sandbox_ok, None),
             self.condition_msg("Initialized", initialized, Some("ContainersNotInitialized"), list("incomplete", &incomplete)),
             self.condition_msg("Ready", containers_ready, Some(not_ready), unready_msg.clone()),
@@ -2806,6 +2806,12 @@ impl<R: PodRuntime> Worker<R> {
             .and_then(Value::as_array).into_iter().flatten()
             .filter(|a| a["type"] == "InternalIP").map(|a| json!({"ip": a["address"]})).collect();
         let host_ips = if host_ips.is_empty() { vec![json!({"ip": host_ip})] } else { host_ips };
+        let observed_generation = self.pod.pointer("/metadata/generation").and_then(Value::as_i64).filter(|&generation| generation > 0);
+        if let Some(generation) = observed_generation {
+            for condition in &mut conditions {
+                condition["observedGeneration"] = json!(generation);
+            }
+        }
         let mut status = json!({
             "phase": phase,
             "conditions": conditions,
@@ -2814,6 +2820,9 @@ impl<R: PodRuntime> Worker<R> {
             "startTime": self.start_time,
             "containerStatuses": self.main.iter().filter(|c| !c.ephemeral).map(|c| self.container_status(c)).collect::<Vec<_>>(),
         });
+        if let Some(generation) = observed_generation {
+            status["observedGeneration"] = json!(generation);
+        }
         if self.main.iter().any(|c| c.ephemeral) {
             status["ephemeralContainerStatuses"] = json!(self.main.iter().filter(|c| c.ephemeral).map(|c| self.container_status(c)).collect::<Vec<_>>());
         }
