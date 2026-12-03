@@ -2057,7 +2057,10 @@ async fn resource_request(
         (&Method::DELETE, None, None) => state.delete_collection(rt, ns, req).await,
         (&Method::GET, Some(name), None | Some("status")) => state.get(rt, ns, name, req).await,
         (&Method::GET, Some(name), Some("ephemeralcontainers")) if is_pods(rt) => state.get(rt, ns, name, req).await,
-        (&Method::PUT, Some(name), None | Some("status") | Some("finalize")) => {
+        (&Method::PUT, Some(name), None | Some("status")) => {
+            state.update(rt, ns, name, target.sub.as_deref(), req).await
+        }
+        (&Method::PUT, Some(name), Some("finalize")) if rt.group.is_empty() && rt.plural == "namespaces" => {
             state.update(rt, ns, name, target.sub.as_deref(), req).await
         }
         (&Method::GET, Some(name), Some("approval")) if rt.plural == "certificatesigningrequests" => state.get(rt, ns, name, req).await,
@@ -2647,44 +2650,52 @@ impl ApiState {
     ) -> Result<Response<Body>, ApiError> {
         let obj = parse_body(req)?;
         self.strict_fields(rt, req, &obj, false)?;
-        let key = key_for(rt, ns, name);
-        let old = self
-            .store
-            .get(&key)
-            .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
-        let old = self.served_as(rt, vec![old]).await?.remove(0);
-        let expected = meta(&obj)
+        let requested = meta(&obj)
             .get("resourceVersion")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
-        let expected = pod_subresource_version(rt, sub, name, &old, expected)?;
+        let uid = meta(&obj).get("uid").and_then(Value::as_str).filter(|uid| !uid.is_empty());
+        let protected = is_pod_spec_preserving_subresource(rt, sub);
         let incoming = obj.pointer("/metadata/managedFields").cloned();
-        let new = self.prepare_update(rt, &old, obj, sub, name)?;
-        let attrs = admission::Attributes {
-            rt,
-            operation: "UPDATE",
-            namespace: ns.unwrap_or_default(),
-            name,
-            sub,
-            old: Some(&old),
-            dry_run: req.dry_run(),
-            user: req.user.as_ref(),
-        };
-        let mut new = self.admit_write(&attrs, new).await?;
-        self.check_rbac_escalation(rt, ns, &new, req)?;
-        self.track_fields(rt, Some(&old), &mut new, incoming, req, sub);
-        if req.dry_run() {
-            return Ok(json_response(StatusCode::OK, &new));
+        let key = key_for(rt, ns, name);
+        for _ in 0..8 {
+            let old = self.store.get(&key)
+                .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
+            let old = self.served_as(rt, vec![old]).await?.remove(0);
+            if protected && uid.is_some_and(|uid| meta(&old).get("uid").and_then(Value::as_str) != Some(uid)) {
+                return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+            }
+            let expected = pod_subresource_version(rt, sub, name, &old, requested)?;
+            let new = self.prepare_update(rt, &old, obj.clone(), sub, name)?;
+            let attrs = admission::Attributes {
+                rt,
+                operation: "UPDATE",
+                namespace: ns.unwrap_or_default(),
+                name,
+                sub,
+                old: Some(&old),
+                dry_run: req.dry_run(),
+                user: req.user.as_ref(),
+            };
+            let mut new = self.admit_write(&attrs, new).await?;
+            self.check_rbac_escalation(rt, ns, &new, req)?;
+            self.track_fields(rt, Some(&old), &mut new, incoming.clone(), req, sub);
+            if req.dry_run() {
+                return Ok(json_response(StatusCode::OK, &new));
+            }
+            let new = self.to_storage(rt, new).await?;
+            match self.commit_http_update(rt, key.clone(), new, expected).await {
+                Ok(stored) => {
+                    let stored = self.served_as(rt, vec![stored]).await?.remove(0);
+                    return Ok(json_response(StatusCode::OK, &stored));
+                }
+                Err(StoreError::Conflict) if protected && requested.unwrap_or_default() == 0 => continue,
+                Err(error) => return Err(ApiError::from_store(error, rt, name)),
+            }
         }
-        let new = self.to_storage(rt, new).await?;
-        let stored = self
-            .commit_http_update(rt, key, new, expected)
-            .await
-            .map_err(|e| ApiError::from_store(e, rt, name))?;
-        let stored = self.served_as(rt, vec![stored]).await?.remove(0);
-        Ok(json_response(StatusCode::OK, &stored))
+        Err(ApiError::from_store(StoreError::Conflict, rt, name))
     }
 
     async fn patch(
@@ -4819,6 +4830,10 @@ struct InternalAdmission<'a> {
     old: Option<&'a Value>,
 }
 
+fn is_pod_spec_preserving_subresource(rt: &ResourceType, sub: Option<&str>) -> bool {
+    is_pods(rt) && matches!(sub, Some("status" | "ephemeralcontainers"))
+}
+
 fn pod_subresource_version(
     rt: &ResourceType,
     sub: Option<&str>,
@@ -4826,7 +4841,7 @@ fn pod_subresource_version(
     old: &Value,
     supplied: Option<u64>,
 ) -> Result<Option<u64>, ApiError> {
-    if !is_pods(rt) || !matches!(sub, Some("status" | "ephemeralcontainers")) {
+    if !is_pod_spec_preserving_subresource(rt, sub) {
         return Ok(supplied);
     }
     let observed = resource_version(old);

@@ -1761,11 +1761,18 @@ mod tests {
                     "op": "remove",
                     "path": "/spec/affinity/podAffinity/requiredDuringSchedulingIgnoredDuringExecution/0/topologyKey",
                 }]),
+                ("CREATE", "malformed-term-list") => json!([{
+                    "op": "replace",
+                    "path": "/spec/affinity/podAffinity/requiredDuringSchedulingIgnoredDuringExecution",
+                    "value": {"topologyKey": "zone"},
+                }]),
                 ("UPDATE", "raced-status") => {
                     let key = ObjectKey::new("", "pods", "default", name);
                     let mut current = mutation_store.get(&key).unwrap();
-                    current["spec"]["containers"][0]["image"] = json!("changed");
-                    mutation_store.update(key, current, None).unwrap();
+                    if current["spec"]["containers"][0]["image"] != "changed" {
+                        current["spec"]["containers"][0]["image"] = json!("changed");
+                        mutation_store.update(key, current, None).unwrap();
+                    }
                     json!([])
                 }
                 ("UPDATE", "kept" | "kept-internal") => json!([{
@@ -1837,6 +1844,8 @@ mod tests {
         }
         let missing = send(hyper::Method::POST, "/api/v1/namespaces/default/pods", "", "application/json", required("missing-topology")).await.unwrap_err();
         assert!(missing.message.contains("topologyKey: Required value"), "{}", missing.message);
+        let malformed = send(hyper::Method::POST, "/api/v1/namespaces/default/pods", "", "application/json", required("malformed-term-list")).await.unwrap_err();
+        assert!(malformed.message.contains("requiredDuringSchedulingIgnoredDuringExecution: Invalid value: must be an array"), "{}", malformed.message);
 
         let stable = required("stable");
         assert_eq!(
@@ -1900,10 +1909,22 @@ mod tests {
                 Some(&json!("zone"))
             );
         }
-        api.create_object("", "pods", Some("default"), required("raced-status")).unwrap();
-        let raced = send(hyper::Method::PUT, "/api/v1/namespaces/default/pods/raced-status/status", "", "application/json", json!({"status": {"phase": "Running"}})).await.unwrap_err();
-        assert_eq!(raced.code, StatusCode::CONFLICT);
-        assert_eq!(api.get_object("", "pods", "default", "raced-status").unwrap()["spec"]["containers"][0]["image"], "changed");
+        let finalize = send(hyper::Method::PUT, "/api/v1/namespaces/default/pods/kept/finalize", "", "application/json", preferred("kept")).await.unwrap_err();
+        assert_eq!(finalize.code, StatusCode::METHOD_NOT_ALLOWED);
+        let created = api.create_object("", "pods", Some("default"), required("raced-status")).unwrap();
+        let status_url = "/api/v1/namespaces/default/pods/raced-status/status";
+        assert_eq!(
+            send(hyper::Method::PUT, status_url, "", "application/json", json!({"status": {"phase": "Running"}})).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let raced = api.get_object("", "pods", "default", "raced-status").unwrap();
+        assert_eq!(raced["spec"]["containers"][0]["image"], "changed");
+        assert_eq!(raced["status"]["phase"], "Running");
+        let stale = send(
+            hyper::Method::PUT, status_url, "", "application/json",
+            json!({"metadata": {"resourceVersion": created["metadata"]["resourceVersion"]}, "status": {"phase": "Failed"}}),
+        ).await.unwrap_err();
+        assert_eq!(stale.code, StatusCode::CONFLICT);
 
         for (name, weight) in [("legacy", json!(50.0)), ("legacy-range", json!(101))] {
             let mut pod = preferred(name);

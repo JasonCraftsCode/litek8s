@@ -408,19 +408,28 @@ pub(crate) fn preferred_affinity_weight(weight: Option<&Value>) -> Option<i32> {
 pub(crate) fn pod_affinity_errors(obj: &Value, old: Option<&Value>) -> Vec<String> {
     let mut errs = Vec::new();
     affinity_preference_weights(obj.get("spec"), "spec", &mut errs);
-    for field in ["podAffinity", "podAntiAffinity"] {
-        let rules = obj.pointer(&format!("/spec/affinity/{field}"));
-        for (preference, weighted) in [
-            ("requiredDuringSchedulingIgnoredDuringExecution", false),
-            ("preferredDuringSchedulingIgnoredDuringExecution", true),
-        ] {
-            let terms = rules.and_then(|rules| rules.get(preference)).and_then(Value::as_array);
-            for (index, term) in terms.into_iter().flatten().enumerate() {
-                let path = format!("spec.affinity.{field}.{preference}[{index}]");
-                if weighted {
-                    validate_affinity_term(term.get("podAffinityTerm"), &format!("{path}.podAffinityTerm"), &mut errs);
-                } else {
-                    validate_affinity_term(Some(term), &path, &mut errs);
+    if let Some(affinity) = obj.pointer("/spec/affinity").filter(|value| !value.is_null()) {
+        if !affinity.is_object() {
+            errs.push("spec.affinity: Invalid value: must be an object".into());
+        }
+        for field in ["podAffinity", "podAntiAffinity"] {
+            let Some(rules) = affinity.get(field).filter(|value| !value.is_null()) else { continue };
+            let rules_path = format!("spec.affinity.{field}");
+            if !rules.is_object() {
+                errs.push(format!("{rules_path}: Invalid value: must be an object"));
+                continue;
+            }
+            for (preference, weighted) in [
+                ("requiredDuringSchedulingIgnoredDuringExecution", false),
+                ("preferredDuringSchedulingIgnoredDuringExecution", true),
+            ] {
+                for (index, term) in affinity_list(rules, preference, &rules_path, &mut errs).iter().enumerate() {
+                    let path = format!("{rules_path}.{preference}[{index}]");
+                    if weighted {
+                        validate_affinity_term(term.get("podAffinityTerm"), &format!("{path}.podAffinityTerm"), &mut errs);
+                    } else {
+                        validate_affinity_term(Some(term), &path, &mut errs);
+                    }
                 }
             }
         }
@@ -429,6 +438,17 @@ pub(crate) fn pod_affinity_errors(obj: &Value, old: Option<&Value>) -> Vec<Strin
         errs.push(format!("spec: Forbidden: {POD_SPEC_IMMUTABLE}"));
     }
     errs
+}
+
+fn affinity_list<'a>(parent: &'a Value, field: &str, path: &str, errs: &mut Vec<String>) -> &'a [Value] {
+    match parent.get(field) {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(items)) => items,
+        Some(_) => {
+            errs.push(format!("{path}.{field}: Invalid value: must be an array"));
+            &[]
+        }
+    }
 }
 
 fn validate_affinity_term(term: Option<&Value>, path: &str, errs: &mut Vec<String>) {
@@ -440,7 +460,7 @@ fn validate_affinity_term(term: Option<&Value>, path: &str, errs: &mut Vec<Strin
         errs.push(format!("{path}.topologyKey: Invalid value: {}: {msg}", quote(topology)));
     }
     let Some(term) = term else { return };
-    for namespace in term.get("namespaces").and_then(Value::as_array).into_iter().flatten() {
+    for namespace in affinity_list(term, "namespaces", path, errs) {
         let namespace = namespace.as_str().unwrap_or_default();
         for msg in is_dns1123_label(namespace) {
             errs.push(format!("{path}.namespace: Invalid value: {}: {msg}", quote(namespace)));
@@ -455,10 +475,9 @@ fn validate_affinity_term(term: Option<&Value>, path: &str, errs: &mut Vec<Strin
 }
 
 fn validate_affinity_label_keys(term: &Value, path: &str, errs: &mut Vec<String>) {
-    let keys = |field| term.get(field).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let selector = term.get("labelSelector").filter(|selector| !selector.is_null());
-    let matches = keys("matchLabelKeys");
-    let mismatches = keys("mismatchLabelKeys");
+    let matches = affinity_list(term, "matchLabelKeys", path, errs);
+    let mismatches = affinity_list(term, "mismatchLabelKeys", path, errs);
     for (field, keys) in [("matchLabelKeys", matches), ("mismatchLabelKeys", mismatches)] {
         if selector.is_none() && !keys.is_empty() {
             errs.push(format!("{path}.{field}: Forbidden: must not be specified when labelSelector is not set"));
@@ -496,14 +515,20 @@ fn validate_affinity_selector(selector: &Value, path: &str, errs: &mut Vec<Strin
         errs.push(format!("{path}: Invalid value: must be an object"));
         return;
     }
-    labels(selector.get("matchLabels"), &format!("{path}.matchLabels"), errs);
-    for (index, expr) in selector.get("matchExpressions").and_then(Value::as_array).into_iter().flatten().enumerate() {
+    if let Some(match_labels) = selector.get("matchLabels").filter(|value| !value.is_null()) {
+        if !match_labels.as_object().is_some_and(|labels| labels.values().all(|value| value.is_string() || value.is_null())) {
+            errs.push(format!("{path}.matchLabels: Invalid value: must be an object with string values"));
+        } else {
+            labels(Some(match_labels), &format!("{path}.matchLabels"), errs);
+        }
+    }
+    for (index, expr) in affinity_list(selector, "matchExpressions", path, errs).iter().enumerate() {
         let path = format!("{path}.matchExpressions[{index}]");
         let key = expr.get("key").and_then(Value::as_str).unwrap_or_default();
         for msg in is_qualified_name(key) {
             errs.push(format!("{path}.key: Invalid value: {}: {msg}", quote(key)));
         }
-        let values = expr.get("values").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let values = affinity_list(expr, "values", &path, errs);
         let operator = expr.get("operator").and_then(Value::as_str).unwrap_or_default();
         match operator {
             "In" | "NotIn" if values.is_empty() => errs.push(format!("{path}.values: Required value: must be specified when operator is 'In' or 'NotIn'")),
@@ -512,6 +537,10 @@ fn validate_affinity_selector(selector: &Value, path: &str, errs: &mut Vec<Strin
             _ => errs.push(format!("{path}.operator: Invalid value: {}", quote(operator))),
         }
         for (index, value) in values.iter().enumerate() {
+            if !value.is_string() && !value.is_null() {
+                errs.push(format!("{path}.values[{index}]: Invalid value: must be a string"));
+                continue;
+            }
             for msg in is_label_value(value.as_str().unwrap_or_default()) {
                 errs.push(format!("{path}.values[{index}]: Invalid value: {value}: {msg}"));
             }
