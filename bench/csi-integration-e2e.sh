@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Runs on an isolated, privileged Linux cluster.
 set -euo pipefail
-KCFG=${1:?usage: csi-integration-e2e.sh KUBECONFIG [--setup-only|--reference-setup-only]}
+usage="usage: $0 KUBECONFIG [--setup-only|--reference-setup-only] [--snapshots]"
+KCFG=${1:?$usage}
 mode=${2:-}
+snapshots=${3:-}
+if [[ $# -gt 3 || ( -n "$snapshots" && ( "$snapshots" != --snapshots || -z "$mode" ) ) ]]; then
+    echo "$usage" >&2
+    exit 2
+fi
 NS=spec11-csi
 DRIVER=hostpath.csi.k8s.io
 k() { kubectl --kubeconfig "$KCFG" "$@"; }
@@ -36,6 +42,30 @@ done
 ns create serviceaccount csi --dry-run=client -o yaml | k apply -f -
 k create clusterrolebinding spec11-csi-provisioner --clusterrole=external-provisioner-runner --serviceaccount="$NS:csi" --dry-run=client -o yaml | k apply -f -
 k create clusterrolebinding spec11-csi-attacher --clusterrole=external-attacher-runner --serviceaccount="$NS:csi" --dry-run=client -o yaml | k apply -f -
+
+snapshotter=
+if [[ "$snapshots" == --snapshots ]]; then
+    upstream=https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/v8.2.0
+    for resource in volumesnapshotclasses volumesnapshotcontents volumesnapshots; do
+        crd="${resource}.snapshot.storage.k8s.io"
+        curl -fsSL "$upstream/client/config/crd/snapshot.storage.k8s.io_$resource.yaml" | k apply -f -
+        k wait "crd/$crd" --for=condition=Established --timeout=60s
+    done
+    curl -fsSL "$upstream/deploy/kubernetes/csi-snapshotter/rbac-csi-snapshotter.yaml" |
+        k create --dry-run=client -f - -o json |
+        jq -s '.[] | select(.kind == "ClusterRole") | .metadata.name = "spec11-csi-snapshotter"' |
+        k apply -f -
+    k create clusterrolebinding spec11-csi-snapshotter --clusterrole=spec11-csi-snapshotter --serviceaccount="$NS:csi" --dry-run=client -o yaml | k apply -f -
+    snapshotter=$(cat <<'YAML'
+  - name: snapshotter
+    image: registry.k8s.io/sig-storage/csi-snapshotter:v8.2.0
+    args: ["--csi-address=/csi/csi.sock"]
+    securityContext: {privileged: true}
+    volumeMounts:
+    - {name: socket, mountPath: /csi}
+YAML
+)
+fi
 
 ns apply -f - <<YAML
 apiVersion: storage.k8s.io/v1
@@ -85,6 +115,7 @@ spec:
     securityContext: {privileged: true}
     volumeMounts:
     - {name: socket, mountPath: /csi}
+$snapshotter
   volumes:
   - name: socket
     hostPath: {path: /var/lib/kubelet/plugins/$DRIVER, type: DirectoryOrCreate}

@@ -560,6 +560,11 @@ fn fits_claim(pv: &Value, claim: &Value) -> bool {
 /// Finish an explicit prebind, repair a reservation or finish provisioning.
 /// Commit the PV reservation first, so another claim cannot use those files.
 pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), ApiError> {
+    // A reservation cannot turn an unfulfilled snapshot restore into
+    // a completed local binding. A prior binding still gets repaired.
+    if !binding_completed(claim) && crate::kube::defaults::snapshot_source(claim).is_some() {
+        return Ok(());
+    }
     if !is_local(&pv) {
         return Ok(());
     }

@@ -565,7 +565,93 @@ pub fn daemonset(obj: &mut Value) {
     set_default(spec, "revisionHistoryLimit", json!(10));
 }
 
+pub(crate) fn snapshot_source(claim: &Value) -> Option<&Value> {
+    ["/spec/dataSource", "/spec/dataSourceRef"]
+        .into_iter()
+        .filter_map(|path| claim.pointer(path))
+        .find(|source| source["apiGroup"] == "snapshot.storage.k8s.io" && source["kind"] == "VolumeSnapshot")
+}
+
+/// Fill a missing same-namespace VolumeSnapshot source.
+///
+/// Snapshot controller v8.2.0 decides that a restore is in progress by
+/// reading `spec.dataSource`. Clients and objects stored before both fields
+/// were written can carry only `spec.dataSourceRef`. A `dataSourceRef` with
+/// a namespace stays as it is: `dataSource` cannot name another namespace.
+pub(crate) fn normalize_snapshot_source(obj: &mut Value) {
+    let snapshot = snapshot_source(obj)
+        .filter(|source| source["namespace"].is_null() || source["namespace"] == "")
+        .filter(|_| obj["spec"]["dataSource"].is_null() || obj["spec"]["dataSourceRef"].is_null())
+        .cloned();
+    let Some(snapshot) = snapshot else { return };
+    let spec = obj_entry(obj, "spec");
+    let local = json!({
+        "apiGroup": snapshot["apiGroup"],
+        "kind": snapshot["kind"],
+        "name": snapshot["name"],
+    });
+    set_default(spec, "dataSource", local.clone());
+    set_default(spec, "dataSourceRef", local);
+}
+
+fn claim_source_identity(source: &Value) -> Option<Value> {
+    if source.is_null() {
+        return None;
+    }
+    let mut identity = serde_json::Map::new();
+    for key in ["apiGroup", "kind", "name"] {
+        if let Some(value) = source.get(key).filter(|value| !value.is_null()) {
+            identity.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(namespace) = source
+        .get("namespace")
+        .and_then(Value::as_str)
+        .filter(|namespace| !namespace.is_empty())
+    {
+        identity.insert("namespace".into(), json!(namespace));
+    }
+    Some(Value::Object(identity))
+}
+
+/// The snapshot source immutability compares. A same-namespace source has no
+/// namespace; a legacy cross-namespace `dataSourceRef` keeps its namespace.
+/// Name alone is not enough: `other/backup` and a local `backup` are different
+/// sources, as are two different namespaces with the same snapshot name.
+///
+/// A legacy claim can store both fields naming different snapshots. The
+/// mismatch error is one string for every pair, so ratcheting that error
+/// would let a later update retarget either side. Both identities are part
+/// of the comparison. A pair that agrees still compares as one source, which
+/// is what a claim stored with only one of the fields becomes after defaulting.
+pub(crate) fn snapshot_source_identity(claim: &Value) -> Option<Value> {
+    snapshot_source(claim)?;
+    let source = claim.pointer("/spec/dataSource").and_then(claim_source_identity);
+    let reference = claim.pointer("/spec/dataSourceRef").and_then(claim_source_identity);
+    match (source, reference) {
+        (Some(source), Some(reference)) if source != reference => {
+            Some(json!({"dataSource": source, "dataSourceRef": reference}))
+        }
+        (Some(source), _) | (_, Some(source)) => Some(source),
+        (None, None) => None,
+    }
+}
+
+/// Put the spec that was stored back. Status admission can see a webhook
+/// rewrite it; the status subresource does not persist that rewrite.
+pub(crate) fn restore_stored_spec(old: &Value, obj: &mut Value) {
+    match old.get("spec") {
+        Some(spec) => obj["spec"] = spec.clone(),
+        None => {
+            if let Some(map) = obj.as_object_mut() {
+                map.remove("spec");
+            }
+        }
+    }
+}
+
 pub fn pvc(obj: &mut Value, old: Option<&Value>) {
+    normalize_snapshot_source(obj);
     let spec = obj_entry(obj, "spec");
     set_default(spec, "volumeMode", json!("Filesystem"));
     if old.is_none() {

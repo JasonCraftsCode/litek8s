@@ -350,7 +350,7 @@ its backup through validation. To roll back the default, promote
 CSI driver and sidecars running for claims already on CSI.
 
 CSI filesystem PVs are the initial profile. Raw block, expansion,
-snapshots, ephemeral CSI and CSI `subPath` mounts are follow-up work.
+ephemeral CSI and CSI `subPath` mounts are follow-up work.
 
 ### CSI ownership and restart gate
 
@@ -411,6 +411,88 @@ detach calls in both profiles.
 · [Kubernetes attach/detach reconciler v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/controller/volume/attachdetach/reconciler/reconciler.go)
 · [CSI external-attacher v4.8.0](https://github.com/kubernetes-csi/external-attacher/blob/v4.8.0/pkg/controller/csi_handler.go)
 · [Hostpath CSI controller v1.15.0](https://github.com/kubernetes-csi/csi-driver-host-path/blob/v1.15.0/pkg/hostpath/controllerserver.go)
+
+### CSI snapshot restore
+
+Install the upstream VolumeSnapshot CRDs and snapshot controller, and run
+the CSI snapshotter sidecar with the driver. The snapshot controller owns
+the binding and protection finalizers for snapshots and their content.
+The snapshotter sidecar calls the driver to create and delete snapshots.
+The external provisioner restores the data into a new filesystem PV using
+a StorageClass for the same driver.
+[CSI snapshot controller v8.2.0](https://github.com/kubernetes-csi/external-snapshotter/blob/v8.2.0/pkg/common-controller/snapshot_controller.go)
+· [CSI external provisioner v5.2.0](https://github.com/kubernetes-csi/external-provisioner/blob/v5.2.0/pkg/controller/controller.go)
+
+Quiesce writes before taking a snapshot. Wait for the snapshot's
+`status.readyToUse` before creating a claim in the same namespace. Set
+`spec.dataSourceRef` or `spec.dataSource` on that claim with API group
+`snapshot.storage.k8s.io`, kind `VolumeSnapshot`, and the snapshot name.
+Request at least the snapshot's `status.restoreSize`. Snapshot controller
+v8.2.0 treats `spec.dataSource` as the restore in progress. External
+provisioner v5.2.0 reads `spec.dataSource` first and falls back to
+`spec.dataSourceRef`. litek8s writes both fields for a same-namespace
+VolumeSnapshot on create, replace, and patch, and normalizes them again
+after mutating admission so validating admission and both components see
+the admitted claim. A claim already stored with only one of those fields
+is served with both on get, list, and watch, and a JSON patch is applied
+to that same view. Serving it leaves the stored object unchanged. A status
+update, including one whose webhook edits the spec, stores the new status
+and the exact spec that was already stored. If both fields are present,
+they must agree. A namespace on `dataSourceRef` stays only on that field,
+and that full source identity stays immutable. litek8s rejects explicit
+cross-namespace snapshot references. Check the restored data before
+switching the workload to the new claim.
+
+A `Delete` snapshot class removes the content object and backing snapshot
+when its VolumeSnapshot is deleted. A `Retain` class leaves both. Keep the
+retained content's snapshot handle and the storage backing it for later
+recovery. To intentionally discard a retained snapshot after deleting its
+VolumeSnapshot, change the content's `spec.deletionPolicy` to `Delete` and
+delete the content while the driver and sidecar are available. Leave both
+snapshot components running until the requested deletions complete. With
+CSI enabled, deleting a namespace that still contains a VolumeSnapshot with
+a finalizer keeps that namespace until the snapshot controller removes the
+finalizer and records Delete-policy cleanup. Pending restore claims for
+those snapshots are deleted even when they have no PVC protection
+finalizer, including after a restart, so the snapshot controller is not
+left waiting on them. Other custom resources in the namespace are removed
+directly once the protected objects are gone. With CSI disabled, namespace
+deletion removes VolumeSnapshot together with those other custom resources
+and does not wait on a snapshot finalizer. The hostpath fixture stores its
+snapshots on the selected worker, so losing that worker's storage also
+loses its snapshots.
+
+The pinned hostpath fixture provisions dynamic volumes. Those PVs carry
+`pv.kubernetes.io/provisioned-by` and the external-provisioner finalizer,
+and Delete reclaim waits for that finalizer. litek8s deletes a dynamic
+Delete PV only when that annotation and finalizer are both present.
+External provisioner v5.2.0 can still recognize an unannotated static CSI
+PV by its driver and delete the backing volume once the PV is Released
+with reclaim policy `Delete`. Use `Retain` when that backing volume must
+be preserved. The gate's checksum, Retain, and Delete checks use the
+dynamic volumes.
+Restore creates a new dynamic PV from the snapshot. The gate deletes the
+source volume before it checks the restored checksum, which is the
+snapshot's data.
+
+Run the restore gate on a fresh disposable privileged Linux cluster with
+`kubectl` v1.33.13, `jq`, and `curl`. Use the bundled Spec 12 VM profile with
+CSI enabled on the server and worker and a selected worker such as `lk2`.
+
+```sh
+CSI_DRIVER_NODE=lk2 bench/csi-integration-e2e.sh "$KUBECONFIG" --setup-only --snapshots
+bench/csi-snapshot-restore-e2e.sh "$KUBECONFIG"
+```
+
+For stock Kubernetes v1.33.13, use `--reference-setup-only --snapshots` on
+the setup command and `--reference` on the restore gate. Both use the
+unmodified v8.2.0 snapshot controller and sidecar. The gate removes the
+source volume before verifying the restored checksum, checks protection
+during an unbound restore and across a controller restart, and checks
+Retain and Delete against the driver's snapshot files. It removes its
+workloads and snapshot resources on success. The hostpath driver, sidecar,
+StorageClasses and CRDs stay installed for reuse. On failure it prints
+diagnostics and leaves its resources in the disposable cluster for inspection.
 
 ## Workload controllers
 

@@ -170,6 +170,25 @@ fn webhook_matches(api: &ApiState, hook: &Value, a: &Attributes, obj: &Value) ->
     true
 }
 
+/// After mutating admission, make the PVC match what will be persisted.
+///
+/// A mutator can remove `dataSource` and leave only `dataSourceRef`. The
+/// stored claim gets the sibling back, so a validator that requires the two
+/// fields to match must see that pair. A status webhook can instead rewrite
+/// the spec; that rewrite is discarded and validators see the stored spec.
+fn settle_pvc_admission(a: &Attributes<'_>, obj: &mut Value) {
+    if a.operation == "DELETE" || !a.rt.group.is_empty() || a.rt.plural != "persistentvolumeclaims" {
+        return;
+    }
+    if a.sub.is_some() {
+        if let Some(old) = a.old {
+            super::defaults::restore_stored_spec(old, obj);
+        }
+        return;
+    }
+    super::defaults::normalize_snapshot_source(obj);
+}
+
 /// Run mutating then validating webhooks on `obj`; returns the (possibly
 /// patched) object.
 pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Value) -> Result<Value, ApiError> {
@@ -186,6 +205,7 @@ pub(crate) async fn mutate(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Va
 
 /// Validating webhooks, then validating admission policies.
 pub(crate) async fn validate(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
+    settle_pvc_admission(a, obj);
     webhooks(api, a, obj, false).await?;
     if matches!(a.operation, "CREATE" | "UPDATE") && super::controllers::hpa::api::versioned(a.rt) {
         super::controllers::hpa::api::validate_metric_annotation(obj).map_err(ApiError::bad_request)?;

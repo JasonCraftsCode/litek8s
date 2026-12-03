@@ -2570,6 +2570,29 @@ fn default_pod_scheduler(pod: &mut Value) {
     }
 }
 
+/// Read view of a legacy snapshot claim. Call this only for a response.
+fn project_claim(rt: &ResourceType, mut object: Value) -> Value {
+    if is_persistent_volume_claim(rt) {
+        defaults::normalize_snapshot_source(&mut object);
+    }
+    object
+}
+
+/// Status dry-run never reaches the committed response, which is where a
+/// legacy claim gains its sibling snapshot field. Project it here so the
+/// dry-run body has the same spec shape as the write it previews.
+fn dry_run_object(rt: &ResourceType, sub: Option<&str>, object: Value) -> Value {
+    if sub == Some("status") {
+        project_claim(rt, object)
+    } else {
+        object
+    }
+}
+
+fn serve_client_object(rt: &ResourceType, object: Value) -> Value {
+    project_claim(rt, serve_builtin(rt, object))
+}
+
 /// Access and token reviews are answered without storing the review object.
 fn is_review(rt: &ResourceType) -> bool {
     matches!(rt.group.as_str(), "authorization.k8s.io" | "authentication.k8s.io")
@@ -2794,7 +2817,9 @@ impl ApiState {
             None => None,
         };
         let historical = self.etcd.as_ref().zip(exact);
-        if historical.is_none() && !rt.custom && !versioned_builtin(rt) && !req.wants_table() && !req.wants_partial() {
+        // PersistentVolumeClaims project a legacy snapshot source on read, so
+        // they cannot be copied out of the store as raw bytes.
+        if historical.is_none() && !rt.custom && !versioned_builtin(rt) && !is_persistent_volume_claim(rt) && !req.wants_table() && !req.wants_partial() {
             return self.list_stored(rt, ns, req, &labels, &fields, continuation).await;
         }
         let (items, rv) = if let Some((backend, rv)) = historical {
@@ -2816,6 +2841,7 @@ impl ApiState {
         let mut list_rv = rv;
         let (cont, remaining) = paginate(&mut items, item_order, req, continuation, &mut list_rv);
         let items = if rt.custom { items } else { self.served_as(rt, items).await? };
+        let items: Vec<Value> = items.into_iter().map(|object| project_claim(rt, object)).collect();
 
         if req.wants_table() {
             let include = req.q("includeObject") != Some("None");
@@ -3212,7 +3238,7 @@ impl ApiState {
             .store
             .get(&key_for(rt, ns, name))
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
-        let obj = self.served_as(rt, vec![obj]).await?.remove(0);
+        let obj = project_claim(rt, self.served_as(rt, vec![obj]).await?.remove(0));
         if req.wants_table() {
             let rv = resource_version(&obj).unwrap_or(0);
             return Ok(json_response(StatusCode::OK, &table::build(rt, vec![obj], rv, true)));
@@ -3241,6 +3267,7 @@ impl ApiState {
             user: req.user.as_ref(),
         };
         let mut obj = self.admit_write(&attrs, obj).await?;
+        obj = self.finalize_admitted_pvc(rt, None, None, obj)?;
         prepare_volume_create(rt, &mut obj)?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         finish_pod_create(rt, &name, &mut obj)?;
@@ -3270,7 +3297,7 @@ impl ApiState {
             match committed {
                 Ok(stored) => {
                     self.after_write(rt, &stored);
-                    let stored = self.served_as(rt, vec![stored]).await?.remove(0);
+                    let stored = project_claim(rt, self.served_as(rt, vec![stored]).await?.remove(0));
                     return Ok(json_response(StatusCode::CREATED, &stored));
                 }
                 Err(StoreError::AlreadyExists) if generated && attempt < 5 => {
@@ -3334,7 +3361,8 @@ impl ApiState {
                 dry_run: req.dry_run(),
                 user: req.user.as_ref(),
             };
-            let mut new = self.admit_write(&attrs, new).await?;
+            let new = self.admit_write(&attrs, new).await?;
+            let mut new = self.finalize_admitted_pvc(rt, Some(&old), sub, new)?;
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, expected)?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
@@ -3347,12 +3375,12 @@ impl ApiState {
             self.finish_volume_assignment(rt, ns.unwrap_or_default(), Some(&old), &mut new, sub, req.dry_run())?;
             self.track_fields(rt, Some(&old), &mut new, incoming.clone(), req, sub);
             if req.dry_run() {
-                return Ok(json_response(StatusCode::OK, &new));
+                return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
             }
             let new = self.to_storage(rt, new).await?;
             match self.commit_http_update(rt, key.clone(), new, expected).await {
                 Ok(stored) => {
-                    let stored = self.served_as(rt, vec![stored]).await?.remove(0);
+                    let stored = project_claim(rt, self.served_as(rt, vec![stored]).await?.remove(0));
                     return Ok(json_response(StatusCode::OK, &stored));
                 }
                 Err(StoreError::Conflict) if (is_pods(rt) || fenced_storage) && (requested.is_none() || ((protected || fenced_storage) && requested == Some(0))) => continue,
@@ -3430,6 +3458,7 @@ impl ApiState {
                         user: req.user.as_ref(),
                     };
                     let mut obj = self.admit_write(&attrs, obj).await?;
+                    obj = self.finalize_admitted_pvc(rt, None, None, obj)?;
                     prepare_volume_create(rt, &mut obj)?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
                     finish_pod_create(rt, name, &mut obj)?;
@@ -3449,7 +3478,7 @@ impl ApiState {
                         .create(key.clone(), obj)
                         .map_err(|e| ApiError::from_store(e, rt, name))?;
                     self.after_write(rt, &stored);
-                    let stored = self.served_as(rt, vec![stored]).await?.remove(0);
+                    let stored = project_claim(rt, self.served_as(rt, vec![stored]).await?.remove(0));
                     return Ok(json_response(StatusCode::CREATED, &stored));
                 }
                 return Err(ApiError::from_store(StoreError::NotFound, rt, name));
@@ -3459,11 +3488,14 @@ impl ApiState {
             if is_pods(rt) && explicit_rv.is_some() && explicit_rv != stored_rv {
                 return Err(ApiError::from_store(StoreError::Conflict, rt, name));
             }
-            let mut old = self.served_as(rt, vec![old]).await?.remove(0);
+            let old = self.served_as(rt, vec![old]).await?.remove(0);
+            // JSON Patch tests see the read projection. Status writes still
+            // use the exact stored PVC spec as their commit base.
+            let mut claimed = project_claim(rt, old.clone());
             if is_apply {
-                quantity_json::normalize_resource(rt, sub, &mut old);
+                quantity_json::normalize_resource(rt, sub, &mut claimed);
             }
-            let mut target = old.clone();
+            let mut target = claimed.clone();
             let mut applied: Option<Vec<super::managed::Entry>> = None;
             match ct {
                 "application/json-patch+json" => json_patch.as_ref().unwrap().apply(&mut target)
@@ -3480,7 +3512,7 @@ impl ApiState {
                     patch::strategic_merge_patch(&mut target, &body)
                 }
                 _ if is_apply => {
-                    let (merged, entries) = self.apply_config(rt, Some(&old), &body, req, sub)?;
+                    let (merged, entries) = self.apply_config(rt, Some(&claimed), &body, req, sub)?;
                     target = merged;
                     applied = Some(entries);
                 }
@@ -3495,19 +3527,21 @@ impl ApiState {
             if json_patch.is_none() {
                 quantity_json::normalize_resource(rt, sub, &mut target);
             }
-            let incoming = target.pointer("/metadata/managedFields").cloned().filter(|m| Some(m) != old.pointer("/metadata/managedFields"));
-            let new = self.prepare_update(rt, &old, target, sub, name)?;
+            let prior = if sub == Some("status") && is_persistent_volume_claim(rt) { &old } else { &claimed };
+            let incoming = target.pointer("/metadata/managedFields").cloned().filter(|m| Some(m) != prior.pointer("/metadata/managedFields"));
+            let new = self.prepare_update(rt, prior, target, sub, name)?;
             let attrs = admission::Attributes {
                 rt,
                 operation: "UPDATE",
                 namespace: ns.unwrap_or_default(),
                 name,
                 sub,
-                old: Some(&old),
+                old: Some(prior),
                 dry_run: req.dry_run(),
                 user: req.user.as_ref(),
             };
-            let mut new = self.admit_write(&attrs, new).await?;
+            let new = self.admit_write(&attrs, new).await?;
+            let mut new = self.finalize_admitted_pvc(rt, Some(prior), sub, new)?;
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, explicit_rv.or(stored_rv))?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
@@ -3521,15 +3555,15 @@ impl ApiState {
             self.finish_volume_assignment(rt, ns.unwrap_or_default(), Some(&old), &mut new, sub, req.dry_run())?;
             match applied {
                 Some(entries) => set_managed_fields(&mut new, entries),
-                None => self.track_fields(rt, Some(&old), &mut new, incoming, req, sub),
+                None => self.track_fields(rt, Some(prior), &mut new, incoming, req, sub),
             }
             if req.dry_run() {
-                return Ok(json_response(StatusCode::OK, &new));
+                return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
             }
             let new = self.to_storage(rt, new).await?;
             match self.commit_http_update(rt, key.clone(), new, expected).await {
                 Ok(stored) => {
-                    let stored = self.served_as(rt, vec![stored]).await?.remove(0);
+                    let stored = project_claim(rt, self.served_as(rt, vec![stored]).await?.remove(0));
                     return Ok(json_response(StatusCode::OK, &stored));
                 }
                 // Lost a race with another writer: re-read and re-apply.
@@ -3756,7 +3790,7 @@ impl ApiState {
                     Err(error) => return Err(error),
                 }
             } else {
-                protected |= csi::protected_child(&child, &object);
+                protected |= csi::protected_child(&child, &object, self.integrations.enable_csi);
                 children.push((child, object));
             }
         }
@@ -4021,6 +4055,42 @@ impl ApiState {
 
     // -----------------------------------------------------------------------
     // Admission-like defaulting and invariants
+
+    /// Normalize and validate a PVC after mutating admission.
+    ///
+    /// Defaulting and the snapshot immutability check run before webhooks.
+    /// A webhook can then change `dataSource` or `dataSourceRef`, so the
+    /// external provisioner and the snapshot controller would store different
+    /// sources. Status admission can change the spec too. The object that is
+    /// stored keeps the spec from before that status write, byte for byte.
+    fn finalize_admitted_pvc(&self, rt: &ResourceType, old: Option<&Value>, sub: Option<&str>, mut obj: Value) -> Result<Value, ApiError> {
+        if !is_persistent_volume_claim(rt) {
+            return Ok(obj);
+        }
+        if sub.is_some() {
+            if let Some(old) = old {
+                defaults::restore_stored_spec(old, &mut obj);
+            }
+            return Ok(obj);
+        }
+        defaults::pvc(&mut obj, old);
+        let mut errs = super::validation::validate(&rt.group, &rt.kind, &obj, old);
+        if !errs.is_empty() {
+            if let Some(old) = old {
+                // Compare with the normalized stored claim. A legacy claim
+                // whose only fault is a missing sibling field is already
+                // fixed above; a webhook that introduces a new mismatch is not.
+                let mut normalized = old.clone();
+                defaults::pvc(&mut normalized, Some(old));
+                let before = super::validation::validate(&rt.group, &rt.kind, &normalized, None);
+                errs.retain(|error| !before.contains(error));
+            }
+        }
+        if !errs.is_empty() {
+            return Err(ApiError::invalid_fields(rt, &name_of(&obj), &errs));
+        }
+        Ok(obj)
+    }
 
     fn prepare_create(
         &self,
@@ -5405,7 +5475,7 @@ impl ApiState {
         let bookmarks = req.q("allowWatchBookmarks") == Some("true");
         let as_table = req.wants_table();
         let as_partial = req.wants_partial();
-        let convert_builtin = versioned_builtin(rt) || is_pods(rt);
+        let convert_builtin = versioned_builtin(rt) || is_pods(rt) || is_persistent_volume_claim(rt);
         let rt = rt.clone();
         let (tx, rx) = mpsc::channel::<Bytes>(64);
         let open_watch = self.metrics.watch_started();
@@ -5431,7 +5501,7 @@ impl ApiState {
             };
             let encode = |mut event: Value| -> Bytes {
                 if convert_builtin && event["type"] != "ERROR" && event["type"] != "BOOKMARK" {
-                    event["object"] = serve_builtin(&rt, event["object"].take());
+                    event["object"] = serve_client_object(&rt, event["object"].take());
                 }
                 if event["type"] == "ERROR" {
                     // A Status, sent as is.
@@ -5965,6 +6035,7 @@ impl ApiState {
             },
             obj,
         )?;
+        obj = self.finalize_admitted_pvc(&rt, None, None, obj)?;
         prepare_volume_create(&rt, &mut obj)?;
         finish_pod_create(&rt, &name, &mut obj)?;
         super::controllers::csi::restore_publication_annotations(publication_keys, publication_annotations.as_ref(), &mut obj);
@@ -6036,6 +6107,7 @@ impl ApiState {
             &InternalAdmission { rt: &rt, operation: "UPDATE", namespace, name: &name, sub, old: Some(&old) },
             new,
         )?;
+        new = self.finalize_admitted_pvc(&rt, Some(&old), sub, new)?;
         finish_pod_update(&rt, &name, &old, &mut new, scheduled_node)?;
         keep_claim_volume_uid(&rt, &mut new, bound_volume_uid.as_ref())?;
         let expected = validate_volume_update(&rt, &old, &new, &name, expected)?;
@@ -6488,6 +6560,10 @@ fn scale_of(obj: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use http_body_util::BodyExt;
+    use hyper::body::Bytes;
+    use hyper::{Method, StatusCode};
+
     use super::*;
 
     #[tokio::test]
@@ -7179,6 +7255,145 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_restore_claim_sources_follow_pvc_writes() {
+        const CLAIMS: &str = "persistentvolumeclaims";
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let snapshot = json!({"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "backup"});
+        let claim = |name: &str, spec: Value| json!({"metadata": {"name": name}, "spec": spec});
+        for (name, spec) in [
+            ("ref-only", json!({"dataSourceRef": snapshot})),
+            ("source-only", json!({"dataSource": snapshot})),
+        ] {
+            let stored = api.create_object("", CLAIMS, Some("default"), claim(name, spec)).unwrap();
+            assert_eq!(stored["spec"]["dataSource"], snapshot);
+            assert_eq!(stored["spec"]["dataSourceRef"], snapshot);
+        }
+        let mut old = api.get_object("", CLAIMS, "default", "ref-only").unwrap();
+        old["spec"].as_object_mut().unwrap().remove("dataSourceRef");
+        old["metadata"]["finalizers"] = json!(["test.example/keep"]);
+        let stored = api.update_object("", CLAIMS, old).unwrap();
+        assert_eq!(stored["spec"]["dataSourceRef"], snapshot);
+        assert_eq!(stored["metadata"]["finalizers"], json!(["test.example/keep"]));
+
+        let mut legacy = stored.clone();
+        legacy["metadata"]["name"] = json!("legacy");
+        legacy["spec"].as_object_mut().unwrap().remove("dataSource");
+        let mut legacy = api.store().create(ObjectKey::new("", CLAIMS, "default", "legacy"), legacy).unwrap();
+        legacy["metadata"]["labels"] = json!({"updated": "yes"});
+        let legacy = api.update_object("", CLAIMS, legacy).unwrap();
+        assert_eq!(legacy["spec"]["dataSource"], snapshot);
+
+        let mut other = snapshot.clone();
+        other["name"] = json!("other");
+        let mut updated = stored;
+        updated["spec"]["dataSource"] = other.clone();
+        updated["spec"]["dataSourceRef"] = other.clone();
+        let error = api.update_object("", CLAIMS, updated).unwrap_err();
+        assert!(error.message.contains("snapshot source is immutable"), "{}", error.message);
+
+        let error = api.create_object("", CLAIMS, Some("default"), claim("conflicting",
+            json!({"dataSource": snapshot, "dataSourceRef": other}))).unwrap_err();
+        assert!(error.message.contains("must match dataSourceRef"), "{}", error.message);
+
+        let mut remote = snapshot.clone();
+        remote["namespace"] = json!("other");
+        let error = api.create_object("", CLAIMS, Some("default"), claim("remote",
+            json!({"dataSourceRef": remote}))).unwrap_err();
+        assert!(error.message.contains("cross-namespace snapshot restore is unsupported"), "{}", error.message);
+
+        let mut legacy_remote = legacy;
+        legacy_remote["metadata"]["name"] = json!("remote-legacy");
+        legacy_remote["spec"] = json!({
+            "accessModes": ["ReadWriteOnce"],
+            "resources": {"requests": {"storage": "64Mi"}},
+            "volumeMode": "Filesystem",
+            "dataSourceRef": remote,
+        });
+        let mut legacy_remote = api.store().create(ObjectKey::new("", CLAIMS, "default", "remote-legacy"), legacy_remote).unwrap();
+        legacy_remote["metadata"]["labels"] = json!({"updated": "yes"});
+        let legacy_remote = api.update_object("", CLAIMS, legacy_remote).unwrap();
+        assert_eq!(legacy_remote["metadata"]["labels"]["updated"], "yes");
+        assert!(legacy_remote["spec"].get("dataSource").is_none());
+        assert_eq!(legacy_remote["spec"]["dataSourceRef"]["namespace"], "other");
+        assert_eq!(legacy_remote["spec"]["dataSourceRef"]["name"], "backup");
+
+        let mut relocated = legacy_remote.clone();
+        relocated["spec"]["dataSourceRef"]["namespace"] = json!("third");
+        let error = api.update_object("", CLAIMS, relocated).unwrap_err();
+        assert!(error.message.contains("snapshot source is immutable"), "{}", error.message);
+
+        let mut local = legacy_remote;
+        local["spec"]["dataSource"] = snapshot.clone();
+        local["spec"]["dataSourceRef"] = snapshot.clone();
+        let error = api.update_object("", CLAIMS, local).unwrap_err();
+        assert!(error.message.contains("snapshot source is immutable"), "{}", error.message);
+
+        // The mismatch text does not name either snapshot, so ratcheting it
+        // must not allow either side of a stored conflict to move.
+        let mut split = json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "split-source", "namespace": "default", "uid": "uid-split"},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "64Mi"}},
+                "volumeMode": "Filesystem",
+                "dataSource": snapshot,
+                "dataSourceRef": other,
+            },
+            "status": {"phase": "Pending"},
+        });
+        split = api
+            .store()
+            .create(ObjectKey::new("", CLAIMS, "default", "split-source"), split)
+            .unwrap();
+        split["metadata"]["labels"] = json!({"updated": "yes"});
+        let split = api.update_object("", CLAIMS, split).unwrap();
+        assert_eq!(split["metadata"]["labels"]["updated"], "yes");
+        assert_eq!(split["spec"]["dataSource"]["name"], "backup");
+        assert_eq!(split["spec"]["dataSourceRef"]["name"], "other");
+
+        let mut retarget_ref = split.clone();
+        retarget_ref["spec"]["dataSourceRef"]["name"] = json!("third");
+        let error = api.update_object("", CLAIMS, retarget_ref).unwrap_err();
+        assert!(
+            error.message.contains("snapshot source is immutable"),
+            "{}",
+            error.message
+        );
+        let mut retarget_source = split.clone();
+        retarget_source["spec"]["dataSource"] = other;
+        let error = api.update_object("", CLAIMS, retarget_source).unwrap_err();
+        assert!(
+            error.message.contains("snapshot source is immutable"),
+            "{}",
+            error.message
+        );
+        let stored = api
+            .get_object("", CLAIMS, "default", "split-source")
+            .unwrap();
+        assert_eq!(stored["spec"]["dataSource"]["name"], "backup");
+        assert_eq!(stored["spec"]["dataSourceRef"]["name"], "other");
+
+        let key = ObjectKey::new("", CLAIMS, "default", "mixed-source");
+        let mixed = json!({
+            "metadata": {"name": "mixed-source", "namespace": "default"},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "64Mi"}},
+                "dataSource": stored["spec"]["dataSource"],
+                "dataSourceRef": {"kind": "PersistentVolumeClaim", "name": "copy"}
+            }
+        });
+        let mut mixed = api.store().create(key, mixed).unwrap();
+        let snapshot = mixed["spec"]["dataSource"].clone();
+        mixed["spec"]["dataSource"] = mixed["spec"]["dataSourceRef"].clone();
+        mixed["spec"]["dataSourceRef"] = snapshot;
+        let error = api.update_object("", CLAIMS, mixed).unwrap_err();
+        assert!(error.message.contains("snapshot source is immutable"), "{}", error.message);
+    }
+
+    #[test]
     fn objects_stored_before_a_check_existed_can_still_be_updated() {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
         // A Job with restartPolicy Always, as one stored before Jobs were checked.
@@ -7257,5 +7472,1025 @@ mod tests {
         assert!(err.message.contains("being deleted"), "{}", err.message);
         let pod = api.get_object("", "pods", "default", "pending").unwrap();
         assert_eq!(pod.pointer("/spec/nodeName"), None);
+    }
+    fn snapshot_request(method: Method, body: Value, content_type: &str, query: &[(&str, &str)]) -> Req {
+        let query = query.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("&");
+        Req::for_test(method, &query, content_type, &serde_json::to_vec(&body).unwrap())
+    }
+
+    fn get_request() -> Req {
+        snapshot_request(Method::GET, Value::Null, "", &[])
+    }
+
+    async fn response_json(response: Response<Body>) -> Value {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn legacy_claim(name: &str, namespace: &str, source: Value, field: &str) -> Value {
+        let mut claim = json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": name, "namespace": namespace, "uid": format!("uid-{name}")},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "64Mi"}},
+            },
+            "status": {"phase": "Pending"},
+        });
+        claim["spec"][field] = source;
+        claim
+    }
+
+    #[tokio::test]
+    async fn legacy_snapshot_claims_are_visible_without_a_store_write() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let ns = "legacy-snaps";
+        let snapshot = json!({"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "backup"});
+        let mut remote = snapshot.clone();
+        remote["namespace"] = json!("other");
+        let claims = [
+            ("ref-only", "dataSourceRef", snapshot.clone()),
+            ("source-only", "dataSource", snapshot.clone()),
+            ("remote", "dataSourceRef", remote),
+        ];
+        for (name, field, source) in claims {
+            api.store()
+                .create(
+                    ObjectKey::new("", "persistentvolumeclaims", ns, name),
+                    legacy_claim(name, ns, source, field),
+                )
+                .unwrap();
+        }
+        let before = api
+            .get_object("", "persistentvolumeclaims", ns, "ref-only")
+            .unwrap();
+        let revision = resource_version(&before);
+
+        let rt = api.resource("", "persistentvolumeclaims").unwrap();
+        let listed = response_json(api.list(&rt, Some(ns), &get_request()).await.unwrap()).await;
+        let item = |name: &str| {
+            listed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["metadata"]["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(item("ref-only")["spec"]["dataSource"], snapshot);
+        assert_eq!(item("ref-only")["spec"]["dataSourceRef"], snapshot);
+        assert!(item("ref-only")["spec"].get("volumeMode").is_none());
+        assert_eq!(item("source-only")["spec"]["dataSourceRef"], snapshot);
+        assert!(item("remote")["spec"].get("dataSource").is_none());
+        assert_eq!(
+            item("remote")["spec"]["dataSourceRef"]["namespace"],
+            "other"
+        );
+
+        let fetched = response_json(
+            api.get(&rt, Some(ns), "ref-only", &get_request())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(fetched["spec"]["dataSource"], snapshot);
+        assert_eq!(
+            fetched["metadata"]["resourceVersion"],
+            revision.unwrap().to_string()
+        );
+        assert_eq!(
+            api.get_object("", "persistentvolumeclaims", ns, "ref-only")
+                .unwrap(),
+            before
+        );
+
+        let watch = api.clone().watch(&rt, Some(ns), &get_request(), None).await.unwrap();
+        let mut body = watch.into_body();
+        let mut saw_ref = false;
+        for _ in 0..4 {
+            let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let event: Value = serde_json::from_slice(&frame.into_data().unwrap()).unwrap();
+            if event["object"]["metadata"]["name"] == "ref-only" {
+                assert_eq!(event["type"], "ADDED");
+                assert_eq!(event["object"]["spec"]["dataSource"], snapshot);
+                assert_eq!(event["object"]["spec"]["dataSourceRef"], snapshot);
+                assert_eq!(
+                    event["object"]["metadata"]["resourceVersion"],
+                    revision.unwrap().to_string()
+                );
+                saw_ref = true;
+                break;
+            }
+        }
+        assert!(saw_ref, "watch initial list omitted the legacy claim");
+        drop(body);
+        assert_eq!(
+            api.get_object("", "persistentvolumeclaims", ns, "ref-only")
+                .unwrap(),
+            before
+        );
+
+        let mut status = before.clone();
+        status["status"]["accessModes"] = json!(["ReadWriteOnce"]);
+        let updated = api
+            .update_status("", "persistentvolumeclaims", status)
+            .unwrap();
+        assert!(updated["spec"].get("dataSource").is_none());
+        assert!(updated["spec"].get("volumeMode").is_none());
+        assert_eq!(updated["status"]["accessModes"], json!(["ReadWriteOnce"]));
+
+        let patched = response_json(api.patch(&rt, Some(ns), "ref-only", None, &snapshot_request(
+            Method::PATCH,
+            json!([
+                {"op": "test", "path": "/spec/dataSource", "value": snapshot},
+                {"op": "test", "path": "/spec/dataSourceRef", "value": snapshot},
+                {"op": "add", "path": "/metadata/labels", "value": {"patched": "yes"}},
+            ]),
+            "application/json-patch+json",
+            &[],
+        )).await.unwrap()).await;
+        assert_eq!(patched["metadata"]["labels"]["patched"], "yes");
+        assert_eq!(patched["spec"]["dataSource"], snapshot);
+
+        let stored_source = api.get_object("", "persistentvolumeclaims", ns, "source-only").unwrap();
+        assert!(stored_source["spec"].get("dataSourceRef").is_none());
+        let status_patch = response_json(api.patch(&rt, Some(ns), "source-only", Some("status"), &snapshot_request(
+            Method::PATCH,
+            json!([
+                {"op": "test", "path": "/spec/dataSourceRef", "value": snapshot},
+                {"op": "add", "path": "/status/capacity", "value": {"storage": "64Mi"}},
+            ]),
+            "application/json-patch+json",
+            &[],
+        )).await.unwrap()).await;
+        assert_eq!(status_patch["status"]["capacity"]["storage"], "64Mi");
+        let stored_source = api.get_object("", "persistentvolumeclaims", ns, "source-only").unwrap();
+        assert!(stored_source["spec"].get("dataSourceRef").is_none());
+        assert_eq!(stored_source["spec"]["dataSource"], snapshot);
+        assert_eq!(stored_source["status"]["capacity"]["storage"], "64Mi");
+    }
+
+    fn namespaced_crd(group: &str, plural: &str, kind: &str) -> Value {
+        json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": format!("{plural}.{group}")},
+            "spec": {
+                "group": group,
+                "scope": "Namespaced",
+                "names": {"plural": plural, "singular": kind.to_lowercase(), "kind": kind},
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": {"openAPIV3Schema": {
+                        "type": "object",
+                        "properties": {"spec": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}}
+                    }}
+                }]
+            }
+        })
+    }
+
+    #[test]
+    fn namespace_deletion_leaves_snapshot_finalizers_to_the_csi_controller() {
+        use crate::kube::controllers::csi::{self, NAMESPACE_PROTECTION};
+        const SNAPSHOTS: &str = "volumesnapshots";
+        const SNAPSHOT_GROUP: &str = "snapshot.storage.k8s.io";
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.integrations.enable_csi = true;
+        api.create_object(
+            "apiextensions.k8s.io",
+            "customresourcedefinitions",
+            None,
+            namespaced_crd(SNAPSHOT_GROUP, SNAPSHOTS, "VolumeSnapshot"),
+        )
+        .unwrap();
+        api.create_object(
+            "apiextensions.k8s.io",
+            "customresourcedefinitions",
+            None,
+            namespaced_crd("example.com", "widgets", "Widget"),
+        )
+        .unwrap();
+        api.create_object(
+            "",
+            "namespaces",
+            None,
+            json!({"metadata": {"name": "snapns"}}),
+        )
+        .unwrap();
+        let snapshot = json!({
+            "apiVersion": format!("{SNAPSHOT_GROUP}/v1"),
+            "kind": "VolumeSnapshot",
+            "metadata": {
+                "name": "backup",
+                "finalizers": ["snapshot.storage.kubernetes.io/volumesnapshot-bound-protection"]
+            },
+            "spec": {"source": {"persistentVolumeClaimName": "source"}}
+        });
+        api.create_object(SNAPSHOT_GROUP, SNAPSHOTS, Some("snapns"), snapshot)
+            .unwrap();
+        let widget = json!({
+            "apiVersion": "example.com/v1",
+            "kind": "Widget",
+            "metadata": {"name": "extra", "finalizers": ["example.com/keep"]},
+            "spec": {"color": "blue"}
+        });
+        api.create_object("example.com", "widgets", Some("snapns"), widget)
+            .unwrap();
+
+        let held = api.delete_named("", "namespaces", "", "snapns").unwrap();
+        assert!(
+            held["metadata"]["finalizers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry == NAMESPACE_PROTECTION)
+        );
+        assert!(
+            api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, "snapns", "backup")
+                .unwrap()["metadata"]
+                .get("deletionTimestamp")
+                .is_none()
+        );
+        assert!(
+            api.get_object("example.com", "widgets", "snapns", "extra")
+                .is_some()
+        );
+
+        assert!(csi::reconcile_namespace(&api, "snapns").unwrap().is_some());
+        let deleting = api
+            .get_object(SNAPSHOT_GROUP, SNAPSHOTS, "snapns", "backup")
+            .unwrap();
+        assert!(deleting["metadata"].get("deletionTimestamp").is_some());
+        assert_eq!(
+            deleting["metadata"]["finalizers"],
+            json!(["snapshot.storage.kubernetes.io/volumesnapshot-bound-protection"])
+        );
+        let widget = api
+            .get_object("example.com", "widgets", "snapns", "extra")
+            .unwrap();
+        assert!(widget["metadata"].get("deletionTimestamp").is_none());
+        assert_eq!(
+            widget["metadata"]["finalizers"],
+            json!(["example.com/keep"])
+        );
+
+        let mut finished = deleting;
+        finished["metadata"]["finalizers"] = json!([]);
+        api.update_object(SNAPSHOT_GROUP, SNAPSHOTS, finished)
+            .unwrap();
+        assert!(
+            api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, "snapns", "backup")
+                .is_none(),
+            "removing the snapshot finalizer deletes it"
+        );
+        assert!(csi::reconcile_namespace(&api, "snapns").unwrap().is_none());
+        assert!(api.get_object("", "namespaces", "", "snapns").is_none());
+        assert!(
+            api.get_object("example.com", "widgets", "snapns", "extra")
+                .is_none(),
+            "other CRDs are still removed directly"
+        );
+
+        api.integrations.enable_csi = false;
+        api.create_object(
+            "",
+            "namespaces",
+            None,
+            json!({"metadata": {"name": "plain"}}),
+        )
+        .unwrap();
+        api.create_object(SNAPSHOT_GROUP, SNAPSHOTS, Some("plain"), json!({
+            "metadata": {"name": "backup", "finalizers": ["snapshot.storage.kubernetes.io/volumesnapshot-bound-protection"]},
+            "spec": {"source": {"persistentVolumeClaimName": "source"}}
+        })).unwrap();
+        api.delete_named("", "namespaces", "", "plain").unwrap();
+        assert!(api.get_object("", "namespaces", "", "plain").is_none());
+        assert!(
+            api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, "plain", "backup")
+                .is_none()
+        );
+    }
+
+    struct HookServer {
+        port: u16,
+        ca: String,
+    }
+
+    async fn snapshot_webhook() -> HookServer {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let svc = hyper::service::service_fn(
+                        |req: hyper::Request<hyper::body::Incoming>| async move {
+                            let bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|collected| collected.to_bytes())
+                                .unwrap_or_default();
+                            let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                            let name = body
+                                .pointer("/request/name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let operation = body
+                                .pointer("/request/operation")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let object = body.pointer("/request/object");
+                            let source = object.and_then(|object| object.pointer("/spec/dataSource"));
+                            let reference = object.and_then(|object| object.pointer("/spec/dataSourceRef"));
+                            let sources_differ = source.is_none() || source.is_some_and(Value::is_null) || source != reference;
+                            let sub = body.pointer("/request/subResource").and_then(Value::as_str).unwrap_or("");
+                            let ops = if name.contains("must-match") && sources_differ {
+                                json!([])
+                            } else if name.contains("conflict") {
+                                json!([{"op": "replace", "path": "/spec/dataSource/name", "value": "other"}])
+                            } else if name.contains("rename") && operation == "UPDATE" {
+                                json!([
+                                    {"op": "replace", "path": "/spec/dataSource/name", "value": "other"},
+                                    {"op": "replace", "path": "/spec/dataSourceRef/name", "value": "other"}
+                                ])
+                            } else if name.contains("remote") {
+                                json!([
+                                    {"op": "remove", "path": "/spec/dataSource"},
+                                    {"op": "add", "path": "/spec/dataSourceRef/namespace", "value": "other"}
+                                ])
+                            } else if name.contains("status-rewrite") && sub == "status" {
+                                json!([
+                                    {"op": "add", "path": "/metadata/annotations", "value": {"rewritten": "yes"}},
+                                    {"op": "replace", "path": "/spec/dataSource/name", "value": "stolen"},
+                                    {"op": "replace", "path": "/spec/dataSourceRef/name", "value": "stolen"}
+                                ])
+                            } else if name.contains("drop") || name.contains("must-match") {
+                                json!([{"op": "remove", "path": "/spec/dataSource"}])
+                            } else {
+                                json!([])
+                            };
+                            let mut response = json!({"uid": body.pointer("/request/uid").cloned().unwrap_or_default(), "allowed": true});
+                            if name.contains("must-match") && sources_differ {
+                                response["allowed"] = json!(false);
+                                response["status"] = json!({"code": 422, "message": "spec.dataSource: Invalid value: must match dataSourceRef"});
+                            }
+                            if ops.as_array().is_some_and(|ops| !ops.is_empty()) {
+                                response["patchType"] = json!("JSONPatch");
+                                response["patch"] = json!(
+                                    base64::engine::general_purpose::STANDARD
+                                        .encode(serde_json::to_vec(&ops).unwrap())
+                                );
+                            }
+                            let review = json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": response});
+                            let reply = Bytes::from(serde_json::to_vec(&review).unwrap());
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                http_body_util::Full::new(reply),
+                            ))
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+        HookServer {
+            port,
+            ca: base64::engine::general_purpose::STANDARD.encode(ca.pem()),
+        }
+    }
+
+    fn restore_claim(name: &str) -> Value {
+        json!({
+            "metadata": {"name": name},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "64Mi"}},
+                "dataSourceRef": {"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "backup"}
+            }
+        })
+    }
+
+    fn snapshot_pair() -> Value {
+        json!({"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "backup"})
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admitted_snapshot_claims_are_normalized_for_every_writer() {
+        let hook = snapshot_webhook().await;
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        api.adopt();
+        api.create_object("admissionregistration.k8s.io", "mutatingwebhookconfigurations", None, json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingWebhookConfiguration",
+            "metadata": {"name": "snapshot-sources"},
+            "webhooks": [{
+                "name": "sources.example.com",
+                "sideEffects": "None",
+                "admissionReviewVersions": ["v1"],
+                "timeoutSeconds": 5,
+                "clientConfig": {"url": format!("https://localhost:{}/", hook.port), "caBundle": hook.ca},
+                "rules": [{"operations": ["CREATE", "UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["persistentvolumeclaims", "persistentvolumeclaims/status"]}]
+            }]
+        })).unwrap();
+        api.create_object("admissionregistration.k8s.io", "validatingwebhookconfigurations", None, json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": {"name": "snapshot-sources"},
+            "webhooks": [{
+                "name": "sources.example.com",
+                "sideEffects": "None",
+                "admissionReviewVersions": ["v1"],
+                "timeoutSeconds": 5,
+                "clientConfig": {"url": format!("https://localhost:{}/", hook.port), "caBundle": hook.ca},
+                "rules": [{"operations": ["CREATE", "UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["persistentvolumeclaims", "persistentvolumeclaims/status"]}]
+            }]
+        })).unwrap();
+        let claims = api.resource("", "persistentvolumeclaims").unwrap();
+        let sources = snapshot_pair();
+
+        let stored = api
+            .create_object(
+                "",
+                "persistentvolumeclaims",
+                Some("default"),
+                restore_claim("drop-source"),
+            )
+            .unwrap();
+        assert_eq!(stored["spec"]["dataSource"], sources);
+        assert_eq!(stored["spec"]["dataSourceRef"], sources);
+
+        let remote = api
+            .create_object(
+                "",
+                "persistentvolumeclaims",
+                Some("default"),
+                restore_claim("remote-source"),
+            )
+            .unwrap_err();
+        assert!(
+            remote
+                .message
+                .contains("cross-namespace snapshot restore is unsupported"),
+            "{}",
+            remote.message
+        );
+        assert!(
+            api.get_object("", "persistentvolumeclaims", "default", "remote-source")
+                .is_none()
+        );
+
+        let created = api
+            .create_object(
+                "",
+                "persistentvolumeclaims",
+                Some("default"),
+                restore_claim("rename-source"),
+            )
+            .unwrap();
+        let mut labeled = created.clone();
+        labeled["metadata"]["labels"] = json!({"updated": "yes"});
+        let renamed = api
+            .update_object("", "persistentvolumeclaims", labeled)
+            .unwrap_err();
+        assert!(
+            renamed.message.contains("snapshot source is immutable"),
+            "{}",
+            renamed.message
+        );
+        assert_eq!(
+            api.get_object("", "persistentvolumeclaims", "default", "rename-source")
+                .unwrap()["spec"]["dataSource"],
+            sources
+        );
+
+        let http_conflict = api
+            .create(
+                &claims,
+                Some("default"),
+                &snapshot_request(
+                    Method::POST,
+                    restore_claim("conflict-source"),
+                    "application/json",
+                    &[],
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            http_conflict.message.contains("must match dataSourceRef"),
+            "{}",
+            http_conflict.message
+        );
+        assert!(
+            api.get_object("", "persistentvolumeclaims", "default", "conflict-source")
+                .is_none()
+        );
+
+        let created = api
+            .create_object(
+                "",
+                "persistentvolumeclaims",
+                Some("default"),
+                restore_claim("put-drop"),
+            )
+            .unwrap();
+        let mut put = created.clone();
+        put["metadata"]["labels"] = json!({"put": "yes"});
+        let put = response_json(
+            api.update(
+                &claims,
+                Some("default"),
+                "put-drop",
+                None,
+                &snapshot_request(Method::PUT, put, "application/json", &[]),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(put["spec"]["dataSource"], sources);
+        assert_eq!(put["metadata"]["labels"]["put"], "yes");
+
+        api.create_object(
+            "",
+            "persistentvolumeclaims",
+            Some("default"),
+            restore_claim("patch-drop"),
+        )
+        .unwrap();
+        let patched = response_json(
+            api.patch(
+                &claims,
+                Some("default"),
+                "patch-drop",
+                None,
+                &snapshot_request(
+                    Method::PATCH,
+                    json!({"metadata": {"labels": {"patched": "yes"}}}),
+                    "application/merge-patch+json",
+                    &[],
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(patched["spec"]["dataSource"], sources);
+        assert_eq!(patched["metadata"]["labels"]["patched"], "yes");
+
+        let applied = response_json(
+            api.patch(
+                &claims,
+                Some("default"),
+                "apply-drop",
+                None,
+                &snapshot_request(
+                    Method::PATCH,
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "PersistentVolumeClaim",
+                        "metadata": {"name": "apply-drop"},
+                        "spec": {
+                            "accessModes": ["ReadWriteOnce"],
+                            "resources": {"requests": {"storage": "64Mi"}},
+                            "dataSourceRef": sources
+                        }
+                    }),
+                    "application/apply-patch+yaml",
+                    &[("fieldManager", "test")],
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(applied["spec"]["dataSource"], sources);
+        assert_eq!(applied["spec"]["dataSourceRef"], sources);
+
+        let mut legacy = legacy_claim("status-legacy", "default", sources.clone(), "dataSourceRef");
+        legacy = api
+            .store()
+            .create(
+                ObjectKey::new("", "persistentvolumeclaims", "default", "status-legacy"),
+                legacy,
+            )
+            .unwrap();
+        legacy["status"]["accessModes"] = json!(["ReadWriteOnce"]);
+        let status = response_json(
+            api.patch(
+                &claims,
+                Some("default"),
+                "status-legacy",
+                Some("status"),
+                &snapshot_request(
+                    Method::PATCH,
+                    json!({"status": {"phase": "Pending", "accessModes": ["ReadWriteOnce"]}}),
+                    "application/merge-patch+json",
+                    &[],
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert!(
+            api.get_object("", "persistentvolumeclaims", "default", "status-legacy")
+                .unwrap()["spec"]
+                .get("dataSource")
+                .is_none()
+        );
+        assert_eq!(status["status"]["accessModes"], json!(["ReadWriteOnce"]));
+
+        let matched = api.create_object("", "persistentvolumeclaims", Some("default"), restore_claim("drop-must-match")).unwrap();
+        assert_eq!(matched["spec"]["dataSource"], sources);
+        assert_eq!(matched["spec"]["dataSourceRef"], sources);
+
+        let created = api.create_object("", "persistentvolumeclaims", Some("default"), restore_claim("status-rewrite")).unwrap();
+        let spec = created["spec"].clone();
+        let mut status_body = created.clone();
+        status_body["status"]["accessModes"] = json!(["ReadWriteOnce"]);
+        let put = response_json(api.update(&claims, Some("default"), "status-rewrite", Some("status"), &snapshot_request(Method::PUT, status_body, "application/json", &[])).await.unwrap()).await;
+        assert_eq!(put["status"]["accessModes"], json!(["ReadWriteOnce"]));
+        let stored = api.get_object("", "persistentvolumeclaims", "default", "status-rewrite").unwrap();
+        assert_eq!(stored["spec"], spec);
+        assert_eq!(stored["metadata"]["annotations"]["rewritten"], "yes");
+
+        let patched = response_json(api.patch(&claims, Some("default"), "status-rewrite", Some("status"), &snapshot_request(
+            Method::PATCH,
+            json!({"status": {"phase": "Pending", "capacity": {"storage": "64Mi"}}}),
+            "application/merge-patch+json",
+            &[],
+        )).await.unwrap()).await;
+        assert_eq!(patched["status"]["capacity"]["storage"], "64Mi");
+        let stored = api.get_object("", "persistentvolumeclaims", "default", "status-rewrite").unwrap();
+        assert_eq!(stored["spec"], spec);
+        assert_eq!(stored["metadata"]["annotations"]["rewritten"], "yes");
+
+        let mut current = stored;
+        current["status"]["phase"] = json!("Pending");
+        let internal = api.update_status("", "persistentvolumeclaims", current).unwrap();
+        assert_eq!(internal["spec"], spec);
+        assert_eq!(internal["metadata"]["annotations"]["rewritten"], "yes");
+        assert_eq!(internal["status"]["phase"], "Pending");
+    }
+
+    async fn status_race_webhook(api: Arc<ApiState>) -> HookServer {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let api = api.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let svc = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let api = api.clone();
+                            async move {
+                                let bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|collected| collected.to_bytes())
+                                    .unwrap_or_default();
+                                let body: Value =
+                                    serde_json::from_slice(&bytes).unwrap_or_default();
+                                let name = body
+                                    .pointer("/request/name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let sub = body
+                                    .pointer("/request/subResource")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let dry_run =
+                                    body.pointer("/request/dryRun").and_then(Value::as_bool)
+                                        == Some(true);
+                                let races = name == "racy-status" || name == "guarded-status";
+                                if races && sub == "status" && !dry_run {
+                                    let key = ObjectKey::new(
+                                        "",
+                                        "persistentvolumeclaims",
+                                        "default",
+                                        name,
+                                    );
+                                    if let Some(mut current) = api.store().get(&key) {
+                                        if current["spec"].get("volumeName").is_none() {
+                                            current["spec"]["volumeName"] = json!("bound-disk");
+                                            current["spec"]["resources"]["requests"]["storage"] =
+                                                json!("2Gi");
+                                            let rv = resource_version(&current);
+                                            api.store().update(key, current, rv).unwrap();
+                                        }
+                                    }
+                                }
+                                let ops = if races && sub == "status" {
+                                    json!([
+                                        {"op": "add", "path": "/metadata/annotations", "value": {"admitted": "yes"}},
+                                        {"op": "add", "path": "/spec/dataSource", "value": {"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "stolen"}},
+                                    ])
+                                } else {
+                                    json!([])
+                                };
+                                let mut response = json!({"uid": body.pointer("/request/uid").cloned().unwrap_or_default(), "allowed": true});
+                                if ops.as_array().is_some_and(|ops| !ops.is_empty()) {
+                                    response["patchType"] = json!("JSONPatch");
+                                    response["patch"] = json!(
+                                        base64::engine::general_purpose::STANDARD
+                                            .encode(serde_json::to_vec(&ops).unwrap())
+                                    );
+                                }
+                                let review = json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": response});
+                                let reply = Bytes::from(serde_json::to_vec(&review).unwrap());
+                                Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                    http_body_util::Full::new(reply),
+                                ))
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+        HookServer {
+            port,
+            ca: base64::engine::general_purpose::STANDARD.encode(ca.pem()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unconditional_status_put_keeps_the_live_pvc_spec() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        api.adopt();
+        let hook = status_race_webhook(api.clone()).await;
+        api.create_object("admissionregistration.k8s.io", "mutatingwebhookconfigurations", None, json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingWebhookConfiguration",
+            "metadata": {"name": "status-race"},
+            "webhooks": [{
+                "name": "status.example.com",
+                "sideEffects": "None",
+                "admissionReviewVersions": ["v1"],
+                "timeoutSeconds": 5,
+                "clientConfig": {"url": format!("https://localhost:{}/", hook.port), "caBundle": hook.ca},
+                "rules": [{"operations": ["UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["persistentvolumeclaims/status"]}]
+            }]
+        })).unwrap();
+        let claims = api.resource("", "persistentvolumeclaims").unwrap();
+        let source = snapshot_pair();
+        let mut legacy = legacy_claim("racy-status", "default", source.clone(), "dataSourceRef");
+        legacy = api
+            .store()
+            .create(
+                ObjectKey::new("", "persistentvolumeclaims", "default", "racy-status"),
+                legacy,
+            )
+            .unwrap();
+        let stored_before = legacy.clone();
+        let mut dry_body = legacy.clone();
+        dry_body["status"]["capacity"] = json!({"storage": "64Mi"});
+        dry_body["spec"]["dataSource"] = json!({"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "stolen"});
+        let dry_put = response_json(
+            api.update(
+                &claims,
+                Some("default"),
+                "racy-status",
+                Some("status"),
+                &snapshot_request(
+                    Method::PUT,
+                    dry_body,
+                    "application/json",
+                    &[("dryRun", "All")],
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(dry_put["spec"]["dataSource"], source);
+        assert_eq!(dry_put["spec"]["dataSourceRef"], source);
+        assert_eq!(dry_put["status"]["capacity"]["storage"], "64Mi");
+        assert_eq!(dry_put["metadata"]["annotations"]["admitted"], "yes");
+        assert!(dry_put["spec"].get("volumeName").is_none());
+        assert_eq!(
+            api.get_object("", "persistentvolumeclaims", "default", "racy-status")
+                .unwrap(),
+            stored_before
+        );
+
+        let dry_patch = response_json(
+            api.patch(
+                &claims,
+                Some("default"),
+                "racy-status",
+                Some("status"),
+                &snapshot_request(
+                    Method::PATCH,
+                    json!({"status": {"phase": "Pending", "capacity": {"storage": "32Mi"}}}),
+                    "application/merge-patch+json",
+                    &[("dryRun", "All")],
+                ),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(dry_patch["spec"]["dataSource"], source);
+        assert_eq!(dry_patch["spec"]["dataSourceRef"], source);
+        assert_eq!(dry_patch["status"]["capacity"]["storage"], "32Mi");
+        assert_eq!(dry_patch["metadata"]["annotations"]["admitted"], "yes");
+        assert_eq!(
+            api.get_object("", "persistentvolumeclaims", "default", "racy-status")
+                .unwrap(),
+            stored_before
+        );
+
+        let mut unconditional = stored_before.clone();
+        unconditional["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resourceVersion");
+        unconditional["status"]["capacity"] = json!({"storage": "64Mi"});
+        unconditional["spec"]["dataSource"] = json!({"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "stolen"});
+        unconditional["spec"]["resources"]["requests"]["storage"] = json!("64Mi");
+        let put = response_json(
+            api.update(
+                &claims,
+                Some("default"),
+                "racy-status",
+                Some("status"),
+                &snapshot_request(Method::PUT, unconditional, "application/json", &[]),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(put["spec"]["dataSource"], source);
+        assert_eq!(put["spec"]["dataSourceRef"], source);
+        assert_eq!(put["spec"]["volumeName"], "bound-disk");
+        assert_eq!(put["spec"]["resources"]["requests"]["storage"], "2Gi");
+        assert_eq!(put["status"]["capacity"]["storage"], "64Mi");
+        assert_eq!(put["metadata"]["annotations"]["admitted"], "yes");
+        let stored = api
+            .get_object("", "persistentvolumeclaims", "default", "racy-status")
+            .unwrap();
+        assert!(stored["spec"].get("dataSource").is_none());
+        assert_eq!(stored["spec"]["dataSourceRef"], source);
+        assert_eq!(stored["spec"]["volumeName"], "bound-disk");
+        assert_eq!(stored["spec"]["resources"]["requests"]["storage"], "2Gi");
+        assert_eq!(stored["status"]["capacity"]["storage"], "64Mi");
+        assert_eq!(stored["metadata"]["annotations"]["admitted"], "yes");
+
+        let mut guarded =
+            legacy_claim("guarded-status", "default", source.clone(), "dataSourceRef");
+        guarded = api
+            .store()
+            .create(
+                ObjectKey::new("", "persistentvolumeclaims", "default", "guarded-status"),
+                guarded,
+            )
+            .unwrap();
+        guarded["status"]["capacity"] = json!({"storage": "64Mi"});
+        let conflict = api
+            .update(
+                &claims,
+                Some("default"),
+                "guarded-status",
+                Some("status"),
+                &snapshot_request(Method::PUT, guarded, "application/json", &[]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.code, StatusCode::CONFLICT);
+        let guarded = api
+            .get_object("", "persistentvolumeclaims", "default", "guarded-status")
+            .unwrap();
+        assert_eq!(guarded["spec"]["volumeName"], "bound-disk");
+        assert_eq!(guarded["spec"]["resources"]["requests"]["storage"], "2Gi");
+        assert!(guarded["spec"].get("dataSource").is_none());
+        assert_eq!(guarded["spec"]["dataSourceRef"], source);
+        assert!(guarded["status"].get("capacity").is_none());
+        assert!(guarded["metadata"].get("annotations").is_none());
+
+        for (uid, revision) in [("replaced-claim", "0"), ("uid-guarded-status", "1")] {
+            let mut stale = guarded.clone();
+            stale["metadata"]["uid"] = json!(uid);
+            stale["metadata"]["resourceVersion"] = json!(revision);
+            let conflict = api.update(
+                &claims, Some("default"), "guarded-status", Some("status"),
+                &snapshot_request(Method::PUT, stale, "application/json", &[("dryRun", "All")]),
+            ).await.unwrap_err();
+            assert_eq!(conflict.code, StatusCode::CONFLICT);
+        }
+    }
+
+    #[test]
+    fn csi_disabled_namespace_cleanup_does_not_wait_on_snapshot_finalizers() {
+        use crate::kube::controllers::csi;
+        use crate::kube::controllers::local_volume::{self, NAMESPACE_PROTECTION};
+        const SNAPSHOTS: &str = "volumesnapshots";
+        const SNAPSHOT_GROUP: &str = "snapshot.storage.k8s.io";
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.create_object(
+            "apiextensions.k8s.io",
+            "customresourcedefinitions",
+            None,
+            namespaced_crd(SNAPSHOT_GROUP, SNAPSHOTS, "VolumeSnapshot"),
+        )
+        .unwrap();
+        api.create_object("", "namespaces", None, json!({"metadata": {"name": "localns"}})).unwrap();
+        api.create_object("", "persistentvolumeclaims", Some("localns"), json!({
+            "metadata": {
+                "name": "data",
+                "annotations": {"volume.kubernetes.io/storage-provisioner": local_volume::PROVISIONER},
+                "finalizers": ["kubernetes.io/pvc-protection"],
+            },
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}},
+                "storageClassName": "local-path",
+            }
+        })).unwrap();
+        api.create_object(SNAPSHOT_GROUP, SNAPSHOTS, Some("localns"), json!({
+            "metadata": {
+                "name": "backup",
+                "finalizers": ["snapshot.storage.kubernetes.io/volumesnapshot-bound-protection"],
+            },
+            "spec": {"source": {"persistentVolumeClaimName": "data"}},
+        })).unwrap();
+
+        let held = api.delete_named("", "namespaces", "", "localns").unwrap();
+        assert!(held["metadata"]["finalizers"].as_array().unwrap().iter().any(|entry| entry == NAMESPACE_PROTECTION));
+        api.store().delete(&ObjectKey::new("", "persistentvolumeclaims", "localns", "data"), None).unwrap();
+        assert!(csi::reconcile_namespace(&api, "localns").unwrap().is_none());
+        assert!(api.get_object("", "namespaces", "", "localns").is_none());
+        assert!(api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, "localns", "backup").is_none());
     }
 }

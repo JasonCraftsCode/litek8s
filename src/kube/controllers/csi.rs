@@ -85,23 +85,59 @@ pub(crate) fn protected_children(
     api: &ApiState,
     namespace: &str,
 ) -> Vec<crate::kube::store::ObjectKey> {
+    let enable_csi = api.integrations().enable_csi;
     api.store()
         .objects_in_namespace(namespace)
         .into_iter()
-        .filter_map(|(key, object)| protected_child(&key, &object).then_some(key))
+        .filter(|(key, object)| protected_child(key, object, enable_csi))
+        .map(|(key, _)| key)
         .collect()
 }
 
-pub(crate) fn protected_child(key: &crate::kube::store::ObjectKey, object: &Value) -> bool {
-    let finalizer = match (key.group.as_str(), key.resource.as_str()) {
-        ("", "pods") => POD_PROTECTION,
-        ("", "persistentvolumeclaims") => CLAIM_PROTECTION,
-        _ => return false,
-    };
-    object
-        .pointer("/metadata/finalizers")
-        .and_then(Value::as_array)
-        .is_some_and(|entries| entries.iter().any(|entry| entry == finalizer))
+pub(crate) fn protected_child(key: &crate::kube::store::ObjectKey, object: &Value, enable_csi: bool) -> bool {
+    let entries = object.pointer("/metadata/finalizers").and_then(Value::as_array);
+    match (key.group.as_str(), key.resource.as_str()) {
+        ("", "pods") => entries.is_some_and(|entries| entries.iter().any(|entry| entry == POD_PROTECTION)),
+        ("", "persistentvolumeclaims") => entries.is_some_and(|entries| {
+            entries.iter().any(|entry| entry == CLAIM_PROTECTION)
+                || (enable_csi && !entries.is_empty() && util::is_deleting(object)
+                    && crate::kube::defaults::snapshot_source(object).is_some())
+        }),
+        // The snapshot controller records Delete-policy cleanup on the
+        // VolumeSnapshot finalizer. While CSI hands snapshots to that
+        // controller, namespace deletion has to leave the object in place.
+        // Other custom resources keep the direct namespace delete.
+        ("snapshot.storage.k8s.io", "volumesnapshots") => enable_csi && entries.is_some_and(|entries| !entries.is_empty()),
+        _ => false,
+    }
+}
+
+/// Pending claims that restore a snapshot this namespace is still waiting on.
+///
+/// Snapshot-controller v8.2.0 treats a Pending claim's `spec.dataSource`
+/// as a restore in progress. Namespace deletion requests deletion of those
+/// claims even when they could eventually bind. The normal PVC delete path
+/// honors any protection finalizer already installed.
+fn pending_restore_claims(api: &ApiState, namespace: &str, snapshots: &BTreeSet<String>) -> Vec<crate::kube::store::ObjectKey> {
+    if snapshots.is_empty() {
+        return Vec::new();
+    }
+    api.store().list("", "persistentvolumeclaims", Some(namespace)).0.into_iter().filter_map(|claim| {
+        let source = crate::kube::defaults::snapshot_source(&claim)?;
+        let name = source.get("name").and_then(Value::as_str)?;
+        if !snapshots.contains(name) {
+            return None;
+        }
+        let source_namespace = source.get("namespace").and_then(Value::as_str).unwrap_or("");
+        if !source_namespace.is_empty() && source_namespace != namespace {
+            return None;
+        }
+        let phase = s(&claim, "/status/phase");
+        if phase != "Pending" && !phase.is_empty() {
+            return None;
+        }
+        Some(crate::kube::store::ObjectKey::new("", "persistentvolumeclaims", namespace, &util::name(&claim)))
+    }).collect()
 }
 
 pub(crate) fn reconcile_namespace(
@@ -115,6 +151,20 @@ pub(crate) fn reconcile_namespace(
         return Ok(None);
     }
     let mut children = protected_children(api, namespace);
+    // Snapshot controller v8.2.0 will not drop a snapshot finalizer while a
+    // Pending restore claim still names the snapshot. Those claims join the
+    // deletion list with their Pods so namespace deletion can proceed even
+    // if provisioning or binding never completes.
+    let snapshots = children
+        .iter()
+        .filter(|child| child.group == "snapshot.storage.k8s.io" && child.resource == "volumesnapshots")
+        .map(|child| child.name.clone())
+        .collect::<BTreeSet<_>>();
+    for claim in pending_restore_claims(api, namespace, &snapshots) {
+        if !children.contains(&claim) {
+            children.push(claim);
+        }
+    }
     if children.is_empty() {
         return super::misc::reconcile_namespace(api, namespace);
     }

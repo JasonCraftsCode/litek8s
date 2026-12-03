@@ -368,6 +368,9 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                 continue;
             }
         }
+        if !local_volume::binding_completed(&pvc) && crate::kube::defaults::snapshot_source(&pvc).is_some() {
+            return unschedulable(api, &pod, "snapshot restore requires a CSI provisioner");
+        }
         if pv.is_none() && let Some(reserved) = local_volume::reserved_volume(api, &pvc) {
             let name = util::name(&reserved);
             local_volume::bind(api, &pvc, reserved)?;
@@ -1651,6 +1654,45 @@ mod tests {
             assert_eq!(s(&pvc, "/spec/volumeName"), "reserved");
             assert!(local_volume::bound_to(&volumes[0], &pvc));
         }
+    }
+
+    #[test]
+    fn snapshot_restore_never_falls_back_to_an_empty_bundled_volume() {
+        let api = new_api();
+        add_node(&api, node("a"));
+        let class = json!({"metadata": {"name": "local"},
+            "provisioner": "litek8s.dev/local-path", "volumeBindingMode": "WaitForFirstConsumer"});
+        api.create_object("storage.k8s.io", "storageclasses", None, class).unwrap();
+        let mut claim = pvc("restore", "local", "");
+        claim["spec"]["dataSourceRef"] = json!({
+            "apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "backup",
+        });
+        api.create_object("", "persistentvolumeclaims", Some("default"), claim).unwrap();
+        add_pod(&api, "restore", claim_pod("restore"));
+        assert!(matches!(schedule(&api, "default", "restore").unwrap(), Outcome::Unschedulable));
+        assert_eq!(scheduled_message(&api, "restore"), "snapshot restore requires a CSI provisioner");
+        assert_eq!(node_of(&api, "restore"), "");
+        assert!(api.store().list("", "persistentvolumes", None).0.is_empty());
+
+        let reserved = api.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name": "reserved-restore"},
+            "spec": {
+                "storageClassName": "local", "claimRef": {"name": "restore", "namespace": "default"},
+                "capacity": {"storage": "10Gi"}, "accessModes": ["ReadWriteOnce"],
+                "hostPath": {"path": "/restored-data"},
+            }
+        })).unwrap();
+        assert!(matches!(schedule(&api, "default", "restore").unwrap(), Outcome::Unschedulable));
+        assert_eq!(scheduled_message(&api, "restore"), "snapshot restore requires a CSI provisioner");
+        local_volume::reconcile_claim(&api, "default", "restore").unwrap();
+        local_volume::reconcile_volume(&api, "reserved-restore").unwrap();
+        let claim = api.get_object("", "persistentvolumeclaims", "default", "restore").unwrap();
+        assert_eq!(s(&claim, "/status/phase"), "Pending");
+        assert!(s(&claim, "/spec/volumeName").is_empty());
+        assert!(!local_volume::binding_completed(&claim));
+        let pv = api.get_object("", "persistentvolumes", "", "reserved-restore").unwrap();
+        assert_eq!(pv.pointer("/spec/claimRef"), reserved.pointer("/spec/claimRef"));
+        assert_ne!(s(&pv, "/status/phase"), "Bound");
     }
 
     #[test]
