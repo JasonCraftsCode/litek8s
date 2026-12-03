@@ -5247,7 +5247,7 @@ impl ApiState {
 
     fn delete_namespace(&self, key: &ObjectKey, old: Value, expected: Option<u64>) -> Result<Value, StoreError> {
         use super::controllers::{csi, dra, local_volume, util};
-        let _cascade = self.namespace_cleanup.try_lock().map_err(|_| StoreError::Conflict)?;
+        use std::sync::TryLockError;
         let current = self.store.resource_version_of(key).ok_or(StoreError::NotFound)?;
         if expected.or_else(|| resource_version(&old)) != Some(current) {
             return Err(StoreError::Conflict);
@@ -5261,6 +5261,16 @@ impl ApiState {
             // Fence the admitted namespace identity before touching any
             // contents. New requests cannot create in the terminating namespace.
             marked = self.store.update(key.clone(), marked, Some(current))?;
+        }
+        // Record the deletion before competing for the content cleanup lock.
+        // The namespace controller resumes any cleanup deferred here.
+        let _cascade = match self.namespace_cleanup.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(marked),
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        if self.store.resource_version_of(key) != resource_version(&marked) {
+            return Ok(marked);
         }
         // The regular Pod delete path preserves grace periods and finalizers.
         // Keep the resources those Pods can still use until every Pod is gone.
@@ -12409,6 +12419,25 @@ mod tests {
         let gone = api.delete_namespace(&key, marked, None).expect("delete the current namespace");
         assert_eq!(gone["status"]["phase"], "Terminating");
         assert!(api.get_object("", "configmaps", "work", "inside").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn namespace_delete_records_intent_while_another_cleanup_is_running() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.create_object("", "namespaces", None, json!({"metadata": {"name": "work"}}))?;
+        api.create_object("", "configmaps", Some("work"), json!({"metadata": {"name": "config"}}))?;
+
+        let cleanup = api.namespace_cleanup.lock().unwrap();
+        let namespace = api.delete_named("", "namespaces", "", "work")?;
+        assert_eq!(namespace["status"]["phase"], "Terminating");
+        assert!(namespace["metadata"]["deletionTimestamp"].is_string());
+        assert!(api.get_object("", "configmaps", "work", "config").is_some());
+        drop(cleanup);
+
+        assert!(!api.resume_namespace_deletion(namespace)?);
+        assert!(api.get_object("", "namespaces", "", "work").is_none());
+        assert!(api.get_object("", "configmaps", "work", "config").is_none());
         Ok(())
     }
 
