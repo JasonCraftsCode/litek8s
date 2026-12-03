@@ -262,8 +262,10 @@ impl CrunPods {
         for meta in pods.containers()? {
             if let Some(pid) = pods.shim_pid(&meta.id) {
                 pods.watch_exit(meta.id.clone(), pid);
-            } else if pods.container_running(&meta).unwrap_or(false) {
-                // The shim is gone, but its cgroup can still hold the workload.
+            } else if adopt_cgroup_watch(pods.container_running(&meta)) {
+                // The shim is gone. A populated cgroup still holds the workload,
+                // and a failed read is not proof it stopped. Install the watcher
+                // either way so a later successful list can still observe the exit.
                 pods.watch_cgroup(meta.id.clone(), pods.cgroup_dir(&meta.cgroup));
             }
         }
@@ -728,6 +730,18 @@ async fn wait_until_cgroup_clear(cgroup: Option<PathBuf>) {
             Ok(false) => return,
             Ok(true) | Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
         }
+    }
+}
+
+/// Whether a dead shim's cgroup should be watched.
+///
+/// `Ok(false)` is an empty cgroup. `Ok(true)` is a live workload. A read
+/// error is neither: the watcher retries until the cgroup can be read, so a
+/// later list that adopts the container still has an exit path.
+fn adopt_cgroup_watch(read: Result<bool>) -> bool {
+    match read {
+        Ok(false) => false,
+        Ok(true) | Err(_) => true,
     }
 }
 
@@ -1532,6 +1546,54 @@ mod device_plugin_teardown_tests {
         assert!(runtime.container_running(&runtime.container_meta(id).unwrap())?);
         std::fs::write(&events, "populated 0\nfrozen 0\n")?;
         let exited = tokio::time::timeout(Duration::from_secs(2), exits.recv()).await?.context("shim exit after the cgroup cleared")?;
+        assert_eq!(exited, id);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_cgroup_read_still_installs_the_liveness_watch() {
+        assert!(adopt_cgroup_watch(Ok(true)));
+        assert!(!adopt_cgroup_watch(Ok(false)));
+        assert!(adopt_cgroup_watch(Err(anyhow::anyhow!("cannot read cgroup.events"))));
+    }
+
+    #[tokio::test]
+    async fn device_plugin_crun_retries_a_failed_cgroup_read_until_the_workload_exits() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (exits_tx, exits_rx) = mpsc::unbounded_channel();
+        let runtime = CrunPods {
+            inner: Arc::new(Inner {
+                root: root.path().into(),
+                cgroup_root: root.path().join("cgroups"),
+                crun: "/bin/sh".into(),
+                state_root: root.path().join("state"),
+                images: Arc::new(image::ImageStore::open(&root.path().join("images"))?),
+                ipam: None,
+                cni: None,
+                subnet: net::Subnet::parse("10.42.0.0/24")?,
+                mtu: 1500,
+                exits_tx,
+                exits_rx: Mutex::new(Some(exits_rx)),
+                execs: Mutex::default(),
+                hostports: tokio::sync::Mutex::default(),
+                apparmor: false,
+            }),
+        };
+        let id = "unread";
+        let cgroup = runtime.cgroup_dir("/litek8s/pod/unread");
+        std::fs::create_dir_all(&cgroup)?;
+        let events = cgroup.join("cgroup.events");
+        std::fs::write(&events, "populated maybe\n")?;
+        let failed = cgroup_populated(&cgroup);
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(adopt_cgroup_watch(failed));
+        let mut exits = runtime.inner.exits_rx.lock().unwrap().take().unwrap();
+        runtime.watch_cgroup(id.into(), cgroup);
+        assert!(tokio::time::timeout(Duration::from_millis(350), exits.recv()).await.is_err());
+        std::fs::write(&events, "populated 1\nfrozen 0\n")?;
+        assert!(tokio::time::timeout(Duration::from_millis(450), exits.recv()).await.is_err());
+        std::fs::write(&events, "populated 0\nfrozen 0\n")?;
+        let exited = tokio::time::timeout(Duration::from_secs(2), exits.recv()).await?.context("exit after the cgroup read recovered")?;
         assert_eq!(exited, id);
         Ok(())
     }

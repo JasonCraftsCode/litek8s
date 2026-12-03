@@ -4,7 +4,7 @@
 //! updates, container exits from the runtime's event stream, probe results)
 //! and to its own back-off timers; it never polls the runtime.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::Context;
 use std::path::PathBuf;
@@ -162,6 +162,9 @@ struct Worker<R: PodRuntime> {
     pull_secrets: Option<Vec<Value>>,
     /// Device plugins allocated every container before the first start.
     devices_admitted: bool,
+    /// An exit arrived, but status or inspect could not prove the attempt stopped.
+    uncertain_exits: BTreeSet<String>,
+    retry_exits_at: Option<Instant>,
 }
 
 /// An init container waiting for its image shows `PodInitializing`, as
@@ -221,6 +224,8 @@ pub(crate) async fn run<R: PodRuntime>(
         certs_due_now: false,
         pull_secrets: None,
         devices_admitted: false,
+        uncertain_exits: BTreeSet::new(),
+        retry_exits_at: None,
         pod,
     };
     if w.start_time.is_empty() {
@@ -243,6 +248,12 @@ pub(crate) async fn run<R: PodRuntime>(
                 }
             }
         }
+        if adopted && w.retry_exits_at.is_some_and(|at| at <= Instant::now()) {
+            w.retry_exits_at = None;
+            for id in std::mem::take(&mut w.uncertain_exits) {
+                w.on_exit(&id).await;
+            }
+        }
         if adopted && deleting(&w.pod) {
             break;
         }
@@ -261,7 +272,7 @@ pub(crate) async fn run<R: PodRuntime>(
                 w.release_completed_csi().await;
             }
         }
-        let wake = w.wake_at.take();
+        let wake = w.wake_at.take().into_iter().chain(w.retry_exits_at).min();
         tokio::select! {
             msg = rx.recv() => match msg {
                 None | Some(PodMsg::Delete) => break,
@@ -467,6 +478,34 @@ impl<R: PodRuntime> Worker<R> {
         hash_of(spec)
     }
 
+    fn deleting(&self) -> bool {
+        self.pod.pointer("/metadata/deletionTimestamp").is_some_and(|value| !value.is_null())
+    }
+
+    /// A live container whose spec hash is not the one this worker would start.
+    fn spec_hash_mismatch(&self, container: &RuntimeContainer) -> bool {
+        let Some(name) = container.labels.get(LABEL_CONTAINER) else {
+            return false;
+        };
+        let hash = container.labels.get(LABEL_HASH).map(String::as_str).unwrap_or("");
+        self.main
+            .iter()
+            .chain(self.init.iter())
+            .any(|slot| slot.name == *name && Self::container_hash(&slot.spec) != hash)
+    }
+
+    /// Status or inspect failed, or CRI still reports UNKNOWN. Keep the attempt
+    /// and look again; inventing an exit would start another one on the same device.
+    fn remember_uncertain_exit(&mut self, id: &str) {
+        let tracked = self.sandbox.as_ref().is_some_and(|sandbox| sandbox.id == id)
+            || self.main.iter().chain(self.init.iter()).any(|container| container.running() && container.id.as_deref() == Some(id));
+        if !tracked {
+            return;
+        }
+        self.uncertain_exits.insert(id.to_string());
+        self.retry_exits_at.get_or_insert_with(|| Instant::now() + Duration::from_millis(200));
+    }
+
     fn container_name(&self, c: &Container) -> String {
         format!("k8s_{}_{}_{}_{}_{}", c.name, self.name, self.ns, &self.uid[..8.min(self.uid.len())], c.attempts)
     }
@@ -491,6 +530,17 @@ impl<R: PodRuntime> Worker<R> {
         let mut mine: Vec<_> = runtime.list().await?.into_iter()
             .filter(|c| c.labels.get(LABEL_POD_UID) == Some(&self.uid))
             .collect();
+        if !self.deleting() {
+            let stale: BTreeSet<_> = mine.iter().filter(|c| self.spec_hash_mismatch(c)).map(|c| c.id.clone()).collect();
+            if !stale.is_empty() {
+                for id in &stale {
+                    runtime.remove(id).await.context("spec-hash-mismatched container is still present")?;
+                }
+                let current = runtime.list().await?;
+                anyhow::ensure!(!current.iter().any(|c| stale.contains(&c.id)), "spec-hash-mismatched container is still present");
+                mine.retain(|c| !stale.contains(&c.id));
+            }
+        }
         let sandbox = mine.iter().find(|c| is_sandbox(c) && c.running);
         let mut adopted = None;
         if let Some(sandbox) = sandbox {
@@ -1098,17 +1148,22 @@ impl<R: PodRuntime> Worker<R> {
                 c.next_start = None;
                 c.ready = false;
                 c.started = false;
-                if let Ok(Some(info)) = self.agent.runtime().inspect(&id).await {
-                    c.image_id = info.image_id;
-                    if let Some(t) = info.started_at {
-                        c.state = State::Running { started_at: normalize_time(&t) };
+                match self.agent.runtime().inspect(&id).await {
+                    Ok(Some(info)) => {
+                        c.image_id = info.image_id;
+                        if let Some(t) = info.started_at {
+                            c.state = State::Running { started_at: normalize_time(&t) };
+                        }
+                        if info.state_unknown {
+                            self.remember_uncertain_exit(&id);
+                        } else if !info.running {
+                            let _ = self.tx.send(PodMsg::Died(id.clone()));
+                        }
                     }
-                    if !info.running {
-                        // Exited before it was tracked: the runtime's exit
-                        // event may have been missed, so handle it now (a
-                        // second one for the same id is ignored).
+                    Ok(None) => {
                         let _ = self.tx.send(PodMsg::Died(id.clone()));
                     }
+                    Err(_) => self.remember_uncertain_exit(&id),
                 }
                 self.start_probes(init, i);
                 self.post_start(init, i);
@@ -1290,12 +1345,25 @@ impl<R: PodRuntime> Worker<R> {
     }
 
     async fn on_exit(&mut self, id: &str) {
-        let info = self.agent.runtime().inspect(id).await.ok().flatten();
+        let info = match self.agent.runtime().inspect(id).await {
+            Ok(info) => info,
+            Err(_) => {
+                // An inspect error is not absence. Retry instead of exit 137,
+                // which would start another attempt on the same device.
+                self.remember_uncertain_exit(id);
+                return;
+            }
+        };
         // A live workload, or a CRI state that does not prove an exit, keeps
         // its attempt. Inventing exit code 137 here would start another one
         // on the same exclusive device.
-        if info.as_ref().is_some_and(|info| info.running || info.state_unknown) {
-            return;
+        if let Some(info) = info.as_ref() {
+            if info.running || info.state_unknown {
+                if info.state_unknown {
+                    self.remember_uncertain_exit(id);
+                }
+                return;
+            }
         }
         if self.sandbox.as_ref().is_some_and(|s| s.id == id) {
             if self.sandbox_stopped {

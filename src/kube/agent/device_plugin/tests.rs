@@ -1327,3 +1327,208 @@ async fn device_plugin_forced_removal_follows_a_failed_stop() -> Result<()> {
     assert!(!registration.manager.has_allocations("first-pod"));
     Ok(())
 }
+
+fn hold_link() -> Arc<crate::kube::agent::Link> {
+    let (tx, mut frames) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move { while frames.recv().await.is_some() {} });
+    Arc::new(crate::kube::agent::Link { tx, pending: Default::default(), next_id: Default::default() })
+}
+
+fn running_pod(uid: &str) -> serde_json::Value {
+    json!({
+        "metadata": {"uid": uid, "namespace": "default", "name": "first"},
+        "spec": {
+            "nodeName": "n1",
+            "restartPolicy": "Always",
+            "containers": [{"name": "app", "image": "cached:test", "resources": {"limits": {(RESOURCE): 1}}}],
+        },
+    })
+}
+
+fn device_agent(root: &std::path::Path, registration: Registration) -> Arc<crate::kube::agent::Agent<crate::kube::agent::podcert_e2e::FakeRuntime>> {
+    use crate::kube::agent::{Agent, AgentConfig};
+    let agent = Agent::with_overlay(
+        crate::kube::agent::podcert_e2e::FakeRuntime::default(),
+        AgentConfig {
+            node_name: "n1".into(),
+            root_dir: root.into(),
+            node: json!({"metadata": {"name": "n1"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: Default::default(),
+            enable_csi: false,
+        },
+        None,
+        Some(registration),
+    );
+    agent.link.send_replace(Some(hold_link()));
+    agent
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_plugin_inspect_error_does_not_restart_until_the_exit_is_proven() -> Result<()> {
+    let f = Fixture::new();
+    let registration = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    plugin.health.send_replace(devices(true, false));
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&registration, 2, 1).await;
+    let agent = device_agent(f.root.path(), registration);
+    let registration = agent.device_plugins.as_ref().unwrap();
+    let runtime = agent.runtime();
+    runtime.inspect_fails.store(true, Ordering::Relaxed);
+    agent.upsert(running_pod("first-pod"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while plugin.calls.starts.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("container start while inspect is failing")?;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), 1);
+    assert_eq!(runtime.containers.lock().unwrap().len(), 1);
+    let id = runtime.containers.lock().unwrap().keys().next().unwrap().clone();
+    runtime.exit_tx.lock().unwrap().as_ref().unwrap().send(id).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), 1, "inspect error restarted a live attempt");
+    assert!(registration.manager.has_allocations("first-pod"));
+    assert!(prepare(&registration, "second-pod", "app", &[]).await.is_err());
+
+    runtime.inspect_fails.store(false, Ordering::Relaxed);
+    runtime.force_exited.store(true, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while plugin.calls.starts.load(Ordering::Relaxed) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("restart after inspect recovered")?;
+    assert!(registration.manager.has_allocations("first-pod"));
+    assert!(prepare(&registration, "second-pod", "app", &[]).await.is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_plugin_unknown_status_does_not_restart_until_the_exit_is_proven() -> Result<()> {
+    let f = Fixture::new();
+    let registration = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    plugin.health.send_replace(devices(true, false));
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&registration, 2, 1).await;
+    let agent = device_agent(f.root.path(), registration);
+    let registration = agent.device_plugins.as_ref().unwrap();
+    let runtime = agent.runtime();
+    runtime.state_unknown.store(true, Ordering::Relaxed);
+    agent.upsert(running_pod("first-pod"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while plugin.calls.starts.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("container start while status is unknown")?;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), 1);
+    let id = runtime.containers.lock().unwrap().keys().next().unwrap().clone();
+    runtime.exit_tx.lock().unwrap().as_ref().unwrap().send(id).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), 1, "unknown status restarted a live attempt");
+    runtime.state_unknown.store(false, Ordering::Relaxed);
+    runtime.force_exited.store(true, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while plugin.calls.starts.load(Ordering::Relaxed) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("restart after unknown status became an exit")?;
+    assert!(registration.manager.has_allocations("first-pod"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_plugin_keeps_the_old_attempt_until_its_removal_is_proven() -> Result<()> {
+    use std::collections::HashMap;
+    use crate::kube::agent::runtime::{LABEL_ATTEMPT, LABEL_CONTAINER, LABEL_HASH, LABEL_POD_UID, LABEL_ROLE};
+
+    let f = Fixture::new();
+    let registration = f.start().await;
+    let plugin = TestPlugin::start(&f.dir, "sample.sock");
+    plugin.health.send_replace(devices(true, false));
+    f.register("v1beta1", RESOURCE, "sample.sock").await?;
+    wait_resources(&registration, 2, 1).await;
+    prepare(&registration, "first-pod", "app", &[]).await?;
+    let earlier_starts = plugin.calls.starts.load(Ordering::Relaxed);
+    let agent = device_agent(f.root.path(), registration);
+    let registration = agent.device_plugins.as_ref().unwrap();
+    let runtime = agent.runtime();
+    runtime.containers.lock().unwrap().insert(
+        "sandbox".into(),
+        ContainerSpec {
+            labels: HashMap::from([
+                (LABEL_POD_UID.into(), "first-pod".into()),
+                (LABEL_ROLE.into(), "sandbox".into()),
+            ]),
+            ..ContainerSpec::default()
+        },
+    );
+    runtime.containers.lock().unwrap().insert(
+        "old-attempt".into(),
+        ContainerSpec {
+            labels: HashMap::from([
+                (LABEL_POD_UID.into(), "first-pod".into()),
+                (LABEL_CONTAINER.into(), "app".into()),
+                (LABEL_ATTEMPT.into(), "4".into()),
+                (LABEL_HASH.into(), "stale".into()),
+                (LABEL_ROLE.into(), "container".into()),
+            ]),
+            ..ContainerSpec::default()
+        },
+    );
+    runtime.removal_blocked.store(true, Ordering::Relaxed);
+    agent.upsert(running_pod("first-pod"));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while runtime.remove_attempts.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("removal of the spec-hash-mismatched attempt")?;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(runtime.containers.lock().unwrap().contains_key("old-attempt"));
+    assert_eq!(runtime.containers.lock().unwrap().len(), 2);
+    assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), earlier_starts, "a new attempt started beside the old one");
+    assert!(registration.manager.has_allocations("first-pod"));
+    assert!(prepare(&registration, "second-pod", "app", &[]).await.is_err());
+
+    runtime.removal_is_unconfirmed.store(true, Ordering::Relaxed);
+    runtime.removal_blocked.store(false, Ordering::Relaxed);
+    let attempts = runtime.remove_attempts.load(Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while runtime.remove_attempts.load(Ordering::Relaxed) == attempts {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("removal acknowledgement before the old attempt disappeared")?;
+    assert!(runtime.containers.lock().unwrap().contains_key("old-attempt"));
+    assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), earlier_starts);
+    runtime.removal_is_unconfirmed.store(false, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while runtime.containers.lock().unwrap().contains_key("old-attempt")
+            || plugin.calls.starts.load(Ordering::Relaxed) == earlier_starts
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("fresh attempt after the old one was removed")?;
+    let containers = runtime.containers.lock().unwrap();
+    assert!(!containers.contains_key("old-attempt"));
+    assert!(containers.values().any(|spec| spec.env.iter().any(|entry| entry.starts_with("DEVICE_ID="))));
+    drop(containers);
+    assert!(registration.manager.has_allocations("first-pod"));
+    assert!(prepare(&registration, "second-pod", "app", &[]).await.is_err());
+    Ok(())
+}

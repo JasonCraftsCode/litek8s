@@ -256,7 +256,8 @@ impl CriPods {
             .await,
         )?;
         Ok(response
-            .and_then(|response| response.status)
+            .map(|response| response.status.context("CRI PodSandboxStatus returned no status"))
+            .transpose()?
             .filter(|status| self.owns(&status.labels)))
     }
 
@@ -273,7 +274,8 @@ impl CriPods {
             .await,
         )?;
         Ok(response
-            .and_then(|response| response.status)
+            .map(|response| response.status.context("CRI ContainerStatus returned no status"))
+            .transpose()?
             .filter(|status| self.owns(&status.labels)))
     }
 
@@ -1073,7 +1075,8 @@ impl PodRuntime for CriPods {
             let state = status.state();
             ContainerInfo {
                 running: state == api::ContainerState::ContainerRunning,
-                state_unknown: state == api::ContainerState::ContainerUnknown,
+                // CREATED is not a confirmed exit from an attempt we already started.
+                state_unknown: matches!(state, api::ContainerState::ContainerUnknown | api::ContainerState::ContainerCreated),
                 exit_code: (state == api::ContainerState::ContainerExited)
                     .then_some(i64::from(status.exit_code)),
                 oom_killed: status.reason == "OOMKilled",
@@ -1193,11 +1196,12 @@ impl PodRuntime for CriPods {
             .collect();
         let mut known = self.inner.known.lock().unwrap();
         for item in &items {
-            let mut stored = item.clone();
+            let previous_running = known.get(&item.id).is_some_and(|old| old.running);
             // An init container can exit before the first relist. Keep any
             // previous running observation until the exit task consumes it.
-            stored.running |= known.get(&item.id).is_some_and(|old| old.running);
-            known.insert(item.id.clone(), stored);
+            // Cold UNKNOWN is unresolved too: a later exited or absent list
+            // must still be able to deliver that exit.
+            known.insert(item.id.clone(), note_cri_observation(previous_running, item.clone()));
         }
         Ok(items)
     }
@@ -1320,13 +1324,11 @@ impl PodRuntime for CriPods {
                 tokio::select! {
                     _ = tick.tick() => {}
                     Some(id) = rx.recv() => {
-                        // Leave `running` set until a list proves the stop.
-                        // An unknown status can then still deliver the exit.
-                        let known = rt.inner.known.lock().unwrap();
-                        if known.get(&id).is_some_and(|item| item.running) {
-                            pending.push_back(id);
+                        // A CRI event prompts a relist. The current state or
+                        // confirmed absence decides whether to deliver the exit.
+                        if !rt.inner.known.lock().unwrap().get(&id).is_some_and(|item| item.running) {
+                            continue;
                         }
-                        continue;
                     }
                 }
                 let before = rt
@@ -1617,6 +1619,19 @@ fn list_entry_proves_stop(observed: Option<(bool, bool)>) -> bool {
     }
 }
 
+/// Remember a CRI observation for the exit watcher.
+///
+/// `running` on the stored entry means the exit has not been delivered yet.
+/// A cold `CONTAINER_UNKNOWN` adoption has to set it too: the watcher only
+/// looks at that bit, and a later exited or absent list is the progress
+/// from unknown to a proven stop.
+fn note_cri_observation(previous_running: bool, mut stored: RuntimeContainer) -> RuntimeContainer {
+    if previous_running || stored.state_unknown {
+        stored.running = true;
+    }
+    stored
+}
+
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1668,5 +1683,29 @@ mod observed_state_tests {
         assert!(!list_entry_proves_stop(Some((true, false))));
         assert!(list_entry_proves_stop(Some((false, false))));
         assert!(list_entry_proves_stop(None));
+    }
+
+    #[test]
+    fn cold_unknown_observation_reaches_an_exit_or_absence() {
+        let unknown = RuntimeContainer {
+            id: "adopted".into(),
+            labels: HashMap::new(),
+            running: false,
+            state_unknown: true,
+        };
+        let stored = note_cri_observation(false, unknown.clone());
+        assert!(stored.running);
+        assert!(stored.state_unknown);
+        assert!(!list_entry_proves_stop(Some((false, true))));
+
+        let exited = RuntimeContainer { running: false, state_unknown: false, ..unknown.clone() };
+        let after_exit = note_cri_observation(stored.running, exited);
+        assert!(after_exit.running, "the unresolved bit survives until the exit is consumed");
+        assert!(list_entry_proves_stop(Some((false, false))));
+        assert!(list_entry_proves_stop(None), "absence after cold unknown is progress");
+
+        let still_unknown = note_cri_observation(stored.running, unknown);
+        assert!(still_unknown.running);
+        assert!(!list_entry_proves_stop(Some((false, true))));
     }
 }
