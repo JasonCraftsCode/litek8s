@@ -1,6 +1,7 @@
 //! The resource types the API server serves: the built-in Kubernetes types
 //! plus any registered through CustomResourceDefinitions.
 
+use std::collections::HashSet;
 use std::sync::RwLock;
 
 use anyhow::{Context, Result, bail};
@@ -165,7 +166,12 @@ fn category_for(kind: &str) -> Vec<String> {
 }
 
 pub struct Registry {
-    types: RwLock<Vec<ResourceType>>,
+    state: RwLock<RegistryState>,
+}
+
+struct RegistryState {
+    types: Vec<ResourceType>,
+    discovered: HashSet<(String, String)>,
 }
 
 impl Registry {
@@ -192,14 +198,18 @@ impl Registry {
             })
             .collect();
         Self {
-            types: RwLock::new(types),
+            state: RwLock::new(RegistryState {
+                types,
+                discovered: HashSet::new(),
+            }),
         }
     }
 
     pub fn find(&self, group: &str, version: &str, plural: &str) -> Option<ResourceType> {
-        self.types
+        self.state
             .read()
             .unwrap()
+            .types
             .iter()
             .find(|t| t.group == group && t.version == version && t.plural == plural)
             .cloned()
@@ -207,18 +217,20 @@ impl Registry {
 
     /// The first registered version of a resource (the preferred one).
     pub fn find_plural(&self, group: &str, plural: &str) -> Option<ResourceType> {
-        self.types
+        self.state
             .read()
             .unwrap()
+            .types
             .iter()
             .find(|t| t.group == group && t.plural == plural)
             .cloned()
     }
 
     pub fn find_kind(&self, group: &str, kind: &str) -> Option<ResourceType> {
-        self.types
+        self.state
             .read()
             .unwrap()
+            .types
             .iter()
             .find(|t| t.group == group && t.kind == kind && !t.plural.contains('/'))
             .cloned()
@@ -227,16 +239,27 @@ impl Registry {
     /// Namespaced local resources with a discoverable Scale endpoint, in
     /// discovery order. The HPA resolves a GroupKind to these REST mappings.
     pub(crate) fn scale_resources(&self, group: &str, kind: &str) -> Vec<ResourceType> {
-        self.types.read().unwrap().iter().filter(|rt| {
-            rt.group == group && rt.kind == kind && rt.namespaced && rt.has_scale && !rt.aggregated
-        }).cloned().collect()
+        self.state
+            .read()
+            .unwrap()
+            .types
+            .iter()
+            .filter(|rt| {
+                rt.group == group
+                    && rt.kind == kind
+                    && rt.namespaced
+                    && rt.has_scale
+                    && !rt.aggregated
+            })
+            .cloned()
+            .collect()
     }
 
     /// API groups in registration order, each with its versions (the first
     /// is the preferred one). The core group is `""`.
     pub fn groups(&self) -> Vec<(String, Vec<String>)> {
         let mut groups: Vec<(String, Vec<String>)> = Vec::new();
-        for t in self.types.read().unwrap().iter() {
+        for t in self.state.read().unwrap().types.iter() {
             match groups.iter_mut().find(|(g, _)| *g == t.group) {
                 Some((_, versions)) => {
                     if !versions.contains(&t.version) {
@@ -250,9 +273,10 @@ impl Registry {
     }
 
     pub fn resources(&self, group: &str, version: &str) -> Vec<ResourceType> {
-        self.types
+        self.state
             .read()
             .unwrap()
+            .types
             .iter()
             .filter(|t| t.group == group && t.version == version)
             .cloned()
@@ -260,9 +284,10 @@ impl Registry {
     }
 
     pub fn has_group_version(&self, group: &str, version: &str) -> bool {
-        self.types
+        self.state
             .read()
             .unwrap()
+            .types
             .iter()
             .any(|t| t.group == group && t.version == version)
     }
@@ -272,30 +297,68 @@ impl Registry {
         let types = crd_types(crd)?;
         let group = types[0].group.clone();
         let plural = types[0].plural.clone();
-        let mut all = self.types.write().unwrap();
-        all.retain(|t| !(t.custom && t.group == group && t.plural == plural));
-        all.extend(types);
+        let mut state = self.state.write().unwrap();
+        state
+            .types
+            .retain(|t| !(t.custom && t.group == group && t.plural == plural));
+        state.types.extend(types);
         Ok(())
     }
 
     pub(crate) fn replace_custom(&self, types: Vec<ResourceType>) {
-        let mut all = self.types.write().unwrap();
-        all.retain(|resource| !resource.custom);
-        all.extend(types);
+        let mut state = self.state.write().unwrap();
+        state.types.retain(|resource| !resource.custom);
+        state.types.extend(types);
     }
 
-    /// Replace the resources an extension API server serves for a group
-    /// version (none: it is gone or unavailable).
+    /// Publish successful discovery, including a group version with no resources.
     pub fn set_aggregated(&self, group: &str, version: &str, types: Vec<ResourceType>) {
-        let mut all = self.types.write().unwrap();
-        all.retain(|t| !(t.aggregated && t.group == group && t.version == version));
-        all.extend(types);
+        self.update_aggregated(group, version, Some(types));
+    }
+
+    pub(super) fn update_aggregated(
+        &self,
+        group: &str,
+        version: &str,
+        types: Option<Vec<ResourceType>>,
+    ) {
+        let mut state = self.state.write().unwrap();
+        state
+            .types
+            .retain(|t| !(t.aggregated && t.group == group && t.version == version));
+        let key = (group.to_owned(), version.to_owned());
+        if let Some(types) = types {
+            state.types.extend(types);
+            state.discovered.insert(key);
+        } else {
+            state.discovered.remove(&key);
+        }
+    }
+
+    pub(super) fn discovered_resources(
+        &self,
+        group: &str,
+        version: &str,
+    ) -> (Vec<ResourceType>, bool) {
+        let state = self.state.read().unwrap();
+        let resources = state
+            .types
+            .iter()
+            .filter(|t| t.group == group && t.version == version)
+            .cloned()
+            .collect();
+        let discovered = state
+            .discovered
+            .iter()
+            .any(|(g, v)| g == group && v == version);
+        (resources, discovered)
     }
 
     pub fn unregister_crd(&self, group: &str, plural: &str) {
-        self.types
+        self.state
             .write()
             .unwrap()
+            .types
             .retain(|t| !(t.custom && t.group == group && t.plural == plural));
     }
 }

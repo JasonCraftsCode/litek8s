@@ -241,7 +241,10 @@ fn pod_metric_replicas(
     let mut total = 0i128;
     for item in items {
         let reference = &item["describedObject"];
-        let name = util::s(reference, "/name");
+        let name = reference["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .context("the adapter returned a Pod metric without a valid describedObject.name")?;
         let Some((pod, seen)) = by_name.get_mut(name) else {
             continue;
         };
@@ -725,10 +728,31 @@ mod tests {
         ] {
             assert!(evaluate(&[good.clone(), invalid]).is_err());
         }
+        let low = [good, item("b", "0", fresh)];
         assert_eq!(
-            evaluate(&[good, item("unselected", "bad", fresh)])?.replicas,
-            2
+            evaluate(&[
+                low[0].clone(),
+                low[1].clone(),
+                item("unselected", "bad", fresh)
+            ])?
+            .replicas,
+            1
         );
+        let mut unnamed = item("unselected", "1", fresh);
+        unnamed["describedObject"]
+            .as_object_mut()
+            .unwrap()
+            .remove("name");
+        for malformed in [
+            unnamed,
+            json!({"describedObject": {"name": 42}}),
+            item("", "1", fresh),
+        ] {
+            let error = evaluate(&[low[0].clone(), low[1].clone(), malformed])
+                .err()
+                .expect("an unidentified series must prevent a downscale");
+            assert!(error.to_string().contains("describedObject.name"));
+        }
         Ok(())
     }
 

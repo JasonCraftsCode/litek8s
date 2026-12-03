@@ -290,7 +290,7 @@ pub fn aggregated(state: &ApiState, core: bool) -> Value {
             let versions: Vec<Value> = versions
                 .iter()
                 .map(|v| {
-                    let types = state.registry.resources(&g, v);
+                    let (types, discovered) = state.registry.discovered_resources(&g, v);
                     let entries: Vec<_> = types
                         .iter()
                         .filter_map(|rt| rt.legacy_discovery.as_ref())
@@ -300,7 +300,7 @@ pub fn aggregated(state: &ApiState, core: bool) -> Value {
                     } else {
                         extension_resources(&entries)
                     };
-                    let freshness = if aggregator::is_metric_group(&g) && types.is_empty() {
+                    let freshness = if aggregator::is_metric_group(&g) && !discovered {
                         "Stale"
                     } else {
                         "Current"

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -28,7 +28,7 @@ pub(crate) const PLURAL: &str = "horizontalpodautoscalers";
 const COMPONENT: &str = "horizontal-pod-autoscaler";
 const INTERVAL: Duration = Duration::from_secs(15);
 const AGGREGATE_POLL: Duration = Duration::from_millis(250);
-const MAX_AGGREGATE_REQUESTS: usize = 4;
+const MAX_METRIC_COLLECTIONS: usize = 4;
 
 struct Request {
     plan: Arc<Plan>,
@@ -51,10 +51,20 @@ struct Entry {
 
 /// Lives in the leader-owned work queue. Dropping that queue also cancels
 /// its pending extension API requests.
-#[derive(Default)]
 pub(crate) struct Controller {
     history: HashMap<(String, String), Entry>,
     requests: HashMap<(String, String), Request>,
+    collection_slots: Arc<Semaphore>,
+}
+
+impl Default for Controller {
+    fn default() -> Self {
+        Self {
+            history: HashMap::new(),
+            requests: HashMap::new(),
+            collection_slots: Arc::new(Semaphore::new(MAX_METRIC_COLLECTIONS)),
+        }
+    }
 }
 
 impl Controller {
@@ -98,13 +108,18 @@ impl Controller {
                 }
             }
         }
-        if self.requests.len() < MAX_AGGREGATE_REQUESTS {
+        if self.requests.len() < MAX_METRIC_COLLECTIONS
+            && let Ok(slot) = self.collection_slots.clone().try_acquire_owned()
+        {
             let (send, received) = oneshot::channel();
             let plan = Arc::new(plan);
             let collect = plan
                 .clone()
                 .prepare_collection(api.clone(), namespace.to_owned());
             let task = tokio::spawn(async move {
+                // An aborted collection still occupies its slot until the
+                // task drops its in-flight requests.
+                let _slot = slot;
                 let _ = send.send(collect.await);
             });
             self.requests.insert(

@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
+use hyper::client::conn::http1::{self, SendRequest};
 use hyper::header::{CONNECTION, HOST, TRANSFER_ENCODING, UPGRADE};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -96,13 +97,17 @@ pub(crate) fn preferred_metric_service(
         .max_by_key(|(version, api)| (version_priority(api), kube_version(version)))
 }
 
-/// Send one request to the extension server behind `api`.
-async fn send(
+/// Open an HTTP connection and prepare the request for the extension server.
+async fn connect(
     state: &ApiState,
     api: &Value,
-    request: Request<Full<Bytes>>,
+    mut request: Request<Full<Bytes>>,
     user: Option<&UserInfo>,
-) -> Result<Response<Incoming>> {
+) -> Result<(
+    Request<Full<Bytes>>,
+    SendRequest<Full<Bytes>>,
+    impl Future<Output = hyper::Result<()>> + Send + use<>,
+)> {
     let ns = util::s(api, "/spec/service/namespace");
     let name = util::s(api, "/spec/service/name");
     let port = api
@@ -130,11 +135,7 @@ async fn send(
     let io =
         admission::tls_dial_with_identity(state, &backend, &server_name, ca, insecure, identity)
             .await?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let mut request = request;
+    let (sender, conn) = http1::handshake(TokioIo::new(io)).await?;
     let headers = request.headers_mut();
     headers.insert(HOST, server_name.parse()?);
     if let Some(user) = user {
@@ -153,6 +154,19 @@ async fn send(
             }
         }
     }
+    Ok((request, sender, conn))
+}
+
+async fn send(
+    state: &ApiState,
+    api: &Value,
+    request: Request<Full<Bytes>>,
+    user: Option<&UserInfo>,
+) -> Result<Response<Incoming>> {
+    let (request, mut sender, conn) = connect(state, api, request, user).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
     Ok(sender.send_request(request).await?)
 }
 
@@ -247,6 +261,10 @@ pub(crate) async fn adapter_metrics(
     user: &UserInfo,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<Value>> {
+    // Queries queued behind the collection limit share the original deadline.
+    if tokio::time::Instant::now() >= deadline {
+        bail!("the metric adapter timed out");
+    }
     let user = metrics_proxy_user(state, api, Some(user))
         .context("the metric adapter requires verified TLS for autoscaler authentication")?;
     let uri: hyper::Uri = path.parse()?;
@@ -263,7 +281,7 @@ pub(crate) async fn adapter_metrics(
         } else {
             "MetricValueList"
         };
-        let mut list = metric_response(send(state, api, request, Some(user)).await?).await?;
+        let mut list = read_metrics(state, api, request, Some(user)).await?;
         if list["kind"] != kind {
             bail!("expected {kind} from the metric adapter");
         }
@@ -274,6 +292,30 @@ pub(crate) async fn adapter_metrics(
     })
     .await
     .context("the metric adapter timed out")?
+}
+
+async fn read_metrics(
+    state: &ApiState,
+    api: &Value,
+    request: Request<Full<Bytes>>,
+    user: Option<&UserInfo>,
+) -> Result<Value> {
+    let (request, mut sender, conn) = connect(state, api, request, user).await?;
+    // Poll the driver with the response so dropping the collection also
+    // closes the socket, including while an adapter stalls in the body.
+    let response = async {
+        let response = sender.send_request(request).await?;
+        metric_response(response).await
+    };
+    tokio::pin!(response);
+    tokio::select! {
+        biased;
+        result = &mut response => result,
+        result = conn => {
+            result?;
+            response.await
+        }
+    }
 }
 
 async fn metric_response(response: Response<Incoming>) -> Result<Value> {
@@ -319,7 +361,7 @@ pub(crate) async fn pod_metrics(
     .header(CONNECTION, "close")
     .body(Full::new(Bytes::new()))?;
     tokio::time::timeout(Duration::from_secs(5), async {
-        let mut list = metric_response(send(state, api, request, None).await?).await?;
+        let mut list = read_metrics(state, api, request, None).await?;
         if list["kind"] != "PodMetricsList" {
             bail!("expected a PodMetricsList from the resource metrics APIService");
         }
@@ -364,7 +406,17 @@ async fn discover(
             util::s(api, "/spec/service/name")
         );
     }
-    Ok(types_of(&serde_json::from_slice(&bytes)?, group, version))
+    let list: Value = serde_json::from_slice(&bytes)?;
+    if is_metric_group(group)
+        && (list["kind"] != "APIResourceList"
+            || list["groupVersion"] != format!("{group}/{version}")
+            || !list
+                .get("resources")
+                .is_some_and(|resources| resources.is_array() || resources.is_null()))
+    {
+        bail!("expected an APIResourceList for {group}/{version}");
+    }
+    Ok(types_of(&list, group, version))
 }
 
 /// Resource types from an APIResourceList (subresources become flags).
@@ -436,8 +488,12 @@ async fn check(state: &ApiState, api: &Value) -> Option<(String, String)> {
     let ns = util::s(api, "/spec/service/namespace");
     let name = util::s(api, "/spec/service/name");
     let (ok, reason, message) = if state.get_object("", "services", ns, name).is_none() {
-        state.registry.set_aggregated(&group, &version, Vec::new());
-        (false, "ServiceNotFound", format!("service/{name} in \"{ns}\" is not present"))
+        state.registry.update_aggregated(&group, &version, None);
+        (
+            false,
+            "ServiceNotFound",
+            format!("service/{name} in \"{ns}\" is not present"),
+        )
     } else {
         match discover(state, api, &group, &version).await {
             Ok(types) => {
@@ -445,8 +501,12 @@ async fn check(state: &ApiState, api: &Value) -> Option<(String, String)> {
                 (true, "Passed", "all checks passed".to_string())
             }
             Err(e) => {
-                state.registry.set_aggregated(&group, &version, Vec::new());
-                let reason = if format!("{e:#}").contains("endpoints") { "MissingEndpoints" } else { "FailedDiscoveryCheck" };
+                state.registry.update_aggregated(&group, &version, None);
+                let reason = if format!("{e:#}").contains("endpoints") {
+                    "MissingEndpoints"
+                } else {
+                    "FailedDiscoveryCheck"
+                };
                 (false, reason, format!("{e:#}"))
             }
         }
@@ -460,12 +520,11 @@ async fn check(state: &ApiState, api: &Value) -> Option<(String, String)> {
 
 /// What the API server serves itself for a group version no APIService
 /// delegates: the resource metrics API from the observability store.
-fn local_types(state: &ApiState, group: &str, version: &str) -> Vec<ResourceType> {
-    if group == resource_metrics::GROUP && version == resource_metrics::VERSION && state.obs.get().is_some() {
-        resource_metrics::types()
-    } else {
-        Vec::new()
-    }
+fn local_types(state: &ApiState, group: &str, version: &str) -> Option<Vec<ResourceType>> {
+    (group == resource_metrics::GROUP
+        && version == resource_metrics::VERSION
+        && state.obs.get().is_some())
+    .then(resource_metrics::types)
 }
 
 /// The availability loop.
@@ -483,8 +542,11 @@ pub async fn run(state: Arc<ApiState>) {
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    let gv = (util::s(api, "/spec/group").to_string(), util::s(api, "/spec/version").to_string());
-                    state.registry.set_aggregated(&gv.0, &gv.1, Vec::new());
+                    let gv = (
+                        util::s(api, "/spec/group").to_string(),
+                        util::s(api, "/spec/version").to_string(),
+                    );
+                    state.registry.update_aggregated(&gv.0, &gv.1, None);
                     if let Some(current) = state.get_object(GROUP, PLURAL, "", &util::name(api)) {
                         set_available(&state, &current, false, "FailedDiscoveryCheck", "availability check timed out");
                     }
@@ -493,7 +555,7 @@ pub async fn run(state: Arc<ApiState>) {
             }
         }
         for (group, version) in served.difference(&now) {
-            state.registry.set_aggregated(group, version, local_types(&state, group, version));
+            state.registry.update_aggregated(group, version, local_types(&state, group, version));
         }
         served = now;
         tokio::time::sleep(Duration::from_secs(if served.is_empty() { 2 } else { 1 })).await;
@@ -516,7 +578,8 @@ mod tests {
         state
             .registry
             .set_aggregated(CUSTOM_METRICS, "v1beta2", types);
-        let legacy = super::super::discovery::resource_list(&state.registry, CUSTOM_METRICS, "v1beta2");
+        let legacy =
+            super::super::discovery::resource_list(&state.registry, CUSTOM_METRICS, "v1beta2");
         assert_eq!(legacy["resources"], list["resources"]);
 
         let discovery = super::super::discovery::aggregated(&state, false);
@@ -535,6 +598,129 @@ mod tests {
             assert_eq!(subresources[0]["verbs"], json!(["get"]));
             assert_eq!(subresources[0]["responseKind"]["kind"], "MetricValueList");
         }
+    }
+
+    #[tokio::test]
+    async fn empty_adapter_discovery_is_current_until_the_check_fails() -> Result<()> {
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use tokio::{net::TcpListener, task::JoinSet};
+
+        use super::super::discovery;
+
+        let state = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
+        let cert = rcgen::generate_simple_self_signed(vec!["adapter.default.svc".into()])?;
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        )?;
+        state.create_object(
+            "",
+            "services",
+            Some("default"),
+            json!({
+                "metadata": {"name": "adapter"}, "spec": {"ports": [{"port": 443}]}
+            }),
+        )?;
+        state.create_object("", "endpoints", Some("default"), json!({
+            "metadata": {"name": "adapter"},
+            "subsets": [{"addresses": [{"ip": "127.0.0.1"}], "ports": [{"port": backend.local_addr()?.port()}]}]
+        }))?;
+        let register = |version: &str, priority| {
+            state.create_object(GROUP, PLURAL, None, json!({
+                "metadata": {"name": format!("{version}.{CUSTOM_METRICS}")},
+                "spec": {"group": CUSTOM_METRICS, "version": version,
+                    "groupPriorityMinimum": 100, "versionPriority": priority,
+                    "service": {"name": "adapter", "namespace": "default", "port": 443},
+                    "caBundle": base64::engine::general_purpose::STANDARD.encode(cert.cert.pem())}
+            }))
+        };
+        let preferred = register("v1beta1", 200)?;
+        let fallback = register("v1beta2", 100)?;
+        let mut server = JoinSet::new();
+        server.spawn(async move {
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            for (version, status, resources) in [
+                ("v1beta2", StatusCode::OK, json!([
+                    {"name":"pods/queue_depth","kind":"MetricValueList","namespaced":true,"verbs":["get"]}
+                ])),
+                ("v1beta1", StatusCode::OK, json!([])),
+                ("v1beta1", StatusCode::SERVICE_UNAVAILABLE, json!([])),
+            ] {
+                let io = acceptor.accept(backend.accept().await?.0).await?;
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let resources = resources.clone();
+                    async move {
+                        assert_eq!(request.uri().path(), format!("/apis/{CUSTOM_METRICS}/{version}"));
+                        let list = json!({
+                            "kind": "APIResourceList",
+                            "groupVersion": format!("{CUSTOM_METRICS}/{version}"),
+                            "resources": resources,
+                        });
+                        let mut response = Response::new(Full::new(Bytes::from(list.to_string())));
+                        *response.status_mut() = status;
+                        response.headers_mut().insert(CONNECTION, "close".parse().unwrap());
+                        Ok::<_, std::convert::Infallible>(response)
+                    }
+                });
+                http1::Builder::new().serve_connection(TokioIo::new(io), service).await?;
+            }
+            anyhow::Ok(())
+        });
+
+        let versions = || {
+            discovery::aggregated(&state, false)["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["metadata"]["name"] == CUSTOM_METRICS)
+                .unwrap()["versions"]
+                .clone()
+        };
+        check(&state, &fallback).await.unwrap();
+        check(&state, &preferred).await.unwrap();
+        let current = versions();
+        assert_eq!(
+            current[0],
+            json!({"version": "v1beta1", "resources": [], "freshness": "Current"})
+        );
+        assert_eq!(current[1]["version"], "v1beta2");
+        assert_eq!(current[1]["freshness"], "Current");
+        assert_eq!(current[1]["resources"][0]["resource"], "pods");
+        let service = service_for(&state, CUSTOM_METRICS, "v1beta1").unwrap();
+        assert_eq!(service["status"]["conditions"][0]["status"], "True");
+        assert_eq!(
+            discovery::group(&state, CUSTOM_METRICS).unwrap()["preferredVersion"]["version"],
+            "v1beta1"
+        );
+        assert_eq!(
+            preferred_metric_service(&state, CUSTOM_METRICS, &["v1beta2", "v1beta1"])
+                .unwrap()
+                .0,
+            "v1beta1"
+        );
+
+        check(&state, &preferred).await.unwrap();
+        let after_failure = versions();
+        assert_eq!(
+            after_failure[0],
+            json!({"version": "v1beta1", "resources": [], "freshness": "Stale"})
+        );
+        assert_eq!(after_failure[1], current[1]);
+        let service = service_for(&state, CUSTOM_METRICS, "v1beta1").unwrap();
+        assert_eq!(
+            service["status"]["conditions"][0]["reason"],
+            "FailedDiscoveryCheck"
+        );
+        server.join_next().await.unwrap()??;
+        Ok(())
     }
 
     #[tokio::test]

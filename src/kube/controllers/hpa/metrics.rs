@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::future::join_all;
+use futures_util::{StreamExt, stream};
 use tokio::time::Instant;
 
 use serde_json::{Value, json};
@@ -15,6 +15,7 @@ use super::{adapter, api as hpa_api, util};
 const ACCOUNT: &str = "horizontal-pod-autoscaler";
 const ACCOUNT_NS: &str = "kube-system";
 const ROLE: &str = "system:litek8s:hpa-resource-metrics";
+const MAX_REQUESTS_PER_COLLECTION: usize = 4;
 
 /// Keep the controller's deadline and sample validation independent of the
 /// metrics provider and compare against the lifetime of each live Pod.
@@ -329,7 +330,8 @@ impl Plan {
                     _ => self.local_resource(&api, &namespace),
                 }
             };
-            let queries = self.adapter.iter().map(|(index, query)| {
+            let queries = (0..self.adapter.len()).map(|position| {
+                let (index, query) = &self.adapter[position];
                 let api = &api;
                 let user = &user;
                 async move {
@@ -344,10 +346,14 @@ impl Plan {
                     (*index, result)
                 }
             });
-            let ((resource, resource_max_age), adapter) = tokio::join!(resource, join_all(queries));
+            let adapter_slots = MAX_REQUESTS_PER_COLLECTION - usize::from(self.resource.is_some());
+            let adapter = stream::iter(queries)
+                .buffer_unordered(adapter_slots)
+                .collect();
+            let ((resource, resource_max_age), adapter) = tokio::join!(resource, adapter);
             Samples {
                 resource,
-                adapter: adapter.into_iter().collect(),
+                adapter,
                 resource_max_age,
             }
         }
@@ -358,6 +364,216 @@ impl Plan {
 mod tests {
     use super::*;
     use base64::Engine;
+
+    fn register_adapter(
+        api: &ApiState,
+        name: &str,
+        group: &str,
+        version: &str,
+        listener: &tokio::net::TcpListener,
+        ca: &str,
+    ) -> anyhow::Result<()> {
+        api.create_object(
+            "",
+            "services",
+            Some("default"),
+            json!({
+                "metadata": {"name": name}, "spec": {"ports": [{"port": 443}]}
+            }),
+        )?;
+        api.create_object("", "endpoints", Some("default"), json!({
+            "metadata": {"name": name},
+            "subsets": [{"addresses": [{"ip": "127.0.0.1"}], "ports": [{"port": listener.local_addr()?.port()}]}]
+        }))?;
+        register_metrics_api(api, name, group, version, ca)
+    }
+
+    fn register_metrics_api(
+        api: &ApiState,
+        name: &str,
+        group: &str,
+        version: &str,
+        ca: &str,
+    ) -> anyhow::Result<()> {
+        api.create_object("apiregistration.k8s.io", "apiservices", None, json!({
+            "metadata": {"name": format!("{version}.{group}")},
+            "spec": {"group": group, "version": version, "groupPriorityMinimum": 100, "versionPriority": 100,
+                "service": {"name": name, "namespace": "default", "port": 443},
+                "caBundle": base64::engine::general_purpose::STANDARD.encode(ca)}
+        }))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adapter_http_requests_are_bounded_and_cancelled_with_the_collection()
+    -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        use http_body_util::StreamBody;
+        use hyper::{
+            Response,
+            body::{Bytes, Frame},
+            server::conn::http1,
+            service::service_fn,
+        };
+        use hyper_util::rt::TokioIo;
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use tokio::{net::TcpListener, sync::mpsc, task::JoinSet, time::timeout};
+
+        use super::super::{Controller, MAX_METRIC_COLLECTIONS};
+
+        struct ActiveRequest {
+            count: Arc<AtomicUsize>,
+            activity: mpsc::UnboundedSender<bool>,
+        }
+
+        impl Drop for ActiveRequest {
+            fn drop(&mut self) {
+                self.count.fetch_sub(1, Relaxed);
+                let _ = self.activity.send(false);
+            }
+        }
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let cert = rcgen::generate_simple_self_signed(vec!["adapter.default.svc".into()])?;
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        )?;
+        register_adapter(
+            &api,
+            "adapter",
+            aggregator::EXTERNAL_METRICS,
+            "v1beta1",
+            &listener,
+            &cert.cert.pem(),
+        )?;
+
+        register_metrics_api(
+            &api,
+            "adapter",
+            resource_metrics::GROUP,
+            resource_metrics::VERSION,
+            &cert.cert.pem(),
+        )?;
+
+        let (activity, mut events) = mpsc::unbounded_channel();
+        let count = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut server = JoinSet::<std::io::Result<()>>::new();
+        server.spawn({
+            let count = count.clone();
+            let peak = peak.clone();
+            async move {
+                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+                let mut connections = JoinSet::new();
+                loop {
+                    let (socket, _) = match listener.accept().await {
+                        Ok(connection) => connection,
+                        Err(error) => return Err(error),
+                    };
+                    let acceptor = acceptor.clone();
+                    let activity = activity.clone();
+                    let count = count.clone();
+                    let peak = peak.clone();
+                    connections.spawn(async move {
+                        let io = acceptor.accept(socket).await?;
+                        let service = service_fn(move |_| {
+                            let count = count.clone();
+                            let peak = peak.clone();
+                            let activity = activity.clone();
+                            async move {
+                                peak.fetch_max(count.fetch_add(1, Relaxed) + 1, Relaxed);
+                                let _ = activity.send(true);
+                                let active = ActiveRequest { count, activity };
+                                // Send headers, then hold the request open in the body.
+                                let stalled = stream::poll_fn(move |_| {
+                                    let _ = &active;
+                                    std::task::Poll::<
+                                        Option<Result<Frame<Bytes>, std::convert::Infallible>>,
+                                    >::Pending
+                                });
+                                Ok::<_, std::convert::Infallible>(Response::new(StreamBody::new(
+                                    stalled,
+                                )))
+                            }
+                        });
+                        // Cancelling the client may close the socket without a TLS shutdown.
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(io), service)
+                            .await;
+                        anyhow::Ok(())
+                    });
+                }
+            }
+        });
+
+        let external = (0..MAX_REQUESTS_PER_COLLECTION + 2)
+            .map(|i| json!({"type": "External", "external": {"metric": {"name": format!("backlog-{i}")}}}))
+            .collect::<Vec<_>>();
+        let external_only = json!({"spec": {"metrics": external}});
+        let mut mixed = external;
+        mixed.push(json!({"type": "Resource", "resource": {"name": "cpu"}}));
+        let mixed = json!({"spec": {"metrics": mixed}});
+        let mut controller = Controller::default();
+        let start = |controller: &mut Controller, index| {
+            let hpa = if index == 0 { &external_only } else { &mixed };
+            assert!(
+                controller
+                    .samples(&api, "default", &format!("hpa-{index}"), hpa, "")
+                    .is_none()
+            );
+        };
+        let limit = MAX_REQUESTS_PER_COLLECTION * MAX_METRIC_COLLECTIONS;
+        let prompt = Duration::from_secs(1);
+        start(&mut controller, 0);
+        for _ in 0..MAX_REQUESTS_PER_COLLECTION {
+            assert_eq!(timeout(prompt, events.recv()).await?, Some(true));
+        }
+        assert!(
+            timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(peak.load(Relaxed), MAX_REQUESTS_PER_COLLECTION);
+        for index in 1..=MAX_METRIC_COLLECTIONS {
+            start(&mut controller, index);
+        }
+        for _ in MAX_REQUESTS_PER_COLLECTION..limit {
+            assert_eq!(timeout(prompt, events.recv()).await?, Some(true));
+        }
+        assert!(
+            timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(peak.load(Relaxed), limit);
+
+        controller.forget("default", "hpa-0");
+        start(&mut controller, MAX_METRIC_COLLECTIONS);
+        assert_eq!(controller.requests.len(), MAX_METRIC_COLLECTIONS - 1);
+        for _ in 0..MAX_REQUESTS_PER_COLLECTION {
+            assert_eq!(timeout(prompt, events.recv()).await?, Some(false));
+        }
+        drop(controller);
+        for _ in MAX_REQUESTS_PER_COLLECTION..limit {
+            assert_eq!(timeout(prompt, events.recv()).await?, Some(false));
+        }
+        assert_eq!(count.load(Relaxed), 0);
+        assert_eq!(peak.load(Relaxed), limit);
+        assert!(
+            timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn slow_metric_does_not_starve_a_healthy_metric_in_either_order() -> anyhow::Result<()> {
@@ -389,24 +605,7 @@ mod tests {
             ("slow", aggregator::CUSTOM_METRICS, "v1beta2", &slow),
             ("healthy", aggregator::EXTERNAL_METRICS, "v1beta1", &healthy),
         ] {
-            api.create_object(
-                "",
-                "services",
-                Some("default"),
-                json!({
-                    "metadata": {"name": name}, "spec": {"ports": [{"port": 443}]}
-                }),
-            )?;
-            api.create_object("", "endpoints", Some("default"), json!({
-                "metadata": {"name": name},
-                "subsets": [{"addresses": [{"ip": "127.0.0.1"}], "ports": [{"port": listener.local_addr()?.port()}]}]
-            }))?;
-            api.create_object("apiregistration.k8s.io", "apiservices", None, json!({
-                "metadata": {"name": format!("{version}.{group}")},
-                "spec": {"group": group, "version": version, "groupPriorityMinimum": 100, "versionPriority": 100,
-                    "service": {"name": name, "namespace": "default", "port": 443},
-                    "caBundle": base64::engine::general_purpose::STANDARD.encode(cert.cert.pem())}
-            }))?;
+            register_adapter(&api, name, group, version, listener, &cert.cert.pem())?;
         }
 
         // Keep the slow listener open without completing either TLS handshake.
