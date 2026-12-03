@@ -10,6 +10,7 @@ export BENCH_LAN_PORT=${BENCH_LAN_PORT:-47851}
 guest=/home/bench/core-pgo
 unit=litek8s-core-pgo
 nodes=(pgo1 pgo2 pgo3)
+topologies=(shim worker follower single leader)
 
 for vm in "${nodes[@]}"; do
     attached="BENCH_HOST_$vm"
@@ -46,6 +47,22 @@ iface=$(ip -o link | awk -v mac="$mac" '$0 ~ mac {sub(/:$/, "", $2); print $2}')
 test -n "$iface"
 sudo ip link set "$iface" up
 sudo ip address replace "$ip/24" dev "$iface"
+# Give the API server the guest's DNS port on every interface. Older
+# releases advertise the bridge address to local Pods and the LAN address
+# to remote agents, so both addresses need to answer.
+if systemctl is-active --quiet systemd-resolved; then
+    guest_name=$(hostname)
+    if ! getent -s files hosts "$guest_name" >/dev/null; then
+        printf '127.0.1.1 %s\n' "$guest_name" | sudo tee -a /etc/hosts >/dev/null
+    fi
+    sudo install -d -m 0755 /etc/systemd/resolved.conf.d
+    printf '[Resolve]\nDNSStubListener=no\n' |
+        sudo tee /etc/systemd/resolved.conf.d/litek8s-bench.conf >/dev/null
+    if [[ $(readlink -f /etc/resolv.conf) == /run/systemd/resolve/stub-resolv.conf ]]; then
+        sudo ln -sfn /run/systemd/resolve/resolv.conf /etc/resolv.conf
+    fi
+    sudo systemctl restart systemd-resolved
+fi
 if [[ ! -x kubectl ]]; then
     case "$(uname -m)" in aarch64) arch=arm64 ;; x86_64) arch=amd64 ;; *) exit 2 ;; esac
     url=https://dl.k8s.io/release/v1.33.13/bin/linux/$arch/kubectl
@@ -110,16 +127,16 @@ if ! df -P "$dir" | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 < 80) }'; then
     echo "$vm needs disk headroom to keep the workload image cached" >&2
     exit 1
 fi
-args=(apiserver --listen=0.0.0.0:6443 --cluster-dns="$ip:53" --data-dir="$dir/api" --kubeconfig="$dir/kubeconfig")
+args=(apiserver --listen=0.0.0.0:6443 --cluster-dns=0.0.0.0:53 --data-dir="$dir/api" --kubeconfig="$dir/kubeconfig")
 join_env=
-if [[ "$topology" == worker && "$vm" == pgo2 ]]; then
+if [[ "$topology:$vm" == worker:pgo2 ]]; then
     args=(agent --join=https://192.168.77.52:6443)
-elif [[ "$topology" == worker ]]; then
-    args+=(--no-node)
-elif [[ "$topology" == leader && "$vm" == pgo1 ]]; then
-    args+=(--cluster-init)
-elif [[ "$topology" == leader ]]; then
-    args+=(--server=https://192.168.77.52:6443)
+elif [[ "$topology" == leader || "$topology" == follower ]]; then
+    if [[ "$vm" == pgo1 ]]; then
+        args+=(--cluster-init)
+    else
+        args+=(--server=https://192.168.77.52:6443)
+    fi
 fi
 if [[ "$vm" != pgo1 ]]; then
     join_env="EnvironmentFile=$dir/join.env"
@@ -127,7 +144,13 @@ fi
 profile=
 if [[ "$stage" == train && "$vm" == "$measured" ]]; then
     mkdir "$dir/raw"
-    profile="Environment=LLVM_PROFILE_FILE=$dir/raw/$topology-%%p.profraw"
+    if [[ "$topology" == shim ]]; then
+        # The launcher and detached shim inherit the same filename across fork.
+        # LLVM's online merge keeps both processes' counters in that file.
+        profile="Environment=LLVM_PROFILE_FILE=$dir/raw/shim-%%p-%%m.profraw"
+    else
+        profile="Environment=LLVM_PROFILE_FILE=$dir/raw/$topology-%%p.profraw"
+    fi
 fi
 sudo tee "/etc/systemd/system/$unit.service" >/dev/null <<UNIT
 [Service]
@@ -192,21 +215,40 @@ stage_binary() {
     r "$vm" "ln -s '$path' '$case_dir/litek8s'"
 }
 
+capture_shim_profiles() (
+    local vm=$1 main_pid=$2 output=$3 tag=$4 profiles file count=0 pending
+    pending=$(mktemp -d "$output/.shim-profiles.XXXXXXXX")
+    trap 'rm -rf "$pending"' EXIT
+    profiles=$(r "$vm" "sudo find '$case_dir/raw' -maxdepth 1 -type f -size +0c -name 'shim-*.profraw' ! -name 'shim-$main_pid-*' -printf '%f\n'")
+    while IFS= read -r file; do
+        [[ "$file" =~ ^shim-[0-9]+-[0-9]+_[0-9]+\.profraw$ ]] || return 1
+        r "$vm" "sudo cat '$case_dir/raw/$file'" </dev/null > "$pending/shim-$tag-${file#shim-}"
+        test -s "$pending/shim-$tag-${file#shim-}"
+        count=$((count + 1))
+    done <<< "$profiles"
+    if (( count < 8 )); then
+        log "expected at least eight shim profiles, got $count"
+        return 1
+    fi
+    mv "$pending"/*.profraw "$output/raw/"
+    log "captured $count shim profiles from $vm"
+)
+
 run_case() (
-    [[ $# -eq 4 ]] || { echo "usage: $0 run BUILD_DIR STAGE worker|single|leader TAG" >&2; exit 2; }
+    [[ $# -eq 4 ]] || { echo "usage: $0 run BUILD_DIR STAGE TOPOLOGY TAG" >&2; exit 2; }
     local build stage=$2 topology=$3 tag=$4 vm binary profile_pid profile rc=0
     local measured=pgo1 join_token=join-token
     local -a active=(pgo1)
     [[ $tag =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "Invalid tag" >&2; exit 2; }
     case "$topology" in
         worker) active=(pgo1 pgo2); measured=pgo2; join_token=agent-token ;;
-        single) ;;
+        single|shim) ;;
         leader) active=("${nodes[@]}") ;;
-        *) echo "Expected worker, single, or leader" >&2; exit 2 ;;
+        follower) active=("${nodes[@]}"); measured=pgo2 ;;
+        *) echo "Expected shim, worker, follower, single, or leader" >&2; exit 2 ;;
     esac
     case "$stage" in
-        warm|stock|train|optimize) ;;
-        base|head) [[ "$topology" == single ]] || { echo "base/head uses the single-node topology" >&2; exit 2; } ;;
+        warm|stock|train|optimize|optimize-core|optimize-shim|base|head) ;;
         *) echo "Invalid stage" >&2; exit 2 ;;
     esac
     build=$(cd "$1" && pwd)
@@ -217,12 +259,11 @@ run_case() (
     log "$tag ($stage, $topology)"
     wait_for_netns_cleanup
     reset_pod_links
-    if [[ $topology != single ]]; then prepare_lan; fi
+    if (( ${#active[@]} > 1 )); then prepare_lan; fi
     for vm in "${active[@]}"; do
         r "$vm" "umask 077; mkdir -p '$guest/images'; mkdir '$case_dir' && mkdir -p '$case_dir/node/crun' && ln -s '$guest/images' '$case_dir/node/crun/images'"
         binary=$stage
-        if [[ $stage == warm || ( $stage == train && $vm != "$measured" ) ||
-              ( $topology == worker && $vm == pgo1 ) ]]; then
+        if [[ $stage == warm || ( $stage == train && $vm != "$measured" ) ]]; then
             binary=stock
         fi
         stage_binary "$vm" "$build/$binary"
@@ -242,54 +283,91 @@ run_case() (
         tee "$build/results/$tag.tmp" || rc=$?
     if [[ $rc != 0 ]]; then return "$rc"; fi
     wait_for_netns_cleanup
+    if [[ "$topology" == shim && "$stage" != warm ]]; then
+        # The loop reads the guest's cgroup.
+        # shellcheck disable=SC2016
+        r "$measured" 'for _ in $(seq 1 30); do
+            pids=$(sudo cat /sys/fs/cgroup/litek8s/shims/cgroup.procs) || exit 1
+            test -n "$pids" || exit 0
+            sleep 1
+        done
+        echo "Container shims remain after cleanup" >&2
+        exit 1'
+    fi
     if [[ $stage == train ]]; then
-        profile="$build/raw/$topology-$tag-$profile_pid.profraw"
-        r "$measured" "sudo systemctl stop '$unit' && sudo test -s '$case_dir/raw/$topology-$profile_pid.profraw' && sudo cat '$case_dir/raw/$topology-$profile_pid.profraw'" > "$profile.tmp"
-        mv "$profile.tmp" "$profile"
+        r "$measured" "sudo systemctl stop '$unit'"
+        if [[ "$topology" == shim ]]; then
+            capture_shim_profiles "$measured" "$profile_pid" "$build" "$tag"
+        else
+            profile="$build/raw/$topology-$tag-$profile_pid.profraw"
+            r "$measured" "sudo test -s '$case_dir/raw/$topology-$profile_pid.profraw' && sudo cat '$case_dir/raw/$topology-$profile_pid.profraw'" > "$profile.tmp"
+            mv "$profile.tmp" "$profile"
+            log "captured $topology profile from $measured PID $profile_pid"
+        fi
         r "$measured" "sudo rm -rf '$case_dir/raw'"
-        log "captured $topology profile from $measured PID $profile_pid"
     fi
     mv "$build/results/$tag.tmp" "$build/results/$tag.json"
 )
 
-compare() {
-    [[ $# -eq 2 ]] || { echo "usage: $0 compare BUILD_DIR TAG" >&2; exit 2; }
-    local topology stage index
-    for topology in worker single leader; do
+compare_cases() {
+    local build=$1 tag=$2 before=$3 after=$4 topology stage index
+    shift 4
+    for topology in "$@"; do
         index=0
-        for stage in stock optimize optimize stock stock optimize; do
+        for stage in "$before" "$after" "$after" "$before" "$before" "$after"; do
             index=$((index+1))
-            run_case "$1" "$stage" "$topology" "$2-$topology-$index"
+            run_case "$build" "$stage" "$topology" "$tag-$topology-$index"
         done
     done
 }
 
+compare() {
+    [[ $# -eq 2 ]] || { echo "usage: $0 compare BUILD_DIR TAG" >&2; exit 2; }
+    compare_cases "$1" "$2" stock optimize "${topologies[@]}"
+}
+
 pair() {
     [[ $# -eq 2 ]] || { echo "usage: $0 pair BUILD_DIR TAG" >&2; exit 2; }
-    local stage index=0
-    for stage in base head head base base head; do
-        index=$((index+1))
-        run_case "$1" "$stage" single "$2-single-$index"
-    done
+    compare_cases "$1" "$2" base head single
+}
+
+pair_all() {
+    [[ $# -eq 2 ]] || { echo "usage: $0 pair-all BUILD_DIR TAG" >&2; exit 2; }
+    compare_cases "$1" "$2" base head "${topologies[@]}"
+}
+
+compare_shim() {
+    [[ $# -eq 2 ]] || { echo "usage: $0 compare-shim BUILD_DIR TAG" >&2; exit 2; }
+    compare_cases "$1" "$2" optimize-core optimize shim
 }
 
 train() {
     [[ $# -eq 2 ]] || { echo "usage: $0 train BUILD_DIR TAG" >&2; exit 2; }
     local topology
-    for topology in worker single leader; do
+    for topology in "${topologies[@]}"; do
         run_case "$1" train "$topology" "$2-$topology"
     done
+}
+
+warm() {
+    [[ $# -eq 2 ]] || { echo "usage: $0 warm BUILD_DIR TAG" >&2; exit 2; }
+    # Warm every guest under the same co-located server and worker layout.
+    # run_case reuses the cached image when a later scenario changes roles.
+    run_case "$1" warm leader "$2-leader"
 }
 
 case "${1:-}" in
     up) shift; up "$@" ;;
     run) shift; run_case "$@" ;;
     train) shift; train "$@" ;;
+    warm) shift; warm "$@" ;;
     compare) shift; compare "$@" ;;
+    compare-shim) shift; compare_shim "$@" ;;
     pair) shift; pair "$@" ;;
+    pair-all) shift; pair_all "$@" ;;
     down)
         for vm in "${nodes[@]}"; do "$vm_tool" down "$vm"; done
         "$vm_tool" lanhub-stop
         ;;
-    *) echo "usage: $0 up [single|all] | run BUILD_DIR STAGE TOPOLOGY TAG | train BUILD_DIR TAG | compare BUILD_DIR TAG | pair BUILD_DIR TAG | down" >&2; exit 2 ;;
+    *) echo "usage: $0 up [single|all] | run BUILD_DIR STAGE TOPOLOGY TAG | warm BUILD_DIR TAG | train BUILD_DIR TAG | compare BUILD_DIR TAG | compare-shim BUILD_DIR TAG | pair BUILD_DIR TAG | pair-all BUILD_DIR TAG | down" >&2; exit 2 ;;
 esac
