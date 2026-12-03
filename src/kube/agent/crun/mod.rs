@@ -188,14 +188,49 @@ fn read_runtime_meta<T: serde::de::DeserializeOwned>(directory: &Path) -> Result
     }
 }
 
+const STAGED_BUNDLE_PREFIX: &str = ".creating-";
+
+fn is_staged_bundle(entry: &std::fs::DirEntry) -> Result<bool> {
+    Ok(entry.file_name().as_encoded_bytes().starts_with(STAGED_BUNDLE_PREFIX.as_bytes())
+        && entry.file_type()?.is_dir())
+}
+
 fn runtime_records<T: serde::de::DeserializeOwned>(root: &Path) -> Result<Vec<T>> {
     let mut records = Vec::new();
     for entry in std::fs::read_dir(root)? {
-        if let Some(record) = read_runtime_meta(&entry?.path())? {
+        let entry = entry?;
+        if !is_staged_bundle(&entry)? && let Some(record) = read_runtime_meta(&entry.path())? {
             records.push(record);
         }
     }
     Ok(records)
+}
+
+fn discard_staged_bundle(directory: &Path) -> Result<()> {
+    let rootfs = directory.join("rootfs");
+    sys::unmount(&rootfs);
+    anyhow::ensure!(!sys::is_mount_point(&rootfs), "staged rootfs is still mounted: {}", rootfs.display());
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+fn prepare_bundle<T: Serialize>(directory: &Path, prepare: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let parent = directory.parent().context("runtime bundle must have a parent directory")?;
+    let staging = tempfile::Builder::new().prefix(STAGED_BUNDLE_PREFIX).tempdir_in(parent)?.keep();
+    let result = (|| {
+        let meta = prepare(&staging)?;
+        write_json(&staging.join("meta.json"), &meta)?;
+        std::fs::rename(&staging, directory)?;
+        if let Err(error) = File::open(parent).and_then(|file| file.sync_all()) {
+            let _ = discard_staged_bundle(directory);
+            return Err(error.into());
+        }
+        Ok(meta)
+    })();
+    if result.is_err() && staging.exists() {
+        let _ = discard_staged_bundle(&staging);
+    }
+    result
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -241,7 +276,16 @@ impl CrunPods {
         available().map_err(anyhow::Error::msg)?;
         let root = node_dir.join("crun");
         for d in ["containers", "sandboxes", "volumes"] {
-            std::fs::create_dir_all(root.join(d))?;
+            let directory = root.join(d);
+            std::fs::create_dir_all(&directory)?;
+            if d != "volumes" {
+                for entry in std::fs::read_dir(directory)? {
+                    let entry = entry?;
+                    if is_staged_bundle(&entry)? {
+                        discard_staged_bundle(&entry.path())?;
+                    }
+                }
+            }
         }
         let run = PathBuf::from(RUN_DIR);
         for d in ["crun", "console"] {
@@ -699,7 +743,7 @@ impl CrunPods {
             pid,
             etc_files,
             shm: Some(sandbox_dir.join("shm").to_string_lossy().to_string()),
-            mounts: self.resolve_mounts(spec, dir)?,
+            mounts: self.resolve_mounts(spec, &self.container_dir(id))?,
             cgroups_path: cgroup.clone(),
         };
         let mut config = spec::config(&params)?;
@@ -1008,13 +1052,10 @@ impl PodRuntime for CrunPods {
         if let (Some(network), Some(namespace)) = (&self.inner.cni, &meta.netns) {
             meta.cni = Some(network.attachment(&id, PathBuf::from(namespace), spec)?);
         }
-        let prepared = std::fs::create_dir_all(dir.join("shm"))
-            .map_err(anyhow::Error::from)
-            .and_then(|()| write_json(&dir.join("meta.json"), &meta));
-        if let Err(error) = prepared {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(error);
-        }
+        let mut meta = prepare_bundle(&dir, |staging| {
+            std::fs::create_dir(staging.join("shm"))?;
+            Ok(meta)
+        })?;
         let result = async {
             sys::mount_tmpfs(&dir.join("shm"), "mode=1777,size=65536k")?;
             let mut ip = match &self.inner.ipam {
@@ -1102,19 +1143,9 @@ impl PodRuntime for CrunPods {
         }
         let id = image::random_hex(16);
         let dir = self.container_dir(&id);
-        std::fs::create_dir_all(&dir)?;
-        let prepared = self.create_container(&id, &dir, &sandbox, spec, pid).and_then(|meta| {
-            write_json(&dir.join("meta.json"), &meta)?;
-            Ok(meta)
-        });
-        let meta = match prepared {
-            Ok(meta) => meta,
-            Err(e) => {
-                sys::unmount(&dir.join("rootfs"));
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(e);
-            }
-        };
+        let meta = prepare_bundle(&dir, |staging| {
+            self.create_container(&id, staging, &sandbox, spec, pid)
+        })?;
         let started = async {
             subpath::prepare(&dir, &spec.mounts)?;
             let mut cmd = tokio::process::Command::new(if cfg!(target_os = "linux") { "/proc/self/exe" } else { "litek8s" });
@@ -1483,6 +1514,26 @@ impl PodRuntime for CrunPods {
 #[cfg(test)]
 mod device_plugin_teardown_tests {
     use super::*;
+
+    #[test]
+    fn runtime_inventory_ignores_unpublished_bundles() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let directory = parent.path().join("container");
+        let abandoned = parent.path().join(".creating-interrupted");
+        std::fs::create_dir(&abandoned)?;
+        std::fs::write(abandoned.join("meta.json"), b"{")?;
+        prepare_bundle(&directory, |staging| {
+            assert!(runtime_records::<Value>(parent.path())?.is_empty());
+            std::fs::create_dir(staging.join("rootfs"))?;
+            Ok(json!({"id": "container"}))
+        })?;
+        assert!(directory.join("rootfs").is_dir());
+        assert_eq!(runtime_records::<Value>(parent.path())?, [json!({"id": "container"})]);
+        discard_staged_bundle(&abandoned)?;
+        assert!(!abandoned.exists());
+        assert!(directory.join("meta.json").exists());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn device_plugin_crun_teardown_preserves_a_live_container_without_its_shim() -> Result<()> {
