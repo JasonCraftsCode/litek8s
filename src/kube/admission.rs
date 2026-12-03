@@ -182,13 +182,12 @@ fn webhook_matches(api: &ApiState, hook: &Value, a: &Attributes, obj: &Value) ->
 
 /// True when a mutating or validating webhook would be called for this
 /// scale update. The controller isolates that write from the shared loop.
-pub(crate) fn scale_update_calls_webhook(api: &ApiState, rt: &ResourceType, namespace: &str, name: &str, old: &Value, new: &Value) -> bool {
-    let attrs = Attributes { rt, operation: "UPDATE", namespace, name, sub: Some("scale"), old: Some(old), dry_run: false, user: None };
+pub(crate) fn scale_update_calls_webhook(api: &ApiState, attrs: &Attributes, new: &Value) -> bool {
     for plural in ["mutatingwebhookconfigurations", "validatingwebhookconfigurations"] {
         let (configs, _) = api.store().list("admissionregistration.k8s.io", plural, None);
         for config in &configs {
             for hook in config.get("webhooks").and_then(Value::as_array).into_iter().flatten() {
-                if webhook_matches(api, hook, &attrs, new) {
+                if webhook_matches(api, hook, attrs, new) {
                     return true;
                 }
             }
@@ -1011,19 +1010,19 @@ mod tests {
     }
 
     #[test]
-    fn a_scale_webhook_sees_the_replica_change() {
+    fn a_scale_webhook_sees_the_controller_identity_and_replica_change() {
         let api = api();
         let deployments = api.resource("apps", "deployments").unwrap();
         webhook_config(&api, false, "scale", json!([{
             "name": "scale.example.com",
             "rules": [{"operations": ["UPDATE"], "apiGroups": ["apps"], "apiVersions": ["v1"], "resources": ["deployments/scale"]}],
-            "matchConditions": [{"name": "up", "expression": "object.spec.replicas > oldObject.spec.replicas"}]
+            "matchConditions": [{"name": "up", "expression": "object.spec.replicas > oldObject.spec.replicas && request.userInfo.username == 'system:kube-controller-manager' && 'system:authenticated' in request.userInfo.groups"}]
         }]));
         let current = json!({"apiVersion": "autoscaling/v1", "kind": "Scale", "metadata": {"name": "web", "namespace": "default"}, "spec": {"replicas": 1}});
         let mut up = current.clone();
         up["spec"]["replicas"] = json!(3);
-        assert!(!scale_update_calls_webhook(&api, &deployments, "default", "web", &current, &current));
-        assert!(scale_update_calls_webhook(&api, &deployments, "default", "web", &current, &up));
+        assert!(!api.scale_update_is_remote(&deployments, "default", "web", &current, &current));
+        assert!(api.scale_update_is_remote(&deployments, "default", "web", &current, &up));
     }
 
     #[tokio::test]

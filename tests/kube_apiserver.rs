@@ -1468,6 +1468,11 @@ async fn custom_scale_uses_discovered_paths_and_rejects_stale_writes() -> Result
     let (code, response) = post(&addr, crds, crd.clone()).await?;
     assert_eq!(code, 422, "{response}");
     crd["spec"]["versions"][0]["subresources"]["scale"]["specReplicasPath"] = json!(".spec.capacity.desired");
+    let mut v2 = crd["spec"]["versions"][0].clone();
+    v2["name"] = json!("v2");
+    v2["storage"] = json!(false);
+    v2["subresources"]["scale"]["specReplicasPath"] = json!(".spec.replicas");
+    crd["spec"]["versions"].as_array_mut().unwrap().push(v2);
     let (code, response) = post(&addr, crds, crd).await?;
     assert_eq!(code, 201, "{response}");
     let (_, discovery) = get(&addr, version).await?;
@@ -1515,6 +1520,33 @@ async fn custom_scale_uses_discovered_paths_and_rejects_stale_writes() -> Result
         .find(|m| m["manager"] == "scale-test" && m["subresource"] == "scale").unwrap();
     assert_eq!(fields["fieldsV1"], json!({"f:spec": {"f:capacity": {"f:desired": {}}}}));
 
+    // The v2 Scale sees v1's ownership of its logical replica field.
+    let v2_scale = scale_path.replace("/v1/", "/v2/");
+    let apply = format!("{v2_scale}?fieldManager=apply-scale");
+    let config = "apiVersion: autoscaling/v1
+kind: Scale
+metadata: {name: workers}
+spec: {replicas: 6}";
+    let (code, conflict) = call(&addr, "PATCH", &apply, "application/apply-patch+yaml", config).await?;
+    assert_eq!(code, 409, "{conflict}");
+    assert_eq!(conflict["details"]["causes"][0]["field"], ".spec.replicas");
+    assert!(conflict["message"].as_str().unwrap().contains("scale-test"));
+    let (code, updated) = call(&addr, "PATCH", &format!("{apply}&force=true"), "application/apply-patch+yaml", config).await?;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(updated["spec"]["replicas"], 6);
+    let (_, stored) = get(&addr, &target).await?;
+    let entries = stored["metadata"]["managedFields"].as_array().unwrap();
+    assert!(!entries.iter().any(|entry| entry["manager"] == "scale-test"));
+    let applied = entries.iter().find(|entry| entry["manager"] == "apply-scale").unwrap();
+    assert_eq!(applied["apiVersion"], "scaling.example.test/v2");
+    assert_eq!(applied["operation"], "Apply");
+    assert_eq!(applied["subresource"], "scale");
+    assert_eq!(applied["fieldsV1"], json!({"f:spec":{"f:replicas":{}}}));
+    assert!(entries.iter().any(|entry| entry["apiVersion"] == "scaling.example.test/v1"
+        && entry["fieldsV1"].pointer("/f:spec/f:replicas").is_some()
+        && entry["fieldsV1"].pointer("/f:spec/f:capacity/f:pool").is_some()));
+    assert_eq!(stored["spec"]["capacity"], json!({"desired":2,"pool":"edited"}));
+
     let (code, response) = call(&addr, "DELETE", &target, "application/json", "{}").await?;
     assert_eq!(code, 200, "{response}");
     let (code, replacement) = post(&addr, &objects, create(3)).await?;
@@ -1525,5 +1557,68 @@ async fn custom_scale_uses_discovered_paths_and_rejects_stale_writes() -> Result
     let (code, response) = call(&addr, "PUT", &scale_path, "application/json", &current.to_string()).await?;
     assert_eq!(code, 409, "{response}");
     assert_eq!(get(&addr, &scale_path).await?.1["spec"]["replicas"], 3);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn builtin_scale_apply_conflicts_forces_and_shares_ownership() -> Result<()> {
+    let addr = start().await?;
+    let deployments = "/apis/apps/v1/namespaces/default/deployments";
+    let target = format!("{deployments}/ssa");
+    let scale = format!("{target}/scale");
+    let (code, deployment) = post(&addr, &format!("{deployments}?fieldManager=parent"), json!({
+        "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "ssa"},
+        "spec": {
+            "replicas": 2,
+            "selector": {"matchLabels": {"app":"ssa"}},
+            "template": {"metadata":{"labels":{"app":"ssa"}},"spec":{"containers":[{"name":"web","image":"nginx"}]}}
+        }
+    })).await?;
+    assert_eq!(code, 201, "{deployment}");
+
+    let yaml = |replicas| format!("apiVersion: autoscaling/v1
+kind: Scale
+metadata: {{name: ssa}}
+spec: {{replicas: {replicas}}}");
+    let media = "application/apply-patch+yaml";
+    let apply = format!("{scale}?fieldManager=scale-owner");
+    let (code, conflict) = call(&addr, "PATCH", &apply, media, &yaml(5)).await?;
+    assert_eq!(code, 409, "{conflict}");
+    assert_eq!(conflict["details"]["causes"][0]["field"], ".spec.replicas");
+    assert!(conflict["message"].as_str().unwrap().contains("parent"));
+
+    let force = format!("{apply}&force=true");
+    let (code, preview) = call(&addr, "PATCH", &format!("{force}&dryRun=All"), media, &yaml(5)).await?;
+    assert_eq!(code, 200, "{preview}");
+    assert_eq!(preview["spec"]["replicas"], 5);
+    assert_eq!(get(&addr, &target).await?.1["metadata"]["managedFields"], deployment["metadata"]["managedFields"]);
+
+    let (code, result) = call(&addr, "PATCH", &force, media, &yaml(5)).await?;
+    assert_eq!(code, 200, "{result}");
+    let coowner = format!("{scale}?fieldManager=coowner");
+    let (code, same) = call(&addr, "PATCH", &coowner, media, &yaml(5)).await?;
+    assert_eq!(code, 200, "{same}");
+    let (_, stored) = get(&addr, &target).await?;
+    let fields = stored["metadata"]["managedFields"].as_array().unwrap();
+    for manager in ["scale-owner", "coowner"] {
+        let entry = fields.iter().find(|entry| entry["manager"] == manager).unwrap();
+        assert_eq!(entry["operation"], "Apply");
+        assert_eq!(entry["subresource"], "scale");
+        assert_eq!(entry["fieldsV1"], json!({"f:spec":{"f:replicas":{}}}));
+    }
+    let parent = fields.iter().find(|entry| entry["manager"] == "parent").unwrap();
+    assert!(parent["fieldsV1"].pointer("/f:spec/f:replicas").is_none());
+    assert!(parent["fieldsV1"].pointer("/f:spec/f:template").is_some());
+
+    let omit = "apiVersion: autoscaling/v1
+kind: Scale
+metadata: {name: ssa}";
+    let (code, omitted) = call(&addr, "PATCH", &coowner, media, omit).await?;
+    assert_eq!(code, 200, "{omitted}");
+    assert_eq!(omitted["spec"]["replicas"], 5);
+    let (code, omitted) = call(&addr, "PATCH", &apply, media, omit).await?;
+    assert_eq!(code, 200, "{omitted}");
+    assert_eq!(omitted["spec"]["replicas"], 0);
     Ok(())
 }

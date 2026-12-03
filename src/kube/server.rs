@@ -3859,14 +3859,7 @@ impl ApiState {
                 }
             }
         }
-        result.map_err(|e| match e {
-            super::managed::ApplyError::Invalid(msg) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid", msg),
-            super::managed::ApplyError::Conflicts(c) => {
-                let mut err = ApiError::new(StatusCode::CONFLICT, "Conflict", c.message());
-                err.details = Some(json!({"causes": c.causes()}));
-                err
-            }
-        })
+        result.map_err(apply_error)
     }
 
     /// Custom resources: drop fields the schema does not declare, fill in
@@ -4810,12 +4803,6 @@ impl ApiState {
         self.ha.get().map(|cluster| cluster.status().term)
     }
 
-    /// Whether a `Mutation.guard` is safe to replicate. A single server applies
-    /// its own guard. A cluster does only after every member advertises it.
-    pub(crate) fn mutation_guards_replicated(&self) -> bool {
-        self.ha.get().map(|cluster| cluster.mutation_guards_replicated()).unwrap_or(true)
-    }
-
     /// The pod CIDR of a server's own node: allocated by the leader in HA,
     /// so two servers never hand out the same block.
     async fn allocate_local_pod_cidr(&self, node: &str, previous: Option<&str>) -> Result<String> {
@@ -4939,7 +4926,7 @@ impl ApiState {
     /// controller waits for them as it would for an API call.
     #[allow(clippy::too_many_arguments)]
     fn admit_internal(&self, rt: &ResourceType, operation: &'static str, ns: &str, name: &str, sub: Option<&str>, old: Option<&Value>, obj: Value) -> Result<Value, ApiError> {
-        let user = super::rbac::UserInfo { username: INTERNAL_USER.into(), ..Default::default() }.authenticated();
+        let user = controller_user();
         let attrs = admission::Attributes { rt, operation, namespace: ns, name, sub, old, dry_run: false, user: Some(&user) };
         if !admission::webhooks_configured(self) {
             admission::validating_policies(self, &attrs, &obj)?;
@@ -5111,6 +5098,21 @@ impl ApiError {
 const CONTROLLER_MANAGER: &str = "kube-controller-manager";
 /// Who the server's own writes are, to admission (kube-controller-manager's user).
 const INTERNAL_USER: &str = "system:kube-controller-manager";
+
+fn controller_user() -> super::rbac::UserInfo {
+    super::rbac::UserInfo { username: INTERNAL_USER.into(), ..Default::default() }.authenticated()
+}
+
+fn apply_error(e: super::managed::ApplyError) -> ApiError {
+    match e {
+        super::managed::ApplyError::Invalid(msg) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid", msg),
+        super::managed::ApplyError::Conflicts(c) => {
+            let mut err = ApiError::new(StatusCode::CONFLICT, "Conflict", c.message());
+            err.details = Some(json!({"causes": c.causes()}));
+            err
+        }
+    }
+}
 
 /// Store managedFields on an object (none if empty).
 fn set_managed_fields(obj: &mut Value, entries: Vec<super::managed::Entry>) {
@@ -5401,6 +5403,9 @@ mod tests {
     fn scale_req(method: Method, content_type: &str, body: &str) -> Req {
         let mut query = HashMap::new();
         query.insert("fieldManager".into(), "scale-test".into());
+        if content_type == "application/apply-patch+yaml" {
+            query.insert("force".into(), "true".into());
+        }
         Req {
             method,
             path: String::new(),
@@ -5539,7 +5544,7 @@ mod tests {
         let plain = api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/json", r#"{"spec":{"replicas":9}}"#)).await.unwrap_err();
         assert_eq!(plain.code, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_eq!(api.get_object("example.test", "widgets", "default", "one").unwrap()["spec"]["replicas"], 1);
-        api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/apply-patch+yaml", "spec:\n  replicas: 9\n")).await.unwrap();
+        api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/apply-patch+yaml", "apiVersion: autoscaling/v1\nkind: Scale\nspec:\n  replicas: 9\n")).await.unwrap();
         assert_eq!(api.get_object("example.test", "widgets", "default", "one").unwrap()["spec"]["replicas"], 9);
         api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/merge-patch+json", r#"{"spec":{"replicas":3}}"#)).await.unwrap();
         api.scale(&rt, Some("default"), "one", &Method::PATCH, &scale_req(Method::PATCH, "application/json-patch+json", r#"[{"op":"replace","path":"/spec/replicas","value":4}]"#)).await.unwrap();
@@ -5558,7 +5563,7 @@ mod tests {
         assert_eq!(unchanged["spec"]["replicas"], 1);
         assert_eq!(unchanged["spec"]["template"], before["spec"]["template"]);
         assert_eq!(unchanged["metadata"]["managedFields"], before["metadata"]["managedFields"]);
-        api.scale(&deploy, Some("default"), "web", &Method::PATCH, &scale_req(Method::PATCH, "application/apply-patch+yaml", "spec:\n  replicas: 4\n")).await.unwrap();
+        api.scale(&deploy, Some("default"), "web", &Method::PATCH, &scale_req(Method::PATCH, "application/apply-patch+yaml", "apiVersion: autoscaling/v1\nkind: Scale\nspec:\n  replicas: 4\n")).await.unwrap();
         api.scale(&deploy, Some("default"), "web", &Method::PATCH, &scale_req(Method::PATCH, "application/strategic-merge-patch+json", r#"{"spec":{"replicas":5}}"#)).await.unwrap();
         assert_eq!(api.get_object("apps", "deployments", "default", "web").unwrap()["spec"]["replicas"], 5);
 

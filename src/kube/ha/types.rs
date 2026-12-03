@@ -1,13 +1,31 @@
 //! The Raft type configuration of the replicated object store.
 
+use openraft::{Entry, EntryPayload};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::kube::store::{Mutation, StoreError};
 
-/// Members at this generation apply `Mutation.guard`. An older member
-/// ignores that field and can commit a different object at the same index.
-pub const MUTATION_GUARD: u32 = 1;
+/// Wire generations for commit-time checks.
+pub const SINGLE_MUTATION_GUARD: u32 = 1;
+pub const MULTI_MUTATION_GUARD: u32 = 2;
+
+pub fn mutation_generation(mutation: &Mutation) -> u32 {
+    if !mutation.guards.is_empty() || mutation.term.is_some() {
+        MULTI_MUTATION_GUARD
+    } else if mutation.guard.is_some() {
+        SINGLE_MUTATION_GUARD
+    } else {
+        0
+    }
+}
+
+pub fn entry_generation(entry: &Entry<TypeConfig>) -> u32 {
+    match &entry.payload {
+        EntryPayload::Normal(command) => mutation_generation(&command.mutation),
+        _ => 0,
+    }
+}
 
 /// A member of the control plane.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,7 +37,7 @@ pub struct ServerNode {
     /// `host:port` of its Raft listener (default: the API port + 1).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raft: String,
-    /// [`MUTATION_GUARD`] on a process that applies guarded mutations.
+    /// The highest mutation generation this member can apply.
     /// Absent on a member started by an older binary.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub mutation: u32,
@@ -29,33 +47,38 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
-/// True when every member that will apply the log understands guards.
-/// An empty membership does not: there is nobody to agree with.
-pub fn every_member_applies_guards<'a>(nodes: impl IntoIterator<Item = &'a ServerNode>) -> bool {
-    let mut saw = false;
-    for node in nodes {
-        saw = true;
-        if node.mutation < MUTATION_GUARD {
-            return false;
-        }
-    }
-    saw
+/// Check all members, including learners, before proposing a guarded entry.
+pub fn every_member_applies<'a>(nodes: impl IntoIterator<Item = &'a ServerNode>, required: u32) -> bool {
+    let mut nodes = nodes.into_iter().peekable();
+    nodes.peek().is_some() && nodes.all(|node| node.mutation >= required)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kube::store::{MutationKind, ObjectKey, RevisionGuard};
 
     #[test]
-    fn one_old_member_disables_replicated_guards() {
-        let current = ServerNode { name: "a".into(), mutation: MUTATION_GUARD, ..ServerNode::default() };
-        let upgraded = ServerNode { name: "b".into(), mutation: MUTATION_GUARD, ..ServerNode::default() };
-        assert!(every_member_applies_guards([&current, &upgraded]));
-        let old = ServerNode { name: "c".into(), ..ServerNode::default() };
-        assert!(!every_member_applies_guards([&current, &old]));
-        assert!(!every_member_applies_guards(std::iter::empty()));
-        let decoded: ServerNode = serde_json::from_str(r#"{"name":"c","addr":"10.0.0.3:6443"}"#).unwrap();
-        assert_eq!(decoded.mutation, 0);
+    fn mutation_wire_generations_distinguish_single_and_extended_guards() {
+        let key = ObjectKey::new("", "configmaps", "default", "test");
+        let mut mutation = Mutation::new(MutationKind::Update, key.clone(), None, None).unwrap();
+        assert_eq!(mutation_generation(&mutation), 0);
+        let guard = RevisionGuard { key, rv: 1 };
+        mutation.guard = Some(guard.clone());
+        assert_eq!(mutation_generation(&mutation), SINGLE_MUTATION_GUARD);
+        let single = ServerNode { mutation: SINGLE_MUTATION_GUARD, ..Default::default() };
+        let current = ServerNode { mutation: MULTI_MUTATION_GUARD, ..Default::default() };
+        let old: ServerNode = serde_json::from_str(r#"{"name":"old","addr":"10.0.0.3:6443"}"#).unwrap();
+        assert!(every_member_applies([&current, &single], mutation_generation(&mutation)));
+        assert!(!every_member_applies([&current, &old], mutation_generation(&mutation)));
+        mutation.term = Some(4);
+        assert_eq!(mutation_generation(&mutation), MULTI_MUTATION_GUARD);
+        assert!(!every_member_applies([&current, &single], mutation_generation(&mutation)));
+        assert!(every_member_applies([&current], mutation_generation(&mutation)));
+        mutation.term = None;
+        mutation.guards.push(guard);
+        assert_eq!(mutation_generation(&mutation), MULTI_MUTATION_GUARD);
+        assert!(!every_member_applies(std::iter::empty(), mutation_generation(&mutation)));
     }
 }
 

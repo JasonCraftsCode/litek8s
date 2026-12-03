@@ -219,17 +219,18 @@ shortened (`LITEK8S_RAFT_HEARTBEAT_MS=100`); bench/HA.md measures both.
   authenticated (trusted with the cluster secret), so client certificates
   work against any server. Every server derives the same client CA from the
   shared service account key.
-- A Scale write that depends on another object's resourceVersion, or on the
-  Raft term that decided it, carries that fence on the mutation (`guard`,
-  `guards`, and `term`). The state machine checks it when the entry is
-  applied, together with the target's own resourceVersion. An older member
-  ignores those fields and would apply a different result at the same index,
-  so the write is refused until every member has advertised the generation.
-  A joining server sends its own generation; the leader does not copy its
-  generation onto the learner. A member that is already in the cluster
-  advertises the next time it leads. An empty join is generation 0.
-  Finishing the rolling upgrade is the migration. An in-place downgrade does
-  not clear a generation that member advertised, and its `joined` marker
-  skips a new join, so remove the server from the cluster before starting
-  an older binary. Piece 14a encrypts object bytes only; these fence fields
-  stay on the mutation envelope.
+- Scale writes can carry a commit-time fence alongside the target's own
+  resourceVersion. Raft mutation generation 1 supports a single object
+  revision (`guard`). Generation 2 also supports additional revisions
+  (`guards`) and a captured Raft term (`term`). The leader checks the
+  required generation against every voter and learner before proposing
+  the write. Joining servers advertise their own generation, with omission
+  treated as generation 0. Existing servers advertise when they next lead.
+- Before adding an older learner, the leader snapshots and purges any
+  retained log entries the learner cannot apply. The learner catches up
+  through that snapshot before promotion. Raft replication checks the
+  receiving member's generation even when leadership changes.
+- To run an older binary, remove the member and rejoin with a fresh Raft
+  data directory. A restart with the existing `joined` marker retains the
+  generation and log of that membership. Piece 14a encrypts object bytes
+  only. Commit-time checks stay on the mutation envelope.

@@ -12,7 +12,7 @@
 //! over), and removes fields the manager applied before but no longer
 //! applies, unless someone else owns them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{Map, Value, json};
 
@@ -757,6 +757,10 @@ impl Entry {
             && (self.operation == "Apply" || self.api_version == o.api_version)
     }
 
+    fn same_scale_identity(&self, o: &Entry) -> bool {
+        self.manager == o.manager && self.operation == o.operation && self.subresource == o.subresource
+    }
+
     /// How conflicts name a manager.
     fn shown(&self) -> String {
         let mut s = format!("{:?}", self.manager);
@@ -888,54 +892,114 @@ pub struct Request<'a> {
     pub now: &'a str,
 }
 
-/// Record a scale update as ownership of `path` only. Drop `path` from
-/// another entry only when that path is the replica path of the entry's own
-/// version. A v2 scale of `.spec.capacity` therefore leaves a v1 manager's
-/// `.spec.capacity` and `.spec.count` in place. `version_paths` is `None`
-/// for built-in targets, which all scale `.spec.replicas`.
-///
-/// Callers skip this when the replica count is unchanged, so a no-op request
-/// does not transfer ownership.
-pub fn claim_scale(
-    entries: &mut Vec<Entry>,
-    manager: &str,
-    api_version: &str,
-    path: &[String],
-    version_paths: Option<&std::collections::HashMap<String, Vec<String>>>,
-    now: &str,
-) {
-    let path_pe: Vec<Pe> = path.iter().map(|field| Pe::Field(field.clone())).collect();
-    if path_pe.is_empty() {
-        return;
-    }
-    let owns_this_path = |entry: &Entry| match version_paths {
-        None => true,
-        Some(paths) => paths.get(&entry.api_version).is_some_and(|entry_path| entry_path == path),
-    };
-    let mine = |entry: &Entry| {
-        entry.manager == manager && entry.operation == "Update" && entry.subresource == "scale" && entry.api_version == api_version
-    };
-    for entry in entries.iter_mut() {
-        if !mine(entry) && owns_this_path(entry) {
-            entry.set.drop_path(&path_pe);
+/// Each parent manager owns replicas at the path of its own API version.
+pub struct ScaleFields<'a> {
+    pub version_paths: Option<&'a HashMap<String, Vec<String>>>,
+}
+
+impl ScaleFields<'_> {
+    fn path_for(&self, api_version: &str) -> Option<Vec<Pe>> {
+        match self.version_paths {
+            Some(paths) => Some(paths.get(api_version)?.iter().cloned().map(Pe::Field).collect()),
+            None => Some(vec![Pe::Field("spec".into()), Pe::Field("replicas".into())]),
         }
     }
-    let mut set = Set::default();
-    set.insert(&path_pe);
-    if let Some(entry) = entries.iter_mut().find(|entry| mine(entry)) {
-        entry.set = set;
-        entry.time = Some(now.to_string());
-    } else {
-        entries.push(Entry {
-            manager: manager.to_string(),
-            operation: "Update".into(),
-            api_version: api_version.to_string(),
-            time: Some(now.to_string()),
-            subresource: "scale".into(),
-            set,
-        });
+
+    /// The Scale field manager works on the logical replicas field, while
+    /// the parent keeps each owner's original API version and other fields.
+    pub fn apply(
+        &self,
+        current: &Value,
+        config: &Value,
+        entries: &mut Vec<Entry>,
+        req: &Request,
+        force: bool,
+    ) -> Result<Value, ApplyError> {
+        let replicas = [Pe::Field("spec".into()), Pe::Field("replicas".into())];
+        let mut replica_set = Set::default();
+        replica_set.insert(&replicas);
+        let mut projected = Vec::<Entry>::new();
+        for entry in entries.iter() {
+            if self.path_for(&entry.api_version).is_some_and(|path| entry.set.has(&path))
+                && !projected.iter().any(|owner| owner.same_scale_identity(entry))
+            {
+                projected.push(Entry {
+                    api_version: "autoscaling/v1".into(),
+                    set: replica_set.clone(),
+                    ..entry.clone()
+                });
+            }
+        }
+        let scale_fields = |object: &Value| {
+            object.pointer("/spec/replicas").filter(|v| !v.is_null())
+                .map_or_else(|| json!({}), |n| json!({"spec": {"replicas": n}}))
+        };
+        let (merged, owners) = apply(
+            Some(&scale_fields(current)),
+            &scale_fields(config),
+            projected,
+            &Request { api_version: "autoscaling/v1", ..*req },
+            force,
+            Ty::Deduced,
+        )?;
+        for entry in entries.iter_mut() {
+            let Some(path) = self.path_for(&entry.api_version).filter(|path| entry.set.has(path)) else {
+                continue;
+            };
+            if !owners.iter().any(|owner| owner.same_scale_identity(entry)) {
+                entry.set.drop_path(&path);
+            }
+        }
+        let path = self.path_for(req.api_version).expect("the served Scale version has a replica path");
+        for mut owner in owners {
+            if entries.iter().any(|entry| owner.same_scale_identity(entry)
+                && self.path_for(&entry.api_version).is_some_and(|path| entry.set.has(&path)))
+            {
+                continue;
+            }
+            owner.api_version = req.api_version.into();
+            if let Some((entry, path)) = entries.iter_mut().find_map(|entry| {
+                if entry.same_identity(&owner) {
+                    let path = self.path_for(&entry.api_version)?;
+                    return Some((entry, path));
+                }
+                None
+            }) {
+                entry.set.insert(&path);
+                entry.time = owner.time;
+            } else {
+                owner.set = Set::default();
+                owner.set.insert(&path);
+                entries.push(owner);
+            }
+        }
+        entries.retain(|entry| !entry.set.is_empty());
+        Ok(merged.pointer("/spec/replicas").cloned().unwrap_or(json!(0)))
     }
-    entries.retain(|entry| !entry.set.is_empty());
+
+    /// Ordinary Scale updates take the replicas field when its value changes.
+    pub fn claim(&self, entries: &mut Vec<Entry>, req: &Request) {
+        let mut me = Entry {
+            manager: req.manager.into(),
+            operation: "Update".into(),
+            api_version: req.api_version.into(),
+            time: Some(req.now.into()),
+            subresource: req.scope.subresource.into(),
+            set: Set::default(),
+        };
+        for entry in entries.iter_mut() {
+            if !entry.same_identity(&me)
+                && let Some(path) = self.path_for(&entry.api_version)
+            {
+                entry.set.drop_path(&path);
+            }
+        }
+        if let Some(path) = self.path_for(req.api_version) {
+            me.set.insert(&path);
+        }
+        entries.retain(|entry| !entry.set.is_empty() && !entry.same_identity(&me));
+        entries.push(me);
+    }
 }
 
 /// managedFields after an update (create, update, patch) from `old` to
@@ -1120,8 +1184,12 @@ mod tests {
         assert_eq!(e[1].set.to_fields_v1(), json!({"f:data": {"f:j": {}, "f:k": {}}}));
     }
 
+    fn scale_request<'a>(manager: &'a str, api_version: &'a str) -> Request<'a> {
+        Request { manager, api_version, scope: Scope { subresource: "scale", has_status: true }, now: "t1" }
+    }
+
     #[test]
-    fn claim_scale_owns_only_the_replica_path() {
+    fn scale_update_owns_only_the_replica_path() {
         let mut converter = Set::default();
         converter.insert(&[Pe::Field("spec".into()), Pe::Field("note".into())]);
         converter.insert(&[Pe::Field("spec".into()), Pe::Field("replicas".into())]);
@@ -1133,7 +1201,8 @@ mod tests {
             subresource: String::new(),
             set: converter,
         }];
-        claim_scale(&mut entries, "horizontal-pod-autoscaler", "example.test/v1", &["spec".into(), "replicas".into()], None, "t1");
+        ScaleFields { version_paths: None }
+            .claim(&mut entries, &scale_request("horizontal-pod-autoscaler", "example.test/v1"));
         let converter = entries.iter().find(|entry| entry.manager == "converter").unwrap();
         assert!(converter.set.has(&[Pe::Field("spec".into()), Pe::Field("note".into())]));
         assert!(!converter.set.has(&[Pe::Field("spec".into()), Pe::Field("replicas".into())]));
@@ -1142,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn claim_scale_keeps_another_versions_fields() {
+    fn scale_update_transfers_replicas_across_versions() {
         let mut v1 = Set::default();
         v1.insert(&[Pe::Field("spec".into()), Pe::Field("count".into())]);
         v1.insert(&[Pe::Field("spec".into()), Pe::Field("capacity".into())]);
@@ -1158,9 +1227,10 @@ mod tests {
             ("example.test/v1".to_string(), vec!["spec".to_string(), "count".to_string()]),
             ("example.test/v2".to_string(), vec!["spec".to_string(), "capacity".to_string()]),
         ]);
-        claim_scale(&mut entries, "horizontal-pod-autoscaler", "example.test/v2", &["spec".into(), "capacity".into()], Some(&paths), "t1");
+        ScaleFields { version_paths: Some(&paths) }
+            .claim(&mut entries, &scale_request("horizontal-pod-autoscaler", "example.test/v2"));
         let kubectl = entries.iter().find(|entry| entry.manager == "kubectl").unwrap();
-        assert!(kubectl.set.has(&[Pe::Field("spec".into()), Pe::Field("count".into())]));
+        assert!(!kubectl.set.has(&[Pe::Field("spec".into()), Pe::Field("count".into())]));
         assert!(kubectl.set.has(&[Pe::Field("spec".into()), Pe::Field("capacity".into())]));
         let scale = entries.iter().find(|entry| entry.subresource == "scale").unwrap();
         assert!(scale.set.has(&[Pe::Field("spec".into()), Pe::Field("capacity".into())]));

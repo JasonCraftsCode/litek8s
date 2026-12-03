@@ -46,6 +46,7 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use openraft::error::{ClientWriteError, RaftError};
+use openraft::raft::ClientWriteResponse;
 use openraft::{ChangeMembers, Config, Raft, ServerState, SnapshotPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -63,6 +64,8 @@ const PROPOSE_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Raft request bodies (log entries carry whole objects).
 const MAX_RPC_BYTES: usize = 512 << 20;
+
+type WriteResponse = Result<ClientWriteResponse<TypeConfig>, RaftError<u64, ClientWriteError<u64, ServerNode>>>;
 
 tokio::task_local! {
     /// Set while the leader-only singletons run: their writes must not be
@@ -104,6 +107,7 @@ pub struct Cluster {
     leader: watch::Receiver<bool>,
     /// One membership change at a time.
     membership_lock: tokio::sync::Mutex<()>,
+    log: log::LogReader,
     /// When the leader last reached this server (ms since `started`).
     leader_contact: AtomicU64,
     started: std::time::Instant,
@@ -313,6 +317,7 @@ impl Cluster {
         }
         let log = log::LogStore::open(&raft_dir.join("log"))?;
         let raft_slot = log.raft_slot();
+        let log_reader = log.reader();
         let state_machine = sm::StateMachine::open(&snap_dir, store.clone())?;
         let peers = Arc::new(Peers::new(ca_pem, secret)?);
         // Raft runs on threads of its own: a burst of API work (a chart's
@@ -348,7 +353,7 @@ impl Cluster {
             .context("failed to start raft")?;
         // The log store pauses ticks while it saves a vote.
         let _ = raft_slot.set(raft.clone());
-        let me = ServerNode { name: opts.name.clone(), addr: opts.advertise.clone(), raft: opts.advertise_raft.clone(), mutation: types::MUTATION_GUARD };
+        let me = ServerNode { name: opts.name.clone(), addr: opts.advertise.clone(), raft: opts.advertise_raft.clone(), mutation: types::MULTI_MUTATION_GUARD };
         if fresh && opts.cluster_init {
             raft.initialize(BTreeMap::from([(id, me.clone())])).await.context("failed to initialize the cluster")?;
             raft.wait(Some(Duration::from_secs(30)))
@@ -398,6 +403,7 @@ impl Cluster {
             reads: ReadBatcher::default(),
             leader: leader_rx,
             membership_lock: Default::default(),
+            log: log_reader,
             leader_contact: AtomicU64::new(0),
             started: std::time::Instant::now(),
             me: me.clone(),
@@ -437,7 +443,7 @@ impl Cluster {
             name: self.name.clone(),
             addr: self.addr.clone(),
             raft: self.raft_addr.clone(),
-            mutation: types::MUTATION_GUARD,
+            mutation: types::MULTI_MUTATION_GUARD,
         };
         let mut delay = Duration::from_secs(1);
         loop {
@@ -610,16 +616,17 @@ impl Cluster {
             let remaining = deadline - now;
             let leader = self.leader_id();
             if leader == Some(self.id) {
-                match tokio::time::timeout(remaining, self.raft.client_write(cmd.clone())).await {
+                match tokio::time::timeout(remaining, self.write_command(cmd.clone())).await {
                     Err(_) => return Err(StoreError::Unavailable("timed out waiting for the write to commit".into())),
-                    Ok(Ok(resp)) => return resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into()))),
-                    Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => {
+                    Ok(Err(e)) => return Err(e),
+                    Ok(Ok(Ok(resp))) => return resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into()))),
+                    Ok(Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))))) => {
                         if leader_only {
                             return Err(StoreError::Unavailable("this server is no longer the leader".into()));
                         }
                         last_error = "leadership changed".into();
                     }
-                    Ok(Err(e)) => last_error = e.to_string(),
+                    Ok(Ok(Err(e))) => last_error = e.to_string(),
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
@@ -648,6 +655,26 @@ impl Cluster {
                 }
             }
         }
+    }
+
+    async fn write_command(&self, cmd: Command) -> Result<WriteResponse, StoreError> {
+        let required = types::mutation_generation(&cmd.mutation);
+        if required == 0 {
+            return Ok(self.raft.client_write(cmd).await);
+        }
+        let cluster = self.me.upgrade().ok_or_else(|| StoreError::Unavailable("this server is shutting down".into()))?;
+        // Keep the membership lock until Raft answers, even if the client
+        // times out or a controller drops its in-flight request.
+        self.runtime.spawn(async move {
+            let _membership = cluster.membership_lock.lock().await;
+            let supported = cluster.raft.with_raft_state(move |state| {
+                types::every_member_applies(state.membership_state.effective().membership().nodes().map(|(_, node)| node), required)
+            }).await.map_err(|e| StoreError::Unavailable(e.to_string()))?;
+            if !supported {
+                return Err(StoreError::Conflict);
+            }
+            Ok(cluster.raft.client_write(cmd).await)
+        }).await.map_err(|e| StoreError::Unavailable(e.to_string()))?
     }
 
     /// The linearizable read barrier: returns once this server's store
@@ -775,8 +802,14 @@ impl Cluster {
         let _one_at_a_time = self.membership_lock.lock().await;
         let membership = self.raft.metrics().borrow().membership_config.membership().clone();
         if membership.voter_ids().any(|v| v == req.id) {
+            if membership.get_node(&req.id).is_some_and(|node| req.mutation < node.mutation) {
+                bail!("server {} must be removed before joining with an older binary", req.name);
+            }
             return Ok(());
         }
+        // Do this before adding the learner, since replication starts at
+        // AddLearner. A snapshot can transfer the effects of newer commands.
+        let snapshot_floor = self.prepare_learner_log(req.mutation).await?;
         // The same server with a fresh data dir: drop its old identity.
         let stale: BTreeSet<u64> = membership.nodes().filter(|(id, n)| **id != req.id && (n.name == req.name || n.addr == req.addr)).map(|(id, _)| *id).collect();
         if !stale.is_empty() {
@@ -789,9 +822,31 @@ impl Cluster {
         self.raft
             .add_learner(req.id, ServerNode { name: req.name.clone(), addr: req.addr.clone(), raft: req.raft.clone(), mutation: req.mutation }, true)
             .await?;
+        if let Some(floor) = snapshot_floor {
+            self.raft.wait(Some(READ_TIMEOUT)).metrics(|m| {
+                m.replication.as_ref().and_then(|r| r.get(&req.id).copied().flatten()).is_some_and(|id| id.index >= floor)
+            }, "learner installs a snapshot covering guarded entries").await?;
+        }
         self.raft.change_membership(ChangeMembers::AddVoterIds(BTreeSet::from([req.id])), false).await?;
         eprintln!("apiserver: server {} is a voter", req.name);
         Ok(())
+    }
+
+    async fn prepare_learner_log(&self, generation: u32) -> Result<Option<u64>> {
+        if generation >= types::MULTI_MUTATION_GUARD {
+            return Ok(None);
+        }
+        if let Some(index) = self.log.last_incompatible(generation) {
+            let wait = self.raft.wait(Some(READ_TIMEOUT));
+            wait.applied_index_at_least(Some(index), "apply guarded log entries before admitting a learner").await?;
+            if self.raft.metrics().borrow().snapshot.is_none_or(|snap| snap.index < index) {
+                self.raft.trigger().snapshot().await?;
+                wait.metrics(|m| m.snapshot.is_some_and(|snap| snap.index >= index), "snapshot guarded log entries").await?;
+            }
+            self.raft.trigger().purge_log(index).await?;
+            wait.metrics(|m| m.purged.is_some_and(|purged| purged.index >= index), "purge guarded log entries").await?;
+        }
+        Ok(self.raft.metrics().borrow().purged.map(|id| id.index))
     }
 
     async fn remove_member(&self, name: &str) -> Result<()> {
@@ -831,26 +886,19 @@ impl Cluster {
 }
 
 impl Cluster {
-    /// Every current member applies `Mutation.guard`. A missing generation
-    /// is an older binary, or a member that has not led since it upgraded.
-    pub fn mutation_guards_replicated(&self) -> bool {
-        let metrics = self.raft.metrics();
-        let metrics = metrics.borrow();
-        types::every_member_applies_guards(metrics.membership_config.membership().nodes().map(|(_, node)| node))
-    }
-
     /// Publish this process's guard generation. `SetNodes` replaces this
     /// member's record and leaves every other member in place.
     async fn advertise_mutation_guard(&self) -> Result<()> {
+        let _membership = self.membership_lock.lock().await;
         let metrics = self.raft.metrics().borrow().clone();
         let membership = metrics.membership_config.membership();
         let Some(mut node) = membership.nodes().find(|(id, _)| **id == self.id).map(|(_, node)| node.clone()) else {
             return Ok(());
         };
-        if node.mutation >= types::MUTATION_GUARD {
+        if node.mutation >= types::MULTI_MUTATION_GUARD {
             return Ok(());
         }
-        node.mutation = types::MUTATION_GUARD;
+        node.mutation = types::MULTI_MUTATION_GUARD;
         self.raft.change_membership(ChangeMembers::SetNodes(BTreeMap::from([(self.id, node)])), false).await?;
         Ok(())
     }
@@ -1044,13 +1092,14 @@ pub async fn serve(state: &Arc<ApiState>, mut req: Request<Incoming>) -> Respons
             if !cluster.is_leader() {
                 return not_leader(&cluster);
             }
-            match cluster.raft.client_write(cmd).await {
-                Ok(resp) => {
+            match cluster.write_command(cmd).await {
+                Err(e) => json_reply(StatusCode::OK, &ProposeAnswer { result: Err(e), index: 0 }),
+                Ok(Ok(resp)) => {
                     let result = resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into())));
                     json_reply(StatusCode::OK, &ProposeAnswer { result, index: resp.log_id.index })
                 }
-                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => not_leader(&cluster),
-                Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+                Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => not_leader(&cluster),
+                Ok(Err(e)) => error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
             }
         }
         (Method::POST, "/readindex") => {
@@ -1244,7 +1293,52 @@ mod tests {
         assert_eq!(old.mutation, 0);
         let recorded = types::ServerNode { name: old.name, addr: old.addr, raft: old.raft, mutation: old.mutation };
         assert_eq!(recorded.mutation, 0);
-        assert!(!types::every_member_applies_guards([&recorded]));
+        assert!(!types::every_member_applies([&recorded], types::SINGLE_MUTATION_GUARD));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn older_learner_snapshot_covers_retained_guarded_entries() -> Result<()> {
+        use crate::kube::store::{MutationKind, ObjectKey, RevisionGuard, resource_version};
+
+        let dir = tempfile::tempdir()?;
+        let tls = crate::kube::tls::ServerTls::load_or_create(None, [1; 32])?;
+        let store = Arc::new(Store::open(None)?);
+        let cluster = Cluster::start(&Options {
+            data_dir: dir.path().into(),
+            name: "leader".into(),
+            advertise: "127.0.0.1:0".into(),
+            advertise_raft: "127.0.0.1:0".into(),
+            cluster_init: true,
+            join: None,
+        }, store.clone(), tls.ca_pem(), "test").await?;
+        let key = |name| ObjectKey::new("", "configmaps", "default", name);
+        let object = |name, value| json!({"metadata": {"name": name}, "data": {"value": value}});
+        let target = key("target");
+        let dependency = key("dependency");
+        let guard = cluster.propose(Mutation::new(MutationKind::Create, dependency.clone(), Some(object("dependency", "1")), None).unwrap(), true).await.unwrap();
+        let created = cluster.propose(Mutation::new(MutationKind::Create, target.clone(), Some(object("target", "1")), None).unwrap(), true).await.unwrap();
+        let mut single = Mutation::new(MutationKind::Update, target.clone(), Some(object("target", "2")), resource_version(&created)).unwrap();
+        single.guard = Some(RevisionGuard { key: dependency, rv: resource_version(&guard).unwrap() });
+        let applied = cluster.propose(single.clone(), true).await.unwrap();
+        let single_index = cluster.log.last_incompatible(0).unwrap();
+        assert!(cluster.log.last_incompatible(types::SINGLE_MUTATION_GUARD).is_none());
+
+        let mut extended = single;
+        extended.object = Some(serde_json::value::to_raw_value(&object("target", "3"))?);
+        extended.expected_rv = resource_version(&applied);
+        extended.term = Some(cluster.status().term);
+        cluster.propose(extended, true).await.unwrap();
+        let extended_index = cluster.log.last_incompatible(types::SINGLE_MUTATION_GUARD).unwrap();
+        assert!(extended_index > single_index);
+
+        assert!(cluster.prepare_learner_log(types::MULTI_MUTATION_GUARD).await?.is_none());
+        assert_eq!(cluster.prepare_learner_log(types::SINGLE_MUTATION_GUARD).await?, Some(extended_index));
+        assert!(cluster.log.last_incompatible(0).is_none());
+        let restored = Arc::new(Store::open(None)?);
+        sm::StateMachine::open(&dir.path().join("raft/snapshots"), restored.clone())?;
+        assert_eq!(restored.get(&target), store.get(&target));
+        assert_eq!(restored.current_rv(), store.current_rv());
+        Ok(())
     }
 
     #[test]

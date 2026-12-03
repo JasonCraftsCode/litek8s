@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::kube::store::{CommitFence, RevisionGuard};
-use crate::kube::{aggregator, registry::ScalePaths};
+use crate::kube::{aggregator, managed, registry::ScalePaths};
 
 #[derive(Clone, Copy)]
 enum ScaleWrite<'a> {
@@ -25,12 +25,6 @@ fn scale_patch_supported(custom: bool, media: &str) -> bool {
     if custom { common } else { common || media == SCALE_STRATEGIC_PATCH }
 }
 
-/// A CRD mapping or an HPA decision is only safe when the commit itself can
-/// reject a newer revision or a later Raft term.
-pub(crate) fn commit_fence_allowed(needs_fence: bool, replicated: bool) -> bool {
-    !needs_fence || replicated
-}
-
 #[derive(Clone)]
 pub(crate) struct ScaleSnapshot {
     key: ObjectKey,
@@ -43,6 +37,10 @@ pub(crate) struct ScaleSnapshot {
 }
 
 impl ScaleSnapshot {
+    fn scale_fields(&self, rt: &ResourceType) -> managed::ScaleFields<'_> {
+        managed::ScaleFields { version_paths: rt.custom.then_some(&self.replica_paths) }
+    }
+
     pub(crate) fn is_deleting(&self) -> bool {
         super::super::controllers::util::is_deleting(&self.object)
     }
@@ -108,7 +106,12 @@ impl ApiState {
     /// A scale write that calls a conversion or admission webhook. Built-in
     /// and custom targets both leave the shared controller loop for that.
     pub(crate) fn scale_update_is_remote(&self, rt: &ResourceType, namespace: &str, name: &str, old: &Value, new: &Value) -> bool {
-        self.scale_write_needs_webhook(rt) || admission::scale_update_calls_webhook(self, rt, namespace, name, old, new)
+        let user = controller_user();
+        let attrs = admission::Attributes {
+            rt, operation: "UPDATE", namespace, name, sub: Some("scale"),
+            old: Some(old), dry_run: false, user: Some(&user),
+        };
+        self.scale_write_needs_webhook(rt) || admission::scale_update_calls_webhook(self, &attrs, new)
     }
 
     pub(crate) async fn load_scale(
@@ -189,7 +192,7 @@ impl ApiState {
             return Err(ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "UnsupportedMediaType", message));
         }
         let apply_yaml = *method == Method::PATCH && media == SCALE_APPLY_YAML;
-        if apply_yaml && req.q("fieldManager").is_none() {
+        if apply_yaml && req.q("fieldManager").is_none_or(str::is_empty) {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Invalid",
@@ -200,6 +203,24 @@ impl ApiState {
             serde_yaml::from_slice(&req.body).map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?
         } else {
             parse_body(req)?
+        };
+        if apply_yaml {
+            if body["apiVersion"] != "autoscaling/v1" || body["kind"] != "Scale" {
+                return Err(ApiError::bad_request("apply requires an autoscaling/v1 Scale"));
+            }
+            if body.get("spec").is_some_and(|spec| !spec.is_null() && !spec.is_object()) {
+                return Err(ApiError::bad_request("scale spec must be an object"));
+            }
+            if body.pointer("/metadata/managedFields").is_some_and(|m| !m.is_null()) {
+                return Err(ApiError::bad_request("metadata.managedFields must be nil"));
+            }
+        } else if *method == Method::PATCH && req.q("force").is_some() {
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid", "force is only supported for apply patch"));
+        }
+        let force = match req.q("force") {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(ApiError::bad_request("invalid force value")),
         };
         let json_patch = *method == Method::PATCH && media == SCALE_JSON_PATCH;
         let strategic_patch = *method == Method::PATCH && media == SCALE_STRATEGIC_PATCH;
@@ -213,7 +234,7 @@ impl ApiState {
             if first_uid.get_or_insert_with(|| uid.clone()) != uid {
                 return Err(ApiError::from_store(StoreError::Conflict, rt, name));
             }
-            let desired = if *method == Method::PUT {
+            let mut desired = if *method == Method::PUT {
                 body.clone()
             } else {
                 let mut desired = current.clone();
@@ -238,8 +259,23 @@ impl ApiState {
             };
             check_scale_preconditions(rt, &snapshot, &desired, explicit_rv)?;
             let can_retry = explicit_rv.is_none();
+            let fields = if apply_yaml {
+                let mut entries = managed::decode(&snapshot.object);
+                let request = managed::Request {
+                    manager: req.q("fieldManager").unwrap(),
+                    api_version: &rt.api_version(),
+                    scope: managed::Scope { subresource: "scale", has_status: rt.has_status },
+                    now: &now_rfc3339(),
+                };
+                desired["spec"]["replicas"] = snapshot.scale_fields(rt).apply(
+                    current, &body, &mut entries, &request, force,
+                ).map_err(apply_error)?;
+                Some(entries)
+            } else {
+                None
+            };
             match self
-                .write_scale(rt, &snapshot, desired, ScaleWrite::Http(req))
+                .write_scale(rt, &snapshot, desired, ScaleWrite::Http(req), fields)
                 .await
             {
                 Ok(view) => return Ok(json_response(StatusCode::OK, &view)),
@@ -269,7 +305,7 @@ impl ApiState {
     ) -> Result<(), ApiError> {
         let mut desired = snapshot.view()?.clone();
         desired["spec"]["replicas"] = json!(replicas);
-        self.write_scale(rt, snapshot, desired, ScaleWrite::Hpa { hpa, epoch })
+        self.write_scale(rt, snapshot, desired, ScaleWrite::Hpa { hpa, epoch }, None)
             .await
             .map(|_| ())
     }
@@ -280,17 +316,14 @@ impl ApiState {
         snapshot: &ScaleSnapshot,
         desired: Value,
         write: ScaleWrite<'_>,
+        apply_fields: Option<Vec<managed::Entry>>,
     ) -> Result<Value, ApiError> {
         let key = &snapshot.key;
         let conflict = || ApiError::from_store(StoreError::Conflict, rt, &key.name);
         let expected = resource_version(&snapshot.object).ok_or_else(conflict)?;
         let old = &snapshot.object;
         let current = &snapshot.view;
-        let hpa_user = super::super::rbac::UserInfo {
-            username: INTERNAL_USER.into(),
-            ..Default::default()
-        }
-        .authenticated();
+        let hpa_user = controller_user();
         let (user, dry_run) = match write {
             ScaleWrite::Http(req) => (req.user.as_ref(), req.dry_run()),
             ScaleWrite::Hpa { .. } => {
@@ -348,25 +381,25 @@ impl ApiState {
             return Ok(view);
         }
 
-        let manager = match write {
-            ScaleWrite::Http(req) => Self::manager_of(req),
-            ScaleWrite::Hpa { .. } => "horizontal-pod-autoscaler".into(),
-        };
-        let replica_path = match &snapshot.paths {
-            Some(paths) => paths.spec.clone(),
-            None => vec!["spec".into(), "replicas".into()],
-        };
-        // prepare_update drops managedFields. An unchanged count puts them
-        // back untouched: claiming the replica path would take unrelated
-        // versioned fields on a no-op request.
-        if current.pointer("/spec/replicas").and_then(Value::as_i64) == Some(replicas) {
+        if let Some(entries) = apply_fields {
+            set_managed_fields(&mut new, entries);
+        } else if current.pointer("/spec/replicas").and_then(Value::as_i64) == Some(replicas) {
+            // An ordinary update of the existing value leaves ownership alone.
             if let Some(fields) = old.pointer("/metadata/managedFields") {
                 new["metadata"]["managedFields"] = fields.clone();
             }
         } else {
-            let mut entries = crate::kube::managed::decode(old);
-            let version_paths = rt.custom.then_some(&snapshot.replica_paths);
-            crate::kube::managed::claim_scale(&mut entries, &manager, &rt.api_version(), &replica_path, version_paths, &now_rfc3339());
+            let manager = match write {
+                ScaleWrite::Http(req) => Self::manager_of(req),
+                ScaleWrite::Hpa { .. } => "horizontal-pod-autoscaler".into(),
+            };
+            let mut entries = managed::decode(old);
+            snapshot.scale_fields(rt).claim(&mut entries, &managed::Request {
+                manager: &manager,
+                api_version: &rt.api_version(),
+                scope: managed::Scope { subresource: "scale", has_status: rt.has_status },
+                now: &now_rfc3339(),
+            });
             set_managed_fields(&mut new, entries);
         }
         let new = self.to_storage(rt, new).await?;
@@ -396,14 +429,6 @@ impl ApiState {
             }
             let Some(rv) = resource_version(hpa) else { return Err(conflict()) };
             hpa_guard = Some((hpa_key, rv, epoch));
-        }
-        let needs_fence = snapshot.definition.is_some() || hpa_guard.is_some();
-        if !commit_fence_allowed(needs_fence, self.mutation_guards_replicated()) {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "Conflict",
-                "the scale write cannot be committed until every server applies commit-time checks",
-            ));
         }
         let mut fence = CommitFence::default();
         if let Some((definition, rv)) = &snapshot.definition {
@@ -611,16 +636,4 @@ fn project(
         "spec": {"replicas": spec},
         "status": {"replicas": status, "selector": selector},
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::commit_fence_allowed;
-
-    #[test]
-    fn a_fence_is_refused_until_every_member_can_apply_it() {
-        assert!(!commit_fence_allowed(true, false));
-        assert!(commit_fence_allowed(true, true));
-        assert!(commit_fence_allowed(false, false));
-    }
 }
