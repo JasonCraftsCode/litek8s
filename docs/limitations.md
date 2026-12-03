@@ -23,8 +23,8 @@ Honest list; more in [skills/litek8s/references/differences.md](../skills/litek8
   agents talk to the server over their own authenticated connection);
   client certificate revocation (certificates are valid for ten years; to
   cut one off, rotate the client CA by replacing `<data-dir>/sa.key`, which
-  also invalidates every service account token); APIService backends with TLS
-  verification disabled receive no front-proxy identity. The escalation check compares rules
+  also invalidates every service account token). Front-proxy identity requires verified
+  backend TLS. The escalation check compares rules
   one by one (a role whose verbs are covered by several of the author's
   rules together may be refused). Sign your own users' certificates with
   `<data-dir>/client-ca.{crt,key}` (an Ed25519 CA; `extendedKeyUsage =

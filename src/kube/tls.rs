@@ -59,6 +59,7 @@ pub struct ServerTls {
     /// Signs client certificates (the admin kubeconfig's).
     client_ca: ClientCa,
     metrics_proxy_ca: String,
+    legacy_proxy_ca: String,
     metrics_proxy_cert: CertificateDer<'static>,
     metrics_proxy_key: PrivateKeyDer<'static>,
     /// The same, with X25519 as the only key exchange group (see `accept`).
@@ -73,8 +74,8 @@ pub const RAFT_ALPN: &[u8] = b"litek8s-raft";
 
 impl ServerTls {
     /// The serving certificate from `<data_dir>/tls.json` (created if
-    /// missing) and the client CA derived from `client_ca_seed`.
-    pub fn load_or_create(data_dir: Option<&Path>, client_ca_seed: [u8; 32]) -> Result<Self> {
+    /// missing) and the client and front-proxy CAs derived from the cluster signer.
+    pub fn load_or_create(data_dir: Option<&Path>, signer: &super::sa_token::TokenSigner) -> Result<Self> {
         if let Some(dir) = data_dir {
             std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
         }
@@ -99,35 +100,40 @@ impl ServerTls {
                 fresh
             }
         };
-        Self::from_stored(stored, data_dir, client_ca_seed)
+        Self::from_stored(stored, data_dir, signer)
     }
 
     pub(super) fn generate_identity() -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&generate()?)?)
     }
 
-    pub(super) fn from_identity(identity: &[u8], client_ca_seed: [u8; 32]) -> Result<Self> {
+    pub(super) fn from_identity(identity: &[u8], signer: &super::sa_token::TokenSigner) -> Result<Self> {
         let stored: Stored = serde_json::from_slice(identity)?;
         let cert = base64::engine::general_purpose::STANDARD.decode(&stored.cert_der)?;
         anyhow::ensure!(has_authority_key_identifier(&cert), "the existing serving certificate needs upgrading before enabling multi-server etcd");
-        Self::from_stored(stored, None, client_ca_seed)
+        Self::from_stored(stored, None, signer)
     }
 
-    fn from_stored(stored: Stored, data_dir: Option<&Path>, client_ca_seed: [u8; 32]) -> Result<Self> {
+    fn from_stored(stored: Stored, data_dir: Option<&Path>, signer: &super::sa_token::TokenSigner) -> Result<Self> {
         let b64 = base64::engine::general_purpose::STANDARD;
         let cert = CertificateDer::from(b64.decode(&stored.cert_der)?);
         let ca = CertificateDer::from(b64.decode(&stored.ca_der)?);
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(b64.decode(&stored.key_der)?));
+        let client_ca_seed = signer.seed("client-ca");
         let client_ca = ClientCa::derive(client_ca_seed)?;
-        // Trust forwarded identities under a separate CA shared across HA servers.
-        let proxy_seed = ring::hmac::sign(
+        let proxy_ca = ClientCa::derive_named(
+            signer.seed("aggregation-front-proxy-ca"),
+            "litek8s-aggregation-proxy-ca",
+        )?;
+        // Recognize the earlier managed bundle so upgrades can replace it.
+        let legacy_seed = ring::hmac::sign(
             &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &client_ca_seed),
             b"litek8s metrics front proxy CA",
         );
-        let proxy_ca = ClientCa::derive_named(
-            proxy_seed.as_ref().try_into().expect("SHA-256 length"),
+        let legacy_proxy_ca = ClientCa::derive_named(
+            legacy_seed.as_ref().try_into().expect("SHA-256 length"),
             "litek8s-metrics-proxy-ca",
-        )?;
+        )?.cert_pem();
         let (proxy_cert, proxy_key) = proxy_ca.issue(METRICS_PROXY_USER, None)?;
         if let Some(dir) = data_dir {
             client_ca.write_files(dir)?;
@@ -156,6 +162,7 @@ impl ServerTls {
             config,
             client_ca,
             metrics_proxy_ca: proxy_ca.cert_pem(),
+            legacy_proxy_ca,
             metrics_proxy_cert: CertificateDer::from_pem_slice(proxy_cert.as_bytes())?,
             metrics_proxy_key: PrivateKeyDer::from_pem_slice(proxy_key.as_bytes())?,
             x25519: build(x25519)?,
@@ -197,6 +204,10 @@ impl ServerTls {
 
     pub(crate) fn metrics_proxy_ca(&self) -> &str {
         &self.metrics_proxy_ca
+    }
+
+    pub(crate) fn legacy_proxy_ca(&self) -> &str {
+        &self.legacy_proxy_ca
     }
 
     pub(crate) fn metrics_proxy_identity(&self) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {

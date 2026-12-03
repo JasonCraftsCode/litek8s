@@ -24,9 +24,9 @@ Lista honesta; hay más en [skills/litek8s/references/differences.md](../../skil
   su propia conexión autenticada); revocación de certificados de cliente (los
   certificados valen por diez años; para anular uno, rota la CA de clientes
   reemplazando `<data-dir>/sa.key`, lo que también invalida todos los tokens de
-  service account); los API servers agregados (metrics-server) no reciben
-  identidad front-proxy, así que su autorización delegada ve peticiones
-  anónimas; el chequeo de escalamiento compara las reglas una por una (un rol
+  service account). Los servidores de API agregados reciben la identidad del
+  front-proxy cuando el backend usa TLS verificado. El chequeo de escalamiento
+  compara las reglas una por una (un rol
   cuyos verbos están cubiertos por varias reglas del autor en conjunto puede
   ser rechazado). Firma los certificados de tus propios usuarios con
   `<data-dir>/client-ca.{crt,key}` (una CA Ed25519; `extendedKeyUsage =

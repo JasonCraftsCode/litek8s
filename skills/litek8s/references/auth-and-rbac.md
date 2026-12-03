@@ -29,7 +29,7 @@ on 127.0.0.1). Full guide: `litek8s://docs/auth.md`.
 | a pod/controller gets `403 Forbidden ... cannot <verb> resource ...` | its service account has no Role for that (worked only because everyone was admin) | add a Role/RoleBinding (or ClusterRole/Binding) for exactly that access; verify with `kubectl auth can-i <verb> <resource> -n <ns> --as=system:serviceaccount:<ns>:<sa>` |
 | unsure what will break before enforcing | — | run `RBAC-audit` for a day, then `journalctl -u litek8s-server | grep "RBAC-audit: DENY"` on the server |
 | want to see denials in `RBAC` mode | — | `journalctl -u litek8s-server | grep -E "RBAC: forbidden|authentication failed"` (one line per user and kind of access) |
-| metrics-server (aggregated API) answers 403 | no front-proxy identity yet | use the built-in `metrics.k8s.io` (delete metrics-server's APIService) |
+| an aggregated API answers 403 | the extension rejected the forwarded user or its APIService disables backend TLS verification | configure the APIService CA bundle and check the extension’s delegated authorization |
 
 Cluster-scope bindings to `admin`/`edit` (CI runners, workflow servers) now
 really grant reading Secrets in every namespace: suggest RoleBindings instead.
