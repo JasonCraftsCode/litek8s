@@ -1059,7 +1059,8 @@ impl PodRuntime for CriPods {
             .container_status(id)
             .await?
             .map(|status| ContainerInfo {
-                running: status.state() == api::ContainerState::ContainerRunning,
+                running: status.state == api::ContainerState::ContainerRunning as i32,
+                state_unknown: uncertain_container_state(status.state),
                 exit_code: (status.state() == api::ContainerState::ContainerExited)
                     .then_some(i64::from(status.exit_code)),
                 oom_killed: status.reason == "OOMKilled",
@@ -1158,9 +1159,8 @@ impl PodRuntime for CriPods {
         let items: Vec<_> = containers
             .into_iter()
             .map(|c| {
-                let state = c.state();
-                let running = state == api::ContainerState::ContainerRunning;
-                let state_unknown = state == api::ContainerState::ContainerUnknown;
+                let running = c.state == api::ContainerState::ContainerRunning as i32;
+                let state_unknown = uncertain_container_state(c.state);
                 RuntimeContainer {
                     id: c.id,
                     labels: c.labels,
@@ -1179,13 +1179,7 @@ impl PodRuntime for CriPods {
             }))
             .collect();
         let mut known = self.inner.known.lock().unwrap();
-        for item in &items {
-            let mut stored = item.clone();
-            // An init container can exit before the first relist. Keep any
-            // previous running observation until the exit task consumes it.
-            stored.running |= known.get(&item.id).is_some_and(|old| old.running);
-            known.insert(item.id.clone(), stored);
-        }
+        record_listed_containers(&mut known, &items);
         Ok(items)
     }
 
@@ -1325,24 +1319,7 @@ impl PodRuntime for CriPods {
                     .collect::<HashSet<_>>();
                 let Ok(items) = rt.list().await else { continue };
                 let mut known = rt.inner.known.lock().unwrap();
-                let observed = items
-                    .iter()
-                    .map(|item| (item.id.as_str(), item.running))
-                    .collect::<HashMap<_, _>>();
-                pending.extend(known.values_mut().filter_map(|item| {
-                    if item.running
-                        && before.contains(&item.id)
-                        && observed.get(item.id.as_str()) != Some(&true)
-                    {
-                        item.running = false;
-                        Some(item.id.clone())
-                    } else {
-                        None
-                    }
-                }));
-                // An object started after the List request might be absent
-                // from this response. Leave it to the next relist.
-                known.retain(|id, _| !before.contains(id) || observed.contains_key(id.as_str()));
+                pending.extend(reconcile_polled_exits(&mut known, &before, &items));
             }
         })
         .boxed()
@@ -1583,6 +1560,54 @@ fn limits(spec: &ContainerSpec) -> api::LinuxContainerResources {
     }
 }
 
+fn uncertain_container_state(state: i32) -> bool {
+    matches!(api::ContainerState::try_from(state), Ok(api::ContainerState::ContainerUnknown) | Err(_))
+}
+
+fn record_listed_containers(
+    known: &mut HashMap<String, RuntimeContainer>,
+    items: &[RuntimeContainer],
+) {
+    for item in items {
+        let mut stored = item.clone();
+        // An init container can exit before the first relist, and a transient
+        // ContainerUnknown observation must preserve the last known Running
+        // state until the exit task observes a confirmed stop or disappearance.
+        stored.running |= known.get(&item.id).is_some_and(|old| old.running);
+        known.insert(item.id.clone(), stored);
+    }
+}
+
+fn reconcile_polled_exits(
+    known: &mut HashMap<String, RuntimeContainer>,
+    before: &HashSet<String>,
+    items: &[RuntimeContainer],
+) -> Vec<String> {
+    let observed = items
+        .iter()
+        .map(|item| (item.id.as_str(), (item.running, item.state_unknown)))
+        .collect::<HashMap<_, _>>();
+    let exited = known
+        .values_mut()
+        .filter_map(|item| {
+            let confirmed_stopped = match observed.get(item.id.as_str()) {
+                Some(&(true, _)) | Some(&(false, true)) => false,
+                Some(&(false, false)) | None => true,
+            };
+            if item.running && before.contains(&item.id) && confirmed_stopped {
+                item.running = false;
+                Some(item.id.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    // An object started after the List request might be absent
+    // from this response. Leave it to the next relist.
+    known.retain(|id, _| !before.contains(id) || observed.contains_key(id.as_str()));
+    exited
+}
+
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1602,4 +1627,63 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(tmp);
     }
     Ok(result?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime_item(id: &str, running: bool, state_unknown: bool) -> RuntimeContainer {
+        RuntimeContainer {
+            id: id.into(),
+            labels: HashMap::new(),
+            running,
+            state_unknown,
+        }
+    }
+
+    #[test]
+    fn polled_exits_preserve_running_through_container_unknown() {
+        let mut known = HashMap::new();
+        let poll = |known: &mut HashMap<String, RuntimeContainer>, items: &[RuntimeContainer]| {
+            let before = known.keys().cloned().collect::<HashSet<_>>();
+            record_listed_containers(known, items);
+            reconcile_polled_exits(known, &before, items)
+        };
+
+        // Running -> Unknown -> Running must preserve Running and emit no Died.
+        let running = vec![runtime_item("ctr-1", true, false)];
+        assert!(poll(&mut known, &running).is_empty());
+        assert!(known["ctr-1"].running);
+
+        let unknown = vec![runtime_item("ctr-1", false, true)];
+        assert!(
+            poll(&mut known, &unknown).is_empty(),
+            "ContainerUnknown must not emit Died"
+        );
+        assert!(
+            known["ctr-1"].running,
+            "last known Running must be preserved through ContainerUnknown"
+        );
+        assert!(known["ctr-1"].state_unknown);
+
+        assert!(poll(&mut known, &running).is_empty());
+        assert!(known["ctr-1"].running);
+        assert!(!known["ctr-1"].state_unknown);
+
+        // Confirmed exit emits Died once.
+        let exited = vec![runtime_item("ctr-1", false, false)];
+        assert_eq!(poll(&mut known, &exited), vec!["ctr-1".to_string()]);
+        assert!(!known["ctr-1"].running);
+        assert!(poll(&mut known, &exited).is_empty());
+
+        // Running -> Unknown -> disappeared emits Died only on disappearance.
+        let running2 = vec![runtime_item("ctr-2", true, false)];
+        assert!(poll(&mut known, &running2).is_empty());
+        let unknown2 = vec![runtime_item("ctr-2", false, true)];
+        assert!(poll(&mut known, &unknown2).is_empty());
+        assert!(known["ctr-2"].running);
+        assert_eq!(poll(&mut known, &[]), vec!["ctr-2".to_string()]);
+        assert!(!known.contains_key("ctr-2"));
+    }
 }

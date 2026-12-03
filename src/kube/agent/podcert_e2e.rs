@@ -80,6 +80,9 @@ impl PodRuntime for FakeRuntime {
         Ok(id)
     }
     async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
+        if self.listed.lock().unwrap().iter().any(|c| c.id == id && c.state_unknown) {
+            return Ok(Some(ContainerInfo { state_unknown: true, ..Default::default() }));
+        }
         let known = self.containers.lock().unwrap().contains_key(id);
         Ok(known.then(|| ContainerInfo { running: true, started_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() }))
     }

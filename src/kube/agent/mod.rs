@@ -288,6 +288,7 @@ impl Link {
 pub(crate) struct PodView {
     pub namespace: String,
     pub name: String,
+    pub terminal: bool,
     pub ip: Option<String>,
     /// The pod sandbox's runtime id; it owns the pod's network namespace.
     pub sandbox: Option<String>,
@@ -544,11 +545,6 @@ impl<R: PodRuntime> Agent<R> {
         &self.rt
     }
 
-    /// Whether a worker runs the pod with this uid.
-    pub(crate) fn has_worker(&self, uid: &str) -> bool {
-        self.workers.lock().unwrap().contains_key(uid)
-    }
-
     pub(crate) fn config(&self) -> &AgentConfig {
         &self.config
     }
@@ -663,7 +659,6 @@ impl<R: PodRuntime> Agent<R> {
         tokio::spawn(async move {
             pod::run(agent.clone(), pod_obj, tx, rx).await;
             agent.workers.lock().unwrap().remove(&uid);
-            agent.config.devices.release(&uid);
             agent.views.lock().unwrap().remove(&uid);
             agent.claims.lock().unwrap().remove(&uid);
         });
@@ -673,6 +668,7 @@ impl<R: PodRuntime> Agent<R> {
     async fn cleanup_orphans(self: &Arc<Self>) {
         // List first: a pod worker started after the listing is known below,
         // so its new containers are never taken for orphans.
+        let device_owners = self.config.devices.owners();
         let Ok(containers) = self.rt.list().await else { return };
         let known: HashSet<String> = self.workers.lock().unwrap().keys().cloned().collect();
         let node = self.config.node_name.clone();
@@ -685,6 +681,21 @@ impl<R: PodRuntime> Agent<R> {
             let uid = c.labels.get(runtime::LABEL_POD_UID).cloned().unwrap_or_default();
             if !known.contains(&uid) && self.rt.remove(&c.id).await.is_err() {
                 live.insert(uid);
+            }
+        }
+        if device_owners.iter().any(|uid| !live.contains(uid))
+            && let Ok(remaining) = self.rt.list().await
+        {
+            let workers = self.workers.lock().unwrap();
+            for uid in device_owners {
+                if !live.contains(&uid) && !workers.contains_key(&uid)
+                    && !remaining.iter().any(|c| {
+                        c.labels.get(runtime::LABEL_POD_UID) == Some(&uid)
+                            && c.labels.get(runtime::LABEL_NODE).is_none_or(|n| *n == node)
+                    })
+                {
+                    self.config.devices.release(&uid);
+                }
             }
         }
         if let Some(csi) = &self.csi {
@@ -943,7 +954,7 @@ impl<R: PodRuntime> Agent<R> {
                 }
             }
             Message::Exec { stream, pod_uid, container, command, stdin, tty } => {
-                let target = self.container_id(&pod_uid, &container, false);
+                let target = self.stream_container_id(&pod_uid, &container, false, true);
                 self.spawn_stream(link, stream, move |agent, link, input| {
                     exec_stream(agent, link, stream, target, command, stdin, tty, input)
                 });
@@ -981,8 +992,15 @@ impl<R: PodRuntime> Agent<R> {
     /// Resolve a pod container to a runtime container id, or the reason
     /// there is none (as the API server words it).
     fn container_id(&self, uid: &str, container: &str, previous: bool) -> Result<String, String> {
+        self.stream_container_id(uid, container, previous, false)
+    }
+
+    fn stream_container_id(&self, uid: &str, container: &str, previous: bool, exec: bool) -> Result<String, String> {
         let views = self.views.lock().unwrap();
         let view = views.get(uid).ok_or_else(|| "pod is not running on this node".to_string())?;
+        if exec && view.terminal {
+            return Err("pod is not running on this node".to_string());
+        }
         let name = if container.is_empty() {
             view.containers.keys().next().cloned().unwrap_or_default()
         } else {

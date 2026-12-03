@@ -253,6 +253,7 @@ pub(crate) fn linux_machine_info(runtime_version: String) -> MachineInfo {
 #[derive(Debug, Clone, Default)]
 pub struct ContainerInfo {
     pub running: bool,
+    pub state_unknown: bool,
     pub exit_code: Option<i64>,
     pub oom_killed: bool,
     pub started_at: Option<String>,
@@ -988,6 +989,7 @@ impl PodRuntime for DockerPods {
         let clean = |t: Option<String>| t.filter(|t| !t.starts_with("0001-"));
         Ok(Some(ContainerInfo {
             running: state.running.unwrap_or(false) || state.paused.unwrap_or(false),
+            state_unknown: state.running.is_none(),
             exit_code: state.exit_code,
             oom_killed: state.oom_killed.unwrap_or(false),
             started_at: clean(state.started_at),
