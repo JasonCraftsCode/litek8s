@@ -260,6 +260,8 @@ pub(crate) struct Link {
     tx: mpsc::Sender<Frame>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Option<Value>>>>,
     next_id: AtomicU64,
+    /// The nonce sent in this connection's Hello, before any server reply.
+    host_source_session: Option<u64>,
     host_source_ack: std::sync::atomic::AtomicBool,
 }
 
@@ -343,6 +345,28 @@ pub struct Agent<R: PodRuntime> {
     claims: Mutex<HashMap<String, Vec<crate::obs::node::ClaimRef>>>,
     /// Observability settings from the server, and the sampler task.
     obs: Mutex<(Option<crate::obs::ObsSettings>, Option<JoinHandle<()>>)>,
+}
+
+/// Both EOF and cancellation (including HA failover) end the session.
+struct SessionGuard<'a, R: PodRuntime> {
+    agent: &'a Agent<R>,
+    tasks: [JoinHandle<()>; 3],
+}
+
+impl<R: PodRuntime> Drop for SessionGuard<'_, R> {
+    fn drop(&mut self) {
+        self.agent.clear_overlay_update();
+        for task in &self.tasks {
+            task.abort();
+        }
+        if let Some(ready) = &self.agent.external_policy_ready {
+            ready.store(false, Ordering::Release);
+        }
+        self.agent.link.send_replace(None);
+        for (_, (_, task)) in self.agent.streams.lock().unwrap().drain() {
+            task.abort();
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -725,23 +749,12 @@ impl<R: PodRuntime> Agent<R> {
         let (reader, writer) = tokio::io::split(io);
         let mut reader = BufReader::new(reader);
         let (tx, mut rx) = mpsc::channel::<Frame>(1024);
-        let writer_task = tokio::spawn(async move {
-            let mut writer = BufWriter::new(writer);
-            while let Some(frame) = rx.recv().await {
-                if write_frame(&mut writer, &frame).await.is_err() {
-                    break;
-                }
-                if rx.is_empty() && writer.flush().await.is_err() {
-                    break;
-                }
-            }
-        });
         let mut features: Vec<String> = crate::obs::AGENT_FEATURES.iter().map(|f| f.to_string()).collect();
         let mut node = self.config.node.clone();
-        if self.overlay.is_some() {
+        let host_source_session = self.overlay.as_ref().map(|_| rand_core::RngCore::next_u64(&mut rand_core::OsRng));
+        if let Some(session) = host_source_session {
             self.clear_overlay_update();
             features.push(OVERLAY_STATUS_FEATURE.into());
-            let session = rand_core::RngCore::next_u64(&mut rand_core::OsRng);
             node["metadata"]["annotations"][overlay::ANNOTATION_HOST_SOURCE_SESSION] = json!(session.to_string());
         }
         features.push(protocol::MACHINE_FEATURE.into());
@@ -758,10 +771,22 @@ impl<R: PodRuntime> Agent<R> {
             .await
             .ok()
             .context("connection closed")?;
+        let writer_task = tokio::spawn(async move {
+            let mut writer = BufWriter::new(writer);
+            while let Some(frame) = rx.recv().await {
+                if write_frame(&mut writer, &frame).await.is_err() {
+                    break;
+                }
+                if rx.is_empty() && writer.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
         let link = Arc::new(Link {
             tx: tx.clone(),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            host_source_session,
             host_source_ack: Default::default(),
         });
         let heartbeat_tx = tx.clone();
@@ -819,39 +844,24 @@ impl<R: PodRuntime> Agent<R> {
             })
         };
 
-        let result = async {
-            loop {
-                let frame = match tokio::time::timeout(SERVER_SILENCE, read_frame(&mut reader)).await {
-                    Ok(frame) => frame?,
-                    Err(_) => bail!("no word from the server for {}s", SERVER_SILENCE.as_secs()),
-                };
-                let Some(frame) = frame else { break };
-                match frame {
-                    Frame::Control(msg) => {
-                        if matches!(msg, Message::SyncDone) {
-                            synced.store(true, Ordering::Release);
-                        }
-                        self.handle(&link, msg).await;
+        let _session = SessionGuard { agent: self, tasks: [heartbeat, sweeper, writer_task] };
+        loop {
+            let frame = match tokio::time::timeout(SERVER_SILENCE, read_frame(&mut reader)).await {
+                Ok(frame) => frame?,
+                Err(_) => bail!("no word from the server for {}s", SERVER_SILENCE.as_secs()),
+            };
+            let Some(frame) = frame else { return Ok(()) };
+            match frame {
+                Frame::Control(msg) => {
+                    if matches!(msg, Message::SyncDone) {
+                        synced.store(true, Ordering::Release);
                     }
-                    Frame::Data { stream, channel, bytes } => self.stream_input(stream, StreamInput::Data(channel, bytes)),
-                    Frame::CloseInput { stream } => self.stream_input(stream, StreamInput::Close),
+                    self.handle(&link, msg).await;
                 }
+                Frame::Data { stream, channel, bytes } => self.stream_input(stream, StreamInput::Data(channel, bytes)),
+                Frame::CloseInput { stream } => self.stream_input(stream, StreamInput::Close),
             }
-            Ok::<_, anyhow::Error>(())
         }
-        .await;
-        self.clear_overlay_update();
-        heartbeat.abort();
-        if let Some(ready) = &self.external_policy_ready {
-            ready.store(false, Ordering::Release);
-        }
-        self.link.send_replace(None);
-        sweeper.abort();
-        writer_task.abort();
-        for (_, (_, task)) in self.streams.lock().unwrap().drain() {
-            task.abort();
-        }
-        result
     }
 
     fn clear_overlay_update(&self) {
@@ -903,11 +913,11 @@ impl<R: PodRuntime> Agent<R> {
                 }
                 if self.overlay.is_some() {
                     self.overlay_updates.send_modify(|update| {
-                        self.proxy.replace_peers(&peers, false);
+                        self.proxy.replace_peers(&peers, None);
                         *update = Some(Arc::new(OverlayUpdate { peers, relay, link: link.clone() }));
                     });
                 } else {
-                    self.proxy.replace_peers(&peers, false);
+                    self.proxy.replace_peers(&peers, None);
                 }
             }
             Message::NetPolicy { pods, full } => {
@@ -1582,7 +1592,7 @@ async fn apply_overlay_updates(
             continue;
         }
         if !retry {
-            proxy.replace_peers(&update.peers, true);
+            proxy.replace_peers(&update.peers, update.link.host_source_session);
         }
         if let Some(report) = report {
             report.send(Frame::Control(Message::HostSourcesApplied { sources }));
@@ -1598,6 +1608,7 @@ async fn a_superseded_peer_apply_finishes_before_the_latest_and_cannot_confirm()
         tx,
         pending: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
+        host_source_session: None,
         host_source_ack: true.into(),
     });
     let update = |session: u64| Arc::new(OverlayUpdate {
