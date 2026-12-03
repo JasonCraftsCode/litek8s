@@ -153,6 +153,11 @@ impl NodeResources {
         }
     }
 
+    pub(super) fn has_claims(&self, pod: &str) -> bool {
+        self.load()
+            .map_or(true, |journal| journal.values().any(|entry| entry.pods.contains(pod)))
+    }
+
     fn save(&self, journal: &Journal) -> Result<()> {
         let tmp = self.journal.with_extension("json.tmp");
         let mut file = std::fs::OpenOptions::new()
@@ -508,27 +513,56 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_pod_releases_dra_after_runtime_stops_despite_csi_failure() {
-        assert_terminal_pod_releases_dra(false, false).await;
+        assert_terminal_pod_releases_dra(CleanupCase::Terminal).await;
     }
 
     #[tokio::test]
     async fn deleting_terminal_pod_releases_dra_despite_csi_failure() {
-        assert_terminal_pod_releases_dra(true, false).await;
+        assert_terminal_pod_releases_dra(CleanupCase::Deleting).await;
     }
 
     #[tokio::test]
     async fn deleting_terminal_pod_reports_dra_release_after_reconnect_despite_csi_failure() {
-        assert_terminal_pod_releases_dra(true, true).await;
+        assert_terminal_pod_releases_dra(CleanupCase::Reconnect).await;
     }
 
-    async fn assert_terminal_pod_releases_dra(deleting: bool, reconnect: bool) {
+    #[tokio::test]
+    async fn deleting_pod_finishes_unprepare_after_dra_finalizer_removal() {
+        assert_terminal_pod_releases_dra(CleanupCase::FinalizerRemoved).await;
+    }
+
+    #[tokio::test]
+    async fn deleting_pod_releases_both_resources_with_a_full_session_queue() {
+        assert_terminal_pod_releases_dra(CleanupCase::DeletingFullQueue).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_pod_releases_both_resources_with_a_full_session_queue() {
+        assert_terminal_pod_releases_dra(CleanupCase::TerminalFullQueue).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CleanupCase {
+        Terminal,
+        Deleting,
+        Reconnect,
+        FinalizerRemoved,
+        DeletingFullQueue,
+        TerminalFullQueue,
+    }
+
+    async fn assert_terminal_pod_releases_dra(case: CleanupCase) {
         use crate::kube::agent::protocol::{Frame, Message};
         use crate::kube::agent::runtime::{ContainerSpec, LABEL_POD_UID};
         use crate::kube::agent::{AgentConfig, AgentHub, Link, pod::PodMsg, podcert_e2e::FakeRuntime};
         use crate::kube::controllers::{csi, dra};
         use crate::kube::{server::ApiState, store::ObjectKey};
-        use tokio::sync::oneshot;
+        use tokio::sync::{mpsc, oneshot};
 
+        let deleting = !matches!(case, CleanupCase::Terminal | CleanupCase::TerminalFullQueue);
+        let reconnect = case == CleanupCase::Reconnect;
+        let remove_finalizer = case == CleanupCase::FinalizerRemoved;
+        let full_queue = matches!(case, CleanupCase::DeletingFullQueue | CleanupCase::TerminalFullQueue);
         let root = tempfile::tempdir().unwrap();
         let pod_uid = "test-terminal-csi-dra";
         let devices = if deleting {
@@ -562,7 +596,7 @@ mod tests {
             devices,
         );
         let rt = agent.runtime();
-        if !deleting || reconnect {
+        if case == CleanupCase::Terminal || reconnect || remove_finalizer {
             rt.state_unknown.store(!deleting, Ordering::Relaxed);
             rt.containers.lock().unwrap().insert(
                 "app".into(),
@@ -572,7 +606,10 @@ mod tests {
                 },
             );
         }
-        let (tx, mut messages) = tokio::sync::mpsc::channel(8);
+        let (tx, mut messages) = mpsc::channel(if full_queue { 1 } else { 8 });
+        if full_queue {
+            assert!(tx.try_send(Frame::Control(Message::Heartbeat)).is_ok());
+        }
         if !reconnect {
             agent.link.send_replace(Some(Arc::new(Link {
                 tx,
@@ -581,11 +618,13 @@ mod tests {
             })));
         }
 
-        // The agent has restarted with a CSI publication whose driver has
-        // not registered and a prepared DRA claim whose driver is available.
-        let mount = json!([{"pod": pod_uid, "driver": "missing.csi.example.com", "id": "volume",
-            "staging": "", "target": format!("/var/lib/kubelet/pods/{pod_uid}/volume"), "unpublished": false}]);
-        std::fs::write(root.path().join("csi-mounts.json"), mount.to_string()).unwrap();
+        // For the queue test CSI can report immediately, while DRA has to
+        // finish the unprepare RPC. The outage cases retain a CSI publication.
+        if !full_queue {
+            let mount = json!([{"pod": pod_uid, "driver": "missing.csi.example.com", "id": "volume",
+                "staging": "", "target": format!("/var/lib/kubelet/pods/{pod_uid}/volume"), "unpublished": false}]);
+            std::fs::write(root.path().join("csi-mounts.json"), mount.to_string()).unwrap();
+        }
         let resources = agent.dra.as_ref().unwrap();
         let claim = context("gpu").claim;
         resources
@@ -616,7 +655,9 @@ mod tests {
         let rpc_calls = unprepare.clone();
         let (unprepare_started, started) = oneshot::channel();
         let (resume, unprepare_resume) = oneshot::channel();
-        let pause = Arc::new(Mutex::new(reconnect.then_some((unprepare_started, unprepare_resume))));
+        let pause = Arc::new(Mutex::new(
+            (reconnect || remove_finalizer).then_some((unprepare_started, unprepare_resume)),
+        ));
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
@@ -677,6 +718,13 @@ mod tests {
             pod["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:01Z");
         }
         let timeout = Duration::from_secs(5);
+        let wait_for_unprepare = || async {
+            tokio::time::timeout(timeout, async {
+                while !resources.load().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("DRA unprepare did not clear the journal");
+        };
         if reconnect {
             let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
             api.test_enable_csi();
@@ -715,11 +763,7 @@ mod tests {
             tokio::time::timeout(timeout, session).await.unwrap().unwrap();
             assert!(agent.link().is_none());
             resume.send(()).unwrap();
-            tokio::time::timeout(timeout, async {
-                while !resources.load().unwrap().is_empty() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }).await.expect("DRA unprepare did not complete while disconnected");
+            wait_for_unprepare().await;
             assert!(dra::pod_protected(&api.store().get(&key).unwrap()));
 
             let (relay, session) = connect();
@@ -735,6 +779,53 @@ mod tests {
             assert!(csi::pod_protected(&pod));
             relay.abort();
             tokio::time::timeout(timeout, session).await.unwrap().unwrap();
+        } else if remove_finalizer {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let worker = crate::kube::agent::pod::run(agent.clone(), pod.clone(), tx.clone(), rx);
+            tokio::pin!(worker);
+            tokio::select! {
+                () = &mut worker => panic!("worker exited before NodeUnprepare"),
+                result = tokio::time::timeout(timeout, started) => result.unwrap().unwrap(),
+            }
+            assert!(resources.load().unwrap()["claim-uid"].unpreparing);
+            assert!(rt.containers.lock().unwrap().is_empty());
+            assert!(!agent.device_plugins.as_ref().unwrap().manager.has_allocations(pod_uid));
+
+            pod["metadata"]["finalizers"] = json!([csi::POD_PROTECTION]);
+            assert!(tx.send(PodMsg::Update(pod)).is_ok());
+            // Drive the worker through the update before the driver replies.
+            assert!(futures_util::poll!(&mut worker).is_pending());
+            resume.send(()).unwrap();
+            tokio::select! {
+                () = &mut worker => panic!("worker exited during the CSI outage"),
+                () = wait_for_unprepare() => {}
+            }
+            assert!(matches!(messages.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        } else if full_queue {
+            agent.upsert(pod.clone());
+            // Free no capacity until the other driver has finished locally.
+            wait_for_unprepare().await;
+            assert!(matches!(messages.try_recv(), Ok(Frame::Control(Message::Heartbeat))));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut csi_reported = false;
+                let mut dra_reported = false;
+                while !(csi_reported && dra_reported) {
+                    if let Frame::Control(Message::PodTerminated { uid, csi_released, dra_released, .. }) =
+                        messages.recv().await.expect("worker disconnected before reporting cleanup")
+                    {
+                        assert_eq!(uid, pod_uid);
+                        csi_reported |= csi_released;
+                        dra_reported |= dra_released;
+                        if csi_reported != dra_reported {
+                            // The API acknowledges the first release so only
+                            // the remaining notice needs another queue slot.
+                            let remaining = if csi_reported { dra::POD_PROTECTION } else { csi::POD_PROTECTION };
+                            pod["metadata"]["finalizers"] = json!([remaining]);
+                            agent.upsert(pod.clone());
+                        }
+                    }
+                }
+            }).await.expect("worker did not report both releases after the queue drained");
         } else {
             agent.upsert(pod);
             if !deleting {
@@ -775,7 +866,7 @@ mod tests {
         }
         assert_eq!(unprepare.load(Ordering::Relaxed), 1);
         assert!(resources.load().unwrap().is_empty());
-        assert!(agent.csi.as_ref().unwrap().has_mounts(pod_uid));
+        assert_eq!(agent.csi.as_ref().unwrap().has_mounts(pod_uid), !full_queue);
         if deleting {
             assert!(!agent.device_plugins.as_ref().unwrap().manager.has_allocations(pod_uid));
         }
