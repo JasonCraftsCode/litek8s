@@ -20,7 +20,7 @@ use super::server::{ApiError, ApiState, Body, Req};
 use super::ws;
 
 /// The pod, its node and the container a request targets.
-fn target(state: &ApiState, ns: &str, name: &str, req: &Req) -> Result<(Value, String, String), ApiError> {
+fn target(state: &ApiState, ns: &str, name: &str, container: Option<&str>) -> Result<(Value, String, String), ApiError> {
     let pod = state
         .get_object("", "pods", ns, name)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "NotFound", format!("pods \"{name}\" not found")))?;
@@ -42,7 +42,7 @@ fn target(state: &ApiState, ns: &str, name: &str, req: &Req) -> Result<(Value, S
         .into_iter()
         .filter_map(|n| names.iter().find(|x| *x == n))
         .collect();
-    let container = match req.q("container") {
+    let container = match container {
         Some(c) if names.iter().any(|n| n == c) => c.to_string(),
         Some(c) => return Err(ApiError::bad_request(format!("container {c} is not valid for pod {name}"))),
         None if main.len() == 1 => main[0].clone(),
@@ -69,7 +69,7 @@ fn open_error(e: anyhow::Error) -> ApiError {
 }
 
 pub(crate) async fn log(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
-    let (pod, node, container) = target(state, ns, name, req)?;
+    let (pod, node, container) = target(state, ns, name, req.q("container"))?;
     let uid = util::uid(&pod);
     let truthy = |k: &str| matches!(req.q(k), Some("true" | "1"));
     let num = |k: &str| req.q(k).and_then(|v| v.parse::<i64>().ok());
@@ -166,11 +166,25 @@ pub(crate) async fn log(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req) 
 
 /// `exec` and `attach` over WebSocket (kubectl 1.30+) or SPDY/3.1
 /// (client-go's `NewSPDYExecutor`, older kubectl).
-pub(crate) async fn exec(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req, attach: bool) -> Result<Response<Body>, ApiError> {
-    let (pod, node, container) = target(state, ns, name, req)?;
+pub(crate) async fn exec(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req, attach: bool, options: Option<&Value>) -> Result<Response<Body>, ApiError> {
+    let container = match options {
+        Some(obj) => obj.get("container").and_then(Value::as_str).filter(|c| !c.is_empty()),
+        None => req.q("container"),
+    };
+    let truthy = |key: &str| match options {
+        Some(obj) => obj[key] == true,
+        None => matches!(req.q(key), Some("true" | "1")),
+    };
+    let command = match options {
+        Some(obj) => obj.get("command").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(Value::as_str).map(str::to_owned).collect(),
+        None => req.query_all("command"),
+    };
+    let want = super::spdy::ExecStreams { stdin: truthy("stdin"), stdout: truthy("stdout"), stderr: truthy("stderr"), tty: truthy("tty") };
+    let (pod, node, container) = target(state, ns, name, container)?;
     let upgrade = req.header(UPGRADE.as_str()).to_ascii_lowercase();
     if upgrade.starts_with("spdy/3.1") {
-        return exec_spdy(state, pod, node, container, req, attach).await;
+        return exec_spdy(state, pod, node, container, req, attach, command, want).await;
     }
     if upgrade != "websocket" {
         return Err(ApiError::bad_request("streaming requires a WebSocket or SPDY/3.1 upgrade"));
@@ -189,12 +203,10 @@ pub(crate) async fn exec(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req,
     if key.is_empty() {
         return Err(ApiError::bad_request("missing Sec-WebSocket-Key"));
     }
-    let truthy = |k: &str| matches!(req.q(k), Some("true" | "1"));
-    let command: Vec<String> = req.query_all("command");
     if !attach && command.is_empty() {
         return Err(ApiError::bad_request("you must specify at least 1 command"));
     }
-    let (stdin, tty) = (truthy("stdin"), truthy("tty"));
+    let (stdin, tty) = (want.stdin, want.tty);
     let on_upgrade = req.take_upgrade().ok_or_else(|| ApiError::bad_request("connection cannot be upgraded"))?;
     let uid = util::uid(&pod);
     let command = if attach { Vec::new() } else { command };
@@ -220,18 +232,15 @@ pub(crate) async fn exec(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req,
 }
 
 /// exec/attach over a `SPDY/3.1` upgrade (`spdy::serve_exec`).
-async fn exec_spdy(state: &Arc<ApiState>, pod: Value, node: String, container: String, req: &Req, attach: bool) -> Result<Response<Body>, ApiError> {
+async fn exec_spdy(state: &Arc<ApiState>, pod: Value, node: String, container: String, req: &Req, attach: bool, command: Vec<String>, want: super::spdy::ExecStreams) -> Result<Response<Body>, ApiError> {
     let offered = req.header_all("x-stream-protocol-version");
     let protocol = ["v4.channel.k8s.io", "v3.channel.k8s.io", "v2.channel.k8s.io", "channel.k8s.io"]
         .into_iter()
         .find(|p| offered.iter().any(|o| o == p) || (*p == "v4.channel.k8s.io" && offered.iter().any(|o| o == "v5.channel.k8s.io")))
         .ok_or_else(|| ApiError::bad_request("no supported streaming protocol offered (want v4.channel.k8s.io)"))?;
-    let truthy = |k: &str| matches!(req.q(k), Some("true" | "1"));
-    let command: Vec<String> = req.query_all("command");
     if !attach && command.is_empty() {
         return Err(ApiError::bad_request("you must specify at least 1 command"));
     }
-    let want = super::spdy::ExecStreams { stdin: truthy("stdin"), stdout: truthy("stdout"), stderr: truthy("stderr"), tty: truthy("tty") };
     if !want.stdin && !want.stdout && !want.stderr {
         return Err(ApiError::bad_request("you must specify at least one of stdin, stdout, stderr"));
     }

@@ -370,7 +370,7 @@ const TYPE_IDENTS: &[(&str, Ty)] = &[
 /// undeclared reference.
 const FUNCTIONS: &[&str] = &[
     "size", "contains", "startsWith", "endsWith", "matches", "charAt", "indexOf", "lastIndexOf", "lowerAscii", "upperAscii", "replace",
-    "split", "substring", "trim", "join", "format", "strings.quote", "find", "findAll", "isSorted", "sum", "min", "max", "first", "last",
+    "jsonpatch.escapeKey", "split", "substring", "trim", "join", "format", "strings.quote", "find", "findAll", "isSorted", "sum", "min", "max", "first", "last",
     "sets.contains", "sets.equivalent", "sets.intersects", "url", "isURL", "getScheme", "getHost", "getHostname", "getPort",
     "getEscapedPath", "getQuery", "quantity", "isQuantity", "semver", "isSemver", "major", "minor", "patch", "isInteger", "asInteger", "asApproximateFloat", "add", "sub",
     "isGreaterThan", "isLessThan", "compareTo", "sign", "ip", "isIP", "ip.isCanonical", "family", "isUnspecified", "isLoopback",
@@ -473,6 +473,7 @@ impl Checker<'_> {
                     {
                         Ty::Authz(super::authz::Kind::ResourceCheck)
                     }
+                    Ty::Obj(d) if d.name == "Object" || d.name.starts_with("Object.") => Ty::Dyn,
                     Ty::Obj(d) => match d.field(field) {
                         Some(fd) => {
                             if !optional && !opt_base {
@@ -563,6 +564,41 @@ impl Checker<'_> {
                     }
                 }
                 Ty::Map(Box::new(kt.unwrap_or(Ty::Dyn)), Box::new(vt.unwrap_or(Ty::Dyn)))
+            }
+            Kind::Object { name, fields } => {
+                let expected = [("op", Ty::Str), ("path", Ty::Str), ("from", Ty::Str), ("value", Ty::Dyn)];
+                let json_patch = name == "JSONPatch";
+                let decl = if json_patch {
+                    super::admission_object(name, expected.iter().map(|(name, ty)| (name.to_string(), ty.clone())))
+                        .decl.unwrap()
+                } else if name == "Object" || name.starts_with("Object.") {
+                    Rc::new(Decl { name: name.clone(), kind: DeclKind::Object(BTreeMap::new()), max_elements: 0, min_size: 1 })
+                } else {
+                    return self.err(e.pos, format!("undeclared reference to '{name}' (in container '')"));
+                };
+                let mut seen = std::collections::BTreeSet::new();
+                for (field, optional, value) in fields {
+                    let ty = self.check(value);
+                    if !seen.insert(field) {
+                        self.err(value.pos, format!("duplicate field '{field}'"));
+                    }
+                    let want = if json_patch {
+                        match expected.iter().find(|(key, _)| key == field) {
+                            Some((_, ty)) => ty.clone(),
+                            None => {
+                                self.err(value.pos, format!("undefined field '{field}'"));
+                                continue;
+                            }
+                        }
+                    } else {
+                        Ty::Dyn
+                    };
+                    let want = if *optional { Ty::Opt(Box::new(want)) } else { want };
+                    if !assignable(&ty, &want) {
+                        self.err(value.pos, format!("expected type '{}' but found '{}'", want.name(), ty.name()));
+                    }
+                }
+                Ty::Obj(decl)
             }
             Kind::Unary(op, inner) => {
                 let t = self.check(inner);
@@ -866,7 +902,7 @@ pub fn call_type(recv: Option<&Ty>, func: &str, args: &[Ty]) -> Option<Ty> {
         (Some(r), "substring", [i]) if is(r, &Str) && int(i) => Some(Str),
         (Some(r), "substring", [i, j]) if is(r, &Str) && int(i) && int(j) => Some(Str),
         (Some(r), "format", [l]) if is(r, &Str) && (matches!(l, List(_)) || l.is_dyn()) => Some(Str),
-        (None, "strings.quote", [a]) if s(a) => Some(Str),
+        (None, "strings.quote" | "jsonpatch.escapeKey", [a]) if s(a) => Some(Str),
         (Some(r), "join", []) if fits(r, &List(Box::new(Str))) => Some(Str),
         (Some(r), "join", [a]) if fits(r, &List(Box::new(Str))) && s(a) => Some(Str),
         (Some(r), "isSorted", []) if matches!(r, List(_)) && comparable(&elem_of(r)) || r.is_dyn() => Some(Bool),

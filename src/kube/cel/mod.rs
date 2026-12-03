@@ -45,6 +45,7 @@ pub enum Val {
     Bytes(Vec<u8>),
     List(Vec<Val>),
     Map(BTreeMap<String, Val>),
+    Object(String, BTreeMap<String, Val>),
     /// A map that returns a default value on lookup (`m[k]` / `m.k`) for
     /// missing keys. `has(m.k)` is true for every field, because the CEL
     /// domain mapper reports that default as found. Membership (`k in m`),
@@ -105,6 +106,7 @@ impl Val {
             Val::Bytes(_) => "bytes".into(),
             Val::List(_) => "list".into(),
             Val::Map(_) | Val::DefaultMap(..) => "map".into(),
+            Val::Object(name, _) => name.clone(),
             Val::Variables => "variables".into(),
             Val::Authz(value) => value.kind().name(),
             Val::Duration(_) => "google.protobuf.Duration".into(),
@@ -141,7 +143,7 @@ impl fmt::Display for Val {
                 }
                 write!(f, "]")
             }
-            Val::Map(m) | Val::DefaultMap(m, _) => {
+            Val::Map(m) | Val::DefaultMap(m, _) | Val::Object(_, m) => {
                 write!(f, "{{")?;
                 for (i, (k, v)) in m.iter().enumerate() {
                     if i > 0 {
@@ -180,6 +182,8 @@ pub enum AdmissionResult {
     Bool,
     /// `messageExpression`.
     String,
+    ApplyConfiguration,
+    JsonPatch,
     /// Variables, and evaluation of an expression already stored.
     Any,
 }
@@ -249,7 +253,8 @@ fn admission_namespace() -> check::Var {
 pub fn compile_admission(src: &str, semver: check::SemverLib, result: AdmissionResult, env: AdmissionEnv<'_>) -> Result<(Program, check::Ty), String> {
     use check::{Ty, Var};
 
-    let program = parse::parse(src).map_err(|e| e.render(src))?;
+    let patches = matches!(result, AdmissionResult::ApplyConfiguration | AdmissionResult::JsonPatch);
+    let program = if patches { parse::parse_patch(src) } else { parse::parse(src) }.map_err(|e| e.render(src))?;
     let mut vars = BTreeMap::new();
     for name in ["object", "oldObject"] {
         vars.insert(name.into(), Var { ty: Ty::Dyn, decl: None });
@@ -270,12 +275,16 @@ pub fn compile_admission(src: &str, semver: check::SemverLib, result: AdmissionR
         AdmissionResult::Any => true,
         AdmissionResult::Bool => matches!(checked.result, Ty::Bool),
         AdmissionResult::String => matches!(checked.result, Ty::Str),
+        AdmissionResult::ApplyConfiguration => checked.result.name() == "Object",
+        AdmissionResult::JsonPatch => matches!(&checked.result, Ty::List(item) if matches!(**item, Ty::Dyn) || item.name() == "JSONPatch"),
     };
     if !ok {
         let want = match result {
             AdmissionResult::Bool => "bool",
             AdmissionResult::String => "string",
             AdmissionResult::Any => "dyn",
+            AdmissionResult::ApplyConfiguration => "Object",
+            AdmissionResult::JsonPatch => "list(JSONPatch)",
         };
         return Err(format!("must evaluate to {want} but got {}", checked.result.name()));
     }

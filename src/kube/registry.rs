@@ -139,7 +139,8 @@ const BUILTINS: &[Builtin] = &[
     ("apiregistration.k8s.io", "v1", "APIService", "apiservices", &[], false, true, false),
     ("admissionregistration.k8s.io", "v1", "MutatingWebhookConfiguration", "mutatingwebhookconfigurations", &[], false, false, false),
     ("admissionregistration.k8s.io", "v1", "ValidatingWebhookConfiguration", "validatingwebhookconfigurations", &[], false, false, false),
-    // Stored and served; their CEL rules are not evaluated yet.
+    ("admissionregistration.k8s.io", "v1", "MutatingAdmissionPolicy", "mutatingadmissionpolicies", &[], false, false, false),
+    ("admissionregistration.k8s.io", "v1", "MutatingAdmissionPolicyBinding", "mutatingadmissionpolicybindings", &[], false, false, false),
     ("admissionregistration.k8s.io", "v1", "ValidatingAdmissionPolicy", "validatingadmissionpolicies", &[], false, true, false),
     ("admissionregistration.k8s.io", "v1", "ValidatingAdmissionPolicyBinding", "validatingadmissionpolicybindings", &[], false, false, false),
     ("flowcontrol.apiserver.k8s.io", "v1", "FlowSchema", "flowschemas", &[], false, true, false),

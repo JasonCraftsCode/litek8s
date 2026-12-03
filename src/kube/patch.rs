@@ -24,6 +24,17 @@ pub fn merge_patch(target: &mut Value, patch: &Value) {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct TestFailed(String);
+
+impl std::fmt::Display for TestFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "test operation failed at `{}`", self.0)
+    }
+}
+
+impl std::error::Error for TestFailed {}
+
 /// RFC 6902 operations applied in order; the whole patch fails atomically.
 pub fn json_patch(target: &mut Value, ops: &Value) -> Result<()> {
     let ops = ops.as_array().ok_or_else(|| anyhow!("a JSON patch must be an array"))?;
@@ -70,7 +81,7 @@ pub fn json_patch(target: &mut Value, ops: &Value) -> Result<()> {
             }
             "test" => {
                 if doc.pointer(path) != Some(value_of(op)?).as_ref() {
-                    bail!("test operation failed at `{path}`");
+                    return Err(TestFailed(path.into()).into());
                 }
             }
             other => bail!("unsupported JSON patch operation `{other}`"),

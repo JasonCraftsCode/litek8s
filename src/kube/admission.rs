@@ -1,21 +1,15 @@
-//! Dynamic admission: calling the webhooks registered through
-//! MutatingWebhookConfiguration and ValidatingWebhookConfiguration objects
-//! (cert-manager, kyverno, ... rely on them).
+//! Dynamic admission through admission policies and webhooks.
 //!
-//! Supported: rules (operations, groups, versions, resources/subresources,
-//! scope), namespace and object selectors, `failurePolicy`, `timeoutSeconds`,
-//! service and URL client configs, JSONPatch responses. `matchConditions`
-//! (CEL) are not evaluated: a webhook whose rules match is called.
-//! Writes the server makes itself (controllers creating pods, ...) go
-//! through admission too, as `system:kube-controller-manager`
-//! (`ApiState::admit_internal`).
+//! MutatingAdmissionPolicy runs before mutating webhooks. Built-in write
+//! rules then settle the object before validating webhooks and policies run.
+//! Controller writes use the same admission path as external requests.
 //!
 //! A Service-backed webhook is called at a ready endpoint's pod address.
 //! When the API server cannot reach that address (a pod on another node, or
 //! Docker in a VM), the connection is tunneled through the node agent that
 //! runs the pod, the way `kubectl port-forward` is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,6 +31,25 @@ use super::quantity_json::JsonPatch;
 use super::registry::ResourceType;
 use super::selector::LabelSelector;
 use super::server::{ApiError, ApiState, claim_resource_version_has_wrong_type, is_dra_claim};
+
+pub(super) mod mutating;
+
+struct Reinvocation<K: Ord> {
+    previously_invoked: BTreeSet<K>,
+    pending: BTreeSet<K>,
+}
+
+impl<K: Ord> Default for Reinvocation<K> {
+    fn default() -> Self {
+        Self { previously_invoked: BTreeSet::new(), pending: BTreeSet::new() }
+    }
+}
+
+impl<K: Ord> Reinvocation<K> {
+    fn require_reinvocation(&mut self) {
+        self.pending.append(&mut self.previously_invoked);
+    }
+}
 
 pub(crate) struct Attributes<'a> {
     pub rt: &'a ResourceType,
@@ -216,14 +229,18 @@ fn webhook_matches(api: &ApiState, hook: &Value, a: &Attributes, obj: &Value) ->
     if !rules.iter().any(|r| rule_matches(r, a)) {
         return false;
     }
-    if let Some(sel) = hook.get("objectSelector").filter(|s| !s.is_null()) {
+    selectors_match(api, hook, a, obj)
+}
+
+fn selectors_match(api: &ApiState, criteria: &Value, a: &Attributes<'_>, obj: &Value) -> bool {
+    if let Some(sel) = criteria.get("objectSelector").filter(|s| !s.is_null()) {
         let selector = LabelSelector::from_object(Some(sel)).unwrap_or_default();
         let matched = selector.matches(obj) || a.old.is_some_and(|o| selector.matches(o));
         if !matched {
             return false;
         }
     }
-    if let Some(sel) = hook.get("namespaceSelector").filter(|s| !s.is_null()) {
+    if let Some(sel) = criteria.get("namespaceSelector").filter(|s| !s.is_null()) {
         let selector = LabelSelector::from_object(Some(sel)).unwrap_or_default();
         if !selector.is_empty() {
             let ns_obj = if a.rt.group.is_empty() && a.rt.plural == "namespaces" {
@@ -303,15 +320,39 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
     Ok(obj)
 }
 
-/// Mutating webhooks only. Pod matchLabelKeys expansion runs after this and
-/// before [`validate`].
-pub(crate) async fn mutate(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
+/// Run mutating policies and webhooks before Pod matchLabelKeys expansion.
+/// If a policy changes the object, return the input for field ownership.
+pub(crate) async fn mutate(api: &ApiState, a: &Attributes<'_>, obj: &mut Value) -> Result<Option<Value>, ApiError> {
     if defaults_service(a) {
         ApiState::default_service_fields(a.rt, obj)?;
     }
     let dra = a.rt.group == super::controllers::dra::GROUP;
     let original_fields = if dra { obj.pointer("/metadata/managedFields").cloned() } else { None };
-    let mutated = webhooks(api, a, obj, true).await?;
+    mutating::authorize(api, a, obj)?;
+    let original = mutating::active(api, a).then(|| obj.clone());
+    let mut policies = Reinvocation::default();
+    let mut hooks = Reinvocation::default();
+    let (mut policy_changed, policies_applied) = if original.is_some() {
+        mutating::run(api, a, obj, &mut policies, false).await?
+    } else {
+        (false, false)
+    };
+    let before_webhooks = (!policies.previously_invoked.is_empty()).then(|| obj.clone());
+    let (mut mutated, webhooks_changed) = webhooks(api, a, obj, Some((&mut hooks, false))).await?;
+    if before_webhooks.is_some_and(|before| before != *obj) {
+        policies.require_reinvocation();
+    }
+    if policies_applied || webhooks_changed {
+        let (policy_reinvoked, _) = mutating::run(api, a, obj, &mut policies, true).await?;
+        policy_changed |= policy_reinvoked;
+        if policy_reinvoked {
+            hooks.require_reinvocation();
+        }
+        if !hooks.pending.is_empty() {
+            mutated |= webhooks(api, a, obj, Some((&mut hooks, true))).await?.0;
+        }
+    }
+    let mutated = mutated || policy_changed;
     api.prepare_dra_after_mutation(a, obj, mutated)?;
     if mutated && dra && !super::managed::valid_fields(obj.pointer("/metadata/managedFields"))
         && let Some(metadata) = obj.get_mut("metadata").and_then(Value::as_object_mut)
@@ -322,13 +363,13 @@ pub(crate) async fn mutate(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Va
             metadata.remove("managedFields");
         }
     }
-    Ok(())
+    Ok(original.filter(|_| policy_changed))
 }
 
 /// Validating webhooks, then validating admission policies.
-pub(crate) async fn validate(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
+pub(crate) async fn validate(api: &ApiState, a: &Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
     settle_pvc_admission(api, a, obj)?;
-    webhooks(api, a, obj, false).await?;
+    webhooks(api, a, obj, None).await?;
     if matches!(a.operation, "CREATE" | "UPDATE") && super::controllers::hpa::api::versioned(a.rt) {
         super::controllers::hpa::api::validate_metric_annotation(obj).map_err(ApiError::bad_request)?;
     }
@@ -341,14 +382,19 @@ fn defaults_service(a: &Attributes<'_>) -> bool {
         && matches!(a.operation, "CREATE" | "UPDATE")
 }
 
-async fn webhooks(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value, mutating_pass: bool) -> Result<bool, ApiError> {
+async fn webhooks(
+    api: &ApiState, a: &Attributes<'_>, obj: &mut Value,
+    mutating_pass: Option<(&mut Reinvocation<(String, usize)>, bool)>,
+) -> Result<(bool, bool), ApiError> {
+    let mut mutating_pass = mutating_pass;
     // Webhook configurations themselves are never subject to webhooks.
     if a.rt.group == "admissionregistration.k8s.io" {
-        return Ok(false);
+        return Ok((false, false));
     }
     let mut mutated = false;
+    let mut changed = false;
     for (plural, mutating) in [("mutatingwebhookconfigurations", true), ("validatingwebhookconfigurations", false)] {
-        if mutating != mutating_pass {
+        if mutating != mutating_pass.is_some() {
             continue;
         }
         let (mut configs, _) = api.store().list("admissionregistration.k8s.io", plural, None);
@@ -357,7 +403,7 @@ async fn webhooks(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value, muta
         }
         configs.sort_by_key(util::name);
         for config in &configs {
-            for hook in config.get("webhooks").and_then(Value::as_array).into_iter().flatten() {
+            for (index, hook) in config.get("webhooks").and_then(Value::as_array).into_iter().flatten().enumerate() {
                 if !webhook_matches(api, hook, a, obj) {
                     continue;
                 }
@@ -375,6 +421,16 @@ async fn webhooks(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value, muta
                         )),
                     }
                 }
+                let mut reinvocation = if let Some((state, reinvoking)) = &mut mutating_pass {
+                    let key = (util::name(config), index);
+                    if *reinvoking && !state.pending.contains(&key) {
+                        continue;
+                    }
+                    Some((state, key))
+                } else {
+                    None
+                };
+                let before = reinvocation.as_ref().map(|_| obj.clone());
                 match call(api, hook, a, obj).await {
                     Ok(response) => {
                         if response.get("allowed").and_then(Value::as_bool) != Some(true) {
@@ -457,10 +513,19 @@ async fn webhooks(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value, muta
                         ));
                     }
                 }
+                if let Some((state, key)) = reinvocation.take() {
+                    if before.is_some_and(|before| before != *obj) {
+                        changed = true;
+                        state.require_reinvocation();
+                    }
+                    if util::s(hook, "/reinvocationPolicy") == "IfNeeded" {
+                        state.previously_invoked.insert(key);
+                    }
+                }
             }
         }
     }
-    Ok(mutated)
+    Ok((mutated, changed))
 }
 
 /// ValidatingAdmissionPolicies: every binding whose policy matches the
@@ -543,20 +608,7 @@ pub(crate) fn validating_policies(api: &ApiState, a: &Attributes<'_>, obj: &Valu
             Err(_) => continue,
         }
         env.vars.insert("namespaceObject".into(), namespace_cel_value(ns_obj.as_ref()));
-        env.vars.insert("variables".into(), cel::Val::Variables);
-        let mut declared = BTreeMap::new();
-        for var in policy.pointer("/spec/variables").and_then(Value::as_array).into_iter().flatten() {
-            let declarations = cel::AdmissionEnv { params: has_params, variables: Some(&declared) };
-            let name = util::s(var, "/name");
-            let program = compile_stored(util::s(var, "/expression"), cel::AdmissionResult::Any, declarations)
-                .map(|(program, ty)| {
-                    declared.insert(name.into(), ty);
-                    program
-                })
-                .map_err(|error| format!("variable '{name}' failed to compile: {error}"));
-            declared.entry(name.into()).or_insert(cel::check::Ty::Dyn);
-            env.variables.insert(name.into(), cel::eval::LazyVariable::new(program));
-        }
+        let declared = policy_variables(&policy, has_params, &mut env);
         let declarations = cel::AdmissionEnv { params: has_params, variables: Some(&declared) };
         let mut remaining = cel::eval::RUNTIME_BUDGET;
         let validations = policy.pointer("/spec/validations").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
@@ -613,6 +665,24 @@ pub(crate) fn validating_policies(api: &ApiState, a: &Attributes<'_>, obj: &Valu
         }
     }
     Ok(())
+}
+
+fn policy_variables(policy: &Value, has_params: bool, env: &mut cel::Env) -> BTreeMap<String, cel::check::Ty> {
+    env.vars.insert("variables".into(), cel::Val::Variables);
+    let mut declared = BTreeMap::new();
+    for var in policy.pointer("/spec/variables").and_then(Value::as_array).into_iter().flatten() {
+        let declarations = cel::AdmissionEnv { params: has_params, variables: Some(&declared) };
+        let name = util::s(var, "/name");
+        let program = compile_stored(util::s(var, "/expression"), cel::AdmissionResult::Any, declarations)
+            .map(|(program, ty)| {
+                declared.insert(name.into(), ty);
+                program
+            })
+            .map_err(|error| format!("variable '{name}' failed to compile: {error}"));
+        declared.entry(name.into()).or_insert(cel::check::Ty::Dyn);
+        env.variables.insert(name.into(), cel::eval::LazyVariable::new(program));
+    }
+    declared
 }
 
 async fn call(api: &ApiState, hook: &Value, a: &Attributes<'_>, obj: &Value) -> Result<Value> {
@@ -954,6 +1024,8 @@ fn rand_u128() -> u128 {
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod mutating_policy;
+
     use super::*;
 
     fn rt() -> ResourceType {

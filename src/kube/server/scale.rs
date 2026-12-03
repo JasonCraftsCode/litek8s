@@ -356,7 +356,7 @@ impl ApiState {
         };
         let requested = replicas_of(&desired)?;
         let mut desired = desired;
-        admission::mutate(self, &attrs, &mut desired).await?;
+        let submitted = admission::mutate(self, &attrs, &mut desired).await?;
         let replicas = replicas_of(&desired)?;
         if matches!(write, ScaleWrite::Hpa { .. }) && replicas != requested {
             return Err(ApiError::bad_request(
@@ -395,7 +395,9 @@ impl ApiState {
 
         if let Some(entries) = apply_fields {
             set_managed_fields(&mut new, entries);
-        } else if current.pointer("/spec/replicas").and_then(Value::as_i64) == Some(replicas) {
+        } else if current.pointer("/spec/replicas").and_then(Value::as_i64)
+            == Some(if submitted.is_some() { requested } else { replicas })
+        {
             // A no-op leaves existing ownership in place, after dropping
             // entries for versions that are no longer declared.
             if rt.custom {

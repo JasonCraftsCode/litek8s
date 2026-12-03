@@ -124,6 +124,7 @@ impl Coster<'_> {
                 let c = self.cost(k).add(self.cost(v));
                 acc.add(c)
             }),
+            Kind::Object { fields, .. } => fields.iter().fold(Est::n(40), |acc, (_, _, v)| acc.add(self.cost(v))),
             Kind::Unary(_, inner) => Est::ONE.add(self.cost(inner)),
             Kind::Cond(c, a, b) => {
                 let cc = self.cost(c);

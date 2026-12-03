@@ -4,10 +4,9 @@
 //! The built-in types' definitions are upstream's (Kubernetes v1.37.3,
 //! `openapi/swagger.json`, definitions only), embedded gzipped by build.rs as
 //! compact JSON and as protobuf; custom resources' schemas are added per
-//! request. Nothing is kept in memory between requests: each one inflates
-//! what it needs and splices instead of building a JSON tree,
-//! one at a time (`RENDER`), so a burst of clients costs one request's
-//! memory, not one per client the allocator then keeps.
+//! request. Rendering inflates and splices definitions one request at a time
+//! (`RENDER`). Structured admission uses a shared, lazily parsed view of the
+//! built-in schemas.
 //! Schema-driven clients need the definitions: client-go's `OpenAPISchema()`
 //! (Argo CD's structured-merge-diff types for server-side apply and diff,
 //! kubectl's patch metadata), `kubectl explain` (v3).
@@ -58,6 +57,19 @@ fn builtin_text() -> String {
 /// The built-in definitions by name, borrowed from `builtin_text()`.
 fn builtin_map(text: &str) -> BTreeMap<&str, &RawValue> {
     serde_json::from_str(text).expect("embedded OpenAPI definitions are a JSON object")
+}
+
+/// The schema used by structured admission patches, including referenced types.
+pub(super) fn builtin_definitions() -> &'static serde_json::Map<String, Value> {
+    static DEFINITIONS: std::sync::OnceLock<serde_json::Map<String, Value>> = std::sync::OnceLock::new();
+    DEFINITIONS.get_or_init(|| serde_json::from_str(&builtin_text()).expect("embedded OpenAPI definitions"))
+}
+
+pub(super) fn builtin_schema(group: &str, version: &str, kind: &str) -> Option<&'static Value> {
+    let gvk = json!({"group": group, "version": version, "kind": kind});
+    builtin_definitions().values().find(|schema| {
+        schema.get("x-kubernetes-group-version-kind").and_then(Value::as_array).is_some_and(|kinds| kinds.contains(&gvk))
+    })
 }
 
 /// `group/version/Kind` as an OpenAPI definition name, the way the API

@@ -25,6 +25,7 @@ pub enum Kind {
     Call { target: Option<Box<Expr>>, func: String, args: Vec<Expr> },
     List(Vec<Expr>),
     Map(Vec<(Expr, Expr)>),
+    Object { name: String, fields: Vec<(String, bool, Expr)> },
     Unary(&'static str, Box<Expr>),
     Binary(&'static str, Box<Expr>, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
@@ -96,9 +97,17 @@ const RESERVED: &[&str] = &[
     "return", "var", "void", "while",
 ];
 
+pub(in crate::kube) fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !RESERVED.contains(&name) && !matches!(name, "true" | "false" | "null" | "in")
+}
+
 /// Library functions called with a qualified name.
 const QUALIFIED: &[&str] = &[
     "strings.quote",
+    "jsonpatch.escapeKey",
     "sets.contains",
     "sets.equivalent",
     "sets.intersects",
@@ -362,6 +371,7 @@ struct Parser {
     /// Expand `cel.bind`, which Kubernetes enables only in the DRA selector
     /// environment (`ext.Bindings` version 0).
     bindings: bool,
+    patches: bool,
 }
 
 impl Parser {
@@ -546,6 +556,32 @@ impl Parser {
                 let idx = self.expr()?;
                 self.expect("]")?;
                 e = self.node(at, Kind::Index { operand: Box::new(e), index: Box::new(idx), optional });
+            } else if self.patches && self.peek_op("{") {
+                fn type_name(expr: &Expr) -> Option<String> {
+                    match &expr.kind {
+                        Kind::Ident(name) => Some(name.clone()),
+                        Kind::Select { operand, field, optional: false, test: false } =>
+                            Some(format!("{}.{field}", type_name(operand)?)),
+                        _ => None,
+                    }
+                }
+                let Some(name) = type_name(&e) else { return Ok(e) };
+                self.pos += 1;
+                let mut fields = Vec::new();
+                while self.eat("}").is_none() {
+                    let optional = self.eat("?").is_some();
+                    let Tok::Ident(field) = self.tok().clone() else {
+                        return Err(Error { pos: self.at(), msg: "expected a field name".into() });
+                    };
+                    self.pos += 1;
+                    self.expect(":")?;
+                    fields.push((field, optional, self.expr()?));
+                    if self.eat("}").is_some() {
+                        break;
+                    }
+                    self.expect(",")?;
+                }
+                e = self.node(e.pos, Kind::Object { name, fields });
             } else {
                 return Ok(e);
             }
@@ -561,7 +597,7 @@ impl Parser {
         // Qualified library functions: `strings.quote(x)` is a global call.
         if let Some(Expr { kind: Kind::Ident(ns), .. }) = &target {
             let q = format!("{ns}.{func}");
-            if QUALIFIED.contains(&q.as_str()) {
+            if QUALIFIED.contains(&q.as_str()) && (q != "jsonpatch.escapeKey" || self.patches) {
                 return Ok(self.node(at, Kind::Call { target: None, func: q, args }));
             }
             if self.bindings && ns == "cel" && func == "bind" && args.len() == 3 {
@@ -715,8 +751,16 @@ pub fn parse(src: &str) -> Result<Program, Error> {
 
 /// Parse `src`. `bindings` expands `cel.bind`, used by DRA selectors only.
 pub fn parse_bindings(src: &str, bindings: bool) -> Result<Program, Error> {
+    parse_with(src, bindings, false)
+}
+
+pub(super) fn parse_patch(src: &str) -> Result<Program, Error> {
+    parse_with(src, false, true)
+}
+
+fn parse_with(src: &str, bindings: bool, patches: bool) -> Result<Program, Error> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, next_id: 0, depth: 0, bindings };
+    let mut p = Parser { toks, pos: 0, next_id: 0, depth: 0, bindings, patches };
     let root = p.expr()?;
     if p.tok() != &Tok::Eof {
         return Err(Error { pos: p.at(), msg: format!("Syntax error: extraneous input '{}' expecting <EOF>", p.tok().shown()) });

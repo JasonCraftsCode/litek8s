@@ -265,6 +265,7 @@ pub enum Ty<'a> {
     Meta,
     Builtin(&'a str),
     BuiltinRoot,
+    OpenApi(&'a Value),
     Deduced,
 }
 
@@ -305,6 +306,19 @@ fn flag(s: &Value, k: &str) -> bool {
 }
 
 impl<'a> Ty<'a> {
+    pub(super) fn openapi(s: &'a Value) -> Self {
+        let reference = s.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/definitions/"));
+        let schema = reference.and_then(|r| super::openapi::builtin_definitions().get(r)).unwrap_or(s);
+        Self::OpenApi(schema)
+    }
+
+    fn schema(self) -> Option<&'a Value> {
+        match self {
+            Self::Crd(s) | Self::CrdRoot(s) | Self::OpenApi(s) => Some(s),
+            _ => None,
+        }
+    }
+
     pub fn shape(&self, v: &Value) -> Shape {
         let deduced = |v: &Value| match v {
             Value::Object(_) => Shape::Map,
@@ -336,7 +350,7 @@ impl<'a> Ty<'a> {
                 }
                 _ => Shape::Scalar,
             },
-            Ty::Crd(s) | Ty::CrdRoot(s) => {
+            Ty::Crd(s) | Ty::CrdRoot(s) | Ty::OpenApi(s) => {
                 if flag(s, "x-kubernetes-int-or-string") {
                     return Shape::Scalar;
                 }
@@ -361,7 +375,15 @@ impl<'a> Ty<'a> {
                                 .into_iter()
                                 .flatten()
                                 .filter_map(Value::as_str)
-                                .map(|k| (k.to_string(), s.pointer(&format!("/items/properties/{k}/default")).cloned()))
+                                .map(|key| {
+                                    let default = self.items().schema()
+                                        .and_then(|item| item.get("properties")?.get(key)?.get("default")).cloned()
+                                        // The vendored v2 schema omits this default, which
+                                        // the apiserver's v3 schema supplies to SMD.
+                                        .or_else(|| (matches!(self, Ty::OpenApi(_)) && key == "protocol")
+                                            .then(|| json!("TCP")));
+                                    (key.to_string(), default)
+                                })
                                 .collect();
                             Shape::Keyed(keys)
                         }
@@ -388,6 +410,9 @@ impl<'a> Ty<'a> {
                 "finalizers" | "ownerReferences" | "managedFields" => Ty::Builtin(builtin_name(name)),
                 _ => Ty::Deduced,
             },
+            Ty::OpenApi(s) => s.get("properties").and_then(|p| p.get(name))
+                .or_else(|| s.get("additionalProperties").filter(|p| p.is_object()))
+                .map(Self::openapi).unwrap_or(Ty::Deduced),
             Ty::CrdRoot(s) if name == "metadata" => {
                 let _ = s;
                 Ty::Meta
@@ -418,6 +443,7 @@ impl<'a> Ty<'a> {
                 None => Ty::Deduced,
             },
             Ty::Builtin(_) => Ty::Builtin("<item>"),
+            Ty::OpenApi(s) => s.get("items").map(Self::openapi).unwrap_or(Ty::Deduced),
             _ => Ty::Deduced,
         }
     }
@@ -573,6 +599,83 @@ fn merge_list(lhs: &[Value], rhs: &[Value], shape: &Shape, item_ty: Ty) -> Resul
         }
     }
     Ok(out)
+}
+
+/// Apply a partial configuration using SSA's merge topology, without an ownership update.
+pub(super) fn merge_admission(live: &Value, patch: &Value, ty: Ty<'_>) -> Result<Value, String> {
+    let mut atomics = Vec::new();
+    validate_admission_patch(patch, None, ty, "", true, &mut atomics)
+        .map_err(|e| format!("failed to convert patch object to typed object: {e}"))?;
+    if !atomics.is_empty() {
+        return Err(format!("invalid ApplyConfiguration: may not mutate atomic arrays, maps or structs: {}", atomics.join(", ")));
+    }
+    merge(Some(live), Some(patch), ty)?.ok_or_else(|| "patch produced no object".into())
+}
+
+/// Validate changed fields after decoding a JSON Patch on a typed resource.
+pub(super) fn validate_admission_json(old: &Value, new: &Value, ty: Ty<'_>) -> Result<(), String> {
+    validate_admission_patch(new, Some(old), ty, "", false, &mut Vec::new())
+}
+
+fn validate_admission_patch(
+    value: &Value, old: Option<&Value>, ty: Ty<'_>, path: &str, apply: bool, atomics: &mut Vec<String>,
+) -> Result<(), String> {
+    if old == Some(value) || value.is_null() {
+        return Ok(());
+    }
+    if let Some(schema) = ty.schema() {
+        let kind = schema.get("type").and_then(Value::as_str).unwrap_or_default();
+        let format = schema.get("format").and_then(Value::as_str).unwrap_or_default();
+        let valid = match kind {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" if format == "int-or-string" => value.is_string() || value.is_i64(),
+            "string" => value.is_string(),
+            "integer" if format == "int32" => value.as_i64().is_some_and(|i| i32::try_from(i).is_ok()),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
+            _ => true,
+        } || (flag(schema, "x-kubernetes-int-or-string") && (value.is_string() || value.is_i64()));
+        if !valid {
+            return Err(format!("{path}: expected {kind}, got {value}"));
+        }
+    }
+    let shape = ty.shape(value);
+    if apply && shape == Shape::Atomic && (value.is_array() || value.is_object()) {
+        atomics.push(path.into());
+    }
+    if let Some(fields) = value.as_object() {
+        for (name, value) in fields {
+            let child_path = format!("{path}.{name}");
+            let prior = old.and_then(|old| old.get(name));
+            if matches!(ty, Ty::OpenApi(_))
+                && ty.schema().is_some_and(|schema| {
+                    schema.get("properties").is_some_and(|p| p.get(name).is_none())
+                        && schema.get("additionalProperties").is_none()
+                        && !flag(schema, "x-kubernetes-preserve-unknown-fields")
+                })
+                && prior != Some(value)
+            {
+                return Err(if apply {
+                    format!("{child_path}: field not declared in schema")
+                } else {
+                    format!("strict decoding error: unknown field {:?}", child_path.trim_start_matches('.'))
+                });
+            }
+            validate_admission_patch(value, prior, ty.field(name), &child_path, apply, atomics)?;
+        }
+    }
+    if let Some(items) = value.as_array() {
+        let mut seen = BTreeSet::new();
+        for (i, value) in items.iter().enumerate() {
+            if apply && matches!(shape, Shape::Keyed(_) | Shape::Set) && !seen.insert(item_pe(value, &shape, i)?) {
+                return Err(format!("{path}: duplicate entries for associative list"));
+            }
+            validate_admission_patch(value, old.and_then(|old| old.get(i)), ty.items(), &format!("{path}[{i}]"), apply, atomics)?;
+        }
+    }
+    Ok(())
 }
 
 /// Added, modified and removed paths between two versions of an object.

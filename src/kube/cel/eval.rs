@@ -208,7 +208,7 @@ fn no_overload(name: &str, args: &[&Val]) -> String {
 
 fn select(env: &Env<'_>, base: Val, field: &str) -> Result<Val, String> {
     match base {
-        Val::Map(mut m) => m.remove(field).ok_or_else(|| format!("no such key: {field}")),
+        Val::Map(mut m) | Val::Object(_, mut m) => m.remove(field).ok_or_else(|| format!("no such key: {field}")),
         Val::DefaultMap(mut m, def) => Ok(m.remove(field).unwrap_or(*def)),
         Val::Variables => env.variable(field)?.ok_or_else(|| format!("no such key: {field}")),
         Val::Authz(value) if value.kind() == super::authz::Kind::Authorizer && field == "requestResource" => {
@@ -248,7 +248,7 @@ fn eval<'a>(e: &'a Expr, env: &Env<'_>, scope: &mut Scope<'a>) -> Result<Val, St
             lookup(env, scope, name)
         }
         Kind::Select { operand, field, test: true, .. } => Ok(Val::Bool(match eval(operand, env, scope)? {
-            Val::Map(m) => m.contains_key(field),
+            Val::Map(m) | Val::Object(_, m) => m.contains_key(field),
             // A domain map's Find reports the empty default as found, so
             // `has(device.attributes.vendor)` is true when `vendor` is
             // absent. The value itself is an ordinary empty map, and
@@ -262,12 +262,12 @@ fn eval<'a>(e: &'a Expr, env: &Env<'_>, scope: &mut Scope<'a>) -> Result<Val, St
             env.charge(1)?;
             eval(operand, env, scope)?
         } {
-            Val::Map(mut m) => Ok(opt(m.remove(field))),
+            Val::Map(mut m) | Val::Object(_, mut m) => Ok(opt(m.remove(field))),
             Val::Variables => Ok(opt(env.variable(field)?)),
             Val::DefaultMap(mut m, def) => Ok(opt(Some(m.remove(field).unwrap_or(*def)))),
             Val::Optional(None) => Ok(Val::Optional(None)),
             Val::Optional(Some(inner)) => match *inner {
-                Val::Map(mut m) => Ok(opt(m.remove(field))),
+                Val::Map(mut m) | Val::Object(_, mut m) => Ok(opt(m.remove(field))),
                 Val::Variables => Ok(opt(env.variable(field)?)),
                 Val::DefaultMap(mut m, def) => Ok(opt(Some(m.remove(field).unwrap_or(*def)))),
                 other => Err(format!("type '{}' does not support field selection", other.type_name())),
@@ -325,6 +325,24 @@ fn eval<'a>(e: &'a Expr, env: &Env<'_>, scope: &mut Scope<'a>) -> Result<Val, St
                 }
             }
             Ok(Val::Map(m))
+        }
+        Kind::Object { name, fields } => {
+            env.charge(40)?;
+            let mut values = BTreeMap::new();
+            for (field, optional, expr) in fields {
+                let value = eval(expr, env, scope)?;
+                let value = if *optional {
+                    match value {
+                        Val::Optional(None) => continue,
+                        Val::Optional(Some(value)) => *value,
+                        _ => return Err(format!("optional field '{field}' requires an optional value")),
+                    }
+                } else {
+                    value
+                };
+                values.insert(field.clone(), value);
+            }
+            Ok(Val::Object(name.clone(), values))
         }
         Kind::Unary("!", inner) => {
             env.charge(1)?;
@@ -640,6 +658,9 @@ pub fn equal(a: &Val, b: &Val) -> bool {
         (Val::List(x), Val::List(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| equal(p, q)),
         (Val::Map(x) | Val::DefaultMap(x, _), Val::Map(y) | Val::DefaultMap(y, _)) => {
             x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| equal(v, w)))
+        }
+        (Val::Object(xt, x), Val::Object(yt, y)) => {
+            xt == yt && x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| equal(v, w)))
         }
         (Val::Optional(x), Val::Optional(y)) => match (x, y) {
             (None, None) => true,
@@ -1049,7 +1070,7 @@ fn call<'a>(target: Option<&'a Expr>, name: &str, args: &'a [Expr], env: &Env<'_
         (Some(r), "contains", _) => traversal(r).saturating_mul(traversal(arg)),
         (Some(r), "lowerAscii" | "upperAscii" | "trim" | "substring" | "format" | "startsWith" | "endsWith", _) => traversal(r),
         (Some(_), "containsIP" | "containsCIDR", _) => traversal(arg),
-        (None, "quantity" | "isQuantity" | "semver" | "isSemver" | "url" | "ip" | "cidr" | "isIP" | "isCIDR" | "strings.quote", _) => traversal(arg),
+        (None, "quantity" | "isQuantity" | "semver" | "isSemver" | "url" | "ip" | "cidr" | "isIP" | "isCIDR" | "strings.quote" | "jsonpatch.escapeKey", _) => traversal(arg),
         (None, "ip.isCanonical", _) => actual_size(arg).div_ceil(5),
         _ => 1,
     };
@@ -1151,6 +1172,7 @@ pub(super) fn call_values(recv: Option<Val>, name: &str, args: &[Val]) -> Result
             Some(other) => Err(no_overload(name, &[other])),
             None => unreachable!(),
         },
+        (None, "jsonpatch.escapeKey", 1) => Ok(Str(str_arg(a0, name)?.replace('~', "~0").replace('/', "~1"))),
         (None, "strings.quote", 1) => Ok(Str(quote(str_arg(a0, name)?))),
         (Some(List(l)), "join", 0 | 1) => {
             let sep = if args.is_empty() { "" } else { str_arg(a0, name)? };

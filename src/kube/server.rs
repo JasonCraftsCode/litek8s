@@ -1654,7 +1654,7 @@ impl ApiError {
 
     /// 422 Invalid with one cause per field error (`path: Reason: detail`),
     /// which kubectl prints.
-    fn invalid_fields(rt: &ResourceType, name: &str, errs: &[String]) -> Self {
+    pub(super) fn invalid_fields(rt: &ResourceType, name: &str, errs: &[String]) -> Self {
         let mut e = Self::invalid(rt, name, super::validation::join(errs));
         let causes: Vec<Value> = errs
             .iter()
@@ -3249,8 +3249,10 @@ async fn resource_request(
                 dry_run: false,
                 user: req.user.as_ref(),
             };
-            admission::admit(state, &attrs, opts).await?;
-            super::pod_streams::exec(state, ns.unwrap_or_default(), name, req, sub == "attach").await
+            let submitted = admission::mutate(state, &attrs, &mut opts).await?;
+            admission::validate(state, &attrs, &mut opts).await?;
+            let effective = submitted.as_ref().map(|_| &opts);
+            super::pod_streams::exec(state, ns.unwrap_or_default(), name, req, sub == "attach", effective).await
         }
         (&Method::GET | &Method::POST, Some(name), Some("portforward")) if is_pods(rt) => {
             super::pod_streams::port_forward(state, ns.unwrap_or_default(), name, req).await
@@ -4305,7 +4307,7 @@ impl ApiState {
     }
 
     /// Custom resources as the requested version (CRD conversion).
-    async fn served_as(&self, rt: &ResourceType, objects: Vec<Value>) -> Result<Vec<Value>, ApiError> {
+    pub(super) async fn served_as(&self, rt: &ResourceType, objects: Vec<Value>) -> Result<Vec<Value>, ApiError> {
         if !rt.custom {
             // Built-in types served in two versions from one object.
             return Ok(objects.into_iter().map(|o| serve_builtin(rt, o)).collect());
@@ -4321,6 +4323,15 @@ impl ApiState {
             }
         }
         Ok(objects)
+    }
+
+    pub(super) async fn convert_for_admission(&self, rt: &ResourceType, mut object: Value) -> Result<Value, ApiError> {
+        if !rt.custom {
+            object = serve_builtin(rt, self.event_api_version(rt, object));
+            object["apiVersion"] = json!(rt.api_version());
+            return Ok(object);
+        }
+        Ok(self.served_as(rt, vec![object]).await?.remove(0))
     }
 
     /// The version custom resources are stored as.
@@ -4390,12 +4401,12 @@ impl ApiState {
             dry_run: req.dry_run(),
             user: req.user.as_ref(),
         };
-        let mut obj = self.admit_write(&attrs, obj, &mut allocation).await?;
+        let (mut obj, submitted) = self.admit_write_tracked(&attrs, obj, &mut allocation).await?;
         obj = self.finalize_admitted_pvc(rt, None, None, obj)?;
         prepare_volume_create(rt, &mut obj)?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         finish_pod_create(rt, &name, &mut obj)?;
-        self.track_fields(rt, None, &mut obj, incoming, req, None);
+        self.track_fields(rt, None, &mut obj, submitted, incoming, req, None);
         if is_persistent_volume_claim(rt) {
             super::controllers::csi::restore_claim_reservations("", &mut obj);
         }
@@ -4491,7 +4502,7 @@ impl ApiState {
                 dry_run: req.dry_run(),
                 user: req.user.as_ref(),
             };
-            let new = self.admit_write(&attrs, new, &mut allocation).await?;
+            let (new, submitted) = self.admit_write_tracked(&attrs, new, &mut allocation).await?;
             let mut new = self.finalize_admitted_pvc(rt, Some(&old), sub, new)?;
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, expected)?;
@@ -4503,7 +4514,7 @@ impl ApiState {
             validate_csi_publication_identity(rt, &old, &new)?;
             super::controllers::csi::restore_publication_annotations(publication_keys, old.pointer("/metadata/annotations"), &mut new);
             self.finish_volume_assignment(rt, ns.unwrap_or_default(), Some(&old), &mut new, sub, req.dry_run())?;
-            self.track_fields(rt, Some(&old), &mut new, incoming.clone(), req, sub);
+            self.track_fields(rt, Some(&old), &mut new, submitted, incoming.clone(), req, sub);
             if req.dry_run() {
                 self.validate_cleanup_update(&key, &old, &new).map_err(|e| ApiError::from_store(e, rt, name))?;
                 return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
@@ -4693,7 +4704,7 @@ impl ApiState {
                 dry_run: req.dry_run(),
                 user: req.user.as_ref(),
             };
-            let new = self.admit_write(&attrs, new, &mut allocation).await?;
+            let (new, submitted) = self.admit_write_tracked(&attrs, new, &mut allocation).await?;
             let mut new = self.finalize_admitted_pvc(rt, Some(prior), sub, new)?;
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, explicit_rv.or(stored_rv))?;
@@ -4708,7 +4719,7 @@ impl ApiState {
             self.finish_volume_assignment(rt, ns.unwrap_or_default(), Some(&old), &mut new, sub, req.dry_run())?;
             match applied {
                 Some(entries) => set_managed_fields(&mut new, entries),
-                None if !dra_apply => self.track_fields(rt, Some(prior), &mut new, incoming, req, sub),
+                None if !dra_apply => self.track_fields(rt, Some(prior), &mut new, submitted, incoming, req, sub),
                 None => {}
             }
             if req.dry_run() {
@@ -5774,7 +5785,7 @@ impl ApiState {
         for transient in ["resourceVersion", "deletionTimestamp", "deletionGracePeriodSeconds", "managedFields", "selfLink"] {
             meta.remove(transient);
         }
-        if rt.has_status {
+        if rt.has_status || admission::mutating::policy_kind(&rt.group, &rt.kind) {
             meta.insert("generation".into(), json!(1));
             map.remove("status");
         }
@@ -6077,6 +6088,10 @@ impl ApiState {
             new["metadata"]["generation"] = json!(bumped);
         }
         self.default_by_kind(rt, &mut new, Some(old))?;
+        if admission::mutating::policy_kind(&rt.group, &rt.kind) {
+            let generation = old_meta.get("generation").and_then(Value::as_i64).unwrap_or(1);
+            new["metadata"]["generation"] = json!(generation + i64::from(old.get("spec") != new.get("spec")));
+        }
         if is_pods(rt) {
             super::controllers::dra::validate_pod(&new, Some(old), self.integrations.enable_dra)
                 .map_err(|error| ApiError::invalid(rt, url_name, error))?;
@@ -6354,7 +6369,7 @@ impl ApiState {
         self.cached_crd(rt, |c| c.crd.clone())
     }
 
-    fn crd_schema(&self, rt: &ResourceType) -> Option<Arc<Value>> {
+    pub(super) fn crd_schema(&self, rt: &ResourceType) -> Option<Arc<Value>> {
         self.cached_crd(rt, |c| {
             let crd = c.crd.clone();
             c.schemas
@@ -6407,13 +6422,13 @@ impl ApiState {
     /// in `new`'s managedFields. `incoming` is the managedFields the request
     /// itself carried: `[{}]` clears them, other non-empty values replace
     /// the stored ones as the starting point.
-    fn track_fields(&self, rt: &ResourceType, old: Option<&Value>, new: &mut Value, incoming: Option<Value>, req: &Req, sub: Option<&str>) {
-        self.track_fields_as(rt, old, new, incoming, &Self::manager_of(req), sub);
+    fn track_fields(&self, rt: &ResourceType, old: Option<&Value>, new: &mut Value, submitted: Option<Value>, incoming: Option<Value>, req: &Req, sub: Option<&str>) {
+        self.track_fields_as(rt, old, new, submitted, incoming, &Self::manager_of(req), sub);
     }
 
     /// [`Self::track_fields`] for a named manager (the in-process
     /// controllers write as `kube-controller-manager`).
-    fn track_fields_as(&self, rt: &ResourceType, old: Option<&Value>, new: &mut Value, incoming: Option<Value>, manager: &str, sub: Option<&str>) {
+    fn track_fields_as(&self, rt: &ResourceType, old: Option<&Value>, new: &mut Value, submitted: Option<Value>, incoming: Option<Value>, manager: &str, sub: Option<&str>) {
         let base = match incoming.as_ref().and_then(Value::as_array) {
             Some(list) if list.len() == 1 && list[0].as_object().is_some_and(|m| m.is_empty()) => {
                 if let Some(m) = new.get_mut("metadata").and_then(Value::as_object_mut) {
@@ -6440,7 +6455,7 @@ impl ApiState {
         };
         let empty = json!({});
         let mut stripped_old = old.cloned().unwrap_or_else(|| empty.clone());
-        let mut stripped_new = new.clone();
+        let mut stripped_new = submitted.unwrap_or_else(|| new.clone());
         for v in [&mut stripped_old, &mut stripped_new] {
             if let Some(m) = v.get_mut("metadata").and_then(Value::as_object_mut) {
                 m.remove("managedFields");
@@ -6656,7 +6671,7 @@ impl ApiState {
     }
 
     /// Per-kind defaults the real apiserver applies (a small subset).
-    fn default_by_kind(
+    pub(super) fn default_by_kind(
         &self,
         rt: &ResourceType,
         obj: &mut Value,
@@ -6697,6 +6712,7 @@ impl ApiState {
                 Self::default_service_spec(obj).map_err(|e| ApiError::invalid(rt, &name, e))?;
             }
             ("autoscaling", "HorizontalPodAutoscaler") => super::controllers::hpa::api::defaults(obj),
+            (group, kind) if admission::mutating::policy_kind(group, kind) => admission::mutating::defaults(kind, obj),
             (apf::GROUP, kind) => apf::default_kind(kind, obj),
             (super::certificates::GROUP, "PodCertificateRequest") if old.is_none() => super::certificates::default_pcr(obj),
             ("", "Node") => {
@@ -8543,7 +8559,7 @@ impl ApiState {
     /// before validating admission.
     fn admit_internal(
         &self, admission: &InternalAdmission<'_>, obj: Value, allocation: &mut ServiceAllocation<'_>,
-    ) -> Result<Value, ApiError> {
+    ) -> Result<(Value, Option<Value>), ApiError> {
         let user = super::rbac::UserInfo { username: INTERNAL_USER.into(), ..Default::default() }.authenticated();
         let attrs = admission::Attributes {
             rt: admission.rt,
@@ -8555,31 +8571,33 @@ impl ApiState {
             dry_run: false,
             user: Some(&user),
         };
+        let policies = admission::mutating::active(self, &attrs);
+        let webhooks = admission::webhooks_configured(self);
         let mut without_webhooks = |mut obj: Value| {
             self.settle_admitted_write(&attrs, &mut obj, allocation)?;
             self.prepare_dra_after_mutation(&attrs, &mut obj, false)?;
             admission::settle_pvc_admission(self, &attrs, &mut obj)?;
             admission::validating_policies(self, &attrs, &obj)?;
-            Ok(obj)
+            Ok((obj, None))
         };
-        if !admission::webhooks_configured(self) {
+        if !webhooks && !policies {
             return without_webhooks(obj);
         }
         let me = self.me.get().and_then(std::sync::Weak::upgrade);
         let handle = tokio::runtime::Handle::try_current().ok().filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-        let (Some(me), Some(handle)) = (me, handle) else {
-            // Only tests run the server this way.
-            return without_webhooks(obj);
-        };
-        tokio::task::block_in_place(|| {
-            handle.block_on(async {
-                let mut obj = obj;
-                admission::mutate(&me, &attrs, &mut obj).await?;
-                me.settle_admitted_write(&attrs, &mut obj, allocation)?;
-                admission::validate(&me, &attrs, &mut obj).await?;
-                Ok(obj)
-            })
-        })
+        if let (Some(me), Some(handle)) = (me, handle) {
+            return tokio::task::block_in_place(|| handle.block_on(me.admit_write_tracked(&attrs, obj, allocation)));
+        }
+        if policies {
+            return std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", e.to_string()))?;
+                    runtime.block_on(self.admit_write_tracked(&attrs, obj, allocation))
+                }).join().expect("internal admission thread")
+            });
+        }
+        without_webhooks(obj)
     }
 
     /// Apply built-in write rules to the effective object before validating admission.
@@ -8598,12 +8616,52 @@ impl ApiState {
 
     /// Run built-in write rules between mutating and validating admission.
     pub(super) async fn admit_write(
-        self: &Arc<Self>, attrs: &admission::Attributes<'_>, mut obj: Value, allocation: &mut ServiceAllocation<'_>,
+        &self, attrs: &admission::Attributes<'_>, obj: Value, allocation: &mut ServiceAllocation<'_>,
     ) -> Result<Value, ApiError> {
-        admission::mutate(self, attrs, &mut obj).await?;
+        Ok(self.admit_write_tracked(attrs, obj, allocation).await?.0)
+    }
+
+    async fn admit_write_tracked(
+        &self, attrs: &admission::Attributes<'_>, mut obj: Value, allocation: &mut ServiceAllocation<'_>,
+    ) -> Result<(Value, Option<Value>), ApiError> {
+        let submitted = admission::mutate(self, attrs, &mut obj).await?;
+        if let Some(submitted) = &submitted {
+            self.settle_policy_write(attrs, submitted, &mut obj)?;
+        }
         self.settle_admitted_write(attrs, &mut obj, allocation)?;
         admission::validate(self, attrs, &mut obj).await?;
-        Ok(obj)
+        Ok((obj, submitted))
+    }
+
+    /// Recheck the effective object after a policy changes the candidate.
+    fn settle_policy_write(&self, a: &admission::Attributes<'_>, submitted: &Value, obj: &mut Value) -> Result<(), ApiError> {
+        for field in ["namespace", "uid", "resourceVersion", "creationTimestamp", "deletionTimestamp"] {
+            if meta(obj).get(field) != meta(submitted).get(field) {
+                return Err(ApiError::invalid(a.rt, a.name, format!("metadata.{field}: field is immutable")));
+            }
+        }
+        if a.operation == "UPDATE" && name_of(obj) != a.name {
+            return Err(ApiError::invalid(a.rt, a.name, "metadata.name: field is immutable"));
+        }
+        if a.sub == Some("status") {
+            defaults::restore_stored_spec(submitted, obj);
+        } else if a.sub.is_none() && a.rt.has_status {
+            let current = obj.as_object_mut().expect("an admitted resource is an object");
+            if let Some(status) = submitted.get("status") {
+                current.insert("status".into(), status.clone());
+            } else {
+                current.remove("status");
+            }
+            if let Some(old) = a.old && !is_pods(a.rt) && !is_service(a.rt) && spec_part(submitted) != spec_part(obj) {
+                let generation = meta(old).get("generation").and_then(Value::as_i64).unwrap_or(1);
+                obj["metadata"]["generation"] = json!(generation + i64::from(spec_part(old) != spec_part(obj)));
+            }
+        }
+        self.enforce_crd_schema(a.rt, obj, a.old)?;
+        if !is_service(a.rt) {
+            validate_builtin(a.rt, obj, a.old, &name_of(obj))?;
+        }
+        Ok(())
     }
 
     fn internal_rt(&self, group: &str, plural: &str) -> Result<ResourceType, ApiError> {
@@ -8630,7 +8688,7 @@ impl ApiState {
         let name = name_of(&obj);
         let publication_keys = super::controllers::csi::publication_keys(&rt.group, &rt.plural);
         let publication_annotations = if publication_keys.is_empty() { None } else { obj.pointer("/metadata/annotations").cloned() };
-        let mut obj = self.admit_internal(
+        let (mut obj, submitted) = self.admit_internal(
             &InternalAdmission {
                 rt: &rt,
                 operation: "CREATE",
@@ -8654,7 +8712,7 @@ impl ApiState {
             }
         }
         self.finish_volume_assignment(&rt, ns.unwrap_or_default(), None, &mut obj, None, false)?;
-        self.track_fields_as(&rt, None, &mut obj, None, CONTROLLER_MANAGER, None);
+        self.track_fields_as(&rt, None, &mut obj, submitted, None, CONTROLLER_MANAGER, None);
         for _ in 0..5 {
             let name = name_of(&obj);
             let mut key = key_for(&rt, ns, &name);
@@ -8696,14 +8754,15 @@ impl ApiState {
             rt: &rt, operation: "CREATE", namespace, name: &name, sub: None,
             old: None, dry_run: false, user: Some(&user),
         };
-        let mut obj = admission::admit(self, &attrs, obj).await?;
+        let submitted = admission::mutate(self, &attrs, &mut obj).await?;
+        admission::validate(self, &attrs, &mut obj).await?;
         if name_of(&obj) != name {
             return Err(ApiError::invalid(&rt, &name, "admission changed the object name"));
         }
         if !self.leads() || self.leader_epoch() != epoch {
             return Err(ApiError::from_store(StoreError::Conflict, &rt, &name));
         }
-        self.track_fields_as(&rt, None, &mut obj, None, CONTROLLER_MANAGER, None);
+        self.track_fields_as(&rt, None, &mut obj, submitted, None, CONTROLLER_MANAGER, None);
         let key = key_for(&rt, Some(namespace), &name);
         self.commit_http_create(key, obj, None, epoch).await
             .map_err(|error| ApiError::from_store(error, &rt, &name))
@@ -8822,7 +8881,7 @@ impl ApiState {
         let publication_annotations = if publication_keys.is_empty() { None } else { new.pointer("/metadata/annotations").cloned() };
         let bound_volume_uid = claim_volume_uid(&rt, &new).cloned();
         let namespace = ns.as_deref().unwrap_or_default();
-        let mut new = self.admit_internal(
+        let (mut new, submitted) = self.admit_internal(
             &InternalAdmission { rt: &rt, operation: "UPDATE", namespace, name: &name, sub, old: Some(&old) },
             new,
             &mut allocation,
@@ -8837,7 +8896,7 @@ impl ApiState {
             finish_claim_update(&rt, &old, &mut new, &reservations)?;
         }
         self.finish_volume_assignment(&rt, ns.as_deref().unwrap_or_default(), Some(&old), &mut new, sub, false)?;
-        self.track_fields_as(&rt, Some(&old), &mut new, None, CONTROLLER_MANAGER, sub);
+        self.track_fields_as(&rt, Some(&old), &mut new, submitted, None, CONTROLLER_MANAGER, sub);
         self.commit_update_guarded(&rt, key, new, expected, prepared.peer.as_ref(), fence)
             .map_err(|e| ApiError::from_store(e, &rt, &name))
     }
@@ -8846,12 +8905,12 @@ impl ApiState {
         &self, rt: &ResourceType, ns: &str, name: &str, old: &Value, obj: Value, sub: Option<&str>,
     ) -> Result<Value, ApiError> {
         let mut allocation = self.service_allocation(false);
-        let mut new = self.admit_internal(
+        let (mut new, submitted) = self.admit_internal(
             &InternalAdmission { rt, operation: "UPDATE", namespace: ns, name, sub, old: Some(old) },
             obj,
             &mut allocation,
         )?;
-        self.track_fields_as(rt, Some(old), &mut new, None, CONTROLLER_MANAGER, sub);
+        self.track_fields_as(rt, Some(old), &mut new, submitted, None, CONTROLLER_MANAGER, sub);
         Ok(new)
     }
 

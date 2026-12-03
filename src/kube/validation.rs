@@ -83,6 +83,9 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         ("admissionregistration.k8s.io", "ValidatingAdmissionPolicy") => {
             validate_admission_policy(obj, old, &mut errs);
         }
+        (group, kind) if super::admission::mutating::policy_kind(group, kind) => {
+            super::admission::mutating::validate(kind, obj, old, &mut errs);
+        }
         ("scheduling.k8s.io", "PriorityClass") => {
             if let Some(old) = old {
                 if old.get("value") != obj.get("value") {

@@ -105,6 +105,7 @@ fn uses_old_self(e: &cel::Expr) -> bool {
             uses_old_self(&c.range)
                 || (c.v1 != "oldSelf" && c.v2.as_deref() != Some("oldSelf") && c.args.iter().any(uses_old_self))
         }
+        Kind::Object { fields, .. } => fields.iter().any(|(_, _, value)| uses_old_self(value)),
         Kind::Bind { name, init, result } => uses_old_self(init) || (name != "oldSelf" && uses_old_self(result)),
     }
 }
