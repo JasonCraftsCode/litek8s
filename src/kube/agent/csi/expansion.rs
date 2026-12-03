@@ -802,6 +802,6 @@ mod tests {
         assert!(!volumes.expansion_suppressed(&mount, &[gone, other.clone()]));
         volumes.block_expansion(&mount);
         volumes.clear_expansion_block(&mount.target);
-        assert!(!volumes.expansion_suppressed(&mount, &[mount.clone()]));
+        assert!(!volumes.expansion_suppressed(&mount, std::slice::from_ref(&mount)));
     }
 }
