@@ -266,6 +266,8 @@ pub struct RuntimeContainer {
     pub id: String,
     pub labels: HashMap<String, String>,
     pub running: bool,
+    /// The inventory cannot prove that the container stopped.
+    pub state_unknown: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -985,7 +987,7 @@ impl PodRuntime for DockerPods {
         let state = details.state.unwrap_or_default();
         let clean = |t: Option<String>| t.filter(|t| !t.starts_with("0001-"));
         Ok(Some(ContainerInfo {
-            running: state.running.unwrap_or(false),
+            running: state.running.unwrap_or(false) || state.paused.unwrap_or(false),
             exit_code: state.exit_code,
             oom_killed: state.oom_killed.unwrap_or(false),
             started_at: clean(state.started_at),
@@ -996,10 +998,18 @@ impl PodRuntime for DockerPods {
     }
 
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
-        let _ = self
-            .docker
-            .kill_container(id, Some(KillContainerOptions { signal: "SIGTERM" }))
-            .await;
+        let term = Some(KillContainerOptions { signal: "SIGTERM" });
+        if self.docker.kill_container(id, term.clone()).await.is_err() {
+            match self.docker.inspect_container(id, None::<InspectContainerOptions>).await {
+                Ok(container) if container.state.as_ref().is_some_and(|state| state.paused == Some(true)) => {
+                    self.docker.unpause_container(id).await?;
+                    let _ = self.docker.kill_container(id, term).await;
+                }
+                Ok(_) => {}
+                Err(error) if not_found(&error) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
         let deadline = tokio::time::Instant::now() + grace;
         while tokio::time::Instant::now() < deadline {
             match self.inspect(id).await {
@@ -1058,7 +1068,8 @@ impl PodRuntime for DockerPods {
             .map(|c| RuntimeContainer {
                 id: c.id.unwrap_or_default(),
                 labels: c.labels.unwrap_or_default(),
-                running: c.state.as_deref() == Some("running"),
+                running: matches!(c.state.as_deref(), Some("running" | "paused" | "restarting")),
+                state_unknown: matches!(c.state.as_deref(), None | Some("removing")),
             })
             .collect())
     }

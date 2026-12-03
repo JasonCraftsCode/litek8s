@@ -101,6 +101,7 @@ impl PodRuntime for FakeRuntime {
         for container in self.listed.lock().unwrap().iter_mut() {
             if container.id == id {
                 container.running = false;
+                container.state_unknown = false;
             }
         }
         Ok(())

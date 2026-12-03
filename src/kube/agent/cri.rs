@@ -795,6 +795,7 @@ impl PodRuntime for CriPods {
                         id: existing.id.clone(),
                         labels: existing.labels,
                         running: true,
+                        state_unknown: false,
                     });
                     return Ok(SandboxInfo {
                         id: existing.id,
@@ -894,6 +895,7 @@ impl PodRuntime for CriPods {
             id: id.clone(),
             labels,
             running: true,
+            state_unknown: false,
         });
         Ok(SandboxInfo { id, ip })
     }
@@ -974,6 +976,7 @@ impl PodRuntime for CriPods {
                             id: container.id.clone(),
                             labels,
                             running: true,
+                            state_unknown: false,
                         });
                         return Ok(container.id);
                     }
@@ -1155,11 +1158,14 @@ impl PodRuntime for CriPods {
         let items: Vec<_> = containers
             .into_iter()
             .map(|c| {
-                let running = c.state() == api::ContainerState::ContainerRunning;
+                let state = c.state();
+                let running = state == api::ContainerState::ContainerRunning;
+                let state_unknown = state == api::ContainerState::ContainerUnknown;
                 RuntimeContainer {
                     id: c.id,
                     labels: c.labels,
                     running,
+                    state_unknown,
                 }
             })
             .chain(sandboxes.into_iter().map(|s| {
@@ -1168,6 +1174,7 @@ impl PodRuntime for CriPods {
                     id: s.id,
                     labels: s.labels,
                     running,
+                    state_unknown: false,
                 }
             }))
             .collect();
@@ -1427,6 +1434,7 @@ impl CriPods {
             id: id.into(),
             labels,
             running: true,
+            state_unknown: false,
         });
         Ok(())
     }

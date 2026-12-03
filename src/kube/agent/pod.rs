@@ -261,6 +261,7 @@ pub(crate) async fn run<R: PodRuntime>(
             w.publish_view();
             w.report().await;
             if matches!(w.phase(), "Succeeded" | "Failed") {
+                w.release_terminal_sandbox().await;
                 w.release_completed_csi().await;
             }
         }
@@ -379,12 +380,12 @@ impl<R: PodRuntime> Worker<R> {
             self.publish_terminal_logs(&containers);
             let ours = |container: &&RuntimeContainer| container.labels.get(LABEL_POD_UID) == Some(&self.uid);
             let grace = Duration::from_secs(1);
-            for container in containers.iter().filter(ours).filter(|c| !is_sandbox(c) && c.running) {
+            for container in containers.iter().filter(ours).filter(|c| !is_sandbox(c) && (c.running || c.state_unknown)) {
                 runtime.stop(&container.id, grace).await?;
             }
             let confirmed = runtime.list().await?;
             anyhow::ensure!(
-                !confirmed.iter().filter(ours).any(|c| !is_sandbox(c) && c.running),
+                !confirmed.iter().filter(ours).any(|c| !is_sandbox(c) && (c.running || c.state_unknown)),
                 "terminal Pod still has running containers"
             );
             self.publish_terminal_logs(&confirmed);
@@ -402,7 +403,7 @@ impl<R: PodRuntime> Worker<R> {
             }
             let remaining = runtime.list().await?;
             anyhow::ensure!(
-                !remaining.iter().filter(ours).any(|c| c.running),
+                !remaining.iter().filter(ours).any(|c| c.running || c.state_unknown),
                 "terminal Pod teardown is still pending"
             );
             Ok::<_, anyhow::Error>(())
@@ -654,11 +655,7 @@ impl<R: PodRuntime> Worker<R> {
                 }
             }
         }
-        if self.failed.is_some() || self.succeeded() {
-            // Finished: free the sandbox (and its address); exited
-            // containers stay for `kubectl logs`. Wait for the stop so a
-            // process exit cannot leave it running for the next adoption.
-            self.release_terminal_sandbox().await;
+        if matches!(self.phase(), "Succeeded" | "Failed") {
             return;
         }
         self.blocked = None;
@@ -1952,7 +1949,7 @@ impl<R: PodRuntime> Worker<R> {
         let ours = |container: &&RuntimeContainer| container.labels.get(LABEL_POD_UID) == Some(&self.uid);
         let containers = runtime.list().await?;
         for container in containers.iter().filter(ours).filter(|c| !is_sandbox(c)) {
-            if container.running {
+            if container.running || container.state_unknown {
                 let _ = runtime.stop(&container.id, grace).await;
             }
             runtime.remove(&container.id).await?;
@@ -1966,7 +1963,7 @@ impl<R: PodRuntime> Worker<R> {
             runtime.remove(&sandbox.id).await?;
         }
         anyhow::ensure!(
-            runtime.list().await?.iter().filter(ours).next().is_none(),
+            !runtime.list().await?.iter().any(|c| ours(&c)),
             "terminal Pod still has runtime objects"
         );
         Ok(())
@@ -2232,6 +2229,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn never_restart_failure_retires_sandbox_and_releases_csi_protection() {
+        for init in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let runtime = super::super::podcert_e2e::FakeRuntime::default();
+            let agent = super::Agent::new(runtime, super::super::AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_path_buf(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.5".into(),
+                devices: Default::default(),
+                enable_csi: false,
+            });
+            let mut status = agent.install_test_link();
+            let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+            let mut pod = json!({
+                "metadata": {"uid": uid, "name": "job", "namespace": "demo",
+                    "finalizers": [crate::kube::controllers::csi::POD_PROTECTION]},
+                "spec": {"restartPolicy": "Never", "containers": [{"name": "app", "image": "cached:test"}]},
+            });
+            let failed = if init {
+                pod["spec"]["initContainers"] = json!([{"name": "init", "image": "cached:test"}]);
+                "init"
+            } else {
+                "app"
+            };
+            let (tx, rx) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+            let container_id = || {
+                agent.runtime().containers.lock().unwrap().iter().find_map(|(id, spec)| {
+                    (spec.labels.get(LABEL_CONTAINER).map(String::as_str) == Some(failed))
+                        .then(|| id.clone())
+                })
+            };
+            until("initial container start", || container_id().is_some()).await;
+            let id = container_id().unwrap();
+            agent.runtime().containers.lock().unwrap().remove(&id);
+            tx.send(PodMsg::Died(id)).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut failed = false;
+                while let Some(super::super::protocol::Frame::Control(msg)) = status.recv().await {
+                    match msg {
+                        Message::PodStatus { status, .. } => failed |= status["phase"] == "Failed",
+                        Message::PodTerminated { csi_released: true, .. } => {
+                            assert!(failed, "terminal status precedes CSI cleanup");
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                panic!("missing terminal cleanup acknowledgement");
+            }).await.unwrap();
+            assert!(agent.runtime().stopped.lock().unwrap().iter().any(|id| id.starts_with("sb-k8s_POD_job_")));
+            tx.send(PodMsg::Delete).unwrap();
+            worker.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn adopted_terminal_pod_stops_sandbox_without_dropping_logs() {
         let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
         let root = tempfile::tempdir().unwrap();
@@ -2244,9 +2299,9 @@ mod tests {
             labels
         };
         runtime.listed.lock().unwrap().extend([
-            super::super::runtime::RuntimeContainer { id: "sb-1".into(), running: true, labels: labels("sandbox", "") },
-            super::super::runtime::RuntimeContainer { id: "app-done".into(), running: false, labels: labels("container", "app") },
-            super::super::runtime::RuntimeContainer { id: "app-live".into(), running: true, labels: labels("container", "extra") },
+            super::super::runtime::RuntimeContainer { id: "sb-1".into(), running: true, state_unknown: false, labels: labels("sandbox", "") },
+            super::super::runtime::RuntimeContainer { id: "app-done".into(), running: false, state_unknown: false, labels: labels("container", "app") },
+            super::super::runtime::RuntimeContainer { id: "app-live".into(), running: true, state_unknown: false, labels: labels("container", "extra") },
         ]);
         let agent = super::Agent::new(runtime, super::super::AgentConfig {
             node_name: "worker".into(),
@@ -2308,25 +2363,29 @@ mod tests {
         };
         runtime.cascade_sandbox_remove.store(true, std::sync::atomic::Ordering::Relaxed);
         runtime.listed.lock().unwrap().extend([
-            RuntimeContainer { id: "sb-live".into(), running: true, labels: labels("sandbox", "", "") },
+            RuntimeContainer { id: "sb-live".into(), running: true, state_unknown: false, labels: labels("sandbox", "", "") },
             super::super::runtime::RuntimeContainer {
                 id: "sb-dead".into(),
                 running: false,
+                state_unknown: false,
                 labels: labels("sandbox", "", ""),
             },
             super::super::runtime::RuntimeContainer {
                 id: "app-old".into(),
                 running: false,
+                state_unknown: false,
                 labels: labels("container", "app", "1"),
             },
             super::super::runtime::RuntimeContainer {
                 id: "app-new".into(),
                 running: false,
+                state_unknown: false,
                 labels: labels("container", "app", "3"),
             },
             super::super::runtime::RuntimeContainer {
                 id: "extra-live".into(),
-                running: true,
+                running: false,
+                state_unknown: true,
                 labels: labels("container", "extra", "0"),
             },
         ]);
@@ -2419,9 +2478,9 @@ mod tests {
             labels
         };
         runtime.listed.lock().unwrap().extend([
-            super::super::runtime::RuntimeContainer { id: "app-live".into(), running: true, labels: labels("container", "extra") },
-            super::super::runtime::RuntimeContainer { id: "sb-1".into(), running: true, labels: labels("sandbox", "") },
-            super::super::runtime::RuntimeContainer { id: "app-done".into(), running: false, labels: labels("container", "app") },
+            super::super::runtime::RuntimeContainer { id: "app-live".into(), running: true, state_unknown: false, labels: labels("container", "extra") },
+            super::super::runtime::RuntimeContainer { id: "sb-1".into(), running: true, state_unknown: false, labels: labels("sandbox", "") },
+            super::super::runtime::RuntimeContainer { id: "app-done".into(), running: false, state_unknown: false, labels: labels("container", "app") },
         ]);
         // Call 1 is adopt. Call 2 is the first release list.
         *runtime.fail_list_calls.lock().unwrap() = vec![2];
@@ -2480,16 +2539,19 @@ mod tests {
             super::super::runtime::RuntimeContainer {
                 id: "sb-dead".into(),
                 running: false,
+                state_unknown: false,
                 labels: labels("sandbox", "", ""),
             },
             super::super::runtime::RuntimeContainer {
                 id: "app-old".into(),
                 running: false,
+                state_unknown: false,
                 labels: labels("container", "app", "1"),
             },
             super::super::runtime::RuntimeContainer {
                 id: "app-new".into(),
                 running: false,
+                state_unknown: false,
                 labels: labels("container", "app", "3"),
             },
         ]);

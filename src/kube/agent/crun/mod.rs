@@ -174,6 +174,27 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+fn read_runtime_meta<T: serde::de::DeserializeOwned>(directory: &Path) -> Result<Option<T>> {
+    let path = directory.join("meta.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| format!("invalid runtime metadata in {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !directory.try_exists()? => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+fn runtime_records<T: serde::de::DeserializeOwned>(root: &Path) -> Result<Vec<T>> {
+    let mut records = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        if let Some(record) = read_runtime_meta(&entry?.path())? {
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec(value)?)?;
@@ -259,10 +280,10 @@ impl CrunPods {
             }),
         };
         if let Some(ipam) = &pods.inner.ipam {
-            let live: HashSet<String> = pods.sandboxes().into_iter().map(|s| s.id).collect();
+            let live: HashSet<String> = pods.sandboxes()?.into_iter().map(|s| s.id).collect();
             ipam.lock().unwrap().release_unless(&live);
         }
-        for meta in pods.containers() {
+        for meta in pods.containers()? {
             if let Some(pid) = pods.shim_pid(&meta.id) {
                 pods.watch_exit(meta.id.clone(), pid);
             }
@@ -327,22 +348,12 @@ impl CrunPods {
         read_json(&self.sandbox_dir(id).join("meta.json"))
     }
 
-    fn containers(&self) -> Vec<ContainerMeta> {
-        std::fs::read_dir(self.inner.root.join("containers"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| read_json(&e.path().join("meta.json")))
-            .collect()
+    fn containers(&self) -> Result<Vec<ContainerMeta>> {
+        runtime_records(&self.inner.root.join("containers"))
     }
 
-    fn sandboxes(&self) -> Vec<SandboxMeta> {
-        std::fs::read_dir(self.inner.root.join("sandboxes"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| read_json(&e.path().join("meta.json")))
-            .collect()
+    fn sandboxes(&self) -> Result<Vec<SandboxMeta>> {
+        runtime_records(&self.inner.root.join("sandboxes"))
     }
 
     /// The shim's pid while it (and so the container) is running.
@@ -420,14 +431,22 @@ impl CrunPods {
         run_quiet(&self.inner.crun.to_string_lossy(), &all, None).await
     }
 
-    async fn wait_stopped(&self, id: &str, timeout: Duration) -> bool {
+    fn container_running(&self, meta: &ContainerMeta) -> Result<bool> {
+        if self.shim_pid(&meta.id).is_some() {
+            return Ok(true);
+        }
+        // A dead shim can leave the workload (or its descendants) running.
+        cgroup_populated(&Self::cgroup_dir(&meta.cgroup))
+    }
+
+    async fn wait_stopped(&self, meta: &ContainerMeta, timeout: Duration) -> Result<bool> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if self.shim_pid(id).is_none() {
-                return true;
+            if !self.container_running(meta)? {
+                return Ok(true);
             }
             if tokio::time::Instant::now() >= deadline {
-                return false;
+                return Ok(false);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -437,7 +456,7 @@ impl CrunPods {
     async fn sync_hostports(&self) -> Result<()> {
         let _held = self.inner.hostports.lock().await;
         let mut ports = Vec::new();
-        for s in self.sandboxes().iter().filter(|s| Self::sandbox_running(s)) {
+        for s in self.sandboxes()?.iter().filter(|s| Self::sandbox_running(s)) {
             if let Some(ip) = &s.ip {
                 for (i, (container_port, host_port, proto)) in s.host_ports.iter().enumerate() {
                     let host_ip = s.host_port_ips.get(i).cloned().unwrap_or_default();
@@ -563,9 +582,8 @@ impl CrunPods {
     }
 
     async fn gc(&self) {
-        let in_use: HashSet<String> = self
-            .containers()
-            .into_iter()
+        let Ok(containers) = self.containers() else { return };
+        let in_use: HashSet<String> = containers.into_iter()
             .filter_map(|m| m.image_id.split_once('@').map(|(_, d)| d.to_string()))
             .collect();
         let pods = self.clone();
@@ -682,6 +700,20 @@ impl CrunPods {
 
     fn cgroup_dir(rel: &str) -> PathBuf {
         Path::new(CGROUP_ROOT).join(rel.trim_start_matches('/'))
+    }
+}
+
+fn cgroup_populated(dir: &Path) -> Result<bool> {
+    let path = dir.join("cgroup.events");
+    match std::fs::read_to_string(&path) {
+        Ok(events) => match events.lines().find_map(|line| line.strip_prefix("populated ")) {
+            Some("0") => Ok(false),
+            Some("1") => Ok(true),
+            _ => bail!("invalid population state in {}", path.display()),
+        },
+        // A populated cgroup cannot be removed from the hierarchy.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
     }
 }
 
@@ -844,7 +876,7 @@ impl PodRuntime for CrunPods {
             return Ok(());
         }
         let dir = self.volume_dir(name);
-        if name.starts_with("litek8s-pv-") && self.sandboxes().iter().any(|sandbox| {
+        if name.starts_with("litek8s-pv-") && self.sandboxes()?.iter().any(|sandbox| {
             !sandbox.stopped && sandbox.volumes.iter().any(|(_, path)| Path::new(path) == dir)
         }) {
             bail!("volume {name} is still in use");
@@ -878,7 +910,7 @@ impl PodRuntime for CrunPods {
     }
 
     async fn run_sandbox(&self, spec: &SandboxSpec) -> Result<SandboxInfo> {
-        for old in self.sandboxes().into_iter().filter(|s| s.name == spec.name) {
+        for old in self.sandboxes()?.into_iter().filter(|s| s.name == spec.name) {
             let removed = self.remove(&old.id).await;
             if self.inner.cni.is_some() {
                 removed?;
@@ -988,7 +1020,7 @@ impl PodRuntime for CrunPods {
         } else {
             spec::PidNamespace::New
         };
-        for old in self.containers().into_iter().filter(|c| c.name == spec.name) {
+        for old in self.containers()?.into_iter().filter(|c| c.name == spec.name) {
             let _ = self.remove(&old.id).await;
         }
         let id = image::random_hex(16);
@@ -1039,11 +1071,14 @@ impl PodRuntime for CrunPods {
     }
 
     async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
-        if let Some(meta) = self.container_meta(id) {
+        if id.is_empty() || id.contains('/') {
+            return Ok(None);
+        }
+        if let Some(meta) = read_runtime_meta::<ContainerMeta>(&self.container_dir(id))? {
             let dir = self.container_dir(id);
             let started_at = std::fs::read_to_string(dir.join("started")).ok();
             let exit: Option<ExitRecord> = read_json(&dir.join("exit.json"));
-            let running = exit.is_none() && self.shim_pid(id).is_some();
+            let running = self.container_running(&meta)?;
             let mut info = ContainerInfo { running, started_at, image_id: meta.image_id, ..Default::default() };
             match exit {
                 Some(e) => {
@@ -1059,44 +1094,52 @@ impl PodRuntime for CrunPods {
             }
             return Ok(Some(info));
         }
-        Ok(self.sandbox_meta(id).map(|s| ContainerInfo { running: Self::sandbox_running(&s), ..Default::default() }))
+        Ok(read_runtime_meta::<SandboxMeta>(&self.sandbox_dir(id))?.map(|s| ContainerInfo { running: Self::sandbox_running(&s), ..Default::default() }))
     }
 
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
-        if let Some(mut meta) = self.sandbox_meta(id) {
+        if id.is_empty() || id.contains('/') {
+            return Ok(());
+        }
+        if let Some(mut meta) = read_runtime_meta::<SandboxMeta>(&self.sandbox_dir(id))? {
             // A stopped pause process does not complete CNI DEL. The
             // persisted attachment remains available for another attempt.
             self.stop_sandbox(&mut meta).await?;
             return Ok(());
         }
-        if self.shim_pid(id).is_none() {
+        let Some(meta) = read_runtime_meta::<ContainerMeta>(&self.container_dir(id))? else { return Ok(()) };
+        if !self.container_running(&meta)? {
             return Ok(());
         }
         let _ = self.crun(&["kill", id, "TERM"]).await;
-        if !self.wait_stopped(id, grace).await {
+        if !self.wait_stopped(&meta, grace).await? {
             let _ = self.crun(&["kill", id, "KILL"]).await;
-            self.wait_stopped(id, Duration::from_secs(10)).await;
+            anyhow::ensure!(self.wait_stopped(&meta, Duration::from_secs(10)).await?, "container {id} still has live processes");
         }
         Ok(())
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
-        if let Some(mut meta) = self.sandbox_meta(id) {
+        if id.is_empty() || id.contains('/') {
+            return Ok(());
+        }
+        if let Some(mut meta) = read_runtime_meta::<SandboxMeta>(&self.sandbox_dir(id))? {
             self.stop_sandbox(&mut meta).await?;
             let pod_uid = meta.labels.get(LABEL_POD_UID).cloned().unwrap_or_else(|| meta.id.clone());
             let _ = std::fs::remove_dir(Self::cgroup_dir(&format!("/litek8s/pod{}", pod_uid.replace('-', "_"))));
             let _ = std::fs::remove_dir_all(self.sandbox_dir(id));
             return Ok(());
         }
-        let Some(meta) = self.container_meta(id) else { return Ok(()) };
-        if self.shim_pid(id).is_some() {
+        let Some(meta) = read_runtime_meta::<ContainerMeta>(&self.container_dir(id))? else { return Ok(()) };
+        if self.container_running(&meta)? {
             let _ = self.crun(&["kill", id, "KILL"]).await;
-            self.wait_stopped(id, Duration::from_secs(10)).await;
         }
         let dir = self.container_dir(id);
-        if !dir.join("exit.json").exists() {
-            // The shim is gone without cleaning up (killed, or a reboot).
+        let stopped = self.wait_stopped(&meta, Duration::from_secs(10)).await?;
+        if !stopped || !dir.join("exit.json").exists() {
+            // Retry forced cleanup for a failed or interrupted shim teardown.
             let _ = self.crun(&["delete", "-f", id]).await;
+            anyhow::ensure!(self.wait_stopped(&meta, Duration::from_secs(1)).await?, "container {id} still has live processes");
         }
         sys::unmount(&dir.join("rootfs"));
         let _ = std::fs::remove_dir(Self::cgroup_dir(&meta.cgroup));
@@ -1110,12 +1153,12 @@ impl PodRuntime for CrunPods {
 
     async fn list(&self) -> Result<Vec<RuntimeContainer>> {
         let mut out: Vec<RuntimeContainer> = self
-            .sandboxes()
+            .sandboxes()?
             .into_iter()
-            .map(|s| RuntimeContainer { running: Self::sandbox_running(&s), id: s.id, labels: s.labels })
+            .map(|s| RuntimeContainer { running: Self::sandbox_running(&s), state_unknown: false, id: s.id, labels: s.labels })
             .collect();
-        for c in self.containers() {
-            out.push(RuntimeContainer { running: self.shim_pid(&c.id).is_some(), id: c.id, labels: c.labels });
+        for c in self.containers()? {
+            out.push(RuntimeContainer { running: self.container_running(&c)?, state_unknown: false, id: c.id, labels: c.labels });
         }
         Ok(out)
     }
@@ -1377,6 +1420,23 @@ mod tests {
                 cni_delete_failures: Mutex::new(0),
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn inventory_errors_do_not_hide_runtime_objects_during_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let pods = open(root.path());
+        let child = pods.container_dir("unconfirmed-child");
+        std::fs::create_dir_all(&child).unwrap();
+        assert!(pods.list().await.unwrap_err().to_string().contains("meta.json"));
+        std::fs::remove_dir(&child).unwrap();
+
+        let sandbox = pods.sandbox_dir("unconfirmed-sandbox");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::write(sandbox.join("meta.json"), b"invalid").unwrap();
+        assert!(pods.list().await.unwrap_err().to_string().contains("invalid runtime metadata"));
+        std::fs::remove_dir_all(&sandbox).unwrap();
+        assert!(pods.list().await.unwrap().is_empty());
     }
 
     #[tokio::test]
