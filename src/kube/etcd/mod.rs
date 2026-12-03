@@ -556,6 +556,11 @@ impl Backend {
         } else {
             None
         };
+        if let Some(absent) = &mutation.absent
+            && store.resource_version_of(absent).is_some()
+        {
+            return Err(StoreError::Conflict);
+        }
         let current = store.get(&mutation.key);
         let (precondition, op, mut object) = match mutation.kind {
             MutationKind::Create => {
@@ -603,6 +608,9 @@ impl Backend {
         }
         let mut compares = vec![fence, precondition];
         compares.extend(other);
+        if let Some(absent) = &mutation.absent {
+            compares.push(version(&self.keys.object(absent), 0));
+        }
         // The finalizer decision already observed this peer. A newer object
         // fails the revision compare; it is not a new delete target. The
         // transaction stays delete-only so a NOSPACE alarm can still free space.
@@ -634,7 +642,8 @@ impl Backend {
                 if !result.succeeded {
                     self.barrier(None).await.map_err(unavailable)?;
                     return Err(if mutation.kind == MutationKind::Create
-                        && (mutation.precondition.is_none() || store.resource_version_of(&mutation.key).is_some())
+                        && ((mutation.precondition.is_none() && mutation.absent.is_none())
+                            || store.resource_version_of(&mutation.key).is_some())
                     {
                         StoreError::AlreadyExists
                     } else {

@@ -119,8 +119,16 @@ pub struct Mutation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_rv: Option<u64>,
     /// A second object must remain at this revision when the mutation commits.
+    /// Baseline `9957e58` ignores this field. Propose it only when every Raft
+    /// voter publishes that it enforces the field; otherwise the voters that
+    /// understand it can reject the entry while a baseline voter applies it
+    /// and advances the store revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precondition: Option<(ObjectKey, u64)>,
+    /// This key must be absent when the mutation commits. Same compatibility
+    /// rule as `precondition`: baseline and the direct parent ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absent: Option<ObjectKey>,
     /// The object to store (create/update), as compact JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object: Option<Box<serde_json::value::RawValue>>,
@@ -131,7 +139,14 @@ impl Mutation {
         let object = object
             .map(|o| serde_json::value::to_raw_value(&o).map_err(|e| StoreError::Unavailable(format!("unencodable object: {e}"))))
             .transpose()?;
-        Ok(Self { kind, key, expected_rv, precondition: None, object })
+        Ok(Self {
+            kind,
+            key,
+            expected_rv,
+            precondition: None,
+            absent: None,
+            object,
+        })
     }
 }
 
@@ -162,13 +177,16 @@ impl HistoryEntry {
     }
 }
 
+/// Unversioned plaintext WAL record. Baseline decoders accept an omitted
+/// `obj` as a tombstone and ignore unknown fields; versioned archives do
+/// their own checks.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WalRecord {
     rv: u64,
     key: ObjectKey,
-    /// `None` is a delete.
-    obj: Value,
+    /// `None`, JSON null, or omitted: a delete.
+    #[serde(default)]
+    obj: Option<Value>,
 }
 
 struct Wal {
@@ -586,7 +604,17 @@ impl Store {
                 mutation.precondition = precondition;
                 replicator.replicate(mutation)
             }
-            None => self.apply_local(kind, key, object, expected_rv, precondition.as_ref()),
+            None => self.apply_local(kind, key, object, expected_rv, precondition.as_ref(), None),
+        }
+    }
+
+    /// Apply `mutation` locally or through the replicator, including an
+    /// absence check. Raft proposers must refuse the mutation first when a
+    /// voter would ignore `precondition` or `absent`.
+    pub(crate) fn commit_mutation(&self, mutation: Mutation) -> Result<Value, StoreError> {
+        match self.replicator.get() {
+            Some(replicator) => replicator.replicate(mutation),
+            None => self.apply(&mutation),
         }
     }
 
@@ -598,16 +626,29 @@ impl Store {
             Some(raw) => Some(serde_json::from_str(raw.get()).unwrap_or(Value::Null)),
             None => None,
         };
-        self.apply_local(mutation.kind, mutation.key.clone(), object, mutation.expected_rv, mutation.precondition.as_ref())
+        self.apply_local(
+            mutation.kind,
+            mutation.key.clone(),
+            object,
+            mutation.expected_rv,
+            mutation.precondition.as_ref(),
+            mutation.absent.as_ref(),
+        )
     }
 
     fn apply_local(
         &self, kind: MutationKind, key: ObjectKey, object: Option<Value>, expected_rv: Option<u64>,
         precondition: Option<&(ObjectKey, u64)>,
+        absent: Option<&ObjectKey>,
     ) -> Result<Value, StoreError> {
         let mut inner = self.inner.lock().unwrap();
         if let Some((other, rv)) = precondition
             && inner.objects.get(other).map(|stored| stored.rv) != Some(*rv)
+        {
+            return Err(StoreError::Conflict);
+        }
+        if let Some(absent) = absent
+            && inner.objects.contains_key(absent)
         {
             return Err(StoreError::Conflict);
         }
@@ -866,7 +907,7 @@ fn decode_wal_line(
     if let Some(encryption) = encryption {
         encryption.check_plaintext(&key)?;
     }
-    Ok((key, rv, (!obj.is_null()).then_some(obj)))
+    Ok((key, rv, obj.filter(|obj| !obj.is_null())))
 }
 
 fn replay_wal(
@@ -1565,6 +1606,72 @@ mod tests {
         assert!(store.get(&b).is_some());
     }
 
+    #[test]
+    fn plaintext_wal_keeps_baseline_tombstones_and_unknown_fields() {
+        let key = r#"{"group":"","resource":"configmaps","namespace":"default","name":"a"}"#;
+        let omitted =
+            parse_wal_line(&format!(r#"{{"rv":4,"key":{key},"note":"legacy"}}"#)).unwrap();
+        assert_eq!(omitted.1, 4);
+        assert!(omitted.2.is_none(), "an omitted obj is a tombstone");
+        let null_obj =
+            parse_wal_line(&format!(r#"{{"rv":5,"key":{key},"obj":null,"extra":1}}"#)).unwrap();
+        assert!(null_obj.2.is_none());
+        let present = parse_wal_line(&format!(
+            r#"{{"rv":6,"key":{key},"obj":{{"metadata":{{"name":"a"}}}},"future":true}}"#
+        ))
+        .unwrap();
+        assert_eq!(present.2.unwrap()["metadata"]["name"], "a");
+    }
+
+    #[test]
+    fn peer_precondition_and_absence_do_not_commit_on_conflict() {
+        let store = Store::open(None).unwrap();
+        let primary = ObjectKey::new("", "configmaps", "default", "primary");
+        let peer = ObjectKey::new("", "configmaps", "default", "peer");
+        let object = |name: &str| json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":name,"namespace":"default","uid":name}});
+        store.create(primary.clone(), object("primary")).unwrap();
+        let peer_rv =
+            resource_version(&store.create(peer.clone(), object("peer")).unwrap()).unwrap();
+        let primary_rv = resource_version(&store.get(&primary).unwrap()).unwrap();
+        store
+            .update(peer.clone(), object("peer-next"), Some(peer_rv))
+            .unwrap();
+        let before = store.current_rv();
+        let mut mutation = Mutation::new(
+            MutationKind::Delete,
+            primary.clone(),
+            None,
+            Some(primary_rv),
+        )
+        .unwrap();
+        mutation.precondition = Some((peer.clone(), peer_rv));
+        assert_eq!(store.apply(&mutation).unwrap_err(), StoreError::Conflict);
+        assert_eq!(store.current_rv(), before);
+        assert!(store.get(&primary).is_some());
+
+        let mut absent = Mutation::new(
+            MutationKind::Delete,
+            primary.clone(),
+            None,
+            Some(primary_rv),
+        )
+        .unwrap();
+        absent.absent = Some(peer.clone());
+        assert_eq!(store.apply(&absent).unwrap_err(), StoreError::Conflict);
+        assert!(store.get(&primary).is_some());
+        store.delete(&peer, None).unwrap();
+        let primary_rv = resource_version(&store.get(&primary).unwrap()).unwrap();
+        let mut absent = Mutation::new(
+            MutationKind::Delete,
+            primary.clone(),
+            None,
+            Some(primary_rv),
+        )
+        .unwrap();
+        absent.absent = Some(peer);
+        assert!(store.apply(&absent).is_ok());
+        assert!(store.get(&primary).is_none());
+    }
 }
 
 /// Memory a store holding real objects takes: `LITEK8S_STORE_FIXTURE` is a

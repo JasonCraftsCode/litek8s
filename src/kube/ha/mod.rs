@@ -37,7 +37,7 @@ pub mod types;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -52,7 +52,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use self::net::{Network, PREFIX, Peers};
-use self::types::{Command, ServerNode, TypeConfig};
+use self::types::{Command, ServerNode, TypeConfig, members_enforce_mutation_guards};
 use crate::kube::server::{ApiState, Body, full};
 use crate::kube::store::{Mutation, Replicator, Store, StoreError};
 
@@ -129,12 +129,21 @@ struct ProposeAnswer {
 }
 
 #[derive(Serialize, Deserialize)]
+struct CapabilityRequest {
+    id: u64,
+}
+
+#[derive(Serialize, Deserialize)]
 struct MemberRequest {
     id: u64,
     name: String,
     addr: String,
     #[serde(default)]
     raft: String,
+    /// Set by a build that enforces Mutation precondition and absence checks.
+    /// Baseline join requests omit it.
+    #[serde(default)]
+    enforces_precondition: bool,
 }
 
 /// One server, as `litek8s server list` shows it.
@@ -343,7 +352,12 @@ impl Cluster {
             .context("failed to start raft")?;
         // The log store pauses ticks while it saves a vote.
         let _ = raft_slot.set(raft.clone());
-        let me = ServerNode { name: opts.name.clone(), addr: opts.advertise.clone(), raft: opts.advertise_raft.clone() };
+        let me = ServerNode {
+            name: opts.name.clone(),
+            addr: opts.advertise.clone(),
+            raft: opts.advertise_raft.clone(),
+            enforces_precondition: true,
+        };
         if fresh && opts.cluster_init {
             raft.initialize(BTreeMap::from([(id, me.clone())])).await.context("failed to initialize the cluster")?;
             raft.wait(Some(Duration::from_secs(30)))
@@ -412,6 +426,10 @@ impl Cluster {
         if !(fresh && opts.cluster_init) {
             cluster.hold_elections_until_leader_heard();
         }
+        {
+            let publishing = Arc::downgrade(&cluster);
+            tokio::spawn(async move { Cluster::publish_precondition_support(publishing).await });
+        }
         Ok(cluster)
     }
 
@@ -423,7 +441,13 @@ impl Cluster {
             return Ok(());
         }
         let addr = authority(server);
-        let req = MemberRequest { id: self.id, name: self.name.clone(), addr: self.addr.clone(), raft: self.raft_addr.clone() };
+        let req = MemberRequest {
+            id: self.id,
+            name: self.name.clone(),
+            addr: self.addr.clone(),
+            raft: self.raft_addr.clone(),
+            enforces_precondition: true,
+        };
         let mut delay = Duration::from_secs(1);
         loop {
             match self.peers.call_json::<Value>(&addr, Method::POST, "/members", &req, Duration::from_secs(900)).await {
@@ -595,6 +619,12 @@ impl Cluster {
             let remaining = deadline - now;
             let leader = self.leader_id();
             if leader == Some(self.id) {
+                if mutation_needs_guard(&cmd.mutation) && !self.members_enforce_mutation_guards() {
+                    let _ = self.note_precondition_support(self.id).await;
+                    if !self.members_enforce_mutation_guards() {
+                        return Err(mixed_cluster_guard_error());
+                    }
+                }
                 match tokio::time::timeout(remaining, self.raft.client_write(cmd.clone())).await {
                     Err(_) => return Err(StoreError::Unavailable("timed out waiting for the write to commit".into())),
                     Ok(Ok(resp)) => return resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into()))),
@@ -754,6 +784,21 @@ impl Cluster {
         let _one_at_a_time = self.membership_lock.lock().await;
         let membership = self.raft.metrics().borrow().membership_config.membership().clone();
         if membership.voter_ids().any(|v| v == req.id) {
+            if req.enforces_precondition
+                && membership
+                    .nodes()
+                    .find(|(nid, _)| **nid == req.id)
+                    .is_some_and(|(_, node)| !node.enforces_precondition)
+            {
+                let mut updated = membership.get_node(&req.id).unwrap().clone();
+                updated.enforces_precondition = true;
+                self.raft
+                    .change_membership(
+                        ChangeMembers::SetNodes(BTreeMap::from([(req.id, updated)])),
+                        false,
+                    )
+                    .await?;
+            }
             return Ok(());
         }
         // The same server with a fresh data dir: drop its old identity.
@@ -762,11 +807,116 @@ impl Cluster {
             eprintln!("apiserver: replacing the old member(s) {stale:x?} of server {}", req.name);
             self.raft.change_membership(ChangeMembers::RemoveVoters(stale.clone()), false).await?;
         }
-        eprintln!("apiserver: adding server {} ({}) as a learner", req.name, req.addr);
-        self.raft.add_learner(req.id, ServerNode { name: req.name.clone(), addr: req.addr.clone(), raft: req.raft.clone() }, true).await?;
-        self.raft.change_membership(ChangeMembers::AddVoterIds(BTreeSet::from([req.id])), false).await?;
+        eprintln!(
+            "apiserver: adding server {} ({}) as a learner",
+            req.name, req.addr
+        );
+        self.raft
+            .add_learner(
+                req.id,
+                ServerNode {
+                    name: req.name.clone(),
+                    addr: req.addr.clone(),
+                    raft: req.raft.clone(),
+                    enforces_precondition: req.enforces_precondition,
+                },
+                true,
+            )
+            .await?;
+        self.raft
+            .change_membership(ChangeMembers::AddVoterIds(BTreeSet::from([req.id])), false)
+            .await?;
         eprintln!("apiserver: server {} is a voter", req.name);
         Ok(())
+    }
+
+    fn members_enforce_mutation_guards(&self) -> bool {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow();
+        let membership = metrics.membership_config.membership();
+        if membership.voter_ids().next().is_none() {
+            return false;
+        }
+        let nodes: Vec<ServerNode> = membership.nodes().map(|(_, node)| node.clone()).collect();
+        members_enforce_mutation_guards(&nodes)
+    }
+
+    fn self_enforces_precondition(&self) -> bool {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow();
+        metrics
+            .membership_config
+            .membership()
+            .nodes()
+            .any(|(id, node)| *id == self.id && node.enforces_precondition)
+    }
+
+    async fn note_precondition_support(&self, id: u64) -> Result<()> {
+        let _one_at_a_time = self.membership_lock.lock().await;
+        let membership = self
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .clone();
+        let Some(node) = membership
+            .nodes()
+            .find(|(nid, _)| **nid == id)
+            .map(|(_, node)| node.clone())
+        else {
+            bail!("server {id:x} is not a cluster member");
+        };
+        if node.enforces_precondition {
+            return Ok(());
+        }
+        let mut updated = node;
+        updated.enforces_precondition = true;
+        self.raft
+            .change_membership(
+                ChangeMembers::SetNodes(BTreeMap::from([(id, updated)])),
+                false,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn publish_precondition_support(weak: Weak<Self>) {
+        let mut delay = Duration::from_millis(200);
+        let mut logged = false;
+        let mut attempts = 0u32;
+        while let Some(cluster) = weak.upgrade() {
+            if cluster.self_enforces_precondition()
+                || cluster.raft.metrics().borrow().running_state.is_err()
+            {
+                return;
+            }
+            if cluster.is_leader() {
+                let _ = cluster.note_precondition_support(cluster.id).await;
+            } else if let Some(addr) = cluster.leader_addr() {
+                let _ = cluster
+                    .peers
+                    .call_json::<Value>(
+                        &addr,
+                        Method::POST,
+                        "/members/capability",
+                        &json!({"id": cluster.id}),
+                        Duration::from_secs(5),
+                    )
+                    .await;
+            }
+            if cluster.self_enforces_precondition() {
+                return;
+            }
+            attempts = attempts.saturating_add(1);
+            if !logged && attempts >= 30 {
+                eprintln!("apiserver: still waiting to publish Mutation precondition support");
+                logged = true;
+            }
+            drop(cluster);
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(5));
+        }
     }
 
     async fn remove_member(&self, name: &str) -> Result<()> {
@@ -807,11 +957,35 @@ impl Cluster {
 
 impl Replicator for Cluster {
     fn replicate(&self, mutation: Mutation) -> Result<Value, StoreError> {
+        let needs_guard = mutation_needs_guard(&mutation);
         let leader_only = LEADER_ONLY.try_with(|_| ()).is_ok();
         let shutting_down = || StoreError::Unavailable("this server is shutting down".into());
-        let Some(me) = self.me.upgrade() else { return Err(shutting_down()) };
-        wait_for(async move { me.propose(mutation, leader_only).await }).unwrap_or_else(|| Err(shutting_down()))
+        let Some(me) = self.me.upgrade() else {
+            return Err(shutting_down());
+        };
+        wait_for(async move {
+            if needs_guard && !me.members_enforce_mutation_guards() {
+                if me.is_leader() {
+                    let _ = me.note_precondition_support(me.id).await;
+                }
+                if !me.members_enforce_mutation_guards() {
+                    return Err(mixed_cluster_guard_error());
+                }
+            }
+            me.propose(mutation, leader_only).await
+        })
+        .unwrap_or_else(|| Err(shutting_down()))
     }
+}
+
+fn mutation_needs_guard(mutation: &Mutation) -> bool {
+    mutation.precondition.is_some() || mutation.absent.is_some()
+}
+
+fn mixed_cluster_guard_error() -> StoreError {
+    StoreError::Unavailable(
+        "refusing the write before proposing it: it uses a second-object revision check (Mutation precondition or absence) that baseline Raft voters at 9957e58 decode and ignore. Those voters would apply the entry and advance the store revision while a voter that understands the check rejects it. Every member must run this build and publish precondition support; restart each server so it can record that capability. No object was changed.".into(),
+    )
 }
 
 /// Run a future to completion from synchronous code inside the runtime
@@ -978,6 +1152,18 @@ pub async fn serve(state: &Arc<ApiState>, mut req: Request<Incoming>) -> Respons
             if !cluster.is_leader() {
                 return not_leader(&cluster);
             }
+            if mutation_needs_guard(&cmd.mutation) && !cluster.members_enforce_mutation_guards() {
+                let _ = cluster.note_precondition_support(cluster.id).await;
+                if !cluster.members_enforce_mutation_guards() {
+                    return json_reply(
+                        StatusCode::OK,
+                        &ProposeAnswer {
+                            result: Err(mixed_cluster_guard_error()),
+                            index: 0,
+                        },
+                    );
+                }
+            }
             match cluster.raft.client_write(cmd).await {
                 Ok(resp) => {
                     let result = resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into())));
@@ -1004,6 +1190,31 @@ pub async fn serve(state: &Arc<ApiState>, mut req: Request<Incoming>) -> Respons
                     json_reply(StatusCode::OK, &BootstrapData { tls, sa_key, token: state.join_token() })
                 }
                 _ => error(StatusCode::INTERNAL_SERVER_ERROR, "this server has no TLS or service account keys to share"),
+            }
+        }
+        (Method::POST, "/members/capability") => {
+            let bytes = match read_body(body, 1 << 20).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let req: CapabilityRequest = match parse(&bytes) {
+                Ok(r) => r,
+                Err(r) => return r,
+            };
+            if let Some(addr) = cluster.leader_addr() {
+                return relay(
+                    &cluster,
+                    &addr,
+                    Method::POST,
+                    "/members/capability",
+                    bytes,
+                    Duration::from_secs(30),
+                )
+                .await;
+            }
+            match cluster.note_precondition_support(req.id).await {
+                Ok(()) => json_reply(StatusCode::OK, &cluster.status()),
+                Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
             }
         }
         (Method::POST, "/members") => {
@@ -1201,5 +1412,80 @@ mod tests {
             t.await.unwrap();
         }
         assert!(fetches.load(Ordering::SeqCst) <= 3, "{} fetches", fetches.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn mixed_version_raft_refuses_guarded_mutations_until_all_members_publish() -> Result<()> {
+        use crate::kube::store::{MutationKind, ObjectKey};
+
+        let dir = tempfile::tempdir()?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let result = rt.block_on(async {
+            let tls = crate::kube::tls::ServerTls::load_or_create(Some(dir.path()), [7; 32])?;
+            let store = Arc::new(Store::open(None)?);
+            let opts = Options {
+                name: "s1".into(),
+                advertise: "127.0.0.1:1".into(),
+                advertise_raft: "127.0.0.1:2".into(),
+                data_dir: dir.path().to_path_buf(),
+                cluster_init: true,
+                join: None,
+            };
+            let cluster = Cluster::start(&opts, store.clone(), tls.ca_pem(), "test-secret").await?;
+            store.set_replicator(cluster.clone());
+            let key_a = ObjectKey::new("", "configmaps", "default", "a");
+            let key_b = ObjectKey::new("", "configmaps", "default", "b");
+            let cm = |name: &str| {
+                json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":name,"namespace":"default","uid":name}})
+            };
+
+            // Add a baseline learner that has not published precondition support.
+            cluster
+                .raft
+                .add_learner(
+                    2,
+                    ServerNode {
+                        name: "baseline".into(),
+                        addr: "127.0.0.1:3".into(),
+                        raft: "127.0.0.1:4".into(),
+                        enforces_precondition: false,
+                    },
+                    false,
+                )
+                .await?;
+            assert!(!cluster.members_enforce_mutation_guards());
+
+            // Unguarded mutations continue to work in a mixed cluster.
+            let created = store.create(key_a.clone(), cm("a")).unwrap();
+            let rv_a = crate::kube::store::resource_version(&created).unwrap();
+
+            // Guarded mutations (precondition or absent) are refused before proposing.
+            let log_before = cluster.raft.metrics().borrow().last_log_index;
+            let mut with_precond = Mutation::new(MutationKind::Create, key_b.clone(), Some(cm("b")), None).unwrap();
+            with_precond.precondition = Some((key_a.clone(), rv_a));
+            assert!(matches!(store.commit_mutation(with_precond), Err(StoreError::Unavailable(_))));
+            assert_eq!(cluster.raft.metrics().borrow().last_log_index, log_before);
+            assert!(store.get(&key_b).is_none());
+
+            let mut with_absent = Mutation::new(MutationKind::Create, key_b.clone(), Some(cm("b")), None).unwrap();
+            with_absent.absent = Some(ObjectKey::new("", "configmaps", "default", "missing"));
+            assert!(matches!(store.commit_mutation(with_absent), Err(StoreError::Unavailable(_))));
+            assert_eq!(cluster.raft.metrics().borrow().last_log_index, log_before);
+            assert!(store.get(&key_b).is_none());
+
+            // Once the remaining member publishes capability, guarded mutations succeed.
+            cluster.note_precondition_support(2).await?;
+            assert!(cluster.members_enforce_mutation_guards());
+            let mut with_precond = Mutation::new(MutationKind::Create, key_b.clone(), Some(cm("b")), None).unwrap();
+            with_precond.precondition = Some((key_a, rv_a));
+            assert!(store.commit_mutation(with_precond).is_ok());
+            assert!(store.get(&key_b).is_some());
+            Ok(())
+        });
+        rt.shutdown_background();
+        result
     }
 }

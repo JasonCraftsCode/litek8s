@@ -6,14 +6,16 @@
 //! that order. Import does not follow key order for a same-UID Event pair.
 //! The copy with the greater source resourceVersion is imported later, and
 //! equal source revisions stay equal, so finalizer authority is not reversed.
-//! A non-event keeps the revision it would get from key order.
+//! A non-event keeps the revision its key-order index would assign. Pairing
+//! Events does not scan the rest of the archive.
 //!
-//! An interrupted etcd import can commit one copy of an equal-revision pair
-//! before the process stops. Resume writes the other copy alone, so that
-//! copy becomes newer. WAL import is a single write into a new directory and
-//! does not split the pair.
+//! An older importer wrote every key alone, in key order, and may have
+//! stopped between the two copies. Resume repairs a pair whose stored
+//! revision order disagrees with the archive, including a tie, and refuses
+//! to clear the import marker until that order holds. WAL import is one
+//! write into a new directory and does not split the pair.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -291,26 +293,17 @@ fn read_local(path: &Path, raft: bool) -> Result<Archive> {
     Archive::new(revision, objects.into_iter().collect())
 }
 
-/// Import groups. Each group shares one resourceVersion and later groups
-/// receive later revisions. Same-UID Event copies are grouped so the
-/// authoritative copy stays newer; every other object stays in key order.
-fn event_import_groups(objects: &[(ObjectKey, Value)]) -> Vec<Vec<usize>> {
+/// Import groups as `(anchor, members)`. `anchor` is the key-order index
+/// whose revision the group keeps, so a non-event still receives
+/// `archive.revision + index + 1`. An equal-revision Event pair shares the
+/// later copy's index instead of collapsing every later key. The newer copy
+/// of an unequal pair is written at the later index; the older copy uses the
+/// earlier index.
+fn event_import_groups(objects: &[(ObjectKey, Value)]) -> Vec<(usize, Vec<usize>)> {
     let n = objects.len();
-    let mut peer = vec![None; n];
-    for i in 0..n {
-        if peer[i].is_some() {
-            continue;
-        }
-        for j in (i + 1)..n {
-            if same_event_pair(&objects[i], &objects[j]) {
-                peer[i] = Some(j);
-                peer[j] = Some(i);
-                break;
-            }
-        }
-    }
+    let peer = event_peers(objects);
     let mut emitted = vec![false; n];
-    let mut deferred = vec![None; n];
+    let mut deferred: Vec<Option<ImportDefer>> = vec![None; n];
     let mut groups = Vec::new();
     for i in 0..n {
         if !emitted[i] {
@@ -319,39 +312,114 @@ fn event_import_groups(objects: &[(ObjectKey, Value)]) -> Vec<Vec<usize>> {
                 let right = resource_version(&objects[j].1).unwrap_or(0);
                 match left.cmp(&right) {
                     std::cmp::Ordering::Equal => {
-                        groups.push(vec![i, j]);
+                        // Hold both until the later key so objects between
+                        // them keep their key-order revisions.
+                        deferred[j] = Some(ImportDefer::Pair(i, j));
                         emitted[i] = true;
                         emitted[j] = true;
                     }
                     std::cmp::Ordering::Greater => {
                         // Key order would make the older copy newer. Write it
                         // in this slot and the authoritative copy in its slot.
-                        groups.push(vec![j]);
+                        groups.push((i, vec![j]));
                         emitted[j] = true;
-                        deferred[j] = Some(i);
+                        deferred[j] = Some(ImportDefer::One(i));
                         emitted[i] = true;
                     }
                     std::cmp::Ordering::Less => {
-                        groups.push(vec![i]);
+                        groups.push((i, vec![i]));
                         emitted[i] = true;
                     }
                 }
             } else {
-                groups.push(vec![i]);
+                groups.push((i, vec![i]));
                 emitted[i] = true;
             }
         }
         if let Some(extra) = deferred[i].take() {
-            groups.push(vec![extra]);
+            groups.push((i, extra.members()));
         }
     }
     groups
 }
 
+#[derive(Clone)]
+enum ImportDefer {
+    One(usize),
+    Pair(usize, usize),
+}
+
+impl ImportDefer {
+    fn members(self) -> Vec<usize> {
+        match self {
+            ImportDefer::One(index) => vec![index],
+            ImportDefer::Pair(left, right) => vec![left, right],
+        }
+    }
+}
+
+/// Same-UID Event peers, found from the event keys only.
+fn event_peers(objects: &[(ObjectKey, Value)]) -> Vec<Option<usize>> {
+    let mut by_name: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (index, (key, _)) in objects.iter().enumerate() {
+        if is_event_key(key) {
+            by_name
+                .entry((&key.namespace, &key.name))
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut peer = vec![None; objects.len()];
+    for indices in by_name.values() {
+        for (offset, &left) in indices.iter().enumerate() {
+            if peer[left].is_some() {
+                continue;
+            }
+            for &right in indices.iter().skip(offset + 1) {
+                if peer[right].is_none() && same_event_pair(&objects[left], &objects[right]) {
+                    peer[left] = Some(right);
+                    peer[right] = Some(left);
+                    break;
+                }
+            }
+        }
+    }
+    peer
+}
+
+fn is_event_key(key: &ObjectKey) -> bool {
+    key.resource == "events" && (key.group.is_empty() || key.group == "events.k8s.io")
+}
+
+fn event_pair_indexes(objects: &[(ObjectKey, Value)]) -> Vec<(usize, usize)> {
+    event_peers(objects)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(left, right)| {
+            right
+                .filter(|right| *right > left)
+                .map(|right| (left, right))
+        })
+        .collect()
+}
+
+/// Stored revisions must follow the archive, including an equal tie.
+fn stored_pair_matches(
+    source_left: u64,
+    source_right: u64,
+    stored_left: u64,
+    stored_right: u64,
+) -> bool {
+    match source_left.cmp(&source_right) {
+        std::cmp::Ordering::Equal => stored_left == stored_right,
+        std::cmp::Ordering::Less => stored_left < stored_right,
+        std::cmp::Ordering::Greater => stored_left > stored_right,
+    }
+}
+
 fn same_event_pair(left: &(ObjectKey, Value), right: &(ObjectKey, Value)) -> bool {
-    let event = |key: &ObjectKey| key.resource == "events" && (key.group.is_empty() || key.group == "events.k8s.io");
-    event(&left.0)
-        && event(&right.0)
+    is_event_key(&left.0)
+        && is_event_key(&right.0)
         && left.0.group != right.0.group
         && left.0.namespace == right.0.namespace
         && left.0.name == right.0.name
@@ -366,10 +434,10 @@ fn import_wal(archive: &Archive, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join("objects.wal");
     write_new(&path, |out| {
-        for (index, group) in event_import_groups(&archive.objects).iter().enumerate() {
+        for (anchor, group) in &event_import_groups(&archive.objects) {
             let rv = archive
                 .revision
-                .checked_add(index as u64 + 1)
+                .checked_add(*anchor as u64 + 1)
                 .context("resourceVersion overflow importing WAL")?;
             for &object_index in group {
                 let (key, object) = &archive.objects[object_index];
@@ -452,8 +520,11 @@ async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend) -> Res
         backend.revision(started.header)?;
         ensure!(started.succeeded, "failed to mark the import in progress");
     }
-    for group in event_import_groups(&archive.objects) {
-        let pending: Vec<usize> = group.into_iter().filter(|index| store.get(&archive.objects[*index].0).is_none()).collect();
+    for (_, group) in event_import_groups(&archive.objects) {
+        let pending: Vec<usize> = group
+            .into_iter()
+            .filter(|index| store.get(&archive.objects[*index].0).is_none())
+            .collect();
         if pending.is_empty() {
             continue;
         }
@@ -473,6 +544,48 @@ async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend) -> Res
         ensure!(response.succeeded, "etcd import write conflicted");
     }
     backend.barrier(None).await?;
+    let mut rewrote_event_pair = false;
+    for (left, right) in event_pair_indexes(&archive.objects) {
+        let (left_key, left_object) = &archive.objects[left];
+        let (right_key, right_object) = &archive.objects[right];
+        let source_left = resource_version(left_object).unwrap_or(0);
+        let source_right = resource_version(right_object).unwrap_or(0);
+        let stored_left = store.resource_version_of(left_key);
+        let stored_right = store.resource_version_of(right_key);
+        let matched = match (stored_left, stored_right) {
+            (Some(stored_left), Some(stored_right)) => {
+                stored_pair_matches(source_left, source_right, stored_left, stored_right)
+            }
+            _ => false,
+        };
+        if !matched {
+            rewrite_event_pair(
+                backend,
+                left_key,
+                left_object,
+                right_key,
+                right_object,
+                source_left == source_right,
+            )
+            .await?;
+            rewrote_event_pair = true;
+        }
+    }
+    if rewrote_event_pair {
+        backend.barrier(None).await?;
+    }
+    for (left, right) in event_pair_indexes(&archive.objects) {
+        let (left_key, left_object) = &archive.objects[left];
+        let (right_key, right_object) = &archive.objects[right];
+        let source_left = resource_version(left_object).unwrap_or(0);
+        let source_right = resource_version(right_object).unwrap_or(0);
+        let stored_left = store.resource_version_of(left_key);
+        let stored_right = store.resource_version_of(right_key);
+        ensure!(
+            matches!((stored_left, stored_right), (Some(a), Some(b)) if stored_pair_matches(source_left, source_right, a, b)),
+            "event pair revision order does not match the archive at {left_key:?} and {right_key:?}; the import marker was kept"
+        );
+    }
     archive.compare(&from_store(store)?, false)?;
     let marker = backend
         .client
@@ -495,6 +608,74 @@ async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend) -> Res
         .await?;
     backend.revision(done.header)?;
     ensure!(done.succeeded, "etcd import finalization conflicted");
+    Ok(())
+}
+
+async fn rewrite_event_pair(
+    backend: &Backend,
+    left_key: &ObjectKey,
+    left_object: &Value,
+    right_key: &ObjectKey,
+    right_object: &Value,
+    equal: bool,
+) -> Result<()> {
+    let keys = &backend.keys;
+    let fence = || value(&keys.writer, backend.token.clone());
+    let left = keys.object(left_key);
+    let right = keys.object(right_key);
+    let (first_key, first_object, second_key, second_object) = if equal
+        || resource_version(left_object).unwrap_or(0) <= resource_version(right_object).unwrap_or(0)
+    {
+        (&left, left_object, &right, right_object)
+    } else {
+        (&right, right_object, &left, left_object)
+    };
+    // etcd rejects modifying the same key twice in one transaction, so update
+    // each key directly with Put. One transaction gives an equal pair the same
+    // mod_revision; two sequential transactions order an unequal pair without
+    // leaving either copy absent mid-repair.
+    if equal {
+        let response = backend
+            .client
+            .txn(
+                vec![fence()],
+                vec![
+                    put(left.as_slice(), serde_json::to_vec(left_object)?, 0),
+                    put(right.as_slice(), serde_json::to_vec(right_object)?, 0),
+                ],
+            )
+            .await?;
+        backend.revision(response.header)?;
+        ensure!(
+            response.succeeded,
+            "etcd import could not rewrite an equal-revision event pair"
+        );
+        return Ok(());
+    }
+    let first = backend
+        .client
+        .txn(
+            vec![fence()],
+            vec![put(first_key, serde_json::to_vec(first_object)?, 0)],
+        )
+        .await?;
+    backend.revision(first.header)?;
+    ensure!(
+        first.succeeded,
+        "etcd import could not rewrite the older event copy"
+    );
+    let second = backend
+        .client
+        .txn(
+            vec![fence()],
+            vec![put(second_key, serde_json::to_vec(second_object)?, 0)],
+        )
+        .await?;
+    backend.revision(second.header)?;
+    ensure!(
+        second.succeeded,
+        "etcd import could not rewrite the newer event copy"
+    );
     Ok(())
 }
 
@@ -592,24 +773,56 @@ mod tests {
             "apiVersion": "v1", "kind": "Pod",
             "metadata": {"name": "web", "namespace": "default", "uid": "pod", "resourceVersion": "4"}
         });
+        let trailing = ObjectKey::new("z", "widgets", "default", "after");
+        let configmap = serde_json::json!({
+            "apiVersion": "z/v1", "kind": "Widget",
+            "metadata": {"name": "after", "namespace": "default", "uid": "cm", "resourceVersion": "2"}
+        });
         for (core_rv, mirror_rv, groups) in [
-            (9, 3, vec![vec![2], vec![1], vec![0]]),
-            (3, 9, vec![vec![0], vec![1], vec![2]]),
-            (6, 6, vec![vec![0, 2], vec![1]]),
+            (
+                9,
+                3,
+                vec![(0, vec![2]), (1, vec![1]), (2, vec![0]), (3, vec![3])],
+            ),
+            (
+                3,
+                9,
+                vec![(0, vec![0]), (1, vec![1]), (2, vec![2]), (3, vec![3])],
+            ),
+            (6, 6, vec![(1, vec![1]), (2, vec![0, 2]), (3, vec![3])]),
         ] {
             let revision = core_rv.max(mirror_rv).max(4);
-            let archive = Archive::new(revision, vec![
-                (core.clone(), event_object("same", core_rv, &["example.dev/keep"])),
-                (between.clone(), pod.clone()),
-                (mirror.clone(), event_object("same", mirror_rv, &["example.dev/keep", "example.dev/stale"])),
-            ])?;
-            assert_eq!(event_import_groups(&archive.objects), groups, "core {core_rv} mirror {mirror_rv}");
+            let archive = Archive::new(
+                revision,
+                vec![
+                    (
+                        core.clone(),
+                        event_object("same", core_rv, &["example.dev/keep"]),
+                    ),
+                    (between.clone(), pod.clone()),
+                    (
+                        mirror.clone(),
+                        event_object(
+                            "same",
+                            mirror_rv,
+                            &["example.dev/keep", "example.dev/stale"],
+                        ),
+                    ),
+                    (trailing.clone(), configmap.clone()),
+                ],
+            )?;
+            assert_eq!(
+                event_import_groups(&archive.objects),
+                groups,
+                "core {core_rv} mirror {mirror_rv}"
+            );
             let dir = tempfile::tempdir()?;
             import_wal(&archive, dir.path())?;
             let store = Store::open(Some(dir.path()))?;
             let core_got = resource_version(&store.get(&core).unwrap()).unwrap();
             let mirror_got = resource_version(&store.get(&mirror).unwrap()).unwrap();
             let pod_got = resource_version(&store.get(&between).unwrap()).unwrap();
+            let trailing_got = resource_version(&store.get(&trailing).unwrap()).unwrap();
             if core_rv > mirror_rv {
                 assert!(core_got > mirror_got, "{core_got} vs {mirror_got}");
             } else if mirror_rv > core_rv {
@@ -618,16 +831,59 @@ mod tests {
                 assert_eq!(core_got, mirror_got);
             }
             if core_rv == mirror_rv {
-                assert!(pod_got > core_got);
+                assert!(
+                    pod_got < core_got,
+                    "the object between the keys keeps its earlier revision"
+                );
             } else {
                 assert!(pod_got > core_got.min(mirror_got) && pod_got < core_got.max(mirror_got));
             }
-            assert_eq!(store.get(&core).unwrap()["metadata"]["finalizers"], serde_json::json!(["example.dev/keep"]));
+            assert_eq!(
+                trailing_got,
+                revision + 4,
+                "a key after both copies keeps its key-order revision"
+            );
+            assert_eq!(
+                store.get(&core).unwrap()["metadata"]["finalizers"],
+                serde_json::json!(["example.dev/keep"])
+            );
             assert_eq!(
                 store.get(&mirror).unwrap()["metadata"]["finalizers"],
                 serde_json::json!(["example.dev/keep", "example.dev/stale"])
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn non_events_keep_key_order_without_pairing() {
+        let objects: Vec<_> = (0..5)
+            .map(|index| {
+                (
+                    ObjectKey::new("", "configmaps", "default", &format!("cm{index}")),
+                    serde_json::json!({"metadata": {"name": format!("cm{index}"), "uid": "u", "resourceVersion": "1"}}),
+                )
+            })
+            .collect();
+        let groups = event_import_groups(&objects);
+        assert_eq!(
+            groups,
+            (0..5).map(|index| (index, vec![index])).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn stored_event_order_must_match_the_archive_including_ties() {
+        assert!(stored_pair_matches(5, 5, 10, 10));
+        assert!(
+            !stored_pair_matches(5, 5, 10, 11),
+            "a tie cannot become a newer copy"
+        );
+        assert!(stored_pair_matches(3, 9, 4, 8));
+        assert!(
+            !stored_pair_matches(9, 3, 4, 8),
+            "the older archive copy must not be stored later"
+        );
+        assert!(stored_pair_matches(9, 3, 8, 4));
     }
 }

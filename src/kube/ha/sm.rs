@@ -379,7 +379,14 @@ mod tests {
             session,
             seq,
             acked: 0,
-            mutation: Mutation { kind, key: ObjectKey::new("", "configmaps", "default", name), expected_rv: expected, precondition: None, object },
+            mutation: Mutation {
+                kind,
+                key: ObjectKey::new("", "configmaps", "default", name),
+                expected_rv: expected,
+                precondition: None,
+                absent: None,
+                object,
+            },
         }
     }
 
