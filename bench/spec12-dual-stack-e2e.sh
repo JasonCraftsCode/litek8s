@@ -213,13 +213,45 @@ node_has_cidrs() {
 }
 poll 90 node_has_cidrs "$node_a" 10.42.0.0/24 fd42:42:42::/64 "$a_ip" "$a_v6"
 poll 90 node_has_cidrs "$node_b" 10.42.1.0/24 fd42:42:42:1::/64 "$b_ip" "$b_v6"
-# The admin credentials used by the host daemons stay on the disposable guests.
+# Prepare a standalone config on the server and copy it to the worker over SSH.
+# Stock kubeadm already targets the advertised LAN address with a matching SAN.
+prepare_dataplane_config() {
+  remote "$node_a" "$state" "$kubeconfig" "$target" "$a_ip" <<'GUEST'
+set -euo pipefail
+umask 077
+state=$1 kubeconfig=$2 target=$3 server_ip=$4
+tmp=$(mktemp "$state/.dataplane.conf.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+kubectl="$state/kubectl"
+"$kubectl" --kubeconfig="$kubeconfig" config view --minify --raw --flatten > "$tmp"
+if [[ "$target" == external ]]; then
+  cluster=$("$kubectl" --kubeconfig="$tmp" config view --minify -o 'jsonpath={.contexts[0].context.cluster}')
+  test -n "$cluster"
+  "$kubectl" --kubeconfig="$tmp" config set-cluster "$cluster" --server="https://$server_ip:6443" \
+    --tls-server-name=kubernetes.default.svc >/dev/null
+fi
+mv -f "$tmp" "$state/dataplane.conf"
+GUEST
+}
+log "preparing the dataplane kubeconfig on $node_a"
+poll 30 prepare_dataplane_config
+
+copy_dataplane_config() {
+  # Keep the two SSH operations separate so either failure can be retried.
+  local config
+  config=$(on_a "sudo cat '$state/dataplane.conf'") && [[ -n "$config" ]] &&
+    on_b "sudo sh -ec 'umask 077; cat > $state/dataplane.conf'" <<< "$config"
+}
+log "copying the dataplane kubeconfig to $node_b"
+poll 30 copy_dataplane_config
+dataplane_api_ready() {
+  vm ssh "$1" "sudo $state/kubectl --kubeconfig=$state/dataplane.conf --request-timeout=5s get --raw /readyz >/dev/null"
+}
+
 for node in "$node_a" "$node_b"; do
-  on_a "sudo $state/kubectl --kubeconfig=$kubeconfig config view --raw --flatten" |
-    sed -e "s|server: https://127.0.0.1:6443|server: https://$a_ip:6443|" \
-        -e '/^    server: https:\/\//a\
-    tls-server-name: kubernetes.default.svc' |
-    vm ssh "$node" "sudo sh -c 'umask 077; cat > $state/dataplane.conf'"
+  log "checking dataplane API access from $node"
+  poll 30 dataplane_api_ready "$node"
+  log "starting kube-router on $node"
   vm ssh "$node" "sudo systemd-run --unit=spec12-dual-router $state/kube-router \
     --hostname-override=$node --kubeconfig=$state/dataplane.conf --enable-ipv6=true \
     --run-router=true --run-firewall=true --run-service-proxy=false --run-loadbalancer=false \

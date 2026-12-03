@@ -78,7 +78,7 @@ pub(crate) fn reconcile_service(api: &ApiState, ns: &str, name: &str) -> Result<
     let (pods, _) = api.store().list("", "pods", Some(ns));
     let pods: Vec<&Value> = pods
         .iter()
-        .filter(|p| selector.matches(p) && util::is_active(p) && !s(p, "/status/podIP").is_empty())
+        .filter(|p| selector.matches(p) && !util::is_terminal(p) && pod_ips(p).next().is_some())
         .collect();
     sync_endpoints(api, &svc, &pods)?;
     Ok(None)
@@ -153,14 +153,14 @@ fn sync_endpoints(api: &ApiState, svc: &Value, pods: &[&Value]) -> Result<(), Ap
         }
         a
     };
-    let ready = |pod: &Value| svc["spec"]["publishNotReadyAddresses"] == true || util::is_ready(pod);
-    // The legacy Endpoints API publishes only the Service's primary family.
+    let publish_not_ready = svc["spec"]["publishNotReadyAddresses"] == true;
+    // The legacy Endpoints API publishes the primary family without terminating Pods.
     let subsets: Vec<Value> = groups.iter().filter_map(|(ps, members)| {
         let mut addresses = Vec::new();
         let mut not_ready = Vec::new();
-        for p in members {
+        for p in members.iter().filter(|p| !util::is_deleting(p)) {
             if let Some(ip) = pod_ips(p).find(|ip| Family::of(*ip) == primary) {
-                let bucket = if ready(p) { &mut addresses } else { &mut not_ready };
+                let bucket = if publish_not_ready || util::is_ready(p) { &mut addresses } else { &mut not_ready };
                 bucket.push(address(p, ip));
             }
         }
@@ -203,8 +203,10 @@ fn sync_endpoints(api: &ApiState, svc: &Value, pods: &[&Value]) -> Result<(), Ap
                 let mut e = address(p, ip);
                 e.as_object_mut().unwrap().remove("ip");
                 e["addresses"] = json!([ip.to_string()]);
-                let ready = ready(p);
-                e["conditions"] = json!({"ready": ready, "serving": ready, "terminating": false});
+                let serving = util::condition_true(p, "Ready");
+                let terminating = util::is_deleting(p);
+                let ready = publish_not_ready || (serving && !terminating);
+                e["conditions"] = json!({"ready": ready, "serving": serving, "terminating": terminating});
                 Some(e)
             }).collect();
             if endpoints.is_empty() { continue; }
@@ -563,6 +565,40 @@ mod tests {
         api.update_object("", "services", svc).unwrap();
         reconcile_service(&api, "default", "web").unwrap();
         assert_eq!(slices(&api, "web"), [v6]);
+    }
+
+    #[test]
+    fn dual_stack_slices_keep_serving_and_terminating_conditions_independent() {
+        let mut api = api();
+        api.network.service_cidr_v6 = Some("fd43:43:43::/112".into());
+        let mut svc = service(&api, "web", json!({
+            "selector": {"app": "web"}, "ports": [{"port": 80}], "ipFamilyPolicy": "RequireDualStack",
+        }));
+        for (name, ip, ready) in [("draining", 2, true), ("unready", 3, false)] {
+            let key = ObjectKey::new("", "pods", "default", name);
+            let mut pod = web_pod(&api, name, &format!("10.42.0.{ip}"), ready);
+            pod["status"]["podIPs"] = json!([{"ip": format!("10.42.0.{ip}")}, {"ip": format!("fd42::{ip}")}]);
+            if ready {
+                pod["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+            }
+            api.store().update(key, pod, None).unwrap();
+        }
+        for publish in [false, true] {
+            svc["spec"]["publishNotReadyAddresses"] = json!(publish);
+            svc = api.update_object("", "services", svc).unwrap();
+            reconcile_service(&api, "default", "web").unwrap();
+            let all = slices(&api, "web");
+            assert_eq!(all.len(), 2);
+            for (family, ips) in [("IPv4", ["10.42.0.2", "10.42.0.3"]), ("IPv6", ["fd42::2", "fd42::3"])] {
+                let slice = all.iter().find(|s| s["addressType"] == family).unwrap();
+                assert_eq!(slice_ips(slice), ips);
+                assert_eq!(slice["endpoints"][0]["conditions"], json!({"ready": publish, "serving": true, "terminating": true}));
+                assert_eq!(slice["endpoints"][1]["conditions"], json!({"ready": publish, "serving": false, "terminating": false}));
+            }
+            let ep = endpoints(&api, "web").unwrap();
+            let address_list = if publish { "addresses" } else { "notReadyAddresses" };
+            assert_eq!(ips(&ep["subsets"][0][address_list]), ["10.42.0.3"]);
+        }
     }
 
     #[test]

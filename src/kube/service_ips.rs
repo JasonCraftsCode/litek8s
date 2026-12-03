@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use super::ip::{Cidr, Family, service_ips};
 use super::server::ApiState;
 
-pub(crate) fn default(api: &ApiState, spec: &mut Value, old: Option<&Value>) -> Result<(), String> {
+pub(crate) fn default(
+    api: &ApiState, spec: &mut Value, old: Option<&Value>, dry_run: bool,
+) -> Result<(), String> {
     let old = old
         .map(|o| &o["spec"])
         .filter(|s| s["type"] != "ExternalName");
@@ -15,7 +17,7 @@ pub(crate) fn default(api: &ApiState, spec: &mut Value, old: Option<&Value>) -> 
         .and_then(|s| s["clusterIP"].as_str())
         .unwrap_or_default();
     let mut ips = strings(spec, "clusterIPs")?;
-    let primary = spec["clusterIP"].as_str().unwrap_or_default();
+    let primary = optional_string(spec, "clusterIP")?.unwrap_or_default();
     if !primary.is_empty() && ips.first().is_some_and(|ip| !same_ip(ip, primary)) {
         return Err("spec.clusterIPs[0] must match spec.clusterIP".into());
     }
@@ -33,8 +35,7 @@ pub(crate) fn default(api: &ApiState, spec: &mut Value, old: Option<&Value>) -> 
 
     let headless = ips.first().is_some_and(|ip| ip == "None");
     let selectorless = headless && spec["selector"].as_object().is_none_or(|s| s.is_empty());
-    let policy = spec["ipFamilyPolicy"]
-        .as_str()
+    let policy = optional_string(spec, "ipFamilyPolicy")?
         .or_else(|| old.and_then(|s| s["ipFamilyPolicy"].as_str()))
         .unwrap_or(if selectorless {
             "RequireDualStack"
@@ -142,11 +143,19 @@ pub(crate) fn default(api: &ApiState, spec: &mut Value, old: Option<&Value>) -> 
     spec["ipFamilyPolicy"] = json!(policy);
     spec["ipFamilies"] = json!(families);
     if !headless {
-        ips = allocate(api, &parsed, &families, &old_ips, old_primary)?;
+        ips = allocate(api, &parsed, &families, &old_ips, old_primary, dry_run)?;
     }
     spec["clusterIP"] = json!(ips[0]);
     spec["clusterIPs"] = json!(ips);
     Ok(())
+}
+
+fn optional_string<'a>(spec: &'a Value, field: &str) -> Result<Option<&'a str>, String> {
+    match &spec[field] {
+        Value::Null => Ok(None),
+        Value::String(value) => Ok(Some(value.as_str())),
+        _ => Err(format!("spec.{field} must be a string")),
+    }
 }
 
 fn strings(spec: &Value, field: &str) -> Result<Vec<String>, String> {
@@ -177,6 +186,7 @@ fn allocate(
     families: &[String],
     old_ips: &[String],
     old_primary: &str,
+    dry_run: bool,
 ) -> Result<Vec<String>, String> {
     let previous: Vec<Option<IpAddr>> = (0..families.len())
         .map(|i| {
@@ -245,11 +255,13 @@ fn allocate(
         };
         ips.push(ip.to_string());
     }
-    pending.extend(
-        allocated
-            .into_iter()
-            .map(|ip| (format!("ip:{ip}"), std::time::Instant::now())),
-    );
+    if !dry_run {
+        pending.extend(
+            allocated
+                .into_iter()
+                .map(|ip| (format!("ip:{ip}"), std::time::Instant::now())),
+        );
+    }
     Ok(ips)
 }
 

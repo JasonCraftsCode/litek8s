@@ -84,9 +84,14 @@ kn get svc default-v4 -o json | jq -e '
 slices() {
   kn get endpointslices -l "kubernetes.io/service-name=$1" -o json | jq -e \
     --arg ip4 "$pod4" --arg ip6 "$pod6" --arg node "$node_a" --arg families "$2" '
-    [.items[] | .addressType as $family | .endpoints[] | select(.conditions.ready == true) |
-      select(.nodeName == $node) | select(.addresses == [if $family == "IPv4" then $ip4 else $ip6 end]) | $family]
-    | sort == ($families | split(","))'
+    ([.items[].addressType] | sort) == ($families | split(",")) and
+    all(.items[];
+      .addressType as $family |
+      (.endpoints | length == 1) and
+      all(.endpoints[];
+        .conditions == {ready: true, serving: true, terminating: false} and
+        .nodeName == $node and .targetRef.kind == "Pod" and .targetRef.name == "web" and
+        .addresses == [if $family == "IPv4" then $ip4 else $ip6 end]))'
 }
 poll 45 slices dual IPv4,IPv6
 poll 45 slices headless IPv4,IPv6
