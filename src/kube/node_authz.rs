@@ -10,6 +10,8 @@ use super::{
     server::{ApiError, ApiState},
 };
 
+const LEASE_NAMESPACE: &str = "kube-node-lease";
+
 pub(super) fn node_name(user: &UserInfo) -> Option<&str> {
     let name = user.username.strip_prefix("system:node:")?;
     (!name.is_empty() && user.groups.iter().any(|group| group == NODES)).then_some(name)
@@ -29,6 +31,7 @@ pub(super) fn decide(api: &ApiState, user: &UserInfo, attrs: &Attributes) -> Opt
         .is_some_and(|pod| s(&pod, "/spec/nodeName") == node);
     let allowed = match (group, resource, sub, verb) {
         ("", "nodes", "" | "status", "get") => exists && attrs.name == node,
+        ("", "nodes", "", "list" | "watch") => attrs.name == node,
         ("", "nodes", "" | "status", "patch" | "update") => exists && attrs.name == node,
         ("", "pods", "" | "status", "get") => exists && owned_pod(),
         ("", "pods", "status", "update" | "patch") => exists && owned_pod(),
@@ -36,14 +39,33 @@ pub(super) fn decide(api: &ApiState, user: &UserInfo, attrs: &Attributes) -> Opt
         | ("node.k8s.io", "runtimeclasses", "", "get") => {
             exists && super::agent::hub::referenced_object(api, node, resource, &attrs.namespace, &attrs.name)
         }
-        ("coordination.k8s.io", "leases", "", "get" | "update" | "patch" | "delete") => {
-            exists && attrs.namespace == "kube-node-lease" && attrs.name == node
+        ("coordination.k8s.io", "leases", "", "get" | "create" | "update" | "patch" | "delete") => {
+            exists && attrs.namespace == LEASE_NAMESPACE && (verb == "create" || attrs.name == node)
         }
+        ("authentication.k8s.io", "tokenreviews", "", "create")
+        | ("authorization.k8s.io", "subjectaccessreviews" | "localsubjectaccessreviews", "", "create") => exists,
         ("", "serviceaccounts", "token", "create") => exists
             && super::agent::hub::referenced_object(api, node, resource, &attrs.namespace, &attrs.name),
         _ => false,
     };
     allowed.then(|| Decision { allowed: true, reason: "Node authorizer: assigned object".into() })
+}
+
+/// Collection creates have no name in request information. Check the lease
+/// name after admission, including when server-side apply creates a lease.
+pub(super) fn restrict_lease(
+    user: Option<&UserInfo>, rt: &ResourceType, verb: &str, namespace: &str, name: &str,
+) -> Result<(), ApiError> {
+    if rt.group != "coordination.k8s.io" || rt.plural != "leases" {
+        return Ok(());
+    }
+    if let Some(user) = user.filter(|user| !user.is_master())
+        && let Some(node) = node_name(user)
+        && (namespace != LEASE_NAMESPACE || name != node)
+    {
+        return Err(forbidden(user, &Attributes::resource(verb, &rt.group, &rt.plural, namespace, name)));
+    }
+    Ok(())
 }
 
 pub(super) fn restrict_update(

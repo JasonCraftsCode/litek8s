@@ -1402,7 +1402,7 @@ async fn serve_listener_filtered(state: Arc<ApiState>, listener: TcpListener, lo
                     let state = service_state.clone();
                     let conn = conn.clone();
                     async move {
-                        let mut response = Box::pin(handle(state, req, &conn, peer.ip())).await;
+                        let mut response = handle(state, req, &conn, peer.ip()).await;
                         if !conn.encrypted {
                             response.headers_mut().append(hyper::header::WARNING, HeaderValue::from_static(
                                 "299 litek8s \"This API request used plaintext HTTP. Switch the client to verified HTTPS.\"",
@@ -2059,16 +2059,21 @@ async fn handle_http(
     };
     let mut etcd_writer = None;
     let access = async {
-        // Liveness can be answered anonymously during a storage outage.
-        // An incidental client certificate need not trigger its revocation check.
-        let liveness = (matches!(*method, Method::GET | Method::HEAD) && matches!(path, "/healthz" | "/livez"))
+        // Storage-independent probes can be answered anonymously even when
+        // a probe's TLS connection happens to carry a client certificate.
+        let probe = ["/healthz", "/livez"].iter().any(|prefix| {
+            path == *prefix || path.strip_prefix(*prefix).is_some_and(|subpath| subpath.starts_with('/'))
+        });
+        let anonymous_probe = matches!(*method, Method::GET | Method::HEAD)
+            && (probe || matches!(path, "/version" | "/cacerts"))
             && state.authz.tokens.anonymous_allowed(path)
             && !headers.contains_key(hyper::header::AUTHORIZATION) && !headers.contains_key("impersonate-user");
         let anonymous = super::authn::Conn { encrypted: conn.encrypted, ..Default::default() };
-        let conn = if liveness { &anonymous } else { conn };
+        let conn = if anonymous_probe { &anonymous } else { conn };
         // Authentication and authorization look up persisted RBAC objects,
         // so they need the same current view as the ensuing handler.
         if let Some(backend) = &state.etcd
+            && !anonymous_probe
             && (conn.cert_user.is_some() || !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations"))
         {
             let minimum = query.get("resourceVersion").and_then(|rv| rv.parse().ok());
@@ -4959,6 +4964,7 @@ impl ApiState {
     }
 
     async fn delete(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
+        super::node_authz::restrict_lease(req.user.as_ref(), rt, "delete", ns.unwrap_or_default(), name)?;
         let (key, old, view) = self.observe_api_object(key_for(rt, ns, name))
             .map_err(|e| ApiError::from_store(e, rt, name))?
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
@@ -5077,6 +5083,7 @@ impl ApiState {
     }
 
     async fn delete_collection(&self, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
+        super::node_authz::restrict_lease(req.user.as_ref(), rt, "deletecollection", ns.unwrap_or_default(), "")?;
         if req.audit.is_some() && !req.body.is_empty() {
             let _ = parse_body(req);
         }
@@ -8863,6 +8870,10 @@ impl ApiState {
     ) -> Result<Value, ApiError> {
         admission::mutate(self, attrs, &mut obj).await?;
         self.settle_admitted_write(attrs, &mut obj, allocation)?;
+        if attrs.rt.group == "coordination.k8s.io" && attrs.rt.plural == "leases" {
+            super::node_authz::restrict_lease(attrs.user, attrs.rt, if attrs.operation == "CREATE" { "create" } else { "update" },
+                attrs.namespace, super::controllers::util::s(&obj, "/metadata/name"))?;
+        }
         admission::validate(self, attrs, &mut obj).await?;
         Ok(obj)
     }
@@ -12920,6 +12931,31 @@ mod tests {
                 }
             }
             server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn kubelet_can_create_only_its_own_lease() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        api.create_object("", "nodes", None, json!({"metadata": {"name": "worker"}})).unwrap();
+        let user = super::super::rbac::UserInfo {
+            username: "system:node:worker".into(),
+            groups: vec![super::super::authn::NODES.into()], ..Default::default()
+        };
+        let resource = api.resource("coordination.k8s.io", "leases").unwrap();
+        let path = "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases";
+        let attrs = super::super::rbac::attributes_of("POST", path, &Default::default());
+        assert!(super::super::node_authz::decide(&api, &user, &attrs).is_some_and(|decision| decision.allowed));
+        for (namespace, name, expected) in [("kube-node-lease", "worker", StatusCode::CREATED),
+            ("kube-node-lease", "other", StatusCode::FORBIDDEN), ("default", "worker", StatusCode::FORBIDDEN)] {
+            let body = json!({"apiVersion": "coordination.k8s.io/v1", "kind": "Lease", "metadata": {"name": name}});
+            let mut req = Req::for_test(Method::POST, "", "application/json", body.to_string().as_bytes());
+            req.user = Some(user.clone());
+            let code = match api.create(&resource, Some(namespace), &req).await {
+                Ok(response) => response.status(),
+                Err(error) => error.code,
+            };
+            assert_eq!(code, expected);
         }
     }
 
