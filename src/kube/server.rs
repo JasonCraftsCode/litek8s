@@ -3709,6 +3709,7 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
     *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     resp.headers_mut().insert(hyper::header::UPGRADE, HeaderValue::from_static(super::agent::protocol::PROTOCOL_VERSION));
     resp.headers_mut().insert(hyper::header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    resp.headers_mut().insert(join::WORKER_RENEWAL_HEADER, HeaderValue::from_static("true"));
     if let Ok(v) = HeaderValue::from_str(&servers.join(",")) {
         if !servers.is_empty() {
             resp.headers_mut().insert(join::SERVERS_HEADER, v);
