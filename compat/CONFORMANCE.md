@@ -117,8 +117,7 @@ must match `false`). What it took from there, by area:
   `hostIP` on crun, session affinity in the service proxy, pod and
   service `proxy` subresources, SRV/PTR/ExternalName in the cluster DNS.
 
-Raw results (JUnit XML of the `[Conformance]` specs, the gzipped ginkgo
-log, `summary.md`) are in `results/conformance-*`.
+Raw results for the historical runs are in `results/conformance-*`.
 
 Compatibility corpus on this branch, merged with main (79bef74): 101/101
 (`results/20261018-174352-litek8s-conformance-merged/`).
@@ -142,12 +141,15 @@ Results: `results/conformance-20261018-232802-litek8s-crd2/`,
 
 ## Setup
 
-- **Runner.** `compat/conformance.sh` downloads `kubernetes-test` for the
-  host (`e2e.test` and `ginkgo`, v1.33.13) into `compat/.work/` and runs it
-  from the host like the upstream conformance image does: the parallel
-  specs on 8 ginkgo workers, then the `[Serial]` ones on one, with
-  `--provider=skeleton`. `compat/conformance_summary.py` writes the
-  summary and trims the JUnit files to the `[Conformance]` cases.
+- **Runner.** `compat/conformance.sh` verifies the `kubernetes-test`
+  archive and matching `kubectl` for the host against the pinned SHA-256
+  checksums. It defaults to v1.33.13 and accepts `--version v1.37.3` for
+  Spec 13. Ginkgo runs parallel specs on 8 workers by default and serial
+  specs on one. The runner keeps the full JUnit and log for each phase,
+  including focused diagnostic cases. `--list-only` checks the released
+  binary's inventory and phase split without cluster access. Use
+  `--qualify` to require a passing result for every pinned spec.
+  [Runner options and evidence](conformance-data/README.md)
 - **litek8s.** `litek8s apiserver` (release build, in-memory store) with
   its controllers, scheduler, DNS and service proxy, plus a second node:
   `litek8s node-agent --server http://127.0.0.1:6443 --node-name <host>-2
