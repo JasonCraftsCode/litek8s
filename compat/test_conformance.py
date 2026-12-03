@@ -207,9 +207,11 @@ class RunnerTests(unittest.TestCase):
     def test_default_and_legacy_version_override(self):
         with patch("sys.argv", ["runner"]):
             with patch.dict("os.environ", {}, clear=True):
-                self.assertEqual("v1.33.13", runner.arguments().version)
-            with patch.dict("os.environ", {"CONFORMANCE_VERSION": "v1.37.3"}):
                 self.assertEqual("v1.37.3", runner.arguments().version)
+            with patch.dict("os.environ", {"CONFORMANCE_VERSION": "v1.33.13"}):
+                self.assertEqual("v1.33.13", runner.arguments().version)
+                with patch("sys.argv", ["runner", "--version", "v1.37.3"]):
+                    self.assertEqual("v1.37.3", runner.arguments().version)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,14 @@ Kubernetes conformance suite, the `[Conformance]` specs of the upstream
 
 ## Score
 
+Kubernetes **v1.37.3** conformance passed **462/462** on bundled Linux
+ARM64 with crun. Both fresh three-node fixtures used litek8s's built-in
+networking, policy, and local storage. Each passed all 433 parallel and 29
+serial cases with zero failures, runtime skips, or missing results. The
+matched stock Kubernetes reference passed 462/462. [Profiles and evidence](../docs/specs/13-conformance-status.md)
+
+### Historical v1.33.13 score
+
 Kubernetes **v1.33.13** conformance suite, 419 specs:
 
 | | passed | wall clock |
@@ -143,8 +151,8 @@ Results: `results/conformance-20261018-232802-litek8s-crd2/`,
 
 - **Runner.** `compat/conformance.sh` verifies the `kubernetes-test`
   archive and matching `kubectl` for the host against the pinned SHA-256
-  checksums. It defaults to v1.33.13 and accepts `--version v1.37.3` for
-  Spec 13. Ginkgo runs parallel specs on 8 workers by default and serial
+  checksums. It defaults to v1.37.3. Use `--version v1.33.13` for the
+  historical suite. Ginkgo runs parallel specs on 8 workers by default and serial
   specs on one. The runner keeps the full JUnit and log for each phase,
   including focused diagnostic cases. `--list-only` checks the released
   binary's inventory and phase split without cluster access. Use

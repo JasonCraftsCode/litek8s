@@ -28,7 +28,7 @@ KUBECONFIG=/path/to/fixture.kubeconfig compat/conformance.sh --version v1.37.3 -
 python3 -m unittest discover -s compat -p test_conformance.py
 ```
 
-`--list-only` verifies the release and selection without cluster access. `--nodes` sets Ginkgo's worker count and the runner records the cluster's separate node count from the matching kubectl. `--focus`, `--skip` and `--no-serial` can narrow diagnostic runs. With no version override the runner uses v1.33.13.
+`--list-only` verifies the release and selection without cluster access. `--nodes` sets Ginkgo's worker count and the runner records the cluster's separate node count from the matching kubectl. `--focus`, `--skip` and `--no-serial` can narrow diagnostic runs. The runner defaults to v1.37.3. Use `--version v1.33.13` for the historical suite.
 
 Each results directory contains the raw list output, preflight reports, live JUnit and Ginkgo logs where available, and `run.json` and `selection.json` for reproducing the summary. Regenerate it with `python3 compat/conformance_summary.py <results-dir>`. Qualification requires both phases to exit successfully and every selected spec to have a passing outcome in its assigned phase. The filtered skip in the other phase is ignored.
 

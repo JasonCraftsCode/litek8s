@@ -20,6 +20,7 @@ from conformance_summary import (
 
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / ".work" / "conformance"
+DEFAULT_VERSION = "v1.37.3"
 DEFAULT_FOCUS = r"\[Conformance\]"
 RELEASES = json.loads((DATA / "checksums.json").read_text())
 BIN_DIR = Path("kubernetes/test/bin")
@@ -27,8 +28,8 @@ BIN_DIR = Path("kubernetes/test/bin")
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default=os.environ.get("CONFORMANCE_VERSION") or "v1.33.13",
-                        choices=RELEASES, help="pinned suite version (default v1.33.13)")
+    parser.add_argument("--version", default=os.environ.get("CONFORMANCE_VERSION") or DEFAULT_VERSION,
+                        choices=RELEASES, help=f"pinned suite version (default {DEFAULT_VERSION})")
     parser.add_argument("--target", default="cluster", help="label for the results")
     parser.add_argument("--nodes", type=int, default=8, help="parallel Ginkgo workers (default 8)")
     parser.add_argument("--seed", type=int, default=int(time.time()), help="Ginkgo random seed")
