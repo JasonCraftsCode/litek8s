@@ -4,6 +4,8 @@
 use anyhow::{Result, bail};
 use serde_json::Value;
 
+use super::cel::lib::{is_label_value, is_qualified_name};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LabelRequirement {
     Equals(String, String),
@@ -21,12 +23,28 @@ pub struct LabelSelector(Vec<LabelRequirement>);
 impl LabelSelector {
     pub fn parse(raw: &str) -> Result<Self> {
         let mut requirements = Vec::new();
+        if raw.trim().is_empty() {
+            return Ok(Self(requirements));
+        }
         for term in split_top_level(raw) {
             let term = term.trim();
-            if term.is_empty() {
-                continue;
+            let requirement = parse_label_term(term)?;
+            let (key, values) = match &requirement {
+                LabelRequirement::Equals(key, value) | LabelRequirement::NotEquals(key, value) => {
+                    (key, std::slice::from_ref(value))
+                }
+                LabelRequirement::In(key, values) | LabelRequirement::NotIn(key, values) => {
+                    (key, values.as_slice())
+                }
+                LabelRequirement::Exists(key) | LabelRequirement::DoesNotExist(key) => (key, &[][..]),
+            };
+            if !is_qualified_name(key).is_empty() {
+                bail!("invalid label selector key in term {term:?}");
             }
-            requirements.push(parse_label_term(term)?);
+            if let Some(value) = values.iter().find(|value| !is_label_value(value).is_empty()) {
+                bail!("invalid label selector value {value:?} in term {term:?}");
+            }
+            requirements.push(requirement);
         }
         Ok(Self(requirements))
     }
@@ -147,12 +165,12 @@ impl FieldSelector {
         let mut terms = Vec::new();
         let mut parts = split_selector_terms(raw);
         parts.sort_unstable();
-        for term in parts.into_iter().map(str::trim).filter(|term| !term.is_empty()) {
+        for term in parts.into_iter().filter(|term| !term.is_empty()) {
             let Some((path, op, value)) = split_selector_term(term) else {
                 bail!("invalid field selector term `{term}`");
             };
-            let path = path.trim().split('.').map(str::to_string).collect();
-            let value = unescape_selector_value(value.trim())
+            let path = path.split('.').map(str::to_string).collect();
+            let value = unescape_selector_value(value)
                 .map_err(|()| anyhow::anyhow!("invalid escape in field selector term `{term}`"))?;
             terms.push((path, value, op == "!="));
         }
@@ -161,30 +179,6 @@ impl FieldSelector {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
-    }
-
-    /// `metadata.name` from a Kubernetes v1.33.13 field selector.
-    ///
-    /// Commas, equals signs, and backslashes in a value are escaped with
-    /// `\`. An invalid escape or term yields `None`, so a `resourceNames`
-    /// audit rule is not selected from a selector stock would reject.
-    /// Terms are ordered as stock orders them before the first equality
-    /// match is chosen.
-    pub fn stock_exact_name(raw: &str) -> Option<String> {
-        let mut parts = split_selector_terms(raw);
-        parts.sort_unstable();
-        let mut name = None;
-        for part in parts {
-            if part.is_empty() {
-                continue;
-            }
-            let (lhs, op, rhs) = split_selector_term(part)?;
-            let value = unescape_selector_value(rhs).ok()?;
-            if name.is_none() && lhs == "metadata.name" && (op == "=" || op == "==") {
-                name = Some(value);
-            }
-        }
-        name
     }
 
     /// The `metadata.name=` value, if the selector pins one; lets callers
@@ -317,6 +311,9 @@ mod tests {
         assert!(m("!missing"));
         assert!(!m("missing"));
         assert!(m("app=web,tier in (x,front)"));
+        for invalid in ["=web", "bad key=web", "app=bad/value", "app in (x,bad/value)", "app,"] {
+            assert!(LabelSelector::parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -328,6 +325,9 @@ mod tests {
         assert!(m("status.phase==Running"));
         assert!(!m("status.phase=Pending"));
         assert!(m("spec.unschedulable=false"));
+        assert!(!m("metadata.name=a "));
+        assert!(!m("metadata.name =a"));
+        assert_eq!(FieldSelector::parse("metadata.name=a ").unwrap().exact_name(), Some("a "));
         assert_eq!(
             FieldSelector::parse("metadata.name=x").unwrap().exact_name(),
             Some("x")
@@ -335,31 +335,33 @@ mod tests {
     }
 
     #[test]
-    fn stock_exact_name_keeps_escaped_commas_in_other_terms() {
+    fn exact_name_keeps_escaped_commas_in_other_terms() {
+        let exact_name = |raw| FieldSelector::parse(raw).ok()?.exact_name().map(str::to_owned);
         assert_eq!(
-            FieldSelector::stock_exact_name(r"metadata.name=target,status.phase=a\,b").as_deref(),
+            exact_name(r"metadata.name=target,status.phase=a\,b").as_deref(),
             Some("target")
         );
         assert_eq!(
-            FieldSelector::stock_exact_name(r"status.phase=Running,metadata.name=a\,b").as_deref(),
+            exact_name(r"status.phase=Running,metadata.name=a\,b").as_deref(),
             Some("a,b")
         );
         assert_eq!(
-            FieldSelector::stock_exact_name(r"metadata.name=a\=b,status.phase=Running").as_deref(),
+            exact_name(r"metadata.name=a\=b,status.phase=Running").as_deref(),
             Some("a=b")
         );
-        assert_eq!(FieldSelector::stock_exact_name(r"metadata.name=target,status.phase=a\x"), None);
-        assert_eq!(FieldSelector::stock_exact_name("metadata.name!=target,status.phase=Running"), None);
-        assert_eq!(FieldSelector::stock_exact_name("metadata.name=b,metadata.name=a").as_deref(), Some("a"));
+        assert_eq!(exact_name(r"metadata.name=target,status.phase=a\x"), None);
+        assert_eq!(exact_name("metadata.name!=target,status.phase=Running"), None);
+        assert_eq!(exact_name("metadata.name=b,metadata.name=a").as_deref(), Some("a"));
     }
 
     #[test]
-    fn stock_exact_name_survives_a_multibyte_character_before_the_operator() {
+    fn exact_name_survives_a_multibyte_character_before_the_operator() {
+        let exact_name = |raw| FieldSelector::parse(raw).ok()?.exact_name().map(str::to_owned);
         assert_eq!(
-            FieldSelector::stock_exact_name("café=x,metadata.name=target").as_deref(),
+            exact_name("café=x,metadata.name=target").as_deref(),
             Some("target")
         );
-        assert_eq!(FieldSelector::stock_exact_name("名字!=值,metadata.name!=other"), None);
-        assert_eq!(FieldSelector::stock_exact_name("metadata.name=名前"), Some("名前".into()));
+        assert_eq!(exact_name("名字!=值,metadata.name!=other"), None);
+        assert_eq!(exact_name("metadata.name=名前"), Some("名前".into()));
     }
 }

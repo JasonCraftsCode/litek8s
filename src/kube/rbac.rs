@@ -221,10 +221,11 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
         let valid_labels = query.get("labelSelector")
             .is_none_or(|selector| super::selector::LabelSelector::parse(selector).is_ok());
         if valid_sizes && valid_labels
-            && let Some(name) = super::selector::FieldSelector::stock_exact_name(selector)
+            && let Ok(fields) = super::selector::FieldSelector::parse(selector)
+            && let Some(name) = fields.exact_name()
             && name != "." && name != ".." && !name.contains(['/', '%'])
         {
-            a.name = name;
+            a.name = name.to_owned();
         }
     }
     if a.resource.is_empty() {

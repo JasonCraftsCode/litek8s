@@ -1440,7 +1440,7 @@ pub(super) fn parse_query(raw: Option<&str>) -> HashMap<String, String> {
 fn query_pairs(raw: &str) -> impl Iterator<Item = (String, String)> + '_ {
     raw
         .split('&')
-        .filter(|p| !p.is_empty())
+        .filter(|p| !p.is_empty() && !p.contains(';'))
         .filter_map(|pair| {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             let valid = |input: &str| {
@@ -5482,6 +5482,8 @@ mod tests {
             ("follow=TRUE", true),
             ("follow=", true),
             ("follow=%xx&follow=false", false),
+            ("follow=true;other=1&follow=false", false),
+            ("follow=true%3Bother&follow=false", true),
         ] {
             assert_eq!(first_query_bool(query, "follow"), expected, "{query}");
         }
@@ -5490,6 +5492,8 @@ mod tests {
         ));
         assert_eq!(query["watch"], "false");
         assert_eq!(query["fieldSelector"], "metadata.name=first");
+        let query = parse_query(Some("watch=false;broken=1&watch=true"));
+        assert_eq!(query["watch"], "true");
     }
 
     #[tokio::test]

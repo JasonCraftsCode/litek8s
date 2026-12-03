@@ -314,7 +314,7 @@ async fn audit_policy_levels_and_watch_lifecycle() -> Result<()> {
     let mut watch = send(
         &addr,
         "GET",
-        &format!("{CONFIGMAPS}?watch=true&watch=false&timeoutSeconds=2"),
+        &format!("{CONFIGMAPS}?watch=false;ignored=1&watch=true&watch=false&timeoutSeconds=2"),
         &[("Authorization", ADMIN)],
         "watch",
         "application/json",
@@ -522,18 +522,27 @@ rules:
     assert_eq!(matched[1]["objectRef"]["name"], "named-cm");
     assert!(response.contains(r#""name":"named-cm""#));
 
-    // Invalid fieldSelector must not match the resourceNames rule.
-    let (status, _) = call(
+    for (id, query) in [
+        ("invalid-field-selector", "fieldSelector=metadata.name%3Dnamed-cm%2Cinvalid"),
+        ("invalid-label-selector", "fieldSelector=metadata.name%3Dnamed-cm&labelSelector=%3Dx"),
+    ] {
+        let (status, _) = call(&addr, "GET", &format!("{CONFIGMAPS}?{query}"), ADMIN, id, "").await?;
+        assert_eq!(status, 400, "{id}");
+        assert!(events(&log, id)?.is_empty(), "{id}");
+    }
+
+    let (status, response) = call(
         &addr,
         "GET",
-        &format!("{CONFIGMAPS}?fieldSelector=metadata.name%3Dnamed-cm%2Cinvalid"),
+        &format!("{CONFIGMAPS}?fieldSelector=metadata.name%3Dnamed-cm%20"),
         ADMIN,
-        "selector-invalid",
+        "padded-field-value",
         "",
     )
     .await?;
-    assert_eq!(status, 400);
-    assert!(events(&log, "selector-invalid")?.is_empty());
+    assert_eq!(status, 200, "{response}");
+    assert!(response.contains(r#""items":[]"#), "{response}");
+    assert!(events(&log, "padded-field-value")?.is_empty());
 
     let (_, metrics) = call(&addr, "GET", "/metrics", ADMIN, "metrics", "").await?;
     assert!(metrics.contains("apiserver_audit_error_total{plugin=\"log\"} 0"));
