@@ -464,6 +464,7 @@ cmd_run() {
   local n
   : >"$STATE/results"
   "$VM" key >/dev/null # the base image, once
+  "$VM" lanhub-start
   for n in lkn1 lkn2 lkn3; do
     "$VM" up "$n" "$(ssh_port "$n")" "${E2E_MEM:-1536}" 2 "$(lan_ip "$n")" &
   done
