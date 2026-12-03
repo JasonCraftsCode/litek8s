@@ -16,14 +16,14 @@ const HEALTH_PORT: u16 = 20244;
 const METRICS_PORT: u16 = 20245;
 const LIMIT: usize = 256 << 10;
 
-pub(super) async fn health() -> Result<()> {
+pub(super) async fn health(dual_stack: bool) -> Result<()> {
     let (status, metrics) =
         tokio::try_join!(get(HEALTH_PORT, "/healthz"), get(METRICS_PORT, "/metrics"))?;
     ensure!(
         status == "OK\n",
         "kube-router health endpoint reported an unexpected response"
     );
-    validate_metrics(&metrics)
+    validate_metrics(&metrics, dual_stack)
 }
 
 async fn get(port: u16, path: &str) -> Result<String> {
@@ -64,7 +64,7 @@ async fn get(port: u16, path: &str) -> Result<String> {
         .with_context(|| format!("kube-router {path} on loopback port {port}"))
 }
 
-fn validate_metrics(metrics: &str) -> Result<()> {
+fn validate_metrics(metrics: &str, dual_stack: bool) -> Result<()> {
     let samples = crate::obs::expo::parse(metrics).samples;
     let label = |labels: &[(String, String)], wanted: &str| {
         labels
@@ -75,6 +75,7 @@ fn validate_metrics(metrics: &str) -> Result<()> {
     let mut version = false;
     let mut routes = false;
     let mut firewall = false;
+    let mut firewall_v6 = false;
     for (labels, value) in samples {
         match label(&labels, "__name__").as_deref() {
             Some("kube_router_build_info") => {
@@ -87,6 +88,9 @@ fn validate_metrics(metrics: &str) -> Result<()> {
             Some("kube_router_controller_iptables_v4_restore_time_count") => {
                 firewall = value.is_finite() && value > 0.0
             }
+            Some("kube_router_controller_iptables_v6_restore_time_count") => {
+                firewall_v6 = value.is_finite() && value > 0.0
+            }
             Some("kube_router_controller_ipvs_services_sync_time_count") => {
                 bail!("kube-router's Service proxy must be disabled")
             }
@@ -97,6 +101,10 @@ fn validate_metrics(metrics: &str) -> Result<()> {
     ensure!(
         routes && firewall,
         "kube-router route and IPv4 firewall controllers must both complete a sync"
+    );
+    ensure!(
+        !dual_stack || firewall_v6,
+        "kube-router must complete an IPv6 firewall sync on a dual-stack node"
     );
     Ok(())
 }
@@ -113,14 +121,19 @@ mod tests {
             "kube_router_controller_routes_sync_time_count 2\n",
             "kube_router_controller_iptables_v4_restore_time_count 1\n",
         );
-        assert!(validate_metrics(healthy).is_ok());
-        assert!(validate_metrics("OK\n").is_err());
-        assert!(validate_metrics(&healthy.replace("v2.10.0", "v2.9.0")).is_err());
-        assert!(validate_metrics(&healthy.replace("time_count 1", "time_count 0")).is_err());
+        assert!(validate_metrics(healthy, false).is_ok());
+        assert!(validate_metrics(healthy, true).is_err());
+        let dual_stack =
+            format!("{healthy}kube_router_controller_iptables_v6_restore_time_count 1\n");
+        assert!(validate_metrics(&dual_stack, true).is_ok());
+        assert!(validate_metrics("OK\n", false).is_err());
+        assert!(validate_metrics(&healthy.replace("v2.10.0", "v2.9.0"), false).is_err());
+        assert!(validate_metrics(&healthy.replace("time_count 1", "time_count 0"), false).is_err());
         assert!(
-            validate_metrics(&format!(
-                "{healthy}kube_router_controller_ipvs_services_sync_time_count 0\n"
-            ))
+            validate_metrics(
+                &format!("{healthy}kube_router_controller_ipvs_services_sync_time_count 0\n"),
+                false
+            )
             .is_err()
         );
     }

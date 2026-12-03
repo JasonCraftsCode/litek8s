@@ -61,7 +61,6 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// interval in the API server).
 const CONTINUE_TTL_SECS: i64 = 300;
 const DEFAULT_WATCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const SERVICE_CIDR_PREFIX: &str = "10.43";
 pub(crate) const KUBERNETES_SERVICE_IP: &str = "10.43.0.1";
 /// 30000-32767.
 const NODE_PORTS: i64 = 2768;
@@ -92,6 +91,7 @@ pub struct ApiServerConfig {
     /// The local node's address (default: the source address of the
     /// default route).
     pub node_ip: Option<std::net::IpAddr>,
+    pub node_ip_v6: Option<std::net::Ipv6Addr>,
     /// The local node's public address (its overlay endpoint; behind 1:1
     /// NAT such as a cloud VM's).
     pub node_external_ip: Option<std::net::IpAddr>,
@@ -183,6 +183,8 @@ pub struct ApiState {
     join_secret: String,
     /// Serializes pod CIDR allocation.
     join_lock: std::sync::Mutex<()>,
+    /// Serialize Service address checks and HTTP commits after admission.
+    service_write: tokio::sync::Mutex<()>,
     /// One namespace cascade at a time, including controller retries.
     namespace_cleanup: std::sync::Mutex<()>,
     pub(crate) network: join::ClusterNetwork,
@@ -274,6 +276,7 @@ impl ApiState {
             allocated: std::sync::Mutex::default(),
             join_secret: join::server_secret(data_dir, None)?,
             join_lock: std::sync::Mutex::default(),
+            service_write: tokio::sync::Mutex::default(),
             namespace_cleanup: std::sync::Mutex::default(),
             network: join::ClusterNetwork::default(),
             node_port_offset: 0,
@@ -345,6 +348,7 @@ impl ApiState {
     /// Re-register stored CRDs and create the objects every cluster has.
     fn bootstrap(&self) -> Result<()> {
         self.register_stored_crds();
+        self.verify_service_network()?;
         if self.integrations().enable_rollout_policy {
             self.ensure(
                 &self.builtin("apiextensions.k8s.io", "customresourcedefinitions"),
@@ -419,6 +423,59 @@ impl ApiState {
         Ok(())
     }
 
+    fn verify_service_network(&self) -> Result<()> {
+        let cidrs = self.network.service_cidrs();
+        let key = ObjectKey::new("networking.k8s.io", "servicecidrs", "", "kubernetes");
+        // This record is part of the WAL (or external store) and has no API
+        // resource. The public ServiceCIDR is a projection of the configuration.
+        let profile_key = ObjectKey::new(super::registry::INTERNAL_GROUP, "cluster-network", "", "service-network");
+        let profile = json!({
+            "serviceCIDRs": cidrs,
+            "podCIDR": self.network.cluster_cidr,
+            "podCIDRv6": self.network.cluster_cidr_v6,
+            "nodeMask": self.network.node_mask,
+            "nodeMaskV6": self.network.node_mask_v6,
+        });
+        let mismatch = "the Pod or Service network differs from the stored dual-stack profile; use a fresh cluster";
+        let dual = self.network.service_cidr_v6.is_some();
+        if let Some(mut stored) = self.store.get(&profile_key) {
+            anyhow::ensure!(stored["profile"] == profile, "{mismatch}");
+            if !stored["metadata"]["uid"].as_str().is_some_and(|uid| !uid.is_empty()) {
+                let rv = resource_version(&stored).context("stored dual-stack profile has no resourceVersion")?;
+                stored["metadata"]["uid"] = json!(random_uid());
+                self.store.update(profile_key, stored, Some(rv))
+                    .map_err(|error| anyhow::anyhow!("failed to repair the dual-stack profile UID: {error:?}"))?;
+            }
+        } else {
+            // Adopt the previous release's bootstrap marker once.
+            if let Some(legacy) = self.store.get(&key) {
+                anyhow::ensure!(legacy["spec"]["cidrs"] == json!(cidrs), "{mismatch}");
+                if dual {
+                    let signature = format!("{},{},{},{}",
+                        self.network.cluster_cidr_v6.as_deref().unwrap_or_default(),
+                        self.network.node_mask_v6, self.network.cluster_cidr, self.network.node_mask);
+                    anyhow::ensure!(legacy["metadata"]["annotations"]["litek8s.dev/ipv6-pod-network"] == signature, "{mismatch}");
+                }
+            } else if dual {
+                anyhow::ensure!(self.get_object("", "services", "default", "kubernetes").is_none(),
+                    "the dual-stack profile needs a fresh cluster or an existing network profile matching external CNI IPAM");
+            }
+            if dual {
+                self.store.create(profile_key, json!({
+                    "metadata": {"name": "service-network", "uid": random_uid()}, "profile": profile,
+                }))
+                    .map_err(|error| anyhow::anyhow!("failed to persist the dual-stack profile: {error:?}"))?;
+            }
+        }
+        if dual {
+            self.ensure(&self.builtin("networking.k8s.io", "servicecidrs"), None, json!({
+                "metadata": {"name": "kubernetes"},
+                "spec": {"cidrs": cidrs},
+            }))?;
+        }
+        Ok(())
+    }
+
     /// The `default/kubernetes` Endpoints and EndpointSlice: where pods reach
     /// this API server. Also the default ServiceCIDR.
     fn publish_api_endpoint(&self, endpoint: Option<std::net::SocketAddrV4>) -> Result<()> {
@@ -470,7 +527,7 @@ impl ApiState {
         self.ensure(
             &self.builtin("networking.k8s.io", "servicecidrs"),
             None,
-            json!({"metadata": {"name": "kubernetes"}, "spec": {"cidrs": [format!("{SERVICE_CIDR_PREFIX}.0.0/16")]}}),
+            json!({"metadata": {"name": "kubernetes"}, "spec": {"cidrs": self.network.service_cidrs()}}),
         )?;
         let ckey = ObjectKey::new("networking.k8s.io", "servicecidrs", "", "kubernetes");
         if let Some(mut cidr) = self.store.get(&ckey).filter(|c| c.pointer("/status/conditions").is_none()) {
@@ -496,6 +553,11 @@ impl ApiState {
         }
         self.prepare_create(rt, ns, &mut obj, false)
             .map_err(|e| anyhow::anyhow!(e.message))?;
+        self.settle_service_write(rt, &name, None, None, false, &mut obj)
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        if is_service(rt) && let Some(ns) = ns {
+            self.check_create_quota(rt, ns, &obj).map_err(|e| anyhow::anyhow!(e.message))?;
+        }
         prepare_volume_create(rt, &mut obj).map_err(|e| anyhow::anyhow!(e.message))?;
         match self.store.create(key, obj) {
             Ok(stored) => {
@@ -520,6 +582,12 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     use crate::integrations::StorageBackend;
     let ha_mode = config.cluster_init || config.join_server.is_some() || config.data_dir.as_deref().is_some_and(super::ha::is_member);
     config.integrations.validate(config.data_dir.as_deref(), ha_mode)?;
+    config.network.validate(&config.node_integrations)?;
+    let dual_stack = config.network.cluster_cidr_v6.is_some();
+    anyhow::ensure!(!dual_stack || !ha_mode, "the external dual-stack profile requires a single API server");
+    if config.run_node {
+        anyhow::ensure!(dual_stack == config.node_ip_v6.is_some(), "set --node-ip-v6 exactly when the cluster uses dual stack");
+    }
     let audit = audit::Audit::open(&config.audit)?;
     if config.run_node {
         config.node_integrations.validate(config.runtime)?;
@@ -578,6 +646,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             return Err(error);
         }
     };
+    state.network = config.network.clone();
     state.node_integrations = config.node_integrations.clone();
     state.integrations = config.integrations;
     state.etcd = etcd;
@@ -590,7 +659,6 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     if config.token.is_some() && !(ha_mode && config.join_server.is_some()) {
         state.join_secret = join::server_secret(config.data_dir.as_deref(), config.token.as_deref())?;
     }
-    state.network = config.network.clone();
     state.node_port_offset = config.node_port_offset;
     state.disk_root = config.disk_root.clone().or_else(|| config.data_dir.clone());
     // The node agent's directory, when it lies outside the one walked above.
@@ -739,13 +807,17 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             .clone()
             .or_else(|| config.data_dir.as_ref().map(|d| d.join("node-agent")));
         let node_name = node_name.clone();
-        let previous = node_dir.as_deref().and_then(super::agent::saved_pod_cidr);
-        let pod_cidr = state.allocate_local_pod_cidr(&node_name, previous.as_deref()).await?;
+        let previous = node_dir.as_deref().and_then(super::agent::saved_network);
+        let mut pod_cidrs = state.allocate_local_pod_cidrs(&node_name, previous.as_ref()).await?;
         join::mark_control_plane(&state, &node_name);
         let network = super::agent::NodeNetwork {
-            pod_cidr,
+            pod_cidr: pod_cidrs.remove(0),
+            pod_cidr_v6: pod_cidrs.pop(),
             cluster_cidr: state.network.cluster_cidr.clone(),
+            cluster_cidr_v6: state.network.cluster_cidr_v6.clone(),
+            service_cidr_v6: state.network.service_cidr_v6.clone(),
             node_ip: node_ip.clone(),
+            node_ip_v6: config.node_ip_v6,
             wireguard_port: config.wireguard_port.filter(|_| config.node_integrations.pod_network == super::agent::PodNetworkMode::Builtin),
             external_ip: config.node_external_ip.map(|ip| ip.to_string()),
             loadbalancer_ports: config.loadbalancer_ports,
@@ -2550,6 +2622,27 @@ fn is_persistent_volume_claim(rt: &ResourceType) -> bool {
     rt.group.is_empty() && rt.plural == "persistentvolumeclaims"
 }
 
+fn validate_builtin(rt: &ResourceType, obj: &Value, old: Option<&Value>, name: &str) -> Result<(), ApiError> {
+    let mut errs = super::validation::validate(&rt.group, &rt.kind, obj, old);
+    if !errs.is_empty() && let Some(old) = old {
+        // Ratchet errors already present on objects written by older servers.
+        let before = super::validation::validate(&rt.group, &rt.kind, old, None);
+        errs.retain(|e| !before.contains(e));
+    }
+    if !errs.is_empty() {
+        return Err(ApiError::invalid_fields(rt, name, &errs));
+    }
+    Ok(())
+}
+
+fn is_service(rt: &ResourceType) -> bool {
+    rt.group.is_empty() && rt.plural == "services"
+}
+
+fn is_default_service_cidr(rt: &ResourceType, name: &str) -> bool {
+    rt.group == "networking.k8s.io" && rt.plural == "servicecidrs" && name == "kubernetes"
+}
+
 fn is_pods(rt: &ResourceType) -> bool {
     rt.group.is_empty() && rt.plural == "pods"
 }
@@ -3287,6 +3380,7 @@ impl ApiState {
             return Ok(json_response(StatusCode::CREATED, &obj));
         }
         let mut obj = self.to_storage(rt, obj).await?;
+        let _service_ips = self.lock_service_ips(rt, &obj, None).await?;
         let mut attempt = 0;
         loop {
             let name = name_of(&obj);
@@ -3336,18 +3430,20 @@ impl ApiState {
         let publication_keys = super::controllers::csi::publication_keys(&rt.group, &rt.plural);
         let fenced_storage = is_persistent_volume_claim(rt) || !publication_keys.is_empty();
         let protected = is_pod_spec_preserving_subresource(rt, sub);
+        let allow_zero_rv = protected || fenced_storage || is_service(rt);
+        let fenced = is_pods(rt) || fenced_storage || is_service(rt);
+        let requested = requested.filter(|rv| *rv != 0 || !allow_zero_rv);
         let incoming = obj.pointer("/metadata/managedFields").cloned();
         for _ in 0..8 {
             let old = self_get(self, &key, rt, name)?;
-            if (protected || fenced_storage) && uid.is_some_and(|uid| meta(&old).get("uid").and_then(Value::as_str) != Some(uid)) {
+            if allow_zero_rv && uid.is_some_and(|uid| meta(&old).get("uid").and_then(Value::as_str) != Some(uid)) {
                 return Err(ApiError::from_store(StoreError::Conflict, rt, name));
             }
-            let expected = if is_pods(rt) || fenced_storage {
-                // Even an unconditional PUT must preserve a binding made
-                // while this request was preparing or in admission.
+            let expected = if fenced {
+                // Fence the old state used to prepare the write, including
+                // Service allocations preserved by a status PUT.
                 let observed = resource_version(&old);
-                let explicit = requested.filter(|rv| *rv != 0 || !(protected || fenced_storage));
-                if explicit.is_some() && explicit != observed {
+                if requested.is_some() && requested != observed {
                     return Err(ApiError::from_store(StoreError::Conflict, rt, name));
                 }
                 observed
@@ -3383,12 +3479,13 @@ impl ApiState {
                 return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
             }
             let new = self.to_storage(rt, new).await?;
+            let _service_ips = self.lock_service_ips(rt, &new, Some(&old)).await?;
             match self.commit_http_update(rt, key.clone(), new, expected).await {
                 Ok(stored) => {
                     let stored = project_claim(rt, self.served_as(rt, vec![stored]).await?.remove(0));
                     return Ok(json_response(StatusCode::OK, &stored));
                 }
-                Err(StoreError::Conflict) if (is_pods(rt) || fenced_storage) && (requested.is_none() || ((protected || fenced_storage) && requested == Some(0))) => continue,
+                Err(StoreError::Conflict) if fenced && requested.is_none() => continue,
                 Err(e) => return Err(ApiError::from_store(e, rt, name)),
             }
         }
@@ -3478,6 +3575,7 @@ impl ApiState {
                         return Ok(json_response(StatusCode::CREATED, &obj));
                     }
                     let obj = self.to_storage(rt, obj).await?;
+                    let _service_ips = self.lock_service_ips(rt, &obj, None).await?;
                     let stored = self
                         .store
                         .create(key.clone(), obj)
@@ -3490,7 +3588,7 @@ impl ApiState {
             };
             let stored_rv = resource_version(&old);
             let explicit_rv = explicit_rv.filter(|rv| *rv != 0 || !is_pod_spec_preserving_subresource(rt, sub));
-            if is_pods(rt) && explicit_rv.is_some() && explicit_rv != stored_rv {
+            if (is_pods(rt) || is_service(rt)) && explicit_rv.is_some() && explicit_rv != stored_rv {
                 return Err(ApiError::from_store(StoreError::Conflict, rt, name));
             }
             let old = self.served_as(rt, vec![old]).await?.remove(0);
@@ -3566,6 +3664,7 @@ impl ApiState {
                 return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
             }
             let new = self.to_storage(rt, new).await?;
+            let _service_ips = self.lock_service_ips(rt, &new, Some(&old)).await?;
             match self.commit_http_update(rt, key.clone(), new, expected).await {
                 Ok(stored) => {
                     let stored = project_claim(rt, self.served_as(rt, vec![stored]).await?.remove(0));
@@ -3617,6 +3716,8 @@ impl ApiState {
             user: req.user.as_ref(),
         };
         admission::admit(self, &attrs, old.clone()).await?;
+        let _service_ips = if is_default_service_cidr(rt, name) { Some(self.service_write.lock().await) } else { None };
+        self.check_default_service_cidr_delete(rt, name)?;
         if req.dry_run() || opts.get("dryRun").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
             return Ok(json_response(StatusCode::OK, &old));
         }
@@ -3666,8 +3767,16 @@ impl ApiState {
         let (items, _) = self.store.list(&rt.group, &rt.plural, if rt.namespaced { ns } else { None });
         // Custom resources are selected as the requested version.
         let items = if rt.custom { self.served_as(rt, items).await? } else { items };
+        let items: Vec<_> = items.into_iter().filter(|o| labels.matches(o) && fields.matches(o)).collect();
+        let _service_ips = if items.iter().any(|obj| is_default_service_cidr(rt, &name_of(obj))) {
+            let lock = self.service_write.lock().await;
+            self.check_default_service_cidr_delete(rt, "kubernetes")?;
+            Some(lock)
+        } else {
+            None
+        };
         let mut deleted = Vec::new();
-        for obj in items.into_iter().filter(|o| labels.matches(o) && fields.matches(o)) {
+        for obj in items {
             if req.dry_run() {
                 deleted.push(obj);
                 continue;
@@ -3682,6 +3791,19 @@ impl ApiState {
             StatusCode::OK,
             &json!({"kind": rt.list_kind(), "apiVersion": rt.api_version(), "metadata": {}, "items": deleted}),
         ))
+    }
+
+    fn check_default_service_cidr_delete(&self, rt: &ResourceType, name: &str) -> Result<(), ApiError> {
+        if is_default_service_cidr(rt, name) {
+            let ranges: Vec<super::ip::Cidr> = self.network.service_cidrs().iter()
+                .map(|cidr| cidr.parse().expect("validated Service CIDR")).collect();
+            let (services, _) = self.store.list("", "services", None);
+            if services.iter().flat_map(super::ip::service_ips).any(|ip| ranges.iter().any(|range| range.contains(ip))) {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden",
+                    "the default ServiceCIDR cannot be deleted while it has allocated Service IPs"));
+            }
+        }
+        Ok(())
     }
 
     /// Delete honouring finalizers, with cascades for namespaces and CRDs.
@@ -4184,18 +4306,22 @@ impl ApiState {
         }
         self.default_by_kind(rt, obj, None)?;
         self.enforce_crd_schema(rt, obj, None)?;
-        let errs = super::validation::validate(&rt.group, &rt.kind, obj, None);
-        if !errs.is_empty() {
-            return Err(ApiError::invalid_fields(rt, &name_of(obj), &errs));
-        }
-        if let (true, Some(ns)) = (rt.namespaced, ns) {
-            if let Some(msg) = super::quota::exceeded(&self.store, &rt.group, &rt.plural, ns, obj) {
-                return Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "Forbidden",
-                    format!("{} \"{}\" is forbidden: {msg}", qualified(rt), name_of(obj)),
-                ));
+        if !is_service(rt) {
+            validate_builtin(rt, obj, None, &name_of(obj))?;
+            if let (true, Some(ns)) = (rt.namespaced, ns) {
+                self.check_create_quota(rt, ns, obj)?;
             }
+        }
+        Ok(())
+    }
+
+    fn check_create_quota(&self, rt: &ResourceType, ns: &str, obj: &Value) -> Result<(), ApiError> {
+        if let Some(msg) = super::quota::exceeded(&self.store, &rt.group, &rt.plural, ns, obj) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Forbidden",
+                format!("{} \"{}\" is forbidden: {msg}", qualified(rt), name_of(obj)),
+            ));
         }
         Ok(())
     }
@@ -4324,21 +4450,13 @@ impl ApiState {
             if hpa && rt.version == "v1" {
                 super::controllers::hpa::api::preserve_subresource_annotations(old, &mut new, false);
             }
-            let bumped = if comparable(old) != comparable(&new) { generation + 1 } else { generation };
+            let bumped = if !is_service(rt) && comparable(old) != comparable(&new) { generation + 1 } else { generation };
             new["metadata"]["generation"] = json!(bumped);
         }
         self.default_by_kind(rt, &mut new, Some(old))?;
         self.enforce_crd_schema(rt, &mut new, Some(old))?;
-        let mut errs = super::validation::validate(&rt.group, &rt.kind, &new, Some(old));
-        if !errs.is_empty() {
-            // Ratcheting: what the stored object already got wrong (stored
-            // before a check existed) does not block its updates, its
-            // controller's status writes among them.
-            let before = super::validation::validate(&rt.group, &rt.kind, old, None);
-            errs.retain(|e| !before.contains(e));
-        }
-        if !errs.is_empty() {
-            return Err(ApiError::invalid_fields(rt, url_name, &errs));
+        if !is_service(rt) {
+            validate_builtin(rt, &new, Some(old), url_name)?;
         }
         Ok(new)
     }
@@ -4923,7 +5041,9 @@ impl ApiState {
                     obj["type"] = json!("Opaque");
                 }
             }
-            ("", "Service") => self.default_service(obj, old),
+            ("", "Service") => {
+                Self::default_service_spec(obj).map_err(|e| ApiError::invalid(rt, &name, e))?;
+            }
             ("autoscaling", "HorizontalPodAutoscaler") => super::controllers::hpa::api::defaults(obj),
             (apf::GROUP, kind) => apf::default_kind(kind, obj),
             (super::certificates::GROUP, "PodCertificateRequest") if old.is_none() => super::certificates::default_pcr(obj),
@@ -5154,14 +5274,64 @@ impl ApiState {
         Ok(())
     }
 
-    fn default_service(&self, obj: &mut Value, old: Option<&Value>) {
-        let spec = obj.as_object_mut().unwrap().entry("spec").or_insert_with(|| json!({}));
-        if spec.get("type").and_then(Value::as_str).unwrap_or_default().is_empty() {
-            spec["type"] = json!("ClusterIP");
+    fn settle_service_write(
+        &self, rt: &ResourceType, name: &str, old: Option<&Value>, sub: Option<&str>,
+        dry_run: bool, obj: &mut Value,
+    ) -> Result<(), ApiError> {
+        if is_default_service_cidr(rt, name) {
+            if let Some(old) = old {
+                if sub == Some("status") {
+                    defaults::restore_stored_spec(old, obj);
+                }
+                let deletion = "/metadata/deletionTimestamp";
+                if obj.pointer(deletion) != old.pointer(deletion) {
+                    return Err(ApiError::invalid(rt, name, "metadata.deletionTimestamp is immutable"));
+                }
+                if obj.pointer(deletion).is_some() && !has_finalizers(obj) {
+                    self.check_default_service_cidr_delete(rt, name)?;
+                }
+            }
+            if obj["spec"]["cidrs"] != json!(self.network.service_cidrs()) {
+                return Err(ApiError::invalid(rt, name, "spec.cidrs must match the configured Service network"));
+            }
         }
-        let svc_type = spec["type"].as_str().unwrap_or("ClusterIP").to_string();
-        if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
+        if !is_service(rt) {
+            return Ok(());
+        }
+        if let (Some(old), Some("status")) = (old, sub) {
+            defaults::restore_stored_spec(old, obj);
+            return Ok(());
+        }
+        super::fields::drop_typed_nulls(&rt.group, &rt.plural, obj);
+        self.default_service(obj, old, dry_run).map_err(|e| ApiError::invalid(rt, name, e))?;
+        if let Some(old) = old {
+            let generation = meta(old).get("generation").and_then(Value::as_i64).unwrap_or(1);
+            obj["metadata"]["generation"] = json!(generation + i64::from(spec_part(old) != spec_part(obj)));
+        }
+        validate_builtin(rt, obj, old, name)
+    }
+
+    fn default_service_spec(obj: &mut Value) -> Result<&mut Value, String> {
+        let object = obj.as_object_mut().ok_or("the Service must be an object")?;
+        let spec = object.entry("spec").or_insert_with(|| json!({}));
+        if !spec.is_object() {
+            return Err("spec must be an object".into());
+        }
+        match &spec["type"] {
+            Value::Null => spec["type"] = json!("ClusterIP"),
+            Value::String(svc_type) if svc_type.is_empty() => spec["type"] = json!("ClusterIP"),
+            Value::String(_) => {}
+            _ => return Err("spec.type must be a string".into()),
+        }
+        if spec["type"] != "ExternalName" && spec.get("sessionAffinity").is_none() {
+            spec["sessionAffinity"] = json!("None");
+        }
+        if let Some(ports) = spec.get_mut("ports") {
+            let ports = ports.as_array_mut().ok_or("spec.ports must be a list")?;
             for port in ports {
+                if !port.is_object() {
+                    return Err("spec.ports must contain objects".into());
+                }
                 if port.get("protocol").is_none() {
                     port["protocol"] = json!("TCP");
                 }
@@ -5171,7 +5341,13 @@ impl ApiState {
                 }
             }
         }
-        // Fields the new type does not use go (dropTypeDependentFields).
+        Ok(spec)
+    }
+
+    fn default_service(&self, obj: &mut Value, old: Option<&Value>, dry_run: bool) -> Result<(), String> {
+        let spec = Self::default_service_spec(obj)?;
+        let svc_type = spec["type"].as_str().unwrap().to_string();
+        // Drop fields that are unused by the effective Service type.
         if svc_type != "NodePort" && svc_type != "LoadBalancer" {
             if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
                 for port in ports {
@@ -5190,27 +5366,9 @@ impl ApiState {
                     m.remove(f);
                 }
             }
-            return;
+            return Ok(());
         }
-        // Keep the allocated ClusterIP across updates that omit it.
-        let old_ip = old.and_then(|o| o.pointer("/spec/clusterIP")).cloned();
-        let current = spec.get("clusterIP").and_then(Value::as_str).unwrap_or_default().to_string();
-        if current.is_empty() {
-            let ip = match old_ip {
-                Some(Value::String(ip)) if !ip.is_empty() => ip,
-                _ => self.allocate_cluster_ip(),
-            };
-            spec["clusterIP"] = json!(ip);
-        }
-        let ip = spec["clusterIP"].clone();
-        spec["clusterIPs"] = json!([ip]);
-        if spec["clusterIP"] != json!("None") {
-            spec["ipFamilies"] = json!(["IPv4"]);
-            spec["ipFamilyPolicy"] = json!("SingleStack");
-        }
-        if spec.get("sessionAffinity").is_none() {
-            spec["sessionAffinity"] = json!("None");
-        }
+        super::service_ips::default(self, spec, old, dry_run)?;
         if svc_type == "NodePort" || svc_type == "LoadBalancer" {
             let old_ports: Vec<Value> = old
                 .and_then(|o| o.pointer("/spec/ports"))
@@ -5234,7 +5392,9 @@ impl ApiState {
                         let start = self.node_port_offset as i64 % NODE_PORTS;
                         let np = (0..NODE_PORTS).map(|i| 30000 + (start + i) % NODE_PORTS).find(|p| !used.contains(p)).unwrap_or(30000);
                         used.push(np);
-                        allocated.push((format!("port:{np}"), std::time::Instant::now()));
+                        if !dry_run {
+                            allocated.push((format!("port:{np}"), std::time::Instant::now()));
+                        }
                         np
                     });
                     port["nodePort"] = json!(np);
@@ -5244,32 +5404,45 @@ impl ApiState {
         if old.is_none() {
             obj["status"] = json!({"loadBalancer": {}});
         }
+        Ok(())
     }
 
     /// The recent allocations, locked: allocate while holding it. Entries
     /// expire after a minute, long after the Service is stored or rejected.
-    fn recent_allocations(&self) -> std::sync::MutexGuard<'_, Vec<(String, std::time::Instant)>> {
+    pub(crate) fn recent_allocations(&self) -> std::sync::MutexGuard<'_, Vec<(String, std::time::Instant)>> {
         let mut allocated = self.allocated.lock().unwrap();
         allocated.retain(|(_, at)| at.elapsed() < std::time::Duration::from_secs(60));
         allocated
     }
 
-    fn allocate_cluster_ip(&self) -> String {
-        let mut allocated = self.recent_allocations();
-        let (services, _) = self.store.list("", "services", None);
-        let mut used: Vec<String> = services
-            .iter()
-            .filter_map(|s| s.pointer("/spec/clusterIP").and_then(Value::as_str).map(str::to_string))
+    /// Recheck new addresses under a lock at commit. Allocation and
+    /// validating admission may have raced another Service write.
+    async fn lock_service_ips(
+        &self, rt: &ResourceType, obj: &Value, old: Option<&Value>,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, ApiError> {
+        if !is_service(rt) {
+            return Ok(None);
+        }
+        let ips: Vec<_> = super::ip::service_ips(obj)
+            .filter(|ip| old.is_none_or(|old| !super::ip::service_ips(old).any(|existing| existing == *ip)))
             .collect();
-        used.extend(allocated.iter().filter_map(|(a, _)| a.strip_prefix("ip:").map(str::to_string)));
-        for n in 10u32..65_000 {
-            let ip = format!("{SERVICE_CIDR_PREFIX}.{}.{}", n / 256, n % 256);
-            if !used.contains(&ip) {
-                allocated.push((format!("ip:{ip}"), std::time::Instant::now()));
-                return ip;
+        if ips.is_empty() {
+            return Ok(None);
+        }
+        let lock = self.service_write.lock().await;
+        if let Some(old) = old {
+            let key = key_for(rt, meta(old).get("namespace").and_then(Value::as_str), &name_of(old));
+            if self.store.resource_version_of(&key) != resource_version(old) {
+                // The fenced commit will report the conflict so an
+                // unconditional write can try again with current ownership.
+                return Ok(Some(lock));
             }
         }
-        format!("{SERVICE_CIDR_PREFIX}.255.254")
+        let (services, _) = self.store.list("", "services", None);
+        if let Some(ip) = services.iter().flat_map(super::ip::service_ips).find(|ip| ips.contains(ip)) {
+            return Err(ApiError::invalid(rt, &name_of(obj), format!("spec.clusterIPs: {ip} is already allocated")));
+        }
+        Ok(Some(lock))
     }
 
     fn used_node_ports(&self) -> Vec<i64> {
@@ -5833,19 +6006,20 @@ impl ApiState {
 
     /// The pod CIDR of a server's own node: allocated by the leader in HA,
     /// so two servers never hand out the same block.
-    async fn allocate_local_pod_cidr(&self, node: &str, previous: Option<&str>) -> Result<String> {
+    async fn allocate_local_pod_cidrs(&self, node: &str, previous: Option<&join::JoinResponse>) -> Result<Vec<String>> {
+        let requested = previous.map(|j| j.pod_cidr.as_str());
         if let Some(cluster) = self.ha() {
             if let Some(addr) = cluster.leader_addr() {
                 let v: Value = cluster
                     .peers
-                    .call_json(&addr, Method::POST, "/podcidr", &json!({"node": node, "requested": previous}), Duration::from_secs(30))
+                    .call_json(&addr, Method::POST, "/podcidr", &json!({"node": node, "requested": requested}), Duration::from_secs(30))
                     .await?;
                 // The Node the leader just wrote, here too (it gets labeled next).
                 let _ = cluster.read_barrier().await;
-                return v["cidr"].as_str().map(str::to_string).context("the leader allocated no pod CIDR");
+                return v["cidr"].as_str().map(|cidr| vec![cidr.to_string()]).context("the leader allocated no Pod CIDR");
             }
         }
-        join::allocate_pod_cidr(self, node, previous).map_err(|e| anyhow::anyhow!("{e}"))
+        join::allocate_pod_cidrs(self, node, requested, previous.and_then(|j| j.pod_cidr_v6.as_deref())).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     /// The server a node's agent is connected to (HA), from its Lease.
@@ -5980,7 +6154,7 @@ impl ApiState {
             user: Some(&user),
         };
         let without_webhooks = |mut obj: Value| {
-            enforce_effective_pod_affinity(&attrs, &mut obj)?;
+            self.settle_admitted_write(&attrs, &mut obj)?;
             admission::settle_pvc_admission(self, &attrs, &mut obj)?;
             admission::validating_policies(self, &attrs, &obj)?;
             Ok(obj)
@@ -5998,18 +6172,29 @@ impl ApiState {
             handle.block_on(async {
                 let mut obj = obj;
                 admission::mutate(&me, &attrs, &mut obj).await?;
-                enforce_effective_pod_affinity(&attrs, &mut obj)?;
+                me.settle_admitted_write(&attrs, &mut obj)?;
                 admission::validate(&me, &attrs, &mut obj).await?;
                 Ok(obj)
             })
         })
     }
 
-    /// HTTP create, update, and apply: mutating admission, then the
-    /// effective Pod affinity, then validating admission.
+    /// Apply built-in write rules to the effective object before validating admission.
+    fn settle_admitted_write(&self, attrs: &admission::Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
+        enforce_effective_pod_affinity(attrs, obj)?;
+        if matches!(attrs.operation, "CREATE" | "UPDATE") {
+            self.settle_service_write(attrs.rt, attrs.name, attrs.old, attrs.sub, attrs.dry_run, obj)?;
+            if attrs.operation == "CREATE" && is_service(attrs.rt) {
+                self.check_create_quota(attrs.rt, attrs.namespace, obj)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run built-in write rules between mutating and validating admission.
     async fn admit_write(self: &Arc<Self>, attrs: &admission::Attributes<'_>, mut obj: Value) -> Result<Value, ApiError> {
         admission::mutate(self, attrs, &mut obj).await?;
-        enforce_effective_pod_affinity(attrs, &mut obj)?;
+        self.settle_admitted_write(attrs, &mut obj)?;
         admission::validate(self, attrs, &mut obj).await?;
         Ok(obj)
     }
@@ -6158,6 +6343,7 @@ impl ApiState {
             &InternalAdmission { rt: &rt, operation: "DELETE", namespace: ns, name: &name, sub: None, old: Some(obj) },
             obj.clone(),
         )?;
+        self.check_default_service_cidr_delete(&rt, &name)?;
         self.delete_object(&rt, &key, obj.clone(), resource_version(obj))
             .map_err(|e| ApiError::from_store(e, &rt, &name))
     }
@@ -6769,6 +6955,144 @@ mod tests {
         assert!(accept_local_node::<()>(Err(takeover)).is_err());
         assert!(accept_local_node::<()>(Err(anyhow::anyhow!("runtime missing"))).unwrap().is_none());
         assert!(accept_local_node(Ok(())).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn dual_stack_http_claims_addresses_once_and_reloads_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let network = join::ClusterNetwork {
+            cluster_cidr_v6: Some("fd42:42:42::/56".into()),
+            service_cidr_v6: Some("fd43:43:43::/112".into()),
+            ..Default::default()
+        };
+        let open = |network| -> Result<ApiState> {
+            let store = Arc::new(Store::open(Some(dir.path()))?);
+            let mut state = ApiState::open_with(store, Some(dir.path()), addr.to_string(), false)?;
+            state.network = network;
+            state.bootstrap()?;
+            Ok(state)
+        };
+        let state = Arc::new(open(network.clone())?);
+        let config = dir.path().join("test.kubeconfig");
+        write_admin_kubeconfig(&config, state.tls().unwrap(), addr)?;
+        let doc = serde_yaml::from_str(&std::fs::read_to_string(config)?)?;
+        let client = crate::ui::kube_endpoint_for(&doc, "litek8s", dir.path())?;
+        let task = tokio::spawn(serve_listener(state, listener));
+        let body = |name| json!({
+            "metadata": {"name": name},
+            "spec": {
+                "ports": [{"port": 80}],
+                "ipFamilyPolicy": "RequireDualStack",
+                "clusterIPs": ["10.43.0.254", "fd43:43:43::254"],
+            }
+        });
+        let uri = "/api/v1/namespaces/default/services";
+        let post = |name| client.send(Method::POST, uri, Some("application/json"), serde_json::to_vec(&body(name)).unwrap());
+        let (a, b) = tokio::try_join!(post("a"), post("b"))?;
+        let stored = match (a.status(), b.status()) {
+            (StatusCode::CREATED, StatusCode::UNPROCESSABLE_ENTITY) => a,
+            (StatusCode::UNPROCESSABLE_ENTITY, StatusCode::CREATED) => b,
+            statuses => panic!("expected one claimant, got {statuses:?}"),
+        };
+        let stored: Value = serde_json::from_slice(&stored.into_body().collect().await?.to_bytes())?;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        let reloaded = Arc::new(open(network.clone())?);
+        let claimed = reloaded.store.list("", "services", Some("default")).0.into_iter()
+            .filter(|s| matches!(s["metadata"]["name"].as_str(), Some("a" | "b")))
+            .collect::<Vec<_>>();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0]["spec"], stored["spec"]);
+
+        let rt = reloaded.builtin("networking.k8s.io", "servicecidrs");
+        let key = key_for(&rt, None, "kubernetes");
+        let cidr = reloaded.store.get(&key).unwrap();
+        let patch = |body: Value| storage_test_request(Method::PATCH, "application/merge-patch+json", &body);
+        reloaded.patch(&rt, None, "kubernetes", None, &patch(json!({
+            "metadata": {"annotations": {"litek8s.dev/ipv6-pod-network": "edited"}}
+        }))).await?;
+        let change = patch(json!({"spec": {"cidrs": ["10.43.0.0/16", "fd43:ffff::/112"]}}));
+        assert_eq!(reloaded.patch(&rt, None, "kubernetes", None, &change).await.unwrap_err().code,
+            StatusCode::UNPROCESSABLE_ENTITY);
+        let delete = storage_test_request(Method::DELETE, "application/json", &json!({"propagationPolicy": "Foreground"}));
+        assert_eq!(reloaded.delete(&rt, None, "kubernetes", &delete).await.unwrap_err().code,
+            StatusCode::FORBIDDEN);
+        assert_eq!(reloaded.delete_collection(&rt, None, &delete).await.unwrap_err().code,
+            StatusCode::FORBIDDEN);
+        drop(reloaded);
+
+        let reloaded = open(network.clone())?;
+        assert_eq!(reloaded.store.get(&key).unwrap()["spec"], cidr["spec"]);
+        // Simulate a missing public object in a restored store.
+        reloaded.store.delete(&key, None).unwrap();
+        drop(reloaded);
+        assert!(open(join::ClusterNetwork::default()).is_err());
+        let mut changed_network = network.clone();
+        changed_network.node_mask_v6 = 65;
+        assert!(open(changed_network).is_err());
+        let reloaded = open(network)?;
+        assert_eq!(reloaded.store.get(&key).unwrap()["spec"], cidr["spec"]);
+        Ok(())
+    }
+
+    #[test]
+    fn dual_stack_bootstrap_adopts_the_legacy_network_marker() -> Result<()> {
+        let mut api = ApiState::open_with(Arc::new(Store::open(None)?), None, "127.0.0.1:0".into(), false)?;
+        api.network.cluster_cidr_v6 = Some("fd42:42:42::/56".into());
+        api.network.service_cidr_v6 = Some("fd43:43:43::/112".into());
+        let key = ObjectKey::new("networking.k8s.io", "servicecidrs", "", "kubernetes");
+        api.store.create(key.clone(), json!({
+            "metadata": {"name": "kubernetes", "annotations": {
+                "litek8s.dev/ipv6-pod-network": "fd42:42:42::/56,64,10.42.0.0/16,24",
+            }},
+            "spec": {"cidrs": api.network.service_cidrs()},
+        })).unwrap();
+        api.bootstrap()?;
+        api.store.delete(&key, None).unwrap();
+        api.bootstrap()?;
+        assert_eq!(api.store.get(&key).unwrap()["spec"]["cidrs"], json!(api.network.service_cidrs()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dual_stack_profile_uid_survives_wal_migration() -> Result<()> {
+        use super::super::etcd::migration::Command;
+
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let restored = temp.path().join("restored");
+        let archive = temp.path().join("cluster.json");
+        let key = ObjectKey::new(super::super::registry::INTERNAL_GROUP, "cluster-network", "", "service-network");
+        let open = |dir: &Path| -> Result<ApiState> {
+            let store = Arc::new(Store::open(Some(dir))?);
+            let mut api = ApiState::open_with(store, Some(dir), "127.0.0.1:0".into(), false)?;
+            api.network.cluster_cidr_v6 = Some("fd42:42:42::/56".into());
+            api.network.service_cidr_v6 = Some("fd43:43:43::/112".into());
+            api.bootstrap()?;
+            Ok(api)
+        };
+
+        let api = open(&source)?;
+        let mut legacy = api.store.get(&key).unwrap();
+        assert!(!legacy["metadata"]["uid"].as_str().unwrap().is_empty());
+        legacy["metadata"].as_object_mut().unwrap().remove("uid");
+        api.store.update(key.clone(), legacy, None).unwrap();
+        drop(api);
+
+        let api = open(&source)?;
+        let profile = api.store.get(&key).unwrap();
+        assert!(!profile["metadata"]["uid"].as_str().unwrap().is_empty());
+        drop(api);
+        Command::ExportLocal { wal: Some(source.join("objects.wal")), raft_snapshot: None, output: archive.clone() }.run().await?;
+        Command::ImportWal { input: archive, data_dir: restored.clone() }.run().await?;
+        let api = open(&restored)?;
+        let imported = api.store.get(&key).unwrap();
+        assert_eq!(profile["metadata"]["uid"], imported["metadata"]["uid"]);
+        assert_eq!(profile["profile"], imported["profile"]);
+        Ok(())
     }
 
     #[test]

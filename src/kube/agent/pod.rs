@@ -627,16 +627,16 @@ impl<R: PodRuntime> Worker<R> {
         let sandbox = mine.iter().find(|c| is_sandbox(c) && c.running);
         let mut adopted = None;
         if let Some(sandbox) = sandbox {
-            let address = runtime.sandbox_ip(&sandbox.id).await;
-            if !strict || address.as_ref().is_ok_and(|ip| self.host_network() || ip.is_some()) {
-                adopted = Some((sandbox, address.ok().flatten()));
+            let address = runtime.sandbox_ips(&sandbox.id).await;
+            if !strict || address.as_ref().is_ok_and(|(ip, _)| self.host_network() || ip.is_some()) {
+                adopted = Some((sandbox, address.unwrap_or_default()));
             } else {
                 // A temporarily unreachable runtime can still own a healthy
                 // sandbox. Wait for it before removing inconsistent state.
                 runtime.runtime_health().await?;
             }
         }
-        let Some((sandbox, ip)) = adopted else {
+        let Some((sandbox, (ip, ip_v6))) = adopted else {
             mine.sort_by_key(is_sandbox);
             for container in &mine {
                 let result = runtime.remove(&container.id).await;
@@ -652,7 +652,7 @@ impl<R: PodRuntime> Worker<R> {
             }
         }
         self.agent.track_container(&sandbox.id, &self.uid);
-        self.sandbox = Some(SandboxInfo { id: sandbox.id.clone(), ip });
+        self.sandbox = Some(SandboxInfo { id: sandbox.id.clone(), ip, ip_v6 });
         for c in &mine {
             if c.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox") {
                 continue;
@@ -2138,11 +2138,15 @@ impl<R: PodRuntime> Worker<R> {
         ];
         let pod_ip = self.pod_ip();
         let host_ip = self.agent.config().node_ip.clone();
+        let host_ips: Vec<_> = self.agent.config().node.pointer("/status/addresses")
+            .and_then(Value::as_array).into_iter().flatten()
+            .filter(|a| a["type"] == "InternalIP").map(|a| json!({"ip": a["address"]})).collect();
+        let host_ips = if host_ips.is_empty() { vec![json!({"ip": host_ip})] } else { host_ips };
         let mut status = json!({
             "phase": phase,
             "conditions": conditions,
             "hostIP": host_ip,
-            "hostIPs": [{"ip": host_ip}],
+            "hostIPs": host_ips,
             "startTime": self.start_time,
             "containerStatuses": self.main.iter().filter(|c| !c.ephemeral).map(|c| self.container_status(c)).collect::<Vec<_>>(),
         });
@@ -2154,7 +2158,12 @@ impl<R: PodRuntime> Worker<R> {
         }
         if !pod_ip.is_empty() {
             status["podIP"] = json!(pod_ip);
-            status["podIPs"] = json!([{"ip": pod_ip}]);
+            status["podIPs"] = if self.host_network() {
+                status["hostIPs"].clone()
+            } else {
+                let secondary = self.sandbox.as_ref().and_then(|s| s.ip_v6.as_deref());
+                json!(std::iter::once(pod_ip.as_str()).chain(secondary).map(|ip| json!({"ip": ip})).collect::<Vec<_>>())
+            };
         }
         if let Some((reason, message)) = &self.failed {
             status["message"] = json!(message);
