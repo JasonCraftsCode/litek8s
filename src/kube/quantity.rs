@@ -119,7 +119,7 @@ fn split_digits(text: &str) -> (&str, &str) {
 
 fn quantity_text(value: &Value) -> Option<Cow<'_, str>> {
     match value {
-        Value::String(text) => Some(Cow::Borrowed(text.trim())),
+        Value::String(text) => Some(Cow::Borrowed(text)),
         Value::Number(number) => Some(Cow::Owned(number.to_string())),
         _ => None,
     }
@@ -223,6 +223,7 @@ mod tests {
         assert_eq!(positive_units(&padded), Some(1 << 30));
         assert_eq!(positive_units(&serde_json::json!("1e-2100")), Some(1));
         assert_eq!(positive_units(&serde_json::json!("8Ei")), None);
+        assert_eq!(positive_units(&serde_json::json!(" 1Gi ")), None);
         assert_eq!(cmp_exact(&serde_json::json!("1e-40"), &high), Some(Ordering::Less));
         assert_eq!(
             cmp_exact(&serde_json::json!("1Gi"), &serde_json::json!("1024Mi")),

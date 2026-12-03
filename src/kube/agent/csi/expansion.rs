@@ -98,7 +98,7 @@ struct Goal {
 pub(in crate::kube::agent) fn node_resize_requested(claim: &Value) -> bool {
     match s(claim, RESIZE_STATUS) {
         PENDING | IN_PROGRESS => true,
-        "" if claim["status"]["allocatedResources"].is_null() => {
+        "" if claim.pointer(RESIZE_STATUS).is_none() && claim["status"]["allocatedResources"].is_null() => {
             util::condition(claim, FS_PENDING).is_some_and(|c| c["status"] == "True")
         }
         _ => false,
@@ -208,8 +208,11 @@ fn handle_request(
             }
             _ => return Ok(absent),
         }
-        util::write_status(api, "", "persistentvolumeclaims", &claim, status)?;
-        return Ok(json!(true));
+        return match util::write_status(api, "", "persistentvolumeclaims", &claim, status) {
+            Ok(()) => Ok(json!(true)),
+            Err(error) if error.is_conflict() => Ok(absent),
+            Err(error) => Err(error),
+        };
     }
 
     let mut secrets = BTreeMap::new();
@@ -718,6 +721,9 @@ mod tests {
             "conditions": [{"type": FS_PENDING, "status": "True"}],
         }});
         assert_eq!(target(&claim, &pv).map(|goal| goal.bytes), Some(128 * 1024 * 1024));
+        claim["status"]["allocatedResourceStatuses"] = json!({"storage": ""});
+        assert!(target(&claim, &pv).is_none());
+        claim["status"].as_object_mut().unwrap().remove("allocatedResourceStatuses");
         claim["status"]["allocatedResources"] = json!({"storage": "96Mi"});
         assert!(!node_resize_requested(&claim));
         assert!(target(&claim, &pv).is_none());
@@ -788,6 +794,36 @@ mod tests {
         let legacy = Resize { capacity: None, ..old };
         assert!(!legacy.matches(&new));
         assert!(legacy.matches(&Resize { capacity: Some(json!("2.0")), ..legacy.clone() }));
+    }
+
+    #[test]
+    fn csi_expand_status_conflict_requests_a_quiet_plan_refresh() -> Result<()> {
+        use crate::kube::store::{Mutation, Replicator, StoreError};
+
+        struct StatusConflict;
+        impl Replicator for StatusConflict {
+            fn replicate(&self, update: Mutation) -> Result<Value, StoreError> {
+                assert_eq!(update.key.resource, "persistentvolumeclaims");
+                assert!(update.expected_rv.is_some());
+                Err(StoreError::Conflict)
+            }
+        }
+
+        let (api, pod) = setup()?;
+        let consumer = || Consumer { pod: "writer", uid: pod["metadata"]["uid"].as_str().unwrap(), claim: "data" };
+        let query = |report| serde_json::to_string(&Request { consumer: consumer(), report }).unwrap();
+        let mut pv = disk(&api);
+        pv["spec"]["capacity"]["storage"] = json!("128Mi");
+        api.update_object("", "persistentvolumes", pv)?;
+        let mut pvc = claim(&api);
+        pvc["status"]["allocatedResources"] = json!({"storage": "128Mi"});
+        pvc["status"]["allocatedResourceStatuses"] = json!({"storage": IN_PROGRESS});
+        api.update_status("", "persistentvolumeclaims", pvc)?;
+        let plan: Plan = serde_json::from_value(handle(&api, "node-a", "default", &query(None)).unwrap())?;
+        api.store().set_replicator(std::sync::Arc::new(StatusConflict));
+        let report = query(Some(Report { resize: plan.resize, outcome: Outcome::Complete }));
+        assert_eq!(handle(&api, "node-a", "default", &report), Some(json!(false)));
+        Ok(())
     }
 
     #[test]
