@@ -35,6 +35,31 @@ pub(crate) fn defaults(obj: &mut Value) {
     {
         obj["spec"]["metrics"] = json!([cpu_target(json!(80))]);
     }
+    if let Some(behavior) = obj["spec"].get_mut("behavior").and_then(Value::as_object_mut) {
+        for direction in ["scaleUp", "scaleDown"] {
+            let scale_up = direction == "scaleUp";
+            let rule = behavior.entry(direction).or_insert(Value::Null);
+            if rule.is_null() {
+                *rule = json!({});
+            }
+            let Some(rule) = rule.as_object_mut() else { continue };
+            if rule.get("selectPolicy").is_none_or(Value::is_null) {
+                rule.insert("selectPolicy".into(), json!("Max"));
+            }
+            if scale_up && rule.get("stabilizationWindowSeconds").is_none_or(Value::is_null) {
+                rule.insert("stabilizationWindowSeconds".into(), json!(0));
+            }
+            if rule.get("policies").is_none_or(Value::is_null) {
+                let percent = json!({"type": "Percent", "value": 100, "periodSeconds": 15});
+                let defaults = if scale_up {
+                    json!([{"type": "Pods", "value": 4, "periodSeconds": 15}, percent])
+                } else {
+                    json!([percent])
+                };
+                rule.insert("policies".into(), defaults);
+            }
+        }
+    }
 }
 
 fn set_annotation(obj: &mut Value, key: &str, value: Value) {

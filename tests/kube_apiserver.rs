@@ -1776,6 +1776,16 @@ async fn hpa_versions_preserve_resource_metrics_and_behavior() -> Result<()> {
     let (code, created) = post(&addr, v2, initial.clone()).await?;
     assert_eq!(code, 201, "{created}");
     assert_eq!(created["spec"]["minReplicas"], 1);
+    let defaulted_behavior = json!({
+        "scaleUp": {"selectPolicy": "Max", "stabilizationWindowSeconds": 0, "policies": [
+            {"type": "Pods", "value": 4, "periodSeconds": 15},
+            {"type": "Percent", "value": 100, "periodSeconds": 15}
+        ]},
+        "scaleDown": {"selectPolicy": "Disabled", "stabilizationWindowSeconds": 120, "policies": [
+            {"type": "Percent", "value": 100, "periodSeconds": 15}
+        ]}
+    });
+    assert_eq!(created["spec"]["behavior"], defaulted_behavior);
     let (code, v1obj) = get(&addr, &format!("{v1}/api")).await?;
     assert_eq!(code, 200, "{v1obj}");
     assert_eq!(v1obj["apiVersion"], "autoscaling/v1");
@@ -1797,7 +1807,7 @@ async fn hpa_versions_preserve_resource_metrics_and_behavior() -> Result<()> {
     let info = &list["items"][0];
     assert_eq!(info["spec"]["metrics"][0], memory);
     assert_eq!(info["spec"]["metrics"][1]["resource"]["target"]["averageUtilization"], 50);
-    assert_eq!(info["spec"]["behavior"], behavior);
+    assert_eq!(info["spec"]["behavior"], defaulted_behavior);
     assert_eq!(info["status"]["conditions"][0]["reason"], "ValidMetricFound");
     assert_eq!(info["metadata"]["generation"], 2);
 
