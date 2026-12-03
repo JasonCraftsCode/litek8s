@@ -1,5 +1,7 @@
 //! Kubernetes custom and external metrics API requests.
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result, bail, ensure};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
@@ -7,6 +9,7 @@ use tokio::time::Instant;
 
 use crate::kube::{
     aggregator::{self, CUSTOM_METRICS, EXTERNAL_METRICS},
+    cel::lib::{is_label_value, is_qualified_name},
     quantity,
     rbac::UserInfo,
     selector::LabelSelector,
@@ -47,11 +50,7 @@ impl Query {
         } else {
             (CUSTOM_METRICS, &["v1beta2", "v1beta1"])
         };
-        let (version, service) = versions
-            .iter()
-            .find_map(|version| {
-                aggregator::service_for(api, group, version).map(|service| (*version, service))
-            })
+        let (version, service) = aggregator::preferred_metric_service(api, group, versions)
             .with_context(|| format!("no APIService is registered for {group}"))?;
         let query = match source {
             "pods" => format!(
@@ -80,7 +79,7 @@ impl Query {
 
     pub(super) async fn fetch(
         &self,
-        api: &ApiState,
+        api: &Arc<ApiState>,
         user: &UserInfo,
         deadline: Instant,
     ) -> Result<Vec<Value>> {
@@ -92,14 +91,26 @@ fn metric_selector(value: &Value) -> Result<String> {
     if value.is_null() {
         return Ok(String::new());
     }
-    ensure!(value.is_object(), "expected a selector object");
+    let fields = value.as_object().context("expected a selector object")?;
+    ensure!(
+        fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "matchLabels" | "matchExpressions")),
+        "unknown metric selector field"
+    );
+    let valid_value = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|value| is_label_value(value).is_empty())
+    };
     if let Some(labels) = value.get("matchLabels").filter(|value| !value.is_null()) {
-        ensure!(
-            labels
-                .as_object()
-                .is_some_and(|labels| labels.values().all(Value::is_string)),
-            "matchLabels must map keys to strings"
-        );
+        let labels = labels
+            .as_object()
+            .context("matchLabels must be an object")?;
+        for (key, label) in labels {
+            ensure!(is_qualified_name(key).is_empty(), "invalid matchLabels key");
+            ensure!(valid_value(label), "invalid matchLabels value");
+        }
     }
     if let Some(expressions) = value
         .get("matchExpressions")
@@ -109,28 +120,44 @@ fn metric_selector(value: &Value) -> Result<String> {
             .as_array()
             .context("matchExpressions must be a list")?
         {
-            let values = expression
-                .get("values")
-                .filter(|value| !value.is_null())
+            let fields = expression
+                .as_object()
+                .context("expected a selector expression")?;
+            ensure!(
+                fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "key" | "operator" | "values")),
+                "unknown selector expression field"
+            );
+            let key = expression["key"]
+                .as_str()
+                .context("expected a selector key")?;
+            ensure!(is_qualified_name(key).is_empty(), "invalid selector key");
+            let values = expression.get("values").filter(|value| !value.is_null());
+            let values = values
                 .map(|values| {
                     values
                         .as_array()
-                        .filter(|values| values.iter().all(Value::is_string))
-                        .context("expression values must be strings")
+                        .context("expression values must be a list")
                 })
                 .transpose()?;
-            let has_values = values.is_some_and(|values| !values.is_empty());
             ensure!(
-                has_values == matches!(expression["operator"].as_str(), Some("In" | "NotIn")),
-                "expression values must match the operator"
+                values.is_none_or(|values| values.iter().all(valid_value)),
+                "invalid expression value"
             );
+            let has_values = values.is_some_and(|values| !values.is_empty());
+            match expression["operator"].as_str() {
+                Some("In" | "NotIn") => ensure!(has_values, "selector operator requires values"),
+                Some("Exists" | "DoesNotExist") => {
+                    ensure!(!has_values, "selector operator forbids values")
+                }
+                _ => bail!("invalid selector operator"),
+            }
         }
     }
-    let selector = LabelSelector::from_object(Some(value))
+    Ok(LabelSelector::from_object(Some(value))
         .context("invalid selector operator")?
-        .to_string();
-    LabelSelector::parse(&selector)?;
-    Ok(selector)
+        .to_string())
 }
 
 fn path_segment(value: &Value) -> Option<&str> {
@@ -190,7 +217,20 @@ mod tests {
 
     #[test]
     fn malformed_selector_cannot_turn_into_an_unfiltered_query() {
-        assert!(metric_selector(&json!({"matchLabels": "queue=blue"})).is_err());
+        for selector in [
+            json!({"matchLabels": "queue=blue"}),
+            json!({"matchLabel": {"queue": "blue"}}),
+            json!({"matchLabels": {"queue": null}}),
+            json!({"matchLabels": {"queue": " blue "}}),
+            json!({"matchLabels": {" queue": "blue"}}),
+            json!({"matchLabels": {"queue": "blue,!paused"}}),
+            json!({"matchExpressions": [{"key": "!queue", "operator": "Exists"}]}),
+            json!({"matchExpressions": [{"key": "queue", "operator": "In", "values": ["blue,green"]}]}),
+            json!({"matchExpressions": [{"key": "queue", "operator": "In", "values": [6]}]}),
+            json!({"matchExpressions": [{"key": "queue", "operator": "NotIn", "value": ["blue"]}]}),
+        ] {
+            assert!(metric_selector(&selector).is_err(), "{selector}");
+        }
         assert!(
             metric_selector(&json!({"matchExpressions": [
                 {"key": "queue", "operator": "In", "values": []}
@@ -206,14 +246,14 @@ mod tests {
     #[test]
     fn queries_match_the_stock_clients_resource_and_label_selectors() -> Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
-        let register = |group: &str, version: &str| {
+        let register = |group: &str, version: &str, priority: i64| {
             api.create_object("apiregistration.k8s.io", "apiservices", None, json!({
                 "metadata": {"name": format!("{version}.{group}")},
                 "spec": {"group": group, "version": version, "groupPriorityMinimum": 100,
-                    "versionPriority": 100, "service": {"namespace": "default", "name": "adapter"}}
+                    "versionPriority": priority, "service": {"namespace": "default", "name": "adapter"}}
             }))
         };
-        register(CUSTOM_METRICS, "v1beta1")?;
+        let mut beta1 = register(CUSTOM_METRICS, "v1beta1", 100)?;
         let metric = json!({"type": "Pods", "pods": {"metric": {"name": "backlog", "selector": {
             "matchExpressions": [{"key": "queue", "operator": "In", "values": ["blue", "green"]}]
         }}}});
@@ -222,7 +262,7 @@ mod tests {
             query.path,
             "/apis/custom.metrics.k8s.io/v1beta1/namespaces/default/pods/*/backlog?labelSelector=app%3Dweb%2C%21paused&metricLabelSelector=queue%20in%20%28blue%2Cgreen%29"
         );
-        register(CUSTOM_METRICS, "v1beta2")?;
+        register(CUSTOM_METRICS, "v1beta2", 100)?;
         let metric = json!({"type": "Object", "object": {
             "describedObject": {"apiVersion": "apps/v1beta1", "kind": "Deployment", "name": "worker"},
             "metric": {"name": "backlog"}
@@ -241,7 +281,28 @@ mod tests {
             query.path,
             "/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/metrics/backlog?metricLabelSelector="
         );
-        register(EXTERNAL_METRICS, "v1beta1")?;
+        register(CUSTOM_METRICS, "v1", 300)?;
+        beta1["spec"]["versionPriority"] = json!(200);
+        api.update_object("apiregistration.k8s.io", "apiservices", beta1)?;
+        let group = crate::kube::discovery::group(&api, CUSTOM_METRICS).unwrap();
+        assert_eq!(group["preferredVersion"]["version"], "v1");
+        assert_eq!(group["versions"][1]["version"], "v1beta1");
+        let discovery = crate::kube::discovery::aggregated(&api, false);
+        let group = discovery["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["metadata"]["name"] == CUSTOM_METRICS)
+            .unwrap();
+        assert_eq!(group["versions"][1]["version"], "v1beta1");
+        assert_eq!(group["versions"][1]["freshness"], "Stale");
+        let query = Query::new(&api, "default", &metric, "")?;
+        assert!(
+            query
+                .path
+                .starts_with("/apis/custom.metrics.k8s.io/v1beta1/")
+        );
+        register(EXTERNAL_METRICS, "v1beta1", 100)?;
         let metric = json!({"type": "External", "external": {
             "metric": {"name": "backlog", "selector": {"matchLabels": {"queue": "blue"}}}
         }});

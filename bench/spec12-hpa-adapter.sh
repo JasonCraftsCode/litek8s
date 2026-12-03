@@ -11,6 +11,7 @@ fixture="$(cd "$(dirname "$0")/node/spec12-hpa-adapter" && pwd)"
 scratch=$(mktemp -d)
 created_namespace=false
 auth_binding=false
+scale_watch_pid=
 services=()
 cluster_bindings=()
 cluster_roles=()
@@ -19,6 +20,11 @@ n() { k -n "$namespace" "$@"; }
 
 cleanup() {
   local status=$? failed=0 name
+  if [[ -n $scale_watch_pid ]]; then
+    kill "$scale_watch_pid" 2>/dev/null || true
+    wait "$scale_watch_pid" 2>/dev/null || true
+    if (( status != 0 )); then cat "$scratch/scale-watch.err" >&2; fi
+  fi
   if $created_namespace && ((status != 0)); then
     n get hpa,deploy,pods,events -o wide >&2 || true
     n get hpa -o yaml >&2 || true
@@ -49,6 +55,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+k version --client -o json | jq -e '.clientVersion.gitVersion == "v1.33.13"' >/dev/null
 server=$(k get --raw /version)
 case "$profile" in
   builtin|external)
@@ -126,11 +133,12 @@ wait_for() {
     sleep 2
   done
 }
+worker_path="/apis/apps/v1/namespaces/$namespace/deployments/worker"
 replicas() {
   n get deployment worker -o json | jq -e --argjson n "$1" '.spec.replicas == $n and (.status.readyReplicas // 0) == $n'
 }
 desired() {
-  k get --raw "/apis/apps/v1/namespaces/$namespace/deployments/worker/scale" | jq -e --argjson n "$1" '.spec.replicas == $n'
+  k get --raw "$worker_path/scale" | jq -e --argjson n "$1" '.spec.replicas == $n'
 }
 queue() { n exec deploy/queue -- python3 /fixture/queue.py "$@"; }
 controller_metrics() {
@@ -143,11 +151,70 @@ controller_failed() {
   n get hpa queue -o json | jq -e --arg reason "FailedGet${1}Metric" '
     any(.status.conditions[]?; .type == "ScalingActive" and .status == "False" and .reason == $reason)'
 }
+scale_manager=kube-controller-manager
+if [[ $profile == builtin ]]; then scale_manager=horizontal-pod-autoscaler; fi
 owner() {
-  local manager=kube-controller-manager
-  if [[ $profile == builtin ]]; then manager=horizontal-pod-autoscaler; fi
-  n get deployment worker -o json --show-managed-fields | jq -e --arg manager "$manager" '
+  n get deployment worker -o json --show-managed-fields | jq -e --arg manager "$scale_manager" '
     [.metadata.managedFields[]? | select(.subresource == "scale") | .manager] | unique == [$manager]'
+}
+expected_scale='[1]'
+start_scale_watch() {
+  local initial rv collection
+  initial=$(k get --raw "$worker_path")
+  jq -e '.spec.replicas == 1 and all(.metadata.managedFields[]?; .subresource != "scale")' <<<"$initial" >/dev/null
+  rv=$(jq -er '.metadata.resourceVersion' <<<"$initial")
+  jq -c '{type: "SNAPSHOT", object: .}' <<<"$initial" >"$scratch/scale-watch.jsonl"
+  collection=${worker_path%/worker}
+  (
+    exec kubectl --kubeconfig "$kubeconfig" --context "$context" \
+      --request-timeout=0 get --raw "$collection?watch=true&timeoutSeconds=7200&fieldSelector=metadata.name%3Dworker&resourceVersion=$rv"
+  ) >>"$scratch/scale-watch.jsonl" 2>"$scratch/scale-watch.err" &
+  scale_watch_pid=$!
+}
+scale_watch_reached() {
+  kill -0 "$scale_watch_pid" 2>/dev/null &&
+    cp "$scratch/scale-watch.jsonl" "$scratch/scale-checkpoint.jsonl" &&
+    jq -es --arg rv "$1" 'any(.[]; .object.metadata.resourceVersion == $rv)' "$scratch/scale-checkpoint.jsonl"
+}
+check_scale_history() {
+  [[ $profile == external ]] || return 0
+  local rv
+  if [[ $# == 1 ]]; then
+    expected_scale=$(jq -c --argjson replicas "$1" '. + [$replicas]' <<<"$expected_scale")
+  fi
+  rv=$(k get --raw "$worker_path" | jq -er '.metadata.resourceVersion')
+  wait_for 30 "Scale watch through resourceVersion $rv" scale_watch_reached "$rv"
+  jq -es --arg rv "$rv" --arg manager "$scale_manager" --argjson expected "$expected_scale" '
+    def scale_entries: [.metadata.managedFields[]? | select(.subresource == "scale")];
+    def owners: scale_entries | map(.manager) | unique;
+    first(range(0; length) as $i | select(.[$i].object.metadata.resourceVersion == $rv) | $i) as $last |
+    reduce .[:$last + 1][] as $event (
+      {replicas: [], generation: null, valid: true};
+      $event.object as $worker |
+      $worker.spec.replicas as $replicas |
+      $worker.metadata.generation as $generation |
+      .valid = (.valid and ($event.type == "SNAPSHOT" or $event.type == "MODIFIED")) |
+      if .generation == null then
+        .replicas = [$replicas]
+      elif .replicas[-1] != $replicas then
+        .replicas += [$replicas] |
+        .valid = (.valid and $generation == .generation + 1)
+      else
+        .valid = (.valid and $generation == .generation)
+      end |
+      if (.replicas | length) == 1 then
+        .valid = (.valid and ($worker | owners == []))
+      else
+        .valid = (.valid and ($worker | owners == [$manager]) and
+          ($worker | scale_entries | any(.operation == "Update" and
+            (.fieldsV1."f:spec" | has("f:replicas")))))
+      end |
+      .generation = $generation
+    ) |
+    if .valid and .replicas == $expected
+    then {resourceVersion: $rv, scaleTransitions: .replicas, manager: $manager}
+    else error("unexpected Scale history: \(.), expected \($expected)")
+    end' "$scratch/scale-checkpoint.jsonl"
 }
 hold() {
   local deadline=$((SECONDS + 35))
@@ -234,8 +301,10 @@ no_controller() {
 
 if [[ $profile == external ]]; then
   log "Checking disabled reconciliation before the stock controller starts"
+  start_scale_watch
   create_hpa External 2
   hold no_controller
+  check_scale_history
   n delete hpa queue --wait
   n create -f "$fixture/controller.yaml"
   n wait --for=condition=Available --timeout=180s deploy/stock-hpa
@@ -255,6 +324,7 @@ for type in Pods Object External; do
   wait_for 150 "$type scale-up" replicas 3
   wait_for 90 "$type status at three replicas" controller_metrics "$type" 3
   owner >/dev/null
+  check_scale_history 3
   read_adapter "$type"
 
   log "$profile $type missing selected series"
@@ -263,6 +333,7 @@ for type in Pods Object External; do
   desired 3 >/dev/null
   queue /hide source=none
   wait_for 90 "$type resumes before the outage" controller_metrics "$type" 3
+  check_scale_history
 
   log "$profile $type adapter outage and queue drain"
   generation=$(worker_generation)
@@ -276,6 +347,7 @@ for type in Pods Object External; do
   wait_for 90 "$type adapter outage condition" controller_failed "$type"
   hold unmodified_scale 3 "$generation"
   owner >/dev/null
+  check_scale_history
 
   log "$profile $type recovery and scale-down"
   n scale deploy/adapter --replicas=1
@@ -284,6 +356,7 @@ for type in Pods Object External; do
   wait_for 150 "$type scale-down" replicas 1
   wait_for 90 "$type recovered status" controller_metrics "$type" 1
   owner >/dev/null
+  check_scale_history 1
   n get hpa queue -o json
   n delete hpa queue --wait
 done
@@ -295,9 +368,11 @@ if [[ $profile == external ]]; then
   wait_for 90 "stock controller Pods removed" stock_hpa_stopped
   create_hpa External 2
   hold no_controller
+  check_scale_history
   n scale deploy/stock-hpa --replicas=1
   wait_for 150 "stock controller scaled to the new minimum" replicas 2
   owner >/dev/null
+  check_scale_history 2
 fi
 
 log "$profile Pod, Object and External metric checks passed"

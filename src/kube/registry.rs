@@ -38,6 +38,8 @@ pub struct ResourceType {
     /// Served by an extension API server behind an APIService; listed in
     /// discovery here, every request proxied (see `aggregator.rs`).
     pub aggregated: bool,
+    /// The extension's original APIResource entry, including its own verbs and GVK.
+    pub legacy_discovery: Option<Value>,
 }
 
 impl ResourceType {
@@ -185,6 +187,7 @@ impl Registry {
                     printer_columns: Vec::new(),
                     custom: false,
                     aggregated: false,
+                    legacy_discovery: None,
                 }
             })
             .collect();
@@ -217,7 +220,7 @@ impl Registry {
             .read()
             .unwrap()
             .iter()
-            .find(|t| t.group == group && t.kind == kind)
+            .find(|t| t.group == group && t.kind == kind && !t.plural.contains('/'))
             .cloned()
     }
 
@@ -391,6 +394,7 @@ pub fn crd_types(crd: &Value) -> Result<Vec<ResourceType>> {
             printer_columns,
             custom: true,
             aggregated: false,
+            legacy_discovery: None,
         });
     }
     if types.is_empty() {

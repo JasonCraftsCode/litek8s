@@ -1388,7 +1388,7 @@ fn text_response(body: &'static str) -> Response<Body> {
     resp
 }
 
-fn parse_query(raw: Option<&str>) -> HashMap<String, String> {
+pub(super) fn parse_query(raw: Option<&str>) -> HashMap<String, String> {
     raw.unwrap_or_default()
         .split('&')
         .filter(|p| !p.is_empty())
@@ -1780,21 +1780,21 @@ async fn route(state: &Arc<ApiState>, path: &str, req: &Req) -> Result<Response<
         [probe, ..] if get && matches!(*probe, "healthz" | "livez" | "readyz") => Ok(text_response("ok")),
         ["api"] if get && aggregated => Ok(json_response_typed(
             StatusCode::OK,
-            &discovery::aggregated(&state.registry, true),
+            &discovery::aggregated(state, true),
             AGGREGATED_TYPE,
         )),
         ["api"] if get => Ok(json_response(StatusCode::OK, &discovery::api_versions(&state.server_address))),
         ["apis"] if get && aggregated => Ok(json_response_typed(
             StatusCode::OK,
-            &discovery::aggregated(&state.registry, false),
+            &discovery::aggregated(state, false),
             AGGREGATED_TYPE,
         )),
-        ["apis"] if get => Ok(json_response(StatusCode::OK, &discovery::group_list(&state.registry))),
+        ["apis"] if get => Ok(json_response(StatusCode::OK, &discovery::group_list(state))),
         ["api", "v1"] if get => Ok(json_response(
             StatusCode::OK,
             &discovery::resource_list(&state.registry, "", "v1"),
         )),
-        ["apis", group] if get => discovery::group(&state.registry, group)
+        ["apis", group] if get => discovery::group(state, group)
             .map(|g| json_response(StatusCode::OK, &g))
             .ok_or_else(ApiError::not_found_path),
         ["apis", group, version] if get => {

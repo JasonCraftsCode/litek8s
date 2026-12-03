@@ -158,6 +158,17 @@ impl Attributes {
 
 /// The request attributes of an HTTP request (upstream's RequestInfo).
 pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) -> Attributes {
+    // Metric paths are forwarded as-is. Match the decoded request path
+    // Kubernetes uses for extension API authorization.
+    let decoded;
+    let path = if super::aggregator::is_metric_group(path.split('/').nth(2).unwrap_or_default())
+        && path.starts_with("/apis/")
+    {
+        decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+        decoded.as_ref()
+    } else {
+        path
+    };
     let verb_of_method = match method {
         "POST" => "create",
         "PUT" => "update",
@@ -223,10 +234,10 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
     }
     // Streams open with GET (websockets) but need `create`, as in 1.33
     // (AuthorizePodWebsocketUpgradeCreatePermission).
-    if a.resource == "pods" && matches!(a.subresource.as_str(), "exec" | "attach" | "portforward") {
+    if group.is_empty() && a.resource == "pods" && matches!(a.subresource.as_str(), "exec" | "attach" | "portforward") {
         verb = "create".into();
     }
-    if a.subresource == "proxy" && matches!(a.resource.as_str(), "pods" | "services" | "nodes") {
+    if group.is_empty() && a.subresource == "proxy" && matches!(a.resource.as_str(), "pods" | "services" | "nodes") {
         // `.../pods/<name>[:port]/proxy/...`: the verb follows the method.
         a.name = a.name.split(':').find(|p| !p.is_empty() && *p != "http" && *p != "https").unwrap_or_default().to_string();
     }

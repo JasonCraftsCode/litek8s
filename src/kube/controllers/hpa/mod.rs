@@ -100,12 +100,12 @@ impl Controller {
         }
         if self.requests.len() < MAX_AGGREGATE_REQUESTS {
             let (send, received) = oneshot::channel();
-            let state = api.clone();
-            let namespace = namespace.to_owned();
             let plan = Arc::new(plan);
-            let task_plan = plan.clone();
+            let collect = plan
+                .clone()
+                .prepare_collection(api.clone(), namespace.to_owned());
             let task = tokio::spawn(async move {
-                let _ = send.send(task_plan.collect(state, namespace).await);
+                let _ = send.send(collect.await);
             });
             self.requests.insert(
                 key,

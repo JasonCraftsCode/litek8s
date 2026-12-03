@@ -759,6 +759,7 @@ mod tests {
             printer_columns: vec![],
             custom: true,
             aggregated: false,
+            legacy_discovery: None,
         }
     }
 

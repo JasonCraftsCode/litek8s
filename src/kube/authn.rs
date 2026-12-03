@@ -275,24 +275,33 @@ pub(crate) async fn check(state: &Arc<ApiState>, method: &Method, path: &str, qu
         return Ok(Some(UserInfo::anonymous()));
     };
     let attrs = rbac::attributes_of(method.as_str(), path, query);
-    let decision = state.rbac.policy(state).authorize(&user, &attrs);
+    authorize(state, &user, &attrs)?;
+    Ok(Some(user))
+}
+
+pub(crate) fn authorize(state: &Arc<ApiState>, user: &UserInfo, attrs: &Attributes) -> Result<(), ApiError> {
+    let mode = state.authz.mode;
+    if mode == Mode::AlwaysAllow {
+        return Ok(());
+    }
+    let decision = state.rbac.policy(state).authorize(user, attrs);
     if decision.allowed {
         if mode == Mode::RbacAudit && !user.is_master() {
-            let key = format!("allow {} {}", user.username, attrs_key(&attrs));
+            let key = format!("allow {} {}", user.username, attrs_key(attrs));
             log_once(state, key, || format!("apiserver: RBAC-audit: ALLOW user={:?} {} ({})", user.username, attrs.describe(), decision.reason));
         }
-        return Ok(Some(user));
+        return Ok(());
     }
     match mode {
         Mode::RbacAudit => {
             eprintln!("apiserver: RBAC-audit: DENY user={:?} groups={:?} {}", user.username, user.groups, attrs.describe());
-            Ok(Some(user))
+            Ok(())
         }
         _ => {
-            log_once(state, format!("deny {} {}", user.username, attrs_key(&attrs)), || {
+            log_once(state, format!("deny {} {}", user.username, attrs_key(attrs)), || {
                 format!("apiserver: RBAC: forbidden: user={:?} groups={:?} {}", user.username, user.groups, attrs.describe())
             });
-            Err(forbidden(&user, &attrs))
+            Err(forbidden(user, attrs))
         }
     }
 }

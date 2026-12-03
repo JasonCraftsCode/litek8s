@@ -14,9 +14,10 @@ With `--hpa-controller=builtin`, register the metrics adapter with a
 verified serving certificate and its CA in the APIService. The controller
 supports `Pods` (AverageValue), `Object` (Value and AverageValue), and
 `External` (Value and AverageValue) metrics alongside CPU and memory.
-It selects custom metrics v1beta2, or v1beta1 when v1beta2 is absent.
-External metrics uses v1beta1. The adapter receives the workload selector
-for Pod metrics and the metric selector for each metric source.
+Custom metrics uses the highest-priority registered APIService among
+v1beta1 and v1beta2, with v1beta2 winning a tie. External metrics uses
+v1beta1. The adapter receives the workload selector for Pod metrics and
+the metric selector for each metric source.
 
 Run the server with `--authorization-mode=RBAC --kubernetes-authentication`
 for the delegated authentication profile. Give the adapter the
@@ -28,13 +29,15 @@ APIServices. The built-in autoscaler uses a ServiceAccount with read access
 to those metrics groups. Configure adapter rules to associate samples only
 with the intended namespace and workload.
 
-The controller marks unavailable, empty or invalid results as failed.
-Missing Pod samples use the upstream conservative weights. The built-in
-controller also rejects samples more than 60 seconds old, more than five
-seconds in the future, or predating the current Pod. A failed metric blocks
-a downscale. Other valid metrics can still justify a scale-up. The minimum
-of one replica still applies. A selected
-adapter retains its role while unavailable.
+Adapter requests share a five-second deadline and run concurrently.
+The controller checks its ServiceAccount's RBAC before contacting the
+adapter. It marks unavailable or empty results and malformed samples for
+selected Pods as failed. Missing Pod samples use the upstream conservative
+weights, including when a sample predates the current Pod. Samples more
+than 60 seconds old or more than five seconds in the future fail
+validation. A failed metric blocks a downscale. Other valid metrics can
+still justify a scale-up. The minimum of one replica still applies. A
+selected adapter retains its role while unavailable.
 
 For external ownership, start litek8s with `--hpa-controller=disabled`
 and deploy the selected controller with HPA reconciliation enabled.
@@ -42,7 +45,8 @@ Use one owner per target. During a handoff, stop the old owner before
 starting the new one. An external controller outage leaves the last
 replica count in place. The fixture uses the unmodified kube-controller-manager
 with only `horizontalpodautoscaling` enabled. For stock behavior see the
-pinned [metric clients](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/controller/podautoscaler/metrics/client.go),
+pinned [custom metrics version selection](https://github.com/kubernetes/kubernetes/blob/v1.33.13/staging/src/k8s.io/metrics/pkg/client/custom_metrics/discovery.go),
+[metric clients](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/controller/podautoscaler/metrics/client.go),
 [replica calculator](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/controller/podautoscaler/replica_calculator.go),
 and [controller](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/controller/podautoscaler/horizontal.go).
 
@@ -74,9 +78,14 @@ the outage and that the target's replica count and generation hold as the
 queue drains. After the adapter restarts, it checks scale-in to one and
 identifies the `/scale` field manager. The external profile also sets a new
 minimum with both controllers inactive and observes an unchanged scale and
-empty HPA status across two reconcile intervals. It then restarts the stock
-controller and checks that it owns the update. Exit cleanup removes the
-fixture namespace, APIService registrations and named RBAC bindings.
+empty HPA status across two reconcile intervals. A watch from the worker's
+initial resourceVersion follows its Deployment through scale-up, adapter
+outage, scale-down and controller restart. Each replica transition must
+advance the generation and show the stock controller's ownership of
+`spec.replicas` on `/scale`. The fixture checks the full transition sequence
+and rejects any competing Scale field manager seen in the watch. Exit
+cleanup removes the fixture namespace, APIService registrations and named
+RBAC bindings.
 
 Run the Piece 15 `bench/spec12-hpa-scale.sh` and Piece 3
 `bench/spec11-hpa.sh` for the affected litek8s profiles and retain the

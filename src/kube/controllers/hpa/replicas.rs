@@ -229,37 +229,40 @@ fn pod_metric_replicas(
     use anyhow::{Context, ensure};
     let namespace = util::s(hpa, "/metadata/namespace");
     let mut by_name = HashMap::new();
-    for item in items {
-        let reference = &item["describedObject"];
-        let name = util::s(reference, "/name");
-        if reference["kind"] == "Pod" && reference["namespace"] == namespace && !name.is_empty() {
-            let sample = adapter::value(item, metric_name, now).ok();
-            ensure!(
-                by_name.insert(name, sample).is_none(),
-                "the adapter returned duplicate Pod metrics"
-            );
-        }
-    }
-    let (mut measured, mut missing, mut pending) = (0, 0, 0);
-    let mut total = 0i128;
+    let mut pending = 0;
     for pod in pods.iter().filter(|p| util::is_active(p)) {
         if util::phase(pod) == "Pending" {
             pending += 1;
-        } else if let Some((_, value)) = by_name
-            .get(util::s(pod, "/metadata/name"))
-            .copied()
-            .flatten()
-            .filter(|(timestamp, _)| {
-                let created = util::parse_time(util::s(pod, "/metadata/creationTimestamp"));
-                created.is_none_or(|created| *timestamp >= created.timestamp_millis())
-            })
-        {
-            measured += 1;
-            total += i128::from(value);
         } else {
-            missing += 1;
+            by_name.insert(util::s(pod, "/metadata/name"), (pod, false));
         }
     }
+    let mut measured = 0;
+    let mut total = 0i128;
+    for item in items {
+        let reference = &item["describedObject"];
+        let name = util::s(reference, "/name");
+        let Some((pod, seen)) = by_name.get_mut(name) else {
+            continue;
+        };
+        ensure!(
+            !*seen,
+            "the adapter returned duplicate metrics for Pod {name}"
+        );
+        *seen = true;
+        ensure!(
+            reference["kind"] == "Pod" && reference["namespace"] == namespace,
+            "the adapter returned an invalid reference for Pod {name}"
+        );
+        let (timestamp, value) = adapter::value(item, metric_name, now)
+            .with_context(|| format!("invalid sample for Pod {name}"))?;
+        let created = util::parse_time(util::s(pod, "/metadata/creationTimestamp"));
+        if created.is_none_or(|created| timestamp >= created.timestamp_millis()) {
+            measured += 1;
+            total += i128::from(value);
+        }
+    }
+    let missing = by_name.len() as i64 - measured;
     ensure!(measured > 0, "no recent metrics for eligible Pods");
     let usage =
         i64::try_from(total / i128::from(measured)).context("Pod metric average overflow")?;
@@ -712,6 +715,20 @@ mod tests {
         assert_eq!(evaluate(&[item("a", "30", fresh)])?.replicas, 3);
         assert!(evaluate(&[item("a", "1", old)]).is_err());
         assert!(evaluate(&[item("a", "1", fresh), item("a", "1", fresh)]).is_err());
+        assert_eq!(evaluate(&[item("a", "1", fresh)])?.replicas, 2);
+        let good = item("a", "1", fresh);
+        for invalid in [
+            item("b", "bad", fresh),
+            item("b", "-1", fresh),
+            item("b", "1", "bad"),
+            item("b", "1", "1970-01-01T00:01:50Z"),
+        ] {
+            assert!(evaluate(&[good.clone(), invalid]).is_err());
+        }
+        assert_eq!(
+            evaluate(&[good, item("unselected", "bad", fresh)])?.replicas,
+            2
+        );
         Ok(())
     }
 

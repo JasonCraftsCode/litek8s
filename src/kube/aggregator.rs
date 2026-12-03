@@ -8,6 +8,7 @@
 //! Verified custom and external metrics backends receive the authenticated
 //! user through the API server's metrics front-proxy certificate.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,13 +24,17 @@ use serde_json::{Value, json};
 
 use super::admission;
 use super::controllers::util;
-use super::rbac::UserInfo;
+use super::rbac::{self, UserInfo};
 use super::registry::ResourceType;
 use super::server::{ApiError, ApiState, Body, Req};
 use crate::obs::resource_metrics;
 
 pub(crate) const CUSTOM_METRICS: &str = "custom.metrics.k8s.io";
 pub(crate) const EXTERNAL_METRICS: &str = "external.metrics.k8s.io";
+
+pub(crate) fn is_metric_group(group: &str) -> bool {
+    matches!(group, CUSTOM_METRICS | EXTERNAL_METRICS)
+}
 
 const GROUP: &str = "apiregistration.k8s.io";
 const PLURAL: &str = "apiservices";
@@ -42,7 +47,53 @@ pub(crate) fn service_for(state: &ApiState, group: &str, version: &str) -> Optio
         return None;
     }
     let api = state.get_object(GROUP, PLURAL, "", &format!("{version}.{group}"))?;
-    api.pointer("/spec/service/name").and_then(Value::as_str).is_some_and(|n| !n.is_empty()).then_some(api)
+    delegates(&api).then_some(api)
+}
+
+fn delegates(api: &Value) -> bool {
+    !util::s(api, "/spec/service/name").is_empty()
+}
+
+fn version_priority(api: &Value) -> i64 {
+    api["spec"]["versionPriority"].as_i64().unwrap_or_default()
+}
+
+fn kube_version(version: &str) -> Option<(u8, u64, u64)> {
+    let version = version.strip_prefix('v')?;
+    let (major, phase, minor) = if let Some((major, minor)) = version.split_once("beta") {
+        (major, 1, minor.parse().ok()?)
+    } else if let Some((major, minor)) = version.split_once("alpha") {
+        (major, 0, minor.parse().ok()?)
+    } else {
+        (version, 2, 0)
+    };
+    Some((phase, major.parse().ok()?, minor))
+}
+
+/// APIService versionPriority takes precedence over the Kubernetes version order.
+pub(super) fn metric_versions(state: &ApiState, group: &str) -> Vec<String> {
+    let (services, _) = state.store().list(GROUP, PLURAL, None);
+    let mut versions: Vec<_> = services
+        .iter()
+        .filter(|api| util::s(api, "/spec/group") == group && delegates(api))
+        .map(|api| (util::s(api, "/spec/version"), version_priority(api)))
+        .collect();
+    versions.sort_by_key(|&(version, priority)| {
+        (Reverse(priority), Reverse(kube_version(version)), version)
+    });
+    versions.into_iter().map(|(version, _)| version.into()).collect()
+}
+
+/// Choose among the versions the client understands, including during an outage.
+pub(crate) fn preferred_metric_service(
+    state: &ApiState,
+    group: &str,
+    supported: &[&'static str],
+) -> Option<(&'static str, Value)> {
+    supported
+        .iter()
+        .filter_map(|&version| service_for(state, group, version).map(|api| (version, api)))
+        .max_by_key(|(version, api)| (version_priority(api), kube_version(version)))
 }
 
 /// Send one request to the extension server behind `api`.
@@ -179,7 +230,7 @@ fn metrics_proxy_user<'a>(
     user: Option<&'a UserInfo>,
 ) -> Option<&'a UserInfo> {
     let group = util::s(api, "/spec/group");
-    if matches!(group, CUSTOM_METRICS | EXTERNAL_METRICS)
+    if is_metric_group(group)
         && api["spec"]["insecureSkipTLSVerify"] != true
         && state.tls().is_some()
     {
@@ -190,7 +241,7 @@ fn metrics_proxy_user<'a>(
 }
 
 pub(crate) async fn adapter_metrics(
-    state: &ApiState,
+    state: &Arc<ApiState>,
     api: &Value,
     path: &str,
     user: &UserInfo,
@@ -198,7 +249,11 @@ pub(crate) async fn adapter_metrics(
 ) -> Result<Vec<Value>> {
     let user = metrics_proxy_user(state, api, Some(user))
         .context("the metric adapter requires verified TLS for autoscaler authentication")?;
-    let request = Request::get(path)
+    let uri: hyper::Uri = path.parse()?;
+    let query = super::server::parse_query(uri.query());
+    let attributes = rbac::attributes_of("GET", uri.path(), &query);
+    super::authn::authorize(state, user, &attributes)?;
+    let request = Request::get(uri)
         .header(hyper::header::ACCEPT, "application/json")
         .header(CONNECTION, "close")
         .body(Full::new(Bytes::new()))?;
@@ -314,15 +369,12 @@ async fn discover(
 
 /// Resource types from an APIResourceList (subresources become flags).
 fn types_of(list: &Value, group: &str, version: &str) -> Vec<ResourceType> {
-    let all: Vec<Value> = list.get("resources").and_then(Value::as_array).cloned().unwrap_or_default();
+    let all = list["resources"].as_array().map(Vec::as_slice).unwrap_or_default();
     let subresource = |name: &str, sub: &str| all.iter().any(|r| util::s(r, "/name") == format!("{name}/{sub}"));
     let strings = |r: &Value, key: &str| -> Vec<String> {
         r.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
     };
     all.iter()
-        // Custom metrics advertises resource/metric pairs without a
-        // parent resource. Keeping them also keeps the group discoverable.
-        .filter(|r| group == CUSTOM_METRICS || !util::s(r, "/name").contains('/'))
         .map(|r| {
             let plural = util::s(r, "/name").to_string();
             let kind = util::s(r, "/kind").to_string();
@@ -341,6 +393,7 @@ fn types_of(list: &Value, group: &str, version: &str) -> Vec<ResourceType> {
                 printer_columns: Vec::new(),
                 custom: false,
                 aggregated: true,
+                legacy_discovery: Some(r.clone()),
                 kind,
                 plural,
             }
@@ -463,8 +516,25 @@ mod tests {
         state
             .registry
             .set_aggregated(CUSTOM_METRICS, "v1beta2", types);
-        let group = super::super::discovery::group(&state.registry, CUSTOM_METRICS).unwrap();
-        assert_eq!(group["preferredVersion"]["version"], "v1beta2");
+        let legacy = super::super::discovery::resource_list(&state.registry, CUSTOM_METRICS, "v1beta2");
+        assert_eq!(legacy["resources"], list["resources"]);
+
+        let discovery = super::super::discovery::aggregated(&state, false);
+        let group = discovery["items"].as_array().unwrap().iter()
+            .find(|entry| entry["metadata"]["name"] == CUSTOM_METRICS).unwrap();
+        let resources = group["versions"][0]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 2);
+        for (entry, parent) in resources.iter().zip(["pods", "services"]) {
+            assert_eq!(entry["resource"], parent);
+            assert_eq!(entry["responseKind"], json!({}));
+            assert_eq!(entry["scope"], "Namespaced");
+            assert!(entry["verbs"].is_null());
+            let subresources = entry["subresources"].as_array().unwrap();
+            assert_eq!(subresources.len(), 1);
+            assert_eq!(subresources[0]["subresource"], "queue_depth");
+            assert_eq!(subresources[0]["verbs"], json!(["get"]));
+            assert_eq!(subresources[0]["responseKind"]["kind"], "MetricValueList");
+        }
     }
 
     #[tokio::test]
@@ -531,6 +601,18 @@ mod tests {
         )?;
         api["status"]["conditions"] = json!([{"type": "Available", "status": "True"}]);
         state.update_status(GROUP, PLURAL, api)?;
+        let api_service = service_for(&state, CUSTOM_METRICS, "v1beta2").unwrap();
+        let state = Arc::new(state);
+        let denied = adapter_metrics(
+            &state,
+            &api_service,
+            path,
+            &UserInfo { username: "unbound-reader".into(), ..Default::default() }.authenticated(),
+            tokio::time::Instant::now() + Duration::from_millis(100),
+        ).await.unwrap_err();
+        assert_eq!(denied.downcast_ref::<ApiError>().unwrap().code, StatusCode::FORBIDDEN);
+        assert!(tokio::time::timeout(Duration::from_millis(20), backend.accept()).await.is_err());
+
         state.create_object("rbac.authorization.k8s.io", "roles", Some("default"), json!({
             "metadata": {"name":"metrics-reader"},
             "rules":[{"apiGroups":[CUSTOM_METRICS], "resources":["pods/queue_depth"], "verbs":["get"]}]
@@ -571,7 +653,7 @@ mod tests {
             anyhow::Ok(())
         });
         let api = tokio::spawn(super::super::server::serve_listener(
-            Arc::new(state),
+            state,
             api_listener,
         ));
         let mut connection = TcpStream::connect(api_addr).await?;
@@ -598,9 +680,9 @@ mod tests {
             {"name": "fischers", "singularName": "", "namespaced": false, "kind": "Fischer", "shortNames": ["fi"]},
         ]});
         let types = types_of(&list, "wardle.example.com", "v1alpha1");
-        assert_eq!(types.len(), 2);
+        assert_eq!(types.len(), 3);
         assert!(types.iter().all(|t| t.aggregated && t.group == "wardle.example.com" && t.version == "v1alpha1"));
         assert!(types[0].namespaced && types[0].has_status && types[0].singular == "flunder");
-        assert!(!types[1].namespaced && !types[1].has_status && types[1].singular == "fischer" && types[1].short_names == ["fi"]);
+        assert!(!types[2].namespaced && !types[2].has_status && types[2].singular == "fischer" && types[2].short_names == ["fi"]);
     }
 }

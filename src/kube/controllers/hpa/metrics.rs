@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use tokio::time::Instant;
 
 use serde_json::{Value, json};
@@ -303,44 +304,52 @@ impl Plan {
         (pods, age)
     }
 
-    pub(super) async fn collect(&self, api: Arc<ApiState>, namespace: String) -> Samples {
+    /// Prepare credentials in the controller task, where Raft's leader-only
+    /// write scope applies. Only the reads run in the spawned task.
+    pub(super) fn prepare_collection(
+        self: Arc<Self>,
+        api: Arc<ApiState>,
+        namespace: String,
+    ) -> impl Future<Output = Samples> {
         let user = self
             .adapter
             .iter()
             .any(|(_, query)| query.is_ok())
             .then(|| adapter_user(&api));
         let resource_token = self.resource.as_ref().map(|_| credential(&api, &namespace));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let resource = async {
-            match (self.resource.as_ref(), resource_token) {
-                (Some(service), Some(Ok(token))) => (
-                    aggregate(api.clone(), service.clone(), namespace.clone(), token).await,
-                    60_000,
-                ),
-                (_, Some(Err(error))) => (Err(error), 60_000),
-                _ => self.local_resource(&api, &namespace),
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let resource = async {
+                match (self.resource.as_ref(), resource_token) {
+                    (Some(service), Some(Ok(token))) => (
+                        aggregate(api.clone(), service.clone(), namespace.clone(), token).await,
+                        60_000,
+                    ),
+                    (_, Some(Err(error))) => (Err(error), 60_000),
+                    _ => self.local_resource(&api, &namespace),
+                }
+            };
+            let queries = self.adapter.iter().map(|(index, query)| {
+                let api = &api;
+                let user = &user;
+                async move {
+                    let result = match (query, user) {
+                        (Ok(query), Some(Ok(user))) => query.fetch(api, user, deadline).await,
+                        (Err(error), _) => Err(anyhow::anyhow!("{error}")),
+                        (_, Some(Err(error))) => Err(anyhow::anyhow!("{error:#}")),
+                        _ => Err(anyhow::anyhow!(
+                            "the metric adapter identity is unavailable"
+                        )),
+                    };
+                    (*index, result)
+                }
+            });
+            let ((resource, resource_max_age), adapter) = tokio::join!(resource, join_all(queries));
+            Samples {
+                resource,
+                adapter: adapter.into_iter().collect(),
+                resource_max_age,
             }
-        };
-        let adapter = async {
-            let mut values = HashMap::new();
-            for (index, query) in &self.adapter {
-                let result = match (query, &user) {
-                    (Ok(query), Some(Ok(user))) if Instant::now() < deadline => {
-                        query.fetch(&api, user, deadline).await
-                    }
-                    (Err(error), _) => Err(anyhow::anyhow!("{error}")),
-                    (_, Some(Err(error))) => Err(anyhow::anyhow!("{error:#}")),
-                    _ => Err(anyhow::anyhow!("the metric adapter request budget expired")),
-                };
-                values.insert(*index, result);
-            }
-            values
-        };
-        let ((resource, resource_max_age), adapter) = tokio::join!(resource, adapter);
-        Samples {
-            resource,
-            adapter,
-            resource_max_age,
         }
     }
 }
@@ -349,6 +358,104 @@ impl Plan {
 mod tests {
     use super::*;
     use base64::Engine;
+
+    #[tokio::test]
+    async fn slow_metric_does_not_starve_a_healthy_metric_in_either_order() -> anyhow::Result<()> {
+        use http_body_util::Full;
+        use hyper::{
+            Request, Response,
+            body::{Bytes, Incoming},
+        };
+        use hyper_util::rt::TokioIo;
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use tokio::net::TcpListener;
+
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.set_authorization_mode(rbac::Mode::Rbac);
+        let api = Arc::new(api);
+        let slow = TcpListener::bind("127.0.0.1:0").await?;
+        let healthy = TcpListener::bind("127.0.0.1:0").await?;
+        let cert = rcgen::generate_simple_self_signed(vec!["healthy.default.svc".into()])?;
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        )?;
+        for (name, group, version, listener) in [
+            ("slow", aggregator::CUSTOM_METRICS, "v1beta2", &slow),
+            ("healthy", aggregator::EXTERNAL_METRICS, "v1beta1", &healthy),
+        ] {
+            api.create_object(
+                "",
+                "services",
+                Some("default"),
+                json!({
+                    "metadata": {"name": name}, "spec": {"ports": [{"port": 443}]}
+                }),
+            )?;
+            api.create_object("", "endpoints", Some("default"), json!({
+                "metadata": {"name": name},
+                "subsets": [{"addresses": [{"ip": "127.0.0.1"}], "ports": [{"port": listener.local_addr()?.port()}]}]
+            }))?;
+            api.create_object("apiregistration.k8s.io", "apiservices", None, json!({
+                "metadata": {"name": format!("{version}.{group}")},
+                "spec": {"group": group, "version": version, "groupPriorityMinimum": 100, "versionPriority": 100,
+                    "service": {"name": name, "namespace": "default", "port": 443},
+                    "caBundle": base64::engine::general_purpose::STANDARD.encode(cert.cert.pem())}
+            }))?;
+        }
+
+        // Keep the slow listener open without completing either TLS handshake.
+        let _slow = slow;
+        let mut server = tokio::task::JoinSet::new();
+        server.spawn(async move {
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            for _ in 0..2 {
+                let io = acceptor.accept(healthy.accept().await?.0).await?;
+                let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
+                    assert_eq!(
+                        request.uri().path(),
+                        "/apis/external.metrics.k8s.io/v1beta1/namespaces/default/backlog"
+                    );
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(
+                        br#"{"kind":"ExternalMetricValueList","items":[{"value":"100"}]}"#,
+                    ))))
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(io), service)
+                    .await?;
+            }
+            anyhow::Ok(())
+        });
+        let pods = json!({"type": "Pods", "pods": {"metric": {"name": "backlog"}}});
+        let external = json!({"type": "External", "external": {"metric": {"name": "backlog"}}});
+        let plan = |metrics| {
+            Arc::new(Plan::new(
+                &api,
+                "default",
+                &json!({"spec": {"metrics": metrics}}),
+                "app=worker",
+            ))
+            .prepare_collection(api.clone(), "default".into())
+        };
+        let (slow_first, healthy_first) = tokio::join!(
+            plan([pods.clone(), external.clone()]),
+            plan([external, pods]),
+        );
+        for (mut samples, slow_index, healthy_index) in [(slow_first, 0, 1), (healthy_first, 1, 0)]
+        {
+            let error = samples.adapter.remove(&slow_index).unwrap().unwrap_err();
+            assert!(error.to_string().contains("timed out"), "{error:#}");
+            let values = samples.adapter.remove(&healthy_index).unwrap()?;
+            assert_eq!(values, [json!({"value": "100"})]);
+        }
+        server.join_next().await.unwrap()??;
+        Ok(())
+    }
 
     #[test]
     fn aggregate_credential_has_its_own_audience_and_a_read_only_identity() -> anyhow::Result<()> {
