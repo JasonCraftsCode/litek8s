@@ -29,7 +29,7 @@ use std::task::{Context as TaskContext, Poll, ready};
 use anyhow::{Context, Result};
 use base64::Engine;
 use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -58,6 +58,9 @@ pub struct ServerTls {
     config: Arc<rustls::ServerConfig>,
     /// Signs client certificates (the admin kubeconfig's).
     client_ca: ClientCa,
+    metrics_proxy_ca: String,
+    metrics_proxy_cert: CertificateDer<'static>,
+    metrics_proxy_key: PrivateKeyDer<'static>,
     /// The same, with X25519 as the only key exchange group (see `accept`).
     x25519: Arc<rustls::ServerConfig>,
     /// For Raft connections between servers (ALPN [`RAFT_ALPN`]).
@@ -116,6 +119,16 @@ impl ServerTls {
         let ca = CertificateDer::from(b64.decode(&stored.ca_der)?);
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(b64.decode(&stored.key_der)?));
         let client_ca = ClientCa::derive(client_ca_seed)?;
+        // Trust forwarded identities under a separate CA shared across HA servers.
+        let proxy_seed = ring::hmac::sign(
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &client_ca_seed),
+            b"litek8s metrics front proxy CA",
+        );
+        let proxy_ca = ClientCa::derive_named(
+            proxy_seed.as_ref().try_into().expect("SHA-256 length"),
+            "litek8s-metrics-proxy-ca",
+        )?;
+        let (proxy_cert, proxy_key) = proxy_ca.issue(METRICS_PROXY_USER, None)?;
         if let Some(dir) = data_dir {
             client_ca.write_files(dir)?;
         }
@@ -142,6 +155,9 @@ impl ServerTls {
         Ok(Self {
             config,
             client_ca,
+            metrics_proxy_ca: proxy_ca.cert_pem(),
+            metrics_proxy_cert: CertificateDer::from_pem_slice(proxy_cert.as_bytes())?,
+            metrics_proxy_key: PrivateKeyDer::from_pem_slice(proxy_key.as_bytes())?,
             x25519: build(x25519)?,
             raft: Arc::new(raft),
             ca_pem: stored.ca_pem,
@@ -179,6 +195,14 @@ impl ServerTls {
         &self.ca_pem
     }
 
+    pub(crate) fn metrics_proxy_ca(&self) -> &str {
+        &self.metrics_proxy_ca
+    }
+
+    pub(crate) fn metrics_proxy_identity(&self) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        (self.metrics_proxy_cert.clone(), self.metrics_proxy_key.clone_key())
+    }
+
     pub fn client_ca(&self) -> &ClientCa {
         &self.client_ca
     }
@@ -203,6 +227,7 @@ impl ServerTls {
 
 /// The user of the admin kubeconfig.
 pub const ADMIN_USER: &str = "system:admin";
+pub(crate) const METRICS_PROXY_USER: &str = "front-proxy-client";
 
 /// The CA that signs client certificates (kube-apiserver's
 /// `--client-ca-file`). Its Ed25519 key comes from a seed (a hash of the
@@ -218,13 +243,17 @@ pub struct ClientCa {
 
 impl ClientCa {
     pub fn derive(seed: [u8; 32]) -> Result<Self> {
+        Self::derive_named(seed, "litek8s-client-ca")
+    }
+
+    fn derive_named(seed: [u8; 32], name: &str) -> Result<Self> {
         // PKCS#8 v1 of an Ed25519 key is a fixed prefix and the seed.
         let mut pkcs8 = hex_bytes("302e020100300506032b657004220420");
         pkcs8.extend_from_slice(&seed);
         let key = KeyPair::from_pkcs8_der_and_sign_algo(&PrivatePkcs8KeyDer::from(pkcs8), &rcgen::PKCS_ED25519)?;
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params.distinguished_name.push(DnType::CommonName, "litek8s-client-ca");
+        params.distinguished_name.push(DnType::CommonName, name);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign, KeyUsagePurpose::DigitalSignature];
         params.not_before = rcgen::date_time_ymd(2025, 1, 1);
         params.not_after = rcgen::date_time_ymd(2125, 1, 1);

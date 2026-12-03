@@ -46,6 +46,7 @@ pub fn types() -> Vec<ResourceType> {
         printer_columns: Vec::new(),
         custom: false,
         aggregated: true,
+        legacy_discovery: None,
     };
     vec![t("NodeMetrics", "nodes", false), t("PodMetrics", "pods", true)]
 }

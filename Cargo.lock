@@ -1488,6 +1488,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-virtualization",
  "openraft",
+ "percent-encoding",
  "prost",
  "prost-build",
  "prost-reflect",

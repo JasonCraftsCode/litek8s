@@ -1,0 +1,148 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: queue
+spec:
+  selector: {app: queue}
+  ports:
+  - {port: 8080}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: queue
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: queue}
+  template:
+    metadata:
+      labels: {app: queue}
+    spec:
+      containers:
+      - name: queue
+        image: python:3.13.3-alpine3.21
+        command: ["python3", "/fixture/queue.py", "server"]
+        env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef: {fieldPath: metadata.namespace}
+        readinessProbe:
+          httpGet: {port: 8080, path: /}
+        volumeMounts:
+        - {name: script, mountPath: /fixture}
+      volumes:
+      - name: script
+        configMap: {name: queue-code}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: worker}
+  template:
+    metadata:
+      labels: {app: worker}
+    spec:
+      terminationGracePeriodSeconds: 2
+      automountServiceAccountToken: false
+      containers:
+      - name: worker
+        image: python:3.13.3-alpine3.21
+        command: ["python3", "/fixture/queue.py", "worker"]
+        env:
+        - name: HOSTNAME
+          valueFrom:
+            fieldRef: {fieldPath: metadata.name}
+        volumeMounts:
+        - {name: script, mountPath: /fixture}
+      volumes:
+      - name: script
+        configMap: {name: queue-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+spec:
+  selector: {app: prometheus}
+  ports:
+  - {port: 9090}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: prometheus}
+  template:
+    metadata:
+      labels: {app: prometheus}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - name: prometheus
+        image: prom/prometheus:v3.5.0
+        args: ["--config.file=/fixture/prometheus.yaml", "--storage.tsdb.path=/tmp/prometheus"]
+        readinessProbe:
+          httpGet: {port: 9090, path: /-/ready}
+        volumeMounts:
+        - {name: config, mountPath: /fixture}
+      volumes:
+      - name: config
+        configMap: {name: prometheus-config}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: adapter
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: adapter
+spec:
+  selector: {app: adapter}
+  ports:
+  - {name: https, port: 443, targetPort: 6443}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: adapter
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: adapter}
+  template:
+    metadata:
+      labels: {app: adapter}
+    spec:
+      serviceAccountName: adapter
+      terminationGracePeriodSeconds: 2
+      containers:
+      - name: adapter
+        image: registry.k8s.io/prometheus-adapter/prometheus-adapter:v0.12.0
+        args:
+        - --secure-port=6443
+        - --tls-cert-file=/tls/tls.crt
+        - --tls-private-key-file=/tls/tls.key
+        - --prometheus-url=http://prometheus:9090
+        - --metrics-relist-interval=5s
+        - --metrics-max-age=30s
+        - --config=/fixture/adapter.yaml
+        readinessProbe:
+          httpGet: {scheme: HTTPS, port: 6443, path: /readyz}
+        volumeMounts:
+        - {name: config, mountPath: /fixture}
+        - {name: tls, mountPath: /tls}
+      volumes:
+      - name: config
+        configMap: {name: adapter-config}
+      - name: tls
+        secret: {secretName: adapter-tls}

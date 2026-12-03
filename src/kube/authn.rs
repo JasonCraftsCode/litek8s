@@ -369,7 +369,25 @@ pub(crate) async fn check(
         return Ok(identity(Some(UserInfo::anonymous())));
     };
     let attrs = rbac::attributes_of(method.as_str(), path, query);
-    let decision = state.rbac.policy(state).authorize(&user, &attrs);
+    authorize_with_audit(state, &user, &attrs, audit)?;
+    Ok(identity(Some(user)))
+}
+
+pub(crate) fn authorize(state: &Arc<ApiState>, user: &UserInfo, attrs: &Attributes) -> Result<(), ApiError> {
+    authorize_with_audit(state, user, attrs, None)
+}
+
+fn authorize_with_audit(
+    state: &Arc<ApiState>,
+    user: &UserInfo,
+    attrs: &Attributes,
+    audit: Option<&mut super::audit::RequestAudit>,
+) -> Result<(), ApiError> {
+    let mode = state.authz.mode;
+    if mode == Mode::AlwaysAllow {
+        return Ok(());
+    }
+    let decision = state.rbac.policy(state).authorize(user, attrs);
     if let Some(audit) = audit {
         if !decision.allowed && mode == Mode::RbacAudit {
             audit.authorize("allow", "RBAC-audit: would deny");
@@ -379,21 +397,21 @@ pub(crate) async fn check(
     }
     if decision.allowed {
         if mode == Mode::RbacAudit && !user.is_master() {
-            let key = format!("allow {} {}", user.username, attrs_key(&attrs));
+            let key = format!("allow {} {}", user.username, attrs_key(attrs));
             log_once(state, key, || format!("apiserver: RBAC-audit: ALLOW user={:?} {} ({})", user.username, attrs.describe(), decision.reason));
         }
-        return Ok(identity(Some(user)));
+        return Ok(());
     }
     match mode {
         Mode::RbacAudit => {
             eprintln!("apiserver: RBAC-audit: DENY user={:?} groups={:?} {}", user.username, user.groups, attrs.describe());
-            Ok(identity(Some(user)))
+            Ok(())
         }
         _ => {
-            log_once(state, format!("deny {} {}", user.username, attrs_key(&attrs)), || {
+            log_once(state, format!("deny {} {}", user.username, attrs_key(attrs)), || {
                 format!("apiserver: RBAC: forbidden: user={:?} groups={:?} {}", user.username, user.groups, attrs.describe())
             });
-            Err(forbidden(&user, &attrs))
+            Err(forbidden(user, attrs))
         }
     }
 }

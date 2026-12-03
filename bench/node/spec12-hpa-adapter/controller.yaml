@@ -1,0 +1,56 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: stock-hpa
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: stock-hpa-config
+data:
+  kubeconfig: |
+    apiVersion: v1
+    kind: Config
+    clusters:
+    - name: fixture
+      cluster:
+        server: https://kubernetes.default.svc
+        certificate-authority: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    users:
+    - name: stock-hpa
+      user:
+        tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+    contexts:
+    - name: fixture
+      context: {cluster: fixture, user: stock-hpa}
+    current-context: fixture
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stock-hpa
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: stock-hpa}
+  template:
+    metadata:
+      labels: {app: stock-hpa}
+    spec:
+      serviceAccountName: stock-hpa
+      terminationGracePeriodSeconds: 2
+      containers:
+      - name: controller
+        image: registry.k8s.io/kube-controller-manager:v1.33.13
+        command: ["kube-controller-manager"]
+        args:
+        - --controllers=horizontalpodautoscaling
+        - --kubeconfig=/fixture/kubeconfig
+        - --leader-elect=false
+        - --use-service-account-credentials=false
+        - --secure-port=0
+        volumeMounts:
+        - {name: config, mountPath: /fixture}
+      volumes:
+      - name: config
+        configMap: {name: stock-hpa-config}

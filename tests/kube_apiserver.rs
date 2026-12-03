@@ -1935,6 +1935,16 @@ async fn hpa_versions_preserve_resource_metrics_and_behavior() -> Result<()> {
     let (code, created) = post(&addr, v2, initial.clone()).await?;
     assert_eq!(code, 201, "{created}");
     assert_eq!(created["spec"]["minReplicas"], 1);
+    let defaulted_behavior = json!({
+        "scaleUp": {"selectPolicy": "Max", "stabilizationWindowSeconds": 0, "policies": [
+            {"type": "Pods", "value": 4, "periodSeconds": 15},
+            {"type": "Percent", "value": 100, "periodSeconds": 15}
+        ]},
+        "scaleDown": {"selectPolicy": "Disabled", "stabilizationWindowSeconds": 120, "policies": [
+            {"type": "Percent", "value": 100, "periodSeconds": 15}
+        ]}
+    });
+    assert_eq!(created["spec"]["behavior"], defaulted_behavior);
     let (code, v1obj) = get(&addr, &format!("{v1}/api")).await?;
     assert_eq!(code, 200, "{v1obj}");
     assert_eq!(v1obj["apiVersion"], "autoscaling/v1");
@@ -1956,7 +1966,7 @@ async fn hpa_versions_preserve_resource_metrics_and_behavior() -> Result<()> {
     let info = &list["items"][0];
     assert_eq!(info["spec"]["metrics"][0], memory);
     assert_eq!(info["spec"]["metrics"][1]["resource"]["target"]["averageUtilization"], 50);
-    assert_eq!(info["spec"]["behavior"], behavior);
+    assert_eq!(info["spec"]["behavior"], defaulted_behavior);
     assert_eq!(info["status"]["conditions"][0]["reason"], "ValidMetricFound");
     assert_eq!(info["metadata"]["generation"], 2);
 
@@ -1975,6 +1985,46 @@ async fn hpa_versions_preserve_resource_metrics_and_behavior() -> Result<()> {
     let (code, response) = post(&addr, v2, invalid).await?;
     assert_eq!(code, 422, "{response}");
     assert!(response["message"].as_str().unwrap_or_default().contains("spec.minReplicas"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hpa_behavior_defaults_match_dry_run_and_committed_versions() -> Result<()> {
+    let addr = start().await?;
+    let annotation = "autoscaling.alpha.kubernetes.io/behavior";
+    for version in ["v1", "v2"] {
+        let collection = format!("/apis/autoscaling/{version}/namespaces/default/horizontalpodautoscalers");
+        let mut object = json!({
+            "metadata": {"name": format!("behavior-{version}")},
+            "spec": {"maxReplicas": 5, "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}}
+        });
+        if version == "v1" {
+            object["metadata"]["annotations"][annotation] = json!(r#"{"ScaleDown":{"StabilizationWindowSeconds":null}}"#);
+            for query in ["", "?dryRun=All"] {
+                let (code, invalid) = call(&addr, "POST", &format!("{collection}{query}"), "application/json", &object.to_string()).await?;
+                assert_eq!(code, 422, "{invalid}");
+                assert!(invalid["message"].as_str().context("invalid policy message")?.contains("spec.behavior.scaleDown.policies"), "{invalid}");
+            }
+            object["metadata"]["annotations"][annotation] = json!(r#"{"ScaleDown":{"StabilizationWindowSeconds":null,"Policies":[{"Type":"Percent","Value":100,"PeriodSeconds":15}]}}"#);
+        } else {
+            object["spec"]["behavior"] = json!({"scaleDown": {"stabilizationWindowSeconds": null}});
+        }
+        let (code, dry) = call(&addr, "POST", &format!("{collection}?dryRun=All"), "application/json", &object.to_string()).await?;
+        assert_eq!(code, 201, "{dry}");
+        let (code, live) = post(&addr, &collection, object).await?;
+        assert_eq!(code, 201, "{live}");
+        if version == "v1" {
+            let behavior: Value = serde_json::from_str(live["metadata"]["annotations"][annotation].as_str().context("v1 behavior")?)?;
+            assert_eq!(behavior["ScaleUp"]["StabilizationWindowSeconds"], 0);
+            assert_eq!(behavior["ScaleDown"].get("StabilizationWindowSeconds"), Some(&Value::Null));
+            assert_eq!(dry["metadata"]["annotations"][annotation], live["metadata"]["annotations"][annotation]);
+        } else {
+            let behavior = &live["spec"]["behavior"];
+            assert_eq!(behavior["scaleUp"]["stabilizationWindowSeconds"], 0);
+            assert!(behavior["scaleDown"].get("stabilizationWindowSeconds").is_none());
+            assert_eq!(dry["spec"]["behavior"], *behavior);
+        }
+    }
     Ok(())
 }
 

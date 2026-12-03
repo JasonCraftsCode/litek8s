@@ -2876,21 +2876,21 @@ pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Op
         [probe, ..] if get && matches!(*probe, "healthz" | "livez" | "readyz") => Ok(text_response("ok")),
         ["api"] if get && aggregated => Ok(json_response_typed(
             StatusCode::OK,
-            &discovery::aggregated(&state.registry, true),
+            &discovery::aggregated(state, true),
             AGGREGATED_TYPE,
         )),
         ["api"] if get => Ok(json_response(StatusCode::OK, &discovery::api_versions(&state.server_address))),
         ["apis"] if get && aggregated => Ok(json_response_typed(
             StatusCode::OK,
-            &discovery::aggregated(&state.registry, false),
+            &discovery::aggregated(state, false),
             AGGREGATED_TYPE,
         )),
-        ["apis"] if get => Ok(json_response(StatusCode::OK, &discovery::group_list(&state.registry))),
+        ["apis"] if get => Ok(json_response(StatusCode::OK, &discovery::group_list(state))),
         ["api", "v1"] if get => Ok(json_response(
             StatusCode::OK,
             &discovery::resource_list(&state.registry, "", "v1"),
         )),
-        ["apis", group] if get => discovery::group(&state.registry, group)
+        ["apis", group] if get => discovery::group(state, group)
             .map(|g| json_response(StatusCode::OK, &g))
             .ok_or_else(ApiError::not_found_path),
         ["apis", group, version] if get => {
@@ -3352,11 +3352,11 @@ fn project_claim(rt: &ResourceType, mut object: Value) -> Value {
     object
 }
 
-/// Status dry-run never reaches the committed response, which is where a
-/// legacy claim gains its sibling snapshot field. Project it here so the
-/// dry-run body has the same spec shape as the write it previews.
+/// Match the committed response's projection for HPAs and legacy claim status.
 fn dry_run_object(rt: &ResourceType, sub: Option<&str>, object: Value) -> Value {
-    if sub == Some("status") {
+    if super::controllers::hpa::api::versioned(rt) {
+        serve_builtin(rt, object)
+    } else if sub == Some("status") {
         project_claim(rt, object)
     } else {
         object
@@ -4248,7 +4248,7 @@ impl ApiState {
         super::controllers::csi::restore_publication_annotations(keys, None, &mut obj);
         self.finish_volume_assignment(rt, ns.unwrap_or_default(), None, &mut obj, None, req.dry_run())?;
         if req.dry_run() {
-            return Ok(json_response(StatusCode::CREATED, &obj));
+            return Ok(json_response(StatusCode::CREATED, &dry_run_object(rt, None, obj)));
         }
         let mut obj = self.to_storage(rt, obj).await?;
         let _service_ips = self.lock_service_ips(rt, &obj, None).await?;
@@ -4452,7 +4452,7 @@ impl ApiState {
                     super::controllers::csi::restore_publication_annotations(keys, None, &mut obj);
                     self.finish_volume_assignment(rt, ns.unwrap_or_default(), None, &mut obj, None, req.dry_run())?;
                     if req.dry_run() {
-                        return Ok(json_response(StatusCode::CREATED, &obj));
+                        return Ok(json_response(StatusCode::CREATED, &dry_run_object(rt, None, obj)));
                     }
                     let obj = self.to_storage(rt, obj).await?;
                     let _service_ips = self.lock_service_ips(rt, &obj, None).await?;
@@ -13037,12 +13037,12 @@ mod tests {
         // v1 and v01 compare equal. Discovery keeps the first registered; the
         // mapper must not prefer the later one.
         let expected = ["v1", "v01", "v10beta1", "v2beta1", "bar", "foo"];
-        let groups = discovery::group_list(&api.registry);
+        let groups = discovery::group_list(&api);
         let group = groups["groups"].as_array().unwrap().iter().find(|g| g["name"] == "order.example.test").unwrap();
         let listed: Vec<&str> = group["versions"].as_array().unwrap().iter().map(|v| v["version"].as_str().unwrap()).collect();
         assert_eq!(listed, expected);
         assert_eq!(group["preferredVersion"]["version"], "v1");
-        let aggregated = discovery::aggregated(&api.registry, false);
+        let aggregated = discovery::aggregated(&api, false);
         let item = aggregated["items"].as_array().unwrap().iter().find(|g| g["metadata"]["name"] == "order.example.test").unwrap();
         let aggregated_versions: Vec<&str> = item["versions"].as_array().unwrap().iter().map(|v| v["version"].as_str().unwrap()).collect();
         assert_eq!(aggregated_versions, expected);

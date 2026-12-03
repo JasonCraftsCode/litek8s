@@ -2,9 +2,14 @@
 //! aggregated discovery (one request instead of one per group version). The
 //! OpenAPI documents are in `openapi.rs`.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 
+use super::aggregator::{self, CUSTOM_METRICS, EXTERNAL_METRICS};
+use super::controllers::util::s;
 use super::registry::{Registry, ResourceType};
+use super::server::ApiState;
 
 pub const KUBE_MAJOR: &str = "1";
 pub const KUBE_MINOR: &str = "33";
@@ -52,9 +57,24 @@ fn group_entry(group: &str, versions: &[String]) -> Value {
     })
 }
 
-pub fn group_list(registry: &Registry) -> Value {
-    let groups: Vec<Value> = registry
-        .groups()
+fn groups(state: &ApiState) -> Vec<(String, Vec<String>)> {
+    let mut groups = state.registry.groups();
+    for group in [CUSTOM_METRICS, EXTERNAL_METRICS] {
+        let registered = aggregator::metric_versions(state, group);
+        if registered.is_empty() {
+            continue;
+        }
+        if let Some((_, versions)) = groups.iter_mut().find(|(name, _)| name == group) {
+            *versions = registered;
+        } else {
+            groups.push((group.into(), registered));
+        }
+    }
+    groups
+}
+
+pub fn group_list(state: &ApiState) -> Value {
+    let groups: Vec<Value> = groups(state)
         .into_iter()
         .filter(|(g, _)| !g.is_empty())
         .map(|(g, vs)| group_entry(&g, &vs))
@@ -62,8 +82,8 @@ pub fn group_list(registry: &Registry) -> Value {
     json!({"kind": "APIGroupList", "apiVersion": "v1", "groups": groups})
 }
 
-pub fn group(registry: &Registry, name: &str) -> Option<Value> {
-    let (g, vs) = registry.groups().into_iter().find(|(g, _)| g == name)?;
+pub fn group(state: &ApiState, name: &str) -> Option<Value> {
+    let (g, vs) = groups(state).into_iter().find(|(g, _)| g == name)?;
     let mut entry = group_entry(&g, &vs);
     entry["kind"] = json!("APIGroup");
     entry["apiVersion"] = json!("v1");
@@ -79,7 +99,16 @@ fn subresources(rt: &ResourceType) -> Vec<&'static str> {
         subs.push("scale");
     }
     match (rt.group.as_str(), rt.plural.as_str()) {
-        ("", "pods") => subs.extend(["attach", "binding", "ephemeralcontainers", "eviction", "exec", "log", "portforward", "proxy"]),
+        ("", "pods") => subs.extend([
+            "attach",
+            "binding",
+            "ephemeralcontainers",
+            "eviction",
+            "exec",
+            "log",
+            "portforward",
+            "proxy",
+        ]),
         ("", "services") => subs.push("proxy"),
         ("", "namespaces") => subs.push("finalize"),
         ("certificates.k8s.io", "certificatesigningrequests") => subs.push("approval"),
@@ -119,6 +148,10 @@ fn sub_verbs(sub: &str) -> Vec<&'static str> {
 pub fn resource_list(registry: &Registry, group: &str, version: &str) -> Value {
     let mut resources = Vec::new();
     for rt in registry.resources(group, version) {
+        if let Some(entry) = rt.legacy_discovery {
+            resources.push(entry);
+            continue;
+        }
         resources.push(json!({
             "name": rt.plural,
             "singularName": rt.singular,
@@ -154,49 +187,125 @@ pub fn resource_list(registry: &Registry, group: &str, version: &str) -> Value {
     })
 }
 
+/// Convert the extension's legacy discovery to v2. A metric advertised as
+/// pods/backlog has a synthetic parent when the adapter only serves the metric.
+fn extension_resources(entries: &[&Value]) -> Vec<Value> {
+    let mut resources = Vec::new();
+    let mut parents = HashMap::new();
+    let response_kind = |entry: &Value| {
+        let component = |key: &str| entry[key].as_str().unwrap_or_default();
+        json!({"group": component("group"), "version": component("version"), "kind": component("kind")})
+    };
+
+    let scope = |entry: &Value| {
+        if entry["namespaced"] == true {
+            "Namespaced"
+        } else {
+            "Cluster"
+        }
+    };
+    for entry in entries
+        .iter()
+        .filter(|entry| !s(entry, "/name").contains('/'))
+    {
+        parents.insert(s(entry, "/name"), resources.len());
+        let mut resource = json!({
+            "resource": s(entry, "/name"),
+            "scope": scope(entry),
+            "responseKind": response_kind(entry),
+            "singularResource": entry["singularName"].as_str().unwrap_or_default(),
+        });
+        for (legacy, field) in [
+            ("verbs", "verbs"),
+            ("shortNames", "shortNames"),
+            ("categories", "categories"),
+        ] {
+            if let Some(values) = entry.get(legacy).filter(|values| values.is_array()) {
+                resource[field] = values.clone();
+            }
+        }
+        resources.push(resource);
+    }
+    for entry in entries {
+        let Some((parent, subresource)) = s(entry, "/name").split_once('/') else {
+            continue;
+        };
+        let index = *parents.entry(parent).or_insert_with(|| {
+            resources.push(json!({"resource": parent, "scope": scope(entry), "responseKind": {}}));
+            resources.len() - 1
+        });
+        let subs = &mut resources[index]["subresources"];
+        if subs.is_null() {
+            *subs = json!([]);
+        }
+        let mut sub = json!({"subresource": subresource, "responseKind": response_kind(entry)});
+        if let Some(verbs) = entry.get("verbs").filter(|verbs| verbs.is_array()) {
+            sub["verbs"] = verbs.clone();
+        }
+        subs.as_array_mut().expect("subresource list").push(sub);
+    }
+    resources
+}
+
+fn local_resource(rt: &ResourceType) -> Value {
+    let subs: Vec<Value> = subresources(rt)
+        .into_iter()
+        .map(|sub| {
+            let (sg, sv, sk) = sub_kind(rt, sub);
+            let kind = json!({"group": sg, "version": sv, "kind": sk});
+            json!({"subresource": sub, "responseKind": kind, "verbs": sub_verbs(sub)})
+        })
+        .collect();
+    let mut r = json!({
+        "resource": rt.plural,
+        "responseKind": {"group": rt.group, "version": rt.version, "kind": rt.kind},
+        "scope": if rt.namespaced { "Namespaced" } else { "Cluster" },
+        "singularResource": rt.singular,
+        "verbs": rt.verbs(),
+    });
+    if !rt.short_names.is_empty() {
+        r["shortNames"] = json!(rt.short_names);
+    }
+    if !rt.categories.is_empty() {
+        r["categories"] = json!(rt.categories);
+    }
+    if !subs.is_empty() {
+        r["subresources"] = json!(subs);
+    }
+    r
+}
+
 /// `apidiscovery.k8s.io/v2` APIGroupDiscoveryList for either the core group
 /// (`/api`) or every named group (`/apis`).
-pub fn aggregated(registry: &Registry, core: bool) -> Value {
-    let items: Vec<Value> = registry
-        .groups()
+pub fn aggregated(state: &ApiState, core: bool) -> Value {
+    let groups = if core {
+        state.registry.groups()
+    } else {
+        groups(state)
+    };
+    let items: Vec<Value> = groups
         .into_iter()
         .filter(|(g, _)| g.is_empty() == core)
         .map(|(g, versions)| {
             let versions: Vec<Value> = versions
                 .iter()
                 .map(|v| {
-                    let resources: Vec<Value> = registry
-                        .resources(&g, v)
+                    let (types, discovered) = state.registry.discovered_resources(&g, v);
+                    let entries: Vec<_> = types
                         .iter()
-                        .map(|rt| {
-                            let subs: Vec<Value> = subresources(rt)
-                                .into_iter()
-                                .map(|sub| {
-                                    let (sg, sv, sk) = sub_kind(rt, sub);
-                                    let kind = json!({"group": sg, "version": sv, "kind": sk});
-                                    json!({"subresource": sub, "responseKind": kind, "verbs": sub_verbs(sub)})
-                                })
-                                .collect();
-                            let mut r = json!({
-                                "resource": rt.plural,
-                                "responseKind": {"group": g, "version": v, "kind": rt.kind},
-                                "scope": if rt.namespaced { "Namespaced" } else { "Cluster" },
-                                "singularResource": rt.singular,
-                                "verbs": rt.verbs(),
-                            });
-                            if !rt.short_names.is_empty() {
-                                r["shortNames"] = json!(rt.short_names);
-                            }
-                            if !rt.categories.is_empty() {
-                                r["categories"] = json!(rt.categories);
-                            }
-                            if !subs.is_empty() {
-                                r["subresources"] = json!(subs);
-                            }
-                            r
-                        })
+                        .filter_map(|rt| rt.legacy_discovery.as_ref())
                         .collect();
-                    json!({"version": v, "resources": resources, "freshness": "Current"})
+                    let resources: Vec<Value> = if entries.is_empty() {
+                        types.iter().map(local_resource).collect()
+                    } else {
+                        extension_resources(&entries)
+                    };
+                    let freshness = if aggregator::is_metric_group(&g) && !discovered {
+                        "Stale"
+                    } else {
+                        "Current"
+                    };
+                    json!({"version": v, "resources": resources, "freshness": freshness})
                 })
                 .collect();
             json!({"metadata": {"name": g}, "versions": versions})
