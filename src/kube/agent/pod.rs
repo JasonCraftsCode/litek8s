@@ -416,7 +416,7 @@ impl<R: PodRuntime> Worker<R> {
                 if removed || !self.deleting() {
                     return;
                 }
-                self.notify_stopped().await;
+                self.notify_stopped(false).await;
                 if !crate::kube::controllers::csi::pod_protected(&self.pod)
                     && !crate::kube::controllers::dra::pod_protected(&self.pod)
                 {
@@ -490,30 +490,58 @@ impl<R: PodRuntime> Worker<R> {
         released
     }
 
-    async fn notify_stopped(&self) {
-        // A completed pod can also reach this path through CSI cleanup.
+    async fn notify_stopped(&self, unpublish_csi: bool) {
+        use crate::kube::controllers::{csi, dra};
+
+        let csi = self.agent.csi.as_ref().filter(|csi| unpublish_csi && csi.has_mounts(&self.uid));
+        let dra = self.agent.dra.as_ref().filter(|_| dra::pod_protected(&self.pod));
+        let runtime_stopped = (csi.is_none() && dra.is_none()) || self.stop_for_resource_cleanup().await;
+
+        // Each driver can release its resources once the runtime is stopped.
+        let (csi_released, dra_released) = tokio::join!(
+            async {
+                if let Some(csi) = csi {
+                    if !runtime_stopped {
+                        return false;
+                    }
+                    if let Err(error) = csi.cleanup_pod(&self.uid).await {
+                        eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid);
+                        return false;
+                    }
+                }
+                csi::pod_protected(&self.pod) && self.agent.csi.as_ref().map_or_else(
+                    || super::csi::NodeVolumes::verify_disabled(&self.agent.config().root_dir).is_ok(),
+                    |csi| !csi.has_mounts(&self.uid),
+                )
+            },
+            async {
+                let Some(dra) = dra.filter(|_| runtime_stopped) else { return false };
+                self.cleanup_dra(dra).await
+            },
+        );
+
+        if !unpublish_csi || csi_released || dra_released {
+            self.report_stopped(csi_released, dra_released).await;
+        }
+    }
+
+    async fn cleanup_dra(&self, dra: &super::dra::NodeResources) -> bool {
+        match dra.cleanup(&self.uid, || false).await {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("node-agent: DRA cleanup {}: {error:#}", self.uid);
+                false
+            }
+        }
+    }
+
+    async fn report_stopped(&self, csi_released: bool, dra_released: bool) {
         if self.agent.device_plugins.as_ref()
             .is_some_and(|plugins| plugins.manager.has_allocations(&self.uid))
         {
             return;
         }
         if let Some(link) = self.agent.link() {
-            let csi_released = crate::kube::controllers::csi::pod_protected(&self.pod)
-                && self.agent.csi.as_ref().map_or_else(
-                    || super::csi::NodeVolumes::verify_disabled(&self.agent.config().root_dir).is_ok(),
-                    |csi| !csi.has_mounts(&self.uid),
-                );
-            let dra_released = if crate::kube::controllers::dra::pod_protected(&self.pod) {
-                match self.release_dra().await {
-                    Ok(released) => released,
-                    Err(error) => {
-                        eprintln!("node-agent: DRA cleanup {}: {error:#}", self.uid);
-                        false
-                    }
-                }
-            } else {
-                false
-            };
             link.send(Message::PodTerminated {
                 namespace: self.ns.clone(),
                 name: self.name.clone(),
@@ -524,44 +552,32 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
-    async fn release_dra(&self) -> anyhow::Result<bool> {
-        let Some(dra) = &self.agent.dra else { return Ok(false) };
+    async fn stop_for_resource_cleanup(&self) -> bool {
         let rt = self.agent.runtime();
-        let running = |container: &super::runtime::RuntimeContainer| {
+        let running = |container: &RuntimeContainer| {
             (container.running || container.state_unknown) && container.labels.get(LABEL_POD_UID) == Some(&self.uid)
         };
-        for container in rt.list().await?.iter().filter(|container| running(container)) {
-            rt.stop(&container.id, Duration::from_secs(1)).await?;
+        let result = async {
+            for container in rt.list().await?.iter().filter(|container| running(container)) {
+                rt.stop(&container.id, Duration::from_secs(1)).await?;
+            }
+            anyhow::ensure!(!rt.list().await?.iter().any(running), "Pod still has running containers");
+            Ok(())
+        }.await;
+        if let Err(error) = result {
+            eprintln!("node-agent: confirming pod {} stopped: {error:#}", self.uid);
+            return false;
         }
-        anyhow::ensure!(!rt.list().await?.iter().any(running), "Pod still has running containers");
-        dra.cleanup(&self.uid, || false).await?;
-        Ok(true)
+        true
     }
 
     async fn release_completed_resources(&mut self) {
         if !crate::kube::controllers::csi::pod_protected(&self.pod) && !crate::kube::controllers::dra::pod_protected(&self.pod) {
             return;
         }
-        let result = async {
-            if let Some(csi) = self.agent.csi.as_ref().filter(|csi| csi.has_mounts(&self.uid)) {
-                let rt = self.agent.runtime();
-                let running = |container: &super::runtime::RuntimeContainer| {
-                    (container.running || container.state_unknown) && container.labels.get(LABEL_POD_UID) == Some(&self.uid)
-                };
-                for container in rt.list().await?.iter().filter(|container| running(container)) {
-                    rt.stop(&container.id, Duration::from_secs(1)).await?;
-                }
-                anyhow::ensure!(!rt.list().await?.iter().any(running), "completed pod still has running containers");
-                csi.cleanup_pod(&self.uid).await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        }.await;
-        match result {
-            Ok(()) => self.notify_stopped().await,
-            Err(error) => eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid),
-        }
+        self.notify_stopped(true).await;
         // Retry only until the API acknowledges cleanup by removing protection.
-        self.wake_in(Duration::from_secs(5));
+        self.wake_in(CLEANUP_RETRY);
     }
 
     fn wake_in(&mut self, delay: Duration) {
@@ -2295,6 +2311,7 @@ impl<R: PodRuntime> Worker<R> {
 
     async fn teardown(&mut self, force: bool, mut removed: bool, messages: &mut mpsc::UnboundedReceiver<PodMsg>) -> bool {
         let rt = self.agent.runtime().clone();
+        let terminal = crate::kube::controllers::util::is_terminal(&self.pod) || matches!(self.phase(), "Succeeded" | "Failed");
         let initial_deadline = teardown_deadline(&self.pod, force);
         let (shorten, deadline) = watch::channel(initial_deadline);
         let (main_stops, main_stopped) = watch::channel(());
@@ -2412,7 +2429,22 @@ impl<R: PodRuntime> Worker<R> {
                     for container in rt.list().await?.into_iter().filter(|c| c.labels.get(super::runtime::LABEL_POD_UID) == Some(&self.uid)) {
                         rt.remove(&container.id).await?;
                     }
-                    csi.cleanup_pod(&self.uid).await
+                    let unpublish = csi.cleanup_pod(&self.uid);
+                    let dra = self.agent.dra.as_ref().filter(|_| {
+                        terminal && crate::kube::controllers::dra::pod_protected(&self.pod)
+                    });
+                    if let Some(dra) = dra {
+                        // Terminal Pods can enter teardown before the completion
+                        // loop has released their claims.
+                        let (result, ()) = tokio::join!(unpublish, async {
+                            if self.stop_for_resource_cleanup().await && self.cleanup_dra(dra).await {
+                                self.report_stopped(false, true).await;
+                            }
+                        });
+                        result
+                    } else {
+                        unpublish.await
+                    }
                 }.await;
                 match result {
                     Ok(()) => {

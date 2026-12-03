@@ -507,6 +507,184 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_pod_releases_dra_after_runtime_stops_despite_csi_failure() {
+        assert_terminal_pod_releases_dra(false).await;
+    }
+
+    #[tokio::test]
+    async fn deleting_terminal_pod_releases_dra_despite_csi_failure() {
+        assert_terminal_pod_releases_dra(true).await;
+    }
+
+    async fn assert_terminal_pod_releases_dra(deleting: bool) {
+        use crate::kube::agent::protocol::{Frame, Message};
+        use crate::kube::agent::runtime::{ContainerSpec, LABEL_POD_UID};
+        use crate::kube::agent::{AgentConfig, Link, pod::PodMsg, podcert_e2e::FakeRuntime};
+        use crate::kube::controllers::{csi, dra};
+
+        let root = tempfile::tempdir().unwrap();
+        let pod_uid = "test-terminal-csi-dra";
+        let agent = Agent::new(
+            FakeRuntime::default(),
+            AgentConfig {
+                node_name: "worker".into(),
+                root_dir: root.path().to_owned(),
+                node: json!({"metadata": {"name": "worker"}}),
+                node_ip: "10.0.0.1".into(),
+                devices: Default::default(),
+                enable_csi: true,
+                enable_dra: true,
+                service_dataplane: Default::default(),
+            },
+        );
+        let rt = agent.runtime();
+        if !deleting {
+            rt.state_unknown.store(true, Ordering::Relaxed);
+            rt.containers.lock().unwrap().insert(
+                "app".into(),
+                ContainerSpec {
+                    labels: [(LABEL_POD_UID.into(), pod_uid.into())].into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let (tx, mut messages) = tokio::sync::mpsc::channel(8);
+        agent.link.send_replace(Some(Arc::new(Link {
+            tx,
+            pending: Default::default(),
+            next_id: Default::default(),
+        })));
+
+        // The agent has restarted with a CSI publication whose driver has
+        // not registered and a prepared DRA claim whose driver is available.
+        let mount = json!([{"pod": pod_uid, "driver": "missing.csi.example.com", "id": "volume",
+            "staging": "", "target": format!("/var/lib/kubelet/pods/{pod_uid}/volume"), "unpublished": false}]);
+        std::fs::write(root.path().join("csi-mounts.json"), mount.to_string()).unwrap();
+        let resources = agent.dra.as_ref().unwrap();
+        let claim = context("gpu").claim;
+        resources
+            .save(&BTreeMap::from([(
+                claim.uid.clone(),
+                Entry {
+                    claim: claim.clone(),
+                    pods: BTreeSet::from([pod_uid.into()]),
+                    unpreparing: false,
+                    drivers: BTreeMap::from([("gpu.example.com".into(), Some(vec![]))]),
+                },
+            )]))
+            .unwrap();
+        let path = root.path().join("gpu.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let plugin = Plugin {
+            name: "gpu.example.com".into(),
+            endpoint_id: SocketId::of(&path).unwrap(),
+            client: GrpcClient::unix(path.clone()),
+            endpoint: path,
+        };
+        resources
+            .registered
+            .write()
+            .await
+            .insert(plugin.name.clone(), Arc::new(plugin));
+        let unprepare = Arc::new(AtomicUsize::new(0));
+        let rpc_calls = unprepare.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                let claim = claim.clone();
+                let rpc_calls = rpc_calls.clone();
+                async move {
+                    assert_eq!(
+                        request.uri().path(),
+                        "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodeUnprepareResources"
+                    );
+                    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                    let claims = wire::Claims::decode(bytes.slice(5..)).unwrap();
+                    assert_eq!(claims.claims, [claim.clone()]);
+                    rpc_calls.fetch_add(1, Ordering::Relaxed);
+                    let response = wire::UnprepareResponse {
+                        claims: BTreeMap::from([(
+                            claim.uid,
+                            wire::UnpreparedClaim {
+                                error: String::new(),
+                            },
+                        )]),
+                    }
+                    .encode_to_vec();
+                    let mut record = vec![0];
+                    record.extend_from_slice(&(response.len() as u32).to_be_bytes());
+                    record.extend(response);
+                    let mut trailers = hyper::HeaderMap::new();
+                    trailers.insert("grpc-status", "0".parse().unwrap());
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(
+                                Full::new(Bytes::from(record))
+                                    .with_trailers(async { Some(Ok(trailers)) }),
+                            )
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(socket), service)
+                .await;
+        });
+        let mut pod = json!({
+            "metadata": {"name": "test", "namespace": "default", "uid": pod_uid,
+                "finalizers": [csi::POD_PROTECTION, dra::POD_PROTECTION]},
+            "spec": {"containers": [{"name": "app", "image": "cached:test"}],
+                "resourceClaims": [{"name": "gpu", "resourceClaimName": "claim"}]},
+            "status": {"phase": "Succeeded"},
+        });
+        if deleting {
+            pod["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:01Z");
+        }
+        agent.upsert(pod);
+        let timeout = Duration::from_secs(5);
+        if !deleting {
+            tokio::time::timeout(timeout, async {
+                while rt.stop_attempts.load(Ordering::Relaxed) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("worker did not check that the Pod stopped");
+            assert!(!resources.load().unwrap()["claim-uid"].unpreparing);
+            assert_eq!(unprepare.load(Ordering::Relaxed), 0);
+
+            rt.containers.lock().unwrap().clear();
+            rt.state_unknown.store(false, Ordering::Relaxed);
+            agent.tell(pod_uid, PodMsg::Wake);
+        }
+        tokio::time::timeout(timeout, async {
+            while let Some(message) = messages.recv().await {
+                if let Frame::Control(Message::PodTerminated {
+                    uid,
+                    csi_released,
+                    dra_released,
+                    ..
+                }) = message
+                {
+                    assert_eq!(uid, pod_uid);
+                    assert!(!csi_released, "CSI unpublish did not complete");
+                    if dra_released {
+                        return;
+                    }
+                }
+            }
+            panic!("worker disconnected before reporting DRA release");
+        })
+        .await
+        .expect("worker did not report DRA release while CSI cleanup was failing");
+        assert_eq!(unprepare.load(Ordering::Relaxed), 1);
+        assert!(resources.load().unwrap().is_empty());
+        assert!(agent.csi.as_ref().unwrap().has_mounts(pod_uid));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn dra_prepare_and_unprepare_resume_with_shared_claim_and_request_scoped_cdi() {
         let root = tempfile::tempdir().unwrap();
         let kubelet = root.path().join("kubelet");

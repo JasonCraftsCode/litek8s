@@ -45,6 +45,13 @@ pub(crate) fn claim_names(pod: &Value) -> impl Iterator<Item = &str> {
         .filter_map(|entry| claim_name(pod, entry))
 }
 
+pub(crate) fn validate_external_binding(pod: &Value) -> Result<(), String> {
+    if has_claims(pod) {
+        return Err("a Pod with ResourceClaims must be bound by the DRA scheduler".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_pod(pod: &Value, old: Option<&Value>, enabled: bool) -> Result<(), String> {
     let path = "/spec/resourceClaims";
     if !has_claims(pod) && old.is_none_or(|old| !has_claims(old)) {
@@ -61,7 +68,7 @@ pub(crate) fn validate_pod(pod: &Value, old: Option<&Value>, enabled: bool) -> R
         && !pod_protected(pod)
         && old.is_none_or(|old| s(old, "/spec/nodeName") != s(pod, "/spec/nodeName"))
     {
-        return Err("a Pod with ResourceClaims must be bound by the DRA scheduler".into());
+        validate_external_binding(pod)?;
     }
     let mut aliases = BTreeSet::new();
     if entries.len() > 32 {

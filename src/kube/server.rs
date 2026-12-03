@@ -3958,6 +3958,8 @@ impl ApiState {
             if !pod_scheduling_gates(&pod).is_empty() {
                 return Err(conflict("pod has scheduling gates"));
             }
+            super::controllers::dra::validate_external_binding(&pod)
+                .map_err(|error| ApiError::invalid(rt, name, error))?;
             let expected = resource_version(&pod);
             pod["spec"]["nodeName"] = json!(node);
             if let Some(annotations) = annotations.filter(|map| !map.is_empty()) {
@@ -9566,6 +9568,40 @@ mod tests {
         let pod = api.get_object("", "pods", "default", "pending").unwrap();
         assert_eq!(pod.pointer("/spec/nodeName"), None);
     }
+
+    #[tokio::test]
+    async fn pod_binding_rejects_resource_claims_even_on_dry_run() {
+        use super::super::controllers::dra;
+
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.enable_dra_for_test();
+        let api = Arc::new(api);
+        let rt = api.builtin("", "pods");
+        for (name, entry, finalizers) in [
+            ("direct", json!({"name": "gpu", "resourceClaimName": "gpu"}), json!([])),
+            ("template", json!({"name": "gpu", "resourceClaimTemplateName": "gpu"}), json!([dra::POD_PROTECTION])),
+        ] {
+            let original = api.create_object("", "pods", Some("default"), json!({
+                "metadata": {"name": name, "finalizers": finalizers},
+                "spec": {"containers": [{"name": "app", "image": "busybox"}], "resourceClaims": [entry]},
+            })).unwrap();
+            let binding = json!({
+                "apiVersion": "v1", "kind": "Binding",
+                "metadata": {"name": name, "uid": original["metadata"]["uid"],
+                    "resourceVersion": original["metadata"]["resourceVersion"],
+                    "annotations": {"example.com/binding": "must not be stored"}},
+                "target": {"kind": "Node", "name": "worker"},
+            });
+            for query in ["dryRun=All", ""] {
+                let req = Req::for_test(Method::POST, query, "application/json", binding.to_string().as_bytes());
+                let error = api.bind(&rt, "default", name, &req).await.unwrap_err();
+                assert_eq!(error.code, StatusCode::UNPROCESSABLE_ENTITY);
+                assert!(error.message.contains("must be bound by the DRA scheduler"), "{}", error.message);
+                assert_eq!(api.get_object("", "pods", "default", name).unwrap(), original);
+            }
+        }
+    }
+
     fn snapshot_request(method: Method, body: Value, content_type: &str, query: &[(&str, &str)]) -> Req {
         let query = query.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("&");
         Req::for_test(method, &query, content_type, &serde_json::to_vec(&body).unwrap())
