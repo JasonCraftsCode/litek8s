@@ -142,6 +142,7 @@ pub struct ApiServerConfig {
     pub join_server: Option<String>,
     /// HA: the port of the Raft listener (default: the API port + 1).
     pub raft_port: Option<u16>,
+    pub peer_tls_config: Option<PathBuf>,
     /// HA: serve Raft on this already-bound listener (tests).
     pub raft_listener: Option<std::net::TcpListener>,
     /// Built-in metrics, logs and alerts (`None`: off). Its data goes to
@@ -657,6 +658,13 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     use crate::integrations::StorageBackend;
     let extra_client_trust = config.additional_client_ca_file.as_deref().map(tls::ServerTls::read_client_trust).transpose()?;
     let ha_mode = config.cluster_init || config.join_server.is_some() || config.data_dir.as_deref().is_some_and(super::ha::is_member);
+    let node_name = config.node_name.clone().unwrap_or_else(super::agent::default_node_name);
+    anyhow::ensure!(ha_mode || config.peer_tls_config.is_none(), "--peer-tls-config requires embedded Raft");
+    let peer_tls = config.peer_tls_config.as_ref().map(|file| super::ha::peer_tls::PeerTls::load(file, &node_name))
+        .transpose()?.map(Arc::new);
+    if peer_tls.as_ref().is_some_and(|tls| tls.mode == super::ha::peer_tls::Mode::Required) {
+        config.token_auth.disable_join_token_auth = true;
+    }
     super::encryption::validate_backend(
         config.encryption_provider_config.as_deref(),
         config.data_dir.as_deref(),
@@ -757,7 +765,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     if let (Some(server), Some(dir)) = (&config.join_server, &config.data_dir) {
         if !super::ha::is_member(dir) {
             let token = config.token.as_deref().context("--server needs the cluster's --token")?;
-            super::ha::fetch_bootstrap(dir, server, token).await?;
+            super::ha::fetch_bootstrap(dir, server, token, peer_tls.clone()).await?;
             eprintln!("apiserver: got the cluster's certificates and keys from {server}");
         }
     }
@@ -867,7 +875,6 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     if state.authz.tokens.kubernetes_authentication {
         eprintln!("apiserver: Kubernetes v1.33 token authentication enabled");
     }
-    let node_name = config.node_name.clone().unwrap_or_else(super::agent::default_node_name);
     let mut main_listener = Some(listener);
     let mut serving = None;
     if ha_mode {
@@ -894,6 +901,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             advertise_raft: format!("{adv_host}:{raft_port}"),
             cluster_init: config.cluster_init,
             join: config.join_server.clone(),
+            peer_tls,
         };
         let ca = state.tls().map(|t| t.ca_pem().to_string()).context("HA needs TLS between servers, and TLS is disabled")?;
         let cluster = super::ha::Cluster::start(&opts, state.store_arc(), &ca, state.join_secret(), encryption).await?;
@@ -1414,8 +1422,10 @@ async fn serve_listener_filtered(state: Arc<ApiState>, listener: TcpListener, lo
             };
             match state.tls().filter(|_| is_tls) {
                 Some(tls) => {
+                    let cluster = state.ha();
+                    let peer_tls = cluster.as_ref().and_then(|cluster| cluster.peers.peer_tls.as_deref());
                     let tls_stream = match tokio::time::timeout(
-                        Duration::from_secs(10), tls.accept(crate::kube::tls::OneMessagePerRecord::new(stream)),
+                        Duration::from_secs(10), tls.accept_api(crate::kube::tls::OneMessagePerRecord::new(stream), peer_tls),
                     ).await {
                         Ok(Ok(s)) => s,
                         Ok(Err(e)) => {
@@ -1426,7 +1436,8 @@ async fn serve_listener_filtered(state: Arc<ApiState>, listener: TcpListener, lo
                         }
                         Err(_) => return,
                     };
-                    let service = serve_with(super::authn::Conn::from_certificates(tls_stream.get_ref().1.peer_certificates()));
+                    let Ok(conn) = super::authn::Conn::from_tls(tls_stream.get_ref().1) else { return };
+                    let service = serve_with(conn);
                     let _ = http1::Builder::new()
                         .serve_connection(TokioIo::new(tls_stream), service)
                         .with_upgrades()
@@ -1454,10 +1465,15 @@ pub(super) async fn serve_raft_listener(state: Arc<ApiState>, listener: std::net
         let state = state.clone();
         tokio::spawn(async move {
             let Some(tls) = state.tls() else { return };
-            let Ok(tls_stream) = tls.accept_raft(stream).await else { return };
+            let cluster = state.ha();
+            let peer_tls = cluster.as_ref().and_then(|cluster| cluster.peers.peer_tls.as_deref());
+            let Ok(Ok(tls_stream)) = tokio::time::timeout(Duration::from_secs(10), tls.accept_peer_raft(stream, peer_tls)).await else { return };
+            let Ok(conn) = super::authn::Conn::from_tls(tls_stream.get_ref().1) else { return };
+            let conn = Arc::new(conn);
             let service = service_fn(move |req| {
                 let state = state.clone();
-                async move { Ok::<_, Infallible>(super::ha::serve(&state, req).await) }
+                let conn = conn.clone();
+                async move { Ok::<_, Infallible>(super::ha::serve_peer(&state, req, &conn, true).await) }
             });
             let _ = http1::Builder::new().serve_connection(TokioIo::new(tls_stream), service).await;
         });
@@ -1979,7 +1995,13 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         return super::ha::serve_tunnel(&state, req.uri().query(), Some(upgrade)).await;
     }
     if req.uri().path().starts_with(super::ha::net::PREFIX) {
-        return super::ha::serve(&state, req).await;
+        return super::ha::serve_peer(&state, req, conn, false).await;
+    }
+    if conn.peer.is_some() && !state.trusts_raft_forward(req.headers(), conn) {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "forwarding requires a current peer").into_response();
+    }
+    if !state.trusts_raft_forward(req.headers(), conn) {
+        req.headers_mut().remove(super::ha::net::FORWARDED_HEADER);
     }
     let path = req.uri().path();
     // Internal readiness credentials never enter the bearer authenticator.
@@ -2068,6 +2090,7 @@ async fn handle_http(
         });
         let public_path = path.trim_end_matches('/');
         let anonymous_probe = matches!(*method, Method::GET | Method::HEAD)
+            && conn.peer.is_none()
             && (probe || matches!(public_path, "/version" | "/cacerts"))
             && (public_path == "/cacerts" || state.authz.tokens.anonymous_allowed(path))
             && !headers.contains_key(hyper::header::AUTHORIZATION) && !headers.contains_key("impersonate-user");
@@ -2105,10 +2128,13 @@ async fn handle_http(
         let uses_rbac = path == super::security::PATH || (state.authz.mode != super::rbac::Mode::AlwaysAllow
             && !super::authn::is_agent_rpc(method, path)
             && (!super::authn::is_public(method, path) || headers.contains_key("impersonate-user")));
-        if let Some(cluster) = state.ha() && (uses_rbac || has_bearer || conn.cert_user.is_some() || super::authn::is_agent_rpc(method, path)) {
+        if let Some(cluster) = state.ha() && (uses_rbac || has_bearer || conn.cert_user.is_some() || conn.peer.is_some() || super::authn::is_agent_rpc(method, path)) {
             cluster.read_barrier().await.map_err(|error| ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", format!("cannot confirm authorization state: {error}"),
             ))?;
+        }
+        if conn.peer.is_some() && !state.trusts_raft_forward(headers, conn) {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "forwarding requires a current peer"));
         }
         super::authn::check(&state, method, path, &query, headers, conn, audit.as_deref_mut()).await
     };
@@ -2521,7 +2547,7 @@ fn forwarded_request(req: &Req, addr: &str, path: &str, peer_secret: &str, term:
     if let Some(term) = term {
         builder = builder.header(super::etcd::multi::TERM_HEADER, term);
     }
-    if term.is_some() || peer_user.is_some() {
+    if !peer_secret.is_empty() && (term.is_some() || peer_user.is_some()) {
         builder = builder.header(FORWARDED_AUTH_HEADER, peer_secret);
     }
     Ok(builder.header(hyper::header::HOST, addr).body(super::ha::net::body(req.body.clone()))?)
@@ -8712,6 +8738,23 @@ impl ApiState {
         })
     }
 
+    pub(super) fn trusts_raft_forward(&self, headers: &hyper::HeaderMap, conn: &super::authn::Conn) -> bool {
+        if !conn.encrypted {
+            return false;
+        }
+        self.ha.get().is_some_and(|cluster| {
+            if let Some(peer) = &conn.peer {
+                peer.valid_now()
+                    && headers.get(super::ha::net::FORWARDED_HEADER).and_then(|value| value.to_str().ok()) == Some(peer.name.as_str())
+                    && cluster.peer_member(&peer.name).is_some()
+            } else {
+                cluster.accepts_legacy_peer() && headers.get(super::authn::FORWARDED_AUTH_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|secret| super::authn::constant_time_eq(secret.as_bytes(), cluster.peers.secret().as_bytes()))
+            }
+        })
+    }
+
     /// Whether this server runs the cluster's singletons (and writes their
     /// status): always on a single server, the leader in HA.
     pub(crate) fn leads(&self) -> bool {
@@ -8770,7 +8813,8 @@ impl ApiState {
         use super::ha::net::{APPLIED_HEADER, FORWARDED_HEADER};
         let cluster = self.ha().ok_or_else(|| (ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "not a cluster member"), true))?;
         let build = || {
-            let mut request = forwarded_request(req, addr, path.as_deref().unwrap_or(&req.path), cluster.peers.secret(), None)?;
+            let legacy_secret = if cluster.peers.uses_mtls() { "" } else { cluster.peers.secret() };
+            let mut request = forwarded_request(req, addr, path.as_deref().unwrap_or(&req.path), legacy_secret, None)?;
             request.headers_mut().insert(FORWARDED_HEADER, HeaderValue::from_str(&cluster.name)?);
             Ok(request)
         };
@@ -9247,6 +9291,10 @@ impl ApiState {
 
     pub(crate) fn join_secret(&self) -> &str {
         &self.join_secret
+    }
+
+    pub(super) fn token_signer(&self) -> &super::sa_token::TokenSigner {
+        &self.signer
     }
 
     pub(crate) fn join_lock(&self) -> &std::sync::Mutex<()> {

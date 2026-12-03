@@ -54,10 +54,11 @@ upgrade instructions and qualification evidence.
 - Kubernetes HTTP Node authorization covers individual assigned objects and
   selected updates. Its access and admission rules cover a subset of upstream
   Node authorization and NodeRestriction.
-- Embedded HA peer RPCs use verified TLS and a shared join credential.
-  Retain the server join token as a privileged secret. Use the distinct agent
-  token for worker enrollment. Use `--disable-join-token-auth` to retire server
-  join token access to Kubernetes HTTP after migrating clients.
+- Embedded Raft supports a staged switch to membership-bound mutual TLS
+  for peer RPCs and forwarded requests. The required mode also retires
+  the shared join credentials for general Kubernetes API access. External
+  etcd frontends and embedded Raft's compatibility mode still use shared
+  peer credentials. Use the dedicated agent token for worker enrollment.
 - Existing clusters retain their legacy client CA during upgrades. New
   identities use an independent human client CA. External issuers can overlap
   during a rolling restart. Leaf revocation takes effect on the next

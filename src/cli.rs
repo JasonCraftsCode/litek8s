@@ -517,6 +517,8 @@ enum Command {
         server: Option<String>,
         #[arg(long, help = "HA: port of the Raft listener between servers (default: the --listen port + 1)")]
         raft_port: Option<u16>,
+        #[arg(long, value_name = "FILE", help = "Embedded Raft peer TLS configuration for staged mutual TLS")]
+        peer_tls_config: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "RBAC", help = "RBAC: clients authenticate (service account tokens, client certificates; anonymous only on /healthz, /version and the like) and RBAC decides; RBAC-audit: the same, but denials are only logged; AlwaysAllow: no authentication, every client is an administrator")]
         authorization_mode: crate::kube::rbac::Mode,
         #[command(flatten)]
@@ -882,6 +884,19 @@ enum ServerCommand {
         #[arg(long, value_name = "FILE")]
         output: PathBuf,
     },
+    #[command(about = "Write a short-lived invitation for one embedded Raft peer certificate")]
+    PeerEnrollment {
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        #[arg(long)]
+        node: String,
+        #[arg(long, value_name = "PEM")]
+        certificate: PathBuf,
+        #[arg(long, default_value = "15m", value_parser = parse_duration)]
+        expires_in: Duration,
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+    },
     #[command(about = "Remove an API server from the cluster (then stop it)")]
     Remove {
         #[arg(help = "Its name, as `litek8s server list` shows it")]
@@ -889,7 +904,9 @@ enum ServerCommand {
         #[arg(long, default_value = "https://127.0.0.1:6443", value_name = "URL", help = "Any API server of the cluster")]
         server: String,
         #[arg(long, env = "LITEK8S_TOKEN", hide_env_values = true, help = "The cluster's join token")]
-        token: String,
+        token: Option<String>,
+        #[arg(long, help = "Use this kubeconfig context for verified server administration")]
+        context: Option<String>,
     },
 }
 
@@ -978,6 +995,7 @@ pub async fn run() -> Result<()> {
             cluster_init,
             server,
             raft_port,
+            peer_tls_config,
             authorization_mode,
             authn,
             audit,
@@ -1060,6 +1078,7 @@ pub async fn run() -> Result<()> {
                 cluster_init,
                 join_server: server,
                 raft_port,
+                peer_tls_config,
                 raft_listener: None,
                 prometheus_listen: obs.prometheus_listen,
                 obs: obs.config()?,
@@ -1105,7 +1124,17 @@ pub async fn run() -> Result<()> {
             ServerCommand::WorkerEnrollment { data_dir, node, expires_in, output } => {
                 crate::kube::join::write_worker_enrollment(&data_dir, &node, expires_in, &output)
             }
-            ServerCommand::Remove { name, server, token } => crate::kube::ha::lb::remove(&server, &token, &name).await,
+            ServerCommand::PeerEnrollment { data_dir, node, certificate, expires_in, output } => {
+                crate::kube::ha::enrollment::write_invitation(&data_dir, &node, &certificate, expires_in, &output)
+            }
+            ServerCommand::Remove { name, server, token, context } => {
+                if let Some(token) = token.filter(|_| context.is_none()) {
+                    crate::kube::ha::lb::remove(&server, &token, &name).await
+                } else {
+                    let endpoint = crate::ui::resolve_verified_kube(context.as_deref())?;
+                    crate::kube::ha::lb::remove_authenticated(&endpoint, &name).await
+                }
+            }
         },
         Command::Storage { command } => command.run().await,
         Command::Lb { listen, servers, https_check: _, http_check, tcp_check, ca_file } => {

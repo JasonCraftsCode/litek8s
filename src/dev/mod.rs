@@ -1684,6 +1684,7 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
         cluster_init: false,
         join_server: None,
         raft_port: None,
+        peer_tls_config: None,
         raft_listener: None,
         // Metrics, logs and alerts for `litek8s ui`, on a smaller budget
         // than a server's: a dev cluster should stay nearly free.

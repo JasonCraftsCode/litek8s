@@ -211,3 +211,18 @@ pub async fn remove(server: &str, token: &str, name: &str) -> Result<()> {
     println!("server {name} removed; stop it and delete its data directory before it joins again");
     Ok(())
 }
+
+pub(crate) async fn remove_authenticated(endpoint: &crate::ui::client::Endpoint, name: &str) -> Result<()> {
+    use http_body_util::BodyExt;
+    let path = format!("{}/servers/{}", super::net::PREFIX, crate::ui::client::enc(name));
+    let response = tokio::time::timeout(Duration::from_secs(60),
+        endpoint.send(hyper::Method::DELETE, &path, None, Vec::new())).await??;
+    let status = response.status();
+    if !status.is_success() {
+        let body = http_body_util::Limited::new(response.into_body(), 128 * 1024).collect().await
+            .map_err(|error| anyhow::anyhow!("read server removal response: {error}"))?;
+        anyhow::bail!("{} answered {status}: {}", endpoint.display, String::from_utf8_lossy(&body.to_bytes()));
+    }
+    println!("server {name} removed; stop its service");
+    Ok(())
+}

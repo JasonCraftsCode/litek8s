@@ -54,6 +54,7 @@ static REVOKED_CERTIFICATES: std::sync::LazyLock<super::store::ObjectKey> = std:
 /// What the connection says about the client (its certificate).
 #[derive(Debug, Clone, Default)]
 pub struct Conn {
+    pub(crate) peer: Option<super::ha::peer_tls::Identity>,
     pub cert_user: Option<UserInfo>,
     pub has_client_cert: bool,
     /// A presented certificate whose UID attribute is not a single non-empty string.
@@ -91,7 +92,15 @@ impl Conn {
             },
             None => (None, None),
         };
-        Self { cert_user, has_client_cert: leaf.is_some(), cert_error, encrypted: true }
+        Self { cert_user, has_client_cert: leaf.is_some(), cert_error, encrypted: true, peer: None }
+    }
+
+    pub(super) fn from_tls(connection: &rustls::ServerConnection) -> anyhow::Result<Self> {
+        if connection.alpn_protocol() != Some(super::ha::peer_tls::ALPN) {
+            return Ok(Self::from_certificates(connection.peer_certificates()));
+        }
+        let peer = super::ha::peer_tls::Identity::from_verified_chain(connection.peer_certificates().unwrap_or_default())?;
+        Ok(Self { peer: Some(peer), encrypted: true, ..Default::default() })
     }
 }
 
@@ -158,18 +167,17 @@ fn check_certificate_revocation(state: &ApiState, user: &UserInfo) -> Result<(),
 pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) -> Result<Option<UserInfo>, String> {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let presented = header(FORWARDED_AUTH_HEADER);
-    if conn.encrypted && !presented.is_empty() {
-        let trusted = state.ha().is_some_and(|cluster| constant_time_eq(presented.as_bytes(), cluster.peers.secret().as_bytes()))
-            || state.trusts_etcd_peer(presented, conn);
-        if trusted {
-            let user = base64::engine::general_purpose::STANDARD
-                .decode(header(FORWARDED_USER_HEADER))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<UserInfo>(&b).ok());
-            if let Some(user) = user.filter(|u| !u.username.is_empty()) {
-                check_certificate_revocation(state, &user)?;
-                return Ok(Some(user));
-            }
+    if state.trusts_raft_forward(headers, conn) || !presented.is_empty() && state.trusts_etcd_peer(presented, conn) {
+        let user = base64::engine::general_purpose::STANDARD
+            .decode(header(FORWARDED_USER_HEADER))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<UserInfo>(&b).ok());
+        if let Some(user) = user.filter(|u| !u.username.is_empty()) {
+            check_certificate_revocation(state, &user)?;
+            return Ok(Some(user));
+        }
+        if conn.peer.is_some() {
+            return Ok(None);
         }
     }
     let authorization = header("authorization");
@@ -222,6 +230,9 @@ async fn authenticate_legacy_bearer(state: &ApiState, token: &str, node_credenti
     let tokens = &state.authz.tokens;
     if join::is_worker_enrollment(token) {
         return Err("worker enrollment credentials are accepted only by the join endpoint".into());
+    }
+    if super::ha::enrollment::is_invitation(token) {
+        return Err("server enrollment credentials are accepted only by the bootstrap endpoint".into());
     }
     if let Some(user) = tokens.static_user(token) {
         return Ok(user);
@@ -279,6 +290,9 @@ pub(crate) async fn authenticate_bearer(
     let tokens = &state.authz.tokens;
     if join::is_worker_enrollment(token) {
         return Err("worker enrollment credentials are accepted only by the join endpoint".into());
+    }
+    if super::ha::enrollment::is_invitation(token) {
+        return Err("server enrollment credentials are accepted only by the bootstrap endpoint".into());
     }
     let wanted = audiences.unwrap_or(&super::sa_token::DEFAULT_AUDIENCES);
     let implicit = audience_intersection(&super::sa_token::DEFAULT_AUDIENCES, wanted);
@@ -674,7 +688,7 @@ mod tests {
             authentication_attempt(
                 &HeaderMap::new(),
                 &HashMap::new(),
-                &Conn { cert_user: None, has_client_cert: true, cert_error: None, encrypted: true },
+                &Conn { cert_user: None, has_client_cert: true, cert_error: None, encrypted: true, peer: None },
             ),
             "Authentication failed, attempted: x509"
         );
@@ -723,6 +737,7 @@ mod tests {
         };
         state.configure_token_auth(&config(true)).unwrap();
         let broken = Conn {
+            peer: None,
             cert_user: None,
             has_client_cert: true,
             encrypted: true,
@@ -742,6 +757,7 @@ mod tests {
         assert!(authenticate(&state, &bearer("Bearer not-a-token"), &broken).await.is_err());
 
         let certificate = Conn {
+            peer: None,
             cert_user: Some(UserInfo { username: "jane".into(), ..Default::default() }.authenticated()),
             has_client_cert: true,
             encrypted: true,

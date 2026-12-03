@@ -376,7 +376,7 @@ pub(super) fn is_worker_enrollment(presented: &str) -> bool {
         && Token::parse(presented).is_ok_and(|token| token.secret.starts_with(WORKER_ENROLLMENT))
 }
 
-fn valid_node_name(name: &str) -> bool {
+pub(super) fn valid_node_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 253
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')

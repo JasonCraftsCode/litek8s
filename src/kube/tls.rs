@@ -73,6 +73,10 @@ pub struct ServerTls {
 /// The ALPN protocol of HA servers' Raft connections (their own listener).
 pub const RAFT_ALPN: &[u8] = b"litek8s-raft";
 
+fn offers_peer_protocol(hello: &rustls::server::ClientHello<'_>) -> bool {
+    hello.alpn().is_some_and(|mut protocols| protocols.any(|protocol| protocol == super::ha::peer_tls::ALPN))
+}
+
 pub(crate) fn stored_ca(data_dir: &Path) -> Result<String> {
     let stored: Stored = serde_json::from_slice(&super::server::read_private(&data_dir.join("tls.json"))?)?;
     Ok(stored.ca_pem)
@@ -203,7 +207,17 @@ impl ServerTls {
     where
         IO: AsyncRead + AsyncWrite + Unpin,
     {
+        self.accept_api(io, None).await
+    }
+
+    pub(super) async fn accept_api<IO>(&self, io: IO, peer: Option<&super::ha::peer_tls::PeerTls>) -> std::io::Result<tokio_rustls::server::TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
         let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io).await?;
+        if let Some(peer) = peer && offers_peer_protocol(&start.client_hello()) {
+            return start.into_stream(peer.server.clone()).await;
+        }
         let offers_x25519 = start
             .client_hello()
             .named_groups()
@@ -219,6 +233,16 @@ impl ServerTls {
         IO: AsyncRead + AsyncWrite + Unpin,
     {
         tokio_rustls::TlsAcceptor::from(self.raft.clone()).accept(io).await
+    }
+
+    pub(super) async fn accept_peer_raft<IO>(&self, io: IO, peer: Option<&super::ha::peer_tls::PeerTls>) -> std::io::Result<tokio_rustls::server::TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        let Some(peer) = peer else { return self.accept_raft(io).await };
+        let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io).await?;
+        let config = if offers_peer_protocol(&start.client_hello()) { peer.server.clone() } else { self.raft.clone() };
+        start.into_stream(config).await
     }
 
     pub fn ca_pem(&self) -> &str {
@@ -583,6 +607,32 @@ fn read_subject(der: &[u8]) -> Option<SubjectAttributes> {
         }
     }
     Some(subject)
+}
+
+/// End of validity for a verified leaf certificate.
+pub(super) fn certificate_expiry(der: &[u8]) -> Option<i64> {
+    let (0x30, certificate, []) = tlv(der)? else { return None };
+    let (0x30, mut fields, _) = tlv(certificate)? else { return None };
+    if fields.first() == Some(&0xa0) {
+        fields = tlv(fields)?.2;
+    }
+    for _ in 0..3 {
+        fields = tlv(fields)?.2;
+    }
+    let (0x30, validity, _) = tlv(fields)? else { return None };
+    let (_, _, after) = tlv(validity)?;
+    let (tag, value, []) = tlv(after)? else { return None };
+    let value = std::str::from_utf8(value).ok()?;
+    let date = match (tag, value.len()) {
+        (0x17, 13) => {
+            let year: u32 = value.get(..2)?.parse().ok()?;
+            let century = if year < 50 { "20" } else { "19" };
+            format!("{century}{value}")
+        }
+        (0x18, 15) => value.to_owned(),
+        _ => return None,
+    };
+    Some(chrono::NaiveDateTime::parse_from_str(&date, "%Y%m%d%H%M%SZ").ok()?.and_utc().timestamp())
 }
 
 fn directory_string(tag: u8, value: &[u8]) -> Option<String> {

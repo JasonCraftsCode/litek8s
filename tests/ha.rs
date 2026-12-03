@@ -57,6 +57,8 @@ impl Server {
         } else {
             Default::default()
         };
+        let peer_tls_config = dir.join("peer-tls.yaml");
+        let peer_tls_config = peer_tls_config.is_file().then_some(peer_tls_config);
         let config = ApiServerConfig {
             allow_http: true,
         pod_security_baseline: false,
@@ -65,7 +67,7 @@ impl Server {
             listen: addr.parse().unwrap(),
             data_dir: Some(dir.to_path_buf()),
             encryption_provider_config: None,
-            kubeconfig_out: None,
+            kubeconfig_out: peer_tls_config.as_ref().map(|_| dir.join("admin.yaml")),
             log_requests: false,
             run_node: false,
             node_name: Some(name.to_string()),
@@ -92,6 +94,7 @@ impl Server {
             cluster_init: init,
             join_server: join.map(|(u, _)| u.to_string()),
             raft_port: None,
+            peer_tls_config,
             raft_listener: Some(raft_listener),
             authorization_mode: litek8s::kube::rbac::Mode::AlwaysAllow,
             token_auth: Default::default(),
@@ -227,6 +230,112 @@ async fn create(addr: &str, base: &str, obj: &Value) {
 
 fn cm(name: &str, data: Value) -> Value {
     json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}, "data": data})
+}
+
+#[tokio::test]
+async fn rolls_peer_mtls_then_enrolls_a_replacement() -> anyhow::Result<()> {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose};
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir()?;
+    let mut all = cluster(dir.path()).await;
+    let ca_key = KeyPair::generate()?;
+    let mut ca = CertificateParams::new(Vec::<String>::new())?;
+    ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    ca.distinguished_name.push(DnType::CommonName, "peer rollout fixture");
+    let ca = ca.self_signed(&ca_key)?;
+    let provision = |data: &Path, name: &str| -> anyhow::Result<()> {
+        std::fs::create_dir_all(data)?;
+        let key = KeyPair::generate()?;
+        let mut cert = CertificateParams::new(vec!["127.0.0.1".into()])?;
+        cert.distinguished_name.push(DnType::CommonName, format!("system:litek8s:peer:{name}"));
+        cert.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
+        cert.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        std::fs::write(data.join("peer-ca.crt"), ca.pem())?;
+        std::fs::write(data.join("peer.crt"), cert.signed_by(&key, &ca, &ca_key)?.pem())?;
+        std::fs::write(data.join("peer.key"), key.serialize_pem())?;
+        Ok(())
+    };
+    let configure = |data: &Path, mode: &str| -> anyhow::Result<()> {
+        std::fs::write(data.join("peer-tls.yaml"), format!(
+            "mode: {mode}\ncaFile: peer-ca.crt\ncertificateFile: peer.crt\nkeyFile: peer.key\n"
+        ))?;
+        Ok(())
+    };
+    let maps = "/api/v1/namespaces/default/configmaps";
+    for server in &all {
+        provision(&server.dir, &server.name)?;
+    }
+    for phase in ["prepare", "prefer", "required"] {
+        for server in &mut all {
+            configure(&server.dir, phase)?;
+            let (name, dir, port, raft_port) = (server.name.clone(), server.dir.clone(), server.port(), server.raft_port);
+            server.kill();
+            *server = Server::start_with(&name, &dir, port, raft_port, false, None);
+            eventually("restarted peer can read at quorum", ELECTION, || async {
+                matches!(http(&server.addr, "GET", maps, None, Duration::from_secs(2)).await, Ok((200, _)))
+            }).await;
+        }
+        let leader = leader_name(&all[0].addr).await.unwrap();
+        let follower = all.iter().find(|server| server.name != leader).unwrap();
+        create(&follower.addr, maps, &cm(phase, json!({"phase": phase}))).await;
+    }
+
+    let leader = leader_name(&all[0].addr).await.unwrap();
+    let old_leader = all.iter().position(|server| server.name == leader).unwrap();
+    let (name, state, port, raft_port) = (leader.clone(), all[old_leader].dir.clone(), all[old_leader].port(), all[old_leader].raft_port);
+    let survivor = all.iter().find(|server| server.name != leader).unwrap().addr.clone();
+    all[old_leader].kill();
+    eventually("a different leader is elected with peer mTLS", ELECTION, || async {
+        leader_name(&survivor).await.is_some_and(|name| name != leader)
+    }).await;
+    create(&survivor, maps, &cm("peer-failover", json!({"phase": "required"}))).await;
+    all[old_leader] = Server::start_with(&name, &state, port, raft_port, false, None);
+    eventually("the former leader catches up over mTLS", ELECTION, || async {
+        matches!(http(&all[old_leader].addr, "GET", &format!("{maps}/peer-failover"), None, Duration::from_secs(2)).await, Ok((200, _)))
+    }).await;
+
+    let cli = env!("CARGO_BIN_EXE_litek8s");
+    let run = |args: &[&str]| -> anyhow::Result<()> {
+        let output = std::process::Command::new(cli).args(args)
+            .env("KUBECONFIG", all[0].dir.join("admin.yaml"))
+            .env("LITEK8S_HOME", dir.path().join("cli-home"))
+            .env_remove("LITEK8S_TOKEN").output()?;
+        anyhow::ensure!(output.status.success(), "server command failed: {}", String::from_utf8_lossy(&output.stderr));
+        Ok(())
+    };
+    run(&["server", "remove", "s3"])?;
+
+    let replacement = dir.path().join("s4");
+    provision(&replacement, "s4")?;
+    configure(&replacement, "required")?;
+    let ticket = replacement.join("enrollment");
+    run(&["server", "peer-enrollment", "--node", "s4", "--certificate", replacement.join("peer.crt").to_str().unwrap(),
+        "--data-dir", all[0].dir.to_str().unwrap(), "--output", ticket.to_str().unwrap()])?;
+    all[2].kill();
+    let token = std::fs::read_to_string(ticket)?;
+    let url = format!("https://{}", all[0].addr);
+    let replacement = Server::start("s4", &replacement, 0, false, Some((&url, &token)));
+    eventually("replacement reads with the peer quorum", ELECTION, || async {
+        matches!(http(&replacement.addr, "GET", &format!("{maps}/required"), None, Duration::from_secs(2)).await, Ok((200, _)))
+    }).await;
+    create(&replacement.addr, maps, &cm("replacement", json!({"state": "joined"}))).await;
+    eventually("replacement became a voter", ELECTION, || async {
+        servers(&all[0].addr).await.is_some_and(|list| list["servers"].as_array().unwrap().iter()
+            .any(|peer| peer["name"] == "s4" && peer["voter"] == true))
+    }).await;
+
+    let retired = dir.path().join("retired-s3");
+    provision(&retired, "s3")?;
+    configure(&retired, "required")?;
+    let retired_ticket = retired.join("enrollment");
+    run(&["server", "peer-enrollment", "--node", "s3", "--certificate", retired.join("peer.crt").to_str().unwrap(),
+        "--data-dir", all[0].dir.to_str().unwrap(), "--output", retired_ticket.to_str().unwrap()])?;
+    let retired_token = std::fs::read_to_string(retired_ticket)?;
+    let attempted = Server::start("s3", &retired, 0, false, Some((&url, &retired_token)));
+    eventually("a retired peer cannot enroll again", T, || async { attempted.thread.as_ref().unwrap().is_finished() }).await;
+    assert!(!retired.join("sa.key").exists());
+    Ok(())
 }
 
 #[tokio::test]

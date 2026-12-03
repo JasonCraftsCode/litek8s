@@ -87,6 +87,72 @@ live server (each renews a Lease `kube-system/litek8s-apiserver-<name>`; the
 leader publishes the endpoints from the fresh ones, as kube-apiserver's
 lease endpoint reconciler does).
 
+## Embedded Raft peer credentials
+
+Configure a peer CA whose signing key stays outside the cluster. Give
+each server its own certificate and private key. Set the certificate's
+common name to `system:litek8s:peer:<node-name>`, include the advertised
+API and Raft hosts in its DNS or IP subject alternative names, and
+authorize both client and server TLS usage. Keep the local private key
+owner-only. The API listener still uses the Kubernetes CA for kubectl,
+agents, and other Kubernetes clients.
+
+Pass `--peer-tls-config /etc/litek8s/peer-tls.yaml` to each embedded
+Raft server. File paths can be relative to the configuration file:
+
+```yaml
+mode: prepare
+caFile: peer-ca.pem
+certificateFile: node-peer.pem
+keyFile: node-peer.key
+```
+
+For a rolling migration, restart one member at a time and verify it can
+serve reads and writes before moving to the next member:
+
+1. Upgrade every member with `mode: prepare`. Each listener accepts peer
+   mTLS while outbound requests keep using the existing protocol.
+2. Move every member to `mode: prefer`. Outbound peer requests now use
+   mTLS, including forwarded writes and streams, proposals, snapshots, and
+   Raft votes. Verify every member before proceeding.
+3. Move every member to `mode: required`. The shared join token loses its
+   peer and general Kubernetes API privileges. The data directory records
+   the requirement so a later start cannot switch back to a compatibility
+   mode or start without the peer configuration.
+
+A new cluster can start in `required` mode. To enroll another server,
+generate its peer certificate first. On a current member, use local
+access to its private state to issue an invitation:
+
+```bash
+sudo litek8s server peer-enrollment --data-dir /var/lib/litek8s/apiserver \
+  --node lk4 --certificate /path/to/lk4-peer.pem --output /path/to/lk4.enrollment
+```
+
+Supply that invitation as the new server's join token and use
+`--peer-tls-config` in `prefer` or `required` mode. The invitation pins
+the cluster API CA and is valid for the named peer certificate for 15
+minutes by default. Enrollment verifies the peer CA and advertised
+addresses, records its assigned member ID before transferring private
+cluster state, and can retry provisioning while the invitation is valid.
+Use a fresh invitation and a fresh data directory if an interrupted
+enrollment expires before the server is admitted. If the server was
+admitted, restart it with the same data directory and current peer
+certificate.
+
+Use `litek8s server remove NAME --context CONTEXT` with an administrator
+kubeconfig over verified HTTPS. Removal retires the old peer name.
+Provision a replacement under a fresh name and certificate. Membership and
+certificate expiry are checked on requests over existing connections.
+Already accepted watches and upgraded streams continue until they close.
+
+Renew a peer certificate by provisioning its replacement for the same
+active server name and addresses and restarting that member. A staged
+peer CA rotation can overlap issuer certificates in `caFile`. Roll the
+overlapping trust bundle through every member before replacing the
+issued certificates, then retire the old issuer after all members have
+reloaded. Restarting a server closes its existing connections.
+
 ## How it works
 
 ```
@@ -162,7 +228,8 @@ lease endpoint reconciler does).
   names it); webhooks and aggregated API servers on such nodes are reached
   through a server-to-server tunnel to that node's agent connection.
 - **Transport.** Servers talk HTTPS pinned to the cluster CA and
-  authenticated with the join secret (the token): Raft (RPCs, proposals,
+  authenticated with peer mTLS when required, with a shared join credential
+  during compatibility mode. Raft (RPCs, proposals,
   read indexes) on a listener of its own, the API port + 1 by default
   (`--raft-port`), forwarded requests on the API port. Raft, its
   connections and its listener run on two threads of their own, so a burst
