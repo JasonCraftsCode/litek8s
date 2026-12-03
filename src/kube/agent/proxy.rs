@@ -600,7 +600,7 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
             sync_ports(&proxy, true, true, false);
         }
         let mut failures = false;
-        let (authoritative, rules, peer_rules) = {
+        let (authoritative, rules, peer_rules, claimed_node_ports) = {
             let services = proxy.services.lock().unwrap();
             if !services.ready() {
                 retry = false;
@@ -618,20 +618,27 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
                 }).map(|(port, _)| *port).collect();
                 proxy.peer_node_port_rules(&services, cidr, &ports)
             });
-            (services.authoritative, rules, peer_rules)
+            // A Cluster policy update can claim a NodePort without producing
+            // an external DNAT or peer TPROXY rule for it.
+            let claimed_node_ports = services.entries.values().map(|(svc, _)| svc)
+                .filter(|svc| has_node_ports(svc))
+                .flat_map(|svc| svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten())
+                .filter(|port| matches!(s(port, "/protocol"), "" | "TCP"))
+                .filter_map(|port| port_number(port, "/nodePort")).collect();
+            (services.authoritative, rules, peer_rules, claimed_node_ports)
         };
-        if let Some(update) = service_sync.update(&rules, authoritative) {
+        if let Some(update) = service_sync.update(&rules, authoritative, &claimed_node_ports) {
             let result = rt.apply_service_rules(update).await;
-            service_sync.finish(rules, authoritative, result.is_ok());
+            service_sync.finish(rules, authoritative, &claimed_node_ports, result.is_ok());
             if let Err(e) = result {
                 eprintln!("node-agent: service rules not applied: {e:#}");
                 failures = true;
             }
         }
         if let Some(rules) = peer_rules {
-            if let Some(update) = peer_sync.update(&rules, authoritative) {
+            if let Some(update) = peer_sync.update(&rules, authoritative, &claimed_node_ports) {
                 let result = rt.apply_peer_node_port_rules(update).await;
-                peer_sync.finish(rules, authoritative, result.is_ok());
+                peer_sync.finish(rules, authoritative, &claimed_node_ports, result.is_ok());
                 if let Err(e) = result {
                     eprintln!("node-agent: peer NodePort rules not applied: {e:#}");
                     failures = true;
@@ -1045,6 +1052,36 @@ mod tests {
             assert!(!rt.peer_rules.lock().unwrap().save().contains("--dport"));
             task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn cold_legacy_cluster_policy_removes_only_the_claimed_node_port_rules() {
+        let proxy = Arc::new(Proxy::new("local".into(), "192.0.2.10", None));
+        let rt = Arc::new(FakeRuntime::with_bundled_pods("10.42.1.0/24"));
+        let external_rule = |port| format!("-A {LOCAL_EXTERNAL_CHAIN} -p tcp -m tcp --dport {port} -j DNAT --to-destination 10.42.1.9:8080");
+        let stale = external_rule(LEGACY_PORT);
+        let unrelated = external_rule(32099);
+        let stale_peer = RETAINED_PEER.replace("32099", &LEGACY_PORT.to_string());
+        rt.service_rules.lock().unwrap().restore(&format!(
+            "*nat\n:{CHAIN} - [0:0]\n:{LOCAL_EXTERNAL_CHAIN} - [0:0]\n{RETAINED_NAT}\n{stale}\n{unrelated}\nCOMMIT\n*filter\n:{CHAIN} - [0:0]\n{RETAINED_FILTER}\nCOMMIT\n"
+        ));
+        rt.peer_rules.lock().unwrap().restore(&format!(
+            "*mangle\n:{} - [0:0]\n{stale_peer}\n{RETAINED_PEER}\nCOMMIT\n", transparent::CHAIN
+        ));
+        proxy.welcome(None);
+        proxy.sync_done();
+        proxy.update("ns".into(), "web".into(), Some(json!({"spec": {
+            "type": "NodePort", "clusterIP": "10.43.0.20", "externalTrafficPolicy": "Cluster",
+            "ports": [{"port": 80, "nodePort": LEGACY_PORT}],
+        }})), None);
+        let task = tokio::spawn(run(proxy, rt.clone()));
+        wait_for_rules(&rt.service_rules, 2).await;
+        wait_for_rules(&rt.peer_rules, 2).await;
+        let installed = rt.service_rules.lock().unwrap().save();
+        assert!(installed.contains(&unrelated) && !installed.contains(&stale), "{installed}");
+        assert!(!rt.peer_rules.lock().unwrap().save().contains(&stale_peer));
+        assert_retained_kernel_rules(&rt);
+        task.abort();
     }
 
     #[tokio::test]

@@ -540,7 +540,8 @@ impl DockerPods {
             session.input.shutdown().await?;
         }
         let (mut out, mut errors) = (String::new(), String::new());
-        while let Some(Ok((channel, bytes))) = session.output.next().await {
+        while let Some(message) = session.output.next().await {
+            let (channel, bytes) = message.context("read Docker host shell output")?;
             let text = String::from_utf8_lossy(&bytes);
             if channel == 2 { errors.push_str(&text) } else { out.push_str(&text) }
         }

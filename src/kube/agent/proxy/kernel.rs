@@ -2,7 +2,7 @@
 //! still contains rules from an earlier agent process.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use super::{CHAIN, LOCAL_EXTERNAL_CHAIN};
@@ -12,7 +12,7 @@ struct PortMatch {
     chain: String,
     destination: String,
     protocol: String,
-    port: String,
+    port: u16,
 }
 
 fn field<'a>(rule: &'a str, flag: &str) -> &'a str {
@@ -31,10 +31,7 @@ fn port_match(rule: &str) -> Option<PortMatch> {
     ) {
         return None;
     }
-    let port = field(rule, "--dport");
-    if port.is_empty() {
-        return None;
-    }
+    let port = field(rule, "--dport").parse().ok()?;
     let destination = field(rule, "-d");
     Some(PortMatch {
         chain: chain.to_string(),
@@ -43,7 +40,7 @@ fn port_match(rule: &str) -> Option<PortMatch> {
             .unwrap_or(destination)
             .to_string(),
         protocol: field(rule, "-p").to_string(),
-        port: port.to_string(),
+        port,
     })
 }
 
@@ -76,6 +73,7 @@ pub struct RuleUpdate<'a> {
     // Include the last installed rules and any attempted rules after a
     // failure. iptables-restore can commit one table before another fails.
     previous: Option<&'a HashSet<PortMatch>>,
+    claimed_node_ports: &'a BTreeSet<u16>,
 }
 
 impl RuleUpdate<'_> {
@@ -95,9 +93,10 @@ impl RuleUpdate<'_> {
                 .filter(|line| line.starts_with("-A "))
                 .collect();
             for rule in &installed {
-                if port_match(rule)
-                    .is_some_and(|port| ports.contains(&port) || previous.contains(&port))
-                {
+                if port_match(rule).is_some_and(|port| {
+                    ports.contains(&port) || previous.contains(&port)
+                        || (port.chain != CHAIN && port.protocol == "tcp" && self.claimed_node_ports.contains(&port.port))
+                }) {
                     let _ = writeln!(out, "-D {}", &rule[3..]);
                 }
             }
@@ -136,7 +135,7 @@ impl RuleUpdate<'_> {
 
 #[derive(Default)]
 pub(super) struct RuleSync {
-    applied: Option<(String, bool)>,
+    applied: Option<(String, bool, BTreeSet<u16>)>,
     previous: HashSet<PortMatch>,
 }
 
@@ -145,21 +144,23 @@ impl RuleSync {
         &'a self,
         rules: &'a str,
         authoritative: bool,
+        claimed_node_ports: &'a BTreeSet<u16>,
     ) -> Option<RuleUpdate<'a>> {
         if self
             .applied
             .as_ref()
-            .is_some_and(|(old, full)| old == rules && *full == authoritative)
+            .is_some_and(|(old, full, claims)| old == rules && *full == authoritative && claims == claimed_node_ports)
         {
             return None;
         }
         Some(RuleUpdate {
             rules,
             previous: (!authoritative).then_some(&self.previous),
+            claimed_node_ports,
         })
     }
 
-    pub(super) fn finish(&mut self, rules: String, authoritative: bool, applied: bool) {
+    pub(super) fn finish(&mut self, rules: String, authoritative: bool, claimed_node_ports: &BTreeSet<u16>, applied: bool) {
         if applied {
             self.previous.clear();
         }
@@ -168,6 +169,6 @@ impl RuleSync {
         }
         // A failed update can commit some tables. Reapply even if the
         // desired state returns to its last successful value.
-        self.applied = applied.then_some((rules, authoritative));
+        self.applied = applied.then(|| (rules, authoritative, claimed_node_ports.clone()));
     }
 }
