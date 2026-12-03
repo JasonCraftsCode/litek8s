@@ -51,6 +51,9 @@ pub(crate) fn defaults(obj: &mut Value) {
             } else if rule.get("stabilizationWindowSeconds") == Some(&Value::Null) {
                 rule.remove("stabilizationWindowSeconds");
             }
+            if rule.get("tolerance") == Some(&Value::Null) {
+                rule.remove("tolerance");
+            }
             if rule.get("policies").is_none_or(Value::is_null) {
                 let percent = json!({"type": "Percent", "value": 100, "periodSeconds": 15});
                 let defaults = if scale_up {
@@ -350,7 +353,14 @@ pub(crate) fn serve_as(rt: &ResourceType, obj: Value) -> Value {
     obj["apiVersion"] = json!("autoscaling/v1");
     if let Some(spec) = obj["spec"].as_object_mut() {
         let metrics = spec.remove("metrics").unwrap_or_default();
-        let behavior = spec.remove("behavior").unwrap_or_default();
+        let mut behavior = spec.remove("behavior").unwrap_or_default();
+        if let Some(behavior) = behavior.as_object_mut() {
+            for rule in behavior.values_mut().filter_map(Value::as_object_mut) {
+                // The v1 annotation encodes internal Go structs, including nil pointers.
+                rule.entry("stabilizationWindowSeconds").or_insert(Value::Null);
+                rule.entry("tolerance").or_insert(Value::Null);
+            }
+        }
         let mut other = Vec::new();
         for metric in metrics.as_array().into_iter().flatten() {
             if metric["type"] == "Resource"
@@ -425,6 +435,13 @@ pub(crate) fn validate(obj: &Value) -> Vec<String> {
             "spec.targetCPUUtilizationPercentage: Invalid value: must be greater than 0".into(),
         );
     }
+    let v1_behavior = (obj["apiVersion"] == "autoscaling/v1").then(|| {
+        obj["metadata"]["annotations"][BEHAVIOR]
+            .as_str()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .map(|value| behavior_case(value, false))
+            .unwrap_or_default()
+    });
     let obj = canonical(obj.clone());
     let spec = &obj["spec"];
     let reference = &spec["scaleTargetRef"];
@@ -516,47 +533,48 @@ pub(crate) fn validate(obj: &Value) -> Vec<String> {
     } else {
         errors.push("spec.metrics: Invalid value: must be a list".into());
     }
+    // The v1 converter validates the supplied annotation before storage-side v2 defaulting.
+    let behavior = v1_behavior.as_ref().unwrap_or(&spec["behavior"]);
     for direction in ["scaleUp", "scaleDown"] {
-        let rule = &spec["behavior"][direction];
+        let rule = &behavior[direction];
+        if !rule.is_object() {
+            continue;
+        }
         let path = format!("spec.behavior.{direction}");
-        if let Some(select) = rule.get("selectPolicy")
+        if let Some(select) = rule.get("selectPolicy").filter(|value| !value.is_null())
             && !matches!(select.as_str(), Some("Min" | "Max" | "Disabled"))
         {
             errors.push(format!("{path}.selectPolicy: Unsupported value"));
         }
-        if let Some(window) = rule.get("stabilizationWindowSeconds")
+        if let Some(window) = rule.get("stabilizationWindowSeconds").filter(|value| !value.is_null())
             && !integer_in(window, 0, 3600)
         {
             errors.push(format!(
                 "{path}.stabilizationWindowSeconds: Invalid value: must be between 0 and 3600"
             ));
         }
-        if let Some(tolerance) = rule.get("tolerance")
+        if let Some(tolerance) = rule.get("tolerance").filter(|value| !value.is_null())
             && quantity::milli_of(tolerance).is_none_or(|v| v < 0)
         {
             errors.push(format!(
                 "{path}.tolerance: Invalid value: must be a non-negative quantity"
             ));
         }
-        if let Some(policies) = rule.get("policies") {
-            if let Some(policies) = policies.as_array().filter(|p| !p.is_empty()) {
-                for (index, policy) in policies.iter().enumerate() {
-                    let p = format!("{path}.policies[{index}]");
-                    if !matches!(policy["type"].as_str(), Some("Pods" | "Percent")) {
-                        errors.push(format!("{p}.type: Unsupported value"));
-                    }
-                    if !integer_in(&policy["value"], 1, i32::MAX.into()) {
-                        errors.push(format!("{p}.value: Invalid value: must be positive"));
-                    }
-                    if !integer_in(&policy["periodSeconds"], 1, 1800) {
-                        errors.push(format!(
-                            "{p}.periodSeconds: Invalid value: must be between 1 and 1800"
-                        ));
-                    }
-                }
-            } else {
+        let Some(policies) = rule.get("policies").and_then(Value::as_array).filter(|p| !p.is_empty()) else {
+            errors.push(format!("{path}.policies: Invalid value: must be a nonempty list"));
+            continue;
+        };
+        for (index, policy) in policies.iter().enumerate() {
+            let p = format!("{path}.policies[{index}]");
+            if !matches!(policy["type"].as_str(), Some("Pods" | "Percent")) {
+                errors.push(format!("{p}.type: Unsupported value"));
+            }
+            if !integer_in(&policy["value"], 1, i32::MAX.into()) {
+                errors.push(format!("{p}.value: Invalid value: must be positive"));
+            }
+            if !integer_in(&policy["periodSeconds"], 1, 1800) {
                 errors.push(format!(
-                    "{path}.policies: Invalid value: must be a nonempty list"
+                    "{p}.periodSeconds: Invalid value: must be between 1 and 1800"
                 ));
             }
         }

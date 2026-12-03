@@ -1841,6 +1841,12 @@ async fn hpa_behavior_defaults_match_dry_run_and_committed_versions() -> Result<
         });
         if version == "v1" {
             object["metadata"]["annotations"][annotation] = json!(r#"{"ScaleDown":{"StabilizationWindowSeconds":null}}"#);
+            for query in ["", "?dryRun=All"] {
+                let (code, invalid) = call(&addr, "POST", &format!("{collection}{query}"), "application/json", &object.to_string()).await?;
+                assert_eq!(code, 422, "{invalid}");
+                assert!(invalid["message"].as_str().context("invalid policy message")?.contains("spec.behavior.scaleDown.policies"), "{invalid}");
+            }
+            object["metadata"]["annotations"][annotation] = json!(r#"{"ScaleDown":{"StabilizationWindowSeconds":null,"Policies":[{"Type":"Percent","Value":100,"PeriodSeconds":15}]}}"#);
         } else {
             object["spec"]["behavior"] = json!({"scaleDown": {"stabilizationWindowSeconds": null}});
         }
@@ -1851,7 +1857,7 @@ async fn hpa_behavior_defaults_match_dry_run_and_committed_versions() -> Result<
         if version == "v1" {
             let behavior: Value = serde_json::from_str(live["metadata"]["annotations"][annotation].as_str().context("v1 behavior")?)?;
             assert_eq!(behavior["ScaleUp"]["StabilizationWindowSeconds"], 0);
-            assert!(behavior["ScaleDown"].get("StabilizationWindowSeconds").is_none());
+            assert_eq!(behavior["ScaleDown"].get("StabilizationWindowSeconds"), Some(&Value::Null));
             assert_eq!(dry["metadata"]["annotations"][annotation], live["metadata"]["annotations"][annotation]);
         } else {
             let behavior = &live["spec"]["behavior"];
