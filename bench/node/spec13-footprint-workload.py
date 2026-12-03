@@ -22,6 +22,8 @@ import probe
 
 IMAGE = "docker.io/library/busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 DATA = Path("/var/lib/litek8s")
+APISERVER_DATA = DATA / "apiserver"
+CRUN_DATA = APISERVER_DATA / "node-agent/crun"
 EVIDENCE = Path("evidence")
 UNIT = "litek8s.service"
 GROUPS = {"server": "system.slice/litek8s.service", "shims": "litek8s/shims", "runtime": "litek8s"}
@@ -347,9 +349,11 @@ class Workload:
         uid = claim["metadata"]["uid"]
         require(volume["metadata"]["annotations"]["pv.kubernetes.io/provisioned-by"] == "litek8s.dev/local-path"
                 and volume["spec"]["claimRef"]["uid"] == uid, "expected bundled local PV bound to this claim")
-        path = Path(volume["spec"]["local"]["path"])
-        require(path.parent == DATA / "volumes" and path.is_dir() and on_data_disk(path),
-                "local PV is not on the attached data disk")
+        name = volume["metadata"]["name"]
+        require(Path(volume["spec"]["local"]["path"]) == DATA / "volumes" / name,
+                "PV does not declare a bundled local path")
+        path = CRUN_DATA / "volumes" / f"litek8s-pv-{name}"
+        require(path.is_dir() and on_data_disk(path), f"local PV backing {path} is not on the attached data disk")
         return {"claim_uid": uid, "volume_uid": volume["metadata"]["uid"], "path": str(path)}
 
     def prove(self, ns, stage, pod, claim, cluster_ip, expected):
@@ -438,8 +442,8 @@ def on_data_disk(path):
 
 
 def check_storage():
-    wal = DATA / "apiserver/objects.wal"
-    blobs = DATA / "apiserver/node-agent/crun/images/blobs/sha256"
+    wal = APISERVER_DATA / "objects.wal"
+    blobs = CRUN_DATA / "images/blobs/sha256"
     require(wal.is_file() and wal.stat().st_size > 0 and on_data_disk(wal), "expected a populated WAL on the data disk")
     require(blobs.is_dir() and any(blobs.iterdir()) and on_data_disk(blobs), "expected a populated crun image cache on the data disk")
     record("storage.jsonl", {"wal": str(wal), "wal_bytes": wal.stat().st_size, "image_blobs": str(blobs)})
