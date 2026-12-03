@@ -785,7 +785,8 @@ impl Store {
             .collect()
     }
 
-    pub(super) fn check_service_ports(&self, key: &ObjectKey, object: &Value) -> Result<(), StoreError> {
+    /// Validate the requested ports and report whether the write acquires any.
+    pub(super) fn check_service_ports(&self, key: &ObjectKey, object: &Value) -> Result<bool, StoreError> {
         check_service_ports(&self.inner.lock().unwrap(), key, Some(object))
     }
 
@@ -1630,11 +1631,11 @@ fn check_service_ports(
     inner: &Inner,
     key: &ObjectKey,
     object: Option<&Value>,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     if !key.group.is_empty() || key.resource != "services" {
-        return Ok(());
+        return Ok(false);
     }
-    let Some(object) = object else { return Ok(()) };
+    let Some(object) = object else { return Ok(false) };
     let old = inner
         .objects
         .get(key)
@@ -1644,7 +1645,7 @@ fn check_service_ports(
     }
     let fresh = changed_service_port_numbers(object, old.as_ref());
     if fresh.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let old_uses = old.as_ref().map(service_port_uses).unwrap_or_default();
     let start = ObjectKey::new("", "services", "", "");
@@ -1673,7 +1674,7 @@ fn check_service_ports(
             return Err(StoreError::ServicePortInUse(port, index));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 impl Drop for Wal {

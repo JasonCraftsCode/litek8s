@@ -5080,7 +5080,23 @@ impl ApiState {
             return Ok(marked);
         }
         for (child, object) in children {
-            let _ = self.store.delete(&child, resource_version(&object));
+            if let Some(peer_key) = event_peer(&child) {
+                let Some((storage, event, peer)) = self.observe_event_storage(child.clone(), peer_key)? else { continue };
+                // Only visit the authoritative row of a mirrored Event. A
+                // distinct UID at the same name has its own authoritative row.
+                let observed = resource_version(&object);
+                if storage != child || resource_version(&event) != observed {
+                    continue;
+                }
+                let rt = self.builtin(&storage.group, "events");
+                let event = events::convert(&storage.group, event);
+                // As with other children, remaining rows keep the namespace
+                // around for another sweep. A distinct peer can interrupt a
+                // mirror update after the deletion mark has already committed.
+                let _ = self.delete_object_observed(&rt, &storage, event, observed, None, None, Some(&peer));
+            } else {
+                let _ = self.store.delete(&child, resource_version(&object));
+            }
         }
         if self.store.keys_in_namespace(&key.name).is_empty() {
             match self.store.delete(key, resource_version(&marked)) {
@@ -6648,6 +6664,7 @@ impl ApiState {
         validate_builtin(rt, obj, old, name)?;
         let key = key_for(rt, Some(attrs.namespace), name);
         self.store.check_service_ports(&key, obj)
+            .map(|_| ())
             .map_err(|error| ApiError::from_store(error, rt, name))
     }
 
@@ -11865,6 +11882,35 @@ mod tests {
         assert!(get_claim().is_none());
         csi::reconcile_namespace(&api, "work")?;
         assert!(api.get_object("", "namespaces", "", "work").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn namespace_deletion_preserves_distinct_event_uids_at_the_same_name() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.create_object("", "namespaces", None, json!({"metadata": {"name": "work"}}))?;
+        let core = ObjectKey::new("", "events", "work", "collision");
+        let alternate = event_peer(&core).unwrap();
+        let fixture = |key: &ObjectKey, uid, finalizer| events::convert(&key.group, json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"name": key.name, "namespace": key.namespace, "uid": uid, "finalizers": [finalizer]},
+        }));
+        api.store.create(core.clone(), fixture(&core, "core", "example.dev/core")).unwrap();
+        api.store.create(alternate.clone(), fixture(&alternate, "alternate", "example.dev/alternate")).unwrap();
+
+        let namespace = api.delete_named("", "namespaces", "", "work")?;
+        assert_eq!(namespace["status"]["phase"], "Terminating");
+        for (key, uid, finalizer) in [(&core, "core", "example.dev/core"), (&alternate, "alternate", "example.dev/alternate")] {
+            let mut event = api.store.get(key).unwrap();
+            assert_eq!(event["metadata"]["uid"], uid);
+            assert_eq!(event["metadata"]["finalizers"], json!([finalizer]));
+            assert!(event["metadata"]["deletionTimestamp"].is_string());
+            event["metadata"]["finalizers"] = json!([]);
+            api.update_object(&key.group, "events", event)?;
+            assert!(api.store.get(key).is_none());
+            assert!(api.get_object("", "namespaces", "", "work").is_some());
+        }
+        assert!(!api.resume_namespace_deletion(namespace)?);
         Ok(())
     }
 

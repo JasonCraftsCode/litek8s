@@ -49,12 +49,14 @@ use openraft::error::{ClientWriteError, RaftError};
 use openraft::{ChangeMembers, Config, Raft, ServerState, SnapshotPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+#[cfg(test)]
+use tokio::sync::oneshot;
+use tokio::sync::{OwnedMutexGuard, watch};
 
 use self::net::{Network, PREFIX, Peers};
 use self::types::{Command, EVENT_GUARD_GENERATION, ServerNode, TypeConfig};
 use crate::kube::server::{ApiState, Body, full};
-use crate::kube::store::{Mutation, Replicator, Store, StoreError};
+use crate::kube::store::{Mutation, MutationKind, Replicator, Store, StoreError};
 
 /// How long a write waits for a leader and a commit before giving up (the
 /// client gets a 504 and may retry; the write may still have happened).
@@ -101,11 +103,13 @@ pub struct Cluster {
     seq: AtomicU64,
     inflight: Mutex<BTreeSet<u64>>,
     store: std::sync::Weak<Store>,
-    service_writes: tokio::sync::Mutex<()>,
+    service_writes: Arc<tokio::sync::Mutex<()>>,
     reads: ReadBatcher,
     leader: watch::Receiver<bool>,
     /// Serialize membership changes with the submission of guarded entries.
     membership_lock: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    before_guarded_write: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     log: log::LogReader,
     /// Event guard requirement for the applied history.
     guard_generation: Arc<AtomicU32>,
@@ -427,6 +431,8 @@ impl Cluster {
             reads: ReadBatcher::default(),
             leader: leader_rx,
             membership_lock: Default::default(),
+            #[cfg(test)]
+            before_guarded_write: Default::default(),
             log: log_reader,
             guard_generation,
             leader_contact: AtomicU64::new(0),
@@ -622,11 +628,10 @@ impl Cluster {
         }
     }
 
-    async fn propose_with_service_ports(&self, mutation: Mutation, object: Value) -> Result<Value, StoreError> {
+    async fn propose_with_service_ports(&self, mut mutation: Mutation, object: Value) -> Result<Value, StoreError> {
         // The whole HTTP request already runs on the leader. Serialize the
-        // allocation check and proposal there. Every replica, including older
-        // versions, can then apply the same legacy mutation.
-        let _guard = self.service_writes.lock().await;
+        // allocation check and proposal there.
+        let guard = self.service_writes.clone().lock_owned().await;
         let unavailable = |why: &str| StoreError::Unavailable(why.into());
         let metrics = self.raft.metrics();
         let term = metrics.borrow().current_term;
@@ -639,15 +644,21 @@ impl Cluster {
             return Err(unavailable("timed out waiting for pending Service writes"));
         }
         let store = self.store.upgrade().ok_or_else(|| unavailable("this server is shutting down"))?;
-        store.check_service_ports(&mutation.key, &object)?;
-        self.propose_in_term(mutation, true, Some(term)).await
+        let revision_pinned = mutation.kind == MutationKind::Update && mutation.expected_rv.is_some();
+        if store.check_service_ports(&mutation.key, &object)? || !revision_pinned {
+            // A create or unconditional update can acquire a port even if
+            // the Service we checked held it. Fence the allocation at apply
+            // time in case leadership changes between the gate and submission.
+            mutation.term.get_or_insert(term);
+        }
+        self.propose_in_term(mutation, true, Some((term, guard))).await
     }
 
     async fn propose(&self, mutation: Mutation, leader_only: bool) -> Result<Value, StoreError> {
         self.propose_in_term(mutation, leader_only, None).await
     }
 
-    async fn propose_in_term(&self, mutation: Mutation, leader_only: bool, expected_term: Option<u64>) -> Result<Value, StoreError> {
+    async fn propose_in_term(&self, mutation: Mutation, leader_only: bool, service_write: Option<(u64, OwnedMutexGuard<()>)>) -> Result<Value, StoreError> {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let acked = {
             let mut inflight = self.inflight.lock().unwrap();
@@ -655,12 +666,13 @@ impl Cluster {
             *inflight.first().unwrap()
         };
         let cmd = Command { session: self.session, seq, acked, mutation };
-        let result = self.propose_command(cmd, leader_only, expected_term).await;
+        let result = self.propose_command(cmd, leader_only, service_write).await;
         self.inflight.lock().unwrap().remove(&seq);
         result
     }
 
-    async fn propose_command(&self, cmd: Command, leader_only: bool, expected_term: Option<u64>) -> Result<Value, StoreError> {
+    async fn propose_command(&self, cmd: Command, leader_only: bool, service_write: Option<(u64, OwnedMutexGuard<()>)>) -> Result<Value, StoreError> {
+        let expected_term = service_write.as_ref().map(|(term, _)| *term);
         let event_guarded = types::event_guard_generation(&cmd.mutation) != 0;
         if types::mutation_generation(&cmd.mutation) != 0 {
             // Guarded writes were constructed against a local snapshot. A
@@ -678,7 +690,8 @@ impl Cluster {
                 }
                 term
             };
-            return tokio::time::timeout(PROPOSE_TIMEOUT, self.write_guarded_command(cmd, term))
+            let guard = service_write.map(|(_, guard)| guard);
+            return tokio::time::timeout(PROPOSE_TIMEOUT, self.write_guarded_command(cmd, term, guard))
                 .await.map_err(|_| StoreError::Unavailable("timed out waiting for the write to commit".into()))??
                 .result;
         }
@@ -701,7 +714,8 @@ impl Cluster {
             if leader == Some(self.id) {
                 if event_guarded {
                     let term = expected_term.unwrap_or_else(|| self.raft.metrics().borrow().current_term);
-                    return tokio::time::timeout(remaining, self.write_guarded_command(cmd, term))
+                    let guard = service_write.map(|(_, guard)| guard);
+                    return tokio::time::timeout(remaining, self.write_guarded_command(cmd, term, guard))
                         .await.map_err(|_| StoreError::Unavailable("timed out waiting for the write to commit".into()))??
                         .result;
                 }
@@ -762,13 +776,14 @@ impl Cluster {
         }
     }
 
-    async fn write_guarded_command(&self, cmd: Command, term: u64) -> Result<ProposeAnswer, StoreError> {
+    async fn write_guarded_command(&self, cmd: Command, term: u64, service_write: Option<OwnedMutexGuard<()>>) -> Result<ProposeAnswer, StoreError> {
         let required = types::mutation_generation(&cmd.mutation);
         let needs_precondition = types::event_guard_generation(&cmd.mutation) != 0;
         let cluster = self.me.upgrade().ok_or_else(|| StoreError::Unavailable("this server is shutting down".into()))?;
-        // Keep the membership lock until Raft answers, even if the client
-        // times out or a controller drops its in-flight request.
+        // Keep both the membership lock and any Service allocation lock
+        // until Raft answers, even if the client times out.
         self.runtime.spawn(async move {
+            let _service_write = service_write;
             let _membership = cluster.membership_lock.lock().await;
             cluster.raft.with_raft_state(move |state| {
                 if state.server_state != ServerState::Leader || state.vote_ref().leader_id.term != term {
@@ -783,6 +798,14 @@ impl Cluster {
                 }
                 Ok(())
             }).await.map_err(|e| StoreError::Unavailable(e.to_string()))??;
+            #[cfg(test)]
+            {
+                let pause = cluster.before_guarded_write.lock().unwrap().take();
+                if let Some((checked, resume)) = pause {
+                    let _ = checked.send(());
+                    let _ = resume.await;
+                }
+            }
             let response = cluster.raft.client_write(cmd).await.map_err(|e| StoreError::Unavailable(e.to_string()))?;
             let result = response.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into())));
             Ok(ProposeAnswer { result, index: response.log_id.index })
@@ -1440,7 +1463,7 @@ pub async fn serve(state: &Arc<ApiState>, mut req: Request<Incoming>) -> Respons
             }
             if types::event_guard_generation(&cmd.mutation) != 0 {
                 let term = cluster.raft.metrics().borrow().current_term;
-                let answer = cluster.write_guarded_command(cmd, term).await
+                let answer = cluster.write_guarded_command(cmd, term, None).await
                     .unwrap_or_else(|error| ProposeAnswer { result: Err(error), index: 0 });
                 return json_reply(StatusCode::OK, &answer);
             }
@@ -1691,8 +1714,70 @@ mod tests {
         let term = leader.status().term;
         assert!(term > 0);
         let cmd = Command { session: 0, seq: 1, acked: 1, mutation: update };
-        assert!(matches!(leader.write_guarded_command(cmd, term - 1).await, Err(StoreError::Unavailable(_))));
+        assert!(matches!(leader.write_guarded_command(cmd, term - 1, None).await, Err(StoreError::Unavailable(_))));
         assert_eq!(store.get(&key).unwrap()["data"]["value"], 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_node_port_acquisition_conflicts_if_submitted_after_leadership_returns() -> Result<()> {
+        use crate::kube::store::ObjectKey;
+        use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Vote, raft::AppendEntriesRequest};
+
+        let (_dir, store, cluster) = test_cluster(true).await?;
+        store.set_replicator(cluster.clone());
+        let key = |name| ObjectKey::new("", "services", "default", name);
+        let service = |name, port| json!({
+            "metadata": {"name": name, "namespace": "default"},
+            "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": port}]}
+        });
+        let (checked, check_finished) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        *cluster.before_guarded_write.lock().unwrap() = Some((checked, paused));
+        let mut pending = tokio::task::spawn_blocking({
+            let store = store.clone();
+            move || store.create(key("stale"), service("stale", 32080))
+        });
+        tokio::select! {
+            checked = tokio::time::timeout(READ_TIMEOUT, check_finished) => checked??,
+            result = &mut pending => panic!("acquisition bypassed the guarded Raft submission: {result:?}"),
+        }
+
+        // Install a competing acquisition while the checked write is paused
+        // between the Raft state check and submission to the Raft core.
+        let before = cluster.raft.metrics().borrow().clone();
+        let previous = before.last_applied.unwrap();
+        let other_term = before.current_term + 1;
+        let other_leader = cluster.id.wrapping_add(1);
+        let competing = LogId::new(CommittedLeaderId::new(other_term, other_leader), previous.index + 1);
+        let mut mutation = Mutation::new(MutationKind::Create, key("winner"), Some(service("winner", 32080)), None).unwrap();
+        mutation.term = Some(other_term);
+        cluster.set_elections(false);
+        let applied = cluster.raft.append_entries(AppendEntriesRequest {
+            vote: Vote::new_committed(other_term, other_leader),
+            prev_log_id: Some(previous),
+            entries: vec![Entry { log_id: competing, payload: EntryPayload::Normal(Command {
+                session: cluster.session.wrapping_add(1), seq: 1, acked: 1, mutation,
+            }) }],
+            leader_commit: Some(competing),
+        }).await?;
+        assert!(applied.is_success());
+        assert!(cluster.wait_applied(competing.index, READ_TIMEOUT).await);
+        assert!(store.get(&key("winner")).is_some());
+        let wait = cluster.raft.wait(Some(READ_TIMEOUT));
+        wait.metrics(|m| m.current_leader != Some(cluster.id) && m.current_term == other_term, "the competing leader takes over").await?;
+        cluster.set_elections(true);
+        cluster.raft.trigger().elect().await?;
+        wait.metrics(|m| m.current_leader == Some(cluster.id) && m.current_term > other_term, "the original leader returns").await?;
+
+        resume.send(()).expect("the Service proposal is still paused");
+        let result = tokio::time::timeout(READ_TIMEOUT, pending).await??;
+        assert_eq!(result.unwrap_err(), StoreError::Conflict);
+        assert!(store.get(&key("stale")).is_none());
+        assert!(cluster.log.last_incompatible(types::SINGLE_MUTATION_GUARD).is_some_and(|index| index > competing.index));
+        assert!(matches!(store.create(key("fresh"), service("fresh", 32080)), Err(StoreError::ServicePortInUse(32080, _))));
+        store.delete(&key("winner"), None).unwrap();
+        assert_eq!(store.create(key("fresh"), service("fresh", 32080)).unwrap()["spec"]["ports"][0]["nodePort"], 32080);
         Ok(())
     }
 
