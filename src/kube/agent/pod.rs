@@ -36,8 +36,10 @@ pub(crate) enum PodMsg {
     Probe(ProbeResult),
     /// Something the worker waits for happened (an image pull finished).
     Wake,
-    /// A ConfigMap or Secret changed; refresh volumes that project it.
+    /// Refresh a projection or reconcile a pending CSI filesystem resize.
     ObjectChanged { resource: String, namespace: String, name: String },
+    /// The API feed restarted. Revisit mounted claims; a pod update does not.
+    Resync,
 }
 
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
@@ -227,6 +229,8 @@ pub(crate) async fn run<R: PodRuntime>(
     }
     let finished = matches!(s(&w.pod, "/status/phase"), "Succeeded" | "Failed");
     let mut adopted = false;
+    let mut resize_at = None;
+    let mut resize_backoff = Duration::from_secs(2);
     let mut link = agent.subscribe_link();
     let mut service_links = agent.watch_service_links();
     let deleting = |pod: &Value| pod.pointer("/metadata/deletionTimestamp").is_some_and(|v| !v.is_null());
@@ -248,12 +252,17 @@ pub(crate) async fn run<R: PodRuntime>(
             // without running the pod again or rewriting its status.
             w.release_completed_csi().await;
         } else if adopted {
+            let had_volumes = w.volumes.is_some();
             w.step().await;
+            if agent.csi.is_some() && !had_volumes && w.volumes.is_some() {
+                resize_at = Some(Instant::now());
+            }
             w.refresh_certificates().await;
             w.publish_view();
             w.report().await;
             if matches!(w.phase(), "Succeeded" | "Failed") {
                 w.release_completed_csi().await;
+                resize_at = None;
             }
         }
         let wake = w.wake_at.take();
@@ -265,7 +274,20 @@ pub(crate) async fn run<R: PodRuntime>(
                 Some(PodMsg::Died(id)) => w.on_exit(&id).await,
                 Some(PodMsg::Probe(result)) => w.on_probe(result).await,
                 Some(PodMsg::Wake) => {}
+                Some(PodMsg::Resync) => {
+                    if w.volumes.is_some() {
+                        resize_at.get_or_insert_with(Instant::now);
+                    }
+                }
                 Some(PodMsg::ObjectChanged { resource, namespace, name }) => {
+                    if resource == "persistentvolumeclaims" {
+                        if agent.csi.is_some() && namespace == w.ns && w.volumes.is_some()
+                            && crate::kube::controllers::csi::claims(&w.pod).any(|claim| claim == name)
+                        {
+                            resize_at.get_or_insert_with(Instant::now);
+                        }
+                        continue;
+                    }
                     let relevant = match resource.as_str() {
                         "clustertrustbundles" => volumes::uses_trust_bundles(&w.pod),
                         // An answer to this pod's request: `step` (no volumes
@@ -286,12 +308,26 @@ pub(crate) async fn run<R: PodRuntime>(
                 }
             },
             _ = sleep_until(wake) => {}
+            _ = sleep_until(resize_at) => {
+                resize_at = None;
+                if let Some(volumes) = &w.volumes {
+                    if super::csi::expansion::reconcile(&agent, &w.pod, volumes).await {
+                        resize_at = Some(Instant::now() + resize_backoff);
+                        resize_backoff = (2 * resize_backoff).min(Duration::from_secs(60));
+                    } else {
+                        resize_backoff = Duration::from_secs(2);
+                    }
+                }
+            }
             changed = link.changed() => {
                 if changed.is_err() {
                     break (false, false);
                 }
                 // Reconnected: send the full status again.
                 w.last_sent = None;
+                if agent.csi.is_some() && w.volumes.is_some() {
+                    resize_at = Some(Instant::now());
+                }
             }
             ready = service_links.changed() => {
                 if ready.is_err() {

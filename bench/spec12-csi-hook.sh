@@ -42,6 +42,25 @@ case "${1:-}:${2:-}:${3:-}" in
             END { print subpaths+0, published+0 }
         ' /proc/self/mountinfo"
         ;;
+    expansion:*:lk2|expansion:*:lk3)
+        action=$2
+        node=$3
+        case "$action" in
+            setup)
+                [[ $# == 4 && -f "$4" ]]
+                upload=$("$vm" ssh "$node" 'mktemp /tmp/spec12-csi-expansion.XXXXXXXX')
+                [[ "$upload" =~ ^/tmp/spec12-csi-expansion\.[a-zA-Z0-9]+$ ]]
+                trap '"$vm" ssh "$node" "rm -f $upload"' EXIT
+                "$vm" scp "$node" "$4" "$upload"
+                "$vm" ssh "$node" "sudo bash -s -- setup $upload" < "$here/csi-expansion-host.sh"
+                ;;
+            held|interrupted|grown|release|diagnostics|cleanup)
+                [[ $# == 3 ]]
+                "$vm" ssh "$node" "sudo bash -s -- $action" < "$here/csi-expansion-host.sh"
+                ;;
+            *) exit 2 ;;
+        esac
+        ;;
     local:enabled:|local:disabled:)
         [[ $# == 2 && "$profile" == bundled ]]
         "$vm" ssh lk1 "sudo bash -s -- '$2'" <<'GUEST'
@@ -61,7 +80,7 @@ GUEST
         exit 1
         ;;
     *)
-        echo 'usage: spec12-csi-hook.sh local enabled|disabled, agent stop|start NODE, or mounts count NODE POD_UID' >&2
+        echo 'usage: spec12-csi-hook.sh local enabled|disabled, agent stop|start NODE, mounts count NODE POD_UID, or expansion ACTION NODE [PROXY]' >&2
         exit 2
         ;;
 esac

@@ -673,6 +673,64 @@ pub(crate) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
     util::write_status(api, "", "persistentvolumeclaims", &bound, status)
 }
 
+pub(crate) fn supports_node_expansion(volume: &Value) -> bool {
+    s(volume, "/spec/volumeMode") != "Block"
+        && volume.pointer("/spec/csi/readOnly") != Some(&Value::Bool(true))
+        && volume.pointer("/spec/accessModes").and_then(Value::as_array).is_some_and(|modes| {
+            !modes.is_empty()
+                && modes.iter().all(|mode| matches!(mode.as_str(), Some("ReadWriteOnce" | "ReadWriteOncePod")))
+        })
+}
+
+/// Enforce the StorageClass opt-in before the external resizer sees a larger
+/// CSI claim request. A bound claim may be reduced above its recorded
+/// capacity. A claim that is not bound cannot shrink.
+pub(crate) fn validate_resize(
+    api: &ApiState,
+    old: &Value,
+    new: &Value,
+) -> Result<(), &'static str> {
+    const REQUEST: &str = "/spec/resources/requests/storage";
+    let old_raw = old.pointer(REQUEST);
+    let new_raw = new.pointer(REQUEST);
+    if old_raw == new_raw {
+        return Ok(());
+    }
+    let old_class = class(api, old);
+    let volume = api.get_object("", "persistentvolumes", "", s(old, "/spec/volumeName"));
+    let is_csi = volume.as_ref().map_or_else(
+        || old_class.as_ref().is_some_and(external_class),
+        |pv| !driver(pv).is_empty(),
+    );
+    if !is_csi {
+        return Ok(());
+    }
+    use std::cmp::Ordering;
+    let requested = new_raw.filter(|size| quantity::cmp_exact(size, &json!("0")) == Some(Ordering::Greater))
+        .ok_or("CSI claims require a positive storage request")?;
+    let order = old_raw.map_or(Some(Ordering::Greater), |previous| quantity::cmp_exact(requested, previous))
+        .ok_or("CSI storage request is invalid")?;
+    if order == Ordering::Equal {
+        return Ok(());
+    }
+    if s(old, "/status/phase") != "Bound" {
+        return Err("only bound CSI claims can be expanded");
+    }
+    if !supports_node_expansion(new) || volume.as_ref().is_some_and(|pv| !supports_node_expansion(pv)) {
+        return Err("CSI expansion requires a writable ReadWriteOnce or ReadWriteOncePod filesystem");
+    }
+    if order == Ordering::Greater {
+        if s(old, "/spec/storageClassName") != s(new, "/spec/storageClassName")
+            || !old_class.is_some_and(|class| class["allowVolumeExpansion"] == true)
+        {
+            return Err("the StorageClass must allow volume expansion");
+        }
+    } else if old.pointer("/status/capacity/storage").and_then(|size| quantity::cmp_exact(requested, size)) != Some(Ordering::Greater) {
+        return Err("the storage request must be greater than the current capacity");
+    }
+    Ok(())
+}
+
 fn update_if_changed(
     api: &ApiState,
     resource: &str,
@@ -1588,6 +1646,34 @@ mod tests {
     }
 
     #[test]
+    fn csi_expand_requires_bound_claim_and_storage_class_opt_in() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let mut class = api.create_object(
+            GROUP,
+            "storageclasses",
+            None,
+            json!({
+                "metadata": {"name": "external"}, "provisioner": "test.csi",
+            }),
+        )?;
+        let (mut claim, _) = claim_and_volume(&api, "ReadWriteOnce")?;
+        claim["spec"]["storageClassName"] = json!("external");
+        let mut new = claim.clone();
+        new["spec"]["resources"]["requests"]["storage"] = json!("2Gi");
+        assert!(validate_resize(&api, &claim, &new).is_err());
+        claim["status"] = json!({"phase": "Bound", "capacity": {"storage": "1Gi"}});
+        assert!(validate_resize(&api, &claim, &new).is_err());
+        class["allowVolumeExpansion"] = json!(true);
+        api.update_object(GROUP, "storageclasses", class)?;
+        assert!(validate_resize(&api, &claim, &new).is_ok());
+        new["status"] = claim["status"].clone();
+        assert!(validate_resize(&api, &new, &claim).is_err());
+        claim["spec"]["resources"]["requests"]["storage"] = json!("1536Mi");
+        assert!(validate_resize(&api, &new, &claim).is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn a_named_csi_volume_takes_precedence_over_a_stale_local_annotation() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
         let (claim, pv) = claim_and_volume(&api, "ReadWriteOnce")?;
@@ -1669,6 +1755,73 @@ mod tests {
     }
 
     #[test]
+    fn csi_resize_admission_keeps_exact_sizes_and_bound_recovery() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let mut class = api.create_object(
+            GROUP,
+            "storageclasses",
+            None,
+            json!({"metadata": {"name": "external"}, "provisioner": "test.csi"}),
+        )?;
+        let (mut claim, _) = claim_and_volume(&api, "ReadWriteOnce")?;
+        claim["spec"]["storageClassName"] = json!("external");
+        let mut pending_smaller = claim.clone();
+        pending_smaller["spec"]["resources"]["requests"]["storage"] = json!("512Mi");
+        assert!(validate_resize(&api, &claim, &pending_smaller).is_err());
+        let mut padded = claim.clone();
+        padded["spec"]["resources"]["requests"]["storage"] = json!("1.0000000000000000000000000000000Gi");
+        let mut padded_larger = padded.clone();
+        padded_larger["spec"]["resources"]["requests"]["storage"] = json!("2.0000000000000000000000000000000Gi");
+        assert_eq!(validate_resize(&api, &padded, &padded_larger), Err("only bound CSI claims can be expanded"));
+
+        claim["status"] = json!({"phase": "Bound", "capacity": {"storage": "1Gi"}});
+        let mut low = claim.clone();
+        low["spec"]["resources"]["requests"]["storage"] = json!("9007199254740992");
+        let mut high = low.clone();
+        high["spec"]["resources"]["requests"]["storage"] = json!("9007199254740993");
+        assert!(validate_resize(&api, &low, &high).is_err());
+        class["allowVolumeExpansion"] = json!(true);
+        api.update_object(GROUP, "storageclasses", class)?;
+        assert!(validate_resize(&api, &low, &high).is_ok());
+        assert!(validate_resize(&api, &high, &high).is_ok());
+
+        let mut requested = claim.clone();
+        requested["spec"]["resources"]["requests"]["storage"] = json!("2Gi");
+        requested["status"] = json!({"phase": "Bound", "capacity": {"storage": "1Gi"}});
+        let mut above = requested.clone();
+        above["spec"]["resources"]["requests"]["storage"] = json!("1536Mi");
+        let mut floor = requested.clone();
+        floor["spec"]["resources"]["requests"]["storage"] = json!("1Gi");
+        assert!(validate_resize(&api, &requested, &above).is_ok());
+        assert!(validate_resize(&api, &requested, &floor).is_err());
+        let mut pending = requested.clone();
+        pending["status"] = json!({"phase": "Pending"});
+        let mut pending_above = above.clone();
+        pending_above["status"] = json!({"phase": "Pending"});
+        assert!(validate_resize(&api, &pending, &pending_above).is_err());
+
+        let mut shared = claim.clone();
+        shared["spec"]["accessModes"] = json!(["ReadWriteMany"]);
+        let mut bigger_shared = shared.clone();
+        bigger_shared["spec"]["resources"]["requests"]["storage"] = json!("2Gi");
+        assert_eq!(validate_resize(&api, &shared, &bigger_shared),
+            Err("CSI expansion requires a writable ReadWriteOnce or ReadWriteOncePod filesystem"));
+        assert!(validate_resize(&api, &shared, &shared).is_ok());
+        for mode in ["ReadWriteMany", "ReadOnlyMany", "ReadWriteOnce"] {
+            let mut unsupported = requested.clone();
+            unsupported["spec"]["accessModes"] = json!([mode]);
+            if mode == "ReadWriteOnce" {
+                unsupported["spec"]["volumeMode"] = json!("Block");
+            }
+            let mut reduced = unsupported.clone();
+            reduced["spec"]["resources"]["requests"]["storage"] = json!("1536Mi");
+            assert_eq!(validate_resize(&api, &unsupported, &reduced),
+                Err("CSI expansion requires a writable ReadWriteOnce or ReadWriteOncePod filesystem"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pending_assignment_holds_a_deleted_claim_until_it_expires() -> anyhow::Result<()> {
         use crate::kube::store::ObjectKey;
 
@@ -1693,6 +1846,41 @@ mod tests {
         api.store().update(key.clone(), claim, expected).unwrap();
         super::super::local_volume::reconcile_claim(&api, "default", "data")?;
         assert!(api.store().get(&key).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_preserves_resizer_allocation_and_confirmed_capacity() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let (claim, pv) = claim_and_volume(&api, "ReadWriteOnce")?;
+        bind(&api, &claim, pv)?;
+        let claim = api
+            .get_object("", "persistentvolumeclaims", "default", "data")
+            .unwrap();
+        let status = json!({
+            "phase": "Bound",
+            "accessModes": ["ReadWriteOnce"],
+            "capacity": {"storage": "1Gi"},
+            "allocatedResources": {"storage": "2Gi"},
+            "allocatedResourceStatuses": {"storage": "NodeResizePending"},
+            "conditions": [
+                {"type": "FileSystemResizePending", "status": "True"},
+                {"type": "Resizing", "status": "True"}
+            ]
+        });
+        util::write_status(&api, "", "persistentvolumeclaims", &claim, status)?;
+        let mut pv = api.get_object("", "persistentvolumes", "", "disk").unwrap();
+        pv["spec"]["capacity"]["storage"] = json!("4Gi");
+        api.update_object("", "persistentvolumes", pv)?;
+        reconcile_claim(&api, "default", "data", true)?;
+        let status = api
+            .get_object("", "persistentvolumeclaims", "default", "data")
+            .unwrap()["status"]
+            .clone();
+        assert_eq!(status["capacity"]["storage"], "1Gi");
+        assert_eq!(status["allocatedResources"]["storage"], "2Gi");
+        assert_eq!(status["allocatedResourceStatuses"]["storage"], "NodeResizePending");
+        assert!(status["conditions"].as_array().unwrap().iter().any(|c| c["type"] == "Resizing"));
         Ok(())
     }
 

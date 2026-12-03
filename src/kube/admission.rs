@@ -176,17 +176,23 @@ fn webhook_matches(api: &ApiState, hook: &Value, a: &Attributes, obj: &Value) ->
 /// stored claim gets the sibling back, so a validator that requires the two
 /// fields to match must see that pair. A status webhook can instead rewrite
 /// the spec; that rewrite is discarded and validators see the stored spec.
-fn settle_pvc_admission(a: &Attributes<'_>, obj: &mut Value) {
+pub(super) fn settle_pvc_admission(api: &ApiState, a: &Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
     if a.operation == "DELETE" || !a.rt.group.is_empty() || a.rt.plural != "persistentvolumeclaims" {
-        return;
+        return Ok(());
     }
     if a.sub.is_some() {
         if let Some(old) = a.old {
             super::defaults::restore_stored_spec(old, obj);
         }
-        return;
+        return Ok(());
     }
     super::defaults::normalize_snapshot_source(obj);
+    if api.integrations().enable_csi && let Some(old) = a.old {
+        super::controllers::csi::validate_resize(api, old, obj).map_err(|message| {
+            ApiError::new(StatusCode::FORBIDDEN, "Forbidden", format!("persistentvolumeclaims {:?} is forbidden: {message}", a.name))
+        })?;
+    }
+    Ok(())
 }
 
 /// Run mutating then validating webhooks on `obj`; returns the (possibly
@@ -205,7 +211,7 @@ pub(crate) async fn mutate(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Va
 
 /// Validating webhooks, then validating admission policies.
 pub(crate) async fn validate(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
-    settle_pvc_admission(a, obj);
+    settle_pvc_admission(api, a, obj)?;
     webhooks(api, a, obj, false).await?;
     if matches!(a.operation, "CREATE" | "UPDATE") && super::controllers::hpa::api::versioned(a.rt) {
         super::controllers::hpa::api::validate_metric_annotation(obj).map_err(ApiError::bad_request)?;

@@ -177,8 +177,7 @@ pub enum Message {
     /// Remove a terminating local PV's runtime volume, then acknowledge it.
     VolumeReclaim { name: String, uid: String },
     VolumeReclaimed { name: String, uid: String },
-    /// A ConfigMap or Secret in a namespace with pods on this node changed:
-    /// volumes that project it are refreshed.
+    /// A projected object changed or a claim became ready for CSI node expansion.
     ObjectChanged { resource: String, namespace: String, name: String },
     /// A Service changed; `service: None` is a delete. Bundled forwarding
     /// also needs Endpoints. Both modes use Services for Pod environment variables.

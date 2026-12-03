@@ -1,6 +1,7 @@
 //! Register CSI drivers and journal filesystem mounts before driver calls,
 //! so cleanup can repeat idempotent operations after a restart.
 
+pub(super) mod expansion;
 pub(super) mod server;
 #[cfg(target_os = "linux")]
 mod subpath;
@@ -11,6 +12,7 @@ use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -39,6 +41,7 @@ struct Driver {
     client: GrpcClient,
     report: DriverReport,
     stage: bool,
+    expand: bool,
     single_node_modes: bool,
 }
 
@@ -65,6 +68,8 @@ pub(super) struct NodeVolumes {
     journal: PathBuf,
     drivers: tokio::sync::RwLock<BTreeMap<String, Arc<Driver>>>,
     operations: tokio::sync::Mutex<()>,
+    /// Mounts whose last NodeExpandVolume returned FailedPrecondition.
+    expansion_blocked: Mutex<BTreeMap<String, HashSet<String>>>,
     enabled_by_server: AtomicBool,
 }
 
@@ -75,6 +80,7 @@ impl NodeVolumes {
             journal: agent_dir.join("csi-mounts.json"),
             drivers: Default::default(),
             operations: Default::default(),
+            expansion_blocked: Default::default(),
             enabled_by_server: Default::default(),
         }
     }
@@ -176,18 +182,16 @@ impl NodeVolumes {
         );
         let caps: wire::Capabilities =
             rpc(&client, "/csi.v1.Node/NodeGetCapabilities", wire::Empty {}).await?;
-        let stage = caps
-            .capabilities
-            .iter()
-            .any(|c| c.rpc.as_ref().is_some_and(|rpc| rpc.kind == 1));
-        let single_node_modes = caps
-            .capabilities
-            .iter()
-            .any(|c| c.rpc.as_ref().is_some_and(|rpc| rpc.kind == 5));
+        let supports = |kind| {
+            caps.capabilities
+                .iter()
+                .any(|c| c.rpc.as_ref().is_some_and(|rpc| rpc.kind == kind))
+        };
         Ok(Driver {
             client,
-            stage,
-            single_node_modes,
+            stage: supports(1),
+            expand: supports(3),
+            single_node_modes: supports(5),
             report: DriverReport {
                 name: info.name.clone(),
                 node_id: node.id,
@@ -274,23 +278,7 @@ impl NodeVolumes {
         }
         self.save(&journal)?;
 
-        let modes = pv.pointer("/spec/accessModes").and_then(Value::as_array);
-        let mode = if inputs["readWriteOncePod"] == true {
-            if driver.single_node_modes { 6 } else { 1 }
-        } else if modes.is_some_and(|m| m.iter().any(|v| v == "ReadWriteMany")) {
-            5
-        } else if modes.is_some_and(|m| m.iter().any(|v| v == "ReadOnlyMany")) {
-            3
-        } else {
-            1
-        };
-        let capability = wire::VolumeCapability {
-            mount: Some(wire::Mount {
-                fs_type: s(pv, "/spec/csi/fsType").into(),
-                flags: strings(pv.pointer("/spec/mountOptions")),
-            }),
-            access: Some(wire::Capability { kind: mode }),
-        };
+        let capability = driver.volume_capability(pv, inputs["readWriteOncePod"] == true);
         let mut context = string_map(pv.pointer("/spec/csi/volumeAttributes"));
         let publish_context = string_map(inputs.pointer("/publishContext"));
         if driver.stage {
@@ -439,6 +427,7 @@ impl NodeVolumes {
                 ensure_unmounted_tree(Path::new(&mount.target))?;
                 journal[index].unpublished = true;
                 self.save(&journal)?;
+                self.clear_expansion_block(&mount, &journal);
                 let _ = std::fs::remove_dir(&mount.target);
             } else {
                 ensure_unmounted_tree(Path::new(&mount.target))?;
@@ -534,6 +523,28 @@ impl NodeVolumes {
         )?
         .sync_all()?;
         Ok(())
+    }
+}
+
+impl Driver {
+    fn volume_capability(&self, pv: &Value, exclusive: bool) -> wire::VolumeCapability {
+        let modes = pv.pointer("/spec/accessModes").and_then(Value::as_array);
+        let mode = if exclusive {
+            if self.single_node_modes { 6 } else { 1 }
+        } else if modes.is_some_and(|m| m.iter().any(|v| v == "ReadWriteMany")) {
+            5
+        } else if modes.is_some_and(|m| m.iter().any(|v| v == "ReadOnlyMany")) {
+            3
+        } else {
+            1
+        };
+        wire::VolumeCapability {
+            mount: Some(wire::Mount {
+                fs_type: s(pv, "/spec/csi/fsType").into(),
+                flags: strings(pv.pointer("/spec/mountOptions")),
+            }),
+            access: Some(wire::Capability { kind: mode }),
+        }
     }
 }
 

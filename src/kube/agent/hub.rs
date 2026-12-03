@@ -264,10 +264,11 @@ impl AgentHub {
             .await;
         let policies = features.iter().any(|f| f == netpol::FEATURE);
         let guards = features.iter().any(|f| f == netpol::GUARD_FEATURE);
+        let csi = api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE);
         let volume_reclaim = features.iter().any(|f| f == super::protocol::VOLUME_RECLAIM_FEATURE);
         let snapshot_frame_limit = service_snapshot.then_some(super::protocol::MAX_FRAME);
         let feed_task = tokio::spawn(feed_pods(
-            api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), volume_reclaim, snapshot_frame_limit,
+            api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), volume_reclaim, snapshot_frame_limit, csi,
         ));
 
         let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
@@ -726,6 +727,7 @@ async fn feed_pods(
     policies: Option<bool>,
     volume_reclaim: bool,
     snapshot_frame_limit: Option<usize>,
+    csi: bool,
 ) {
     let mut sent: HashMap<String, Value> = HashMap::new();
     let track_services = api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
@@ -839,7 +841,12 @@ async fn feed_pods(
                 return;
             }
         }
-        if !links_pending && tx.send(Frame::Control(Message::SyncDone)).await.is_err() {
+        let sync = if links_pending {
+            csi.then_some(Message::Resync)
+        } else {
+            Some(Message::SyncDone)
+        };
+        if let Some(sync) = sync && tx.send(Frame::Control(sync)).await.is_err() {
             return;
         }
         let mut reclaim = ReclaimFeed::default();
@@ -957,9 +964,22 @@ async fn feed_pods(
                     peers = now;
                     Message::Peers { peers: peers.0.clone(), relay: peers.1 }
                 }
-                ("", resource @ ("configmaps" | "secrets")) if event.event != EventType::Deleted => {
+                ("", resource @ ("configmaps" | "secrets" | "persistentvolumeclaims"))
+                    if event.event != EventType::Deleted
+                        && (resource != "persistentvolumeclaims"
+                            || (csi && super::csi::expansion::node_resize_requested(&event.object))) =>
+                {
                     let ns = &event.key.namespace;
-                    if !namespaces.get(ns).is_some_and(|n| *n > 0) {
+                    let owns_namespace = namespaces.get(ns).is_some_and(|count| *count > 0);
+                    // A reconnect can have running workers whose ordinary Pod
+                    // upserts are held by Service replay. Use the current
+                    // assignment to deliver resize events to those workers.
+                    let has_held_consumer = !owns_namespace && links_pending && resource == "persistentvolumeclaims"
+                        && api.store().list("", "pods", Some(ns)).0.iter().any(|pod| {
+                            util::s(pod, "/spec/nodeName") == node && util::is_active(pod)
+                                && crate::kube::controllers::csi::claims(pod).any(|claim| claim == event.key.name)
+                        });
+                    if !owns_namespace && !has_held_consumer {
                         continue;
                     }
                     Message::ObjectChanged { resource: resource.to_string(), namespace: ns.clone(), name: event.key.name.clone() }
@@ -1124,6 +1144,7 @@ async fn handle_message(
 fn lookup(api: &ApiState, node: &str, resource: &str, namespace: &str, name: &str) -> Option<Value> {
     match resource {
         "csi-volume-context" if api.integrations().enable_csi => super::csi::server::volume_context(api, node, namespace, name),
+        super::csi::expansion::RESOURCE if api.integrations().enable_csi => super::csi::expansion::handle(api, node, namespace, name),
         // `name`: a `clusterTrustBundle` projection (JSON).
         "clustertrustbundles" => Some(trust_bundles(api, &serde_json::from_str(name).ok()?)),
         "podcertificaterequests" => {
@@ -1547,7 +1568,7 @@ mod tests {
             "spec": {"nodeName": "n1"},
         })).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, true, Some(512)));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, true, Some(512), false));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if matches!(rx.recv().await.unwrap(), Frame::Control(Message::SyncDone)) {
@@ -1628,7 +1649,9 @@ mod tests {
 
     #[tokio::test]
     async fn reconnect_forwards_already_terminating_pods_during_a_service_snapshot_hold() {
-        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.test_enable_csi();
+        let api = Arc::new(api);
         let (key, service) = large_service_link();
         api.store().create(key, service).unwrap();
         let deleting = "2026-12-01T00:00:00Z";
@@ -1640,13 +1663,30 @@ mod tests {
                 "status": {"phase": "Running"},
             })).unwrap();
         }
+        let claim_key = ObjectKey::new("", "persistentvolumeclaims", "mounted", "data");
+        let mut pvc = api.store().create(claim_key.clone(), json!({
+            "metadata": {"name": "data", "namespace": "mounted"}, "status": {"phase": "Bound"},
+        })).unwrap();
+        api.store().create(ObjectKey::new("", "pods", "mounted", "running"), json!({
+            "metadata": {"name": "running", "namespace": "mounted", "uid": "running"},
+            "spec": {"nodeName": "n1", "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]},
+            "status": {"phase": "Running"},
+        })).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
-        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512)));
+        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), true));
         assert!(futures_util::poll!(&mut feed).is_pending());
         assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::Peers { .. })));
         assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::ServiceSnapshot { more: true, .. })));
         assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::PodUpsert { pod })
             if util::uid(&pod) == "already-terminating" && util::is_deleting(&pod)));
+        assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::Resync)));
+        assert!(rx.is_empty());
+
+        pvc["status"]["allocatedResourceStatuses"]["storage"] = json!("NodeResizePending");
+        api.store().update(claim_key, pvc, None).unwrap();
+        assert!(futures_util::poll!(&mut feed).is_pending());
+        assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::ObjectChanged { resource, namespace, name })
+            if resource == "persistentvolumeclaims" && namespace == "mounted" && name == "data"));
         assert!(rx.is_empty());
 
         let mut later = api.get_object("", "pods", "default", "later-terminating").unwrap();
@@ -1667,7 +1707,7 @@ mod tests {
             "spec": {"nodeName": "n1"},
         })).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
-        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512)));
+        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false));
         assert!(futures_util::poll!(&mut feed).is_pending());
         let mut initial = Vec::new();
         while let Ok(frame) = rx.try_recv() {
@@ -1748,7 +1788,7 @@ mod tests {
         let old_pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
         let uid = util::uid(&old_pod);
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(frame) = rx.recv().await {
                 if matches!(frame, Frame::Control(Message::SyncDone)) {
@@ -1774,7 +1814,7 @@ mod tests {
         let mut pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
         let uid = util::uid(&pod);
         let (tx, mut rx) = mpsc::channel(1);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512)));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Frame::Control(Message::PodUpsert { .. }) = rx.recv().await.unwrap() {
@@ -1820,7 +1860,7 @@ mod tests {
         let finished = put_pod(&api, finished);
         let cascaded = put_pod(&api, pod("cascaded", "n1", "web", "10.42.0.6"));
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false));
         let server = tokio::spawn(crate::kube::serve_listener(api, listener));
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(frame) = rx.recv().await {

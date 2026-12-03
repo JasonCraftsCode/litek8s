@@ -5976,6 +5976,7 @@ impl ApiState {
         };
         let without_webhooks = |mut obj: Value| {
             enforce_effective_pod_affinity(&attrs, &mut obj)?;
+            admission::settle_pvc_admission(self, &attrs, &mut obj)?;
             admission::validating_policies(self, &attrs, &obj)?;
             Ok(obj)
         };

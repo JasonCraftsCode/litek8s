@@ -208,7 +208,7 @@ pub(in crate::kube::agent) fn volume_context(
     Some(result)
 }
 
-fn secret(api: &ApiState, reference: &Value) -> Option<Map<String, Value>> {
+pub(super) fn secret(api: &ApiState, reference: &Value) -> Option<Map<String, Value>> {
     let namespace = s(reference, "/namespace");
     let name = s(reference, "/name");
     if namespace.is_empty() || name.is_empty() {
