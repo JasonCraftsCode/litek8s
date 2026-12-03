@@ -35,6 +35,7 @@ use crate::integrations::CloudProvider;
 use crate::kube::certificates;
 use crate::kube::controllers::{local_volume, util};
 use crate::kube::server::{ApiError, ApiState};
+use crate::kube::service::endpoint_slice_service;
 use crate::kube::store::EventType;
 
 /// What a relayed stream delivers to the API handler.
@@ -1055,6 +1056,14 @@ async fn feed_pods(
                 }
             }
         } else {
+            let slices = if bundled_services { api.store().list("discovery.k8s.io", "endpointslices", None).0 } else { Vec::new() };
+            let mut service_slices: HashMap<_, Vec<_>> = HashMap::new();
+            for slice in &slices {
+                let name = endpoint_slice_service(slice);
+                if !name.is_empty() {
+                    service_slices.entry((util::s(slice, "/metadata/namespace"), name)).or_default().push(slice);
+                }
+            }
             for svc in &services {
                 let (ns, name) = util::ns_name(svc);
                 if name.is_empty() {
@@ -1064,7 +1073,10 @@ async fn feed_pods(
                     namespace: ns.clone(),
                     name: name.clone(),
                     service: Some(svc.clone()),
-                    endpoints: if bundled_services { api.get_object("", "endpoints", &ns, &name) } else { None },
+                    endpoints: if bundled_services {
+                        let slices = service_slices.get(&(ns.as_str(), name.as_str()));
+                        bundled_endpoints(&api, &ns, &name, slices.into_iter().flatten().copied())
+                    } else { None },
                 };
                 if track_services {
                     let key = (ns, name);
@@ -1233,6 +1245,20 @@ async fn feed_pods(
                     }
                     service_update(&api, &event.key.namespace, &event.key.name, bundled_services)
                 }
+                ("discovery.k8s.io", "endpointslices") if bundled_services => {
+                    let name = endpoint_slice_service(&event.object);
+                    let previous = (event.event == EventType::Modified).then(|| api.store().previous_object(&event)).flatten();
+                    if let Some(old_name) = previous.as_ref().map(endpoint_slice_service)
+                        .filter(|old_name| !old_name.is_empty() && *old_name != name)
+                        && tx.send(Frame::Control(service_update(&api, &event.key.namespace, old_name, true))).await.is_err()
+                    {
+                        return;
+                    }
+                    if name.is_empty() {
+                        continue;
+                    }
+                    service_update(&api, &event.key.namespace, name, true)
+                }
                 ("", "nodes") => {
                     let now = peer_snapshot(&api, &node);
                     if now == peers {
@@ -1344,11 +1370,34 @@ fn service_link_object(service: &Value) -> Value {
 }
 
 fn service_update(api: &ApiState, ns: &str, name: &str, bundled: bool) -> Message {
+    let service = api.get_object("", "services", ns, name);
+    let endpoints = if bundled && service.is_some() {
+        let (slices, _) = api.store().list("discovery.k8s.io", "endpointslices", Some(ns));
+        bundled_endpoints(api, ns, name, slices.iter().filter(|slice| endpoint_slice_service(slice) == name))
+    } else { None };
     Message::ServiceUpdate {
         namespace: ns.to_string(),
         name: name.to_string(),
-        service: api.get_object("", "services", ns, name),
-        endpoints: if bundled { api.get_object("", "endpoints", ns, name) } else { None },
+        service,
+        endpoints,
+    }
+}
+
+/// Keep the Endpoints-shaped agent payload usable by older nodes. Each slice
+/// becomes one subset, so its ports are associated only with its own addresses.
+fn bundled_endpoints<'a>(api: &ApiState, ns: &str, name: &str, slices: impl Iterator<Item = &'a Value>) -> Option<Value> {
+    let subsets: Vec<_> = slices.filter(|slice| slice["addressType"] == "IPv4").map(|slice| {
+        let addresses: Vec<_> = crate::kube::dns::ready_slice_endpoints(slice).flat_map(|endpoint| {
+            crate::kube::dns::slice_ips(endpoint).filter(|ip| ip.is_ipv4()).map(|ip| {
+                json!({"ip": ip.to_string(), "nodeName": endpoint["nodeName"]})
+            })
+        }).collect();
+        json!({"addresses": addresses, "ports": slice["ports"]})
+    }).collect();
+    if subsets.is_empty() {
+        api.get_object("", "endpoints", ns, name)
+    } else {
+        Some(json!({"subsets": subsets}))
     }
 }
 
@@ -2129,6 +2178,49 @@ mod tests {
         let got: Vec<_> = updates.into_iter().map(|(namespace, name, service)| (namespace, name, service.expect("listed service"))).collect();
         assert_eq!(got, expected);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn bundled_service_updates_follow_slice_changes() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        for name in ["web", "other"] {
+            api.create_object("", "services", Some("default"), json!({
+                "metadata": {"name": name}, "spec": {"ports": [{"name": "http", "port": 80}]},
+            })).unwrap();
+        }
+        let mut slice = api.create_object("discovery.k8s.io", "endpointslices", Some("default"), json!({
+            "metadata": {"name": "slice", "labels": {"kubernetes.io/service-name": "web"}},
+            "addressType": "IPv4", "ports": [{"name": "http", "port": 8080}],
+            "endpoints": [
+                {"addresses": ["10.42.1.4"], "nodeName": "worker"},
+                {"addresses": ["10.42.1.5"], "conditions": {"ready": false}},
+            ],
+        })).unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let feed = tokio::spawn(feed_pods(api.clone(), "worker".into(), tx, None, false, None, false));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let expected = json!([{"ip": "10.42.1.4", "nodeName": "worker"}]);
+            let mut synced = false;
+            while let Some(frame) = rx.recv().await {
+                match frame {
+                    Frame::Control(Message::ServiceUpdate { name, endpoints: Some(endpoints), .. }) if name == "web" => {
+                        assert_eq!(endpoints["subsets"][0]["addresses"], expected);
+                        synced = true;
+                    }
+                    Frame::Control(Message::SyncDone) => break,
+                    _ => {}
+                }
+            }
+            assert!(synced);
+            slice["metadata"]["labels"]["kubernetes.io/service-name"] = json!("other");
+            api.update_object("discovery.k8s.io", "endpointslices", slice).unwrap();
+            assert!(matches!(rx.recv().await, Some(Frame::Control(Message::ServiceUpdate { name, endpoints: None, .. })) if name == "web"));
+            assert!(matches!(rx.recv().await, Some(Frame::Control(Message::ServiceUpdate { name, endpoints: Some(endpoints), .. }))
+                if name == "other" && endpoints["subsets"][0]["addresses"] == expected));
+            api.delete_named("discovery.k8s.io", "endpointslices", "default", "slice").unwrap();
+            assert!(matches!(rx.recv().await, Some(Frame::Control(Message::ServiceUpdate { name, endpoints: None, .. })) if name == "other"));
+        }).await.unwrap();
+        feed.abort();
     }
 
     #[tokio::test]

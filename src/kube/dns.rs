@@ -373,14 +373,14 @@ fn array<'a>(obj: &'a Value, path: &str) -> &'a [Value] {
 
 fn service_slices(api: &ApiState, ns: &str, svc: &str) -> Vec<Value> {
     let (slices, _) = api.store().list("discovery.k8s.io", "endpointslices", Some(ns));
-    slices.into_iter().filter(|slice| util::s(slice, "/metadata/labels/kubernetes.io~1service-name") == svc).collect()
+    slices.into_iter().filter(|slice| super::service::endpoint_slice_service(slice) == svc).collect()
 }
 
-fn ready_slice_endpoints(slice: &Value) -> impl Iterator<Item = &Value> {
+pub(super) fn ready_slice_endpoints(slice: &Value) -> impl Iterator<Item = &Value> {
     array(slice, "/endpoints").iter().filter(|ep| ep.pointer("/conditions/ready").and_then(Value::as_bool).unwrap_or(true))
 }
 
-fn slice_ips(endpoint: &Value) -> impl Iterator<Item = IpAddr> {
+pub(super) fn slice_ips(endpoint: &Value) -> impl Iterator<Item = IpAddr> {
     array(endpoint, "/addresses").iter().filter_map(|a| a.as_str()?.parse().ok())
 }
 

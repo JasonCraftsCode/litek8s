@@ -1,6 +1,6 @@
 //! The node's service proxy (what kube-proxy does).
 //!
-//! The API server pushes every Service with its Endpoints over the agent
+//! The API server pushes every Service with its backends over the agent
 //! connection. From them the agent keeps, after a short debounce:
 //!
 //! - ClusterIPs: one NAT chain of DNAT rules (spread over the ready
@@ -425,22 +425,24 @@ fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
     v.pointer(ptr).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// Ready backends for one Service port, by its name or number.
+/// Ready backends for one Service port, matched by name and protocol.
 fn backends(svc_port: &Value, endpoints: Option<&Value>, node: Option<&str>) -> Vec<Backend> {
     let name = s(svc_port, "/name");
+    let protocol = crate::kube::store::service_port_protocol(svc_port);
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for subset in endpoints.and_then(|e| e.get("subsets")).and_then(Value::as_array).into_iter().flatten() {
-        let ports = subset.get("ports").and_then(Value::as_array).cloned().unwrap_or_default();
-        let port = ports
-            .iter()
-            .find(|p| s(p, "/name") == name)
-            .or_else(|| (ports.len() == 1).then(|| &ports[0]))
-            .and_then(|p| p.get("port").and_then(Value::as_u64));
+        let port = subset.get("ports").and_then(Value::as_array).into_iter().flatten()
+            .find(|p| s(p, "/name") == name && crate::kube::store::service_port_protocol(p) == protocol)
+            .and_then(|p| service::port_number(p, "/port"));
         let Some(port) = port else { continue };
         for addr in subset.get("addresses").and_then(Value::as_array).into_iter().flatten() {
-            if let Some(ip) = addr.get("ip").and_then(Value::as_str).filter(|_| node.is_none_or(|node| s(addr, "/nodeName") == node)) {
+            if let Some(ip) = addr.get("ip").and_then(Value::as_str)
+                && node.is_none_or(|node| s(addr, "/nodeName") == node)
+                && seen.insert((ip, port))
+            {
                 let backend_node = addr.get("nodeName").and_then(Value::as_str).map(str::to_string);
-                out.push(Backend { ip: ip.to_string(), port: port as u16, node: backend_node });
+                out.push(Backend { ip: ip.to_string(), port, node: backend_node });
             }
         }
     }
@@ -1259,6 +1261,27 @@ mod tests {
         assert_eq!(proxy.port_target(30080, PortKind::NodePort, [192, 0, 2, 1].into(), None).backends.len(), 2);
         proxy.update("ns".into(), "web".into(), None, None);
         assert!(!proxy.rules(None).contains("DNAT"));
+    }
+
+    #[test]
+    fn distinct_subsets_only_route_their_matching_ports() {
+        let proxy = Proxy::default();
+        let svc = json!({"spec": {"clusterIP": "10.43.0.20", "ports": [
+            {"name": "a", "port": 80}, {"name": "b", "port": 81}
+        ]}});
+        let endpoints = json!({"subsets": [
+            {"addresses": [{"ip": "10.42.1.2"}], "ports": [{"name": "a", "port": 8090}]},
+            {"addresses": [{"ip": "10.42.2.2"}], "ports": [{"name": "b", "port": 8090}]},
+            {"addresses": [{"ip": "10.42.3.2"}], "ports": [{"name": "a", "port": 8090, "protocol": "UDP"}]},
+            {"addresses": [{"ip": "10.42.1.2"}], "ports": [{"name": "a", "port": 8090}]},
+        ]});
+        proxy.update("ns".into(), "web".into(), Some(svc), Some(endpoints));
+        let rules = proxy.rules(None);
+        let routes: Vec<_> = rules.lines().filter(|line| line.contains("--to-destination")).collect();
+        assert_eq!(routes, [
+            "-A LITEK8S-SERVICES -d 10.43.0.20/32 -p tcp -m tcp --dport 80 -j DNAT --to-destination 10.42.1.2:8090",
+            "-A LITEK8S-SERVICES -d 10.43.0.20/32 -p tcp -m tcp --dport 81 -j DNAT --to-destination 10.42.2.2:8090",
+        ]);
     }
 
     #[test]

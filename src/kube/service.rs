@@ -4,6 +4,10 @@ use serde_json::Value;
 
 use crate::integrations::LoadBalancerOwner;
 
+pub(super) fn endpoint_slice_service(slice: &Value) -> &str {
+    super::controllers::util::s(slice, "/metadata/labels/kubernetes.io~1service-name")
+}
+
 pub(crate) fn is_load_balancer(service: &Value) -> bool {
     service.pointer("/spec/type").and_then(Value::as_str) == Some("LoadBalancer")
 }

@@ -204,7 +204,8 @@ pub enum Message {
     /// A projected object changed or a claim became ready for CSI node expansion.
     ObjectChanged { resource: String, namespace: String, name: String },
     /// A Service changed; `service: None` is a delete. Bundled forwarding
-    /// also needs Endpoints. Both modes use Services for Pod environment variables.
+    /// also needs backends in the shape of Endpoints. Both modes use Services
+    /// for Pod environment variables.
     ServiceUpdate {
         namespace: String,
         name: String,
