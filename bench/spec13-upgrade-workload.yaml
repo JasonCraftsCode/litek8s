@@ -1,0 +1,55 @@
+apiVersion: upgrade.spec13.litek8s.test/v1
+kind: UpgradeRecord
+metadata:
+  name: saved
+spec:
+  message: persisted custom object
+  replicas: 2
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: stored
+immutable: true
+data:
+  message: persisted config
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+spec:
+  storageClassName: local-path
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 16Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: spec13-upgrade}
+  template:
+    metadata:
+      labels: {app: spec13-upgrade}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: lk2}
+      terminationGracePeriodSeconds: 1
+      volumes:
+      - name: data
+        persistentVolumeClaim: {claimName: data}
+      containers:
+      - name: app
+        image: busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+        command: [sleep, '86400']
+        env:
+        - name: UPGRADE_MESSAGE
+          valueFrom:
+            configMapKeyRef: {name: stored, key: message}
+        volumeMounts:
+        - name: data
+          mountPath: /data

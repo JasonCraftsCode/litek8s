@@ -68,7 +68,32 @@ Reuse Spec 12's paired method. Run base against base on each footprint fixture b
 - Run the full Rust test suite from the final revision and use the exact qualified release binary (PGO if adopted, otherwise standard release, matching `release.yml`) for the binary-driven checks, including the compatibility corpus, release smoke and upgrade tests, and upstream Kubernetes conformance. Verify the shipping server and node version metadata reports `v1.37.3+litek8s`. At the v1.37.3 pin, require all **462 distinct expected specs to pass**, with zero failed, missing, or runtime-skipped specs across the two phases. Repeat from a fresh cluster to confirm reproducibility.
 - Rerun the completed Spec 12 bundled workflow catalog with its pinned clients and require all mandatory workflows to pass with no score regression against the final post-Spec 12 score. Re-verify affected post-Spec 12 external and integration paths (at minimum DRA, CSI, CRI/CNI, and APF where v1.37 schema or API changes touch them). Run the affected performance comparisons against the recorded pre-Spec 13 baseline. Keep `kubectl v1.33.13` as a legacy workflow check and exercise `kubectl v1.37.3` with the v1.37 suite and the API compatibility corpus; if a v1.37 conformance requirement conflicts with a `kubectl v1.33.13` client quirk, v1.37 behavior takes precedence.
 - Require the qualified release binary to pass the 512-MiB bundled workload on attached storage with no unexplained footprint regression against the pre-Spec 13 baseline, and report the 1-GiB benchmark alongside the historical v0.2.1 figures. Publish the final graphs and retained evidence with the release qualification.
-- Verify an upgrade from the pre-Spec 13 release/revision of an existing litek8s installation. Check stored objects, CRDs, workloads, and local PVC data, including a restart after the upgrade, and confirm pre-existing Pods without v1.37 fields (`observedGeneration`, resize status) do not trigger spurious restarts or validation errors. Exercise HA restart and recovery when storage or controller coordination changes affect that path.
+- Run the [bundled live upgrade check](#bundled-live-upgrade-check) from the accepted pre-Spec 13 revision. Exercise HA restart and recovery when storage or controller coordination changes affect that path.
 - Publish the release revision, profile, exact suite version, commands, and artifacts in [compat/CONFORMANCE.md](../../compat/CONFORMANCE.md). Update the public compatibility claims and the conformance runner's default after qualification. Use the test record to scope the claims to the verified runtime and platform.
 
 Formal CNCF certification is a separate submission after qualification. If pursuing it, confirm the submission category for litek8s' Rust implementation, then use Sonobuoy or Hydrophone to collect the required files on the release candidate. Follow CNCF's instructions for reproducible installation and submission. [CNCF submission instructions](https://github.com/cncf/k8s-conformance/blob/master/instructions.md) · [CNCF product categories](https://github.com/cncf/k8s-conformance/blob/master/faq.md)
+
+### Bundled live upgrade check
+
+Run from the repository root on a host that can run the Spec 12 local QEMU fixture. Put `kubectl v1.33.13`, `jq`, `shasum`, and GNU `timeout` (or `gtimeout`) on `PATH` along with the fixture's VM and SSH tools. [Spec 12 VM fixture](../../bench/vm.sh)
+
+Set `BASELINE_BIN` to the executable Linux binary for the guest architecture from accepted revision `5e3332fc440edd86df1f4e0ffa89d8fee2098add` (`litek8s 0.2.26` built with release settings). Set `CANDIDATE_BIN` to the final shipping candidate and `CANDIDATE_REV` to its full Git revision. Set `BASELINE_SHA256` and `CANDIDATE_SHA256` to the expected hashes of the extracted executables from trusted build records that associate each hash with its source revision. Release builds expose the package version, so the build records establish source provenance.
+
+```bash
+BENCH_VM_ARCH=amd64 bench/spec13-upgrade.sh \
+  "$BASELINE_BIN" "$BASELINE_SHA256" \
+  "$CANDIDATE_BIN" "$CANDIDATE_SHA256" "$CANDIDATE_REV" \
+  "$PWD/spec13-upgrade-result"
+```
+
+Choose a new result directory for every run. The runner provisions its own three VMs and API tunnel in fresh scratch space. The defaults are API port `27453`, SSH ports `3451`–`3453`, and LAN hub port `48860`. Set `SPEC12_API_PORT`, `SPEC12_SSH_BASE`, and `BENCH_LAN_PORT` to free ports when running fixtures concurrently. Set `BENCH_VM_ARCH=arm64` for arm64 binaries. Set `BENCH_IMAGE_SHA256` to verify the Ubuntu guest base image against a known digest.
+
+The check seeds a CRD with a validated custom object, a ConfigMap, and a single-replica Deployment on `lk2` with a built-in local claim. It verifies the VM binaries on disk and in the running processes, swaps the server and worker binaries in place, and restarts the server and workers again after the upgrade. It checks exact `v1.37.3+litek8s` API and Node version metadata and CRD schema enforcement. The new API must accept a metadata update to the original Pod before its worker is upgraded. The Pod must keep its UID, process start time, container ID and restart count through both restart sequences. The Deployment then replaces the Pod and must recover with the same PVC/PV identity and sentinel checksum. This fixture exercises the single-server WAL profile. Run the HA check separately when required.
+
+Retain the result directory with its artifact hashes, VM shape and image hash, phase snapshots, process checks, PVC probes and teardown result. A successful run records `phase=passed`, `check_exit=0`, and `teardown_exit=0` in `result.txt`. If teardown fails, the runner prints the scratch path and retains it for fixture recovery.
+
+```bash
+bash -n bench/spec13-upgrade.sh
+shellcheck -x bench/spec13-upgrade.sh
+python3 bench/test-spec13-upgrade.py
+```
