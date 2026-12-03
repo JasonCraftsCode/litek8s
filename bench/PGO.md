@@ -111,6 +111,18 @@ runs the same five measurements with those binaries. Use
 `bench/pgo-report.py --paired "$out" trial` for the report. The existing
 `pair` command runs only the single-node case.
 
+For stripped benchmark binaries, save the matching executables before
+removing symbols. For link-time stripping, keep the Rust build flags and
+profile fixed, and replay the same linker call with symbol stripping
+omitted to capture the companion. Verify the original linker call produces
+the measured executable's checksum. Changing Cargo's strip profile between
+builds can also change LLVM profile matching.
+
+Measure the two companion files in bytes and pass the sizes in base, head
+order to `bench/pgo-report.py --paired --unstripped-bytes "$base_bytes" "$head_bytes" "$out" trial`.
+The report includes both sizes when supplied and uses the measured executable
+size for existing runs.
+
 Use the same raw profiles to test the effect of including crun-shim
 training. Build `optimize-core` from the four non-shim profiles, then compare
 it with the normal five-profile `optimize` binary.

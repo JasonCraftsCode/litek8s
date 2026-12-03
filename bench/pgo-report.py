@@ -12,6 +12,8 @@ parser.add_argument("tag", help="tag passed to the comparison runner")
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--paired", action="store_true", help="report pgo-run.sh pair or pair-all")
 mode.add_argument("--shim", action="store_true", help="report pgo-run.sh compare-shim")
+parser.add_argument("--unstripped-bytes", type=int, nargs=2, metavar=("BEFORE", "AFTER"),
+                    help="sizes of matching builds with symbols retained, in bytes")
 args = parser.parse_args()
 results_dir = args.build_dir / "results"
 
@@ -126,7 +128,15 @@ if all(role in pgo_memory for role in ordering) and not args.paired:
         print(f"\nPGO {phase} PSS order: {'observed' if observed else 'failed'} ({sizes}).")
 
 before, after = (args.build_dir.joinpath(name).stat().st_size for name in (baseline, candidate))
-if args.paired:
+if args.unstripped_bytes:
+    before_unstripped, after_unstripped = args.unstripped_bytes
+    if before_unstripped < before or after_unstripped < after:
+        parser.error("unstripped sizes must be at least the sizes of the measured executables")
+    print(f"\n| Executable size (bytes) | {before_label} | {after_label} | Change |")
+    print("|---|---:|---:|---:|")
+    print(f"| Stripped | {before} | {after} | {after-before:+d} |")
+    print(f"| Unstripped | {before_unstripped} | {after_unstripped} | {after_unstripped-before_unstripped:+d} |")
+elif args.paired:
     print("\n| Executable size (bytes) | Base | Head | Change |")
     print("|---|---:|---:|---:|")
     print(f"| File size | {before} | {after} | {after-before:+d} |")
