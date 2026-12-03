@@ -730,6 +730,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             cluster_cidr: state.network.cluster_cidr.clone(),
             pod_routes_owner: state.integrations.pod_routes_owner,
             node_ip: node_ip.clone(),
+            provided_node_ip: config.node_ip,
             wireguard_port: config.wireguard_port.filter(|_| config.node_integrations.pod_network == super::agent::PodNetworkMode::Builtin),
             external_ip: config.node_external_ip.map(|ip| ip.to_string()),
             loadbalancer_ports: config.loadbalancer_ports,
@@ -5512,9 +5513,11 @@ mod tests {
         let auth = format!("Bearer {}", api.join_secret());
         let password = "0123456789abcdef0123";
         let join = || join::handle_join(&api, &auth, password, br#"{"node":"worker","providedNodeIP":"192.0.2.1"}"#);
-        let joined = join()?;
+        let joined = join::handle_join(&api, &auth, password, br#"{"node":"worker"}"#)?;
         let get = || api.get_object("", "nodes", "", "worker").unwrap();
-        assert_eq!(get()["metadata"]["annotations"]["alpha.kubernetes.io/provided-node-ip"], "192.0.2.1");
+        assert!(get()["metadata"]["annotations"][join::PROVIDED_NODE_IP].is_null());
+        assert_eq!(join()?["podCidr"], joined["podCidr"]);
+        assert_eq!(get()["metadata"]["annotations"][join::PROVIDED_NODE_IP], "192.0.2.1");
         let uninitialized = json!({"key": "node.cloudprovider.kubernetes.io/uninitialized", "value": "true", "effect": "NoSchedule"});
         assert_eq!(get()["spec"]["taints"], json!([uninitialized]));
         let mut announced = json!({
@@ -5566,11 +5569,12 @@ mod tests {
         announced["metadata"]["labels"]["kubernetes.io/arch"] = json!("arm64");
         announced["metadata"]["labels"]["beta.kubernetes.io/arch"] = json!("arm64");
         announced["metadata"]["labels"]["cloud.example/keep"] = json!("stale");
+        announced["metadata"]["annotations"][join::PROVIDED_NODE_IP] = json!("192.0.2.3");
         let mut expected_labels = initialized["metadata"]["labels"].clone();
         for key in ["kubernetes.io/arch", "beta.kubernetes.io/arch", "kubernetes.io/os", "beta.kubernetes.io/os"] {
             expected_labels[key] = announced["metadata"]["labels"][key].clone();
         }
-        let (mut client, connection) = mock_agent(api.clone(), announced).await?;
+        let (mut client, connection) = mock_agent(api.clone(), announced.clone()).await?;
         mock_agent_until(&mut client, |m| matches!(m, Message::SyncDone)).await?;
         let check_provider = |node: &Value| {
             assert_eq!(node["metadata"]["uid"], initialized["metadata"]["uid"]);
@@ -5589,6 +5593,18 @@ mod tests {
         let ready = get();
         assert_eq!(ready["status"]["conditions"][0]["status"], "True");
         check_provider(&ready);
+        drop(client);
+        connection.await??;
+
+        // If the Node was deleted while the agent was disconnected, Hello
+        // must publish the explicit address on the new bootstrap object.
+        api.store().delete(&ObjectKey::new("", "nodes", "", "worker"), None).unwrap();
+        let (mut client, connection) = mock_agent(api.clone(), announced).await?;
+        mock_agent_until(&mut client, |m| matches!(m, Message::SyncDone)).await?;
+        let recreated = get();
+        assert_ne!(recreated["metadata"]["uid"], initialized["metadata"]["uid"]);
+        assert!(join::cloud_uninitialized(&recreated));
+        assert_eq!(recreated["metadata"]["annotations"][join::PROVIDED_NODE_IP], "192.0.2.3");
         drop(client);
         connection.await??;
         Ok(())

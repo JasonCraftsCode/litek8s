@@ -268,8 +268,18 @@ pub(crate) fn allocate_pod_cidr(api: &ApiState, node: &str, requested: Option<&s
     let (base, prefix) = parse_cidr(&net.cluster_cidr).ok_or_else(|| ApiError::bad_request("invalid cluster CIDR"))?;
     let mask = net.node_mask.max(prefix);
     let existing = api.get_object("", "nodes", "", node);
-    if let Some(cidr) = existing.as_ref().map(|n| util::s(n, "/spec/podCIDR").to_string()).filter(|c| !c.is_empty()) {
-        return Ok(cidr);
+    let external_cloud = api.integrations().cloud_provider == crate::integrations::CloudProvider::External;
+    if let Some(obj) = existing.as_ref() {
+        let cidr = util::s(obj, "/spec/podCIDR");
+        if !cidr.is_empty() {
+            if external_cloud && provided_node_ip.is_some() && cloud_uninitialized(obj) {
+                let mut updated = obj.clone();
+                if advertise_provided_node_ip(&mut updated, provided_node_ip) {
+                    api.update_object("", "nodes", updated)?;
+                }
+            }
+            return Ok(cidr.into());
+        }
     }
     let (nodes, _) = api.store().list("", "nodes", None);
     let used: std::collections::HashSet<String> = nodes
@@ -292,37 +302,55 @@ pub(crate) fn allocate_pod_cidr(api: &ApiState, node: &str, requested: Option<&s
         Some(mut obj) => {
             obj["spec"]["podCIDR"] = json!(cidr);
             obj["spec"]["podCIDRs"] = json!([cidr]);
+            if external_cloud && cloud_uninitialized(&obj) {
+                advertise_provided_node_ip(&mut obj, provided_node_ip);
+            }
             api.update_object("", "nodes", obj)?;
         }
         None => {
-            let mut obj = json!({
+            let obj = json!({
                 "apiVersion": "v1",
                 "kind": "Node",
                 "metadata": {"name": node, "labels": {"kubernetes.io/hostname": node}},
                 "spec": {"podCIDR": cidr, "podCIDRs": [cidr]},
             });
-            if api.integrations().cloud_provider == crate::integrations::CloudProvider::External
-                && let Some(ip) = provided_node_ip.filter(|ip| !ip.is_unspecified())
-            {
-                obj["metadata"]["annotations"]["alpha.kubernetes.io/provided-node-ip"] = json!(ip.to_string());
-            }
-            create_agent_node(api, obj)?;
+            create_agent_node(api, obj, provided_node_ip)?;
         }
     }
     Ok(cidr)
 }
 
-/// Apply the external cloud bootstrap taint only on the first registration.
-pub(crate) fn create_agent_node(api: &ApiState, mut node: Value) -> Result<Value, ApiError> {
+const CLOUD_UNINITIALIZED: &str = "node.cloudprovider.kubernetes.io/uninitialized";
+pub(crate) const PROVIDED_NODE_IP: &str = "alpha.kubernetes.io/provided-node-ip";
+
+pub(crate) fn cloud_uninitialized(node: &Value) -> bool {
+    node["spec"]["taints"].as_array().is_some_and(|taints| {
+        taints.iter().any(|taint| taint["key"] == CLOUD_UNINITIALIZED && taint["effect"] == "NoSchedule")
+    })
+}
+
+pub(crate) fn advertise_provided_node_ip(node: &mut Value, ip: Option<std::net::IpAddr>) -> bool {
+    let Some(ip) = ip.filter(|ip| !ip.is_unspecified()) else { return false };
+    let address = ip.to_string();
+    if node["metadata"]["annotations"][PROVIDED_NODE_IP] == address {
+        return false;
+    }
+    node["metadata"]["annotations"][PROVIDED_NODE_IP] = json!(address);
+    true
+}
+
+/// Apply external cloud bootstrap metadata on first registration.
+pub(crate) fn create_agent_node(api: &ApiState, mut node: Value, ip: Option<std::net::IpAddr>) -> Result<Value, ApiError> {
     if api.integrations().cloud_provider == crate::integrations::CloudProvider::External {
-        const KEY: &str = "node.cloudprovider.kubernetes.io/uninitialized";
-        if !node["spec"]["taints"].is_array() {
-            node["spec"]["taints"] = json!([]);
+        if !cloud_uninitialized(&node) {
+            if !node["spec"]["taints"].is_array() {
+                node["spec"]["taints"] = json!([]);
+            }
+            node["spec"]["taints"].as_array_mut().unwrap().push(json!({
+                "key": CLOUD_UNINITIALIZED, "value": "true", "effect": "NoSchedule",
+            }));
         }
-        let taints = node["spec"]["taints"].as_array_mut().unwrap();
-        if !taints.iter().any(|taint| taint["key"] == KEY && taint["effect"] == "NoSchedule") {
-            taints.push(json!({"key": KEY, "value": "true", "effect": "NoSchedule"}));
-        }
+        advertise_provided_node_ip(&mut node, ip);
     }
     api.create_object("", "nodes", None, node)
 }

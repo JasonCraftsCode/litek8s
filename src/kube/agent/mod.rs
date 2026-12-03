@@ -1324,6 +1324,8 @@ pub struct NodeNetwork {
     pub pod_routes_owner: crate::integrations::PodRoutesOwner,
     /// The node's address (`InternalIP`, the WireGuard endpoint).
     pub node_ip: String,
+    /// The configured node IP, when supplied explicitly by the operator.
+    pub provided_node_ip: Option<std::net::IpAddr>,
     /// UDP port of the WireGuard overlay; `None` runs without one.
     pub wireguard_port: Option<u16>,
     /// This node's public address (behind 1:1 NAT, e.g. a cloud VM): the
@@ -1445,6 +1447,7 @@ pub async fn node_agent_with_integrations(
         None => None,
     };
     let mut node = describe_node(&rt, &node_name, &node_ip, &network.pod_cidr).await?;
+    crate::kube::join::advertise_provided_node_ip(&mut node, network.provided_node_ip);
     if profile != DEFAULT_NETWORK_PROFILE {
         node["metadata"]["annotations"][ANNOTATION_NETWORK_PROFILE] = json!(profile);
     }

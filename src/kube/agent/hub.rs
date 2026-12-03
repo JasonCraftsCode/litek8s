@@ -350,6 +350,9 @@ fn register_node(api: &ApiState, node: &Value) -> Result<(), ApiError> {
     let name = util::name(node);
     let external_cloud = api.integrations().cloud_provider == CloudProvider::External;
     let mut node = node.clone();
+    let provided_ip = node.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut)
+        .and_then(|annotations| annotations.remove(crate::kube::join::PROVIDED_NODE_IP))
+        .and_then(|address| address.as_str()?.parse().ok());
     if external_cloud && let Some(labels) = node.pointer_mut("/metadata/labels").and_then(Value::as_object_mut) {
         labels.retain(|key, _| {
             !matches!(key.as_str(), "node.kubernetes.io/instance-type" | "beta.kubernetes.io/instance-type")
@@ -359,14 +362,14 @@ fn register_node(api: &ApiState, node: &Value) -> Result<(), ApiError> {
     }
     let mut retries = 7;
     loop {
-        match refresh_node(api, &name, &node, external_cloud) {
+        match refresh_node(api, &name, &node, external_cloud, provided_ip) {
             Err(e) if retries > 0 && (e.is_conflict() || e.is_already_exists() || e.is_not_found()) => retries -= 1,
             result => return result,
         }
     }
 }
 
-fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool) -> Result<(), ApiError> {
+fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool, provided_ip: Option<std::net::IpAddr>) -> Result<(), ApiError> {
     let current = match api.get_object("", "nodes", "", name) {
         Some(existing) => {
             let mut updated = existing.clone();
@@ -397,13 +400,16 @@ fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool) 
                 updated["spec"]["podCIDR"] = cidr.clone();
                 updated["spec"]["podCIDRs"] = json!([cidr]);
             }
+            if external_cloud && crate::kube::join::cloud_uninitialized(&updated) {
+                crate::kube::join::advertise_provided_node_ip(&mut updated, provided_ip);
+            }
             if updated != existing {
                 api.update_object("", "nodes", updated)?
             } else {
                 existing
             }
         }
-        None => crate::kube::join::create_agent_node(api, node.clone())?,
+        None => crate::kube::join::create_agent_node(api, node.clone(), provided_ip)?,
     };
     let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
     util::write_status(api, "", "nodes", &current, node_status(api, &current, status))

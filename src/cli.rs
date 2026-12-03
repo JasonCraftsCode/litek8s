@@ -1064,6 +1064,7 @@ pub async fn run() -> Result<()> {
                 cluster_cidr: joined.cluster_cidr,
                 pod_routes_owner: joined.pod_routes_owner,
                 node_ip: node_ip.map(|ip| ip.to_string()).unwrap_or_else(crate::kube::agent::local_ip),
+                provided_node_ip: node_ip,
                 wireguard_port: (!no_wireguard && node_integrations.pod_network == crate::kube::agent::PodNetworkMode::Builtin).then_some(wireguard_port),
                 external_ip: node_external_ip.map(|ip| ip.to_string()),
                 loadbalancer_ports: !disable_loadbalancer_ports,
