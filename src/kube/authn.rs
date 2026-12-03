@@ -55,6 +55,7 @@ pub struct Conn {
     pub has_client_cert: bool,
     /// A presented certificate whose UID attribute is not a single non-empty string.
     pub cert_error: Option<String>,
+    pub encrypted: bool,
 }
 
 impl Conn {
@@ -87,7 +88,7 @@ impl Conn {
             },
             None => (None, None),
         };
-        Self { cert_user, has_client_cert: leaf.is_some(), cert_error }
+        Self { cert_user, has_client_cert: leaf.is_some(), cert_error, encrypted: true }
     }
 }
 
@@ -130,7 +131,7 @@ pub(crate) fn is_agent_rpc(method: &Method, path: &str) -> bool {
     )
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -142,9 +143,11 @@ fn unauthorized() -> ApiError {
 /// `Err` with invalid ones.
 pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) -> Result<Option<UserInfo>, String> {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    if let Some(cluster) = state.ha() {
-        let presented = header(FORWARDED_AUTH_HEADER);
-        if !presented.is_empty() && constant_time_eq(presented.as_bytes(), cluster.peers.secret().as_bytes()) {
+    let presented = header(FORWARDED_AUTH_HEADER);
+    if !presented.is_empty() {
+        let trusted = state.ha().is_some_and(|cluster| constant_time_eq(presented.as_bytes(), cluster.peers.secret().as_bytes()))
+            || state.trusts_etcd_peer(presented, conn);
+        if trusted {
             let user = base64::engine::general_purpose::STANDARD
                 .decode(header(FORWARDED_USER_HEADER))
                 .ok()
@@ -285,8 +288,14 @@ pub(crate) async fn authenticate_bearer(
     Err(error.unwrap_or_else(|| "invalid bearer token".into()))
 }
 
-/// Authenticate and authorize a request. `Ok(user)`: go ahead, as `user`
-/// (`None`: no credentials under AlwaysAllow, the old unrestricted mode).
+#[derive(Default)]
+pub(crate) struct RequestIdentity {
+    pub user: Option<UserInfo>,
+    pub impersonator: Option<UserInfo>,
+}
+
+/// Authenticate and authorize a request, retaining the actor when an etcd
+/// peer will repeat impersonation at the writer.
 pub(crate) async fn check(
     state: &Arc<ApiState>,
     method: &Method,
@@ -295,10 +304,10 @@ pub(crate) async fn check(
     headers: &HeaderMap,
     conn: &Conn,
     mut audit: Option<&mut super::audit::RequestAudit>,
-) -> Result<Option<UserInfo>, ApiError> {
+) -> Result<RequestIdentity, ApiError> {
     let kubernetes = state.authz.tokens.kubernetes_authentication;
     if kubernetes && is_agent_rpc(method, path) {
-        return Ok(None);
+        return Ok(RequestIdentity::default());
     }
     let mode = state.authz.mode;
     let public = is_public(method, path)
@@ -330,12 +339,13 @@ pub(crate) async fn check(
             return Err(super::audit::unavailable());
         }
     }
+    let impersonating = headers.get("impersonate-user").and_then(|v| v.to_str().ok()).is_some_and(|name| !name.is_empty());
+    let impersonator = if impersonating && state.etcd_multi().is_some() { user.clone() } else { None };
+    let identity = |user| RequestIdentity { user, impersonator };
     let user = match user {
         Some(u) => {
             let effective = impersonate(state, u, headers)?;
-            if let Some(audit) = &mut audit
-                && headers.get("impersonate-user").and_then(|v| v.to_str().ok()).is_some_and(|name| !name.is_empty())
-            {
+            if let Some(audit) = &mut audit && impersonating {
                 audit.impersonated(&effective);
             }
             Some(effective)
@@ -346,7 +356,7 @@ pub(crate) async fn check(
         if let Some(audit) = &mut audit {
             audit.authorize("allow", if public { "public API path" } else { "AlwaysAllow" });
         }
-        return Ok(user);
+        return Ok(identity(user));
     }
     let Some(user) = user else {
         if mode == Mode::Rbac {
@@ -356,7 +366,7 @@ pub(crate) async fn check(
             audit.authorize("allow", "RBAC-audit: missing credentials");
         }
         log_once(state, format!("anon {method} {path}"), || format!("apiserver: RBAC-audit: would reject an anonymous request: {method} {path}"));
-        return Ok(Some(UserInfo::anonymous()));
+        return Ok(identity(Some(UserInfo::anonymous())));
     };
     let attrs = rbac::attributes_of(method.as_str(), path, query);
     let decision = state.rbac.policy(state).authorize(&user, &attrs);
@@ -372,12 +382,12 @@ pub(crate) async fn check(
             let key = format!("allow {} {}", user.username, attrs_key(&attrs));
             log_once(state, key, || format!("apiserver: RBAC-audit: ALLOW user={:?} {} ({})", user.username, attrs.describe(), decision.reason));
         }
-        return Ok(Some(user));
+        return Ok(identity(Some(user)));
     }
     match mode {
         Mode::RbacAudit => {
             eprintln!("apiserver: RBAC-audit: DENY user={:?} groups={:?} {}", user.username, user.groups, attrs.describe());
-            Ok(Some(user))
+            Ok(identity(Some(user)))
         }
         _ => {
             log_once(state, format!("deny {} {}", user.username, attrs_key(&attrs)), || {
@@ -573,7 +583,7 @@ mod tests {
             authentication_attempt(
                 &HeaderMap::new(),
                 &HashMap::new(),
-                &Conn { cert_user: None, has_client_cert: true, cert_error: None },
+                &Conn { cert_user: None, has_client_cert: true, cert_error: None, encrypted: true },
             ),
             "Authentication failed, attempted: x509"
         );
@@ -624,6 +634,7 @@ mod tests {
         let broken = Conn {
             cert_user: None,
             has_client_cert: true,
+            encrypted: true,
             cert_error: Some("UID cannot be an empty string".into()),
         };
         let bearer = |value: &str| {
@@ -642,6 +653,7 @@ mod tests {
         let certificate = Conn {
             cert_user: Some(UserInfo { username: "jane".into(), ..Default::default() }.authenticated()),
             has_client_cert: true,
+            encrypted: true,
             cert_error: None,
         };
         let user = authenticate(&state, &bearer("Bearer static-1"), &certificate).await.unwrap().unwrap();

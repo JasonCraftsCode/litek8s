@@ -633,7 +633,8 @@ static UNREACHABLE: std::sync::Mutex<Option<std::collections::HashSet<String>>> 
 
 async fn dial(api: &ApiState, backend: &Backend) -> Result<Box<dyn Io>> {
     let addr = &backend.addr;
-    let tunnel = !backend.pod_uid.is_empty() && (api.hub.is_connected(&backend.node) || api.node_server_addr(&backend.node).is_some());
+    let tunnel = !backend.pod_uid.is_empty()
+        && (api.hub.is_connected(&backend.node) || api.etcd_multi().is_some() || api.node_server_addr(&backend.node).is_some());
     if !tunnel || !UNREACHABLE.lock().unwrap().as_ref().is_some_and(|s| s.contains(addr)) {
         match tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(addr.as_str())).await {
             Ok(Ok(tcp)) => return Ok(Box::new(tcp)),
@@ -654,7 +655,10 @@ async fn dial(api: &ApiState, backend: &Backend) -> Result<Box<dyn Io>> {
 pub(crate) async fn pod_stream(api: &ApiState, node: &str, pod_uid: &str, port: u16) -> Result<Box<dyn Io>> {
     if !api.hub.is_connected(node) {
         if let (Some(cluster), Some(addr)) = (api.ha(), api.node_server_addr(node)) {
-            return Ok(Box::new(super::ha::tunnel(&cluster, &addr, node, pod_uid, port).await?));
+            return Ok(Box::new(super::ha::tunnel(&cluster.peers, &addr, node, pod_uid, port).await?));
+        }
+        if let Some((peers, addr)) = api.etcd_agent_peer().await? {
+            return Ok(Box::new(super::ha::tunnel(peers, &addr, node, pod_uid, port).await?));
         }
     }
     let pod_uid = pod_uid.to_string();
@@ -755,7 +759,7 @@ fn rand_u128() -> u128 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn rt() -> ResourceType {
@@ -815,9 +819,9 @@ mod tests {
 
     const ALL_PODS: &str = r#"[{"operations": ["CREATE", "UPDATE", "DELETE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods", "pods/status"]}]"#;
 
-    type Handler = Box<dyn Fn(&str, &Value) -> (u16, Value) + Send + Sync>;
+    pub(in crate::kube) type Handler = Box<dyn Fn(&str, &Value) -> (u16, Value) + Send + Sync>;
 
-    struct Server {
+    pub(in crate::kube) struct Server {
         port: u16,
         ca: String,
         seen: Arc<Mutex<Vec<(String, Value)>>>,
@@ -825,7 +829,7 @@ mod tests {
 
     /// An HTTPS server for `localhost` and `hook.default.svc` that answers
     /// every POST with `handler(path and query, body)` after `delay`.
-    async fn server(delay: Duration, handler: Handler) -> Server {
+    pub(in crate::kube) async fn server(delay: Duration, handler: Handler) -> Server {
         server_on("127.0.0.1:0", delay, handler).await.unwrap()
     }
 
@@ -879,7 +883,7 @@ mod tests {
         Some(Server { port, ca: base64::engine::general_purpose::STANDARD.encode(ca.pem()), seen })
     }
 
-    fn review(request: &Value, response: Value) -> (u16, Value) {
+    pub(in crate::kube) fn review(request: &Value, response: Value) -> (u16, Value) {
         let mut response = response;
         response["uid"] = request.pointer("/request/uid").cloned().unwrap_or_default();
         (200, json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": response}))
@@ -889,7 +893,7 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&ops).unwrap())
     }
 
-    fn webhook_config(api: &ApiState, mutating: bool, name: &str, hooks: Value) {
+    pub(in crate::kube) fn webhook_config(api: &ApiState, mutating: bool, name: &str, hooks: Value) {
         let (plural, kind) = if mutating {
             ("mutatingwebhookconfigurations", "MutatingWebhookConfiguration")
         } else {
@@ -898,7 +902,7 @@ mod tests {
         put(api, "admissionregistration.k8s.io", plural, "", json!({"apiVersion": "admissionregistration.k8s.io/v1", "kind": kind, "metadata": {"name": name}, "webhooks": hooks}));
     }
 
-    fn url_hook(name: &str, s: &Server, path: &str, extra: Value) -> Value {
+    pub(in crate::kube) fn url_hook(name: &str, s: &Server, path: &str, extra: Value) -> Value {
         let mut hook = json!({
             "name": name,
             "clientConfig": {"url": format!("https://localhost:{}{path}", s.port), "caBundle": s.ca},

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use http_body_util::BodyExt;
-use hyper::body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint};
+use hyper::body::{Body as HttpBody, Bytes, Frame, SizeHint};
 use hyper::header::{CONTENT_TYPE, HeaderValue, USER_AGENT};
 use hyper::{Request, Response, StatusCode};
 use serde::Serialize;
@@ -438,7 +438,7 @@ impl CaptureRequest {
 }
 
 impl RequestAudit {
-    pub fn new(audit: Arc<Audit>, req: &Request<Incoming>, peer: IpAddr) -> Self {
+    pub fn new<B>(audit: Arc<Audit>, req: &Request<B>, peer: IpAddr) -> Self {
         let received = Utc::now();
         let id = req
             .headers()

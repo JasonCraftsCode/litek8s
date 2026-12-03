@@ -47,24 +47,32 @@ impl TokenSigner {
     /// The signing key from `<data_dir>/sa.key` (PKCS#8), created if missing;
     /// in memory without a data directory.
     pub fn load_or_create(data_dir: Option<&Path>) -> Result<Self> {
-        let rng = SystemRandom::new();
         let path = data_dir.map(|d| d.join("sa.key"));
         let pkcs8 = match path.as_ref().and_then(|p| std::fs::read(p).ok()) {
             Some(bytes) => bytes,
             None => {
-                let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-                    .map_err(|_| anyhow::anyhow!("failed to generate the service account key"))?;
+                let doc = Self::generate_key()?;
                 if let Some(p) = &path {
-                    std::fs::write(p, doc.as_ref()).with_context(|| format!("failed to write {}", p.display()))?;
+                    std::fs::write(p, &doc).with_context(|| format!("failed to write {}", p.display()))?;
                 }
-                doc.as_ref().to_vec()
+                doc
             }
         };
-        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng)
+        Self::from_key(&pkcs8)
+    }
+
+    pub(super) fn generate_key() -> Result<Vec<u8>> {
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+            .map(|doc| doc.as_ref().to_vec())
+            .map_err(|_| anyhow::anyhow!("failed to generate the service account key"))
+    }
+
+    pub(super) fn from_key(pkcs8: &[u8]) -> Result<Self> {
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8, &SystemRandom::new())
             .map_err(|_| anyhow::anyhow!("invalid service account key"))?;
         use sha2::Digest;
         let kid = b64(&sha2::Sha256::digest(key.public_key().as_ref())[..16]);
-        let secret_hash = sha2::Sha256::digest(&pkcs8).into();
+        let secret_hash = sha2::Sha256::digest(pkcs8).into();
         Ok(Self { key, kid, secret_hash })
     }
 

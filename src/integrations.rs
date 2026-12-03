@@ -1,5 +1,6 @@
 //! Opt-in control-plane integrations shared by the CLI and cluster launchers.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
@@ -59,6 +60,10 @@ pub struct ServerIntegrations {
     /// Protected PEM key for the etcd client certificate.
     #[arg(long, value_name = "FILE")]
     pub etcd_key_file: Option<PathBuf>,
+    /// Stable API load balancer address for multi-server external etcd.
+    /// Setting this enables frontends with a shared identity and elected writer.
+    #[arg(long, value_name = "IP:PORT")]
+    pub etcd_api_endpoint: Option<SocketAddr>,
     /// Whether to provision new built-in node-local volumes.
     #[arg(long, value_enum, default_value = "enabled")]
     pub local_provisioner: LocalProvisioner,
@@ -111,13 +116,20 @@ impl ServerIntegrations {
                     && self.etcd_key_file.is_some(),
                 "external etcd requires --etcd-ca-file, --etcd-cert-file and --etcd-key-file"
             );
+            if let Some(endpoint) = self.etcd_api_endpoint {
+                ensure!(
+                    endpoint.is_ipv4() && !endpoint.ip().is_unspecified() && endpoint.port() != 0,
+                    "--etcd-api-endpoint needs a reachable IPv4 address and a nonzero port"
+                );
+            }
         } else {
             ensure!(
                 self.etcd_endpoints.is_empty()
                     && self.etcd_prefix.is_none()
                     && self.etcd_ca_file.is_none()
                     && self.etcd_cert_file.is_none()
-                    && self.etcd_key_file.is_none(),
+                    && self.etcd_key_file.is_none()
+                    && self.etcd_api_endpoint.is_none(),
                 "etcd connection settings require --storage-backend=etcd"
             );
         }

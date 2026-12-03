@@ -11,7 +11,7 @@
 //! validation, managedFields, and admission webhooks for writes made by the
 //! in-process controllers.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
@@ -178,7 +178,8 @@ pub struct ApiState {
     /// ClusterIPs and nodePorts handed out but maybe not stored yet. Helm
     /// creates a chart's Services concurrently; each allocation looks at the
     /// stored Services, so without this two could get the same address.
-    allocated: std::sync::Mutex<Vec<(String, std::time::Instant)>>,
+    /// Entries live only for the request that reserved them.
+    allocated: std::sync::Mutex<HashSet<String>>,
     /// The secret of join tokens; node agents authenticate with it.
     join_secret: String,
     /// Serializes pod CIDR allocation.
@@ -212,6 +213,8 @@ pub struct ApiState {
     /// event needs its CRD and schema, and some are megabytes when parsed
     /// (Argo CD's Application): share one copy per CRD resourceVersion.
     crd_cache: std::sync::Mutex<HashMap<String, CachedCrd>>,
+    /// Latest external CRD change reflected in the resource registry.
+    external_crds_rv: std::sync::Mutex<u64>,
     /// Metrics, log search and alerts, when on (crate::obs).
     pub(crate) obs: std::sync::OnceLock<Arc<crate::obs::server::Obs>>,
     /// `--authorization-mode` and RBAC decision diagnostics.
@@ -288,6 +291,7 @@ impl ApiState {
             request_metrics: Default::default(),
             apf: Default::default(),
             crd_cache: Default::default(),
+            external_crds_rv: Default::default(),
             obs: std::sync::OnceLock::new(),
             authz: Default::default(),
             audit: None,
@@ -342,9 +346,22 @@ impl ApiState {
         self.registry.replace_custom(types);
     }
 
+    fn sync_external_crds(&self) {
+        let mut registered = self.external_crds_rv.lock().unwrap();
+        let revision = self.store.external_crds_rv();
+        if *registered != revision {
+            self.register_stored_crds();
+            *registered = revision;
+        }
+    }
+
     /// Re-register stored CRDs and create the objects every cluster has.
     fn bootstrap(&self) -> Result<()> {
-        self.register_stored_crds();
+        if self.etcd_multi().is_some() {
+            self.sync_external_crds();
+        } else {
+            self.register_stored_crds();
+        }
         if self.integrations().enable_rollout_policy {
             self.ensure(
                 &self.builtin("apiextensions.k8s.io", "customresourcedefinitions"),
@@ -494,7 +511,8 @@ impl ApiState {
         if self.store.get(&key).is_some() {
             return Ok(());
         }
-        self.prepare_create(rt, ns, &mut obj, false)
+        let mut allocation = self.service_allocation(false);
+        self.prepare_create(rt, ns, &mut obj, false, &mut allocation)
             .map_err(|e| anyhow::anyhow!(e.message))?;
         prepare_volume_create(rt, &mut obj).map_err(|e| anyhow::anyhow!(e.message))?;
         match self.store.create(key, obj) {
@@ -529,6 +547,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     }
     super::etcd::validate_data_dir(config.data_dir.as_deref(), &config.integrations)?;
     let external = config.integrations.storage_backend == StorageBackend::Etcd;
+    if config.integrations.etcd_api_endpoint.is_some() {
+        anyhow::ensure!(!config.run_node, "multi-server etcd requires --no-node; run node agents separately");
+    }
     let listener = match config.listener.take() {
         Some(l) => {
             l.set_nonblocking(true)?;
@@ -545,6 +566,44 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     } else {
         addr
     };
+    let multi = config.integrations.etcd_api_endpoint.map(|endpoint| {
+        let address = match &config.advertise_address {
+            Some(host) if host.parse::<hyper::http::uri::Authority>().is_ok_and(|a| a.port().is_some()) => host.clone(),
+            Some(host) if host.parse::<std::net::Ipv6Addr>().is_ok() => format!("[{host}]:{}", addr.port()),
+            Some(host) => format!("{host}:{}", addr.port()),
+            None => {
+                let ip = config.node_ip.unwrap_or_else(|| {
+                    if addr.ip().is_unspecified() {
+                        super::agent::local_ip().parse().unwrap_or(client_addr.ip())
+                    } else {
+                        addr.ip()
+                    }
+                });
+                SocketAddr::new(ip, addr.port()).to_string()
+            }
+        };
+        super::etcd::multi::Options {
+            address,
+            endpoint,
+            token: config.token.clone(),
+            settings: json!({
+                "clusterCIDR": config.network.cluster_cidr,
+                "nodeCIDRMask": config.network.node_mask,
+                "nodePortOffset": config.node_port_offset,
+                "networkProfile": config.node_integrations.network_profile(),
+                "nodeMonitorGrace": config.lifecycle.grace,
+                "notReadyToleration": config.lifecycle.not_ready_toleration_secs,
+                "unreachableToleration": config.lifecycle.unreachable_toleration_secs,
+                "csi": config.integrations.enable_csi,
+                "hpa": config.integrations.hpa_controller,
+                "localProvisioner": config.integrations.local_provisioner,
+                "rolloutPolicy": config.integrations.enable_rollout_policy,
+                "authorizationMode": config.authorization_mode.as_str(),
+                "kubernetesAuthentication": config.token_auth.kubernetes_authentication,
+            }),
+        }
+    });
+    let etcd_multi = multi.is_some();
     if ha_mode && config.data_dir.is_none() {
         anyhow::bail!("--cluster-init and --server need --data-dir (the Raft log and snapshots live there)");
     }
@@ -557,7 +616,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     }
     let store = Arc::new(Store::open(if ha_mode || external { None } else { config.data_dir.as_deref() })?);
     let etcd = if external {
-        Some(super::etcd::Backend::open(&config.integrations, &store, config.data_dir.as_deref().unwrap()).await?)
+        Some(super::etcd::Backend::open(&config.integrations, &store, config.data_dir.as_deref().unwrap(), multi).await?)
     } else {
         None
     };
@@ -581,13 +640,13 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     state.node_integrations = config.node_integrations.clone();
     state.integrations = config.integrations;
     state.etcd = etcd;
-    if !ha_mode && let Err(error) = state.bootstrap() {
+    if !ha_mode && !etcd_multi && let Err(error) = state.bootstrap() {
         if let Some(backend) = &state.etcd {
             backend.revoke().await;
         }
         return Err(error);
     }
-    if config.token.is_some() && !(ha_mode && config.join_server.is_some()) {
+    if config.token.is_some() && !(etcd_multi || ha_mode && config.join_server.is_some()) {
         state.join_secret = join::server_secret(config.data_dir.as_deref(), config.token.as_deref())?;
     }
     state.network = config.network.clone();
@@ -608,9 +667,13 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     state.adopt();
     let token = state.join_token();
     if let Some(dir) = &config.data_dir {
-        // The whole token (with the CA hash); reading it back yields the secret.
-        let path = dir.join("join-token");
-        std::fs::write(&path, &token).with_context(|| format!("failed to write {}", path.display()))?;
+        if !etcd_multi {
+            // The whole token (with the CA hash); reading it back yields the secret.
+            let path = dir.join("join-token");
+            std::fs::write(&path, &token).with_context(|| format!("failed to write {}", path.display()))?;
+        } else {
+            anyhow::ensure!(state.tls().is_some(), "multi-server etcd needs TLS between frontends");
+        }
         write_private(&dir.join("agent-token"), &state.agent_token())?;
     }
     let node_ip = config.node_ip.map(|ip| ip.to_string()).unwrap_or_else(super::agent::local_ip);
@@ -693,6 +756,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         tokio::spawn(follow_crds(state.clone()));
         let leader_state = state.clone();
         tokio::spawn(cluster.clone().run_while_leader(move || leader_tasks(leader_state.clone())));
+    } else if etcd_multi {
+        state.sync_external_crds();
+        tokio::spawn(follow_crds(state.clone()));
     } else {
         if external {
             tokio::spawn(follow_crds(state.clone()));
@@ -817,8 +883,13 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     if let Some(gateway) = overlay_gateway {
         let _ = state.overlay_endpoint.set((gateway.to_string(), pod_port));
     }
-    let advertise = config.advertise_address.clone().unwrap_or_else(|| node_ip.clone());
-    eprintln!("apiserver: join nodes with: litek8s agent --join https://{advertise}:{} --token {}", addr.port(), state.agent_token());
+    let join_address = if let Some(multi) = state.etcd_multi() {
+        multi.endpoint.to_string()
+    } else {
+        let advertise = config.advertise_address.clone().unwrap_or_else(|| node_ip.clone());
+        format!("{advertise}:{}", addr.port())
+    };
+    eprintln!("apiserver: join nodes with: litek8s agent --join https://{join_address} --token {}", state.agent_token());
     if let (Some(agent), Some(settings)) = (&agent, config.docker.take()) {
         match agent.runtime().image_store() {
             Some(images) => match crate::docker::start(settings, images).await {
@@ -835,11 +906,16 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     );
     if ha {
         tokio::spawn(renew_server_lease(state.clone(), api_endpoint));
-    } else if let Err(e) = state.publish_api_endpoint(api_endpoint) {
+    } else if !etcd_multi && let Err(e) = state.publish_api_endpoint(api_endpoint) {
         eprintln!("apiserver: failed to publish the kubernetes endpoints: {e:#}");
     }
     // Cluster DNS, the overlay endpoint and the pod port are known.
     state.agents_welcome.send_replace(true);
+    if let Some(backend) = state.etcd.clone().filter(|backend| backend.multi().is_some()) {
+        backend.start_election();
+        let owner = state.clone();
+        tokio::spawn(backend.run_while_writer(move || etcd_writer_tasks(owner.clone())));
+    }
     if let Some(agent) = agent {
         eprintln!("apiserver: running local node {}", agent.config().node_name);
         let rt = agent.runtime().clone();
@@ -944,6 +1020,29 @@ async fn leader_tasks(state: Arc<ApiState>) {
     );
 }
 
+async fn etcd_writer_tasks(state: Arc<ApiState>) {
+    let multi = state.etcd_multi().expect("multi-server etcd");
+    let term = super::etcd::multi::current_term().expect("etcd writer term");
+    let SocketAddr::V4(endpoint) = multi.endpoint else { return };
+    loop {
+        let bootstrapped = state.bootstrap().and_then(|()| state.publish_api_endpoint(Some(endpoint)));
+        match bootstrapped {
+            Ok(()) => break,
+            Err(error) => eprintln!("apiserver: bootstrap etcd cluster objects: {error:#}"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if state.obs.get().is_some() {
+        crate::obs::server::install_crds(&state);
+    }
+    multi.mark_bootstrapped(term);
+    tokio::join!(
+        super::controllers::run(state.clone()),
+        expire_events(state.clone()),
+        super::rbac::run_aggregation(state.clone()),
+    );
+}
+
 /// Each server's Lease in kube-system: where pods reach it (HA).
 const SERVER_LEASE_PREFIX: &str = "litek8s-apiserver-";
 const SERVER_ENDPOINT_ANNOTATION: &str = "litek8s.dev/pod-endpoint";
@@ -1022,11 +1121,17 @@ async fn follow_crds(state: Arc<ApiState>) {
     loop {
         let Ok(sub) = state.store.subscribe(None) else { return };
         let mut live = sub.live;
-        state.register_stored_crds();
+        if state.etcd_multi().is_some() {
+            state.sync_external_crds();
+        } else {
+            state.register_stored_crds();
+        }
         loop {
             match live.recv().await {
                 Ok(event) if event.key.group == "apiextensions.k8s.io" && event.key.resource == "customresourcedefinitions" => {
-                    if event.event == super::store::EventType::Deleted {
+                    if state.etcd_multi().is_some() {
+                        state.sync_external_crds();
+                    } else if event.event == super::store::EventType::Deleted {
                         if let Ok(types) = super::registry::crd_types(&event.object) {
                             state.registry.unregister_crd(&types[0].group, &types[0].plural);
                         }
@@ -1222,6 +1327,8 @@ pub(crate) struct Req {
     audit: Option<audit::CaptureRequest>,
     /// Who sent it (`None`: no credentials, authorization mode AlwaysAllow).
     pub(crate) user: Option<super::rbac::UserInfo>,
+    impersonator: Option<super::rbac::UserInfo>,
+    etcd_forwarded: bool,
 }
 
 pub(crate) struct PendingUpgrade {
@@ -1252,6 +1359,8 @@ impl Req {
             upgrade: std::sync::Mutex::new(None),
             audit: None,
             user: None,
+            impersonator: None,
+            etcd_forwarded: false,
         }
     }
 
@@ -1306,9 +1415,13 @@ impl Req {
     }
 
     /// Preserve a proxied body as a stream at every audit level.
-    fn proxied(&self, response: Response<Body>) -> Response<Body> {
+    fn proxied(&self, mut response: Response<Body>) -> Response<Body> {
         if let Some(audit) = &self.audit {
             audit.skip_response();
+        }
+        response.headers_mut().remove(ETCD_PROXY_RESPONSE);
+        if self.etcd_forwarded {
+            response.headers_mut().insert(ETCD_PROXY_RESPONSE, HeaderValue::from_static("1"));
         }
         response
     }
@@ -1332,6 +1445,8 @@ impl Req {
             upgrade: std::sync::Mutex::new(None),
             audit: None,
             user: self.user.clone(),
+            impersonator: self.impersonator.clone(),
+            etcd_forwarded: self.etcd_forwarded,
         }
     }
 
@@ -1447,6 +1562,10 @@ impl ApiError {
                 ),
             ),
             StoreError::Gone => Self::new(StatusCode::GONE, "Expired", "too old resource version"),
+            StoreError::Fenced => etcd_unavailable("this API server no longer owns that etcd writer term"),
+            StoreError::ServicePortInUse(port, index) => {
+                return Self::invalid_fields(rt, name, &[format!("{}: Invalid value: {port}: provided port is already allocated", service_port_field(index))]);
+            }
             StoreError::Unavailable(message) => Self::new(
                 StatusCode::GATEWAY_TIMEOUT,
                 "Timeout",
@@ -1600,10 +1719,37 @@ fn percent_decode(s: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
-async fn handle(state: Arc<ApiState>, req: Request<Incoming>, conn: &super::authn::Conn, peer: IpAddr) -> Response<Body> {
+async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::authn::Conn, peer: IpAddr) -> Response<Body> {
     let started = Instant::now();
+    if state.etcd_multi().is_some() && req.method() == Method::POST && req.uri().path() == "/apis/server.litek8s.dev/v1/tunnel" {
+        let presented = req.headers().get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or_default();
+        if !state.trusts_etcd_peer(presented, conn) {
+            return ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "invalid frontend credentials").into_response();
+        }
+        match state.etcd_agent_peer().await {
+            Ok(None) => {}
+            Ok(Some(_)) => return etcd_unavailable("this frontend does not own agent connections").into_response(),
+            Err(error) => return etcd_unavailable(error.to_string()).into_response(),
+        }
+        let upgrade = hyper::upgrade::on(&mut req);
+        return super::ha::serve_tunnel(&state, req.uri().query(), Some(upgrade)).await;
+    }
     if req.uri().path().starts_with(super::ha::net::PREFIX) {
         return super::ha::serve(&state, req).await;
+    }
+    let path = req.uri().path();
+    // Internal readiness credentials never enter the bearer authenticator.
+    if is_writer_probe(path, req.headers()) {
+        let Some(backend) = &state.etcd else { return writer_probe_rejected() };
+        let Some(multi) = backend.multi() else { return writer_probe_rejected() };
+        if updated_writer_term(path, req.headers(), &state, conn).is_none() {
+            return writer_probe_rejected();
+        }
+        let writer = match backend.barrier(None).await {
+            Ok(writer) => writer,
+            Err(error) => return etcd_unavailable(error.to_string()).into_response(),
+        };
+        return writer_probe_response(&state, path, req.headers(), conn, multi, writer.as_ref());
     }
     if let Some(audit) = &state.audit
         && !super::authn::is_agent_rpc(req.method(), req.uri().path())
@@ -1667,6 +1813,7 @@ async fn handle_http(
             }
         }
     };
+    let mut etcd_writer = None;
     let access = async {
         // Authentication and authorization look up persisted RBAC objects,
         // so they need the same current view as the ensuing handler.
@@ -1674,19 +1821,31 @@ async fn handle_http(
             && !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations")
         {
             let minimum = query.get("resourceVersion").and_then(|rv| rv.parse().ok());
-            if let Err(error) = backend.barrier(minimum).await {
+            let current = async {
+                etcd_writer = backend.barrier(minimum).await.map_err(|error| etcd_unavailable(error.to_string()))?;
+                if let Some(multi) = backend.multi() {
+                    if (path == "/readyz" || path.starts_with("/readyz/"))
+                        && !etcd_frontend_ready(multi, etcd_writer.as_ref(), false).await
+                    {
+                        return Err(etcd_unavailable("there is no ready etcd writer"));
+                    }
+                    state.sync_external_crds();
+                }
+                Ok(())
+            }.await;
+            if let Err(error) = current {
                 if let Some(audit) = audit.as_deref_mut()
                     && !Box::pin(audit.begin(method.as_str(), path, &query, None, None)).await
                 {
                     return Err(audit::unavailable());
                 }
-                return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", error.to_string()));
+                return Err(error);
             }
         }
         super::authn::check(&state, method, path, &query, headers, conn, audit.as_deref_mut()).await
     };
-    let user = match before_deadline(deadline, access).await {
-        Ok(user) => user,
+    let identity = match before_deadline(deadline, access).await {
+        Ok(identity) => identity,
         Err(e) => {
             if e.code == StatusCode::GATEWAY_TIMEOUT
                 && let Some(audit) = audit
@@ -1708,27 +1867,26 @@ async fn handle_http(
             upgrade: hyper::upgrade::on(&mut req),
             audit: audit.as_deref_mut().and_then(RequestAudit::upgrade),
         });
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
+    let forwarded_term = if state.etcd_multi().is_some() {
+        use super::{authn::{FORWARDED_AUTH_HEADER, FORWARDED_USER_HEADER}, etcd::multi::TERM_HEADER};
+        let peer = parts.headers.remove(FORWARDED_AUTH_HEADER);
+        parts.headers.remove(FORWARDED_USER_HEADER);
+        let term = parts.headers.remove(TERM_HEADER);
+        if peer.as_ref().and_then(|v| v.to_str().ok()).is_some_and(|secret| state.trusts_etcd_peer(secret, conn)) {
+            let Some(term) = term.and_then(|v| v.to_str().ok()?.parse::<i64>().ok()).filter(|term| *term > 0) else {
+                return ApiError::bad_request("invalid forwarded etcd writer term").into_response();
+            };
+            Some(term)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let path = parts.uri.path().to_string();
     if path == IMAGES_PATH && parts.method == Method::POST {
         return load_images(&state, body).await;
-    }
-    if (path == DISK_PATH || path == CPU_PATH || path == MEMORY_PATH) && parts.method == Method::GET {
-        let what = path.rsplit('/').next().unwrap_or_default().to_string();
-        // Decoded like every other query parameter: kubectl sends `node=%2A` for `*`.
-        let node = parse_query(parts.uri.query()).remove("node");
-        return match node.as_deref() {
-            // Every node: one document per node, measured in parallel.
-            Some("*") => json_response(StatusCode::OK, &Value::Array(machine_reports(&state, &what).await)),
-            Some(n) if n != super::agent::default_node_name() => match remote_machine_report(&state, n, &what).await {
-                Ok(v) => json_response(StatusCode::OK, &v),
-                Err(e) => ApiError::new(StatusCode::NOT_FOUND, "NotFound", &format!("{e:#}")).into_response(),
-            },
-            _ => match local_machine_report(&state, &what).await {
-                Some(v) => json_response(StatusCode::OK, &v),
-                None => ApiError::new(StatusCode::NOT_FOUND, "NotFound", "this API server keeps no data on disk").into_response(),
-            },
-        };
     }
     let header = |name| {
         parts
@@ -1745,7 +1903,7 @@ async fn handle_http(
     } else {
         let received = tokio::time::Instant::from_std(started);
         let wait_until = received + deadline.map_or(apf::WAIT_LIMIT, |deadline| (deadline - received) / 4);
-        let admission = state.apf.admit(&state.store, user.as_ref(), &attrs, Some(wait_until));
+        let admission = state.apf.admit(&state.store, identity.user.as_ref(), &attrs, Some(wait_until));
         Some(admission.await)
     };
     let (classification, seat) = match apf {
@@ -1794,14 +1952,31 @@ async fn handle_http(
         headers: parts.headers.clone(),
         upgrade: std::sync::Mutex::new(upgrade),
         audit: capture,
-        user,
+        user: identity.user,
+        impersonator: identity.impersonator,
+        etcd_forwarded: forwarded_term.is_some(),
     };
     let mut seat = seat;
     let routed = async {
+        let machine = is_machine_report(&req.method, &req.path);
+        let live_logs = follows_live_log_writer(&req);
+        let forward_machine = machine && machine_report_follows_writer(req.q("node"), &super::agent::default_node_name());
+        if (forward_machine || live_logs || (machine && forwarded_term.is_some()))
+            && let Some(multi) = state.etcd_multi()
+            && let Some(resp) = forward_live_logs(&state, multi, etcd_writer.as_ref(), forwarded_term, &req).await?
+        {
+            return Ok(resp);
+        }
+        if machine {
+            return Ok(serve_machine_report(&state, &req).await);
+        }
         if let Some(resp) = crate::obs::api::route_with_seat(&state, &req.method, &path, &req.raw_query, &req.body, &req.content_type, &mut seat).await {
             return Ok(resp);
         }
-        route(&state, &path, &req, seat).await
+        match state.etcd_multi() {
+            Some(multi) if uses_etcd_writer(&req) => Box::pin(route_to_etcd_writer(&state, multi, etcd_writer, forwarded_term, &req, seat)).await,
+            _ => route(&state, &path, &req, seat).await,
+        }
     };
     let mut resp = match before_deadline(deadline, routed).await {
         Ok(resp) => resp,
@@ -1917,6 +2092,38 @@ pub const CPU_PATH: &str = "/litek8s/v1/cpu";
 /// logs, objects, ...), from a walk at most once a minute.
 pub const DISK_PATH: &str = "/litek8s/v1/disk";
 
+fn is_machine_report(method: &Method, path: &str) -> bool {
+    method == Method::GET && matches!(path, DISK_PATH | CPU_PATH | MEMORY_PATH)
+}
+
+/// `None` and this frontend's own node stay on the contacted process.
+/// Every other name, including `*`, is answered by the frontend that owns
+/// the agent sessions.
+fn machine_report_follows_writer(node: Option<&str>, local_node: &str) -> bool {
+    match node {
+        None => false,
+        Some(name) if name == local_node => false,
+        Some(_) => true,
+    }
+}
+
+/// CPU, memory and disk reads use the agent sessions owned by the writer.
+async fn serve_machine_report(state: &Arc<ApiState>, req: &Req) -> Response<Body> {
+    let what = req.path.rsplit('/').next().unwrap_or_default();
+    // Decoded like every other query parameter: kubectl sends `node=%2A` for `*`.
+    match req.q("node") {
+        Some("*") => json_response(StatusCode::OK, &Value::Array(machine_reports(state, what).await)),
+        Some(n) if n != super::agent::default_node_name() => match remote_machine_report(state, n, what).await {
+            Ok(v) => json_response(StatusCode::OK, &v),
+            Err(e) => ApiError::new(StatusCode::NOT_FOUND, "NotFound", &format!("{e:#}")).into_response(),
+        },
+        _ => match local_machine_report(state, what).await {
+            Some(v) => json_response(StatusCode::OK, &v),
+            None => ApiError::new(StatusCode::NOT_FOUND, "NotFound", "this API server keeps no data on disk").into_response(),
+        },
+    }
+}
+
 /// This server's machine (`what`: cpu, memory or disk).
 async fn local_machine_report(state: &Arc<ApiState>, what: &str) -> Option<Value> {
     let name = super::agent::default_node_name();
@@ -2010,6 +2217,425 @@ async fn load_images(state: &Arc<ApiState>, mut body: Incoming) -> Response<Body
 
 /// Lease annotation naming the server a node's agent is connected to (HA).
 pub(crate) const NODE_SERVER_ANNOTATION: &str = "litek8s.dev/server";
+const ETCD_PROXY_RESPONSE: &str = "x-litek8s-etcd-proxy-response";
+
+fn forwarded_request(req: &Req, addr: &str, path: &str, peer_secret: &str, term: Option<i64>) -> Result<Request<super::ha::net::ClientBody>> {
+    use super::authn::{FORWARDED_AUTH_HEADER, FORWARDED_USER_HEADER};
+    let uri = if req.raw_query.is_empty() { path.to_string() } else { format!("{path}?{}", req.raw_query) };
+    let upgrading = req.headers.contains_key(hyper::header::UPGRADE);
+    let impersonator = term.and(req.impersonator.as_ref());
+    let peer_user = impersonator.or(req.user.as_ref());
+    let mut builder = Request::builder().method(req.method.clone()).uri(&uri);
+    for (k, v) in req.headers.iter() {
+        let hop = matches!(k.as_str(), "host" | "content-length" | "transfer-encoding" | "keep-alive" | "te" | "trailer" | "proxy-connection")
+            || (k.as_str() == "connection" && !upgrading)
+            || matches!(k.as_str(), FORWARDED_USER_HEADER | FORWARDED_AUTH_HEADER)
+            || term.is_some() && k.as_str() == super::etcd::multi::TERM_HEADER
+            || term.is_some() && impersonator.is_none() && k.as_str().starts_with("impersonate-");
+        if !hop {
+            builder = builder.header(k, v);
+        }
+    }
+    if let Some(user) = peer_user {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(user)?);
+        builder = builder.header(FORWARDED_USER_HEADER, encoded);
+    }
+    if let Some(term) = term {
+        builder = builder.header(super::etcd::multi::TERM_HEADER, term);
+    }
+    if term.is_some() || peer_user.is_some() {
+        builder = builder.header(FORWARDED_AUTH_HEADER, peer_secret);
+    }
+    Ok(builder.header(hyper::header::HOST, addr).body(super::ha::net::body(req.body.clone()))?)
+}
+
+fn capture_forwarded_write(req: &Req, status: StatusCode) {
+    if status.is_success() && !req.body.is_empty() && let Some(audit) = &req.audit {
+        // The handler on the serving peer decoded the payload. Keep
+        // the same request metadata on the ingress audit event.
+        if req.method == Method::PATCH {
+            if patch_uses_yaml(patch_media_type(&req.content_type)) {
+                let _ = parse_patch(req, true);
+            } else {
+                audit.json_patch(&req.body);
+            }
+        } else {
+            let _ = parse_body(req);
+        }
+    }
+}
+
+fn forward_error(addr: &str, error: anyhow::Error) -> (ApiError, bool) {
+    let not_sent = super::ha::net::not_sent(&error);
+    let error = if not_sent {
+        etcd_unavailable(format!("cannot reach the API server at {addr}: {error:#}"))
+    } else {
+        ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", format!("no answer from the API server at {addr}: {error:#}"))
+    };
+    (error, not_sent)
+}
+
+fn relay_response(req: &Req, mut resp: Response<Incoming>, skip_audit_response: bool) -> Response<Body> {
+    let proxied = resp.headers_mut().remove(ETCD_PROXY_RESPONSE).is_some();
+    let upgrade = req.take_upgrade();
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let peer = hyper::upgrade::on(&mut resp);
+        if let Some(client) = upgrade {
+            tokio::spawn(async move {
+                if let (Ok(p), Ok((c, _audit))) = (peer.await, client.wait().await) {
+                    let (mut p, mut c) = (TokioIo::new(p), TokioIo::new(c));
+                    let _ = tokio::io::copy_bidirectional(&mut p, &mut c).await;
+                }
+            });
+        }
+        let (parts, _) = resp.into_parts();
+        return Response::from_parts(parts, full(Bytes::new()));
+    }
+    let (parts, body) = resp.into_parts();
+    let response = Response::from_parts(parts, body.map_err(std::io::Error::other).boxed_unsync());
+    if proxied || skip_audit_response { req.proxied(response) } else { response }
+}
+
+fn relay_etcd_response(req: &Req, resp: Response<Incoming>) -> Response<Body> {
+    let log_stream = follows_live_log_writer(req);
+    if !log_stream
+        && !matches!(req.method, Method::GET | Method::HEAD)
+        && !resp.headers().contains_key(ETCD_PROXY_RESPONSE)
+    {
+        capture_forwarded_write(req, resp.status());
+    }
+    relay_response(req, resp, log_stream)
+}
+
+fn etcd_unavailable(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", message)
+}
+
+fn uses_etcd_writer(req: &Req) -> bool {
+    let segs: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
+    if !matches!(segs.first(), Some(&("api" | "apis"))) {
+        return false;
+    }
+    if matches!(req.method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
+        return true;
+    }
+    // Built-in resource metrics come from the agents connected to the writer.
+    // Ordinary object reads stay here; their view follows the etcd watch.
+    if matches!(segs.as_slice(), ["apis", "metrics.k8s.io", _, ..]) {
+        return matches!(req.method, Method::GET | Method::HEAD);
+    }
+    // The writer owns agent sessions and the pod streams that use them.
+    matches!(segs.as_slice(),
+        ["apis", "agent.litek8s.dev", _, "connect"]
+        | ["api", _, "namespaces", _, "pods", _, "log" | "exec" | "attach" | "portforward" | "proxy", ..]
+        | ["api", _, "namespaces", _, "services", _, "proxy", ..])
+}
+
+/// Whether `/readyz` may advertise this frontend.
+/// A standby probes the writer observed on this request and does not treat a
+/// recorded address as ready. A peer probe answers from this process only.
+fn observe_writer(our_address: &str, writer_address: Option<&str>, serves_term: bool, peer_probe: bool) -> ObservedWriter {
+    let Some(writer_address) = writer_address else {
+        return ObservedWriter::NotReady;
+    };
+    if writer_address == our_address {
+        return if serves_term { ObservedWriter::Ready } else { ObservedWriter::NotReady };
+    }
+    if peer_probe { ObservedWriter::NotReady } else { ObservedWriter::Probe }
+}
+
+enum ObservedWriter {
+    Ready,
+    NotReady,
+    Probe,
+}
+
+async fn etcd_frontend_ready(multi: &super::etcd::multi::Multi, writer: Option<&super::etcd::multi::Writer>, peer_probe: bool) -> bool {
+    let serves = writer.is_some_and(|writer| multi.serves_term(writer.term));
+    match observe_writer(&multi.address, writer.map(|writer| writer.address.as_str()), serves, peer_probe) {
+        ObservedWriter::Ready => true,
+        ObservedWriter::NotReady => false,
+        ObservedWriter::Probe => match writer {
+            Some(writer) => remote_writer_ready(&multi.peers, &writer.address, writer.term).await,
+            None => false,
+        },
+    }
+}
+
+fn local_writer_serves(
+    our_address: &str,
+    serves_term: bool,
+    writer: Option<(&str, i64)>,
+    probed: i64,
+) -> bool {
+    serves_term && writer.is_some_and(|(address, term)| address == our_address && term == probed)
+}
+
+fn writer_ready_body(term: i64) -> String {
+    format!("writer-ready {term}\n")
+}
+
+fn is_writer_probe(path: &str, headers: &hyper::HeaderMap) -> bool {
+    use super::etcd::multi::{WRITER_PROBE, WRITER_READY_PATH};
+    path == WRITER_READY_PATH || headers.get(WRITER_PROBE).is_some()
+}
+
+/// The updated probe only: the dedicated path, the internal credential, the
+/// exact term, and no bearer token. A predecessor probe or a mix of the two
+/// is not this shape, so it cannot fall through to public readiness.
+fn updated_writer_term(
+    path: &str,
+    headers: &hyper::HeaderMap,
+    state: &ApiState,
+    conn: &super::authn::Conn,
+) -> Option<i64> {
+    use super::{
+        authn::FORWARDED_AUTH_HEADER,
+        etcd::multi::{TERM_HEADER, WRITER_PROBE, WRITER_READY_PATH},
+    };
+    if path != WRITER_READY_PATH
+        || headers.get(WRITER_PROBE).is_none()
+        || headers.contains_key(hyper::header::AUTHORIZATION)
+    {
+        return None;
+    }
+    let presented = headers
+        .get(FORWARDED_AUTH_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !state.trusts_etcd_peer(presented, conn) {
+        return None;
+    }
+    headers.get(TERM_HEADER).and_then(|value| value.to_str().ok()).and_then(|value| value.parse().ok()).filter(|term| *term > 0)
+}
+
+fn writer_probe_rejected() -> Response<Body> {
+    etcd_unavailable("writer probe rejected").into_response()
+}
+
+fn writer_probe_response(
+    state: &ApiState,
+    path: &str,
+    headers: &hyper::HeaderMap,
+    conn: &super::authn::Conn,
+    multi: &super::etcd::multi::Multi,
+    writer: Option<&super::etcd::multi::Writer>,
+) -> Response<Body> {
+    let Some(term) = updated_writer_term(path, headers, state, conn) else {
+        return writer_probe_rejected();
+    };
+    let observed = writer.map(|writer| (writer.address.as_str(), writer.term));
+    if !local_writer_serves(&multi.address, multi.serves_term(term), observed, term) {
+        return writer_probe_rejected();
+    }
+    let mut resp = Response::new(full(Bytes::from(writer_ready_body(term))));
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp
+}
+
+fn writer_probe_succeeded(status: StatusCode, body: &[u8], term: i64) -> bool {
+    status == StatusCode::OK && body == writer_ready_body(term).as_bytes()
+}
+
+fn writer_probe_request(
+    host: &str,
+    secret: &str,
+    term: i64,
+) -> Result<Request<super::ha::net::ClientBody>> {
+    use super::{
+        authn::FORWARDED_AUTH_HEADER,
+        etcd::multi::{TERM_HEADER, WRITER_PROBE, WRITER_READY_PATH},
+    };
+    Ok(Request::builder()
+        .method(Method::GET)
+        .uri(WRITER_READY_PATH)
+        .header(hyper::header::HOST, host)
+        .header(FORWARDED_AUTH_HEADER, secret)
+        .header(TERM_HEADER, term.to_string())
+        .header(WRITER_PROBE, "1")
+        .body(super::ha::net::body(Bytes::new()))?)
+}
+
+async fn remote_writer_ready(peers: &super::ha::net::Peers, address: &str, term: i64) -> bool {
+    let secret = peers.secret().to_string();
+    let host = address.to_string();
+    let dial = host.clone();
+    let probed = tokio::time::timeout(
+        Duration::from_secs(2),
+        peers.send(&dial, Duration::from_secs(2), move || {
+            writer_probe_request(&host, &secret, term)
+        }),
+    )
+    .await;
+    matches!(probed, Ok(Ok((parts, body))) if writer_probe_succeeded(parts.status, &body, term))
+}
+
+fn follows_live_log_writer(req: &Req) -> bool {
+    req.path == "/litek8s/v1/logs" && matches!(req.method, Method::GET | Method::HEAD | Method::POST)
+}
+
+/// Live log search reads the agent sessions owned by the writer. `Ok(None)`
+/// means this frontend holds those sessions and should answer locally.
+async fn forward_live_logs(
+    state: &Arc<ApiState>,
+    multi: &super::etcd::multi::Multi,
+    writer: Option<&super::etcd::multi::Writer>,
+    forwarded_term: Option<i64>,
+    req: &Req,
+) -> Result<Option<Response<Body>>, ApiError> {
+    let writer = writer.ok_or_else(|| etcd_unavailable("there is no active etcd writer"))?;
+    if forwarded_term.is_some_and(|term| term != writer.term) {
+        return Err(etcd_unavailable("the etcd writer changed before serving the request"));
+    }
+    if writer.address == multi.address {
+        if !multi.serves_term(writer.term) {
+            return Err(etcd_unavailable("the etcd writer is catching up or stepping down"));
+        }
+        return Ok(None);
+    }
+    if forwarded_term.is_some() {
+        return Err(etcd_unavailable("this frontend no longer owns the etcd writer lease"));
+    }
+    state.forward_etcd(&multi.peers, writer, req).await.map(Some)
+}
+
+/// Tentative Service allocations belong to one request. Dry-run inspects the
+/// pool without inserting, and dropping the guard releases every reservation
+/// whether the write commits or the request fails.
+pub(super) struct ServiceAllocation<'a> {
+    pool: &'a std::sync::Mutex<HashSet<String>>,
+    reserved: Vec<String>,
+    dry_run: bool,
+}
+
+impl Drop for ServiceAllocation<'_> {
+    fn drop(&mut self) {
+        if self.reserved.is_empty() {
+            return;
+        }
+        let mut pool = self.pool.lock().unwrap();
+        for entry in &self.reserved {
+            pool.remove(entry);
+        }
+    }
+}
+
+fn explicit_node_port(port: &Value) -> Option<i64> {
+    port.get("nodePort")
+        .and_then(Value::as_i64)
+        .filter(|port| *port != 0)
+}
+
+fn service_port_name(port: &Value) -> &str {
+    port.get("name").and_then(Value::as_str).unwrap_or("")
+}
+
+fn service_port_number(port: &Value) -> Option<i64> {
+    port.get("port").and_then(Value::as_i64)
+}
+
+fn reserve_service_port(
+    dry_run: bool,
+    old_numbers: &HashSet<i64>,
+    pool: &mut HashSet<String>,
+    reserved: &mut Vec<String>,
+    used: &mut HashSet<i64>,
+    port: i64,
+) {
+    used.insert(port);
+    if dry_run || old_numbers.contains(&port) {
+        return;
+    }
+    let entry = format!("port:{port}");
+    if pool.insert(entry.clone()) {
+        reserved.push(entry);
+    }
+}
+
+fn allocate_service_port(
+    offset: i64,
+    dry_run: bool,
+    old_numbers: &HashSet<i64>,
+    pool: &mut HashSet<String>,
+    reserved: &mut Vec<String>,
+    used: &mut HashSet<i64>,
+) -> Result<i64, ApiError> {
+    let start = offset % NODE_PORTS;
+    let port = (0..NODE_PORTS)
+        .map(|i| 30000 + (start + i) % NODE_PORTS)
+        .find(|port| !used.contains(port))
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalError",
+                "no Service NodePorts available",
+            )
+        })?;
+    reserve_service_port(dry_run, old_numbers, pool, reserved, used, port);
+    Ok(port)
+}
+
+/// `None` selects `spec.healthCheckNodePort`, matching Piece 11's field.
+pub(crate) fn service_port_field(index: Option<usize>) -> String {
+    match index {
+        Some(index) => format!("spec.ports[{index}].nodePort"),
+        None => "spec.healthCheckNodePort".into(),
+    }
+}
+
+fn service_needs_health_port(spec: &Value) -> bool {
+    spec["type"] == "LoadBalancer" && spec["externalTrafficPolicy"] == "Local"
+}
+
+fn service_health_port(spec: &Value) -> Option<i64> {
+    spec.get("healthCheckNodePort").and_then(Value::as_i64).filter(|port| *port != 0)
+}
+
+fn settle_service_health_port(spec: &mut Value, old: Option<&Value>) {
+    let Some(old) = old.map(|old| &old["spec"]).filter(|old| service_needs_health_port(old)) else {
+        return;
+    };
+    let prior = service_health_port(old);
+    let port = service_health_port(spec);
+    if service_needs_health_port(spec) {
+        if port.is_none() && let Some(prior) = prior {
+            spec["healthCheckNodePort"] = json!(prior);
+        }
+    } else if port == prior && let Some(spec) = spec.as_object_mut() {
+        spec.remove("healthCheckNodePort");
+    }
+}
+
+fn occupied_service_port(rt: &ResourceType, name: &str, index: Option<usize>, port: i64) -> ApiError {
+    ApiError::invalid_fields(rt, name, &[format!("{}: Invalid value: {port}: provided port is already allocated", service_port_field(index))])
+}
+
+async fn route_to_etcd_writer(
+    state: &Arc<ApiState>,
+    multi: &super::etcd::multi::Multi,
+    writer: Option<super::etcd::multi::Writer>,
+    forwarded_term: Option<i64>,
+    req: &Req,
+    seat: Option<apf::Seat>,
+) -> Result<Response<Body>, ApiError> {
+    let writer = writer.ok_or_else(|| etcd_unavailable("there is no active etcd writer"))?;
+    if forwarded_term.is_some_and(|term| term != writer.term) {
+        return Err(etcd_unavailable("the etcd writer changed before serving the request"));
+    }
+    if writer.address == multi.address {
+        if !multi.serves_term(writer.term) {
+            return Err(etcd_unavailable("the etcd writer is catching up or stepping down"));
+        }
+        return super::etcd::multi::in_term(writer.term, route(state, &req.path, req, seat)).await;
+    }
+    if forwarded_term.is_some() {
+        return Err(etcd_unavailable("this frontend no longer owns the etcd writer lease"));
+    }
+    state.forward_etcd(&multi.peers, &writer, req).await
+}
 
 /// HA routing before the request is served here: writes go to the leader,
 /// pod streams to the server the pod's node is connected to, and
@@ -2619,6 +3245,9 @@ pub(crate) async fn wait_agents_welcome(state: &ApiState) {
 /// Where pods on an agent's node reach this server: over the pod overlay
 /// when there is one, else at the address the agent dialed (`Host`).
 fn agent_api_endpoint(state: &ApiState, host_header: &str) -> (String, u16) {
+    if let Some(multi) = state.etcd_multi() {
+        return (multi.endpoint.ip().to_string(), multi.endpoint.port());
+    }
     let (mut api_host, mut api_port) = match (state.overlay_endpoint.get(), host_header.rsplit_once(':')) {
         (Some((host, port)), _) => (host.clone(), *port),
         (None, Some((h, p))) => (h.trim_matches(['[', ']']).to_string(), p.parse().unwrap_or(6443)),
@@ -2645,6 +3274,7 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
     let host_header = req.header("host").to_string();
     let servers = join::server_list(state);
     let state = state.clone();
+    let term = super::etcd::multi::current_term();
     tokio::spawn(async move {
         let Ok((upgraded, _audit)) = on_upgrade.wait().await else { return };
         // What the agent is told (and, from it, every pod it starts: their
@@ -2652,7 +3282,12 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
         // looked like before its DNS was up.
         wait_agents_welcome(&state).await;
         let (api_host, api_port) = agent_api_endpoint(&state, &host_header);
-        if let Err(e) = AgentHub::serve_agent(state, TokioIo::new(upgraded), api_host, api_port, Some(node)).await {
+        let serve = AgentHub::serve_agent(state, TokioIo::new(upgraded), api_host, api_port, Some(node));
+        let result = match term {
+            Some(term) => super::etcd::multi::in_term(term, serve).await,
+            None => serve.await,
+        };
+        if let Err(e) = result {
             eprintln!("apiserver: agent connection failed: {e:#}");
         }
     });
@@ -3259,7 +3894,8 @@ impl ApiState {
         self.strict_fields(rt, req, &obj, false)?;
         let generated = meta(&obj).get("name").and_then(Value::as_str).unwrap_or_default().is_empty();
         let incoming = obj.pointer("/metadata/managedFields").cloned();
-        self.prepare_create(rt, ns, &mut obj, true)?;
+        let mut allocation = self.service_allocation(req.dry_run());
+        self.prepare_create(rt, ns, &mut obj, true, &mut allocation)?;
         let name = name_of(&obj);
         let attrs = admission::Attributes {
             rt,
@@ -3271,7 +3907,7 @@ impl ApiState {
             dry_run: req.dry_run(),
             user: req.user.as_ref(),
         };
-        let mut obj = self.admit_write(&attrs, obj).await?;
+        let mut obj = self.admit_write(&attrs, obj, &mut allocation).await?;
         obj = self.finalize_admitted_pvc(rt, None, None, obj)?;
         prepare_volume_create(rt, &mut obj)?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
@@ -3326,10 +3962,11 @@ impl ApiState {
         let obj = parse_resource_body(req, rt, sub)?;
         self.strict_fields(rt, req, &obj, false)?;
         let key = key_for(rt, ns, name);
+        let service = rt.group.is_empty() && rt.plural == "services";
         let requested = meta(&obj)
             .get("resourceVersion")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !(service && *s == "0"))
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
         let uid = meta(&obj).get("uid").and_then(Value::as_str).filter(|uid| !uid.is_empty());
@@ -3339,10 +3976,10 @@ impl ApiState {
         let incoming = obj.pointer("/metadata/managedFields").cloned();
         for _ in 0..8 {
             let old = self_get(self, &key, rt, name)?;
-            if (protected || fenced_storage) && uid.is_some_and(|uid| meta(&old).get("uid").and_then(Value::as_str) != Some(uid)) {
+            if (service || protected || fenced_storage) && uid.is_some_and(|uid| meta(&old).get("uid").and_then(Value::as_str) != Some(uid)) {
                 return Err(ApiError::from_store(StoreError::Conflict, rt, name));
             }
-            let expected = if is_pods(rt) || fenced_storage {
+            let expected = if service || is_pods(rt) || fenced_storage {
                 // Even an unconditional PUT must preserve a binding made
                 // while this request was preparing or in admission.
                 let observed = resource_version(&old);
@@ -3355,7 +3992,8 @@ impl ApiState {
                 requested
             };
             let old = self.served_as(rt, vec![old]).await?.remove(0);
-            let new = self.prepare_update(rt, &old, obj.clone(), sub, name)?;
+            let mut allocation = self.service_allocation(req.dry_run());
+            let new = self.prepare_update(rt, &old, obj.clone(), sub, name, &mut allocation)?;
             let attrs = admission::Attributes {
                 rt,
                 operation: "UPDATE",
@@ -3366,7 +4004,7 @@ impl ApiState {
                 dry_run: req.dry_run(),
                 user: req.user.as_ref(),
             };
-            let new = self.admit_write(&attrs, new).await?;
+            let new = self.admit_write(&attrs, new, &mut allocation).await?;
             let mut new = self.finalize_admitted_pvc(rt, Some(&old), sub, new)?;
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, expected)?;
@@ -3388,7 +4026,7 @@ impl ApiState {
                     let stored = project_claim(rt, self.served_as(rt, vec![stored]).await?.remove(0));
                     return Ok(json_response(StatusCode::OK, &stored));
                 }
-                Err(StoreError::Conflict) if (is_pods(rt) || fenced_storage) && (requested.is_none() || ((protected || fenced_storage) && requested == Some(0))) => continue,
+                Err(StoreError::Conflict) if (service || is_pods(rt) || fenced_storage) && (requested.is_none() || ((protected || fenced_storage) && requested == Some(0))) => continue,
                 Err(e) => return Err(ApiError::from_store(e, rt, name)),
             }
         }
@@ -3451,7 +4089,8 @@ impl ApiState {
                     if name_of(&obj).is_empty() {
                         obj["metadata"]["name"] = json!(name);
                     }
-                    self.prepare_create(rt, ns, &mut obj, true)?;
+                    let mut allocation = self.service_allocation(req.dry_run());
+                    self.prepare_create(rt, ns, &mut obj, true, &mut allocation)?;
                     let attrs = admission::Attributes {
                         rt,
                         operation: "CREATE",
@@ -3462,7 +4101,7 @@ impl ApiState {
                         dry_run: req.dry_run(),
                         user: req.user.as_ref(),
                     };
-                    let mut obj = self.admit_write(&attrs, obj).await?;
+                    let mut obj = self.admit_write(&attrs, obj, &mut allocation).await?;
                     obj = self.finalize_admitted_pvc(rt, None, None, obj)?;
                     prepare_volume_create(rt, &mut obj)?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
@@ -3534,7 +4173,8 @@ impl ApiState {
             }
             let prior = if sub == Some("status") && is_persistent_volume_claim(rt) { &old } else { &claimed };
             let incoming = target.pointer("/metadata/managedFields").cloned().filter(|m| Some(m) != prior.pointer("/metadata/managedFields"));
-            let new = self.prepare_update(rt, prior, target, sub, name)?;
+            let mut allocation = self.service_allocation(req.dry_run());
+            let new = self.prepare_update(rt, prior, target, sub, name, &mut allocation)?;
             let attrs = admission::Attributes {
                 rt,
                 operation: "UPDATE",
@@ -3545,7 +4185,7 @@ impl ApiState {
                 dry_run: req.dry_run(),
                 user: req.user.as_ref(),
             };
-            let new = self.admit_write(&attrs, new).await?;
+            let new = self.admit_write(&attrs, new, &mut allocation).await?;
             let mut new = self.finalize_admitted_pvc(rt, Some(prior), sub, new)?;
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, explicit_rv.or(stored_rv))?;
@@ -4032,7 +4672,8 @@ impl ApiState {
             .ok_or_else(|| ApiError::bad_request("scale needs spec.replicas"))?;
         let mut updated = old.clone();
         updated["spec"]["replicas"] = json!(replicas);
-        self.prepare_update(rt, old, updated, None, name)
+        let mut allocation = self.service_allocation(false);
+        self.prepare_update(rt, old, updated, None, name, &mut allocation)
     }
 
     /// Apply the autoscaler's decision through the scale subresource,
@@ -4047,7 +4688,7 @@ impl ApiState {
         desired["spec"]["replicas"] = json!(replicas);
         let desired = self.admit_internal(
             &InternalAdmission { rt: &rt, operation: "UPDATE", namespace: ns, name: &name, sub: Some("scale"), old: Some(&current) },
-            desired,
+            desired, None,
         )?;
         if desired.pointer("/spec/replicas").and_then(Value::as_i64) != Some(replicas) {
             return Err(ApiError::bad_request("admission changed the autoscaler's replica decision"));
@@ -4103,6 +4744,7 @@ impl ApiState {
         ns: Option<&str>,
         obj: &mut Value,
         check_namespace: bool,
+        allocation: &mut ServiceAllocation<'_>,
     ) -> Result<(), ApiError> {
         if is_pods(rt) {
             defaults::normalize_pod_affinity_values(obj);
@@ -4182,7 +4824,7 @@ impl ApiState {
             meta.insert("generation".into(), json!(1));
             map.remove("status");
         }
-        self.default_by_kind(rt, obj, None)?;
+        self.default_by_kind(rt, obj, None, allocation)?;
         self.enforce_crd_schema(rt, obj, None)?;
         let errs = super::validation::validate(&rt.group, &rt.kind, obj, None);
         if !errs.is_empty() {
@@ -4207,6 +4849,7 @@ impl ApiState {
         mut new: Value,
         sub: Option<&str>,
         url_name: &str,
+        allocation: &mut ServiceAllocation<'_>,
     ) -> Result<Value, ApiError> {
         if !new.is_object() {
             return Err(ApiError::bad_request("the request body must be a JSON object"));
@@ -4327,7 +4970,7 @@ impl ApiState {
             let bumped = if comparable(old) != comparable(&new) { generation + 1 } else { generation };
             new["metadata"]["generation"] = json!(bumped);
         }
-        self.default_by_kind(rt, &mut new, Some(old))?;
+        self.default_by_kind(rt, &mut new, Some(old), allocation)?;
         self.enforce_crd_schema(rt, &mut new, Some(old))?;
         let mut errs = super::validation::validate(&rt.group, &rt.kind, &new, Some(old));
         if !errs.is_empty() {
@@ -4891,7 +5534,13 @@ impl ApiState {
     }
 
     /// Per-kind defaults the real apiserver applies (a small subset).
-    fn default_by_kind(&self, rt: &ResourceType, obj: &mut Value, old: Option<&Value>) -> Result<(), ApiError> {
+    fn default_by_kind(
+        &self,
+        rt: &ResourceType,
+        obj: &mut Value,
+        old: Option<&Value>,
+        allocation: &mut ServiceAllocation<'_>,
+    ) -> Result<(), ApiError> {
         let name = name_of(obj);
         match (rt.group.as_str(), rt.kind.as_str()) {
             ("", "Namespace") => {
@@ -4923,7 +5572,7 @@ impl ApiState {
                     obj["type"] = json!("Opaque");
                 }
             }
-            ("", "Service") => self.default_service(obj, old),
+            ("", "Service") => self.default_service(rt, obj, old, allocation)?,
             ("autoscaling", "HorizontalPodAutoscaler") => super::controllers::hpa::api::defaults(obj),
             (apf::GROUP, kind) => apf::default_kind(kind, obj),
             (super::certificates::GROUP, "PodCertificateRequest") if old.is_none() => super::certificates::default_pcr(obj),
@@ -5154,12 +5803,71 @@ impl ApiState {
         Ok(())
     }
 
-    fn default_service(&self, obj: &mut Value, old: Option<&Value>) {
+    pub(super) fn finalize_service_admission(
+        &self,
+        attrs: &admission::Attributes<'_>,
+        object: &mut Value,
+        allocation: Option<&mut ServiceAllocation<'_>>,
+    ) -> Result<(), ApiError> {
+        if !attrs.rt.group.is_empty() || attrs.rt.plural != "services" || attrs.operation == "DELETE" {
+            return Ok(());
+        }
+        if attrs.sub == Some("status") && let Some(old) = attrs.old {
+            object["spec"] = old["spec"].clone();
+        }
+        if attrs.sub.is_none() && let Some(spec) = object.get_mut("spec") {
+            settle_service_health_port(spec, attrs.old);
+        }
+        if let Some(allocation) = allocation && attrs.sub.is_none() {
+            let current = super::store::service_port_uses(object);
+            let old = attrs.old.map(super::store::service_port_numbers).unwrap_or_default();
+            let mut held = allocation.pool.lock().unwrap();
+            for requested in &current {
+                if old.contains(&requested.port) {
+                    continue;
+                }
+                let claim = super::store::service_port_claim(requested.port);
+                if allocation.reserved.contains(&claim) {
+                    continue;
+                }
+                if held.contains(&claim) {
+                    return Err(occupied_service_port(attrs.rt, attrs.name, requested.index, requested.port));
+                }
+                if !allocation.dry_run {
+                    held.insert(claim.clone());
+                    allocation.reserved.push(claim);
+                }
+            }
+            let spec = &mut object["spec"];
+            if service_needs_health_port(spec) && service_health_port(spec).is_none() {
+                let mut used = self.used_node_ports();
+                used.extend(current.iter().map(|port| port.port));
+                used.extend(held.iter().filter_map(|claim| claim.strip_prefix("port:")?.parse::<i64>().ok()));
+                spec["healthCheckNodePort"] = json!(allocate_service_port(
+                    i64::from(self.node_port_offset), allocation.dry_run, &old,
+                    &mut held, &mut allocation.reserved, &mut used,
+                )?);
+            }
+        }
+        let key = key_for(attrs.rt, Some(attrs.namespace), attrs.name);
+        self.store.check_service_ports(&key, object)
+            .map_err(|error| ApiError::from_store(error, attrs.rt, attrs.name))
+    }
+
+    fn default_service(
+        &self,
+        rt: &ResourceType,
+        obj: &mut Value,
+        old: Option<&Value>,
+        allocation: &mut ServiceAllocation<'_>,
+    ) -> Result<(), ApiError> {
+        let name = name_of(obj);
         let spec = obj.as_object_mut().unwrap().entry("spec").or_insert_with(|| json!({}));
         if spec.get("type").and_then(Value::as_str).unwrap_or_default().is_empty() {
             spec["type"] = json!("ClusterIP");
         }
         let svc_type = spec["type"].as_str().unwrap_or("ClusterIP").to_string();
+        settle_service_health_port(spec, old);
         if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
             for port in ports {
                 if port.get("protocol").is_none() {
@@ -5190,7 +5898,7 @@ impl ApiState {
                     m.remove(f);
                 }
             }
-            return;
+            return Ok(());
         }
         // Keep the allocated ClusterIP across updates that omit it.
         let old_ip = old.and_then(|o| o.pointer("/spec/clusterIP")).cloned();
@@ -5198,7 +5906,7 @@ impl ApiState {
         if current.is_empty() {
             let ip = match old_ip {
                 Some(Value::String(ip)) if !ip.is_empty() => ip,
-                _ => self.allocate_cluster_ip(),
+                _ => self.allocate_cluster_ip(allocation),
             };
             spec["clusterIP"] = json!(ip);
         }
@@ -5217,72 +5925,191 @@ impl ApiState {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let mut allocated = self.recent_allocations();
+            let old_numbers = old
+                .map(super::store::service_port_numbers)
+                .unwrap_or_default();
+            let ServiceAllocation {
+                pool,
+                reserved,
+                dry_run,
+            } = allocation;
+            let mut pool = pool.lock().unwrap();
             let mut used = self.used_node_ports();
-            used.extend(allocated.iter().filter_map(|(a, _)| a.strip_prefix("port:")?.parse::<i64>().ok()));
-            if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
-                for port in ports {
-                    if port.get("nodePort").and_then(Value::as_i64).unwrap_or(0) != 0 {
+            for claim in pool.iter() {
+                if let Some(port) = claim
+                    .strip_prefix("port:")
+                    .and_then(|port| port.parse().ok())
+                {
+                    used.insert(port);
+                }
+            }
+            let offset = i64::from(self.node_port_offset);
+            let explicit: Vec<(usize, i64)> = spec
+                .get("ports")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(index, port)| explicit_node_port(port).map(|number| (index, number)))
+                .collect();
+            let mut claimed = HashSet::new();
+            for (index, port) in &explicit {
+                // A second entry in this Service may share the number. Another
+                // Service, or an in-flight reservation, may not.
+                if !old_numbers.contains(port) && used.contains(port) && !claimed.contains(port) {
+                    return Err(occupied_service_port(rt, &name, Some(*index), *port));
+                }
+                claimed.insert(*port);
+                reserve_service_port(
+                    *dry_run,
+                    &old_numbers,
+                    &mut pool,
+                    reserved,
+                    &mut used,
+                    *port,
+                );
+            }
+            let old_health = old.and_then(|old| service_health_port(&old["spec"]));
+            let requested_health = service_health_port(spec);
+            if let Some(port) = requested_health {
+                if old_health != Some(port) && used.contains(&port) {
+                    return Err(occupied_service_port(rt, &name, None, port));
+                }
+                reserve_service_port(*dry_run, &old_numbers, &mut pool, reserved, &mut used, port);
+            }
+            if old.is_none() {
+                let mut hinted: HashMap<i64, i64> = HashMap::new();
+                if let Some(ports) = spec.get("ports").and_then(Value::as_array) {
+                    for port in ports {
+                        if let (Some(number), Some(np)) =
+                            (service_port_number(port), explicit_node_port(port))
+                        {
+                            hinted.entry(number).or_insert(np);
+                        }
+                    }
+                }
+                let mut chosen: HashMap<i64, i64> = HashMap::new();
+                if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
+                    for port in ports {
+                        let Some(number) = service_port_number(port) else {
+                            continue;
+                        };
+                        if let Some(np) = explicit_node_port(port) {
+                            chosen.entry(number).or_insert(np);
+                            continue;
+                        }
+                        if let Some(np) = chosen
+                            .get(&number)
+                            .copied()
+                            .or_else(|| hinted.get(&number).copied())
+                        {
+                            port["nodePort"] = json!(np);
+                            chosen.insert(number, np);
+                            continue;
+                        }
+                        let np = allocate_service_port(
+                            offset,
+                            *dry_run,
+                            &old_numbers,
+                            &mut pool,
+                            reserved,
+                            &mut used,
+                        )?;
+                        port["nodePort"] = json!(np);
+                        chosen.insert(number, np);
+                    }
+                }
+            } else if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
+                // The last stored port of a name keeps that NodePort, including "".
+                let mut by_name: HashMap<String, i64> = HashMap::new();
+                for old_port in &old_ports {
+                    if let Some(np) = explicit_node_port(old_port) {
+                        by_name.insert(service_port_name(old_port).to_string(), np);
+                    }
+                }
+                let old_named: HashSet<i64> = by_name.values().copied().collect();
+                let mut requested: HashSet<i64> = explicit.iter().map(|(_, port)| *port).collect();
+                if let Some(health) = requested_health {
+                    requested.insert(health);
+                }
+                let mut blocked: HashSet<i64> =
+                    requested.intersection(&old_named).copied().collect();
+                if let Some(health) = old_health {
+                    blocked.insert(health);
+                }
+                for port in ports.iter_mut() {
+                    if explicit_node_port(port).is_some() {
                         continue;
                     }
-                    let reuse = old_ports
-                        .iter()
-                        .find(|p| p.get("port") == port.get("port"))
-                        .and_then(|p| p.get("nodePort"))
-                        .and_then(Value::as_i64);
-                    let np = reuse.unwrap_or_else(|| {
-                        let start = self.node_port_offset as i64 % NODE_PORTS;
-                        let np = (0..NODE_PORTS).map(|i| 30000 + (start + i) % NODE_PORTS).find(|p| !used.contains(p)).unwrap_or(30000);
-                        used.push(np);
-                        allocated.push((format!("port:{np}"), std::time::Instant::now()));
+                    let restored = by_name
+                        .get(service_port_name(port))
+                        .copied()
+                        .filter(|np| !blocked.contains(np));
+                    let np = if let Some(np) = restored {
                         np
-                    });
+                    } else {
+                        allocate_service_port(
+                            offset,
+                            *dry_run,
+                            &old_numbers,
+                            &mut pool,
+                            reserved,
+                            &mut used,
+                        )?
+                    };
+                    used.insert(np);
                     port["nodePort"] = json!(np);
                 }
             }
         }
+        if let Some(error) = super::store::introduced_service_port_conflict(obj, old) {
+            return Err(ApiError::from_store(error, rt, &name));
+        }
         if old.is_none() {
             obj["status"] = json!({"loadBalancer": {}});
         }
+        Ok(())
     }
 
-    /// The recent allocations, locked: allocate while holding it. Entries
-    /// expire after a minute, long after the Service is stored or rejected.
-    fn recent_allocations(&self) -> std::sync::MutexGuard<'_, Vec<(String, std::time::Instant)>> {
-        let mut allocated = self.allocated.lock().unwrap();
-        allocated.retain(|(_, at)| at.elapsed() < std::time::Duration::from_secs(60));
-        allocated
+    fn service_allocation(&self, dry_run: bool) -> ServiceAllocation<'_> {
+        ServiceAllocation {
+            pool: &self.allocated,
+            reserved: Vec::new(),
+            dry_run,
+        }
     }
 
-    fn allocate_cluster_ip(&self) -> String {
-        let mut allocated = self.recent_allocations();
+    fn allocate_cluster_ip(&self, allocation: &mut ServiceAllocation<'_>) -> String {
+        let mut pool = allocation.pool.lock().unwrap();
         let (services, _) = self.store.list("", "services", None);
         let mut used: Vec<String> = services
             .iter()
             .filter_map(|s| s.pointer("/spec/clusterIP").and_then(Value::as_str).map(str::to_string))
             .collect();
-        used.extend(allocated.iter().filter_map(|(a, _)| a.strip_prefix("ip:").map(str::to_string)));
+        used.extend(
+            pool.iter()
+                .filter_map(|claim| claim.strip_prefix("ip:").map(str::to_string)),
+        );
         for n in 10u32..65_000 {
             let ip = format!("{SERVICE_CIDR_PREFIX}.{}.{}", n / 256, n % 256);
             if !used.contains(&ip) {
-                allocated.push((format!("ip:{ip}"), std::time::Instant::now()));
+                if !allocation.dry_run {
+                    let entry = format!("ip:{ip}");
+                    if pool.insert(entry.clone()) {
+                        allocation.reserved.push(entry);
+                    }
+                }
                 return ip;
             }
         }
         format!("{SERVICE_CIDR_PREFIX}.255.254")
     }
 
-    fn used_node_ports(&self) -> Vec<i64> {
+    fn used_node_ports(&self) -> HashSet<i64> {
         let (services, _) = self.store.list("", "services", None);
         services
             .iter()
-            .flat_map(|s| {
-                s.pointer("/spec/ports")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .filter_map(|p| p.get("nodePort").and_then(Value::as_i64))
+            .flat_map(super::store::service_port_numbers)
             .collect()
     }
 
@@ -5292,7 +6119,9 @@ impl ApiState {
         }
         match (rt.group.as_str(), rt.plural.as_str()) {
             ("apiextensions.k8s.io", "customresourcedefinitions") => {
-                if let Err(error) = self.registry.register_crd(stored) {
+                if self.etcd_multi().is_some() {
+                    self.sync_external_crds();
+                } else if let Err(error) = self.registry.register_crd(stored) {
                     eprintln!("apiserver: failed to register CRD {}: {error:#}", name_of(stored));
                 }
             }
@@ -5339,13 +6168,17 @@ impl ApiState {
             let ns = meta(gone).get("namespace").and_then(Value::as_str).unwrap_or_default();
             let _ = self.store.delete(&ObjectKey::new(other, "events", ns, &name_of(gone)), None);
         }
-        if rt.group == "apiextensions.k8s.io" && rt.plural == "customresourcedefinitions" {
-            if let Ok(types) = super::registry::crd_types(gone) {
-                let (group, plural) = (types[0].group.clone(), types[0].plural.clone());
+        if rt.group == "apiextensions.k8s.io" && rt.plural == "customresourcedefinitions"
+            && let Ok(types) = super::registry::crd_types(gone)
+        {
+            let (group, plural) = (types[0].group.clone(), types[0].plural.clone());
+            if self.etcd_multi().is_some() {
+                self.sync_external_crds();
+            } else {
                 self.registry.unregister_crd(&group, &plural);
-                for key in self.store.keys_of_resource(&group, &plural) {
-                    let _ = self.store.delete(&key, None);
-                }
+            }
+            for key in self.store.keys_of_resource(&group, &plural) {
+                let _ = self.store.delete(&key, None);
             }
         }
     }
@@ -5825,9 +6658,34 @@ impl ApiState {
         self.ha.get().cloned()
     }
 
+    pub(crate) fn etcd_multi(&self) -> Option<&super::etcd::multi::Multi> {
+        self.etcd.as_ref()?.multi()
+    }
+
+    pub(crate) async fn etcd_agent_peer(&self) -> Result<Option<(&super::ha::net::Peers, String)>> {
+        let Some((backend, multi)) = self.etcd.as_ref().and_then(|backend| Some((backend, backend.multi()?))) else {
+            return Ok(None);
+        };
+        let writer = backend.barrier(None).await?.context("there is no active etcd writer")?;
+        if writer.address != multi.address {
+            return Ok(Some((&multi.peers, writer.address)));
+        }
+        anyhow::ensure!(multi.term() == Some(writer.term), "the etcd writer is catching up or stepping down");
+        Ok(None)
+    }
+
+    pub(super) fn trusts_etcd_peer(&self, presented: &str, conn: &super::authn::Conn) -> bool {
+        conn.encrypted && self.etcd_multi().is_some_and(|multi| {
+            super::authn::constant_time_eq(presented.as_bytes(), multi.peers.secret().as_bytes())
+        })
+    }
+
     /// Whether this server runs the cluster's singletons (and writes their
     /// status): always on a single server, the leader in HA.
     pub(crate) fn leads(&self) -> bool {
+        if let Some(multi) = self.etcd_multi() {
+            return multi.term().is_some_and(|term| super::etcd::multi::current_term() == Some(term));
+        }
         self.ha.get().is_none_or(|c| c.is_leader())
     }
 
@@ -5868,54 +6726,15 @@ impl ApiState {
     pub(crate) async fn forward_to(&self, addr: &str, req: &Req, path: Option<String>, write: bool) -> Result<Response<Body>, (ApiError, bool)> {
         use super::ha::net::{APPLIED_HEADER, FORWARDED_HEADER};
         let cluster = self.ha().ok_or_else(|| (ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "not a cluster member"), true))?;
-        let path = path.unwrap_or_else(|| req.path.clone());
-        let uri = if req.raw_query.is_empty() { path } else { format!("{path}?{}", req.raw_query) };
-        let upgrading = req.headers.contains_key(hyper::header::UPGRADE);
-        let build = || -> Result<Request<super::ha::net::ClientBody>> {
-            let mut builder = Request::builder().method(req.method.clone()).uri(&uri);
-            for (k, v) in req.headers.iter() {
-                let hop = matches!(k.as_str(), "host" | "content-length" | "transfer-encoding" | "keep-alive" | "te" | "trailer" | "proxy-connection")
-                    || (k.as_str() == "connection" && !upgrading)
-                    || k.as_str() == super::authn::FORWARDED_USER_HEADER
-                    || k.as_str() == super::authn::FORWARDED_AUTH_HEADER;
-                if !hop {
-                    builder = builder.header(k, v);
-                }
-            }
-            // Who the client is, as authenticated here (a client
-            // certificate does not travel with the request).
-            if let Some(user) = &req.user {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(user)?);
-                builder = builder.header(super::authn::FORWARDED_USER_HEADER, encoded).header(super::authn::FORWARDED_AUTH_HEADER, cluster.peers.secret());
-            }
-            Ok(builder.header(hyper::header::HOST, addr).header(FORWARDED_HEADER, &cluster.name).body(super::ha::net::body(req.body.clone()))?)
+        let build = || {
+            let mut request = forwarded_request(req, addr, path.as_deref().unwrap_or(&req.path), cluster.peers.secret(), None)?;
+            request.headers_mut().insert(FORWARDED_HEADER, HeaderValue::from_str(&cluster.name)?);
+            Ok(request)
         };
-        let unreachable = |e: anyhow::Error| {
-            // 503 when the request surely never got there; else it may
-            // have been applied (504, as an etcd timeout).
-            let not_sent = super::ha::net::not_sent(&e);
-            let error = if not_sent {
-                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", format!("cannot reach the API server at {addr}: {e:#}"))
-            } else {
-                ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout", format!("no answer from the API server at {addr}: {e:#}"))
-            };
-            (error, not_sent)
-        };
+        let unreachable = |e| forward_error(addr, e);
         if write {
             let (mut parts, bytes) = cluster.peers.send(addr, Duration::from_secs(60), build).await.map_err(unreachable)?;
-            if parts.status.is_success() && !req.body.is_empty() && let Some(audit) = &req.audit {
-                // The handler on the serving peer decoded the payload. Keep
-                // the same request metadata on the ingress audit event.
-                if req.method == Method::PATCH {
-                    if patch_uses_yaml(patch_media_type(&req.content_type)) {
-                        let _ = parse_patch(req, true);
-                    } else {
-                        audit.json_patch(&req.body);
-                    }
-                } else {
-                    let _ = parse_body(req);
-                }
-            }
+            capture_forwarded_write(req, parts.status);
             if let Some(index) = parts.headers.get(APPLIED_HEADER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()) {
                 cluster.wait_applied(index, Duration::from_secs(10)).await;
             }
@@ -5923,23 +6742,20 @@ impl ApiState {
             parts.headers.remove(hyper::header::CONTENT_LENGTH);
             return Ok(Response::from_parts(parts, full(bytes)));
         }
-        let upgrade = req.take_upgrade();
-        let mut resp = cluster.peers.open(addr, build().map_err(unreachable)?).await.map_err(unreachable)?;
-        if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-            let peer = hyper::upgrade::on(&mut resp);
-            if let Some(client) = upgrade {
-                tokio::spawn(async move {
-                    if let (Ok(p), Ok((c, _audit))) = (peer.await, client.wait().await) {
-                        let (mut p, mut c) = (TokioIo::new(p), TokioIo::new(c));
-                        let _ = tokio::io::copy_bidirectional(&mut p, &mut c).await;
-                    }
-                });
-            }
-            let (parts, _) = resp.into_parts();
-            return Ok(Response::from_parts(parts, full(Bytes::new())));
-        }
-        let (parts, body) = resp.into_parts();
-        Ok(req.proxied(Response::from_parts(parts, body.map_err(std::io::Error::other).boxed_unsync())))
+        let resp = cluster.peers.open(addr, build().map_err(unreachable)?).await.map_err(unreachable)?;
+        Ok(relay_response(req, resp, true))
+    }
+
+    async fn forward_etcd(&self, peers: &super::ha::net::Peers, writer: &super::etcd::multi::Writer, req: &Req) -> Result<Response<Body>, ApiError> {
+        let addr = &writer.address;
+        let build = || forwarded_request(req, addr, &req.path, peers.secret(), Some(writer.term));
+        let timeout = Duration::from_secs(60);
+        let request = build().map_err(|error| forward_error(addr, error).0)?;
+        let resp = tokio::time::timeout(timeout, peers.open(addr, request)).await
+            .context("waiting for the etcd writer")
+            .and_then(|result| result)
+            .map_err(|error| forward_error(addr, error).0)?;
+        Ok(relay_etcd_response(req, resp))
     }
 
     pub(crate) fn resource(&self, group: &str, plural: &str) -> Option<ResourceType> {
@@ -5967,7 +6783,9 @@ impl ApiState {
     /// controller waits for them as it would for an API call.
     /// Pod affinity is checked on the object the mutating webhooks return,
     /// before validating admission.
-    fn admit_internal(&self, admission: &InternalAdmission<'_>, obj: Value) -> Result<Value, ApiError> {
+    fn admit_internal(
+        &self, admission: &InternalAdmission<'_>, obj: Value, mut allocation: Option<&mut ServiceAllocation<'_>>,
+    ) -> Result<Value, ApiError> {
         let user = super::rbac::UserInfo { username: INTERNAL_USER.into(), ..Default::default() }.authenticated();
         let attrs = admission::Attributes {
             rt: admission.rt,
@@ -5979,8 +6797,9 @@ impl ApiState {
             dry_run: false,
             user: Some(&user),
         };
-        let without_webhooks = |mut obj: Value| {
+        let mut without_webhooks = |mut obj: Value| {
             enforce_effective_pod_affinity(&attrs, &mut obj)?;
+            self.finalize_service_admission(&attrs, &mut obj, allocation.take())?;
             admission::settle_pvc_admission(self, &attrs, &mut obj)?;
             admission::validating_policies(self, &attrs, &obj)?;
             Ok(obj)
@@ -5999,6 +6818,7 @@ impl ApiState {
                 let mut obj = obj;
                 admission::mutate(&me, &attrs, &mut obj).await?;
                 enforce_effective_pod_affinity(&attrs, &mut obj)?;
+                self.finalize_service_admission(&attrs, &mut obj, allocation.take())?;
                 admission::validate(&me, &attrs, &mut obj).await?;
                 Ok(obj)
             })
@@ -6007,9 +6827,12 @@ impl ApiState {
 
     /// HTTP create, update, and apply: mutating admission, then the
     /// effective Pod affinity, then validating admission.
-    async fn admit_write(self: &Arc<Self>, attrs: &admission::Attributes<'_>, mut obj: Value) -> Result<Value, ApiError> {
+    async fn admit_write(
+        self: &Arc<Self>, attrs: &admission::Attributes<'_>, mut obj: Value, allocation: &mut ServiceAllocation<'_>,
+    ) -> Result<Value, ApiError> {
         admission::mutate(self, attrs, &mut obj).await?;
         enforce_effective_pod_affinity(attrs, &mut obj)?;
+        self.finalize_service_admission(attrs, &mut obj, Some(allocation))?;
         admission::validate(self, attrs, &mut obj).await?;
         Ok(obj)
     }
@@ -6026,7 +6849,8 @@ impl ApiState {
     pub(crate) fn create_object(&self, group: &str, plural: &str, ns: Option<&str>, mut obj: Value) -> Result<Value, ApiError> {
         let rt = self.internal_rt(group, plural)?;
         let generated = name_of(&obj).is_empty();
-        self.prepare_create(&rt, ns, &mut obj, true)?;
+        let mut allocation = self.service_allocation(false);
+        self.prepare_create(&rt, ns, &mut obj, true, &mut allocation)?;
         let name = name_of(&obj);
         let publication_keys = super::controllers::csi::publication_keys(&rt.group, &rt.plural);
         let publication_annotations = if publication_keys.is_empty() { None } else { obj.pointer("/metadata/annotations").cloned() };
@@ -6040,6 +6864,7 @@ impl ApiState {
                 old: None,
             },
             obj,
+            Some(&mut allocation),
         )?;
         obj = self.finalize_admitted_pvc(&rt, None, None, obj)?;
         prepare_volume_create(&rt, &mut obj)?;
@@ -6102,7 +6927,8 @@ impl ApiState {
         if scheduled_node.is_some() && (expected.is_none() || expected != resource_version(&old)) {
             return Err(ApiError::from_store(StoreError::Conflict, &rt, &name));
         }
-        let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
+        let mut allocation = self.service_allocation(false);
+        let new = self.prepare_update(&rt, &old, obj, sub, &name, &mut allocation)?;
         let reservations = is_persistent_volume_claim(&rt)
             .then(|| super::controllers::csi::reservation_annotation(&new).to_owned());
         let publication_keys = super::controllers::csi::publication_keys(&rt.group, &rt.plural);
@@ -6112,6 +6938,7 @@ impl ApiState {
         let mut new = self.admit_internal(
             &InternalAdmission { rt: &rt, operation: "UPDATE", namespace, name: &name, sub, old: Some(&old) },
             new,
+            Some(&mut allocation),
         )?;
         new = self.finalize_admitted_pvc(&rt, Some(&old), sub, new)?;
         finish_pod_update(&rt, &name, &old, &mut new, scheduled_node)?;
@@ -6157,6 +6984,7 @@ impl ApiState {
         self.admit_internal(
             &InternalAdmission { rt: &rt, operation: "DELETE", namespace: ns, name: &name, sub: None, old: Some(obj) },
             obj.clone(),
+            None,
         )?;
         self.delete_object(&rt, &key, obj.clone(), resource_version(obj))
             .map_err(|e| ApiError::from_store(e, &rt, &name))
@@ -6771,6 +7599,553 @@ mod tests {
         assert!(accept_local_node(Ok(())).unwrap().is_some());
     }
 
+    fn writer_test_request(method: Method, path: &str) -> Req {
+        let mut req = Req::for_test(method, "", "", b"");
+        req.path = path.into();
+        req
+    }
+
+    #[test]
+    fn standby_readiness_follows_the_observed_writer() {
+        assert!(matches!(observe_writer("a:6443", None, true, false), ObservedWriter::NotReady));
+        assert!(matches!(observe_writer("a:6443", Some("a:6443"), true, false), ObservedWriter::Ready));
+        assert!(matches!(observe_writer("a:6443", Some("a:6443"), false, false), ObservedWriter::NotReady));
+        assert!(matches!(observe_writer("a:6443", Some("b:6443"), true, false), ObservedWriter::Probe));
+        assert!(matches!(observe_writer("a:6443", Some("b:6443"), false, true), ObservedWriter::NotReady));
+    }
+
+    #[test]
+    fn ordinary_live_agent_reads_target_the_writer() {
+        let metrics = writer_test_request(Method::GET, "/apis/metrics.k8s.io/v1beta1/nodes");
+        let logs = writer_test_request(Method::GET, "/litek8s/v1/logs");
+        let pod = writer_test_request(Method::GET, "/api/v1/namespaces/default/pods/web");
+        let pod_log = writer_test_request(Method::GET, "/api/v1/namespaces/default/pods/web/log");
+        let write = writer_test_request(Method::POST, "/api/v1/namespaces/default/configmaps");
+        assert!(uses_etcd_writer(&metrics));
+        assert!(!uses_etcd_writer(&logs), "log search is forwarded before the local observability route");
+        assert!(!uses_etcd_writer(&pod));
+        assert!(uses_etcd_writer(&pod_log));
+        assert!(uses_etcd_writer(&write));
+        assert!(is_machine_report(&Method::GET, CPU_PATH));
+        assert!(is_machine_report(&Method::GET, MEMORY_PATH));
+        assert!(is_machine_report(&Method::GET, DISK_PATH));
+        assert!(!is_machine_report(&Method::POST, CPU_PATH));
+        assert!(
+            !uses_etcd_writer(&writer_test_request(Method::GET, CPU_PATH)),
+            "machine reports are forwarded with log search"
+        );
+        assert!(!machine_report_follows_writer(None, "standby"));
+        assert!(!machine_report_follows_writer(Some("standby"), "standby"));
+        assert!(machine_report_follows_writer(Some("other"), "standby"));
+        assert!(machine_report_follows_writer(Some("*"), "standby"));
+    }
+
+    #[test]
+    fn etcd_peer_replays_impersonation_with_the_original_actor() -> anyhow::Result<()> {
+        use super::super::authn::FORWARDED_USER_HEADER;
+        let mut req = writer_test_request(Method::POST, "/api/v1/namespaces/default/configmaps");
+        req.user = Some(super::super::rbac::UserInfo { username: "effective".into(), ..Default::default() });
+        req.impersonator = Some(super::super::rbac::UserInfo { username: "actor".into(), ..Default::default() });
+        req.headers.insert("impersonate-user", HeaderValue::from_static("effective"));
+        req.headers.append("impersonate-group", HeaderValue::from_static("example"));
+        req.headers.insert(FORWARDED_USER_HEADER, HeaderValue::from_static("ignored"));
+        let peer = forwarded_request(&req, "writer:6443", &req.path, "fixture-secret", Some(7))?;
+        let conveyed = base64::engine::general_purpose::STANDARD.decode(peer.headers()[FORWARDED_USER_HEADER].to_str()?)?;
+        let actor: super::super::rbac::UserInfo = serde_json::from_slice(&conveyed)?;
+        assert_eq!(actor.username, "actor");
+        assert_eq!(peer.headers()["impersonate-user"], "effective");
+        assert_eq!(peer.headers()["impersonate-group"], "example");
+
+        req.impersonator = None;
+        let peer = forwarded_request(&req, "writer:6443", &req.path, "fixture-secret", Some(7))?;
+        assert!(!peer.headers().contains_key("impersonate-user"));
+        assert!(!peer.headers().contains_key("impersonate-group"));
+        Ok(())
+    }
+
+    #[test]
+    fn etcd_proxy_response_marker_is_reserved_for_peer_responses() {
+        let mut req = writer_test_request(Method::POST, "/apis/example.test/v1/widgets");
+        let mut extension = Response::new(full(Bytes::new()));
+        extension.headers_mut().insert(ETCD_PROXY_RESPONSE, HeaderValue::from_static("extension"));
+        let public = req.proxied(extension);
+        assert!(!public.headers().contains_key(ETCD_PROXY_RESPONSE));
+        req.etcd_forwarded = true;
+        let peer = req.proxied(Response::new(full(Bytes::new())));
+        assert_eq!(peer.headers()[ETCD_PROXY_RESPONSE], "1");
+        assert!(follows_live_log_writer(&writer_test_request(Method::POST, "/litek8s/v1/logs")));
+        assert!(!follows_live_log_writer(&writer_test_request(Method::PUT, "/litek8s/v1/logs")));
+    }
+
+    #[tokio::test]
+    async fn etcd_standby_audits_builtin_metrics_and_excludes_proxied_metrics() -> anyhow::Result<()> {
+        use super::super::audit::{Audit, Options, RequestAudit};
+
+        let temp = tempfile::tempdir()?;
+        let policy = temp.path().join("policy.yaml");
+        let log = temp.path().join("audit.jsonl");
+        std::fs::write(&policy, "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n- level: RequestResponse\n")?;
+        let audit = Audit::open(&Options {
+            audit_policy_file: Some(policy),
+            audit_log_path: Some(log.clone()),
+            ..Default::default()
+        })?.unwrap();
+        let path = "/apis/metrics.k8s.io/v1beta1/nodes";
+        for (id, status, payload, proxy) in [
+            ("builtin", StatusCode::OK, json!({"kind": "NodeMetricsList", "items": []}), false),
+            ("missing", StatusCode::NOT_FOUND, json!({"kind": "Status", "status": "Failure", "reason": "NotFound"}), false),
+            ("aggregate", StatusCode::OK, json!({"kind": "NodeMetricsList", "items": [{"metadata": {"name": "extension"}}]}), true),
+        ] {
+            let (client, server) = tokio::io::duplex(4096);
+            let response_payload = payload.clone();
+            let serve = tokio::spawn(async move {
+                let service = hyper::service::service_fn(|_: Request<Incoming>| async {
+                    let mut req = writer_test_request(Method::GET, path);
+                    req.etcd_forwarded = true;
+                    let response = json_response(status, &response_payload);
+                    Ok::<_, std::convert::Infallible>(if proxy { req.proxied(response) } else { response })
+                });
+                hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server), service).await
+            });
+            let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client)).await?;
+            let connection = tokio::spawn(connection);
+            let incoming = sender.send_request(Request::get(path).header("host", "writer").body(full(Bytes::new()))?).await?;
+            assert_eq!(incoming.headers().contains_key(ETCD_PROXY_RESPONSE), proxy);
+
+            let request = Request::get(path).header("audit-id", id).body(())?;
+            let mut record = RequestAudit::new(audit.clone(), &request, std::net::Ipv4Addr::LOCALHOST.into());
+            assert!(record.begin("GET", path, &Default::default(), None, None).await);
+            let mut req = writer_test_request(Method::GET, path);
+            req.content_type = "application/json".into();
+            req.body = Bytes::from_static(br#"{"metadata":{"name":"ignored-request-body"}}"#);
+            req.audit = record.capture();
+            let response = record.finish(relay_etcd_response(&req, incoming)).await;
+            assert_eq!(response.status(), status);
+            assert!(!response.headers().contains_key(ETCD_PROXY_RESPONSE));
+            assert_eq!(serde_json::from_slice::<Value>(&response.into_body().collect().await?.to_bytes())?, payload);
+            drop(sender);
+            connection.await??;
+            serve.await??;
+        }
+
+        let events = std::fs::read_to_string(log)?.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>, _>>()?;
+        let completed = |id: &str| events.iter().find(|event| event["auditID"] == id && event["stage"] == "ResponseComplete").unwrap();
+        assert_eq!(completed("builtin")["responseObject"]["kind"], "NodeMetricsList");
+        assert!(completed("builtin").get("requestObject").is_none());
+        assert!(completed("builtin")["objectRef"].get("name").is_none());
+        assert_eq!(completed("missing")["responseStatus"]["reason"], "NotFound");
+        assert!(completed("aggregate").get("responseObject").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn peer_readiness_uses_the_internal_term() {
+        use super::super::{
+            authn::FORWARDED_AUTH_HEADER,
+            etcd::multi::{TERM_HEADER, WRITER_PROBE, WRITER_READY_PATH},
+        };
+        let request = writer_probe_request("b:6443", "secret", 7).unwrap();
+        assert_eq!(request.uri().path(), WRITER_READY_PATH);
+        assert!(
+            request
+                .headers()
+                .get(hyper::header::AUTHORIZATION)
+                .is_none()
+        );
+        assert_eq!(
+            request.headers().get(FORWARDED_AUTH_HEADER).unwrap(),
+            "secret"
+        );
+        assert_eq!(request.headers().get(TERM_HEADER).unwrap(), "7");
+        assert!(request.headers().get(WRITER_PROBE).is_some());
+        assert!(writer_probe_succeeded(
+            StatusCode::OK,
+            writer_ready_body(7).as_bytes(),
+            7
+        ));
+        assert!(
+            !writer_probe_succeeded(StatusCode::OK, b"ok", 7),
+            "public readiness is not a writer probe"
+        );
+        assert!(!writer_probe_succeeded(
+            StatusCode::OK,
+            writer_ready_body(8).as_bytes(),
+            7
+        ));
+        assert!(!writer_probe_succeeded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            writer_ready_body(7).as_bytes(),
+            7
+        ));
+        assert!(local_writer_serves("a:6443", true, Some(("a:6443", 7)), 7));
+        assert!(!local_writer_serves("a:6443", true, Some(("a:6443", 7)), 8));
+        assert!(!local_writer_serves("a:6443", false, Some(("a:6443", 7)), 7));
+        assert!(!local_writer_serves("a:6443", true, Some(("b:6443", 7)), 7));
+        assert!(!local_writer_serves("a:6443", true, None, 7));
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(WRITER_PROBE, hyper::header::HeaderValue::from_static("1"));
+        headers.insert(
+            hyper::header::AUTHORIZATION,
+            hyper::header::HeaderValue::from_static("Bearer predecessor-secret"),
+        );
+        assert!(
+            is_writer_probe("/readyz", &headers),
+            "a predecessor probe is intercepted before bearer authentication"
+        );
+        assert!(is_writer_probe(WRITER_READY_PATH, &hyper::HeaderMap::new()));
+        assert!(!is_writer_probe("/readyz", &hyper::HeaderMap::new()));
+    }
+
+    #[test]
+    fn service_ports_keep_health_checks_reserved() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "held"},
+            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30050, "ports": [{"port": 80, "nodePort": 30080}]}
+        }))
+        .unwrap();
+        let auto = api
+            .create_object("", "services", Some("default"), json!({
+                "metadata": {"name": "auto"},
+                "spec": {"type": "NodePort", "ports": [{"port": 81}]}
+            }))
+            .unwrap();
+        let assigned = auto["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+        assert_ne!(assigned, 30050);
+        assert_ne!(assigned, 30080);
+        let explicit = api
+            .create_object("", "services", Some("default"), json!({
+                "metadata": {"name": "explicit"},
+                "spec": {"type": "NodePort", "ports": [{"port": 82, "nodePort": 30050}]}
+            }))
+            .unwrap_err();
+        assert_eq!(explicit.code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(explicit.reason, "Invalid");
+        assert!(explicit.message.contains("spec.ports[0].nodePort: Invalid value: 30050: provided port is already allocated"), "{}", explicit.message);
+        let health = api
+            .create_object("", "services", Some("default"), json!({
+                "metadata": {"name": "health"},
+                "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30080, "ports": [{"port": 83, "nodePort": 30081}]}
+            }))
+            .unwrap_err();
+        assert!(
+            health.message.contains(
+                "spec.healthCheckNodePort: Invalid value: 30080: provided port is already allocated"
+            ),
+            "{}",
+            health.message
+        );
+        let udp = api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "udp"},
+            "spec": {"type": "NodePort", "ports": [{"name": "dns", "port": 53, "protocol": "UDP", "nodePort": 30080}]}
+        }))
+        .unwrap_err();
+        assert!(
+            udp.message.contains(
+                "spec.ports[0].nodePort: Invalid value: 30080: provided port is already allocated"
+            ),
+            "{}",
+            udp.message
+        );
+        api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "health-udp"},
+            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30111, "ports": [{"name": "dns", "port": 53, "protocol": "UDP", "nodePort": 30110}]}
+        }))
+        .unwrap();
+        let health_on_udp = api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "health-on-udp"},
+            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30110, "ports": [{"name": "dns", "port": 54, "protocol": "UDP", "nodePort": 30113}]}
+        }))
+        .unwrap_err();
+        assert!(
+            health_on_udp.message.contains(
+                "spec.healthCheckNodePort: Invalid value: 30110: provided port is already allocated"
+            ),
+            "{}",
+            health_on_udp.message
+        );
+        let matched = api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "matched"},
+            "spec": {"type": "LoadBalancer", "healthCheckNodePort": 30111, "ports": [{"port": 84, "protocol": "TCP", "nodePort": 30112}]}
+        }))
+        .unwrap_err();
+        assert!(matched.message.contains("spec.healthCheckNodePort: Invalid value: 30111: provided port is already allocated"), "{}", matched.message);
+        let shared = api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "shared"},
+            "spec": {"type": "NodePort", "ports": [
+                {"name": "dns-tcp", "port": 53, "protocol": "TCP"},
+                {"name": "dns-udp", "port": 53, "protocol": "UDP"}
+            ]}
+        }))
+        .unwrap();
+        assert_eq!(shared["spec"]["ports"][0]["nodePort"], shared["spec"]["ports"][1]["nodePort"]);
+    }
+
+    #[test]
+    fn explicit_service_health_port_precedes_automatic_allocation_and_survives_omission() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let mut service = api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "health"},
+            "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local",
+                "healthCheckNodePort": 30000, "ports": [{"port": 80}]}
+        })).unwrap();
+        assert_eq!(service["spec"]["healthCheckNodePort"], 30000);
+        assert_ne!(service["spec"]["ports"][0]["nodePort"], 30000);
+        service["spec"].as_object_mut().unwrap().remove("healthCheckNodePort");
+        let replaced = api.update_object("", "services", service).unwrap();
+        assert_eq!(replaced["spec"]["healthCheckNodePort"], 30000);
+    }
+
+    #[tokio::test]
+    async fn service_health_port_is_released_when_local_policy_ends() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let service = api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "health"},
+            "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local",
+                "healthCheckNodePort": 30080, "ports": [{"port": 80}]}
+        })).unwrap();
+        assert_eq!(service["spec"]["healthCheckNodePort"], 30080);
+        let rt = api.builtin("", "services");
+        let mut patch = writer_test_request(Method::PATCH, "/api/v1/namespaces/default/services/health");
+        patch.content_type = "application/merge-patch+json".into();
+        patch.body = Bytes::from_static(br#"{"spec":{"externalTrafficPolicy":"Cluster"}}"#);
+        let response = api.patch(&rt, Some("default"), "health", None, &patch).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let key = ObjectKey::new("", "services", "default", "health");
+        assert!(api.store.get(&key).unwrap().pointer("/spec/healthCheckNodePort").is_none());
+        let reused = api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "reuse"},
+            "spec": {"type": "NodePort", "ports": [{"port": 81, "nodePort": 30080}]}
+        })).unwrap();
+        assert_eq!(reused["spec"]["ports"][0]["nodePort"], 30080);
+    }
+
+    #[tokio::test]
+    async fn admitted_local_service_preserves_or_allocates_its_health_port() {
+        use super::super::admission::tests::{review, server, url_hook, webhook_config};
+        use base64::Engine;
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let rt = api.builtin("", "services");
+        for (name, policy) in [("existing", "Local"), ("new-local", "Cluster")] {
+            api.create_object("", "services", Some("default"), json!({
+                "metadata": {"name": name},
+                "spec": {"type": "LoadBalancer", "externalTrafficPolicy": policy, "ports": [{"port": 80}]}
+            })).unwrap();
+        }
+        let key = |name| ObjectKey::new("", "services", "default", name);
+        let existing = service_health_port(&api.store.get(&key("existing")).unwrap()["spec"]).unwrap();
+        let hook = server(Duration::ZERO, Box::new(|_, request| {
+            let patch = base64::engine::general_purpose::STANDARD.encode(
+                br#"[{"op":"replace","path":"/spec/externalTrafficPolicy","value":"Local"}]"#);
+            review(request, json!({"allowed": true, "patchType": "JSONPatch", "patch": patch}))
+        })).await;
+        webhook_config(&api, true, "make-local", json!([url_hook("local.spec12.test", &hook, "/local", json!({
+            "rules": [{"operations": ["UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["services"]}]
+        }))]));
+
+        for name in ["existing", "new-local"] {
+            let mut patch = writer_test_request(Method::PATCH, &format!("/api/v1/namespaces/default/services/{name}"));
+            patch.content_type = "application/merge-patch+json".into();
+            patch.body = Bytes::from_static(br#"{"spec":{"externalTrafficPolicy":"Cluster"}}"#);
+            assert_eq!(api.patch(&rt, Some("default"), name, None, &patch).await.unwrap().status(), StatusCode::OK);
+            let service = api.store.get(&key(name)).unwrap();
+            assert_eq!(service["spec"]["externalTrafficPolicy"], "Local");
+            let port = service_health_port(&service["spec"]).unwrap();
+            if name == "existing" {
+                assert_eq!(port, existing);
+            } else {
+                assert_ne!(port, existing);
+                assert_ne!(service["spec"]["ports"][0]["nodePort"], port);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unconditional_service_put_cannot_restore_a_port_reserved_during_admission() {
+        use super::super::admission::tests::{review, server, url_hook, webhook_config};
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let key = ObjectKey::new("", "services", "default", "first");
+        let mut service = api.create_object("", "services", Some("default"), json!({
+            "metadata": {"name": "first"},
+            "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 30080}]}
+        })).unwrap();
+        let stored_rv = resource_version(&service);
+        service["metadata"].as_object_mut().unwrap().remove("resourceVersion");
+        let release = {
+            let api = api.clone();
+            let key = key.clone();
+            Box::new(move |_: &str, request: &Value| {
+                let mut service = api.store.get(&key).unwrap();
+                assert_eq!(resource_version(&service), stored_rv);
+                service["spec"]["ports"][0]["nodePort"] = json!(30081);
+                api.store.update(key.clone(), service, stored_rv).unwrap();
+                // The next create has reserved the number and is awaiting admission.
+                assert!(api.allocated.lock().unwrap().insert(super::super::store::service_port_claim(30080)));
+                review(request, json!({"allowed": true}))
+            })
+        };
+        let webhook = server(Duration::ZERO, release).await;
+        webhook_config(&api, true, "release-port", json!([url_hook("release.spec12.test", &webhook, "/release", json!({
+            "rules": [{"operations": ["UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["services"]}]
+        }))]));
+        let rt = api.builtin("", "services");
+        let mut put = writer_test_request(Method::PUT, "/api/v1/namespaces/default/services/first");
+        put.content_type = "application/json".into();
+        put.body = Bytes::from(service.to_string());
+        let err = api.update(&rt, Some("default"), "first", None, &put).await.unwrap_err();
+        assert_eq!(err.code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(err.message.contains("30080"), "{}", err.message);
+        assert_eq!(api.store.get(&key).unwrap()["spec"]["ports"][0]["nodePort"], 30081);
+    }
+
+    #[test]
+    fn service_port_written_by_admission_cannot_take_another_requests_reservation() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let rt = api.builtin("", "services");
+        let mut first = json!({
+            "metadata": {"name": "first"}, "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 30080}]}
+        });
+        let mut held = api.service_allocation(false);
+        api.default_service(&rt, &mut first, None, &mut held).unwrap();
+        let mut second = json!({
+            "metadata": {"name": "second"}, "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 30081}]}
+        });
+        let mut incoming = api.service_allocation(false);
+        api.default_service(&rt, &mut second, None, &mut incoming).unwrap();
+        second["spec"]["ports"][0]["nodePort"] = json!(30080);
+        let attrs = admission::Attributes {
+            rt: &rt, operation: "CREATE", namespace: "default", name: "second",
+            sub: None, old: None, dry_run: false, user: None,
+        };
+        let conflict = api.finalize_service_admission(&attrs, &mut second, Some(&mut incoming)).unwrap_err();
+        assert_eq!(conflict.code, StatusCode::UNPROCESSABLE_ENTITY);
+        drop(held);
+        api.finalize_service_admission(&attrs, &mut second, Some(&mut incoming)).unwrap();
+        assert!(incoming.reserved.iter().any(|claim| claim == "port:30080"));
+    }
+
+    #[test]
+    fn dry_run_service_allocation_reserves_nothing() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let services = api.builtin("", "services");
+        let mut dry = json!({
+            "metadata": {"name": "dry", "namespace": "default"},
+            "spec": {"type": "NodePort", "ports": [{"port": 80}]}
+        });
+        {
+            let mut allocation = api.service_allocation(true);
+            api.default_service(&services, &mut dry, None, &mut allocation)
+                .unwrap();
+            assert!(allocation.reserved.is_empty());
+        }
+        let chosen = dry["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+        assert!(api.allocated.lock().unwrap().is_empty());
+        let mut live = json!({
+            "metadata": {"name": "live", "namespace": "default"},
+            "spec": {"type": "NodePort", "ports": [{"port": 81}]}
+        });
+        {
+            let mut allocation = api.service_allocation(false);
+            api.default_service(&services, &mut live, None, &mut allocation)
+                .unwrap();
+            assert_eq!(
+                live["spec"]["ports"][0]["nodePort"].as_i64().unwrap(),
+                chosen
+            );
+            assert!(
+                allocation
+                    .reserved
+                    .iter()
+                    .any(|claim| claim.starts_with("port:"))
+            );
+            assert!(!api.allocated.lock().unwrap().is_empty());
+        }
+        assert!(
+            api.allocated.lock().unwrap().is_empty(),
+            "a finished request releases its reservation"
+        );
+    }
+
+    #[test]
+    fn failed_service_port_can_be_reused_immediately() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let rejected = api
+            .create_object(
+                "",
+                "services",
+                Some("default"),
+                json!({
+                    "metadata": {"name": "rejected"},
+                    "spec": {"type": "NodePort", "ports": [{"nodePort": 30040}]}
+                }),
+            )
+            .unwrap_err();
+        assert!(!rejected.message.is_empty());
+        assert!(api.allocated.lock().unwrap().is_empty());
+        let created = api
+            .create_object(
+                "",
+                "services",
+                Some("default"),
+                json!({
+                    "metadata": {"name": "taken"},
+                    "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": 30040}]}
+                }),
+            )
+            .unwrap();
+        assert_eq!(created["spec"]["ports"][0]["nodePort"], 30040);
+        let mut updated = created.clone();
+        updated["spec"]["ports"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("nodePort");
+        updated["metadata"]["labels"] = json!({"kept": "yes"});
+        let updated = api.update_object("", "services", updated).unwrap();
+        assert_eq!(updated["spec"]["ports"][0]["nodePort"], 30040);
+        assert_eq!(
+            updated["spec"]["ports"][0]["name"],
+            created["spec"]["ports"][0]["name"]
+        );
+    }
+
+    #[test]
+    fn historical_service_ports_stay_writable() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let legacy = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "legacy", "namespace": "default", "uid": "legacy"},
+            "spec": {"type": "LoadBalancer", "clusterIP": "10.43.0.20", "ports": [{"name": "web", "port": 80, "protocol": "TCP", "nodePort": 30060, "targetPort": 80}], "healthCheckNodePort": 30060}
+        });
+        api.store()
+            .apply(
+                &crate::kube::store::Mutation::new(
+                    crate::kube::store::MutationKind::Create,
+                    ObjectKey::new("", "services", "default", "legacy"),
+                    Some(legacy),
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut stored = api.get_object("", "services", "default", "legacy").unwrap();
+        stored["status"] = json!({"loadBalancer": {"ingress": [{"ip": "192.0.2.20"}]}});
+        let status = api.update_status("", "services", stored.clone()).unwrap();
+        assert_eq!(status["spec"]["healthCheckNodePort"], 30060);
+        assert_eq!(
+            status["status"]["loadBalancer"]["ingress"][0]["ip"],
+            "192.0.2.20"
+        );
+        let mut labeled = status;
+        labeled["metadata"]["labels"] = json!({"kept": "yes"});
+        let labeled = api.update_object("", "services", labeled).unwrap();
+        assert_eq!(labeled["spec"]["ports"][0]["nodePort"], 30060);
+        assert_eq!(labeled["spec"]["healthCheckNodePort"], 30060);
+        assert_eq!(labeled["metadata"]["labels"]["kept"], "yes");
+    }
+
     #[test]
     fn stale_namespace_delete_leaves_its_contents_intact() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
@@ -6838,7 +8213,7 @@ mod tests {
             method, path: String::new(), query: HashMap::new(), raw_query: String::new(),
             watching: false, deadline: None, audit: None,
             accept: String::new(), content_type: content_type.into(), body: Bytes::from(value.to_string()),
-            headers: hyper::HeaderMap::new(), upgrade: std::sync::Mutex::new(None), user: None,
+            headers: hyper::HeaderMap::new(), upgrade: std::sync::Mutex::new(None), user: None, impersonator: None, etcd_forwarded: false,
         }
     }
 

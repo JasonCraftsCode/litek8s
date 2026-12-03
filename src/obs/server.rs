@@ -215,7 +215,7 @@ pub fn crds() -> Vec<Value> {
     ]
 }
 
-fn install_crds(api: &ApiState) {
+pub(crate) fn install_crds(api: &ApiState) {
     for crd in crds() {
         let name = crd["metadata"]["name"].as_str().unwrap_or_default().to_string();
         if api.get_object("apiextensions.k8s.io", "customresourcedefinitions", "", &name).is_some() {
@@ -245,7 +245,9 @@ pub fn start(api: &Arc<ApiState>, config: ObsConfig) -> Result<Arc<Obs>> {
 
 /// Collect, maintain and alert, until the process ends.
 pub async fn run(api: Arc<ApiState>, obs: Arc<Obs>) {
-    install_crds(&api);
+    if api.etcd_multi().is_none() {
+        install_crds(&api);
+    }
     let node = crate::kube::agent::default_node_name();
     let interval = obs.config.interval.max(Duration::from_secs(1));
     let mut last_eval: Option<std::time::Instant> = None;
@@ -255,7 +257,10 @@ pub async fn run(api: Arc<ApiState>, obs: Arc<Obs>) {
         let next = (now / step + 1) * step;
         tokio::time::sleep(Duration::from_millis((next - now) as u64)).await;
         let (api2, obs2, node2) = (api.clone(), obs.clone(), node.clone());
-        let evaluate = last_eval.is_none_or(|t| t.elapsed() >= obs.config.eval_interval);
+        let multi = api.etcd_multi();
+        let term = multi.and_then(|multi| multi.term());
+        let evaluate = (multi.is_none() || term.is_some())
+            && last_eval.is_none_or(|t| t.elapsed() >= obs.config.eval_interval);
         if evaluate {
             last_eval = Some(std::time::Instant::now());
         }
@@ -275,26 +280,44 @@ pub async fn run(api: Arc<ApiState>, obs: Arc<Obs>) {
             if !evaluate {
                 return Vec::new();
             }
-            let mut rules = if obs.config.builtin_alerts { alerts::builtin_rules() } else { Vec::new() };
-            rules.extend(alerts::object_rules(api.store()));
-            let silences = alerts::silences(api.store());
-            let now = tsdb::now_ms();
-            for done in obs.alerts.evaluate(&obs.db, rules, &silences, now) {
-                let _ = api.delete_named(alerts::GROUP, "silences", "", &done);
+            let evaluate = || {
+                let mut rules = if obs.config.builtin_alerts { alerts::builtin_rules() } else { Vec::new() };
+                rules.extend(alerts::object_rules(api.store()));
+                let silences = alerts::silences(api.store());
+                let now = tsdb::now_ms();
+                for done in obs.alerts.evaluate(&obs.db, rules, &silences, now) {
+                    let _ = api.delete_named(alerts::GROUP, "silences", "", &done);
+                }
+                let _ = obs.db.append("alerts", next, obs.alerts_series());
+                let (receivers, errors) = alerts::receivers(api.store());
+                for e in errors {
+                    eprintln!("obs: {e}");
+                }
+                obs.alerts.outgoing(&receivers, now)
+            };
+            match term {
+                Some(term) => crate::kube::etcd::multi::in_term_sync(term, || {
+                    if api.leads() { evaluate() } else { Vec::new() }
+                }),
+                None => evaluate(),
             }
-            let _ = obs.db.append("alerts", next, obs.alerts_series());
-            let (receivers, errors) = alerts::receivers(api.store());
-            for e in errors {
-                eprintln!("obs: {e}");
-            }
-            obs.alerts.outgoing(&receivers, now)
         })
         .await
         .unwrap_or_default();
         for o in outgoing {
             let obs = obs.clone();
+            let api = api.clone();
             tokio::spawn(async move {
-                let result = super::notify::send(&o.receiver.name, &o.receiver.target, &o.notes).await.map_err(|e| format!("{e:#}"));
+                let send = super::notify::send(&o.receiver.name, &o.receiver.target, &o.notes);
+                let result = if let Some((multi, term)) = api.etcd_multi().zip(term) {
+                    tokio::select! {
+                        biased;
+                        _ = multi.lost(term) => return,
+                        result = send => result,
+                    }
+                } else {
+                    send.await
+                }.map_err(|e| format!("{e:#}"));
                 if let Err(e) = &result {
                     eprintln!("obs: notification to {} failed: {e}", o.receiver.name);
                 }
