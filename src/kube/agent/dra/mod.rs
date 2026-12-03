@@ -508,19 +508,26 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_pod_releases_dra_after_runtime_stops_despite_csi_failure() {
-        assert_terminal_pod_releases_dra(false).await;
+        assert_terminal_pod_releases_dra(false, false).await;
     }
 
     #[tokio::test]
     async fn deleting_terminal_pod_releases_dra_despite_csi_failure() {
-        assert_terminal_pod_releases_dra(true).await;
+        assert_terminal_pod_releases_dra(true, false).await;
     }
 
-    async fn assert_terminal_pod_releases_dra(deleting: bool) {
+    #[tokio::test]
+    async fn deleting_terminal_pod_reports_dra_release_after_reconnect_despite_csi_failure() {
+        assert_terminal_pod_releases_dra(true, true).await;
+    }
+
+    async fn assert_terminal_pod_releases_dra(deleting: bool, reconnect: bool) {
         use crate::kube::agent::protocol::{Frame, Message};
         use crate::kube::agent::runtime::{ContainerSpec, LABEL_POD_UID};
-        use crate::kube::agent::{AgentConfig, Link, pod::PodMsg, podcert_e2e::FakeRuntime};
+        use crate::kube::agent::{AgentConfig, AgentHub, Link, pod::PodMsg, podcert_e2e::FakeRuntime};
         use crate::kube::controllers::{csi, dra};
+        use crate::kube::{server::ApiState, store::ObjectKey};
+        use tokio::sync::oneshot;
 
         let root = tempfile::tempdir().unwrap();
         let pod_uid = "test-terminal-csi-dra";
@@ -555,8 +562,8 @@ mod tests {
             devices,
         );
         let rt = agent.runtime();
-        if !deleting {
-            rt.state_unknown.store(true, Ordering::Relaxed);
+        if !deleting || reconnect {
+            rt.state_unknown.store(!deleting, Ordering::Relaxed);
             rt.containers.lock().unwrap().insert(
                 "app".into(),
                 ContainerSpec {
@@ -566,11 +573,13 @@ mod tests {
             );
         }
         let (tx, mut messages) = tokio::sync::mpsc::channel(8);
-        agent.link.send_replace(Some(Arc::new(Link {
-            tx,
-            pending: Default::default(),
-            next_id: Default::default(),
-        })));
+        if !reconnect {
+            agent.link.send_replace(Some(Arc::new(Link {
+                tx,
+                pending: Default::default(),
+                next_id: Default::default(),
+            })));
+        }
 
         // The agent has restarted with a CSI publication whose driver has
         // not registered and a prepared DRA claim whose driver is available.
@@ -605,11 +614,15 @@ mod tests {
             .insert(plugin.name.clone(), Arc::new(plugin));
         let unprepare = Arc::new(AtomicUsize::new(0));
         let rpc_calls = unprepare.clone();
+        let (unprepare_started, started) = oneshot::channel();
+        let (resume, unprepare_resume) = oneshot::channel();
+        let pause = Arc::new(Mutex::new(reconnect.then_some((unprepare_started, unprepare_resume))));
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                 let claim = claim.clone();
                 let rpc_calls = rpc_calls.clone();
+                let pause = pause.clone();
                 async move {
                     assert_eq!(
                         request.uri().path(),
@@ -619,6 +632,11 @@ mod tests {
                     let claims = wire::Claims::decode(bytes.slice(5..)).unwrap();
                     assert_eq!(claims.claims, std::slice::from_ref(&claim));
                     rpc_calls.fetch_add(1, Ordering::Relaxed);
+                    let pause = pause.lock().await.take();
+                    if let Some((started, resume)) = pause {
+                        started.send(()).unwrap();
+                        resume.await.unwrap();
+                    }
                     let response = wire::UnprepareResponse {
                         claims: BTreeMap::from([(
                             claim.uid,
@@ -651,50 +669,110 @@ mod tests {
         let mut pod = json!({
             "metadata": {"name": "test", "namespace": "default", "uid": pod_uid,
                 "finalizers": [csi::POD_PROTECTION, dra::POD_PROTECTION]},
-            "spec": {"containers": [{"name": "app", "image": "cached:test"}],
+            "spec": {"nodeName": "worker", "containers": [{"name": "app", "image": "cached:test"}],
                 "resourceClaims": [{"name": "gpu", "resourceClaimName": "claim"}]},
             "status": {"phase": "Succeeded"},
         });
         if deleting {
             pod["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:01Z");
         }
-        agent.upsert(pod);
         let timeout = Duration::from_secs(5);
-        if !deleting {
-            tokio::time::timeout(timeout, async {
-                while rt.stop_attempts.load(Ordering::Relaxed) == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("worker did not check that the Pod stopped");
-            assert!(!resources.load().unwrap()["claim-uid"].unpreparing);
-            assert_eq!(unprepare.load(Ordering::Relaxed), 0);
+        if reconnect {
+            let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+            api.test_enable_csi();
+            api.enable_dra_for_test();
+            let api = Arc::new(api);
+            let key = ObjectKey::new("", "pods", "default", "test");
+            api.store().create(key.clone(), pod).unwrap();
+            let connect = || {
+                let (agent_io, mut relay_agent) = tokio::io::duplex(1 << 16);
+                let (server_io, mut relay_server) = tokio::io::duplex(1 << 16);
+                let relay = tokio::spawn(async move {
+                    tokio::io::copy_bidirectional(&mut relay_agent, &mut relay_server).await
+                });
+                let (agent, api) = (agent.clone(), api.clone());
+                let session = tokio::spawn(async move {
+                    let (agent, server) = tokio::join!(
+                        agent.session(agent_io),
+                        AgentHub::serve_agent(api, server_io, "127.0.0.1".into(), 0, None),
+                    );
+                    agent.unwrap();
+                    server.unwrap();
+                });
+                (relay, session)
+            };
 
-            rt.containers.lock().unwrap().clear();
-            rt.state_unknown.store(false, Ordering::Relaxed);
-            agent.tell(pod_uid, PodMsg::Wake);
-        }
-        tokio::time::timeout(timeout, async {
-            while let Some(message) = messages.recv().await {
-                if let Frame::Control(Message::PodTerminated {
-                    uid,
-                    csi_released,
-                    dra_released,
-                    ..
-                }) = message
-                {
-                    assert_eq!(uid, pod_uid);
-                    assert!(!csi_released, "CSI unpublish did not complete");
-                    if dra_released {
-                        return;
+            let (relay, session) = connect();
+            tokio::time::timeout(timeout, started).await.unwrap().unwrap();
+            assert!(rt.containers.lock().unwrap().is_empty());
+            let checkpoint = std::fs::read(root.path().join("device-plugin-allocations.json")).unwrap();
+            let checkpoint: serde_json::Value = serde_json::from_slice(&checkpoint).unwrap();
+            assert!(checkpoint["allocations"].get(pod_uid).is_none());
+
+            // Let the driver finish with the agent link down, then replay the
+            // still-protected Pod over a new connection.
+            relay.abort();
+            tokio::time::timeout(timeout, session).await.unwrap().unwrap();
+            assert!(agent.link().is_none());
+            resume.send(()).unwrap();
+            tokio::time::timeout(timeout, async {
+                while !resources.load().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("DRA unprepare did not complete while disconnected");
+            assert!(dra::pod_protected(&api.store().get(&key).unwrap()));
+
+            let (relay, session) = connect();
+            let pod = tokio::time::timeout(timeout, async {
+                loop {
+                    let pod = api.store().get(&key).expect("CSI must keep the Pod present");
+                    if !dra::pod_protected(&pod) {
+                        break pod;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("DRA protection did not clear after reconnect");
+            assert!(csi::pod_protected(&pod));
+            relay.abort();
+            tokio::time::timeout(timeout, session).await.unwrap().unwrap();
+        } else {
+            agent.upsert(pod);
+            if !deleting {
+                tokio::time::timeout(timeout, async {
+                    while rt.stop_attempts.load(Ordering::Relaxed) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("worker did not check that the Pod stopped");
+                assert!(!resources.load().unwrap()["claim-uid"].unpreparing);
+                assert_eq!(unprepare.load(Ordering::Relaxed), 0);
+
+                rt.containers.lock().unwrap().clear();
+                rt.state_unknown.store(false, Ordering::Relaxed);
+                agent.tell(pod_uid, PodMsg::Wake);
+            }
+            tokio::time::timeout(timeout, async {
+                while let Some(message) = messages.recv().await {
+                    if let Frame::Control(Message::PodTerminated {
+                        uid,
+                        csi_released,
+                        dra_released,
+                        ..
+                    }) = message
+                    {
+                        assert_eq!(uid, pod_uid);
+                        assert!(!csi_released, "CSI unpublish did not complete");
+                        if dra_released {
+                            return;
+                        }
                     }
                 }
-            }
-            panic!("worker disconnected before reporting DRA release");
-        })
-        .await
-        .expect("worker did not report DRA release while CSI cleanup was failing");
+                panic!("worker disconnected before reporting DRA release");
+            })
+            .await
+            .expect("worker did not report DRA release while CSI cleanup was failing");
+        }
         assert_eq!(unprepare.load(Ordering::Relaxed), 1);
         assert!(resources.load().unwrap().is_empty());
         assert!(agent.csi.as_ref().unwrap().has_mounts(pod_uid));
