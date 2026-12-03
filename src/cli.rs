@@ -33,7 +33,7 @@ Kubernetes:
   uninstall      Stop and remove the litek8s systemd service and its pods
   cluster        Clusters of machines over SSH from a cluster file (apply, status, delete)
   volume         Move a local volume to another node (its pods stopped, the data copied over SSH)
-  storage        Export and import cluster objects for offline storage migration
+  storage        Export, import, and rewrite cluster objects for offline storage migration
 
 Observability (built into the API server):
   logs           Search and follow pod logs, including containers that are gone
@@ -432,7 +432,7 @@ enum Command {
         #[arg(
             long,
             value_name = "FILE",
-            help = "Kubernetes EncryptionConfiguration for WAL or embedded Raft objects; read at startup"
+            help = "Kubernetes EncryptionConfiguration for WAL, embedded Raft, or external etcd objects; read at startup"
         )]
         encryption_provider_config: Option<PathBuf>,
         #[arg(long, help = "Write a kubeconfig that points at this server to this path")]
@@ -660,7 +660,7 @@ enum Command {
         #[command(subcommand)]
         command: ServerCommand,
     },
-    #[command(about = "Export and import cluster objects for offline storage migration", help_template = HELP_TEMPLATE)]
+    #[command(about = "Export, import, and rewrite cluster objects for offline storage migration", help_template = HELP_TEMPLATE)]
     Storage {
         #[command(subcommand)]
         command: crate::kube::etcd::migration::Command,
@@ -773,7 +773,6 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
             crate::kube::encryption::validate_backend(
                 encryption_provider_config.as_deref(),
                 data_dir.as_deref(),
-                integrations.storage_backend,
             )?;
             integrations.validate(data_dir.as_deref(), cluster_init || server.is_some())?;
             ensure!(no_node || integrations.etcd_api_endpoint.is_none(), "multi-server etcd requires --no-node; run node agents separately");
@@ -921,7 +920,6 @@ pub async fn run() -> Result<()> {
             crate::kube::encryption::validate_backend(
                 encryption_provider_config.as_deref(),
                 data_dir.as_deref(),
-                integrations.storage_backend,
             )?;
             integrations.validate(data_dir.as_deref(), cluster_init || server.is_some())?;
             if !no_node {

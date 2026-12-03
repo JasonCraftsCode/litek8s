@@ -13,6 +13,9 @@ pub(crate) const WATCH_RESOURCE: &str = "litek8s-internal/logical-events";
 // committing. The reference is usable only while the source revision and
 // identity still match, including when restoring older archives.
 const MIRRORED_FROM: &str = "litek8sEventMirroredFrom";
+// An offline rewrite can assign both copies the same physical revision.
+// The marker is valid only on one copy of a same-UID revision tie.
+const REWRITE_SOURCE: &str = "litek8sEventRewriteSource";
 
 pub(crate) fn other_group(group: &str, resource: &str) -> Option<&'static str> {
     match (group, resource) {
@@ -37,6 +40,7 @@ pub(crate) fn same_identity(a: &Value, b: &Value) -> bool {
 pub(crate) fn strip_provenance(object: &mut Value) {
     if let Some(fields) = object.as_object_mut() {
         fields.remove(MIRRORED_FROM);
+        fields.remove(REWRITE_SOURCE);
     }
 }
 
@@ -54,6 +58,19 @@ pub(crate) fn convert(group: &str, mut object: Value) -> Value {
 
 pub(crate) fn mark_mirror(object: &mut Value, source_rv: u64) {
     object[MIRRORED_FROM] = source_rv.into();
+}
+
+pub(super) fn mark_rewrite_source(object: &mut Value) {
+    object[REWRITE_SOURCE] = true.into();
+}
+
+pub(super) fn is_rewrite_source(object: &Value, peer: &Value) -> bool {
+    let marked = |value: &Value| value.get(REWRITE_SOURCE).and_then(Value::as_bool) == Some(true);
+    marked(object)
+        && !marked(peer)
+        && same_identity(object, peer)
+        && resource_version(object).is_some()
+        && resource_version(object) == resource_version(peer)
 }
 
 pub(crate) fn is_mirror(mirror: &Value, source: &Value) -> bool {
@@ -91,8 +108,8 @@ pub(crate) fn is_mirror(mirror: &Value, source: &Value) -> bool {
     false
 }
 
-/// Pick the newest physical copy, unless it is a mirror of the other copy.
-/// Legacy records have no provenance and retain their physical ordering.
+/// Pick the source of a same-UID pair from its provenance and revisions.
+/// Unmarked revision ties keep core as the source.
 /// Distinct UIDs occupying the same name stay in their respective groups.
 pub(crate) fn logical(group: &str, own: Option<&Value>, peer: Option<&Value>) -> Option<Value> {
     let (source, other) = if use_peer(group, own, peer) {
@@ -125,10 +142,11 @@ pub(crate) fn pending_delete(event: &Value) -> bool {
 pub(crate) fn use_peer(group: &str, own: Option<&Value>, peer: Option<&Value>) -> bool {
     match (own, peer) {
         (Some(a), Some(b)) if same_identity(a, b) => {
-            is_mirror(a, b)
-                || (!is_mirror(b, a)
-                    && (resource_version(b) > resource_version(a)
-                        || (resource_version(b) == resource_version(a) && !group.is_empty())))
+            if resource_version(a) == resource_version(b) {
+                is_rewrite_source(b, a) || (!is_rewrite_source(a, b) && !group.is_empty())
+            } else {
+                is_mirror(a, b) || (!is_mirror(b, a) && resource_version(b) > resource_version(a))
+            }
         }
         (None, Some(_)) => true,
         _ => false,

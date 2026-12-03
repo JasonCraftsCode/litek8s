@@ -216,6 +216,11 @@ keys. The identity files include `tls.json`, `sa.key` and
 `join-token`. Use a separate operator identity for etcd member health,
 compaction, snapshots and maintenance. [etcd authentication and authorization](https://etcd.io/docs/v3.6/op-guide/authentication/rbac/)
 
+Use `--encryption-provider-config` to protect selected object values. The
+same policy can be used with offline import, export and rewrite. See
+[API object encryption in external etcd](etcd-encryption.md) for rollout,
+rotation and restore.
+
 ### Redundant API frontends
 
 Place two or more frontends behind a stable TCP load balancer that passes
@@ -291,13 +296,25 @@ The disposable etcd 3.6.5 multi-frontend fixture runs with
    snapshot file. Exported objects include Secrets and RBAC. Protect the
    archive as you protect the source backup.
 3. Use a new API server data directory with the source's identity and
-   keys. Run `litek8s storage import-etcd --input /secure/objects.json
-   --data-dir /srv/litek8s/lab` with the five `--etcd-*` options from
-   the server command. Import requires an empty prefix. It verifies
-   object counts and content, and records a disjoint resource-version
-   range. If interrupted, repeat with the same archive and prefix.
-4. Start the API server in etcd mode. Relist client caches and verify
-   the cluster's identity and workloads before reopening traffic.
+   keys. For an encrypted destination, pass its encryption policy on the
+   initial import and every retry.
+
+   ```sh
+   litek8s storage import-etcd --input /secure/objects.json --data-dir /srv/litek8s/lab \
+     --etcd-endpoints=https://etcd1.example:2379,https://etcd2.example:2379 \
+     --etcd-prefix=/clusters/lab --etcd-ca-file=/etc/litek8s/etcd-ca.pem \
+     --etcd-cert-file=/etc/litek8s/etcd-client.pem --etcd-key-file=/etc/litek8s/etcd-client.key \
+     --encryption-provider-config /etc/litek8s/encryption.yaml
+   ```
+
+   Import starts with an empty prefix, verifies object counts and content,
+   and records a disjoint resource-version range. If interrupted, rerun
+   the command with the same archive and prefix. Keep readers for every
+   provider and key already used by the import. For a plaintext destination,
+   omit `--encryption-provider-config`.
+4. Start the API server in etcd mode with the same encryption policy for
+   an encrypted destination. Relist client caches and verify the cluster's
+   identity and workloads before reopening traffic.
 
 To repair Event ordering from a completed legacy etcd import, stop the API
 server and rerun `storage import-etcd` with `--repair-event-order`, the
@@ -306,13 +323,22 @@ against the current contents and checks that each Event copy it would
 rewrite is still its original import record. If interrupted, repeat with
 the same flag and archive before restarting the server.
 
-To return to WAL, stop the etcd-backed API server and use
-`litek8s storage export-etcd --output /secure/latest.json --data-dir
-/srv/litek8s/lab` with its connection flags. Import that archive with
-`litek8s storage import-wal --input /secure/latest.json --data-dir
-/srv/litek8s/lab-wal`. Restore the identity into the new directory and
-relist clients after startup. Retire the source WAL after the first
-accepted etcd write.
+To return to WAL, stop the etcd-backed API server. For an encrypted
+source, pass a policy that can read every current object value. The
+archive contains decrypted objects.
+
+```sh
+litek8s storage export-etcd --output /secure/latest.json --data-dir /srv/litek8s/lab \
+  --etcd-endpoints=https://etcd1.example:2379,https://etcd2.example:2379 \
+  --etcd-prefix=/clusters/lab --etcd-ca-file=/etc/litek8s/etcd-ca.pem \
+  --etcd-cert-file=/etc/litek8s/etcd-client.pem --etcd-key-file=/etc/litek8s/etcd-client.key \
+  --encryption-provider-config /etc/litek8s/encryption.yaml
+litek8s storage import-wal --input /secure/latest.json --data-dir /srv/litek8s/lab-wal
+```
+
+For a plaintext source, omit `--encryption-provider-config` on export.
+Restore the identity into the new directory and relist clients after
+startup. Retire the source WAL after the first accepted etcd write.
 
 Take etcd snapshots with an operator identity. Restore into an isolated
 etcd cluster with `etcdutl snapshot restore`; for Kubernetes watchers,

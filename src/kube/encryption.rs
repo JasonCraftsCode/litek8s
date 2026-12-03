@@ -1,5 +1,6 @@
 //! Kubernetes EncryptionConfiguration and authenticated storage records.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,27 +16,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::store::ObjectKey;
-use crate::integrations::StorageBackend;
 
 // The leading byte makes older UTF-8 WAL readers fail before they can skip
 // encrypted records and compact the WAL. Each record can be versioned.
 pub(super) const MARKER: u8 = 0xff;
 pub(super) const V1: &[u8] = b"\xfflitek8s:wal:aesgcm:v1:";
+const ETCD_ENCRYPTED: &[u8] = b"k8s:enc:";
+const ETCD_GCM_V1: &[u8] = b"k8s:enc:aesgcm:v1:";
 const NONCE_LEN: usize = 12;
 
-pub(crate) fn validate_backend(
-    path: Option<&Path>,
-    dir: Option<&Path>,
-    backend: StorageBackend,
-) -> Result<()> {
+pub(crate) fn validate_backend(path: Option<&Path>, dir: Option<&Path>) -> Result<()> {
     if path.is_some() {
         ensure!(
-            backend == StorageBackend::Wal,
-            "--encryption-provider-config is unsupported with external etcd"
-        );
-        ensure!(
             dir.is_some(),
-            "--encryption-provider-config requires --data-dir"
+            "--encryption-provider-config requires persistent storage (--data-dir)"
         );
     }
     Ok(())
@@ -297,6 +291,69 @@ impl Encryption {
             && matches!(self.providers(key).first(), Some(Provider::AesGcm { .. }))
     }
 
+    pub(super) fn seal_etcd(
+        &self,
+        key: &ObjectKey,
+        path: &[u8],
+        object: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(Provider::AesGcm { name, key: cipher }) = self.providers(key).first() else {
+            return Ok(None);
+        };
+        // Kubernetes authenticates the complete storage key and stores
+        // nonce || ciphertext || tag after the provider and key prefixes.
+        let prefix = [ETCD_GCM_V1, name.as_bytes(), b":"].concat();
+        self.seal_gcm(prefix, cipher, path, object)
+            .context("encrypt etcd object")
+            .map(Some)
+    }
+
+    /// Returns the authenticated object bytes and whether they already use
+    /// the current write transform. Borrow legacy plaintext without copying.
+    pub(super) fn open_etcd<'a>(
+        config: Option<&Self>,
+        key: &ObjectKey,
+        path: &[u8],
+        stored: &'a [u8],
+    ) -> Result<(Cow<'a, [u8]>, bool)> {
+        if !stored.starts_with(ETCD_ENCRYPTED) {
+            if let Some(config) = config {
+                config.check_plaintext(key)?;
+            }
+            let current = !matches!(
+                config.and_then(|config| config.providers(key).first()),
+                Some(Provider::AesGcm { .. })
+            );
+            return Ok((Cow::Borrowed(stored), current));
+        }
+        let payload = stored
+            .strip_prefix(ETCD_GCM_V1)
+            .context("unsupported etcd encryption provider or record version")?;
+        let config = config.context(
+            "encrypted etcd data requires --encryption-provider-config with the original keys",
+        )?;
+        let mut matched = false;
+        for (index, provider) in config.providers(key).iter().enumerate() {
+            if let Provider::AesGcm { name, key } = provider
+                && let Some(sealed) = payload
+                    .strip_prefix(name.as_bytes())
+                    .and_then(|rest| rest.strip_prefix(b":"))
+            {
+                matched = true;
+                let mut opened = sealed.to_vec();
+                if let Ok(cleartext) = open_gcm(key, path, &mut opened) {
+                    let len = cleartext.len();
+                    opened.truncate(len);
+                    return Ok((Cow::Owned(opened), index == 0));
+                }
+            }
+        }
+        if matched {
+            bail!("encrypted etcd object failed authentication");
+        }
+        bail!("missing decryption key for encrypted etcd object");
+    }
+
     pub(super) fn seal(
         &self,
         rv: u64,
@@ -319,21 +376,9 @@ impl Encryption {
         let Some(Provider::AesGcm { name, key: cipher }) = self.providers(key).first() else {
             return Ok(None);
         };
-        let mut nonce = [0; NONCE_LEN];
-        self.rng
-            .fill(&mut nonce)
-            .map_err(|_| anyhow::anyhow!("failed to generate WAL encryption nonce"))?;
-        let mut sealed = Vec::with_capacity(NONCE_LEN + obj.len() + cipher.algorithm().tag_len());
-        sealed.extend_from_slice(&nonce);
-        sealed.extend_from_slice(obj);
-        let tag = cipher
-            .seal_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                aad(rv, key, name, context)?,
-                &mut sealed[NONCE_LEN..],
-            )
-            .map_err(|_| anyhow::anyhow!("failed to encrypt WAL record"))?;
-        sealed.extend_from_slice(tag.as_ref());
+        let sealed = self
+            .seal_gcm(Vec::new(), cipher, &wal_aad(rv, key, name, context)?, obj)
+            .context("failed to encrypt WAL record")?;
         let mut line = V1.to_vec();
         serde_json::to_writer(
             &mut line,
@@ -383,18 +428,55 @@ impl Encryption {
             sealed.len() >= NONCE_LEN + cipher.algorithm().tag_len(),
             "truncated WAL ciphertext"
         );
-        let (nonce, sealed) = sealed.split_at_mut(NONCE_LEN);
-        let opened = cipher
-            .open_in_place(
-                Nonce::try_assume_unique_for_key(nonce)
-                    .map_err(|_| anyhow::anyhow!("invalid WAL nonce"))?,
-                aad(envelope.rv, &envelope.key, &envelope.name, context)?,
-                sealed,
-            )
-            .map_err(|_| anyhow::anyhow!("encrypted WAL record failed authentication"))?;
+        let opened = open_gcm(
+            cipher,
+            &wal_aad(envelope.rv, &envelope.key, &envelope.name, context)?,
+            &mut sealed,
+        )
+        .context("encrypted WAL record failed authentication")?;
         let obj = serde_json::from_slice(opened).context("invalid decrypted storage value")?;
         Ok((envelope.key, envelope.rv, obj))
     }
+
+    fn seal_gcm(
+        &self,
+        mut buffer: Vec<u8>,
+        cipher: &LessSafeKey,
+        aad: &[u8],
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut nonce = [0; NONCE_LEN];
+        self.rng
+            .fill(&mut nonce)
+            .map_err(|_| anyhow::anyhow!("failed to generate AES-GCM nonce"))?;
+        buffer.reserve(NONCE_LEN + data.len() + cipher.algorithm().tag_len());
+        buffer.extend_from_slice(&nonce);
+        let start = buffer.len();
+        buffer.extend_from_slice(data);
+        let tag = cipher
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad),
+                &mut buffer[start..],
+            )
+            .map_err(|_| anyhow::anyhow!("AES-GCM seal failed"))?;
+        buffer.extend_from_slice(tag.as_ref());
+        Ok(buffer)
+    }
+}
+
+fn open_gcm<'a>(cipher: &LessSafeKey, aad: &[u8], sealed: &'a mut [u8]) -> Result<&'a mut [u8]> {
+    let nonce = *sealed
+        .first_chunk::<NONCE_LEN>()
+        .context("truncated AES-GCM ciphertext")?;
+    cipher
+        .open_within(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad),
+            sealed,
+            NONCE_LEN..,
+        )
+        .map_err(|_| anyhow::anyhow!("AES-GCM authentication failed"))
 }
 
 impl KeyConfig {
@@ -433,7 +515,7 @@ struct Envelope<K, N> {
     data: String,
 }
 
-fn aad(rv: u64, key: &ObjectKey, name: &str, context: &[u8]) -> Result<Aad<Vec<u8>>> {
+fn wal_aad(rv: u64, key: &ObjectKey, name: &str, context: &[u8]) -> Result<Vec<u8>> {
     let mut data = V1.to_vec();
     // The V1 authenticated field order is independent of the ObjectKey serializer.
     data.extend(serde_json::to_vec(&(
@@ -448,7 +530,7 @@ fn aad(rv: u64, key: &ObjectKey, name: &str, context: &[u8]) -> Result<Aad<Vec<u
         data.push(0);
         data.extend_from_slice(context);
     }
-    Ok(Aad::from(data))
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -616,17 +698,58 @@ resources:
         let policy = Path::new("unused");
         let dir = tempfile::tempdir().unwrap();
         assert!(
-            validate_backend(Some(policy), None, StorageBackend::Wal)
+            validate_backend(Some(policy), None)
                 .unwrap_err()
                 .to_string()
                 .contains("--data-dir")
         );
-        assert!(
-            validate_backend(Some(policy), Some(dir.path()), StorageBackend::Etcd)
-                .unwrap_err()
-                .to_string()
-                .contains("etcd")
+        assert!(validate_backend(Some(policy), Some(dir.path())).is_ok());
+    }
+
+    #[test]
+    fn etcd_transform_authenticates_the_full_key_and_tracks_stale_providers() -> Result<()> {
+        let policy = |providers| {
+            Encryption::parse(&config(json!([
+                {"resources": ["secrets"], "providers": providers}
+            ])))
+        };
+        let old = policy(json!([aes("old", 32), {"identity": {}}]))?;
+        let rotate = policy(json!([aes("new", 16), aes("old", 32)]))?;
+        let new = policy(json!([aes("new", 16)]))?;
+        let wrong = policy(json!([aes("old", 16)]))?;
+        let rollback = policy(json!([{"identity": {}}, aes("new", 16)]))?;
+        let key = ObjectKey::new("", "secrets", "default", "secret");
+        let path = b"/test/v1/objects//secrets/default/secret";
+        let plaintext = br#"{"metadata":{"annotations":{"private":"value"}}}"#;
+        let open = |config, stored| Encryption::open_etcd(config, &key, path, stored);
+
+        assert_eq!(
+            open(Some(&old), plaintext)?,
+            (Cow::Borrowed(&plaintext[..]), false)
         );
-        validate_backend(Some(policy), Some(dir.path()), StorageBackend::Wal).unwrap();
+        assert!(open(Some(&rotate), plaintext).is_err());
+        let old_value = old.seal_etcd(&key, path, plaintext)?.unwrap();
+        assert!(old_value.starts_with(b"k8s:enc:aesgcm:v1:old:"));
+        assert_ne!(old_value, old.seal_etcd(&key, path, plaintext)?.unwrap());
+        assert!(open(None, &old_value).is_err());
+        assert!(open(Some(&new), &old_value).is_err());
+        assert!(open(Some(&wrong), &old_value).is_err());
+        assert!(open(Some(&old), b"k8s:enc:aesgcm:v1:old:").is_err());
+        assert!(open(Some(&old), b"k8s:enc:aesgcm:v2:old:").is_err());
+        assert!(Encryption::open_etcd(Some(&old), &key, b"/other/path", &old_value).is_err());
+
+        let (cleartext, current) = open(Some(&rotate), &old_value)?;
+        assert_eq!(cleartext.as_ref(), plaintext);
+        assert!(!current);
+        let new_value = rotate.seal_etcd(&key, path, &cleartext)?.unwrap();
+        let (cleartext, current) = open(Some(&new), &new_value)?;
+        assert_eq!(cleartext.as_ref(), plaintext);
+        assert!(current);
+        assert!(!open(Some(&rollback), &new_value)?.1);
+        assert!(rollback.seal_etcd(&key, path, plaintext)?.is_none());
+        let unselected = ObjectKey::new("", "configmaps", "default", "secret");
+        assert!(new.seal_etcd(&unselected, path, plaintext)?.is_none());
+        assert!(Encryption::open_etcd(Some(&new), &unselected, path, &new_value).is_err());
+        Ok(())
     }
 }

@@ -70,7 +70,7 @@ pub struct ApiServerConfig {
     pub listen: SocketAddr,
     /// Where the object WAL lives; `None` keeps everything in memory.
     pub data_dir: Option<PathBuf>,
-    /// Optional Kubernetes EncryptionConfiguration for the standalone WAL.
+    /// Optional Kubernetes EncryptionConfiguration for persistent object storage.
     pub encryption_provider_config: Option<PathBuf>,
     /// Write a kubeconfig pointing at this server here.
     pub kubeconfig_out: Option<PathBuf>,
@@ -563,7 +563,6 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     super::encryption::validate_backend(
         config.encryption_provider_config.as_deref(),
         config.data_dir.as_deref(),
-        config.integrations.storage_backend,
     )?;
     config.integrations.validate(config.data_dir.as_deref(), ha_mode)?;
     let audit = audit::Audit::open(&config.audit)?;
@@ -654,7 +653,16 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         Store::open_with_encryption(config.data_dir.as_deref(), encryption.clone())?
     });
     let etcd = if external {
-        Some(super::etcd::Backend::open(&config.integrations, &store, config.data_dir.as_deref().unwrap(), multi).await?)
+        Some(
+            super::etcd::Backend::open(
+                &config.integrations,
+                &store,
+                config.data_dir.as_deref().unwrap(),
+                multi,
+                encryption.clone(),
+            )
+            .await?,
+        )
     } else {
         None
     };

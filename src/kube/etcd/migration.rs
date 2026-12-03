@@ -6,7 +6,8 @@
 //! that order. Import does not follow key order for a same-UID Event pair.
 //! The copy with the greater source resourceVersion is imported later, and
 //! equal source revisions stay equal. A converted mirror continues to refer
-//! to its actual source, preserving logical payload and finalizer authority.
+//! to its actual source. A pair coalesced by an offline rewrite keeps its
+//! recorded source, preserving the logical payload and finalizer authority.
 //! A non-event keeps the revision its key-order index would assign. Pairing
 //! Events does not scan the rest of the archive.
 //!
@@ -17,7 +18,7 @@
 //! import can be repaired offline using the original archive. WAL import is one
 //! write into a new directory and does not split the pair.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -31,12 +32,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::integrations::{ServerIntegrations, StorageBackend};
+use crate::kube::encryption::Encryption;
 use crate::kube::events;
 use crate::kube::store::{
     ObjectKey, Store, parse_wal_line, read_complete_wal_line, resource_version, wal_line,
 };
 
-use super::{Backend, modification, point, put, stamp, value, version, wire};
+use super::{Backend, Mode, modification, object_range, point, put, stamp, value, version, wire};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -69,6 +71,8 @@ pub(crate) enum Command {
         repair_event_order: bool,
         #[arg(long)]
         data_dir: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        encryption_provider_config: Option<PathBuf>,
         #[command(flatten)]
         etcd: ServerIntegrations,
     },
@@ -78,6 +82,17 @@ pub(crate) enum Command {
         output: PathBuf,
         #[arg(long)]
         data_dir: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        encryption_provider_config: Option<PathBuf>,
+        #[command(flatten)]
+        etcd: ServerIntegrations,
+    },
+    /// Rewrite live etcd values with the current encryption providers while the API server is stopped.
+    RewriteEtcd {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        encryption_provider_config: PathBuf,
         #[command(flatten)]
         etcd: ServerIntegrations,
     },
@@ -108,11 +123,18 @@ impl Command {
                 input,
                 repair_event_order,
                 data_dir,
+                encryption_provider_config,
                 mut etcd,
             } => {
                 let archive = Archive::read(&input)?;
                 etcd.storage_backend = StorageBackend::Etcd;
-                let (store, backend) = offline(&etcd, &data_dir, true).await?;
+                let (store, backend) = offline(
+                    &etcd,
+                    &data_dir,
+                    encryption_provider_config.as_deref(),
+                    Mode::Import,
+                )
+                .await?;
                 let result = import_etcd(&archive, &store, &backend, repair_event_order).await;
                 backend.revoke().await;
                 result?;
@@ -121,15 +143,39 @@ impl Command {
             Self::ExportEtcd {
                 output,
                 data_dir,
+                encryption_provider_config,
                 mut etcd,
             } => {
                 etcd.storage_backend = StorageBackend::Etcd;
-                let (store, backend) = offline(&etcd, &data_dir, false).await?;
+                let (store, backend) = offline(
+                    &etcd,
+                    &data_dir,
+                    encryption_provider_config.as_deref(),
+                    Mode::Export,
+                )
+                .await?;
                 let archive = from_store(&store);
                 backend.revoke().await;
                 let archive = archive?;
                 archive.export(&output)?;
                 println!("exported {} objects", archive.objects.len());
+            }
+            Self::RewriteEtcd {
+                data_dir,
+                encryption_provider_config,
+                mut etcd,
+            } => {
+                etcd.storage_backend = StorageBackend::Etcd;
+                let (_store, backend) = offline(
+                    &etcd,
+                    &data_dir,
+                    Some(&encryption_provider_config),
+                    Mode::Rewrite,
+                )
+                .await?;
+                let result = rewrite_etcd(&backend).await;
+                backend.revoke().await;
+                println!("rewrote {} objects in etcd", result?);
             }
         }
         Ok(())
@@ -464,7 +510,7 @@ fn import_wal(archive: &Archive, dir: &Path) -> Result<()> {
                 let rv = revisions[index];
                 if is_event_key(key) {
                     let peer = peers[index].map(|other| (&archive.objects[other].1, revisions[other]));
-                    rebase_event_mirror(&mut object, peer);
+                    rebase_event_provenance(&mut object, peer);
                 }
                 stamp(&mut object, rv)?;
                 let bytes = serde_json::to_vec(&object)?;
@@ -487,6 +533,7 @@ fn import_wal(archive: &Archive, dir: &Path) -> Result<()> {
     for (left, right) in event_pair_indexes(&archive.objects) {
         ensure!(
             event_pair_matches(
+                &archive.objects[left].0.group,
                 (&archive.objects[left].1, &archive.objects[right].1),
                 (&restored.objects[left].1, &restored.objects[right].1),
             ),
@@ -499,21 +546,18 @@ fn import_wal(archive: &Archive, dir: &Path) -> Result<()> {
 async fn offline(
     config: &ServerIntegrations,
     dir: &Path,
-    import: bool,
+    policy: Option<&Path>,
+    mode: Mode,
 ) -> Result<(Arc<Store>, Arc<Backend>)> {
     config.validate(Some(dir), super::super::ha::is_member(dir))?;
     super::validate_data_dir(Some(dir), config)?;
-    let store = Arc::new(Store::open(None)?);
     ensure!(
         config.etcd_api_endpoint.is_none(),
         "storage migration does not take --etcd-api-endpoint"
     );
-    let mode = if import {
-        super::Mode::Import
-    } else {
-        super::Mode::Export
-    };
-    let backend = Backend::open_inner(config, &store, dir, mode).await?;
+    let encryption = policy.map(Encryption::load).transpose()?.map(Arc::new);
+    let store = Arc::new(Store::open(None)?);
+    let backend = Backend::open_inner(config, &store, dir, encryption, mode).await?;
     Ok((store, backend))
 }
 
@@ -603,7 +647,7 @@ async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend, repair
             }
             let key = keys.object(object_key);
             compares.push(version(&key, 0));
-            ops.push(put(&key, serde_json::to_vec(&object)?, 0));
+            ops.push(put_object(backend, object_key, &key, &object)?);
         }
         let response = backend.client.txn(compares, ops).await?;
         backend.revision(response.header)?;
@@ -625,7 +669,12 @@ async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend, repair
             rewrote_event_pair = true;
         }
     }
-    if rewrote_event_pair {
+    if backend.encryption.is_some() {
+        // A resumed import can contain values written with an older provider.
+        // Rebase the Event provenance first, then rewrite the live values
+        // before checking the final archive and clearing the import marker.
+        rewrite_etcd_with(backend, revision_offset, async |_| Ok(())).await?;
+    } else if rewrote_event_pair {
         backend.barrier(None).await?;
     }
     for &(left, right) in &pairs {
@@ -662,13 +711,17 @@ async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend, repair
     Ok(())
 }
 
-/// Retain only provenance verified against the original pair, then reference
-/// the revision assigned to the source by the destination.
-fn rebase_event_mirror(object: &mut Value, peer: Option<(&Value, u64)>) {
+/// Retain only provenance verified against the original pair and rebase
+/// a converted copy's reference onto the destination source revision.
+fn rebase_event_provenance(object: &mut Value, peer: Option<(&Value, u64)>) {
+    let rewrite_source = peer.is_some_and(|(peer, _)| events::is_rewrite_source(object, peer));
     let source = peer.filter(|(source, _)| events::is_mirror(object, source));
     events::strip_provenance(object);
     if let Some((_, source_rv)) = source {
         events::mark_mirror(object, source_rv);
+    }
+    if rewrite_source {
+        events::mark_rewrite_source(object);
     }
 }
 
@@ -687,10 +740,33 @@ fn store_pair_matches(
     };
     let stored_left = read(left.0)?;
     let stored_right = read(right.0)?;
-    Ok(event_pair_matches((left.1, right.1), (&stored_left, &stored_right)))
+    Ok(event_pair_matches(
+        &left.0.group,
+        (left.1, right.1),
+        (&stored_left, &stored_right),
+    ))
 }
 
-fn event_pair_matches((left, right): (&Value, &Value), (stored_left, stored_right): (&Value, &Value)) -> bool {
+fn event_pair_matches(
+    left_group: &str,
+    (left, right): (&Value, &Value),
+    (stored_left, stored_right): (&Value, &Value),
+) -> bool {
+    if events::use_peer(left_group, Some(left), Some(right))
+        != events::use_peer(left_group, Some(stored_left), Some(stored_right))
+    {
+        return false;
+    }
+    if events::is_rewrite_source(stored_left, stored_right)
+        || events::is_rewrite_source(stored_right, stored_left)
+    {
+        // A revision-fenced storage rewrite coalesces the pair without
+        // changing which copy supplies the logical Event.
+        return true;
+    }
+    if events::is_rewrite_source(left, right) || events::is_rewrite_source(right, left) {
+        return false;
+    }
     stored_pair_matches(
         resource_version(left).unwrap_or(0),
         resource_version(right).unwrap_or(0),
@@ -707,10 +783,13 @@ fn pair_revisions(store: &Store, left: &ObjectKey, right: &ObjectKey) -> Result<
     ))
 }
 
-fn legacy_import_record(kv: &wire::KeyValue, object: &Value, revision: Option<i64>) -> bool {
-    kv.version == 1
-        && revision == Some(kv.mod_revision)
-        && serde_json::from_slice::<Value>(&kv.value).is_ok_and(|stored| stored == *object)
+fn legacy_import_record(
+    kv: &wire::KeyValue,
+    decoded: &Value,
+    object: &Value,
+    revision: Option<i64>,
+) -> bool {
+    kv.version == 1 && revision == Some(kv.mod_revision) && decoded == object
 }
 
 async fn verify_legacy_pair(
@@ -721,9 +800,13 @@ async fn verify_legacy_pair(
     for (key, object, rv) in [left, right] {
         let row = backend.client.range(point(&backend.keys.object(key))).await?;
         backend.revision(row.header)?;
+        let original = || format!("Event {key:?} is no longer the original import record");
+        let kv = row.kvs.first().with_context(original)?;
+        let decoded = backend.decode_object(key, kv)?;
         ensure!(
-            row.kvs.first().is_some_and(|kv| legacy_import_record(kv, object, backend.etcd_rv(rv).ok())),
-            "Event {key:?} is no longer the original import record"
+            legacy_import_record(kv, &decoded, object, backend.etcd_rv(rv).ok()),
+            "{}",
+            original()
         );
     }
     Ok(())
@@ -745,6 +828,7 @@ async fn rewrite_event_pair(
         (&right_key, right_object, backend.etcd_rv(right_rv)?),
         (left_rv, right_rv),
         revision_offset,
+        |path, json| backend.object_value(&backend.keys.object_key(path)?, path, json),
     )?;
     compares.extend(pair_compares);
     let response = backend.client.txn(compares, ops).await?;
@@ -758,14 +842,15 @@ fn event_repair_transaction(
     right: (&[u8], &Value, i64),
     (stored_left, stored_right): (u64, u64),
     revision_offset: u64,
+    encode: impl Fn(&[u8], &[u8]) -> Result<Vec<u8>>,
 ) -> Result<([wire::Compare; 2], Vec<wire::Op>)> {
     let (left_key, left_object, left_rv) = left;
     let (right_key, right_object, right_rv) = right;
     let rebased_put = |key, object: &Value, peer: &Value, peer_rv: u64| -> Result<_> {
         let mut rebased = object.clone();
         let source_rv = peer_rv.checked_add(revision_offset).context("Event revision overflow importing etcd")?;
-        rebase_event_mirror(&mut rebased, Some((peer, source_rv)));
-        Ok(put(key, serde_json::to_vec(&rebased)?, 0))
+        rebase_event_provenance(&mut rebased, Some((peer, source_rv)));
+        Ok(put(key, encode(key, &serde_json::to_vec(&rebased)?)?, 0))
     };
     // Rewriting only the newer source copy is enough to restore a strict
     // ordering. A source tie requires both keys in one transaction.
@@ -778,6 +863,122 @@ fn event_repair_transaction(
         ],
     };
     Ok(([modification(left_key, left_rv), modification(right_key, right_rv)], ops))
+}
+
+async fn rewrite_etcd(backend: &Backend) -> Result<usize> {
+    rewrite_etcd_with(backend, 0, async |_| Ok(())).await
+}
+
+async fn rewrite_etcd_with(
+    backend: &Backend,
+    revision_offset: u64,
+    mut after_replacement: impl AsyncFnMut(usize) -> Result<()>,
+) -> Result<usize> {
+    // Opening the backend verified the entire live snapshot before the
+    // first rewrite. Page a pinned revision and compare each source revision
+    // plus the same writer token before replacing a value.
+    let revision = backend.writer_revision().await?;
+    let mut request = object_range(backend.keys.objects.clone(), revision);
+    let mut rewritten = 0;
+    let mut paired = HashSet::new();
+    loop {
+        let (page, more) = backend.object_page(&mut request).await?;
+        for kv in page {
+            if paired.remove(&kv.key) {
+                continue;
+            }
+            let key = backend.keys.object_key(&kv.key)?;
+            let (json, current) =
+                Encryption::open_etcd(backend.encryption.as_deref(), &key, &kv.key, &kv.value)?;
+            if current {
+                continue;
+            }
+            let mut compares = vec![
+                value(&backend.keys.writer, backend.token.clone()),
+                modification(&kv.key, kv.mod_revision),
+            ];
+            let mut ops = Vec::with_capacity(2);
+            if let Some(peer) = events::peer(&key) {
+                let peer_path = backend.keys.object(&peer);
+                let response = backend
+                    .client
+                    .range(wire::Range {
+                        revision,
+                        ..point(&peer_path)
+                    })
+                    .await?;
+                backend.revision(response.header)?;
+                if let Some(peer_kv) = response.kvs.first() {
+                    let object = serde_json::from_slice(&json)?;
+                    let peer_object = backend.decode_object(&peer, peer_kv)?;
+                    if let Some((object, peer_object)) = event_rewrite_values(
+                        &key.group,
+                        (object, backend.kubernetes_rv(kv.mod_revision)?),
+                        (peer_object, backend.kubernetes_rv(peer_kv.mod_revision)?),
+                        revision_offset,
+                    )? {
+                        compares.push(modification(&peer_path, peer_kv.mod_revision));
+                        ops.push(put_object(backend, &key, &kv.key, &object)?);
+                        ops.push(put_object(backend, &peer, &peer_path, &peer_object)?);
+                        if peer_path > kv.key {
+                            paired.insert(peer_path);
+                        }
+                    }
+                } else {
+                    compares.push(version(&peer_path, 0));
+                }
+            }
+            if ops.is_empty() {
+                ops.push(put(&kv.key, backend.object_value(&key, &kv.key, &json)?, 0));
+            }
+            let replaced = ops.len();
+            let result = backend.client.txn(compares, ops).await?;
+            backend.revision(result.header)?;
+            ensure!(
+                result.succeeded,
+                "etcd rewrite lost its writer lease or the object changed; rerun the rewrite"
+            );
+            rewritten += replaced;
+            after_replacement(rewritten).await?;
+        }
+        if !more {
+            break;
+        }
+    }
+    backend.barrier(None).await?;
+    Ok(rewritten)
+}
+
+fn put_object(backend: &Backend, key: &ObjectKey, path: &[u8], object: &Value) -> Result<wire::Op> {
+    Ok(put(
+        path,
+        backend.object_value(key, path, &serde_json::to_vec(object)?)?,
+        0,
+    ))
+}
+
+/// Both replacements acquire one etcd revision. Record the source chosen
+/// from the old pair so tying the revisions cannot change logical content.
+fn event_rewrite_values(
+    group: &str,
+    (mut object, rv): (Value, u64),
+    (mut peer, peer_rv): (Value, u64),
+    revision_offset: u64,
+) -> Result<Option<(Value, Value)>> {
+    if !events::same_identity(&object, &peer) {
+        return Ok(None);
+    }
+    let offset = |rv: u64| {
+        rv.checked_add(revision_offset)
+            .context("Event revision overflow rewriting etcd")
+    };
+    stamp(&mut object, offset(rv)?)?;
+    stamp(&mut peer, offset(peer_rv)?)?;
+    let use_peer = events::use_peer(group, Some(&object), Some(&peer));
+    events::strip_provenance(&mut object);
+    events::strip_provenance(&mut peer);
+    events::mark_rewrite_source(if use_peer { &mut peer } else { &mut object });
+    Ok(Some((object, peer)))
 }
 
 fn write_new(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
@@ -812,6 +1013,253 @@ fn write_new(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rewrite_fixture(prefix: &str) -> Result<(PathBuf, ServerIntegrations)> {
+        let work = PathBuf::from(
+            std::env::var_os("LITEK8S_REWRITE_FIXTURE_DIR")
+                .context("run bench/etcd-encryption-e2e.sh to provision the disposable prefix")?,
+        );
+        let port: u16 = std::env::var("LITEK8S_REWRITE_FIXTURE_PORT")?.parse()?;
+        let config = ServerIntegrations {
+            storage_backend: StorageBackend::Etcd,
+            etcd_endpoints: vec![format!("https://127.0.0.1:{port}")],
+            etcd_prefix: Some(prefix.into()),
+            etcd_ca_file: Some(work.join("ca.crt")),
+            etcd_cert_file: Some(work.join("client.crt")),
+            etcd_key_file: Some(work.join("client.key")),
+            ..Default::default()
+        };
+        Ok((work, config))
+    }
+
+    async fn revoke_writer(backend: &Backend) -> Result<()> {
+        // Keep the backend's local state intact to exercise the txn compare.
+        let id = backend.lease.load(std::sync::atomic::Ordering::Acquire);
+        let _: wire::Empty = backend
+            .client
+            .rpc("/etcdserverpb.Lease/LeaseRevoke", wire::LeaseId { id })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the disposable mTLS etcd from bench/etcd-encryption-e2e.sh"]
+    async fn rewrite_is_fenced_after_first_replacement() -> Result<()> {
+        let (work, config) = rewrite_fixture("/litek8s-spec12-14c-import")?;
+        let (_store, backend) = offline(
+            &config,
+            &work.join("import-identity"),
+            Some(&work.join("rotate.yaml")),
+            Mode::Rewrite,
+        )
+        .await?;
+        let result = rewrite_etcd_with(&backend, 0, async |rewritten| {
+            assert_eq!(
+                rewritten, 1,
+                "a replacement committed after lease revocation"
+            );
+            revoke_writer(&backend).await
+        })
+        .await;
+        backend.revoke().await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "etcd rewrite lost its writer lease or the object changed; rerun the rewrite"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the disposable mTLS etcd from bench/etcd-encryption-e2e.sh"]
+    async fn rewrite_preserves_event_authority_during_fencing_and_archive_import() -> Result<()> {
+        use serde_json::json;
+
+        let prefix = format!("/litek8s-event-rewrite-{}", super::super::uuid());
+        let (work, config) = rewrite_fixture(&prefix)?;
+        let fixture = tempfile::tempdir_in(work)?;
+        let policy = |name, keys| -> Result<PathBuf> {
+            let path = fixture.path().join(name);
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&json!({
+                    "apiVersion": "apiserver.config.k8s.io/v1",
+                    "kind": "EncryptionConfiguration",
+                    "resources": [{
+                        "resources": ["events"],
+                        "providers": [{"aesgcm": {"keys": keys}}]
+                    }]
+                }))?,
+            )?;
+            Ok(path)
+        };
+        let old = json!({"name":"old", "secret":"AAECAwQFBgcICQoLDA0ODw=="});
+        let new = json!({"name":"new", "secret":"Dw4NDAsKCQgHBgUEAwIBAA=="});
+        let old_policy = policy("old.json", json!([old]))?;
+        let rotation = policy("rotation.json", json!([new, old]))?;
+        let new_policy = policy("new.json", json!([new]))?;
+        let source_dir = fixture.path().join("source");
+        let mut rows = Vec::new();
+        for (name, verified_mirror) in [("deleting", false), ("mirrored", true)] {
+            let core = ObjectKey::new("", "events", "default", name);
+            let alternate = events::peer(&core).unwrap();
+            let mut source = events::convert(
+                &alternate.group,
+                event_object(name, 4, &["example.dev/hold"]),
+            );
+            source["metadata"]["name"] = json!(name);
+            source["note"] = json!("authoritative");
+            let mut peer = events::convert(&core.group, source.clone());
+            if verified_mirror {
+                stamp(&mut peer, 9)?;
+                events::mark_mirror(&mut peer, 4);
+            } else {
+                stamp(&mut source, 9)?;
+                peer["message"] = json!("stale");
+                peer["metadata"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("finalizers");
+                peer["metadata"]["deletionTimestamp"] = json!("2099-01-01T00:00:00Z");
+                peer["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+            }
+            rows.extend([(core, peer), (alternate, source)]);
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let original = Archive::new(9, rows)?;
+        let assert_contents = |store: &Store| -> Result<()> {
+            original.compare(&from_store(store)?, false)?;
+            for name in ["deleting", "mirrored"] {
+                let core = store
+                    .get(&ObjectKey::new("", "events", "default", name))
+                    .unwrap();
+                let alternate = store
+                    .get(&ObjectKey::new("events.k8s.io", "events", "default", name))
+                    .unwrap();
+                assert!(events::use_peer("", Some(&core), Some(&alternate)));
+                for group in events::GROUPS {
+                    let (own, peer) = if group.is_empty() {
+                        (&core, &alternate)
+                    } else {
+                        (&alternate, &core)
+                    };
+                    let logical = events::logical(group, Some(own), Some(peer)).unwrap();
+                    let text = if group.is_empty() { "message" } else { "note" };
+                    assert_eq!(logical[text], "authoritative");
+                    assert_eq!(
+                        logical["metadata"]["finalizers"],
+                        json!(["example.dev/hold"])
+                    );
+                    assert_eq!(
+                        logical["metadata"]["deletionTimestamp"].is_string(),
+                        name == "deleting"
+                    );
+                    assert!(logical.get("litek8sEventRewriteSource").is_none());
+                }
+            }
+            Ok(())
+        };
+        let (store, backend) =
+            offline(&config, &source_dir, Some(&old_policy), Mode::Import).await?;
+        import_etcd(&original, &store, &backend, false).await?;
+        backend.revoke().await;
+        // Reopening applies the imported revision offset to the physical rows.
+        let (store, backend) =
+            offline(&config, &source_dir, Some(&rotation), Mode::Rewrite).await?;
+        assert_contents(&store)?;
+        let deleting = ObjectKey::new("", "events", "default", "deleting");
+        let original_revisions =
+            pair_revisions(&store, &deleting, &events::peer(&deleting).unwrap())?;
+        assert_ne!(original_revisions.0, original_revisions.1);
+        let result = rewrite_etcd_with(&backend, 0, async |rewritten| {
+            assert_eq!(rewritten, 2);
+            revoke_writer(&backend).await
+        })
+        .await;
+        backend.revoke().await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("lost its writer lease")
+        );
+
+        let (store, backend) =
+            offline(&config, &source_dir, Some(&rotation), Mode::Rewrite).await?;
+        assert_contents(&store)?;
+        let rewritten_revisions =
+            pair_revisions(&store, &deleting, &events::peer(&deleting).unwrap())?;
+        assert_eq!(rewritten_revisions.0, rewritten_revisions.1);
+        assert!(rewritten_revisions.0 > original_revisions.1);
+        assert_eq!(rewrite_etcd(&backend).await?, 2);
+        assert_eq!(rewrite_etcd(&backend).await?, 0);
+        assert_eq!(
+            rewritten_revisions,
+            pair_revisions(&store, &deleting, &events::peer(&deleting).unwrap())?
+        );
+        backend.revoke().await;
+
+        let (store, backend) =
+            offline(&config, &source_dir, Some(&new_policy), Mode::Export).await?;
+        assert_contents(&store)?;
+        let rewritten = from_store(&store)?;
+        backend.revoke().await;
+        let wal_dir = fixture.path().join("wal");
+        import_wal(&rewritten, &wal_dir)?;
+        assert_contents(&Store::open(Some(&wal_dir))?)?;
+
+        let target = ServerIntegrations {
+            etcd_prefix: Some(format!("{prefix}-target")),
+            ..config.clone()
+        };
+        let target_dir = fixture.path().join("target");
+        let (store, backend) =
+            offline(&target, &target_dir, Some(&new_policy), Mode::Import).await?;
+        import_etcd(&rewritten, &store, &backend, false).await?;
+        assert_contents(&store)?;
+        backend.revoke().await;
+        let (store, backend) =
+            offline(&target, &target_dir, Some(&new_policy), Mode::Import).await?;
+        import_etcd(&rewritten, &store, &backend, true).await?;
+        assert_contents(&store)?;
+        backend.revoke().await;
+
+        // Model original key-order import rows, then repair their provenance
+        // and rotate their encrypted values in the same import command.
+        let legacy = ServerIntegrations {
+            etcd_prefix: Some(format!("{prefix}-legacy")),
+            ..config
+        };
+        let legacy_dir = fixture.path().join("legacy");
+        let (_store, backend) =
+            offline(&legacy, &legacy_dir, Some(&old_policy), Mode::Import).await?;
+        let mut ops = vec![put(
+            &backend.keys.revision_base,
+            original.revision.to_string().into_bytes(),
+            0,
+        )];
+        ops.extend(
+            original
+                .objects
+                .iter()
+                .map(|(key, object)| put_object(&backend, key, &backend.keys.object(key), object))
+                .collect::<Result<Vec<_>>>()?,
+        );
+        for op in ops {
+            let fence = value(&backend.keys.writer, backend.token.clone());
+            assert!(backend.client.txn(vec![fence], vec![op]).await?.succeeded);
+        }
+        backend.revoke().await;
+
+        let (store, backend) = offline(&legacy, &legacy_dir, Some(&rotation), Mode::Import).await?;
+        import_etcd(&original, &store, &backend, true).await?;
+        assert_contents(&store)?;
+        backend.revoke().await;
+        let (store, backend) =
+            offline(&legacy, &legacy_dir, Some(&new_policy), Mode::Export).await?;
+        assert_contents(&store)?;
+        backend.revoke().await;
+        Ok(())
+    }
 
     #[test]
     fn wal_export_and_startup_agree_on_final_record_boundaries() -> Result<()> {
@@ -872,16 +1320,41 @@ mod tests {
         for source_rv in [9, 3] {
             let core = event_object("same", source_rv, &["example.dev/hold"]);
             let alternate = event_object("same", 3, &[]);
-            let mut row = wire::KeyValue { key: b"core".to_vec(), mod_revision: 11, version: 1, value: serde_json::to_vec(&core)? };
-            assert!(legacy_import_record(&row, &core, Some(11)));
-            assert!(!legacy_import_record(&row, &core, Some(10)));
+            let mut row = wire::KeyValue {
+                key: b"core".to_vec(),
+                mod_revision: 11,
+                version: 1,
+                value: serde_json::to_vec(&core)?,
+            };
+            assert!(legacy_import_record(
+                &row,
+                &serde_json::from_slice(&row.value)?,
+                &core,
+                Some(11)
+            ));
+            assert!(!legacy_import_record(
+                &row,
+                &serde_json::from_slice(&row.value)?,
+                &core,
+                Some(10)
+            ));
             row.version = 2;
-            assert!(!legacy_import_record(&row, &core, Some(11)));
+            assert!(!legacy_import_record(
+                &row,
+                &serde_json::from_slice(&row.value)?,
+                &core,
+                Some(11)
+            ));
             row.version = 1;
             let mut changed = core.clone();
             changed["metadata"]["finalizers"] = serde_json::json!(["example.dev/later"]);
             row.value = serde_json::to_vec(&changed)?;
-            assert!(!legacy_import_record(&row, &core, Some(11)));
+            assert!(!legacy_import_record(
+                &row,
+                &serde_json::from_slice(&row.value)?,
+                &core,
+                Some(11)
+            ));
 
             let archive = Archive::new(9, vec![(core_key.clone(), core.clone()), (alternate_key.clone(), alternate.clone())])?;
             let store = Store::open(None)?;
@@ -892,8 +1365,17 @@ mod tests {
             archive.compare(&from_store(&store)?, false)?;
             assert!(!stored_pair_matches(source_rv, 3, 20, 21));
 
-            let (compares, ops) = event_repair_transaction((b"core", &core, 11), (b"alternate", &alternate, 12), (20, 21), 0)?;
-            for (compare, key, revision) in [(&compares[0], b"core".as_slice(), 11), (&compares[1], b"alternate".as_slice(), 12)] {
+            let (compares, ops) = event_repair_transaction(
+                (b"core", &core, 11),
+                (b"alternate", &alternate, 12),
+                (20, 21),
+                0,
+                |_, json| Ok(json.to_vec()),
+            )?;
+            for (compare, key, revision) in [
+                (&compares[0], b"core".as_slice(), 11),
+                (&compares[1], b"alternate".as_slice(), 12),
+            ] {
                 assert_eq!(compare.key, key);
                 assert!(matches!(compare.value, Some(wire::compare::Value::Modification(rv)) if rv == revision));
             }
@@ -1059,8 +1541,11 @@ mod tests {
                 assert!(!store_pair_matches(&store, pair.0, pair.1, offset)?);
 
                 let (compares, ops) = event_repair_transaction(
-                    (b"source", &source, 12), (b"mirror", &mirror, 11),
-                    (12 + view_base, 11 + view_base), offset,
+                    (b"source", &source, 12),
+                    (b"mirror", &mirror, 11),
+                    (12 + view_base, 11 + view_base),
+                    offset,
+                    |_, json| Ok(json.to_vec()),
                 )?;
                 assert!(matches!(compares[0].value, Some(wire::compare::Value::Modification(12))));
                 assert!(matches!(compares[1].value, Some(wire::compare::Value::Modification(11))));
