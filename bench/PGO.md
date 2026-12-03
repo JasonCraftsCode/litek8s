@@ -1,16 +1,17 @@
 # Kubernetes profile-guided optimization benchmark
 
 Compare the current `opt-level=3` release with an equally configured PGO
-release. Both binaries serve as a worker, a single control plane with a
-local node, and the elected leader of a three-node control plane.
+release. Both run the same workloads on disposable Linux VMs on one host.
 
 ## Repeat the experiment
 
-On a Linux build host, use one revision and Rust toolchain for all three
-builds. Install that toolchain's `llvm-tools-preview` component and Python 3. The commands
-below assume the build and VM tooling share a host. On macOS, build on a
-matching Linux host and copy the binaries to the VM host and the resulting
-`raw/` directory back for the optimize step.
+Use one revision and Rust toolchain for all builds, with the matching
+`llvm-tools-preview` component and Python 3. On Linux, the host can build the
+binaries directly. On macOS, use a Linux build VM on the same machine with
+the same architecture as the workload guests. Copy `stock` and `train` to
+the host's output directory, copy `raw/` back into the build VM for the
+optimize step, then copy `optimize` back. Finish compiling before starting
+the resource measurements.
 
 ```sh
 export BENCH_WORK="$(mktemp -d)"
@@ -19,7 +20,7 @@ rustup component add llvm-tools-preview
 bench/pgo-build.sh stock "$out"
 bench/pgo-build.sh train "$out"
 bench/pgo-run.sh up
-bench/pgo-run.sh run "$out" warm leader warm-images
+bench/pgo-run.sh warm "$out" warm-images
 bench/pgo-run.sh train "$out" training
 bench/pgo-build.sh optimize "$out"
 bench/pgo-run.sh compare "$out" trial
@@ -43,49 +44,89 @@ fresh data directories and retains the image cache. The runner checks that
 Pod network namespaces drain and removes old Pod network interfaces so a
 change in a VM's Pod CIDR cannot carry stale routes into the next case.
 
-Training runs in worker, single, leader order.
+Training and comparison run the same five cases in this order.
 
-1. **Worker.** A standalone `litek8s agent` runs all the test Pods. The
-   separate API server runs stock with `--no-node` throughout.
-2. **Single.** One API server runs WAL storage, the built-in crun node, and
-   default networking and controllers.
-3. **Leader.** Three Raft voters each have a local node. The initial,
-   confirmed leader runs the training build and both followers run stock.
-   All three use the same binary in a comparison case.
+1. **crun shim.** One WAL server with a local node launches one, then eight,
+   real log-writing containers. The workload verifies stdout, stderr, and
+   normal shim exit.
+2. **Node worker.** A standalone `litek8s agent` joins an API server that
+   also runs Pods. The measured guest runs the standalone agent and sends
+   application requests to Service backends on both nodes.
+3. **Raft follower.** Three Raft voters each run a local node. The fixture
+   sends API requests to the measured follower and checks leadership on
+   the first guest before and after the workload.
+4. **Single node.** One API server runs WAL storage, the built-in crun node,
+   and the default networking and controllers.
+5. **Raft leader.** The same three-VM topology as the follower case, with
+   the API traffic and measurement on the verified leader.
+
+The selected process runs the instrumented binary during training. The
+other guests run stock. During comparisons, all guests in a trial run the
+same candidate binary.
 
 Guests keep one copy of each binary. The runner checks disk headroom and
 rejects a measured case if Kubernetes records a registry image pull.
 
-The workload deploys a replicated HTTP app, verifies traffic to each Pod
-through ClusterIP and DNS, rolls the app template to v2 with traffic flowing,
-scales it up, and deletes one Pod to check endpoint recovery. It samples
-Pod LIST latency on the single server and leader over a reused
-client-certificate TLS connection. On Kubernetes v1.37 and later, training
-also verifies a stable MutatingAdmissionPolicy annotation on the Deployment
-and resizes the running web containers' CPU resources. The training reports
-record the policy and Pods exercised. In HA
-comparison runs it also kills the confirmed leader, verifies that a write
-acknowledged before the kill survives and a watch resumes from the prior
-resource version, restarts the original server, and checks the Service
-still answers. Scope is Kubernetes
-core, with manual scaling, the default controllers, and no external plugins.
+The cluster workload deploys a replicated HTTP app and continuously checks
+that requests by DNS name and numeric ClusterIP each reach every backend.
+It rolls the template to v2, scales up, and deletes one Pod to verify
+endpoint recovery. It samples Pod LIST latency on the single node, follower,
+and leader over a reused client-certificate TLS connection. The Ubuntu
+guests free port 53 by disabling the host resolver's stub listener so
+litek8s serves DNS on both the Pod bridge and private LAN. The guest's
+upstream resolver remains configured.
 
-The training build handles SIGTERM so it can return normally and write
-LLVM counters. The runner saves the measured process's profile by systemd
-MainPID. The build merges raw files per role. It then scales the aggregate
-counter totals to approximately 3:2:1 for worker, single, and leader,
-respectively, using integer LLVM merge weights. This gives the worker the
-largest share even when Raft generates more activity per run. The resulting
-single profile guides one optimized binary.
+On Kubernetes v1.37 and later, cluster-workload training also verifies a
+stable MutatingAdmissionPolicy annotation on the Deployment and resizes
+the running web containers. The training reports record the policy and Pods.
 
-The two normal release binaries are compared in alternating order, with
-three trials per binary per topology. PSS is for the worker agent or for
-the API server with its in-process agent. The report shows a reading after
-eight ready seconds, the sampled peak during the workload, and the final
-reading before failover. It checks the observed worker < single < leader
-ordering for both idle and peak memory. The profile weights steer compiler
-decisions. Resident memory depends on the paths and allocations each role uses.
+The leader comparison runs an additional crash-recovery check after
+sampling memory. It kills the leader, verifies a committed write and a
+resumed watch, restarts the server, and checks Service traffic. Training
+uses a normal shutdown to write LLVM counters.
+
+The runner saves the measured process's profile by systemd MainPID and
+captures the detached shim profiles separately. The build merges raw
+profiles per role, then normalizes their total counts to approximately
+**5:4:3:2:1** for **crun shim, worker, Raft follower, single node, and
+Raft leader**, respectively. The merged profile guides one binary. The
+weights prioritize code used by each scenario. The benchmark measures
+file-backed PSS to see what the resulting layout keeps resident.
+
+The two release binaries are compared in alternating order, with three
+trials per binary per topology. The report separates the shim group, the
+worker process, and each server role's API process with its local agent.
+It reports idle PSS after an eight-second settle and 15-second CPU window,
+sampled peak PSS during the workload, and the reading before failover.
 Use the file-backed and anonymous breakdown to distinguish code residency
 from allocations. The Service probe counts errors throughout the workload.
 Compare rollout, recovery, and tail latency alongside memory before deciding
 whether to enable PGO in a release.
+
+## Separate build comparisons
+
+Place two existing binaries at `$out/base` and `$out/head` and retain a
+`$out/stock` binary for warming. `bench/pgo-run.sh pair-all "$out" trial`
+runs the same five measurements with those binaries. Use
+`bench/pgo-report.py --paired "$out" trial` for the report. The existing
+`pair` command runs only the single-node case.
+
+Use the same raw profiles to test the effect of including crun-shim
+training. Build `optimize-core` from the four non-shim profiles, then compare
+it with the normal five-profile `optimize` binary.
+
+```sh
+bench/pgo-run.sh up single
+bench/pgo-run.sh run "$out" warm single warm-shim-images
+# Run this build step on the matching Linux build host with the raw profiles.
+bench/pgo-build.sh optimize-core "$out"
+bench/pgo-run.sh compare-shim "$out" shim-trial
+python3 bench/pgo-report.py --shim "$out" shim-trial
+bench/pgo-run.sh down
+```
+
+The report sums PSS across the launched shims at each container count and
+shows file-backed and anonymous PSS in KiB. PSS divides resident shared
+pages among the processes mapping them, so the eight-shim result measures
+the live group directly. Compare both container counts before drawing
+conclusions about the cost of adding another container.

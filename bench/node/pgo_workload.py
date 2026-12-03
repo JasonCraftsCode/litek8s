@@ -20,6 +20,8 @@ LEADERS = "/apis/server.litek8s.dev/v1/servers"
 PEER = "--server=https://192.168.77.53:6443"
 TLS_NAME = "--tls-server-name=kubernetes.default.svc"
 PODS = f"/api/v1/namespaces/{NAMESPACE}/pods?labelSelector=app%3Dweb"
+SERVICE_NAME = f"web.{NAMESPACE}.svc.cluster.local"
+SERVICE_ROUTES = ("dns", "cluster-ip")
 
 
 class Workload:
@@ -66,14 +68,31 @@ class Workload:
         if leaders != ["192.168.77.52:6443"] or sum(s["voter"] for s in state["servers"]) != 3:
             raise RuntimeError(f"expected pgo1 to lead a three-server cluster, got {leaders}")
 
-    def pss(self):
-        raw = self.command("sudo", "cat", f"/proc/{self.pid}/smaps_rollup")
+    def pss(self, pid=None):
+        raw = self.command("sudo", "cat", f"/proc/{self.pid if pid is None else pid}/smaps_rollup")
         fields = {}
         for line in raw.splitlines():
             name, _, value = line.partition(":")
             if name in ("Pss", "Pss_Anon", "Pss_File"):
                 fields[name] = int(value.split()[0])
         return fields
+
+    def shim_memory(self, count):
+        processes = self.command("sudo", "cat", "/sys/fs/cgroup/litek8s/shims/cgroup.procs")
+        pids = sorted({int(pid) for pid in processes.split()})
+        if len(pids) != count:
+            raise RuntimeError(f"expected {count} shims, found {len(pids)}")
+        snapshots = []
+        for pid in pids:
+            args = self.command("sudo", "cat", f"/proc/{pid}/cmdline").rstrip("\0").split("\0")
+            if args[1:2] != ["crun-shim"] or "--bundle" not in args:
+                raise RuntimeError(f"process {pid} in the shim cgroup is not a crun shim")
+            bundle = pathlib.Path(args[args.index("--bundle") + 1])
+            if not bundle.is_relative_to(self.directory / "node"):
+                raise RuntimeError(f"process {pid} belongs to another workload")
+            snapshots.append(self.pss(pid))
+        return {"count": count, **{field: sum(row[field] for row in snapshots)
+                                  for field in ("Pss", "Pss_File", "Pss_Anon")}}
 
     def unit_cgroup(self):
         group = self.command("systemctl", "show", "-p", "ControlGroup", "--value", self.unit).strip()
@@ -161,19 +180,29 @@ class Workload:
         while time.monotonic() < deadline:
             pods = json.loads(self.in_namespace("get", "pods", "-l", "app=web", "-o", "json"))["items"]
             expected = {pod["metadata"]["name"] for pod in pods if not pod["metadata"].get("deletionTimestamp")}
-            messages = self.in_namespace("logs", "probe").splitlines()
-            seen = {line.split()[1] for line in messages if line.startswith(f"{version} ")}
+            messages = [line.split() for line in self.in_namespace("logs", "probe").splitlines()]
             slices = json.loads(self.in_namespace("get", "endpointslices", "-l",
                                                   "kubernetes.io/service-name=web", "-o", "json"))["items"]
             ready = {endpoint["targetRef"]["name"] for item in slices for endpoint in item["endpoints"]
                      if endpoint.get("conditions", {}).get("ready")}
-            recent = [line.split() for line in messages[-8:]]
-            converged = len(recent) == 8 and all(
-                len(reply) == 2 and reply[0] == version and reply[1] in expected for reply in recent)
-            if len(expected) == replicas and ready == expected and expected <= seen and converged:
+            missing, errors, converged = {}, {}, {}
+            for route in SERVICE_ROUTES:
+                replies = [reply[1:] for reply in messages if reply and reply[0] == route]
+                missing[route] = expected - {reply[1] for reply in replies
+                                            if len(reply) == 2 and reply[0] == version}
+                errors[route] = replies.count(["error"])
+                recent = replies[-8:]
+                converged[route] = len(recent) == 8 and all(
+                    len(reply) == 2 and reply[0] == version and reply[1] in expected for reply in recent)
+            if len(expected) == replicas and ready == expected and not any(missing.values()) and all(converged.values()):
                 return sorted(expected)
             time.sleep(0.5)
-        raise RuntimeError(f"{version} Service traffic did not reach all replicas: {expected - seen}")
+        raise RuntimeError(f"{version} Service traffic did not converge: "
+                           f"ready={sorted(ready)}, missing={missing}, errors={errors}, converged={converged}")
+
+
+def service_errors(lines):
+    return sum(line.endswith(" error") for line in lines)
 
 
 def object_(kind, name, spec=None, **metadata):
@@ -188,6 +217,36 @@ def timed(action):
     start = time.monotonic()
     action()
     return (time.monotonic() - start) * 1000
+
+
+def exercise_shims(work, node):
+    def launch(start, stop):
+        work.apply(*(object_("Pod", f"shim-{n}", {
+            "nodeName": node,
+            "restartPolicy": "Never",
+            "terminationGracePeriodSeconds": 2,
+            "containers": [{
+                "name": "log-writer", "image": IMAGE, "imagePullPolicy": "Never",
+                "command": ["sh", "-c",
+                            "trap 'exit 0' TERM; while :; do echo shim-stdout; "
+                            "echo shim-stderr >&2; sleep 1; done"],
+            }],
+        }, namespace=NAMESPACE) for n in range(start, stop)))
+        work.in_namespace("wait", "--for=condition=Ready", "pods", "--all", "--timeout=60s")
+        for n in range(start, stop):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                lines = work.in_namespace("logs", f"shim-{n}", "--tail=4").splitlines()
+                if {"shim-stdout", "shim-stderr"} <= set(lines):
+                    break
+                time.sleep(0.2)
+            else:
+                raise RuntimeError(f"shim-{n} logs did not contain both output streams")
+
+    launch(0, 1)
+    one = work.shim_memory(1)
+    launch(1, 8)
+    return {"shims": {"one": one, "eight": work.shim_memory(8)}}
 
 
 def install_training_policy(work):
@@ -238,7 +297,7 @@ def train_resize(work, pods):
 
 
 def exercise(work, stage, topology, tag, nodes):
-    count = 3 if topology == "leader" else 2
+    count = max(2, len(nodes))
     if stage == "warm":
         work.apply(*(object_("Pod", node, {"nodeName": node, "restartPolicy": "Never",
                                           "terminationGracePeriodSeconds": 1,
@@ -247,38 +306,35 @@ def exercise(work, stage, topology, tag, nodes):
                              namespace=NAMESPACE) for node in nodes))
         work.in_namespace("wait", "--for=condition=Ready", "pods", "--all", "--timeout=90s")
         return {"tag": tag, "stage": stage, "nodes": nodes}
-    if topology == "leader":
-        work.verify_leader()
-    time.sleep(8)
-    results = {"tag": tag, "stage": stage, "topology": topology, "nodes": nodes,
-               "idle_pss_kib": work.pss()}
-    measured = stage in ("base", "head")
     train_v137 = False
     if stage == "train":
         version = json.loads(work.k("get", "--raw", "/version"))
         train_v137 = int(version["minor"].rstrip("+")) >= 37
-    if measured:
-        group = work.unit_cgroup()
+    if topology in ("leader", "follower"):
+        work.verify_leader()
+    time.sleep(8)
+    group = work.unit_cgroup()
 
-        def cpu_usec():
-            counters = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
-            return int(counters["usage_usec"])
+    def cpu_usec():
+        counters = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
+        return int(counters["usage_usec"])
 
-        started = time.monotonic_ns()
-        cpu_before = cpu_usec()
-        time.sleep(15)
-        cpu_after = cpu_usec()
-        elapsed_ns = time.monotonic_ns() - started
-        api_us, node_us = map(int, (work.directory / "startup-us").read_text().split())
-        results.update(
-            api_ready_ms=api_us / 1000,
-            node_ready_ms=node_us / 1000,
-            idle_pss_kib=work.pss(),
-            idle_cpu_core_pct=100_000 * (cpu_after - cpu_before) / elapsed_ns,
-            idle_cgroup_bytes=int((group / "memory.current").read_text()),
-        )
+    started = time.monotonic_ns()
+    cpu_before = cpu_usec()
+    time.sleep(15)
+    cpu_after = cpu_usec()
+    elapsed_ns = time.monotonic_ns() - started
+    results = {
+        "tag": tag, "stage": stage, "topology": topology, "nodes": nodes,
+        "idle_pss_kib": work.pss(),
+        "idle_cpu_core_pct": 100_000 * (cpu_after - cpu_before) / elapsed_ns,
+        "idle_cgroup_bytes": int((group / "memory.current").read_text()),
+    }
+    if (startup := work.directory / "startup-us").exists():
+        api_us, node_us = map(int, startup.read_text().split())
+        results.update(api_ready_ms=api_us / 1000, node_ready_ms=node_us / 1000)
     labels = {"app": "web"}
-    web = {"name": "web", "image": IMAGE, "ports": [{"containerPort": 8080}],
+    web = {"name": "web", "image": IMAGE, "imagePullPolicy": "Never", "ports": [{"containerPort": 8080}],
            "env": [{"name": "VERSION", "value": "v1"},
                    {"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}],
            "command": ["sh", "-ec", 'mkdir -p /www; printf "%s %s\\n" "$VERSION" "$POD_NAME" >/www/index.html; '
@@ -319,10 +375,29 @@ def exercise(work, stage, topology, tag, nodes):
             admitted = json.loads(work.in_namespace("get", "deployment/web", "-o", "json"))
             if admitted["metadata"].get("annotations", {}).get("litek8s.dev/pgo-mutated") != "true":
                 raise RuntimeError("training policy did not mutate the Deployment")
-        prober = {"name": "probe", "image": IMAGE, "command": ["sh", "-c",
-                  f"while :; do wget -T 1 -qO- http://web.{NAMESPACE}.svc.cluster.local/ || echo error; "
-                  "sleep 0.1; done"]}
-        work.apply(object_("Pod", "probe", {"nodeName": nodes[0], "containers": [prober],
+        cluster_ip = work.in_namespace("get", "service", "web", "-o", "jsonpath={.spec.clusterIP}")
+        prober = {
+            "name": "probe", "image": IMAGE, "imagePullPolicy": "Never",
+            "env": [{"name": "SERVICE_NAME", "value": SERVICE_NAME},
+                    {"name": "SERVICE_IP", "value": cluster_ip}],
+            "command": ["sh", "-c", r"""
+probe_loop() {
+    while :; do
+        if reply=$(wget -T 1 -qO- "http://$2/"); then
+            printf '%s %s\n' "$1" "$reply"
+        else
+            printf '%s error\n' "$1"
+        fi
+        sleep 0.1
+    done
+}
+probe_loop dns "$SERVICE_NAME" &
+probe_loop cluster-ip "$SERVICE_IP" &
+wait
+"""],
+        }
+        probe_node = "pgo2" if topology == "worker" else nodes[0]
+        work.apply(object_("Pod", "probe", {"nodeName": probe_node, "containers": [prober],
                                             "terminationGracePeriodSeconds": 1}, namespace=NAMESPACE))
         work.in_namespace("wait", "--for=condition=Ready", "pod/probe", "--timeout=60s")
         results["initial_endpoints"] = work.wait_for_service("v1", count)
@@ -356,40 +431,45 @@ def exercise(work, stage, topology, tag, nodes):
         results["pod_recovery_ms"] = timed(recover)
         logs = work.in_namespace("logs", "probe").splitlines()
         results["service_requests"] = len(logs)
-        results["service_errors"] = logs.count("error")
+        results["service_errors"] = service_errors(logs)
     finally:
         stop.set()
         thread.join()
     results["settled_pss_kib"] = work.pss()
     results["peak_pss_kib"] = max([*samples, results["settled_pss_kib"]], key=lambda s: s["Pss"])
-    if measured:
-        results["peak_cgroup_bytes"] = int((group / "memory.peak").read_text())
+    results["peak_cgroup_bytes"] = int((group / "memory.peak").read_text())
     events = json.loads(work.in_namespace("get", "events", "-o", "json"))["items"]
     if any(event.get("reason") == "Pulling" for event in events):
         raise RuntimeError("a workload image pull entered the benchmark; warm the cache before measuring")
-    if topology == "leader":
+    if topology in ("leader", "follower"):
         work.verify_leader()
-        if stage != "train":
-            results["leader_failover_ms"] = work.failover()
-            work.wait_for_service("v2", count + 1)
-            after = work.in_namespace("logs", "probe").splitlines()[len(logs):]
-            results["failover_service_requests"] = len(after)
-            results["failover_service_errors"] = after.count("error")
-            if len(after) == after.count("error"):
-                raise RuntimeError("Service probe recorded no successful request during recovery")
+    if topology == "leader" and stage != "train":
+        results["leader_failover_ms"] = work.failover()
+        work.wait_for_service("v2", count + 1)
+        after = work.in_namespace("logs", "probe").splitlines()[len(logs):]
+        results["failover_service_requests"] = len(after)
+        results["failover_service_errors"] = service_errors(after)
+        if len(after) == results["failover_service_errors"]:
+            raise RuntimeError("Service probe recorded no successful request during recovery")
     return results
 
 
 def main():
     directory, kubectl, unit, stage, topology, tag = sys.argv[1:]
     work = Workload(directory, kubectl, unit, topology)
-    expected_nodes = {"worker": ["pgo2"], "single": ["pgo1"], "leader": ["pgo1", "pgo2", "pgo3"]}
+    expected_nodes = {
+        "shim": ["pgo1"], "worker": ["pgo1", "pgo2"], "single": ["pgo1"],
+        "leader": ["pgo1", "pgo2", "pgo3"], "follower": ["pgo1", "pgo2", "pgo3"],
+    }
     nodes = work.wait_for_nodes(len(expected_nodes[topology]))
     if nodes != expected_nodes[topology]:
         raise RuntimeError(f"unexpected Kubernetes Nodes for {topology}: {nodes}")
     work.k("create", "namespace", NAMESPACE)
     try:
-        result = exercise(work, stage, topology, tag, nodes)
+        if topology == "shim" and stage != "warm":
+            result = {"tag": tag, "stage": stage, "topology": topology, "nodes": nodes, **exercise_shims(work, nodes[0])}
+        else:
+            result = exercise(work, stage, topology, tag, nodes)
     finally:
         work.in_namespace("delete", "deployments", "--all", "--cascade=foreground", "--timeout=90s")
         work.in_namespace("delete", "pods", "--all", "--timeout=90s")

@@ -8,12 +8,21 @@ import statistics
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("build_dir", type=pathlib.Path)
-parser.add_argument("tag", help="tag passed to pgo-run.sh compare")
-parser.add_argument("--paired", action="store_true", help="report pgo-run.sh pair on the single-node cluster")
+parser.add_argument("tag", help="tag passed to the comparison runner")
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--paired", action="store_true", help="report pgo-run.sh pair or pair-all")
+mode.add_argument("--shim", action="store_true", help="report pgo-run.sh compare-shim")
 args = parser.parse_args()
+results_dir = args.build_dir / "results"
 
 baseline, candidate = ("base", "head") if args.paired else ("stock", "optimize")
 before_label, after_label = ("Base", "Head") if args.paired else ("Stock", "PGO")
+if args.shim:
+    baseline, candidate = "optimize-core", "optimize"
+    first_result = results_dir / f"{args.tag}-shim-1.json"
+    if first_result.is_file() and first_result.stat().st_size and json.loads(first_result.read_text())["stage"] == "optimize":
+        baseline, candidate = "optimize", "optimize-shim"
+    before_label, after_label = "Core PGO", "Core and shim PGO"
 
 def measurements(rows, *keys):
     values = []
@@ -30,18 +39,22 @@ def median(rows, *keys):
 def metric(label, unit, scale, *keys):
     before, after = (median(rows, *keys) * scale for rows in (stock, pgo))
     bands = ""
-    if args.paired:
+    if args.paired or args.shim:
         for rows in stock, pgo:
             values = measurements(rows, *keys)
             bands += f" {min(values)*scale:.3f}–{max(values)*scale:.3f} |"
     print(f"| {label} ({unit}) | {before:.3f} | {after:.3f} | {after-before:+.3f} |{bands}")
 
-results_dir = args.build_dir / "results"
-# Older comparisons covered just the two control plane roles.
-has_worker = any(results_dir.glob(f"{args.tag}-worker-*.json"))
-roles = ("worker", "single", "leader") if has_worker else ("single", "leader")
-if args.paired:
+all_roles = ("shim", "worker", "follower", "single", "leader")
+available = {role for role in all_roles if any(results_dir.glob(f"{args.tag}-{role}-*.json"))}
+if args.shim:
+    roles = ("shim",)
+elif available & {"shim", "follower"}:
+    roles = all_roles
+elif args.paired:
     roles = ("single",)
+else:
+    roles = ("worker", "single", "leader") if "worker" in available else ("single", "leader")
 pgo_memory = {}
 for topology in roles:
     rows = []
@@ -57,22 +70,35 @@ for topology in roles:
     print(f"\n### {topology}\n")
     header = f"| Median of three runs | {before_label} | {after_label} | Change |"
     separator = "|---|---:|---:|---:|"
-    if args.paired:
-        header += " Base min–max | Head min–max |"
+    if args.paired or args.shim:
+        header += f" {before_label} min–max | {after_label} min–max |"
         separator += "---:|---:|"
     print(header)
     print(separator)
+    if topology == "shim":
+        for scenario, count in (("one", 1), ("eight", 8)):
+            if any(row["shims"][scenario]["count"] != count for row in rows):
+                parser.error(f"expected {count} shims in each {scenario} sample")
+            for field, label in (("Pss", "PSS"), ("Pss_File", "file-backed PSS"), ("Pss_Anon", "anonymous PSS")):
+                metric(f"{count} shim{'s' if count > 1 else ''} total {label}", "KiB", 1, "shims", scenario, field)
+            if count > 1:
+                metric("Mean PSS per shim at eight shims", "KiB", 1 / count, "shims", scenario, "Pss")
+        continue
     for phase in ("idle", "peak", "settled"):
         metric(f"{phase.capitalize()} PSS", "MiB", 1/1024, f"{phase}_pss_kib", "Pss")
     pgo_memory[topology] = [median(pgo, f"{phase}_pss_kib", "Pss") for phase in ("idle", "peak")]
     metric("Idle file PSS", "MiB", 1/1024, "idle_pss_kib", "Pss_File")
     metric("Idle anonymous PSS", "MiB", 1/1024, "idle_pss_kib", "Pss_Anon")
-    if args.paired:
+    metric("Peak sample file PSS", "MiB", 1/1024, "peak_pss_kib", "Pss_File")
+    metric("Peak sample anonymous PSS", "MiB", 1/1024, "peak_pss_kib", "Pss_Anon")
+    if all("api_ready_ms" in row for row in rows):
         metric("Startup to API ready", "ms", 1, "api_ready_ms")
         metric("Startup to Node Ready", "ms", 1, "node_ready_ms")
+    if all("idle_cpu_core_pct" in row for row in rows):
         metric("Idle CPU over 15 s", "% of one core", 1, "idle_cpu_core_pct")
         metric("Idle cgroup memory", "MiB", 1/1024**2, "idle_cgroup_bytes")
         metric("Peak cgroup memory", "MiB", 1/1024**2, "peak_cgroup_bytes")
+    if all("scale_ms" in row for row in rows):
         metric("Scale and verify traffic", "s", 0.001, "scale_ms")
     if topology != "worker":
         metric("Pod LIST p50", "ms", 1, "list_pods", "p50_ms")
@@ -91,11 +117,12 @@ for topology in roles:
             requests = sum(row["failover_service_requests"] for row in samples)
             print(f"{name} Service probe errors during failover and rejoin: {errors}/{requests}.")
 
-if has_worker and not args.paired:
+ordering = ("worker", "single", "leader")
+if all(role in pgo_memory for role in ordering) and not args.paired:
     for index, phase in enumerate(("idle", "peak")):
-        measurements = [pgo_memory[role][index] for role in roles]
+        measurements = [pgo_memory[role][index] for role in ordering]
         observed = measurements[0] < measurements[1] < measurements[2]
-        sizes = ", ".join(f"{role} {value/1024:.3f} MiB" for role, value in zip(roles, measurements))
+        sizes = ", ".join(f"{role} {value/1024:.3f} MiB" for role, value in zip(ordering, measurements))
         print(f"\nPGO {phase} PSS order: {'observed' if observed else 'failed'} ({sizes}).")
 
 before, after = (args.build_dir.joinpath(name).stat().st_size for name in (baseline, candidate))
@@ -104,7 +131,7 @@ if args.paired:
     print("|---|---:|---:|---:|")
     print(f"| File size | {before} | {after} | {after-before:+d} |")
 else:
-    print("\n| Executable size | Stock | PGO | Change |")
+    print(f"\n| Executable size | {before_label} | {after_label} | Change |")
     print("|---|---:|---:|---:|")
     before, after = before / 1024**2, after / 1024**2
     print(f"| File size (MiB) | {before:.3f} | {after:.3f} | {after-before:+.3f} |")
