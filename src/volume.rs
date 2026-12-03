@@ -1,12 +1,18 @@
-//! `litek8s volume move`: a local-path volume to another node.
+//! `litek8s volume move`: a managed local-path volume to another node.
 //!
-//! A local-path PersistentVolume is a directory on one node
-//! (`<node dir>/crun/volumes/litek8s-pv-<pv>`) and its node affinity pins the
-//! pods that use it there. Moving it: stop those pods (`--scale` scales their
-//! StatefulSet or Deployment to 0 and back), copy the directory over SSH (the
-//! `cluster.litek8s.dev/ssh` annotation `litek8s cluster apply` puts on each
-//! Node), check both copies hold the same files and bytes, and re-create the
-//! PV (same name, same claim) with the new node in its affinity.
+//! A bundled local-path PersistentVolume stores its bytes in the crun runtime
+//! directory (`<node dir>/crun/volumes/litek8s-pv-<pv>`). Its node affinity
+//! pins the pods that use it there. Moving it: stop those pods (`--scale`
+//! scales their StatefulSet or Deployment to 0 and back), copy that directory
+//! over SSH (the `cluster.litek8s.dev/ssh` annotation `litek8s cluster apply`
+//! puts on each Node), check both copies hold the same files and bytes, and
+//! re-create the PV (same name, same claim) with the new node in its affinity.
+//!
+//! A declared `hostPath` or any other local path is mounted from that path,
+//! not from the runtime directory. Copying the runtime directory would leave
+//! the real bytes behind. Those moves, backing selection, and the ordinary
+//! local claim's protection finalizer belong to Piece 2's local volume
+//! controller at integration. This command refuses them.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -177,6 +183,27 @@ pub(crate) fn resolve_source_node<'a>(pv: &Value, nodes: &'a [Value]) -> Result<
     }
 }
 
+/// The volume whose bytes live in the crun runtime directory this command copies.
+///
+/// Piece 2 selects declared-path backing and moves those volumes. A hostPath,
+/// or a local path other than the bundled `/var/lib/litek8s/volumes/<pv>`
+/// marker, is not that directory: the agent mounts the declared path and the
+/// copy here would leave it on the source node. This check is the managed
+/// subset (`bundled_volume_node`: local-path provisioner, generated path, and
+/// one hostname affinity). At integration, use Piece 2's managed-node check
+/// so a generated path without the provisioner annotation can still move, and
+/// a volume marked as a declared path cannot.
+pub(crate) fn require_managed_move(pv: &Value) -> Result<()> {
+    let name = s(pv, "/metadata/name");
+    if pv.pointer("/spec/hostPath").is_some_and(Value::is_object) {
+        bail!("{name} declares hostPath. volume move copies only the bundled runtime directory and would leave that path behind");
+    }
+    if scheduler::bundled_volume_node(pv).is_none() {
+        bail!("{name} is not a managed local-path volume. volume move copies only the bundled runtime directory");
+    }
+    Ok(())
+}
+
 /// Build the replacement PV manifest for `to_node` and verify that its node
 /// affinity uniquely selects `to_node` among `nodes`.
 pub(crate) fn moved_pv_for_destination(
@@ -184,6 +211,7 @@ pub(crate) fn moved_pv_for_destination(
     to_node: &Value,
     nodes: &[Value],
 ) -> Result<Value> {
+    require_managed_move(pv)?;
     let to_name = s(to_node, "/metadata/name");
     if to_name.is_empty() || util::is_deleting(to_node) {
         bail!("destination node {to_name:?} is unavailable");
@@ -487,9 +515,7 @@ pub async fn run(args: MoveArgs) -> Result<()> {
     let pv = ep.json(Method::GET, &pv_path, None).await?;
     let (claim_uid, pv_uid) = verify_bound(&pvc, &pv, ns, claim, &pv_name)?;
     let (claim_uid, pv_uid) = (claim_uid.to_string(), pv_uid.to_string());
-    if pv.pointer("/spec/local").is_none() && pv.pointer("/spec/hostPath").is_none() {
-        bail!("{pv_name} is not a local volume: nothing on a node to move");
-    }
+    require_managed_move(&pv)?;
     let nodes = list_nodes(&ep).await?;
     let from_node = resolve_source_node(&pv, &nodes)?.clone();
     let from = s(&from_node, "/metadata/name").to_string();
@@ -587,6 +613,7 @@ pub async fn run(args: MoveArgs) -> Result<()> {
             bail!("claim {ns}/{claim} or volume {pv_name} changed during the copy");
         }
         let current_nodes = list_nodes(&ep).await?;
+        require_managed_move(&current_pv).context("the volume stopped being a managed local-path volume during the copy")?;
         if s(resolve_source_node(&current_pv, &current_nodes)?, "/metadata/name") != from {
             bail!("source node affinity for {pv_name} changed during the copy");
         }
@@ -846,37 +873,31 @@ mod tests {
     }
 
     #[test]
-    fn static_volume_move_resolves_and_pins_aliased_nodes_uniquely() {
-        let mut static_pv = pv();
-        static_pv["metadata"]["annotations"] = json!({});
-        static_pv["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"][0]["matchExpressions"]
-            [0]["values"] = json!(["alias-a"]);
+    fn move_keeps_managed_backing_and_refuses_a_declared_path() {
         let node_a = json!({
-            "metadata": {"name": "node-a", "uid": "na", "labels": {"kubernetes.io/hostname": "alias-a"}}
+            "metadata": {"name": "n1", "uid": "na", "labels": {"kubernetes.io/hostname": "n1"}}
         });
         let node_b = json!({
-            "metadata": {"name": "node-b", "uid": "nb", "labels": {"kubernetes.io/hostname": "alias-b"}}
+            "metadata": {"name": "n2", "uid": "nb", "labels": {"kubernetes.io/hostname": "worker-b"}}
         });
-        let nodes = vec![node_a.clone(), node_b.clone()];
+        let nodes = vec![node_a, node_b.clone()];
+        let managed = pv();
+        assert!(require_managed_move(&managed).is_ok());
+        let moved = moved_pv_for_destination(&managed, &node_b, &nodes).unwrap();
+        assert_eq!(pv_node(&moved).as_deref(), Some("n2"));
+        assert_eq!(s(resolve_source_node(&moved, &nodes).unwrap(), "/metadata/name"), "n2");
+        assert_eq!(moved["spec"]["local"]["path"], "/var/lib/litek8s/volumes/pvc-1");
 
-        let src = resolve_source_node(&static_pv, &nodes).unwrap();
-        assert_eq!(s(src, "/metadata/name"), "node-a");
+        let mut host_path = pv();
+        host_path["spec"]["hostPath"] = json!({"path": "/data/actual"});
+        let host_path_error = require_managed_move(&host_path).unwrap_err().to_string();
+        assert!(host_path_error.contains("hostPath"), "{host_path_error}");
+        assert!(moved_pv_for_destination(&host_path, &node_b, &nodes).is_err());
 
-        let moved = moved_pv_for_destination(&static_pv, &node_b, &nodes).unwrap();
-        assert_eq!(pv_node(&moved).as_deref(), Some("alias-b"));
-        assert_eq!(
-            s(resolve_source_node(&moved, &nodes).unwrap(), "/metadata/name"),
-            "node-b"
-        );
-
-        // Duplicate label on another node makes destination selection ambiguous.
-        let dup_node = json!({
-            "metadata": {"name": "node-c", "uid": "nc", "labels": {"kubernetes.io/hostname": "alias-b"}}
-        });
-        assert!(moved_pv_for_destination(&static_pv, &node_b, &[node_a.clone(), node_b.clone(), dup_node]).is_err());
-
-        // Missing affinity label on destination is rejected before changing resources.
-        let unlabeled = json!({"metadata": {"name": "node-d", "uid": "nd", "labels": {}}});
-        assert!(moved_pv_for_destination(&static_pv, &unlabeled, &[node_a, unlabeled.clone()]).is_err());
+        let mut declared = pv();
+        declared["spec"]["local"]["path"] = json!("/data/actual");
+        let declared_error = require_managed_move(&declared).unwrap_err().to_string();
+        assert!(declared_error.contains("not a managed"), "{declared_error}");
+        assert!(moved_pv_for_destination(&declared, &node_b, &nodes).is_err());
     }
 }

@@ -440,8 +440,14 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     for pvc in unbound {
         provision(api, &pvc, &node)?;
     }
+    if let Some(claim) = super::csi::deleting_claim(api, ns, &pod) {
+        return unschedulable(api, &pod, &format!("persistentvolumeclaim {claim:?} is being deleted"));
+    }
     let mut bound = pod.clone();
     bound["spec"]["nodeName"] = json!(node);
+    // Same write as nodeName. A claim that began deletion since the earlier
+    // check is omitted, so it cannot be recovered as a pre-deletion assignment.
+    super::csi::stamp_volume_assignment(api, ns, &mut bound);
     let bound = api.update_object("", "pods", bound)?;
     util::record_event(api, &bound, "Normal", "Scheduled", &format!("Successfully assigned {ns}/{name} to {node}"), "default-scheduler");
     set_scheduled(api, bound, "True", "", "")?;
@@ -576,6 +582,9 @@ pub(crate) fn provision(api: &ApiState, pvc: &Value, node: &str) -> Result<(), A
     {
         return Ok(());
     }
+    // Piece 2's local controller installs kubernetes.io/pvc-protection when
+    // CSI is disabled. This provisioner does not: a scheduled holder is kept
+    // safe by reclaim_volumes, which will not delete the PV under that Pod.
     let pvc = if api.integrations().enable_csi {
         super::csi::protect_claim(api, pvc)?
     } else {
@@ -591,7 +600,13 @@ pub(crate) fn provision(api: &ApiState, pvc: &Value, node: &str) -> Result<(), A
             "kind": "PersistentVolume",
             "metadata": {
                 "name": pv_name,
-                "annotations": {"pv.kubernetes.io/provisioned-by": super::misc::LOCAL_PROVISIONER},
+                "annotations": {
+                    "pv.kubernetes.io/provisioned-by": super::misc::LOCAL_PROVISIONER,
+                    // Same create as claimRef, before the claim update, so a
+                    // restart can reclaim this volume without treating a
+                    // parent-format prebind as finished.
+                    "pv.kubernetes.io/bound-by-controller": "yes",
+                },
             },
             "spec": {
                 "capacity": {"storage": storage},

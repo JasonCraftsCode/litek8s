@@ -295,9 +295,14 @@ impl Manager {
             let claim_ns = util::s(&pv, "/spec/claimRef/namespace");
             let claim_name = util::s(&pv, "/spec/claimRef/name");
             let claim_uid = util::s(&pv, "/spec/claimRef/uid");
-            // Only a finished binding is reclaimable. A pre-bound volume stays
-            // Available until the claim exists, so a restart must not release it.
-            if util::s(&pv, "/status/phase") == "Bound"
+            // Phase Bound is not enough. The previous apiserver defaulted
+            // every claimRef to Bound, including a UID prebind whose claim
+            // never existed. Only a provisioned volume or one this leader
+            // marked bound-by-controller is a finished binding. reclaim_volumes
+            // checks that again for every PV, so one eligible volume cannot
+            // sweep a sibling that shares the claim reference.
+            if misc::finished_volume_binding(&pv)
+                && util::s(&pv, "/status/phase") == "Bound"
                 && !claim_ns.is_empty()
                 && !claim_name.is_empty()
                 && !claim_uid.is_empty()
@@ -434,6 +439,18 @@ impl Manager {
                 if self.api.integrations().enable_csi || event.event == EventType::Deleted {
                     for name in csi::claims(obj) {
                         self.enqueue_claim(ns, name);
+                    }
+                }
+                // The claim may already be gone. The assignment written with
+                // nodeName is the claim UID reclaim should retry. A Pod from
+                // an older leader has no record; its hold relies on the
+                // reclaim requeue and the next resync.
+                if event.event == EventType::Deleted {
+                    for (claim, uid) in csi::assignment_pairs(obj) {
+                        let live = self.api.get_object("", "persistentvolumeclaims", ns, claim);
+                        if live.as_ref().is_none_or(|current| util::uid(current) != uid) {
+                            self.enqueue(Kind::VolumeClaim, ns, &format!("{claim}|{uid}"));
+                        }
                     }
                 }
                 let node = util::s(obj, "/spec/nodeName").to_string();

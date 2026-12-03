@@ -310,7 +310,46 @@ pub(crate) fn reconcile_namespace(api: &ApiState, ns: &str) -> Result<Requeue, A
 
 pub(crate) const LOCAL_PROVISIONER: &str = "litek8s.dev/local-path";
 
+/// A finished binding, not a parent-format prebind.
+///
+/// The previous apiserver set phase Bound for every PV with a claimRef,
+/// including a UID prebind whose claim never existed. Phase Bound is not
+/// evidence. `pv.kubernetes.io/bound-by-controller` is written on the PV in
+/// the same update as claimRef, before the claim is updated. A parent
+/// provisioned volume has `pv.kubernetes.io/provisioned-by` instead, because
+/// that leader did not write the controller annotation. A static parent PV
+/// with neither annotation is left alone: it cannot be distinguished from
+/// the prebind, including when another PV with the same claimRef is eligible.
+pub(crate) fn finished_volume_binding(pv: &Value) -> bool {
+    s(pv, "/metadata/annotations/pv.kubernetes.io~1bound-by-controller") == "yes"
+        || !s(pv, "/metadata/annotations/pv.kubernetes.io~1provisioned-by").is_empty()
+}
+
+/// A scheduled Pod still references this claim. An assignment annotation
+/// limits that to the claim UID recorded with `nodeName`. A Pod assigned by
+/// an older leader has no annotation; its scheduled reference holds every
+/// reclaim of that claim name until the Pod object is gone.
+fn scheduled_claim_holder(api: &ApiState, ns: &str, claim: &str, uid: &str) -> bool {
+    api.store().list("", "pods", Some(ns)).0.iter().any(|pod| {
+        !s(pod, "/spec/nodeName").is_empty()
+            && super::csi::claims(pod).any(|name| name == claim)
+            && (super::csi::assignment_annotation(pod).is_empty() || super::csi::assignment_covers(pod, claim, uid))
+    })
+}
+
 /// A claim was deleted: delete (or release) the volume that was bound to it.
+///
+/// Each PV is checked again here. The work key is only the claim identity, so
+/// one eligible volume must not sweep an Available sibling or a parent-format
+/// prebind that shares the claimRef.
+///
+/// Piece 2's local controller owns `kubernetes.io/pvc-protection` for an
+/// ordinary local claim, including when CSI is disabled. This leader does not
+/// install that finalizer unless CSI is enabled, so the claim object can
+/// disappear while a scheduled Pod still uses it. Reclaim waits instead of
+/// deleting or releasing that Pod's volume. At integration, Piece 2 keeps the
+/// claim itself; this wait remains the guard for a leader that never
+/// installed the finalizer.
 pub(crate) fn reclaim_volumes(api: &ApiState, ns: &str, claim: &str, uid: &str) -> Result<Requeue, ApiError> {
     if uid.is_empty()
         || api
@@ -320,6 +359,7 @@ pub(crate) fn reclaim_volumes(api: &ApiState, ns: &str, claim: &str, uid: &str) 
         return Ok(None);
     }
     let (pvs, _) = api.store().list("", "persistentvolumes", None);
+    let mut held = false;
     for pv in pvs {
         if s(&pv, "/spec/claimRef/namespace") != ns || s(&pv, "/spec/claimRef/name") != claim
             || s(&pv, "/spec/claimRef/uid") != uid
@@ -338,15 +378,26 @@ pub(crate) fn reclaim_volumes(api: &ApiState, ns: &str, claim: &str, uid: &str) 
         if provisioner.is_empty() && pv.pointer("/spec/local").is_none() && pv.pointer("/spec/hostPath").is_none() {
             continue;
         }
+        let phase = s(&pv, "/status/phase");
+        if !finished_volume_binding(&pv) || (phase != "Bound" && phase != "Released") {
+            continue;
+        }
+        if scheduled_claim_holder(api, ns, claim, uid) {
+            held = true;
+            continue;
+        }
         if s(&pv, "/spec/persistentVolumeReclaimPolicy") == "Delete" {
             if let Err(error) = api.delete_named_at_version("", "persistentvolumes", "", &util::name(&pv), crate::kube::store::resource_version(&pv))
                 && !error.is_not_found()
             {
                 return Err(error);
             }
-        } else if s(&pv, "/status/phase") != "Released" {
+        } else if phase != "Released" {
             util::write_status(api, "", "persistentvolumes", &pv, json!({"phase": "Released"}))?;
         }
+    }
+    if held {
+        return Ok(Some(std::time::Duration::from_secs(1)));
     }
     Ok(None)
 }
@@ -909,7 +960,8 @@ mod tests {
     }
 
     fn pv(api: &ApiState, name: &str, claim: &str, uid: &str, policy: &str) {
-        let pv = json!({"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": name},
+        let pv = json!({"apiVersion": "v1", "kind": "PersistentVolume",
+            "metadata": {"name": name, "annotations": {"pv.kubernetes.io/bound-by-controller": "yes"}},
             "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"], "hostPath": {"path": "/tmp/x"},
                 "persistentVolumeReclaimPolicy": policy, "claimRef": {"namespace": "default", "name": claim, "uid": uid}}});
         let created = api.create_object("", "persistentvolumes", None, pv).unwrap();

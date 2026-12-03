@@ -2513,6 +2513,7 @@ impl ApiState {
         }
         pod["spec"]["nodeName"] = json!(node);
         self.check_pod_deleting_claims(ns, None, &pod)?;
+        super::controllers::csi::stamp_volume_assignment(self, ns, &mut pod);
         self.update_object("", "pods", pod)?;
         Ok(json_response(StatusCode::CREATED, &json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success", "code": 201})))
     }
@@ -2684,6 +2685,11 @@ impl ApiState {
         self.check_rbac_escalation(rt, ns, &new, req)?;
         if is_pods(rt) && sub.is_none() {
             self.check_pod_deleting_claims(ns.unwrap_or_default(), Some(&old), &new)?;
+            let old_node = old.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
+            let new_node = new.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
+            if old_node.is_empty() && !new_node.is_empty() {
+                super::controllers::csi::stamp_volume_assignment(self, ns.unwrap_or_default(), &mut new);
+            }
         }
         self.track_fields(rt, Some(&old), &mut new, incoming, req, sub);
         if req.dry_run() {
@@ -2808,6 +2814,11 @@ impl ApiState {
             self.check_rbac_escalation(rt, ns, &new, req)?;
             if is_pods(rt) && sub.is_none() {
                 self.check_pod_deleting_claims(ns.unwrap_or_default(), Some(&old), &new)?;
+                let old_node = old.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
+                let new_node = new.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
+                if old_node.is_empty() && !new_node.is_empty() {
+                    super::controllers::csi::stamp_volume_assignment(self, ns.unwrap_or_default(), &mut new);
+                }
             }
             match applied {
                 Some(entries) => set_managed_fields(&mut new, entries),
@@ -5013,6 +5024,7 @@ impl ApiState {
         let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
         if is_pods(&rt) {
             self.check_pod_deleting_claims(ns.unwrap_or_default(), None, &obj)?;
+            super::controllers::csi::stamp_volume_assignment(self, ns.unwrap_or_default(), &mut obj);
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
                     defaults::containers(list);
