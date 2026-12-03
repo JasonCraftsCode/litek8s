@@ -1,6 +1,8 @@
 //! Label and field selectors, as accepted by `?labelSelector=` and
 //! `?fieldSelector=` on list and watch requests.
 
+use std::cmp::Ordering;
+
 use anyhow::{Result, bail};
 use serde_json::Value;
 
@@ -14,6 +16,7 @@ enum LabelRequirement {
     NotIn(String, Vec<String>),
     Exists(String),
     DoesNotExist(String),
+    Compare(String, Ordering, i64),
 }
 
 /// A parsed label selector. The empty selector matches everything.
@@ -23,11 +26,11 @@ pub struct LabelSelector(Vec<LabelRequirement>);
 impl LabelSelector {
     pub fn parse(raw: &str) -> Result<Self> {
         let mut requirements = Vec::new();
-        if raw.trim().is_empty() {
+        if raw.trim_matches(label_whitespace).is_empty() {
             return Ok(Self(requirements));
         }
         for term in split_top_level(raw) {
-            let term = term.trim();
+            let term = term.trim_matches(label_whitespace);
             let requirement = parse_label_term(term)?;
             let (key, values) = match &requirement {
                 LabelRequirement::Equals(key, value) | LabelRequirement::NotEquals(key, value) => {
@@ -36,7 +39,9 @@ impl LabelSelector {
                 LabelRequirement::In(key, values) | LabelRequirement::NotIn(key, values) => {
                     (key, values.as_slice())
                 }
-                LabelRequirement::Exists(key) | LabelRequirement::DoesNotExist(key) => (key, &[][..]),
+                LabelRequirement::Exists(key)
+                | LabelRequirement::DoesNotExist(key)
+                | LabelRequirement::Compare(key, _, _) => (key, &[][..]),
             };
             if !is_qualified_name(key).is_empty() {
                 bail!("invalid label selector key in term {term:?}");
@@ -96,8 +101,15 @@ impl LabelSelector {
             LabelRequirement::NotIn(k, vs) => !get(k).is_some_and(|got| vs.iter().any(|v| v == got)),
             LabelRequirement::Exists(k) => get(k).is_some(),
             LabelRequirement::DoesNotExist(k) => get(k).is_none(),
+            LabelRequirement::Compare(k, order, want) => get(k)
+                .and_then(|value| value.parse::<i64>().ok())
+                .is_some_and(|value| value.cmp(want) == *order),
         })
     }
+}
+
+fn label_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
 }
 
 /// Split on commas that are not inside a `(...)` value set.
@@ -122,35 +134,41 @@ fn split_top_level(raw: &str) -> Vec<&str> {
 
 fn parse_label_term(term: &str) -> Result<LabelRequirement> {
     if let Some(key) = term.strip_prefix('!') {
-        return Ok(LabelRequirement::DoesNotExist(key.trim().to_string()));
+        return Ok(LabelRequirement::DoesNotExist(key.trim_matches(label_whitespace).to_string()));
     }
-    for (op, notin) in [(" notin ", true), (" in ", false)] {
-        if let Some(idx) = term.find(op) {
-            let key = term[..idx].trim().to_string();
-            let set = term[idx + op.len()..].trim();
-            let Some(inner) = set.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
-                bail!("invalid label selector term `{term}`: expected a (value, ...) set");
-            };
-            let values = inner
-                .split(',')
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .collect();
-            return Ok(if notin {
-                LabelRequirement::NotIn(key, values)
-            } else {
-                LabelRequirement::In(key, values)
-            });
-        }
+    if let Some((prefix, set)) = term.split_once('(') {
+        let mut tokens = prefix.split(label_whitespace).filter(|token| !token.is_empty());
+        let (Some(key), Some(op @ ("in" | "notin")), None, Some(values)) =
+            (tokens.next(), tokens.next(), tokens.next(), set.strip_suffix(')'))
+        else {
+            bail!("invalid set-based label selector term {term:?}");
+        };
+        let values = values.split(',').map(|value| value.trim_matches(label_whitespace).to_owned()).collect();
+        return Ok(if op == "in" {
+            LabelRequirement::In(key.to_owned(), values)
+        } else {
+            LabelRequirement::NotIn(key.to_owned(), values)
+        });
     }
+    let trim = |value: &str| value.trim_matches(label_whitespace).to_owned();
     if let Some((k, v)) = term.split_once("!=") {
-        return Ok(LabelRequirement::NotEquals(k.trim().into(), v.trim().into()));
+        return Ok(LabelRequirement::NotEquals(trim(k), trim(v)));
     }
     if let Some((k, v)) = term.split_once("==") {
-        return Ok(LabelRequirement::Equals(k.trim().into(), v.trim().into()));
+        return Ok(LabelRequirement::Equals(trim(k), trim(v)));
     }
     if let Some((k, v)) = term.split_once('=') {
-        return Ok(LabelRequirement::Equals(k.trim().into(), v.trim().into()));
+        return Ok(LabelRequirement::Equals(trim(k), trim(v)));
+    }
+    for (op, order) in [('>', Ordering::Greater), ('<', Ordering::Less)] {
+        if let Some((key, value)) = term.split_once(op) {
+            let value = value.trim_matches(label_whitespace);
+            if !is_label_value(value).is_empty() {
+                bail!("invalid label selector value {value:?} in term {term:?}");
+            }
+            let number = value.parse().map_err(|_| anyhow::anyhow!("expected an integer in label selector term {term:?}"))?;
+            return Ok(LabelRequirement::Compare(trim(key), order, number));
+        }
     }
     Ok(LabelRequirement::Exists(term.to_string()))
 }
@@ -311,7 +329,11 @@ mod tests {
         assert!(m("!missing"));
         assert!(!m("missing"));
         assert!(m("app=web,tier in (x,front)"));
-        for invalid in ["=web", "bad key=web", "app=bad/value", "app in (x,bad/value)", "app,"] {
+        assert!(m("app in(web),tier\tnotin(x,y)"));
+        assert!(!m("app in()"));
+        let with_empty = obj(json!({"app": "", "count": "3"}));
+        assert!(LabelSelector::parse("app in(),count>2,count<4").unwrap().matches(&with_empty));
+        for invalid in ["=web", "bad key=web", "app=bad/value", "app in (x,bad/value)", "app,", "\u{a0}", "app>\u{a0}1", "app>word"] {
             assert!(LabelSelector::parse(invalid).is_err(), "{invalid}");
         }
     }

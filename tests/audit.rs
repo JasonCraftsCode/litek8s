@@ -455,7 +455,7 @@ rules:
     let medium = json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
-        "metadata": {"name": "named-cm"},
+        "metadata": {"name": "named-cm", "labels": {"app": "web"}},
         "data": {"blob": "a".repeat(600 * 1024)}
     })
     .to_string();
@@ -477,7 +477,7 @@ rules:
     let huge = json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
-        "metadata": {"name": "named-cm"},
+        "metadata": {"name": "named-cm", "labels": {"app": "web"}},
         "data": {"blob": "b".repeat(1100 * 1024)}
     })
     .to_string();
@@ -510,7 +510,7 @@ rules:
     let (status, response) = call(
         &addr,
         "GET",
-        &format!("{CONFIGMAPS}?fieldSelector=metadata.name%3Dnamed-cm%2Cmetadata.namespace%3Ddefault&fieldSelector=metadata.name%3Dmissing"),
+        &format!("{CONFIGMAPS}?labelSelector=app%20in%28web%29&fieldSelector=metadata.name%3Dnamed-cm%2Cmetadata.namespace%3Ddefault&fieldSelector=metadata.name%3Dmissing"),
         ADMIN,
         "selector-valid",
         "",
@@ -525,6 +525,7 @@ rules:
     for (id, query) in [
         ("invalid-field-selector", "fieldSelector=metadata.name%3Dnamed-cm%2Cinvalid"),
         ("invalid-label-selector", "fieldSelector=metadata.name%3Dnamed-cm&labelSelector=%3Dx"),
+        ("nonbreaking-space-label-selector", "fieldSelector=metadata.name%3Dnamed-cm&labelSelector=%C2%A0"),
     ] {
         let (status, _) = call(&addr, "GET", &format!("{CONFIGMAPS}?{query}"), ADMIN, id, "").await?;
         assert_eq!(status, 400, "{id}");
