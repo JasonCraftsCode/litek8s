@@ -116,15 +116,59 @@ impl Status {
     }
 
     pub(super) fn events(&self, api: &ApiState) {
+        use super::store::{StoreError, resource_version};
         let ns = "kube-system";
         let Some(namespace) = api.get_object("", "namespaces", "", ns) else { return };
-        for warning in &self.warnings {
-            let name = format!("litek8s-security.{}", warning.reason.to_ascii_lowercase());
-            let message = format!("{} {}", warning.message, warning.remediation);
-            let event = util::event_object(&namespace, &name, "Warning", warning.reason, &message, "litek8s-security");
-            let _ = api.create_object("", "events", Some(ns), event);
+        let current = api.local_security();
+        let Some(warnings) = current["warnings"].as_array() else { return };
+        let reasons: Vec<_> = warnings.iter().filter_map(|warning| warning["reason"].as_str()).collect();
+        let key = ObjectKey::new("internal.litek8s.dev", "securitywarnings", "", "api-server");
+        let previous = api.store().get(&key);
+        let active = serde_json::json!(reasons);
+        if previous.as_ref().is_some_and(|previous| previous["active"] == active) || previous.is_none() && reasons.is_empty() {
+            return;
+        }
+        for warning in warnings {
+            let Some(reason) = warning["reason"].as_str() else { continue };
+            if previous.as_ref().and_then(|state| state["active"].as_array())
+                .is_some_and(|recorded| recorded.iter().any(|entry| entry == reason))
+            {
+                continue;
+            }
+            let name = format!("litek8s-security.{}", reason.to_ascii_lowercase());
+            let message = format!("{} {}", warning["message"].as_str().unwrap_or_default(), warning["remediation"].as_str().unwrap_or_default());
+            if let Some(mut event) = api.get_object("", "events", ns, &name) {
+                event["count"] = serde_json::json!(event["count"].as_u64().unwrap_or(1).saturating_add(1));
+                event["lastTimestamp"] = serde_json::json!(util::rfc3339(util::now()));
+                if api.update_object("", "events", event).is_err() { return }
+            } else {
+                let event = util::event_object(&namespace, &name, "Warning", reason, &message, "litek8s-security");
+                if let Err(error) = api.create_object("", "events", Some(ns), event)
+                    && !error.is_already_exists()
+                {
+                    return;
+                }
+            }
+        }
+        let data = serde_json::json!({"active": active});
+        let write = match previous {
+            Some(previous) => api.store().update(key, data, resource_version(&previous)),
+            None => api.store().create(key, data),
+        };
+        if let Err(error) = write && !matches!(error, StoreError::Conflict | StoreError::AlreadyExists) {
+            eprintln!("apiserver: could not record the active security warnings");
         }
     }
+
+    pub(super) async fn follow(&self, api: &ApiState) {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            self.events(api);
+        }
+    }
+
 }
 
 pub(super) async fn report(api: &ApiState) -> serde_json::Value {

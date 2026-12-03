@@ -126,6 +126,16 @@ atomically and is readable only by the owner. Refresh any copies or merged
 contexts used on other machines before expiry. Already-issued legacy
 credentials continue to follow their original lifetimes and trust.
 
+## Viewing security status
+
+Grant the `litek8s:security-viewer` ClusterRole to readers who need
+`GET /litek8s/v1/security`. The response includes active warnings and the
+Secret write policy. The TUI shows the selected cluster's warning count and
+details. For Headlamp and other Kubernetes clients, the
+`litek8s:security-events` Role in `kube-system` allows reading the standard
+Events in that namespace. Add RoleBindings for the specific readers who
+need those permissions.
+
 ## Scoped worker enrollment
 
 After all API frontends have been upgraded, issue an enrollment token for

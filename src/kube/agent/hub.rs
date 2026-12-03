@@ -421,7 +421,13 @@ impl AgentHub {
                         if let Some(pod) = api.get_object("", "pods", &namespace, &name).filter(|p| util::uid(p) == uid && util::s(p, "/spec/nodeName") == node_name) {
                             let event_type = if event_type == "Warning" { "Warning" } else { "Normal" };
                             if reason.len() <= 128 && message.len() <= 1024 {
-                                util::record_event_counted(&api, &pod, event_type, &reason, &message, "kubelet");
+                                if let Some(mut fence) = session_fence(&api, &node_name, Some(&node_uid), &credential_fence) {
+                                    if fence.guard.is_some() && let Some(rv) = crate::kube::store::resource_version(&pod) {
+                                        let key = crate::kube::store::ObjectKey::new("", "pods", &namespace, &name);
+                                        fence.guards.push(RevisionGuard { key, rv });
+                                    }
+                                    util::record_event_counted_fenced(&api, &pod, event_type, &reason, &message, "kubelet", &fence);
+                                }
                             } else {
                                 api.audit_agent_denial(&node_name, "pod-event-size");
                             }
@@ -539,6 +545,19 @@ fn kubelet_certificate_ips(node: &Value, local: bool, peer: Option<std::net::IpA
         .filter_map(|address| util::s(address, "/address").parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical()))
         .filter(|address| !address.is_unspecified() && (local || Some(*address) == peer))
         .collect()
+}
+
+fn session_fence(api: &ApiState, node: &str, uid: Option<&str>, credential: &CommitFence) -> Option<CommitFence> {
+    let mut fence = credential.clone();
+    if let Some(uid) = uid {
+        let node_object = current_node(api, node, uid)?;
+        if fence.guard.is_some() {
+            let rv = crate::kube::store::resource_version(&node_object)?;
+            let key = crate::kube::store::ObjectKey::new("", "nodes", "", node);
+            fence.guards.push(RevisionGuard { key, rv });
+        }
+    }
+    Some(fence)
 }
 
 fn current_node(api: &ApiState, name: &str, uid: &str) -> Option<Value> {
@@ -1541,23 +1560,24 @@ async fn handle_message(
     msg: Message,
     credential_fence: &CommitFence,
 ) {
+    let Some(callback_fence) = session_fence(api, node, uid, credential_fence) else { return };
     match msg {
         Message::PodStatus { namespace, name, uid, status } => {
             if !assigned_pod(api, node, &namespace, &name, &uid) || !status.is_object() {
                 api.audit_agent_denial(node, "pod-status");
             } else {
-                apply_pod_status(api, node, &namespace, &name, &uid, status);
+                apply_pod_status(api, node, &namespace, &name, &uid, status, &callback_fence);
             }
         }
         Message::PodTerminated { namespace, name, uid, csi_released, dra_released } => {
             if assigned_pod(api, node, &namespace, &name, &uid) {
-                api.finish_pod_deletion(node, &namespace, &name, &uid, csi_released, dra_released);
+                api.finish_pod_deletion_fenced(node, &namespace, &name, &uid, csi_released, dra_released, &callback_fence);
             } else {
                 api.audit_agent_denial(node, "pod-termination");
             }
         }
         Message::VolumeReclaimed { name, uid } => {
-            if let Err(error) = crate::kube::controllers::local_volume::complete_reclaim(api, node, &name, &uid) {
+            if let Err(error) = crate::kube::controllers::local_volume::complete_reclaim_fenced(api, node, &name, &uid, &callback_fence) {
                 eprintln!("apiserver: local volume reclaim of {name} on {node}: {error}");
             }
         }
@@ -1603,22 +1623,14 @@ fn lookup_for_session(
     pod: Option<&PodIdentity>,
     credential_fence: &CommitFence,
 ) -> (Option<Value>, bool) {
-    if let Some(result) = pod_input_lookup(api, node, uid, resource, namespace, name, pod) {
+    if let Some(result) = pod_input_lookup(api, node, uid, resource, namespace, name, pod, credential_fence.guard.as_ref()) {
         return result;
     }
     for _ in 0..3 {
         let revision = api.store().current_rv();
         let mutates = resource == "podcertificaterequests/create"
             || resource == super::csi::expansion::RESOURCE && super::csi::expansion::is_report(name);
-        let mut fence = credential_fence.clone();
-        if let Some(uid) = uid {
-            let Some(node_object) = current_node(api, node, uid) else { return (None, true) };
-            if mutates {
-                let Some(rv) = crate::kube::store::resource_version(&node_object) else { return (None, true) };
-                let key = crate::kube::store::ObjectKey::new("", "nodes", "", node);
-                fence.guards.push(RevisionGuard { key, rv });
-            }
-        }
+        let Some(fence) = session_fence(api, node, uid, credential_fence) else { return (None, true) };
         let result = lookup_fenced(api, node, resource, namespace, name, pod, &fence);
         if mutates || api.store().current_rv() == revision
         {
@@ -1632,6 +1644,7 @@ fn lookup_for_session(
 fn pod_input_lookup(
     api: &ApiState, node: &str, uid: Option<&str>, resource: &str, namespace: &str, name: &str,
     identity: Option<&PodIdentity>,
+    credential: Option<&RevisionGuard>,
 ) -> Option<(Option<Value>, bool)> {
     if !matches!(resource, "configmaps" | "secrets" | "persistentvolumeclaims" | "serviceaccounts") {
         return None;
@@ -1643,7 +1656,8 @@ fn pod_input_lookup(
     let input = ObjectKey::new("", resource, namespace, name);
     let node_key = ObjectKey::new("", "nodes", "", node);
     let pod_key = identity.map(|identity| ObjectKey::new("", "pods", namespace, &identity.name));
-    let (object, current_node, pods) = api.store().pod_input_snapshot(&input, &node_key, pod_key.as_ref());
+    let Some((object, current_node, pods)) = api.store().pod_input_snapshot(&input, &node_key, pod_key.as_ref(), credential)
+    else { return Some((None, true)) };
     if uid.is_some_and(|uid| !current_node.as_ref().is_some_and(|node| util::uid(node) == uid && !util::is_deleting(node))) {
         return Some((None, true));
     }
@@ -1676,7 +1690,7 @@ fn lookup_fenced(
     api: &ApiState, node: &str, resource: &str, namespace: &str, name: &str,
     identity: Option<&PodIdentity>, fence: &CommitFence,
 ) -> (Option<Value>, bool) {
-    if let Some(result) = pod_input_lookup(api, node, None, resource, namespace, name, identity) {
+    if let Some(result) = pod_input_lookup(api, node, None, resource, namespace, name, identity, None) {
         return result;
     }
     let assigned = |pod: &Value| {
@@ -1889,7 +1903,12 @@ fn create_pcr(api: &ApiState, node: &str, ns: &str, request: &str, scoped: Optio
         util::s(p, "/spec/podUID") == pod_uid && util::s(p, &format!("/metadata/labels/{}", PCR_SOURCE_LABEL.replace('/', "~1"))) == source
     }) {
         if certificates::pcr_outcome(old) != Ok(None) {
-            let _ = api.delete_named(certificates::GROUP, "podcertificaterequests", ns, &util::s(old, "/metadata/name").to_string());
+            let mut cleanup = fence.clone();
+            if let Some(rv) = crate::kube::store::resource_version(&pod) {
+                let key = crate::kube::store::ObjectKey::new("", "pods", ns, pod_name);
+                cleanup.guards.push(RevisionGuard { key, rv });
+            }
+            let _ = api.delete_worker_pcr(old, cleanup);
         }
     }
     let mut spec = json!({
@@ -1983,7 +2002,7 @@ fn waiting_events(pod: &Value, status: &Value) -> Vec<(&'static str, &'static st
 
 /// Store a pod status reported by its node, keeping conditions owned by the
 /// control plane (PodScheduled, DisruptionTarget).
-fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str, mut status: Value) {
+fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str, mut status: Value, fence: &CommitFence) {
     for _ in 0..8 {
         let Some(pod) = api.get_object("", "pods", ns, name) else { return };
         if util::uid(&pod) != uid || util::s(&pod, "/spec/nodeName") != node || !status.is_object() {
@@ -2010,8 +2029,10 @@ fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str,
         }
         let started = newly_started(&pod, &status);
         let waiting = waiting_events(&pod, &status);
-        match util::write_status(api, "", "pods", &pod, status.clone()) {
-            Ok(()) => {
+        let mut updated = pod.clone();
+        updated["status"] = status.clone();
+        match api.update_status_guarded("", "pods", updated, fence.clone()) {
+            Ok(_) => {
                 // The kubelet's events for containers that just started
                 // (counted: a crash loop repeats them).
                 for (name, image) in started {

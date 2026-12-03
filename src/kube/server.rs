@@ -831,6 +831,8 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     state.security.log();
     if !ha_mode && !etcd_multi {
         state.security.events(&state);
+        let api = state.clone();
+        tokio::spawn(async move { api.security.follow(&api).await });
     }
     let token = state.join_token();
     if let Some(dir) = &config.data_dir {
@@ -1197,6 +1199,7 @@ async fn leader_tasks(state: Arc<ApiState>) {
     tokio::join!(
         super::controllers::run(state.clone()),
         expire_events(state.clone()),
+        state.security.follow(&state),
         publish_server_endpoints(state.clone()),
         super::rbac::run_aggregation(state.clone()),
     );
@@ -1222,6 +1225,7 @@ async fn etcd_writer_tasks(state: Arc<ApiState>) {
     tokio::join!(
         super::controllers::run(state.clone()),
         expire_events(state.clone()),
+        state.security.follow(&state),
         super::rbac::run_aggregation(state.clone()),
     );
 }
@@ -5518,8 +5522,15 @@ impl ApiState {
         self.store.update(key.clone(), marked, expected).map(Some)
     }
 
-    /// A stopped Pod can relinquish storage and devices before its object is deleted.
+    #[cfg(test)]
     pub(crate) fn finish_pod_deletion(&self, node: &str, ns: &str, name: &str, uid: &str, csi_released: bool, dra_released: bool) {
+        self.finish_pod_deletion_fenced(node, ns, name, uid, csi_released, dra_released, &Default::default());
+    }
+
+    /// A stopped Pod can relinquish storage and devices before its object is deleted.
+    pub(crate) fn finish_pod_deletion_fenced(
+        &self, node: &str, ns: &str, name: &str, uid: &str, csi_released: bool, dra_released: bool, fence: &super::store::CommitFence,
+    ) {
         use super::controllers::{csi, dra, util};
         let key = ObjectKey::new("", "pods", ns, name);
         let rt = self.builtin("", "pods");
@@ -5541,9 +5552,9 @@ impl ApiState {
                 pod["metadata"]["finalizers"].as_array_mut().unwrap().retain(|f| {
                     !(release_csi && f == csi::POD_PROTECTION || release_dra && f == dra::POD_PROTECTION)
                 });
-                self.commit_update(&rt, key.clone(), pod, expected, None)
+                self.commit_update_guarded(&rt, key.clone(), pod, expected, None, fence.clone())
             } else if deleting && !has_finalizers(&pod) {
-                self.store.delete(&key, expected)
+                self.store.delete_fenced(&key, expected, fence.clone())
             } else {
                 return;
             };
@@ -9135,6 +9146,33 @@ impl ApiState {
         self.check_default_service_cidr_delete(&rt, &name)?;
         self.delete_object(&rt, &key, obj.clone(), resource_version(obj))
             .map_err(|e| ApiError::from_store(e, &rt, &name))
+    }
+
+    pub(crate) fn delete_worker_pcr(&self, obj: &Value, fence: super::store::CommitFence) -> Result<(), ApiError> {
+        let rt = self.internal_rt(super::certificates::GROUP, "podcertificaterequests")?;
+        let ns = super::controllers::util::s(obj, "/metadata/namespace");
+        let name = name_of(obj);
+        let key = key_for(&rt, Some(ns), &name);
+        self.admit_internal(
+            &InternalAdmission { rt: &rt, operation: "DELETE", namespace: ns, name: &name, sub: None, old: Some(obj) },
+            obj.clone(),
+            &mut self.service_allocation(false),
+        )?;
+        let expected = resource_version(obj);
+        if has_finalizers(obj) {
+            if !super::controllers::util::is_deleting(obj) {
+                let mut marked = obj.clone();
+                marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+                self.store.update_fenced(key, marked, expected, fence)
+                    .map_err(|error| ApiError::from_store(error, &rt, &name))?;
+            }
+        } else {
+            let gone = self.store.delete_fenced(&key, expected, fence)
+                .map_err(|error| ApiError::from_store(error, &rt, &name))?;
+            self.after_delete(&rt, &gone);
+        }
+        Ok(())
     }
 
     pub(crate) fn delete_named_at_version(&self, group: &str, plural: &str, ns: &str, name: &str, expected: Option<u64>) -> Result<Value, ApiError> {

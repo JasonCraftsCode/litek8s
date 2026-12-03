@@ -770,7 +770,7 @@ pub(crate) fn protect(
     }
 }
 
-fn set_finalizer(object: &mut Value, name: &str, enabled: bool) -> bool {
+pub(super) fn set_finalizer(object: &mut Value, name: &str, enabled: bool) -> bool {
     let mut finalizers = object
         .pointer("/metadata/finalizers")
         .and_then(Value::as_array)

@@ -195,7 +195,7 @@ fn worker_enrollment(api: &ApiState, presented: &str, node: &str) -> Option<Work
 }
 
 fn consume_worker_enrollment(api: &ApiState, enrollment: &WorkerEnrollment) -> Result<(), ApiError> {
-    use super::store::{ObjectKey, StoreError, resource_version};
+    use super::store::{ObjectKey, StoreError};
     use hyper::StatusCode;
     const GROUP: &str = "internal.litek8s.dev";
     const RESOURCE: &str = "workerenrollments";
@@ -204,15 +204,8 @@ fn consume_worker_enrollment(api: &ApiState, enrollment: &WorkerEnrollment) -> R
     if enrollment.expires <= now {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "worker enrollment token has expired"));
     }
-    // Mark before issuing a Node credential. Keep expired records for the
-    // maximum in-flight allowance so concurrent requests cannot reuse one.
-    for (old, _) in api.store().list_raw(GROUP, RESOURCE, None).0 {
-        if let Some(record) = api.store().get(&old)
-            && record["expires"].as_i64().is_some_and(|expires| expires + 60 <= now)
-        {
-            let _ = api.store().delete(&old, resource_version(&record));
-        }
-    }
+    // The replay marker is independent of the Node and its password record.
+    // Deleting or replacing either must not make an enrollment usable again.
     match api.store().create(key, json!({"expires": enrollment.expires})) {
         Ok(_) => Ok(()),
         Err(StoreError::AlreadyExists) => Err(ApiError::new(StatusCode::CONFLICT, "Conflict", "worker enrollment token has already been used")),
@@ -349,6 +342,11 @@ pub(crate) fn authorize_connection(api: &ApiState, authorization: &str, node: &s
 
 pub(crate) fn worker_credential_key(node: &str) -> super::store::ObjectKey {
     super::store::ObjectKey::new("", "secrets", "kube-system", &format!("{node}{PASSWORD_SUFFIX}"))
+}
+
+pub(crate) fn is_worker_credential_key(key: &super::store::ObjectKey) -> bool {
+    key.group.is_empty() && key.resource == "secrets" && key.namespace == "kube-system"
+        && key.name.ends_with(PASSWORD_SUFFIX)
 }
 
 pub(super) fn is_worker_enrollment(presented: &str) -> bool {
@@ -688,7 +686,6 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     if request.dual_stack != dual_stack {
         return Err(ApiError::bad_request("agent and server disagree on dual-stack mode"));
     }
-    let scoped = authorize(api, authorization, &request.node, password)?;
     let network_profile = api.node_integrations.network_profile();
     let desired = request.network_profile.as_deref().unwrap_or(super::agent::DEFAULT_NETWORK_PROFILE);
     if desired != network_profile {
@@ -698,6 +695,7 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     if request.service_dataplane != service_dataplane {
         return Err(ApiError::bad_request(format!("agent Service dataplane {} does not match cluster dataplane {}", request.service_dataplane.name(), service_dataplane.name())));
     }
+    let scoped = authorize(api, authorization, &request.node, password)?;
     let provided_node_ip = provided_node_ip_annotation(request.provided_node_ip, request.provided_node_ip_v6);
     let cidrs = allocate_pod_cidrs(api, &request.node, request.pod_cidr.as_deref(), request.pod_cidr_v6.as_deref(), provided_node_ip.as_deref())?;
     if bind_node_password(api, &request.node, password, scoped).is_none() {
@@ -1018,7 +1016,7 @@ impl Client {
             let mut headers = self.credentials();
             let request_body = serde_json::to_vec(&body)?;
             let (mut status, mut body) = request(io, &self.authority, "POST", "/apis/agent.litek8s.dev/v1/join", &headers, request_body.clone()).await?;
-            if status == 409 && !self.worker_password_auth && self.token.secret.starts_with(WORKER_ENROLLMENT) {
+            if matches!(status, 401 | 409) && !self.worker_password_auth && self.token.secret.starts_with(WORKER_ENROLLMENT) {
                 // The enrollment response may have been lost after the server committed.
                 headers[0].1 = format!("Bearer {WORKER_PASSWORD}");
                 let io = self.dial(self.tls.as_ref()).await?;

@@ -686,10 +686,19 @@ impl Cluster {
         result
     }
 
+    fn is_fenced_worker_write(mutation: &Mutation) -> bool {
+        mutation.term.is_none()
+            && mutation.guard.iter().chain(mutation.guards.iter())
+                .any(|guard| super::join::is_worker_credential_key(&guard.key)
+                    || super::join::is_worker_credential_key(&mutation.key)
+                        && guard.key.group.is_empty() && guard.key.resource == "nodes")
+    }
+
     async fn propose_command(&self, cmd: Command, leader_only: bool, service_write: Option<(u64, OwnedMutexGuard<()>)>) -> Result<Value, StoreError> {
         let expected_term = service_write.as_ref().map(|(term, _)| *term);
         let event_guarded = types::event_guard_generation(&cmd.mutation) != 0;
-        if types::mutation_generation(&cmd.mutation) != 0 {
+        let worker_guarded = Self::is_fenced_worker_write(&cmd.mutation);
+        if types::mutation_generation(&cmd.mutation) != 0 && (!worker_guarded || leader_only) {
             // Guarded writes were constructed against a local snapshot. A
             // new leader must rerun the original request, and older peers
             // can decode a legacy /propose without enforcing its guards.
@@ -727,7 +736,7 @@ impl Cluster {
             }
             let leader = self.leader_id();
             if leader == Some(self.id) {
-                if event_guarded {
+                if event_guarded || worker_guarded {
                     let term = expected_term.unwrap_or_else(|| self.raft.metrics().borrow().current_term);
                     let guard = service_write.map(|(_, guard)| guard);
                     return tokio::time::timeout(remaining, self.write_guarded_command(cmd, term, guard))
@@ -774,7 +783,8 @@ impl Cluster {
                 let _ = tokio::time::timeout(Duration::from_millis(200).min(remaining), m.changed()).await;
                 continue;
             };
-            match self.peers.call_json_on::<ProposeAnswer>(net::Lane::Raft, &addr, Method::POST, "/propose", &cmd, remaining).await {
+            let path = if worker_guarded { "/propose-worker" } else { "/propose" };
+            match self.peers.call_json_on::<ProposeAnswer>(net::Lane::Raft, &addr, Method::POST, path, &cmd, remaining).await {
                 Ok(answer) => {
                     // Read-your-writes: answer once this server has it too.
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now()).max(Duration::from_secs(1));
@@ -1487,7 +1497,7 @@ pub async fn serve(state: &Arc<ApiState>, mut req: Request<Incoming>) -> Respons
             json_reply(StatusCode::OK, &cluster.raft.vote(rpc).await)
         }
         (Method::POST, "/raft/snapshot") => receive_snapshot(&cluster, &parts.headers, body).await,
-        (Method::POST, "/propose") => {
+        (Method::POST, "/propose" | "/propose-worker") => {
             let bytes = match read_body(body, MAX_RPC_BYTES).await {
                 Ok(b) => b,
                 Err(r) => return r,
@@ -1496,13 +1506,16 @@ pub async fn serve(state: &Arc<ApiState>, mut req: Request<Incoming>) -> Respons
                 Ok(c) => c,
                 Err(r) => return r,
             };
-            if types::mutation_generation(&cmd.mutation) != 0 {
-                return error(StatusCode::BAD_REQUEST, "guarded proposals must originate on the leader");
+            let worker = path == "/propose-worker";
+            if worker && !Cluster::is_fenced_worker_write(&cmd.mutation)
+                || !worker && types::mutation_generation(&cmd.mutation) != 0
+            {
+                return error(StatusCode::BAD_REQUEST, "invalid proposal fence for this endpoint");
             }
             if !cluster.is_leader() {
                 return not_leader(&cluster);
             }
-            if types::event_guard_generation(&cmd.mutation) != 0 {
+            if worker || types::event_guard_generation(&cmd.mutation) != 0 {
                 let term = cluster.raft.metrics().borrow().current_term;
                 let answer = cluster.write_guarded_command(cmd, term, None).await
                     .unwrap_or_else(|error| ProposeAnswer { result: Err(error), index: 0 });

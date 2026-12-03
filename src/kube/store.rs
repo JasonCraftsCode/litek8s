@@ -708,10 +708,13 @@ impl Store {
 
     /// Read a Pod's input and the objects that authorize access at one revision.
     pub(crate) fn pod_input_snapshot(
-        &self, input: &ObjectKey, node: &ObjectKey, pod: Option<&ObjectKey>,
-    ) -> (Option<Value>, Option<Value>, Vec<Value>) {
+        &self, input: &ObjectKey, node: &ObjectKey, pod: Option<&ObjectKey>, credential: Option<&RevisionGuard>,
+    ) -> Option<(Option<Value>, Option<Value>, Vec<Value>)> {
         let (input, node, pods) = {
             let inner = self.inner.lock().unwrap();
+            if credential.is_some_and(|credential| inner.objects.get(&credential.key).map(|object| object.rv) != Some(credential.rv)) {
+                return None;
+            }
             let get = |key| inner.objects.get(key).map(|object| object.json.clone());
             let pods: Vec<_> = if let Some(key) = pod {
                 get(key).into_iter().collect()
@@ -723,7 +726,7 @@ impl Store {
             (get(input), get(node), pods)
         };
         let parse = |bytes: Arc<[u8]>| serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (input.map(parse), node.map(parse), pods.into_iter().map(parse).collect())
+        Some((input.map(parse), node.map(parse), pods.into_iter().map(parse).collect()))
     }
 
     /// All objects of one resource, optionally restricted to a namespace, in
