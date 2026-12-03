@@ -44,7 +44,6 @@ const OWNER: &str = "litek8s.cri.owner";
 const LOG_PATH: &str = "litek8s.cri.log-path";
 
 fn block_device(device: &runtime::BlockDeviceSpec) -> Result<api::Device> {
-    runtime::block_device_metadata(&device.source)?;
     Ok(api::Device {
         host_path: device
             .source
@@ -54,6 +53,19 @@ fn block_device(device: &runtime::BlockDeviceSpec) -> Result<api::Device> {
         container_path: device.target.clone(),
         permissions: device.permissions().into(),
     })
+}
+
+fn container_devices(spec: &ContainerSpec) -> Result<Vec<api::Device>> {
+    // The kubelet passes plugin mappings first, then appends volumeDevices.
+    spec.devices
+        .iter()
+        .map(|device| Ok(api::Device {
+            container_path: device.container_path.clone(),
+            host_path: device.host_path.clone(),
+            permissions: device.permissions.clone(),
+        }))
+        .chain(spec.block_devices.iter().map(block_device))
+        .collect()
 }
 
 #[derive(Clone)]
@@ -1036,12 +1048,9 @@ impl PodRuntime for CriPods {
             return Ok(container.id);
         }
         let security = self.container_security(spec, &sandbox_config).await?;
-        let mut devices = spec.block_devices.iter().map(block_device).collect::<Result<Vec<_>>>()?;
-        devices.extend(spec.devices.iter().map(|device| api::Device {
-            container_path: device.container_path.clone(),
-            host_path: device.host_path.clone(),
-            permissions: device.permissions.clone(),
-        }));
+        for device in &spec.block_devices {
+            runtime::block_device_metadata(&device.source)?;
+        }
         let config = api::ContainerConfig {
             metadata: Some(api::ContainerMetadata {
                 name: name.into(),
@@ -1066,7 +1075,7 @@ impl PodRuntime for CriPods {
                 .iter()
                 .map(|mount| self.mount(mount))
                 .collect::<Result<_>>()?,
-            devices,
+            devices: container_devices(spec)?,
             labels: labels.clone(),
             annotations: spec.annotations.clone(),
             log_path,
@@ -2007,6 +2016,30 @@ mod observed_state_tests {
         assert!(!list_entry_proves_stop(Some((true, false))));
         assert!(list_entry_proves_stop(Some((false, false))));
         assert!(list_entry_proves_stop(None));
+    }
+
+    #[test]
+    fn device_plugin_cri_lists_plugin_devices_before_csi_devices_at_the_same_path() {
+        let target = "/dev/shared".to_string();
+        let spec = ContainerSpec {
+            devices: vec![super::super::runtime::DeviceMapping {
+                host_path: "/dev/plugin".into(),
+                container_path: target.clone(),
+                permissions: "rw".into(),
+            }],
+            block_devices: vec![runtime::BlockDeviceSpec {
+                source: "/csi/block".into(),
+                target: target.clone(),
+                read_only: true,
+            }],
+            ..Default::default()
+        };
+        let devices = container_devices(&spec).unwrap();
+        assert_eq!(devices.len(), 2);
+        assert!(devices.iter().all(|device| device.container_path == target));
+        assert_eq!(devices[0].host_path, "/dev/plugin");
+        assert_eq!(devices[1].host_path, "/csi/block");
+        assert_eq!(devices[1].permissions, "r");
     }
 
     #[test]

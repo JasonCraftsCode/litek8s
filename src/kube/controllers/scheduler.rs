@@ -551,7 +551,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         // keep its devices until the agent acknowledges teardown.
         let short = want_ext.iter().find(|(res, want)| {
             let used = extended_resource_used(
-                pods.iter().filter(|p| s(p, "/spec/nodeName") == node_name && !util::is_terminal(p)),
+                assigned.get(node_name).into_iter().flatten().copied().filter(|p| !util::is_terminal(p)),
                 res,
             );
             used + want > alloc(res).unwrap_or(0)

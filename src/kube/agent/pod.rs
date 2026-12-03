@@ -1876,8 +1876,8 @@ impl<R: PodRuntime> Worker<R> {
                 supplemental_groups.push(g as u32);
             }
         }
-        mounts.retain(|mount| !device_spec.mounts.iter().any(|device| device.target == mount.target));
-        mounts.extend(device_spec.mounts);
+        let mut plugin_mounts = device_spec.mounts;
+        plugin_mounts.append(&mut mounts);
         let mut labels = self.labels();
         labels.insert(LABEL_CONTAINER.into(), c.name.clone());
         labels.insert(LABEL_ATTEMPT.into(), c.attempts.to_string());
@@ -1896,7 +1896,7 @@ impl<R: PodRuntime> Worker<R> {
             user,
             run_as_group,
             labels,
-            mounts,
+            mounts: plugin_mounts,
             block_devices,
             tty: spec.get("tty").and_then(Value::as_bool) == Some(true),
             stdin: spec.get("stdin").and_then(Value::as_bool) == Some(true),

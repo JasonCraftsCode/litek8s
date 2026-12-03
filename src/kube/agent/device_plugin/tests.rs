@@ -567,7 +567,7 @@ async fn device_plugin_environment_reaches_subpath_and_yields_to_explicit_pod_va
         json!({
             "name": name, "image": "cached:test", "env": env, "command": ["echo", "$(DEVICE_ID)"],
             "resources": {"limits": {RESOURCE: 1}},
-            "volumeMounts": [{"name": "data", "mountPath": "/data", "subPathExpr": "$(DEVICE_ID)"}],
+            "volumeMounts": [{"name": "data", "mountPath": "/mount", "readOnly": true, "subPathExpr": "$(DEVICE_ID)"}],
         })
     };
     api.create_object("", "pods", Some("default"), json!({
@@ -600,14 +600,11 @@ async fn device_plugin_environment_reaches_subpath_and_yields_to_explicit_pod_va
             .collect();
         assert_eq!(vars, [expected]);
         assert_eq!(spec.entrypoint.as_ref().unwrap(), &["echo", expected]);
-        let mount = spec
-            .mounts
-            .iter()
-            .find(|mount| mount.target == "/data")
-            .unwrap();
-        assert!(
-            matches!(&mount.source, MountSource::Volume { subpath: Some(path), .. } if path == expected)
-        );
+        let overlapping: Vec<_> = spec.mounts.iter().filter(|mount| mount.target == "/mount").collect();
+        assert_eq!(overlapping.len(), 2);
+        assert!(matches!(&overlapping[0].source, MountSource::ExistingBind(path) if path == "/host"));
+        assert!(matches!(&overlapping[1].source, MountSource::Volume { subpath: Some(path), .. } if path == expected));
+        assert!(overlapping[1].read_only);
     }
     Ok(())
 }
