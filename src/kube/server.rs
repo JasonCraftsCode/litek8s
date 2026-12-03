@@ -2291,6 +2291,14 @@ fn relay_response(req: &Req, mut resp: Response<Incoming>, skip_audit_response: 
     if proxied || skip_audit_response { req.proxied(response) } else { response }
 }
 
+fn relay_etcd_response(req: &Req, resp: Response<Incoming>) -> Response<Body> {
+    let log_stream = follows_live_log_writer(req);
+    if !log_stream && !resp.headers().contains_key(ETCD_PROXY_RESPONSE) {
+        capture_forwarded_write(req, resp.status());
+    }
+    relay_response(req, resp, log_stream)
+}
+
 fn etcd_unavailable(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", message)
 }
@@ -6739,11 +6747,7 @@ impl ApiState {
             .context("waiting for the etcd writer")
             .and_then(|result| result)
             .map_err(|error| forward_error(addr, error).0)?;
-        let skip_audit_response = follows_live_log_writer(req) || matches!(req.method, Method::GET | Method::HEAD);
-        if !skip_audit_response && !resp.headers().contains_key(ETCD_PROXY_RESPONSE) {
-            capture_forwarded_write(req, resp.status());
-        }
-        Ok(relay_response(req, resp, skip_audit_response))
+        Ok(relay_etcd_response(req, resp))
     }
 
     pub(crate) fn resource(&self, group: &str, plural: &str) -> Option<ResourceType> {
@@ -7663,6 +7667,63 @@ mod tests {
         assert_eq!(peer.headers()[ETCD_PROXY_RESPONSE], "1");
         assert!(follows_live_log_writer(&writer_test_request(Method::POST, "/litek8s/v1/logs")));
         assert!(!follows_live_log_writer(&writer_test_request(Method::PUT, "/litek8s/v1/logs")));
+    }
+
+    #[tokio::test]
+    async fn etcd_standby_audits_builtin_metrics_and_excludes_proxied_metrics() -> anyhow::Result<()> {
+        use super::super::audit::{Audit, Options, RequestAudit};
+
+        let temp = tempfile::tempdir()?;
+        let policy = temp.path().join("policy.yaml");
+        let log = temp.path().join("audit.jsonl");
+        std::fs::write(&policy, "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n- level: RequestResponse\n")?;
+        let audit = Audit::open(&Options {
+            audit_policy_file: Some(policy),
+            audit_log_path: Some(log.clone()),
+            ..Default::default()
+        })?.unwrap();
+        let path = "/apis/metrics.k8s.io/v1beta1/nodes";
+        for (id, status, payload, proxy) in [
+            ("builtin", StatusCode::OK, json!({"kind": "NodeMetricsList", "items": []}), false),
+            ("missing", StatusCode::NOT_FOUND, json!({"kind": "Status", "status": "Failure", "reason": "NotFound"}), false),
+            ("aggregate", StatusCode::OK, json!({"kind": "NodeMetricsList", "items": [{"metadata": {"name": "extension"}}]}), true),
+        ] {
+            let (client, server) = tokio::io::duplex(4096);
+            let response_payload = payload.clone();
+            let serve = tokio::spawn(async move {
+                let service = hyper::service::service_fn(|_: Request<Incoming>| async {
+                    let mut req = writer_test_request(Method::GET, path);
+                    req.etcd_forwarded = true;
+                    let response = json_response(status, &response_payload);
+                    Ok::<_, std::convert::Infallible>(if proxy { req.proxied(response) } else { response })
+                });
+                hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server), service).await
+            });
+            let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client)).await?;
+            let connection = tokio::spawn(connection);
+            let incoming = sender.send_request(Request::get(path).header("host", "writer").body(full(Bytes::new()))?).await?;
+            assert_eq!(incoming.headers().contains_key(ETCD_PROXY_RESPONSE), proxy);
+
+            let request = Request::get(path).header("audit-id", id).body(())?;
+            let mut record = RequestAudit::new(audit.clone(), &request, std::net::Ipv4Addr::LOCALHOST.into());
+            assert!(record.begin("GET", path, &Default::default(), None, None).await);
+            let mut req = writer_test_request(Method::GET, path);
+            req.audit = record.capture();
+            let response = record.finish(relay_etcd_response(&req, incoming)).await;
+            assert_eq!(response.status(), status);
+            assert!(!response.headers().contains_key(ETCD_PROXY_RESPONSE));
+            assert_eq!(serde_json::from_slice::<Value>(&response.into_body().collect().await?.to_bytes())?, payload);
+            drop(sender);
+            connection.await??;
+            serve.await??;
+        }
+
+        let events = std::fs::read_to_string(log)?.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>, _>>()?;
+        let completed = |id: &str| events.iter().find(|event| event["auditID"] == id && event["stage"] == "ResponseComplete").unwrap();
+        assert_eq!(completed("builtin")["responseObject"]["kind"], "NodeMetricsList");
+        assert_eq!(completed("missing")["responseStatus"]["reason"], "NotFound");
+        assert!(completed("aggregate").get("responseObject").is_none());
+        Ok(())
     }
 
     #[test]
