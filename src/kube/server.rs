@@ -2674,13 +2674,16 @@ impl ApiState {
             .filter(|s| !s.is_empty())
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
+        let pvc_status = is_pvc(rt) && sub == Some("status");
+        let expected = expected.filter(|rv| *rv != 0 || !pvc_status);
+        let supplied_uid = meta(&obj).get("uid").and_then(Value::as_str).filter(|uid| !uid.is_empty());
         let incoming = obj.pointer("/metadata/managedFields").cloned();
         // A status PUT with no resourceVersion still has to commit the spec
         // that is live after admission. The spec copied before a webhook
         // returns is stale once a bind or resize lands in that window.
         // Retry against the new spec; a resourceVersion the client did send
         // stays a single precondition.
-        let retry_live_spec = expected.is_none() && is_pvc(rt) && sub == Some("status");
+        let retry_live_spec = expected.is_none() && pvc_status;
         for _attempt in 0..8 {
             let old = self
                 .store
@@ -2688,6 +2691,11 @@ impl ApiState {
                 .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
             let old = self.served_as(rt, vec![old]).await?.remove(0);
             let live_rv = resource_version(&old);
+            if pvc_status && (expected.is_some_and(|rv| live_rv != Some(rv))
+                || supplied_uid.is_some_and(|uid| meta(&old).get("uid").and_then(Value::as_str) != Some(uid)))
+            {
+                return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+            }
             let new = self.prepare_update(rt, &old, obj.clone(), sub, name)?;
             let attrs = admission::Attributes {
                 rt,
@@ -3017,7 +3025,7 @@ impl ApiState {
         let children = self.store.objects_in_namespace(&key.name);
         let protected = children.iter().any(|(key, object)| {
             (self.integrations.enable_csi || local_volume::is_managed_claim(object))
-                && csi::protected_child(key, object)
+                && csi::protected_child(key, object, self.integrations.enable_csi)
         });
         if protected {
             let finalizer = if self.integrations.enable_csi { csi::NAMESPACE_PROTECTION } else { local_volume::NAMESPACE_PROTECTION };
@@ -5624,6 +5632,23 @@ mod tests {
             .unwrap();
         assert_eq!(stored["spec"]["dataSource"]["name"], "backup");
         assert_eq!(stored["spec"]["dataSourceRef"]["name"], "other");
+
+        let key = ObjectKey::new("", CLAIMS, "default", "mixed-source");
+        let mixed = json!({
+            "metadata": {"name": "mixed-source", "namespace": "default"},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "64Mi"}},
+                "dataSource": stored["spec"]["dataSource"],
+                "dataSourceRef": {"kind": "PersistentVolumeClaim", "name": "copy"}
+            }
+        });
+        let mut mixed = api.store().create(key, mixed).unwrap();
+        let snapshot = mixed["spec"]["dataSource"].clone();
+        mixed["spec"]["dataSource"] = mixed["spec"]["dataSourceRef"].clone();
+        mixed["spec"]["dataSourceRef"] = snapshot;
+        let error = api.update_object("", CLAIMS, mixed).unwrap_err();
+        assert!(error.message.contains("snapshot source is immutable"), "{}", error.message);
     }
 
     #[test]
@@ -6649,6 +6674,17 @@ mod tests {
         assert_eq!(guarded["spec"]["dataSourceRef"], source);
         assert!(guarded["status"].get("capacity").is_none());
         assert!(guarded["metadata"].get("annotations").is_none());
+
+        for (uid, revision) in [("replaced-claim", "0"), ("uid-guarded-status", "1")] {
+            let mut stale = guarded.clone();
+            stale["metadata"]["uid"] = json!(uid);
+            stale["metadata"]["resourceVersion"] = json!(revision);
+            let conflict = api.update(
+                &claims, Some("default"), "guarded-status", Some("status"),
+                &request(Method::PUT, stale, "application/json", &[("dryRun", "All")]),
+            ).await.unwrap_err();
+            assert_eq!(conflict.code, StatusCode::CONFLICT);
+        }
     }
 
     #[test]

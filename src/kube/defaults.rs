@@ -373,11 +373,8 @@ pub(crate) fn normalize_snapshot_source(obj: &mut Value) {
     set_default(spec, "dataSourceRef", local);
 }
 
-fn snapshot_reference_identity(source: &Value) -> Option<Value> {
-    if source.is_null()
-        || source["apiGroup"] != "snapshot.storage.k8s.io"
-        || source["kind"] != "VolumeSnapshot"
-    {
+fn claim_source_identity(source: &Value) -> Option<Value> {
+    if source.is_null() {
         return None;
     }
     let mut identity = serde_json::Map::new();
@@ -407,8 +404,9 @@ fn snapshot_reference_identity(source: &Value) -> Option<Value> {
 /// of the comparison. A pair that agrees still compares as one source, which
 /// is what a claim stored with only one of the fields becomes after defaulting.
 pub(crate) fn snapshot_source_identity(claim: &Value) -> Option<Value> {
-    let source = claim.pointer("/spec/dataSource").and_then(snapshot_reference_identity);
-    let reference = claim.pointer("/spec/dataSourceRef").and_then(snapshot_reference_identity);
+    snapshot_source(claim)?;
+    let source = claim.pointer("/spec/dataSource").and_then(claim_source_identity);
+    let reference = claim.pointer("/spec/dataSourceRef").and_then(claim_source_identity);
     match (source, reference) {
         (Some(source), Some(reference)) if source != reference => {
             Some(json!({"dataSource": source, "dataSourceRef": reference}))

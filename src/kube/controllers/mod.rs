@@ -940,6 +940,10 @@ mod tests {
             held["metadata"]["finalizers"],
             json!([csi::CLAIM_PROTECTION])
         );
+        let mut externally_held = claim("externally-held", "free");
+        externally_held["metadata"]["finalizers"] = json!(["example.com/restore"]);
+        api.create_object("", "persistentvolumeclaims", Some(namespace), externally_held)
+            .unwrap();
         let pod = |name: &str, claim_name: &str| {
             api.create_object("", "pods", Some(namespace), json!({
                 "metadata": {"name": name},
@@ -993,5 +997,17 @@ mod tests {
             );
             assert!(api.get_object("", "namespaces", "", namespace).is_some());
         }
+
+        let mut snapshot = api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, namespace, "backup").unwrap();
+        snapshot["metadata"]["finalizers"] = json!([]);
+        api.update_object(SNAPSHOT_GROUP, SNAPSHOTS, snapshot).unwrap();
+        let mut held = claim_of("held").unwrap();
+        held["metadata"]["finalizers"] = json!([]);
+        api.update_object("", "persistentvolumeclaims", held).unwrap();
+        assert!(csi::reconcile_namespace(&api, namespace).unwrap().is_some());
+        let restore = claim_of("externally-held").unwrap();
+        assert!(restore["metadata"].get("deletionTimestamp").is_some());
+        assert_eq!(restore["metadata"]["finalizers"], json!(["example.com/restore"]));
+        assert!(api.get_object("", "namespaces", "", namespace).is_some());
     }
 }

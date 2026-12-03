@@ -61,29 +61,29 @@ pub(crate) fn protected_children(
     api: &ApiState,
     namespace: &str,
 ) -> Vec<crate::kube::store::ObjectKey> {
-    let snapshots = api.integrations().enable_csi;
+    let enable_csi = api.integrations().enable_csi;
     api.store()
         .objects_in_namespace(namespace)
         .into_iter()
-        .filter(|(key, object)| {
-            // CSI-disabled cleanup, including a namespace held for a bundled
-            // local claim, has no snapshot controller to clear finalizers.
-            (snapshots || key.group != "snapshot.storage.k8s.io" || key.resource != "volumesnapshots") && protected_child(key, object)
-        })
+        .filter(|(key, object)| protected_child(key, object, enable_csi))
         .map(|(key, _)| key)
         .collect()
 }
 
-pub(crate) fn protected_child(key: &crate::kube::store::ObjectKey, object: &Value) -> bool {
+pub(crate) fn protected_child(key: &crate::kube::store::ObjectKey, object: &Value, enable_csi: bool) -> bool {
     let entries = object.pointer("/metadata/finalizers").and_then(Value::as_array);
     match (key.group.as_str(), key.resource.as_str()) {
         ("", "pods") => entries.is_some_and(|entries| entries.iter().any(|entry| entry == POD_PROTECTION)),
-        ("", "persistentvolumeclaims") => entries.is_some_and(|entries| entries.iter().any(|entry| entry == CLAIM_PROTECTION)),
+        ("", "persistentvolumeclaims") => entries.is_some_and(|entries| {
+            entries.iter().any(|entry| entry == CLAIM_PROTECTION)
+                || (enable_csi && !entries.is_empty() && util::is_deleting(object)
+                    && crate::kube::defaults::snapshot_source(object).is_some())
+        }),
         // The snapshot controller records Delete-policy cleanup on the
         // VolumeSnapshot finalizer. While CSI hands snapshots to that
         // controller, namespace deletion has to leave the object in place.
         // Other custom resources keep the direct namespace delete.
-        ("snapshot.storage.k8s.io", "volumesnapshots") => entries.is_some_and(|entries| !entries.is_empty()),
+        ("snapshot.storage.k8s.io", "volumesnapshots") => enable_csi && entries.is_some_and(|entries| !entries.is_empty()),
         _ => false,
     }
 }
