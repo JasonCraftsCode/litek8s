@@ -95,10 +95,12 @@ struct Goal {
     capacity: Value,
 }
 
-pub(in crate::kube::agent) fn node_pending(claim: &Value) -> bool {
+pub(in crate::kube::agent) fn node_resize_requested(claim: &Value) -> bool {
     match s(claim, RESIZE_STATUS) {
-        PENDING => true,
-        "" => util::condition(claim, FS_PENDING).is_some_and(|c| c["status"] == "True"),
+        PENDING | IN_PROGRESS => true,
+        "" if claim["status"]["allocatedResources"].is_null() => {
+            util::condition(claim, FS_PENDING).is_some_and(|c| c["status"] == "True")
+        }
         _ => false,
     }
 }
@@ -113,7 +115,7 @@ fn target(claim: &Value, pv: &Value) -> Option<Goal> {
     let filesystem = claim.pointer(CLAIM_SIZE)?;
     let capacity = if matches!(s(claim, RESIZE_STATUS), PENDING | IN_PROGRESS) {
         claim.pointer(ALLOCATED)?
-    } else if node_pending(claim) {
+    } else if node_resize_requested(claim) {
         backend
     } else {
         return None;
@@ -141,10 +143,6 @@ fn classify_node_expand(code: u32, recovery: bool) -> NodeExpandFailure {
         3 | 5 | 11 if recovery => NodeExpandFailure::Infeasible(code),
         _ => NodeExpandFailure::Retry,
     }
-}
-
-fn mount_key(mount: &super::Mount) -> (String, String, String) {
-    (mount.pod.clone(), mount.target.clone(), mount.id.clone())
 }
 
 /// Recheck binding, node assignment and the requested size on every status
@@ -251,7 +249,7 @@ fn bound_filesystem(
     let claim = api.get_object("", "persistentvolumeclaims", namespace, consumer.claim)?;
     if s(&claim, "/status/phase") != "Bound"
         || util::is_deleting(&claim)
-        || !(node_pending(&claim) || s(&claim, RESIZE_STATUS) == IN_PROGRESS)
+        || !node_resize_requested(&claim)
     {
         return None;
     }
@@ -331,44 +329,52 @@ pub(in crate::kube::agent) async fn reconcile<R: PodRuntime>(
             uid,
             claim,
         };
-        if let Err(error) = csi.expand(agent, &namespace, consumer, path).await {
-            retry = true;
-            agent
-                .pod_event(
-                    &namespace,
-                    &name,
-                    uid,
-                    "Warning",
-                    "FileSystemResizeFailed",
-                    format!("PVC {claim}: {error}"),
-                )
-                .await;
+        match csi.expand(agent, &namespace, consumer, path).await {
+            Ok(Attempt::Settled) => {}
+            Ok(Attempt::Refresh) => retry = true,
+            Err(error) => {
+                retry = true;
+                agent
+                    .pod_event(
+                        &namespace,
+                        &name,
+                        uid,
+                        "Warning",
+                        "FileSystemResizeFailed",
+                        format!("PVC {claim}: {error}"),
+                    )
+                    .await;
+            }
         }
     }
     retry
 }
 
+enum Attempt {
+    Settled,
+    Refresh,
+}
+
 impl NodeVolumes {
-    fn expansion_suppressed(&self, mount: &super::Mount, journal: &[super::Mount]) -> bool {
-        let mut blocked = self.expansion_blocked.lock().unwrap();
-        let live: HashSet<_> = journal
-            .iter()
-            .filter(|entry| !entry.unpublished)
-            .map(mount_key)
-            .collect();
-        blocked.retain(|key| live.contains(key));
-        blocked.contains(&mount_key(mount))
+    fn expansion_suppressed(&self, mount: &super::Mount) -> bool {
+        self.expansion_blocked.lock().unwrap().get(&mount.driver).is_some_and(|ids| ids.contains(&mount.id))
     }
 
     fn block_expansion(&self, mount: &super::Mount) {
-        self.expansion_blocked.lock().unwrap().insert(mount_key(mount));
+        self.expansion_blocked.lock().unwrap().entry(mount.driver.clone()).or_default().insert(mount.id.clone());
     }
 
-    pub(super) fn clear_expansion_block(&self, target: &str) {
-        self.expansion_blocked
-            .lock()
-            .unwrap()
-            .retain(|(_, path, _)| path != target);
+    pub(super) fn clear_expansion_block(&self, mount: &super::Mount, journal: &[super::Mount]) {
+        if journal.iter().any(|entry| !entry.unpublished && entry.driver == mount.driver && entry.id == mount.id) {
+            return;
+        }
+        let mut blocked = self.expansion_blocked.lock().unwrap();
+        if let Some(ids) = blocked.get_mut(&mount.driver) {
+            ids.remove(&mount.id);
+            if ids.is_empty() {
+                blocked.remove(&mount.driver);
+            }
+        }
     }
 
     async fn expand<R: PodRuntime>(
@@ -377,14 +383,17 @@ impl NodeVolumes {
         namespace: &str,
         consumer: Consumer<'_>,
         path: &Path,
-    ) -> Result<()> {
+    ) -> Result<Attempt> {
         if !self
             .enabled_by_server
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return Ok(());
+            return Ok(Attempt::Settled);
         }
         let link = agent.link().context("not connected to the API server")?;
+        // Serialize plan lookup, RPC, and acknowledgement across shared
+        // publications so a later worker reads the current size.
+        let operation = self.operations.lock().await;
         let mut request = Request {
             consumer,
             report: None,
@@ -392,11 +401,11 @@ impl NodeVolumes {
         let query = serde_json::to_string(&request)?;
         let Some(response) = link.get(RESOURCE, namespace, &query).await? else {
             // An older API server has no expansion endpoint.
-            return Ok(());
+            return Ok(Attempt::Settled);
         };
         check_response(&response)?;
         let Some(plan) = serde_json::from_value::<Option<Plan>>(response)? else {
-            return Ok(());
+            return Ok(Attempt::Settled);
         };
         let driver_name = csi::driver(&plan.pv);
         ensure!(
@@ -417,7 +426,6 @@ impl NodeVolumes {
             driver.expand,
             "CSI driver does not advertise node expansion"
         );
-        let operation = self.operations.lock().await;
         let journal = self.load()?;
         let mount = journal
             .iter()
@@ -430,8 +438,8 @@ impl NodeVolumes {
             })
             .cloned()
             .context("CSI publish record for expansion is unavailable")?;
-        if self.expansion_suppressed(&mount, &journal) {
-            return Ok(());
+        if self.expansion_suppressed(&mount) {
+            return Ok(Attempt::Settled);
         }
         ensure!(
             mounted(path)?,
@@ -452,7 +460,7 @@ impl NodeVolumes {
             outcome: Outcome::InProgress,
         });
         if plan.recovery && !report(&link, namespace, &request).await? {
-            return Ok(());
+            return Ok(Attempt::Refresh);
         }
 
         let result = expand_volume(&driver, expand).await;
@@ -474,21 +482,22 @@ impl NodeVolumes {
                                 "Warning",
                                 "FileSystemResizeFailed",
                                 format!(
-                                    "PVC {}: CSI node expansion failed precondition for this mount",
+                                    "PVC {}: CSI node expansion failed precondition for this attached volume",
                                     request.consumer.claim
                                 ),
                             )
                             .await;
-                        return Ok(());
+                        return Ok(Attempt::Settled);
                     }
                     NodeExpandFailure::Infeasible(code) => Outcome::Infeasible(code),
                     NodeExpandFailure::Retry => return Err(error),
                 }
             }
         };
-        drop(operation);
         request.report.as_mut().unwrap().outcome = outcome;
-        if report(&link, namespace, &request).await? {
+        let accepted = report(&link, namespace, &request).await?;
+        drop(operation);
+        if accepted {
             let (event_type, reason, message) = match outcome {
                 Outcome::Complete => (
                     "Normal",
@@ -515,8 +524,10 @@ impl NodeVolumes {
                     message,
                 )
                 .await;
+            Ok(Attempt::Settled)
+        } else {
+            Ok(Attempt::Refresh)
         }
-        Ok(())
     }
 }
 
@@ -707,6 +718,9 @@ mod tests {
             "conditions": [{"type": FS_PENDING, "status": "True"}],
         }});
         assert_eq!(target(&claim, &pv).map(|goal| goal.bytes), Some(128 * 1024 * 1024));
+        claim["status"]["allocatedResources"] = json!({"storage": "96Mi"});
+        assert!(!node_resize_requested(&claim));
+        assert!(target(&claim, &pv).is_none());
         claim["status"]["allocatedResourceStatuses"]["storage"] = json!("NodeResizeInfeasible");
         assert_eq!(target(&claim, &pv).map(|goal| goal.bytes), None);
         claim["status"]["allocatedResourceStatuses"]["storage"] = json!(IN_PROGRESS);
@@ -744,8 +758,11 @@ mod tests {
         assert_eq!(request(Some(Report { resize: stale_pv, outcome: Outcome::Complete })), false);
         assert_eq!(s(&claim(&api), CLAIM_SIZE), "64Mi");
 
+        assert_eq!(request(Some(Report { resize: plan.resize.clone(), outcome: Outcome::InProgress })), true);
         let mut pvc = claim(&api);
+        assert_eq!(s(&pvc, RESIZE_STATUS), IN_PROGRESS);
         pvc["status"]["allocatedResources"]["storage"] = json!("192Mi");
+        assert!(node_resize_requested(&pvc));
         api.update_status("", "persistentvolumeclaims", pvc)?;
         assert_eq!(request(Some(Report { resize: plan.resize.clone(), outcome: Outcome::Complete })), false);
         assert_eq!(s(&claim(&api), CLAIM_SIZE), "64Mi");
@@ -774,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_precondition_suppresses_only_the_same_mount() {
+    fn failed_precondition_suppresses_all_publications_until_the_last_unpublish() {
         assert!(matches!(classify_node_expand(FAILED_PRECONDITION, true), NodeExpandFailure::InUse));
         assert!(matches!(classify_node_expand(FAILED_PRECONDITION, false), NodeExpandFailure::InUse));
         assert!(matches!(classify_node_expand(3, true), NodeExpandFailure::Infeasible(3)));
@@ -791,17 +808,19 @@ mod tests {
             target: "/var/lib/kubelet/pods/pod/volumes/kubernetes.io~csi/disk/mount".into(),
             unpublished: false,
         };
-        let mut other = mount.clone();
-        other.target = "/var/lib/kubelet/pods/pod/volumes/kubernetes.io~csi/other/mount".into();
-        assert!(!volumes.expansion_suppressed(&mount, &[mount.clone(), other.clone()]));
+        let mut other = super::super::Mount { pod: "other".into(),
+            target: "/var/lib/kubelet/pods/other/volumes/kubernetes.io~csi/disk/mount".into(),
+            ..mount.clone() };
+        let unrelated = super::super::Mount { driver: "other.csi".into(), ..other.clone() };
+        assert!(!volumes.expansion_suppressed(&mount));
         volumes.block_expansion(&mount);
-        assert!(volumes.expansion_suppressed(&mount, &[mount.clone(), other.clone()]));
-        assert!(!volumes.expansion_suppressed(&other, &[mount.clone(), other.clone()]));
-        let mut gone = mount.clone();
-        gone.unpublished = true;
-        assert!(!volumes.expansion_suppressed(&mount, &[gone, other.clone()]));
-        volumes.block_expansion(&mount);
-        volumes.clear_expansion_block(&mount.target);
-        assert!(!volumes.expansion_suppressed(&mount, std::slice::from_ref(&mount)));
+        assert!(volumes.expansion_suppressed(&mount));
+        assert!(volumes.expansion_suppressed(&other));
+        assert!(!volumes.expansion_suppressed(&unrelated));
+        volumes.clear_expansion_block(&mount, std::slice::from_ref(&other));
+        assert!(volumes.expansion_suppressed(&other));
+        other.unpublished = true;
+        volumes.clear_expansion_block(&mount, &[other, unrelated]);
+        assert!(!volumes.expansion_suppressed(&mount));
     }
 }

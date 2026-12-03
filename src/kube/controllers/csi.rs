@@ -339,15 +339,7 @@ pub(crate) fn validate_resize(
     const REQUEST: &str = "/spec/resources/requests/storage";
     let old_raw = old.pointer(REQUEST);
     let new_raw = new.pointer(REQUEST);
-    let old_size = old_raw.and_then(quantity::parse_exact);
-    let new_size = new_raw.and_then(quantity::parse_exact);
-    let order = match (old_raw, new_raw) {
-        (Some(previous), Some(requested)) if old_size.is_some() && new_size.is_some() => {
-            quantity::cmp_exact(requested, previous)
-        }
-        _ => None,
-    };
-    if old_size.is_none() && new_size.is_none() || order == Some(std::cmp::Ordering::Equal) {
+    if old_raw == new_raw {
         return Ok(());
     }
     let old_class = class(api, old);
@@ -359,33 +351,27 @@ pub(crate) fn validate_resize(
     if !is_csi {
         return Ok(());
     }
-    if new_raw.is_none_or(|size| quantity::cmp_exact(size, &json!("0")) != Some(std::cmp::Ordering::Greater))
-    {
-        return Err("CSI claims require a positive storage request");
+    use std::cmp::Ordering;
+    let requested = new_raw.filter(|size| quantity::cmp_exact(size, &json!("0")) == Some(Ordering::Greater))
+        .ok_or("CSI claims require a positive storage request")?;
+    let order = old_raw.map_or(Some(Ordering::Greater), |previous| quantity::cmp_exact(requested, previous))
+        .ok_or("CSI storage request is invalid")?;
+    if order == Ordering::Equal {
+        return Ok(());
     }
-    if old_size.is_some() && new_size.is_some() && order.is_none() {
-        return Err("CSI storage request is too large to compare");
+    if s(old, "/status/phase") != "Bound" {
+        return Err("only bound CSI claims can be expanded");
     }
-    if old_size.is_none() || order == Some(std::cmp::Ordering::Greater) {
-        if s(old, "/status/phase") != "Bound" {
-            return Err("only bound CSI claims can be expanded");
-        }
+    if !supports_node_expansion(new) || volume.as_ref().is_some_and(|pv| !supports_node_expansion(pv)) {
+        return Err("CSI expansion requires a writable ReadWriteOnce or ReadWriteOncePod filesystem");
+    }
+    if order == Ordering::Greater {
         if s(old, "/spec/storageClassName") != s(new, "/spec/storageClassName")
             || !old_class.is_some_and(|class| class["allowVolumeExpansion"] == true)
         {
             return Err("the StorageClass must allow volume expansion");
         }
-        if !supports_node_expansion(new) || volume.as_ref().is_some_and(|pv| !supports_node_expansion(pv)) {
-            return Err("CSI expansion requires a writable ReadWriteOnce or ReadWriteOncePod filesystem");
-        }
-    } else if s(old, "/status/phase") != "Bound" {
-        return Err("only bound CSI claims can be expanded");
-    } else if old.pointer("/status/capacity/storage").is_some_and(|size| {
-        matches!(
-            quantity::cmp_exact(new_raw.unwrap(), size),
-            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-        )
-    }) {
+    } else if old.pointer("/status/capacity/storage").and_then(|size| quantity::cmp_exact(requested, size)) != Some(Ordering::Greater) {
         return Err("the storage request must be greater than the current capacity");
     }
     Ok(())
@@ -775,6 +761,11 @@ mod tests {
         let mut pending_smaller = claim.clone();
         pending_smaller["spec"]["resources"]["requests"]["storage"] = json!("512Mi");
         assert!(validate_resize(&api, &claim, &pending_smaller).is_err());
+        let mut padded = claim.clone();
+        padded["spec"]["resources"]["requests"]["storage"] = json!("1.0000000000000000000000000000000Gi");
+        let mut padded_larger = padded.clone();
+        padded_larger["spec"]["resources"]["requests"]["storage"] = json!("2.0000000000000000000000000000000Gi");
+        assert_eq!(validate_resize(&api, &padded, &padded_larger), Err("only bound CSI claims can be expanded"));
 
         claim["status"] = json!({"phase": "Bound", "capacity": {"storage": "1Gi"}});
         let mut low = claim.clone();
@@ -809,6 +800,17 @@ mod tests {
         assert_eq!(validate_resize(&api, &shared, &bigger_shared),
             Err("CSI expansion requires a writable ReadWriteOnce or ReadWriteOncePod filesystem"));
         assert!(validate_resize(&api, &shared, &shared).is_ok());
+        for mode in ["ReadWriteMany", "ReadOnlyMany", "ReadWriteOnce"] {
+            let mut unsupported = requested.clone();
+            unsupported["spec"]["accessModes"] = json!([mode]);
+            if mode == "ReadWriteOnce" {
+                unsupported["spec"]["volumeMode"] = json!("Block");
+            }
+            let mut reduced = unsupported.clone();
+            reduced["spec"]["resources"]["requests"]["storage"] = json!("1536Mi");
+            assert_eq!(validate_resize(&api, &unsupported, &reduced),
+                Err("CSI expansion requires a writable ReadWriteOnce or ReadWriteOncePod filesystem"));
+        }
         Ok(())
     }
 

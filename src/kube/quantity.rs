@@ -1,10 +1,9 @@
 //! Kubernetes resource quantities (`500m`, `1.5`, `128Mi`, `2G`, `1e3`).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use serde_json::Value;
-
-use crate::kube::cel::lib::Quantity;
 
 /// Parse a quantity into its value in base units, scaled by 1000 so CPU
 /// millicores survive (`"500m"` → 500, `"2"` → 2000, `"1Ki"` → 1_024_000).
@@ -55,50 +54,144 @@ pub fn milli_of(value: &serde_json::Value) -> Option<i128> {
     }
 }
 
-/// The exact decimal quantity, using the CEL parser rather than `f64`.
-pub fn parse_exact(value: &Value) -> Option<Quantity> {
+/// Shared quantity syntax. CEL applies its own bounds to the parsed parts.
+pub(super) struct QuantityParts<'a> {
+    pub(super) negative: bool,
+    pub(super) integer: &'a str,
+    pub(super) fraction: &'a str,
+    pub(super) factor: u64,
+    pub(super) exponent: i32,
+}
+
+impl<'a> QuantityParts<'a> {
+    pub(super) fn parse(text: &'a str) -> Option<Self> {
+        let negative = text.starts_with('-');
+        let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+        let (integer, rest) = split_digits(unsigned);
+        let (fraction, suffix) = rest.strip_prefix('.').map_or(("", rest), split_digits);
+        if integer.is_empty() && fraction.is_empty() {
+            return None;
+        }
+        let (factor, exponent) = match suffix {
+            "" => (1, 0),
+            "n" => (1, -9),
+            "u" => (1, -6),
+            "m" => (1, -3),
+            "k" => (1, 3),
+            "M" => (1, 6),
+            "G" => (1, 9),
+            "T" => (1, 12),
+            "P" => (1, 15),
+            "E" => (1, 18),
+            "Ki" => (1 << 10, 0),
+            "Mi" => (1 << 20, 0),
+            "Gi" => (1 << 30, 0),
+            "Ti" => (1 << 40, 0),
+            "Pi" => (1 << 50, 0),
+            "Ei" => (1 << 60, 0),
+            e if e.starts_with(['e', 'E']) => (1, e[1..].parse().ok()?),
+            _ => return None,
+        };
+        Some(Self {
+            negative,
+            integer,
+            fraction,
+            factor,
+            exponent,
+        })
+    }
+
+    fn digits(&self) -> impl DoubleEndedIterator<Item = u64> + Clone + '_ {
+        self.integer
+            .bytes()
+            .chain(self.fraction.bytes())
+            .map(|digit| u64::from(digit - b'0'))
+    }
+}
+
+fn split_digits(text: &str) -> (&str, &str) {
+    let end = text
+        .bytes()
+        .position(|byte| !byte.is_ascii_digit())
+        .unwrap_or(text.len());
+    text.split_at(end)
+}
+
+fn quantity_text(value: &Value) -> Option<Cow<'_, str>> {
     match value {
-        Value::String(text) => Quantity::parse(text),
-        Value::Number(number) => Quantity::parse(&number.to_string()),
+        Value::String(text) => Some(Cow::Borrowed(text.trim())),
+        Value::Number(number) => Some(Cow::Owned(number.to_string())),
         _ => None,
     }
 }
 
-/// Order exact decimal quantities, without overflowing a common scale.
-pub fn cmp_exact(left: &Value, right: &Value) -> Option<Ordering> {
-    let left = parse_exact(left)?;
-    let right = parse_exact(right)?;
-    let signs = left.mantissa.signum().cmp(&right.mantissa.signum());
-    if signs != Ordering::Equal || left.mantissa == 0 {
+/// Decimal units represented by the exact coefficient and power of ten.
+struct ExactQuantity {
+    negative: bool,
+    digits: Vec<u8>,
+    exponent: i64,
+}
+
+impl ExactQuantity {
+    fn parse(value: &Value) -> Option<Self> {
+        let text = quantity_text(value)?;
+        let parts = QuantityParts::parse(&text)?;
+        let exponent = i64::from(parts.exponent) - parts.fraction.len() as i64;
+        let mut carry = 0;
+        let mut digits: Vec<u8> = parts.digits().rev().map(|digit| {
+            let product = parts.factor * digit + carry;
+            carry = product / 10;
+            (product % 10) as u8
+        }).collect();
+        while carry != 0 {
+            digits.push((carry % 10) as u8);
+            carry /= 10;
+        }
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        digits.reverse();
+        let negative = parts.negative && !digits.is_empty();
+        Some(Self { negative, digits, exponent })
+    }
+
+    fn point(&self) -> i64 {
+        self.digits.len() as i64 + self.exponent
+    }
+
+    fn sign(&self) -> i8 {
+        if self.negative { -1 } else { i8::from(!self.digits.is_empty()) }
+    }
+}
+
+/// Order exact quantities without converting through a floating-point value.
+pub(super) fn cmp_exact(left: &Value, right: &Value) -> Option<Ordering> {
+    let left = ExactQuantity::parse(left)?;
+    let right = ExactQuantity::parse(right)?;
+    let signs = left.sign().cmp(&right.sign());
+    if signs != Ordering::Equal || left.digits.is_empty() {
         return Some(signs);
     }
-    let left_digits = left.mantissa.unsigned_abs().to_string();
-    let right_digits = right.mantissa.unsigned_abs().to_string();
-    let magnitude = (left_digits.len() as i32 + left.exp)
-        .cmp(&(right_digits.len() as i32 + right.exp))
-        .then_with(|| {
-            let digits = left_digits.len().max(right_digits.len());
-            left_digits.bytes().chain(std::iter::repeat(b'0')).take(digits)
-                .cmp(right_digits.bytes().chain(std::iter::repeat(b'0')).take(digits))
-        });
-    Some(if left.mantissa < 0 { magnitude.reverse() } else { magnitude })
+    let magnitude = left.point().cmp(&right.point()).then_with(|| {
+        let count = left.digits.len().max(right.digits.len());
+        left.digits.iter().copied().chain(std::iter::repeat(0)).take(count)
+            .cmp(right.digits.iter().copied().chain(std::iter::repeat(0)).take(count))
+    });
+    Some(if left.negative { magnitude.reverse() } else { magnitude })
 }
 
 /// A positive quantity in base units rounded up, as with Kubernetes
-/// `Quantity.Value()`. Sizes above 2^53 stay distinct.
-pub fn positive_units(value: &Value) -> Option<i64> {
-    let quantity = parse_exact(value)?;
-    if quantity.mantissa <= 0 {
+/// Quantity.Value(). The CSI RPC represents bytes in a signed 64-bit field.
+pub(super) fn positive_units(value: &Value) -> Option<i64> {
+    let quantity = ExactQuantity::parse(value)?;
+    if quantity.sign() != 1 || quantity.point() > 19 {
         return None;
     }
-    if quantity.exp >= 0 {
-        return quantity.as_integer();
-    }
-    let Some(divisor) = 10i128.checked_pow(quantity.exp.unsigned_abs()) else {
-        return Some(1);
-    };
-    let rounded = quantity.mantissa / divisor + i128::from(quantity.mantissa % divisor != 0);
-    i64::try_from(rounded).ok()
+    let point = quantity.point().max(0) as usize;
+    let whole = quantity.digits.iter().copied().chain(std::iter::repeat(0)).take(point)
+        .try_fold(0i64, |value, digit| value.checked_mul(10)?.checked_add(i64::from(digit)))?;
+    let fractional = quantity.digits.get(point..).is_some_and(|digits| digits.iter().any(|digit| *digit != 0));
+    whole.checked_add(i64::from(fractional))
 }
 
 #[cfg(test)]
@@ -125,6 +218,11 @@ mod tests {
         assert_eq!(positive_units(&low), Some(9_007_199_254_740_992));
         assert_eq!(positive_units(&serde_json::json!("128Mi")), Some(128 * 1024 * 1024));
         assert_eq!(positive_units(&serde_json::json!("1.1")), Some(2));
+        let padded = serde_json::json!("1.0000000000000000000000000000000Gi");
+        assert_eq!(cmp_exact(&padded, &serde_json::json!("1Gi")), Some(Ordering::Equal));
+        assert_eq!(positive_units(&padded), Some(1 << 30));
+        assert_eq!(positive_units(&serde_json::json!("1e-2100")), Some(1));
+        assert_eq!(positive_units(&serde_json::json!("8Ei")), None);
         assert_eq!(cmp_exact(&serde_json::json!("1e-40"), &high), Some(Ordering::Less));
         assert_eq!(
             cmp_exact(&serde_json::json!("1Gi"), &serde_json::json!("1024Mi")),

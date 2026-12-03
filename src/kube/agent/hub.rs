@@ -796,7 +796,7 @@ async fn feed_pods(api: Arc<ApiState>, node: String, tx: mpsc::Sender<Frame>, po
                 ("", resource @ ("configmaps" | "secrets" | "persistentvolumeclaims"))
                     if event.event != EventType::Deleted
                         && (resource != "persistentvolumeclaims"
-                            || (csi && super::csi::expansion::node_pending(&event.object))) =>
+                            || (csi && super::csi::expansion::node_resize_requested(&event.object))) =>
                 {
                     let ns = &event.key.namespace;
                     if !namespaces.get(ns).is_some_and(|n| *n > 0) {

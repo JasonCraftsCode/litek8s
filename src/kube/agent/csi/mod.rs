@@ -59,7 +59,7 @@ pub(super) struct NodeVolumes {
     drivers: tokio::sync::RwLock<BTreeMap<String, Arc<Driver>>>,
     operations: tokio::sync::Mutex<()>,
     /// Mounts whose last NodeExpandVolume returned FailedPrecondition.
-    expansion_blocked: Mutex<HashSet<(String, String, String)>>,
+    expansion_blocked: Mutex<BTreeMap<String, HashSet<String>>>,
     enabled_by_server: AtomicBool,
 }
 
@@ -70,7 +70,7 @@ impl NodeVolumes {
             journal: agent_dir.join("csi-mounts.json"),
             drivers: Default::default(),
             operations: Default::default(),
-            expansion_blocked: Mutex::new(HashSet::new()),
+            expansion_blocked: Default::default(),
             enabled_by_server: Default::default(),
         }
     }
@@ -367,6 +367,7 @@ impl NodeVolumes {
                 .await?;
                 journal[index].unpublished = true;
                 self.save(&journal)?;
+                self.clear_expansion_block(&mount, &journal);
                 let _ = std::fs::remove_dir(&mount.target);
             }
             let shared = journal.iter().enumerate().any(|(i, other)| {
@@ -393,7 +394,6 @@ impl NodeVolumes {
                 let _ = std::fs::remove_dir(&mount.staging);
             }
             journal.remove(index);
-            self.clear_expansion_block(&target);
             self.save(&journal)?;
         }
         Ok(())
