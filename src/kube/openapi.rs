@@ -1,11 +1,11 @@
 //! OpenAPI documents: `/openapi/v2` (JSON and the gnostic protobuf form) and
 //! `/openapi/v3` with one document per group version.
 //!
-//! The built-in types' definitions are upstream's (Kubernetes 1.33,
+//! The built-in types' definitions are upstream's (Kubernetes v1.37.3,
 //! `openapi/swagger.json`, definitions only), embedded gzipped by build.rs as
 //! compact JSON and as protobuf; custom resources' schemas are added per
 //! request. Nothing is kept in memory between requests: each one inflates
-//! what it needs (about 1 MB) and splices instead of building a JSON tree,
+//! what it needs and splices instead of building a JSON tree,
 //! one at a time (`RENDER`), so a burst of clients costs one request's
 //! memory, not one per client the allocator then keeps.
 //! Schema-driven clients need the definitions: client-go's `OpenAPISchema()`
@@ -354,6 +354,19 @@ mod tests {
         assert_eq!(gvk(sa), vec![("".into(), "v1".into(), "ServiceAccount".into())]);
         assert_eq!(gvk(&defs["io.k8s.api.rbac.v1.Role"]), vec![("rbac.authorization.k8s.io".into(), "v1".into(), "Role".into())]);
         assert_eq!(gvk(&defs["io.k8s.api.apps.v1.Deployment"])[0].2, "Deployment");
+        for (package, group, kind) in [
+            ("resource", "resource.k8s.io", "ResourceClaim"),
+            ("storage", "storage.k8s.io", "VolumeAttributesClass"),
+            ("storagemigration", "storagemigration.k8s.io", "StorageVersionMigration"),
+        ] {
+            assert_eq!(
+                gvk(&defs[&format!("io.k8s.api.{package}.v1.{kind}")]),
+                vec![(group.into(), "v1".into(), kind.into())],
+            );
+        }
+        let request = &defs["io.k8s.api.resource.v1.DeviceRequest"];
+        assert_eq!(request["properties"]["exactly"]["$ref"], "#/definitions/io.k8s.api.resource.v1.ExactDeviceRequest");
+        assert_eq!(request["properties"]["firstAvailable"]["x-kubernetes-list-type"], "atomic");
         let widget = &defs["com.example.v1.Widget"];
         assert_eq!(gvk(widget), vec![("example.com".into(), "v1".into(), "Widget".into())]);
         assert_eq!(widget["properties"]["metadata"]["$ref"], format!("#/definitions/{META_DEF}"));
@@ -424,6 +437,11 @@ mod tests {
         let item = items.as_list().unwrap()[0].as_message().unwrap().clone();
         assert_eq!(field(&item, "_ref").as_str(), Some("#/definitions/io.k8s.api.core.v1.ObjectReference"));
 
+        let migration = &defs["io.k8s.api.storagemigration.v1.StorageVersionMigrationStatus"];
+        let props = named(field(migration, "properties").as_message().unwrap());
+        assert_eq!(pb_extension(&props["conditions"], "x-kubernetes-list-type"), Some(json!("map")));
+        assert_eq!(pb_extension(&props["conditions"], "x-kubernetes-list-map-keys"), Some(json!(["type"])));
+
         let widget = &defs["com.example.v1.Widget"];
         assert_eq!(pb_extension(widget, "x-kubernetes-group-version-kind"), Some(json!([{"group": "example.com", "kind": "Widget", "version": "v1"}])));
         let props = named(field(widget, "properties").as_message().unwrap());
@@ -482,5 +500,33 @@ mod tests {
         assert_eq!(a, registry_hash(&registry, &[crd()]));
         let root = openapi_root(&registry, &[crd()]);
         assert_eq!(root["paths"]["apis/apps/v1"]["serverRelativeURL"], format!("/openapi/v3/apis/apps/v1?hash={a}"));
+    }
+
+    #[test]
+    fn v3_documents_keep_certificate_projections_and_both_certificate_versions() {
+        let registry = Registry::with_builtins();
+        let doc = |group, version| {
+            serde_json::from_slice::<Value>(&openapi_group_version(&registry, &[], group, version).unwrap()).unwrap()
+        };
+        let core = doc("", "v1");
+        let schemas = &core["components"]["schemas"];
+        let projection = &schemas["io.k8s.api.core.v1.VolumeProjection"]["properties"];
+        for (field, kind) in [
+            ("podCertificate", "PodCertificateProjection"),
+            ("clusterTrustBundle", "ClusterTrustBundleProjection"),
+        ] {
+            let name = format!("io.k8s.api.core.v1.{kind}");
+            assert_eq!(projection[field]["$ref"], format!("#/components/schemas/{name}"));
+            assert!(schemas[&name]["properties"].is_object());
+        }
+        for version in ["v1", "v1beta1"] {
+            let group = "certificates.k8s.io";
+            let certificates = doc(group, version);
+            let schemas = &certificates["components"]["schemas"];
+            for kind in ["ClusterTrustBundle", "PodCertificateRequest"] {
+                let name = format!("io.k8s.api.certificates.{version}.{kind}");
+                assert_eq!(gvk(&schemas[&name]), vec![(group.into(), version.into(), kind.into())]);
+            }
+        }
     }
 }

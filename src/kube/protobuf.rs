@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 const MAGIC: &[u8] = b"k8s\0";
 const META: &str = "k8s.io.apimachinery.pkg.apis.meta.v1";
 const APIEXT: &str = "k8s.io.apiextensions_apiserver.pkg.apis.apiextensions.v1";
+const ATTESTATION_VALUE: &str = "k8s.io.api.authentication.v1.AttestationValue";
 
 fn pool() -> &'static DescriptorPool {
     static POOL: OnceLock<DescriptorPool> = OnceLock::new();
@@ -126,6 +127,8 @@ fn to_json(msg: &DynamicMessage) -> Value {
             let raw = get("raw").or_else(|| get("Raw")).and_then(|v| v.as_bytes().cloned()).unwrap_or_default();
             serde_json::from_slice(&raw).unwrap_or(Value::Null)
         }
+        // AttestationValue is a named []string in Go, wrapped on the wire.
+        ATTESTATION_VALUE => scalar_or_nested(&get("items").expect("AttestationValue.items")),
         // apiextensions' JSON-schema types marshal to JSON by hand in Go.
         name if name == format!("{APIEXT}.JSON") => {
             let raw = get("raw").and_then(|v| v.as_bytes().cloned()).unwrap_or_default();
@@ -167,7 +170,7 @@ fn to_json(msg: &DynamicMessage) -> Value {
                     key.as_str(),
                     "x-kubernetes-embedded-resource" | "x-kubernetes-int-or-string" | "uniqueItems" | "exclusiveMaximum" | "exclusiveMinimum" | "nullable"
                 );
-                if (omit_false && v == json!(false)) || v == json!("") || v.is_null() {
+                if (omit_false && v == json!(false)) || v.is_null() || (v == json!("") && !is_pointer(name, &key)) {
                     continue;
                 }
                 out.insert(key, v);
@@ -178,13 +181,15 @@ fn to_json(msg: &DynamicMessage) -> Value {
             let mut out = Map::new();
             for (field, value) in msg.fields() {
                 let v = scalar_or_nested(value);
-                // gogo-protobuf always writes non-pointer strings, even empty
-                // ones; JSON omits them, and absent == "" for every field.
-                if v == json!("") || v.is_null() {
+                if v.is_null() {
                     continue;
                 }
-                // Zero scalars of non-pointer Go fields: JSON leaves them out.
-                if (v == json!(false) || v == json!(0)) && !field.is_list() && !field.is_map() && !is_pointer(msg.descriptor().full_name(), json_name(field.name())) {
+                let key = json_name(field.name());
+                // Generated Go serializers write zero-valued non-pointer
+                // scalars. A pointer preserves explicit false, 0, or "".
+                if (v == json!(false) || v == json!(0) || v == json!(""))
+                    && !is_pointer(msg.descriptor().full_name(), key)
+                {
                     continue;
                 }
                 // Embedded Go structs (`json:",inline"`) are a nested message
@@ -195,7 +200,7 @@ fn to_json(msg: &DynamicMessage) -> Value {
                     out.extend(inner.clone());
                     continue;
                 }
-                out.insert(json_name(field.name()).to_string(), v);
+                out.insert(key.to_string(), v);
             }
             Value::Object(out)
         }
@@ -313,6 +318,7 @@ fn scalar_matches(v: &Value, kind: prost_reflect::Kind) -> bool {
 fn opaque(desc: &MessageDescriptor) -> bool {
     let name = desc.full_name();
     name.starts_with(APIEXT)
+        || name == ATTESTATION_VALUE
         || name == "k8s.io.apimachinery.pkg.util.intstr.IntOrString"
         || name == "k8s.io.apimachinery.pkg.api.resource.Quantity"
         || name == "k8s.io.apimachinery.pkg.runtime.RawExtension"
@@ -375,6 +381,7 @@ fn is_pointer(message: &str, field: &str) -> bool {
     let short = message
         .strip_prefix("k8s.io.api.")
         .or_else(|| message.strip_prefix("k8s.io.apimachinery.pkg.apis."))
+        .or_else(|| message.strip_prefix("k8s.io.apiextensions_apiserver.pkg.apis."))
         .or_else(|| message.strip_prefix("k8s.io.kube_aggregator.pkg.apis."))
         .unwrap_or(message);
     super::proto_pointers::POINTER_FIELDS.binary_search(&format!("{short}.{field}").as_str()).is_ok()
@@ -447,6 +454,120 @@ mod tests {
         let mut out = MAGIC.to_vec();
         out.extend(unknown.encode_to_vec());
         out
+    }
+
+    // The fixtures below were encoded by the v1.37.3 upstream
+    // runtime/serializer/protobuf serializer using the pinned Go API types.
+    fn decode_upstream(wire: &str) -> Value {
+        decode(&base64::engine::general_purpose::STANDARD.decode(wire).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn decodes_stable_resource_and_migration_requests() {
+        let claim = decode_upstream(concat!(
+            "azhzAAojChJyZXNvdXJjZS5rOHMuaW8vdjESDVJlc291cmNlQ2xhaW0ScwocCgxzdGFibGUtY2xhaW0SABoAIgAqADIA",
+            "OABCABIlCiMKIQoEd2FudBIZCgdleGFtcGxlEggKBgoEdHJ1ZRoAIAAoABosCioKKAomCgR3YW50EgtleGFtcGxlLmNv",
+            "bRoEdGVzdCIDZGV2KABKBGRlbW8aACIA",
+        ));
+        assert_eq!(claim["apiVersion"], "resource.k8s.io/v1");
+        assert_eq!(claim["kind"], "ResourceClaim");
+        assert_eq!(claim["spec"]["devices"]["requests"][0], json!({
+            "name": "want",
+            "exactly": {
+                "deviceClassName": "example",
+                "adminAccess": false,
+                "selectors": [{"cel": {"expression": "true"}}],
+            },
+        }));
+        let allocation = &claim["status"]["allocation"]["devices"]["results"][0];
+        assert_eq!(allocation["adminAccess"], false);
+        assert_eq!(allocation["shareID"], "demo");
+        assert_eq!(unknown_fields("resource.k8s.io/v1", "ResourceClaim", &claim), Some(vec![]));
+
+        let migration = decode_upstream(concat!(
+            "azhzAAo1ChpzdG9yYWdlbWlncmF0aW9uLms4cy5pby92MRIXU3RvcmFnZVZlcnNpb25NaWdyYXRpb24SbQoiChJtaWdy",
+            "YXRlLWNvbmZpZ21hcHMSABoAIgAqADIAOABCABIQCg4KABIKY29uZmlnbWFwcxo1CjEKCVN1Y2NlZWRlZBIEVHJ1ZRgA",
+            "IggIkOaY2AYQACoIQ29tcGxldGUyCE1pZ3JhdGVkEgAaACIA",
+        ));
+        assert_eq!(migration["apiVersion"], "storagemigration.k8s.io/v1");
+        assert_eq!(migration["kind"], "StorageVersionMigration");
+        assert_eq!(migration["spec"]["resource"]["resource"], "configmaps");
+        assert_eq!(migration["status"]["conditions"][0]["lastTransitionTime"], "2026-11-25T01:00:00Z");
+        let mut old_shape = migration;
+        old_shape["spec"]["resource"]["version"] = json!("v1");
+        assert_eq!(
+            unknown_fields("storagemigration.k8s.io/v1", "StorageVersionMigration", &old_shape),
+            Some(vec!["spec.resource.version".into()]),
+        );
+    }
+
+    #[test]
+    fn decodes_token_request_attestations_as_arrays() {
+        let request = decode_upstream(concat!(
+            "azhzAAooChhhdXRoZW50aWNhdGlvbi5rOHMuaW8vdjESDFRva2VuUmVxdWVzdBJZChAKABIAGgAiACoAMgA4AEIAEj8K",
+            "B2V4YW1wbGUqFQoRZXhhbXBsZS5jb20vZW1wdHkSACodCg9leGFtcGxlLmNvbS9rZXkSCgoDb25lCgN0d28aBAoAEgAa",
+            "ACIA",
+        ));
+        assert_eq!(request["spec"]["attestations"], json!({
+            "example.com/key": ["one", "two"],
+            "example.com/empty": [],
+        }));
+        assert_eq!(unknown_fields("authentication.k8s.io/v1", "TokenRequest", &request), Some(vec![]));
+    }
+
+    #[test]
+    fn decodes_pod_certificate_and_trust_bundle_projections() {
+        let pod = decode_upstream(concat!(
+            "azhzAAoJCgJ2MRIDUG9kEvUBCiAKCXByb2plY3RlZBIAGgdkZWZhdWx0IgAqADIAOABCABK7AQp5CghpZGVudGl0eRJt",
+            "0gFqCkwySgoSZXhhbXBsZS5jb20vc2lnbmVyEglFQ0RTQVAyNTYYkBwiCWNyZWRzLnBlbSoAMgA6FwoQZXhhbXBsZS5j",
+            "b20vcm9sZRIDd2ViChoqGAoJcHVibGljLWNhIglyb290cy5wZW0oABIiCgN3ZWISB2J1c3lib3gqAEIAagByAIABAIgB",
+            "AJABAKIBABoAMgBCAEoAUgBYAGAAaACCAQCKAQCaAQDCAQAaEwoAGgAiACoAMgBKAFoAcgCIAQAaACIA",
+        ));
+        let sources = &pod["spec"]["volumes"][0]["projected"]["sources"];
+        assert_eq!(sources, &json!([
+            {"podCertificate": {
+                "signerName": "example.com/signer",
+                "keyType": "ECDSAP256",
+                "maxExpirationSeconds": 3600,
+                "credentialBundlePath": "creds.pem",
+                "userAnnotations": {"example.com/role": "web"},
+            }},
+            {"clusterTrustBundle": {
+                "name": "public-ca",
+                "optional": false,
+                "path": "roots.pem",
+            }},
+        ]));
+        assert_eq!(unknown_fields("v1", "Pod", &pod), Some(vec![]));
+    }
+
+    #[test]
+    fn decodes_pod_certificate_requests_in_both_versions() {
+        let stable = decode_upstream(concat!(
+            "azhzAAovChZjZXJ0aWZpY2F0ZXMuazhzLmlvL3YxEhVQb2RDZXJ0aWZpY2F0ZVJlcXVlc3QSoQEKFQoAEgV0ZXN0LRoA",
+            "IgAqADIAOABCABJmChJleGFtcGxlLmNvbS9zaWduZXISA3dlYhoHcG9kLXVpZCIHZGVmYXVsdCoGc2EtdWlkMgZ3b3Jr",
+            "ZXI6CG5vZGUtdWlkQJAcWhcKEGV4YW1wbGUuY29tL3JvbGUSA3dlYmIDAQIDGiASACIICJDmmNgGEAAqCAjw+JjYBhAA",
+            "MggIoIKZ2AYQABoAIgA=",
+        ));
+        let beta = decode_upstream(concat!(
+            "azhzAAo0ChtjZXJ0aWZpY2F0ZXMuazhzLmlvL3YxYmV0YTESFVBvZENlcnRpZmljYXRlUmVxdWVzdBKhAQoVCgASBXRl",
+            "c3QtGgAiACoAMgA4AEIAEmYKEmV4YW1wbGUuY29tL3NpZ25lchIDd2ViGgdwb2QtdWlkIgdkZWZhdWx0KgZzYS11aWQy",
+            "BndvcmtlcjoIbm9kZS11aWRAkBxaFwoQZXhhbXBsZS5jb20vcm9sZRIDd2ViYgMBAgMaIBIAIggIkOaY2AYQACoICPD4",
+            "mNgGEAAyCAiggpnYBhAAGgAiAA==",
+        ));
+        assert_eq!(stable["apiVersion"], "certificates.k8s.io/v1");
+        assert_eq!(beta["apiVersion"], "certificates.k8s.io/v1beta1");
+        for object in [&stable, &beta] {
+            let gv = object["apiVersion"].as_str().unwrap();
+            assert_eq!(object["kind"], "PodCertificateRequest");
+            assert_eq!(unknown_fields(gv, "PodCertificateRequest", object), Some(vec![]));
+        }
+        assert_eq!(stable["spec"], beta["spec"]);
+        assert_eq!(stable["status"], beta["status"]);
+        assert_eq!(stable["spec"]["maxExpirationSeconds"], 3600);
+        assert_eq!(stable["spec"]["stubPKCS10Request"], "AQID");
+        assert_eq!(stable["spec"]["unverifiedUserAnnotations"], json!({"example.com/role": "web"}));
+        assert_eq!(stable["status"]["beginRefreshAt"], "2026-11-25T01:40:00Z");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Compile the vendored Kubernetes .proto files (proto/) into a descriptor set
+//! Compile the vendored Kubernetes v1.37.3 API protos into a descriptor set
 //! the API server embeds to decode protobuf request bodies, which kubectl
 //! sends for built-in types. protox is pure Rust, so no protoc is needed.
 //!
@@ -90,6 +90,8 @@ fn main() {
     let root = Path::new("proto");
     println!("cargo:rerun-if-changed=proto");
     let mut files = Vec::new();
+    // Includes stable resource and storagemigration schemas and imports such
+    // as scheduling/v1alpha3, which batch/v1 references.
     collect(&root.join("k8s.io"), root, &mut files);
     files.sort();
     let mut compiler = protox::Compiler::new([root]).expect("protox include path");

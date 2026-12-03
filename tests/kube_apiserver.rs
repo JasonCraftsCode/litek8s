@@ -26,14 +26,16 @@ async fn call(addr: &str, method: &str, path: &str, content_type: &str, body: &s
     call_accept(addr, method, path, "application/json", content_type, body).await
 }
 
-async fn call_accept(addr: &str, method: &str, path: &str, accept: &str, content_type: &str, body: &str) -> Result<(u16, Value)> {
+async fn call_accept(addr: &str, method: &str, path: &str, accept: &str, content_type: &str, body: impl AsRef<[u8]>) -> Result<(u16, Value)> {
     let mut stream = TcpStream::connect(addr).await?;
+    let body = body.as_ref();
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: {accept}\r\n\
-         Content-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+         Content-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     stream.write_all(request.as_bytes()).await?;
+    stream.write_all(body).await?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await?;
     let text = String::from_utf8_lossy(&raw);
@@ -89,6 +91,64 @@ async fn discovery_and_default_objects() -> Result<()> {
     assert_eq!(code, 200);
     let (_, svc) = get(&addr, "/api/v1/namespaces/default/services/kubernetes").await?;
     assert_eq!(svc["spec"]["clusterIP"], "10.43.0.1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn refreshed_schemas_accept_legacy_protobuf_and_wal_objects() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let dir = tempfile::tempdir()?;
+    // Exact Namespace and Deployment WAL records from the pre-refresh L1
+    // ssa_builtin_lists case on revision 5e3332f.
+    std::fs::write(dir.path().join("objects.wal"), include_bytes!("fixtures/schema_refresh_legacy.wal"))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let state = Arc::new(ApiState::open(Some(dir.path()), addr.clone(), false)?);
+    let server = tokio::spawn(serve_listener(state, listener));
+    let path = "/apis/apps/v1/namespaces/compat-ssa-builtin-lists/deployments/web";
+    let (code, legacy) = get(&addr, path).await?;
+    assert_eq!(code, 200, "{legacy}");
+    assert_eq!(legacy["metadata"]["resourceVersion"], "209");
+
+    let (_, root) = get(&addr, "/openapi/v3").await?;
+    let doc = root["paths"]["apis/apps/v1"]["serverRelativeURL"].as_str().unwrap();
+    let (code, openapi) = get(&addr, doc).await?;
+    assert_eq!(code, 200, "{openapi}");
+    assert_eq!(openapi["components"]["schemas"]["io.k8s.api.core.v1.PodSpec"]["properties"]["hostnameOverride"]["type"], "string");
+
+    let path = format!("{path}?fieldManager=bob&fieldValidation=Strict");
+    let media = "application/apply-patch+yaml";
+    let apply = |spec: Value| json!({
+        "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"},
+        "spec": {"template": {"spec": spec}},
+    }).to_string();
+    let (code, invalid) = call(&addr, "PATCH", &path, media, &apply(json!({"hostnameOveride": "web"}))).await?;
+    assert_eq!(code, 400, "{invalid}");
+    assert!(invalid["message"].as_str().unwrap().contains("spec.template.spec.hostnameOveride"));
+    let (code, applied) = call(&addr, "PATCH", &path, media, &apply(json!({"hostnameOverride": "web"}))).await?;
+    assert_eq!(code, 200, "{applied}");
+    assert_eq!(applied["metadata"]["uid"], legacy["metadata"]["uid"]);
+    assert_eq!(applied["spec"]["replicas"], 0);
+    assert_eq!(applied["spec"]["template"]["spec"]["hostnameOverride"], "web");
+    assert_eq!(applied["spec"]["template"]["spec"]["containers"], legacy["spec"]["template"]["spec"]["containers"]);
+    let (code, conflict) = call(&addr, "PATCH", &path, media, &apply(json!({"containers": [{"name": "app", "image": "nginx:1.28"}]}))).await?;
+    assert_eq!(code, 409, "{conflict}");
+    assert!(conflict["message"].as_str().unwrap().contains("alice"));
+
+    // Encoded by the upstream v1.33.13 protobuf serializer. An explicit
+    // empty storageClassName opts out of default StorageClass assignment.
+    let wire = STANDARD.decode(concat!(
+        "azhzAAobCgJ2MRIVUGVyc2lzdGVudFZvbHVtZUNsYWltElEKIgoLbGVnYWN5LXdpcmUSABoH",
+        "ZGVmYXVsdCIAKgAyADgAQgASJwoNUmVhZFdyaXRlT25jZRISEhAKB3N0b3JhZ2USBQoDMUdpGgAqABoCCgAaACIA",
+    ))?;
+    let claims = "/api/v1/namespaces/default/persistentvolumeclaims";
+    let (code, claim) = call_accept(&addr, "POST", claims, "application/json", "application/vnd.kubernetes.protobuf", &wire).await?;
+    assert_eq!(code, 201, "{claim}");
+    assert_eq!(claim["spec"]["storageClassName"], "");
+    assert_eq!(claim["spec"]["resources"]["requests"]["storage"], "1Gi");
+    assert_eq!(get(&addr, &format!("{claims}/legacy-wire")).await?.1, claim);
+    server.abort();
     Ok(())
 }
 
