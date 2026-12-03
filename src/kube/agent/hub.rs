@@ -688,7 +688,7 @@ fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool, 
                 existing
             }
         }
-        None => crate::kube::join::create_agent_node(api, node.clone(), provided_ip)?,
+        None => crate::kube::join::create_agent_node(api, node.clone(), provided_ip, Default::default())?,
     };
     let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
     let status = node_status(api, &current, status);
