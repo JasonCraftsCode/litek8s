@@ -112,8 +112,31 @@ pub(crate) fn logical(group: &str, own: Option<&Value>, peer: Option<&Value>) ->
                 object["metadata"][field] = value.clone();
             }
         }
+        carry_deletion_propagation(other, &mut object);
     }
     Some(object)
+}
+
+/// Preserve GC propagation from the deleting row when an unmarked peer has
+/// a strictly newer version. Equal revisions keep the core Event's policy.
+pub(super) fn carry_deletion_propagation(marked: &Value, unmarked: &mut Value) {
+    if resource_version(marked) >= resource_version(unmarked) {
+        return;
+    }
+    let is_propagation = |value: &Value| {
+        matches!(value.as_str(), Some("orphan" | "foregroundDeletion"))
+    };
+    let Some(original) = marked.pointer("/metadata/finalizers").and_then(Value::as_array) else {
+        return;
+    };
+    let mut propagation = original.iter().filter(|value| is_propagation(value)).peekable();
+    if propagation.peek().is_none() {
+        return;
+    }
+    let mut finalizers = unmarked["metadata"]["finalizers"].as_array().cloned().unwrap_or_default();
+    finalizers.retain(|value| !is_propagation(value));
+    finalizers.extend(propagation.cloned());
+    unmarked["metadata"]["finalizers"] = Value::Array(finalizers);
 }
 
 pub(super) type RawPair = [Option<Arc<[u8]>>; 2];

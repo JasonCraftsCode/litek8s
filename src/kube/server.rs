@@ -4573,6 +4573,7 @@ impl ApiState {
                 // Only the peer has recorded deletion. Leave its finalizers
                 // for GC and Event reconciliation.
                 copy_event_deletion_meta(peer, old["metadata"].as_object_mut().unwrap());
+                events::carry_deletion_propagation(peer, &mut old);
                 return Ok(json_response(StatusCode::OK, &self.event_api_version(rt, old)));
             }
         }
@@ -7105,11 +7106,12 @@ impl ApiState {
             if view.peer_authoritative
                 && (!peer_deleting || finalizer_list(&event) != finalizer_list(peer))
             {
-                // Keep the authoritative payload and finalizers when
-                // propagating the other copy's durable deletion intent. Both observations
-                // must still hold when the source is updated.
+                // Keep the authoritative payload and user finalizers.
                 let mut reconciled = events::convert(&key.group, peer.clone());
                 copy_event_deletion_meta(&event, reconciled["metadata"].as_object_mut().unwrap());
+                if !peer_deleting {
+                    events::carry_deletion_propagation(&event, &mut reconciled);
+                }
                 let (precondition, absent) = self.peer_mutation_guard(None, Some(&view))?;
                 event = self.commit_guarded(
                     MutationKind::Update,
@@ -9926,14 +9928,15 @@ mod tests {
                 "metadata":{"name":"held", "namespace":"default", "uid":"owner"}});
             let alternate_event = events::convert(&alternate.group, core_event.clone());
             core_event["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
-            core_event["metadata"]["finalizers"] = json!(["foregroundDeletion"]);
+            core_event["metadata"]["finalizers"] = json!(["orphan"]);
             let marked = api.store.create(core.clone(), core_event).unwrap();
             let mut alternate_event = alternate_event;
+            alternate_event["note"] = json!("newer payload");
             if !same_uid {
                 alternate_event["metadata"]["uid"] = json!("other-owner");
             }
             let unmarked = api.store.create(alternate.clone(), alternate_event).unwrap();
-            let req = event_request(Method::DELETE, json!({"propagationPolicy":"Orphan"}));
+            let req = event_request(Method::DELETE, json!({"propagationPolicy":"Foreground"}));
             let rt = api.builtin(&alternate.group, "events");
             let response = api.delete(&rt, Some("default"), "held", &req).await;
             assert_eq!(api.store.get(&core).unwrap(), marked);
@@ -9942,11 +9945,38 @@ mod tests {
                 let result: Value = serde_json::from_slice(&response?.into_body().collect().await?.to_bytes())?;
                 assert_eq!(current, unmarked);
                 assert_eq!(result["metadata"]["deletionTimestamp"], marked["metadata"]["deletionTimestamp"]);
+                assert_eq!(result["metadata"]["finalizers"], json!(["orphan"]));
+
+                let dependent = ObjectKey::new("", "configmaps", "default", "dependent");
+                api.store.create(dependent.clone(), json!({
+                    "apiVersion":"v1", "kind":"ConfigMap", "metadata":{
+                        "name":"dependent", "namespace":"default", "uid":"dependent-uid",
+                        "ownerReferences":[{"apiVersion":"v1", "kind":"Event", "name":"held", "uid":"owner",
+                            "blockOwnerDeletion":true}]
+                    }
+                })).unwrap();
+                assert_eq!(api.get_logical_object(&alternate).unwrap()["metadata"]["finalizers"], json!(["orphan"]));
+                api.reconcile_event_delete("default", "held")?;
+                for key in [&core, &alternate] {
+                    let observed = api.store.get(key).context("deletion reconciliation discarded the Event")?;
+                    assert_eq!(observed["metadata"]["finalizers"], json!(["orphan"]));
+                }
+                assert_eq!(api.get_logical_object(&alternate).unwrap()["note"], "newer payload");
+                let controllers = tokio::spawn(super::super::controllers::run(api.clone()));
+                let done = tokio::time::timeout(Duration::from_secs(5), async {
+                    while api.store.get(&core).is_some() || api.store.get(&alternate).is_some() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await;
+                controllers.abort();
+                done.context("controllers did not finish the orphaned Event deletion")?;
+                let dependent = api.store.get(&dependent).context("orphaned dependent was deleted")?;
+                assert_eq!(dependent["metadata"]["ownerReferences"], json!([]));
             } else {
                 // The existing mirror conflict follows the committed local mark.
                 assert_eq!(response.unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
                 assert_eq!(current["metadata"]["uid"], "other-owner");
-                assert_eq!(current["metadata"]["finalizers"], json!(["orphan"]));
+                assert_eq!(current["metadata"]["finalizers"], json!(["foregroundDeletion"]));
             }
         }
         Ok(())
