@@ -48,7 +48,7 @@ impl TokenSigner {
     /// in memory without a data directory.
     pub fn load_or_create(data_dir: Option<&Path>) -> Result<Self> {
         let path = data_dir.map(|d| d.join("sa.key"));
-        let stored = path.as_ref().map(std::fs::read).transpose();
+        let stored = path.as_deref().map(super::server::read_private).transpose();
         let pkcs8 = match stored {
             Ok(Some(bytes)) => bytes,
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error).context("read service account signing key"),

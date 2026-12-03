@@ -36,14 +36,14 @@ pub(super) fn decide(api: &ApiState, user: &UserInfo, attrs: &Attributes) -> Opt
         | ("node.k8s.io", "runtimeclasses", "", "get") => {
             exists && super::agent::hub::referenced_object(api, node, resource, &attrs.namespace, &attrs.name)
         }
-        ("", "pods" | "nodes" | "secrets" | "configmaps" | "serviceaccounts" | "persistentvolumeclaims" | "persistentvolumes", _, _)
-        | ("node.k8s.io", "runtimeclasses", _, _) => false,
-        _ => return None,
+        ("coordination.k8s.io", "leases", "", "get" | "update" | "patch" | "delete") => {
+            exists && attrs.namespace == "kube-node-lease" && attrs.name == node
+        }
+        ("", "serviceaccounts", "token", "create") => exists
+            && super::agent::hub::referenced_object(api, node, resource, &attrs.namespace, &attrs.name),
+        _ => false,
     };
-    Some(Decision {
-        allowed,
-        reason: if allowed { "Node authorizer: assigned object" } else { "Node authorizer: object is outside the current node scope" }.into(),
-    })
+    allowed.then(|| Decision { allowed: true, reason: "Node authorizer: assigned object".into() })
 }
 
 pub(super) fn restrict_update(
@@ -82,7 +82,11 @@ pub(super) fn restrict_update(
             }
         }
         ("", "pods", Some("status")) if s(old, "/spec/nodeName") == node => {
-            if old.get("spec") != new.get("spec") {
+            if old.get("spec") != new.get("spec")
+                || ["uid", "labels", "annotations", "ownerReferences", "finalizers"]
+                    .iter().any(|field| old["metadata"][field] != new["metadata"][field])
+                || !new["status"].is_object()
+            {
                 return Err(reject());
             }
             let mut conditions: Vec<Value> = util::conditions_of(new).into_iter()

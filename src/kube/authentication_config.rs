@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::cel::{self, Env, Program, Val, check::{Ty, Var}};
 use super::rbac::UserInfo;
-use super::token_auth::{Oidc, OidcConfig};
+use super::token_auth::{AuthenticatedToken, Oidc, OidcConfig};
 
 const MAX_FILE: usize = 256 * 1024;
 const MAX_EXPRESSION: usize = 4096;
@@ -275,6 +275,8 @@ impl JwtAuthenticator {
         ensure!(valid_url(&issuer.url), "JWT issuer must be an HTTPS URL");
         ensure!(!issuer.audiences.is_empty() && issuer.audiences.iter().all(|a| !a.is_empty()),
             "JWT issuers require nonempty audiences");
+        ensure!(issuer.audiences.iter().collect::<HashSet<_>>().len() == issuer.audiences.len(),
+            "JWT issuer audiences must be unique");
         ensure!(match issuer.audience_match_policy.as_deref() {
             Some("MatchAny") => true,
             None => issuer.audiences.len() == 1,
@@ -294,6 +296,12 @@ impl JwtAuthenticator {
         let user_rules = jwt.user_validation_rules.into_iter()
             .map(|rule| compile(&rule.expression, "user", &[Ty::Bool])).collect::<Result<_>>()?;
         let mappings = jwt.claim_mappings;
+        ensure!(mappings.username.claim.is_none() || mappings.username.prefix.is_some(),
+            "JWT username claim mappings require an explicit prefix");
+        ensure!(mappings.groups.as_ref().is_none_or(|mapping| mapping.claim.is_none() || mapping.prefix.is_some()),
+            "JWT group claim mappings require an explicit prefix");
+        ensure!(mappings.uid.as_ref().is_none_or(|mapping| mapping.prefix.is_none()),
+            "JWT UID mappings do not support prefixes");
         let many = [Ty::Str, Ty::List(Box::new(Ty::Str)), Ty::List(Box::new(Ty::Dyn))];
         let mut keys = HashSet::new();
         let extra = mappings.extra.into_iter().map(|extra| {
@@ -317,10 +325,14 @@ impl JwtAuthenticator {
         })
     }
 
-    pub(super) async fn authenticate(&self, token: &str) -> Result<UserInfo, String> {
+    pub(super) async fn authenticate(&self, token: &str, wanted: Option<&[&str]>) -> Result<AuthenticatedToken, String> {
         let claims = self.oidc.verified_claims(token).await?;
         self.oidc.check_claims(&claims, super::token_auth::now())?;
-        self.map_identity(&claims)
+        let audiences = self.oidc.matched_audiences(&claims, wanted);
+        if audiences.is_empty() {
+            return Err("JWT is not valid for the requested audiences".into());
+        }
+        Ok(AuthenticatedToken { user: self.map_identity(&claims)?, audiences })
     }
 
     fn map_identity(&self, claims: &Value) -> Result<UserInfo, String> {
@@ -336,9 +348,14 @@ impl JwtAuthenticator {
                 return Err("JWT claim validation failed".into());
             }
         }
-        if matches!(&self.username, ValueMapping::Claim { key, .. } if key == "email")
-            && claims.get("email_verified") != Some(&Value::Bool(true))
-        {
+        let maps_email = matches!(&self.username, ValueMapping::Claim { key, .. } if key == "email")
+            || (claims.get("email").is_some_and(|email| !email.is_null()) && (
+                matches!(&self.username, ValueMapping::Expression(_))
+                || matches!(&self.groups, Some(ValueMapping::Expression(_)))
+                || matches!(&self.uid, Some(ValueMapping::Expression(_)))
+                || !self.extra.is_empty()
+            ));
+        if maps_email && claims.get("email_verified") != Some(&Value::Bool(true)) {
             return Err("JWT email is not verified".into());
         }
         let mut resolve = |mapping: &ValueMapping| mapping.resolve(claims, &mut env, &mut budget);
@@ -365,7 +382,10 @@ impl JwtAuthenticator {
             }
         }
         let user = UserInfo { username, uid, groups, extra };
-        let mut env = Env { vars: BTreeMap::from([("user".into(), Val::from_json(&user.to_json()))]), ..Default::default() };
+        let mapped = serde_json::json!({
+            "username": user.username, "uid": user.uid, "groups": user.groups, "extra": user.extra,
+        });
+        let mut env = Env { vars: BTreeMap::from([("user".into(), Val::from_json(&mapped))]), ..Default::default() };
         for rule in &self.validate_user {
             if !matches!(env.eval_budgeted(rule, &mut budget), Ok(Val::Bool(true))) {
                 return Err("JWT user validation failed".into());
@@ -384,5 +404,38 @@ fn strings(value: Val) -> Result<Vec<String>, String> {
             _ => Err("JWT mapping must return strings".into()),
         }).collect(),
         _ => Err("JWT mapping must return a string or list of strings".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn issuer_mappings_cannot_create_admin_groups_and_see_complete_user_fields() {
+        let active = Active::parse(br#"
+apiVersion: apiserver.config.k8s.io/v1beta1
+kind: AuthenticationConfiguration
+jwt:
+- issuer:
+    url: https://issuer.example
+    audiences: [cli, extension]
+    audienceMatchPolicy: MatchAny
+  claimMappings:
+    username: {claim: sub, prefix: 'external:'}
+    groups: {claim: groups, prefix: ''}
+  userValidationRules:
+  - expression: "user.uid == '' && size(user.extra) == 0"
+"#).unwrap();
+        let issuer = active.issuer("https://issuer.example").unwrap();
+        let claims = json!({"sub": "alice", "groups": ["operators"], "aud": ["cli", "other"]});
+        let user = issuer.map_identity(&claims).unwrap();
+        assert_eq!(user.username, "external:alice");
+        assert_eq!(issuer.oidc.matched_audiences(&claims, Some(&["other", "cli"])), ["cli"]);
+        assert!(issuer.oidc.matched_audiences(&claims, Some(&["other", "extension"])).is_empty());
+        assert!(issuer.map_identity(&json!({
+            "sub": "alice", "groups": [crate::kube::tls::ADMIN_GROUP],
+        })).is_err());
     }
 }

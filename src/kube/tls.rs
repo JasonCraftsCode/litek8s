@@ -52,6 +52,8 @@ struct Stored {
     ca_der: String,
     cert_der: String,
     key_der: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_ca_seed: Option<String>,
 }
 
 pub struct ServerTls {
@@ -73,24 +75,26 @@ pub struct ServerTls {
 pub const RAFT_ALPN: &[u8] = b"litek8s-raft";
 
 pub(crate) fn stored_ca(data_dir: &Path) -> Result<String> {
-    let stored: Stored = serde_json::from_slice(&std::fs::read(data_dir.join("tls.json"))?)?;
+    let stored: Stored = serde_json::from_slice(&super::server::read_private(&data_dir.join("tls.json"))?)?;
     Ok(stored.ca_pem)
 }
 
 impl ServerTls {
     /// The serving certificate from `<data_dir>/tls.json` (created if
-    /// missing) and the client and front-proxy CAs derived from the cluster signer.
+    /// missing), the human client CA, and the front-proxy certificate.
     pub fn load_or_create(data_dir: Option<&Path>, signer: &super::sa_token::TokenSigner) -> Result<Self> {
         if let Some(dir) = data_dir {
             std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
         }
         let path = data_dir.map(|d| d.join("tls.json"));
         let existing: Option<Stored> = match path.as_ref().filter(|p| p.exists()) {
-            Some(p) => Some(serde_json::from_slice(&std::fs::read(p)?).with_context(|| format!("failed to read {}", p.display()))?),
+            Some(p) => Some(serde_json::from_slice(&super::server::read_private(p)?)
+                .with_context(|| format!("failed to read {}", p.display()))?),
             None => None,
         };
         // Certificates from before the authority key identifier was added are
         // rejected by strict verifiers (Python 3.13's ssl): make new ones.
+        let previous_client_seed = existing.as_ref().map(|stored| stored.client_ca_seed.clone());
         let existing = match existing {
             Some(stored) => {
                 let cert = base64::engine::general_purpose::STANDARD.decode(&stored.cert_der)
@@ -105,7 +109,10 @@ impl ServerTls {
         let stored = match existing {
             Some(s) => s,
             None => {
-                let fresh = generate()?;
+                let mut fresh = generate()?;
+                if let Some(seed) = previous_client_seed {
+                    fresh.client_ca_seed = seed;
+                }
                 if let Some(p) = &path {
                     super::server::write_private(p, &serde_json::to_vec(&fresh)?)?;
                 }
@@ -131,7 +138,12 @@ impl ServerTls {
         let cert = CertificateDer::from(b64.decode(&stored.cert_der)?);
         let ca = CertificateDer::from(b64.decode(&stored.ca_der)?);
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(b64.decode(&stored.key_der)?));
-        let client_ca_seed = signer.seed("client-ca");
+        // The optional seed keeps pre-existing client certificates valid on mixed-version upgrades.
+        let client_ca_seed = match stored.client_ca_seed {
+            Some(seed) => b64.decode(seed)?.try_into()
+                .map_err(|_| anyhow::anyhow!("invalid client CA seed in the serving identity"))?,
+            None => signer.seed("client-ca"),
+        };
         let client_ca = ClientCa::derive(client_ca_seed)?;
         let proxy_ca = ClientCa::derive_named(
             signer.seed("aggregation-front-proxy-ca"),
@@ -139,7 +151,7 @@ impl ServerTls {
         )?;
         // Recognize the earlier managed bundle so upgrades can replace it.
         let legacy_seed = ring::hmac::sign(
-            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &client_ca_seed),
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &signer.seed("client-ca")),
             b"litek8s metrics front proxy CA",
         );
         let legacy_proxy_ca = ClientCa::derive_named(
@@ -261,8 +273,8 @@ pub(crate) fn renew_kubeconfig(data: &Path, output: &Path, server: &str, recover
     let uri: hyper::Uri = server.parse().context("invalid HTTPS server URL")?;
     anyhow::ensure!(uri.scheme_str() == Some("https") && uri.authority().is_some_and(|authority| !authority.as_str().contains('@'))
         && uri.query().is_none(), "use a verified HTTPS server URL");
-    let stored: Stored = serde_json::from_slice(&std::fs::read(data.join("tls.json"))?)?;
-    let signer = super::sa_token::TokenSigner::from_key(&std::fs::read(data.join("sa.key"))?)?;
+    let stored: Stored = serde_json::from_slice(&super::server::read_private(&data.join("tls.json"))?)?;
+    let signer = super::sa_token::TokenSigner::from_key(&super::server::read_private(&data.join("sa.key"))?)?;
     let tls = ServerTls::from_stored(stored, None, &signer)?;
     if let Some(parent) = output.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -273,15 +285,13 @@ pub(crate) fn renew_kubeconfig(data: &Path, output: &Path, server: &str, recover
 
 /// The user of the admin kubeconfig.
 pub const ADMIN_USER: &str = "system:admin";
-pub(super) const ADMIN_GROUP: &str = "litek8s:administrators";
+pub(super) const ADMIN_GROUP: &str = "system:litek8s:administrators";
 pub(crate) const METRICS_PROXY_USER: &str = "front-proxy-client";
 
 /// The CA that signs client certificates (kube-apiserver's
-/// `--client-ca-file`). Its Ed25519 key comes from a seed (a hash of the
-/// service account key, which HA servers share), so it is the same on
-/// every server without being stored; the certificate is deterministic
-/// too. Written to `<data dir>/client-ca.{crt,key}` for operators who sign
-/// their own users' certificates.
+/// `--client-ca-file`). Its Ed25519 key and certificate are deterministic
+/// across servers with the same seed. The human CA is also exported to
+/// `<data dir>/client-ca.{crt,key}`.
 pub struct ClientCa {
     issuer: rcgen::Certificate,
     key: KeyPair,
@@ -346,9 +356,11 @@ impl ClientCa {
         Ok((cert.pem(), key.serialize_pem()))
     }
 
-    pub(super) fn issue_kubelet(&self, node: &str) -> Result<(String, String)> {
+    pub(super) fn issue_kubelet(&self, node: &str, ips: &[std::net::IpAddr]) -> Result<(String, String)> {
         let key = KeyPair::generate()?;
-        let mut params = CertificateParams::new(vec![node.to_owned()])?;
+        let mut names = vec![node.to_owned()];
+        names.extend(ips.iter().map(ToString::to_string));
+        let mut params = CertificateParams::new(names)?;
         params.distinguished_name.push(DnType::CommonName, node);
         params.use_authority_key_identifier_extension = true;
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -369,13 +381,13 @@ impl ClientCa {
             std::fs::write(&crt, &pem).with_context(|| format!("failed to write {}", crt.display()))?;
         }
         let key_pem = self.key.serialize_pem();
-        if std::fs::read_to_string(&key).ok().as_deref() != Some(key_pem.as_str()) {
-            super::server::write_private(&key, key_pem.as_bytes())?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600));
+        match super::server::read_private(&key) {
+            Ok(current) if current == key_pem.as_bytes() => {}
+            Ok(_) => super::server::write_private(&key, key_pem.as_bytes())?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                super::server::write_private(&key, key_pem.as_bytes())?;
+            }
+            Err(err) => return Err(err).with_context(|| format!("read {}", key.display())),
         }
         Ok(())
     }
@@ -599,7 +611,12 @@ fn generate() -> Result<Stored> {
     let cert = params.signed_by(&server_key, &ca, &ca_key)?;
 
     let b64 = base64::engine::general_purpose::STANDARD;
+    use ring::rand::SecureRandom;
+    let mut client_ca_seed = [0; 32];
+    ring::rand::SystemRandom::new().fill(&mut client_ca_seed)
+        .map_err(|_| anyhow::anyhow!("generate the human client CA seed"))?;
     Ok(Stored {
+        client_ca_seed: Some(b64.encode(client_ca_seed)),
         ca_pem: ca.pem(),
         ca_der: b64.encode(ca.der()),
         cert_der: b64.encode(cert.der()),

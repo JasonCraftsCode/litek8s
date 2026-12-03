@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
 
 use super::encryption::{self, Encryption};
@@ -436,6 +437,7 @@ pub struct Store {
     committed: tokio::sync::Notify,
     /// Local generation of the APF configuration snapshot.
     apf_changes: tokio::sync::watch::Sender<u64>,
+    rbac_generation: AtomicU64,
 }
 
 pub(crate) struct ApfSnapshot {
@@ -509,6 +511,7 @@ impl Store {
             replicator: OnceLock::new(),
             committed: tokio::sync::Notify::new(),
             apf_changes: tokio::sync::watch::Sender::new(0),
+            rbac_generation: AtomicU64::new(0),
         })
     }
 
@@ -558,6 +561,10 @@ impl Store {
     pub(super) fn make_wal_appender_read_only_at(&self, rv: u64) {
         let mut inner = self.inner.lock().unwrap();
         inner.wal.as_mut().unwrap().read_only_at = Some(rv);
+    }
+
+    pub(super) fn rbac_generation(&self) -> u64 {
+        self.rbac_generation.load(Ordering::Acquire)
     }
 
     pub fn current_rv(&self) -> u64 {
@@ -1022,6 +1029,7 @@ impl Store {
         inner.history_bytes = 0;
         inner.events = broadcast::channel(FEED_CAPACITY).0;
         self.apf_changes.send_modify(|generation| *generation += 1);
+        self.rbac_generation.fetch_add(1, Ordering::Release);
         drop(inner);
         self.committed.notify_waiters();
     }
@@ -1165,6 +1173,9 @@ impl Store {
         };
         if key.group == super::apf::GROUP {
             self.apf_changes.send_modify(|generation| *generation += 1);
+        }
+        if key.group == super::rbac::GROUP {
+            self.rbac_generation.fetch_add(1, Ordering::Release);
         }
 
         let object_count = inner.objects.len();

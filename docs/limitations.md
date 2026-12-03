@@ -2,35 +2,15 @@
 
 Honest list; more in [skills/litek8s/references/differences.md](../skills/litek8s/references/differences.md).
 
-- **Authentication and RBAC are simpler than upstream's.** `litek8s
-  apiserver` (and so `install server`, `cluster apply`) authenticates
-  clients and enforces RBAC by default (`--authorization-mode RBAC`): service
-  account tokens, client certificates signed by the cluster's client CA (CN
-  user, O groups; the kubeconfig it writes is `system:admin` in
-  `system:masters`), the join token (an administrator's credential, for servers) and the agent
-  token (nodes only); your users from static tokens (`--token-auth-file`),
-  an OIDC issuer (`--oidc-*`) or a token webhook, with kube-apiserver's
-  flags ([auth.md](auth.md#who-is-who)).
-  Anonymous requests reach only `/healthz`, `/livez`, `/readyz`, `/version`
-  and the OIDC discovery documents; everything else gets 401.
-  `--authorization-mode RBAC-audit` decides, logs (`RBAC-audit: DENY ...`,
-  and each user's first use of a verb and resource as `ALLOW`) and allows,
-  to find the RBAC a cluster's charts lack before enforcing;
-  `AlwaysAllow` is the old behavior. Dev clusters (`litek8s dev`) stay
-  AlwaysAllow on `127.0.0.1`. Missing next to upstream: the structured
-  authentication configuration (several OIDC issuers, CEL claim mappings);
-  the Node and ABAC authorizers (the nodes'
-  agents talk to the server over their own authenticated connection);
-  client certificate revocation (certificates are valid for ten years; to
-  cut one off, rotate the client CA by replacing `<data-dir>/sa.key`, which
-  also invalidates every service account token). Front-proxy identity requires verified
-  backend TLS. The escalation check compares rules
-  one by one (a role whose verbs are covered by several of the author's
-  rules together may be refused). Sign your own users' certificates with
-  `<data-dir>/client-ca.{crt,key}` (an Ed25519 CA; `extendedKeyUsage =
-  clientAuth`). Keep the API port (and the Raft port, 6444) off untrusted
-  networks anyway. Upgrading a cluster made with an earlier release, and
-  fixing 401/403: [auth.md](auth.md).
+- **Authentication and RBAC.** Servers and new dev clusters enforce RBAC
+  and use HTTPS by default. Generated administrator credentials expire
+  after seven days. The API supports structured JWT configuration, the
+  legacy OIDC flags, static tokens and token review webhooks.
+  Kubernetes HTTP Node authorization and NodeRestriction cover a subset
+  of upstream. Client certificate revocation, overlapping CA rotation
+  and membership-bound credentials for Raft peers remain pending.
+  Aggregated API identity forwarding requires verified backend TLS.
+  [Authentication and RBAC](auth.md)
 - API Priority and Fairness uses one seat per executing limited request, opportunistic seat lending and shuffle-sharded queues. See the [APF policy and compatibility notes](api-priority-and-fairness.md).
 - One person's project, weeks old: APIs, flags and on-disk formats may
   change between 0.x releases without migration.

@@ -86,7 +86,7 @@ impl Status {
         });
     }
 
-    pub(super) fn local(&self, reload_failed: bool) -> serde_json::Value {
+    pub(super) fn local(&self, reload_failed: bool, audit_unhealthy: bool) -> serde_json::Value {
         let mut status = serde_json::json!(self);
         if reload_failed {
             status["warnings"].as_array_mut().unwrap().push(serde_json::json!({
@@ -95,6 +95,15 @@ impl Status {
                 "scope": "api-server",
                 "message": "The authentication configuration could not be reloaded.",
                 "remediation": "Correct the configuration. The previously loaded configuration is still in effect.",
+            }));
+        }
+        if audit_unhealthy {
+            status["warnings"].as_array_mut().unwrap().push(serde_json::json!({
+                "reason": "AuditSinkUnhealthy",
+                "severity": "warning",
+                "scope": "api-server",
+                "message": "The API server could not deliver recent audit records.",
+                "remediation": "Check the audit log destination, file permissions and available disk space.",
             }));
         }
         status

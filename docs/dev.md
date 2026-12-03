@@ -23,6 +23,23 @@ litek8s dev list                 # every local cluster: state, API port, nodes, 
 Numbers against kind and k3d are in [bench/RESULTS.md](../bench/RESULTS.md#local-dev-cluster-litek8s-dev-vs-kind-and-k3d);
 the corpus score in [compat/RESULTS.md](../compat/RESULTS.md).
 
+## API security
+
+New dev clusters use the `secure` profile. The published loopback API uses
+HTTPS with RBAC. `dev up` writes an owner-only kubeconfig and updates the
+existing context name. The Docker socket continues to use local file access.
+
+An already-running cluster created by an earlier release keeps its original
+profile until it stops. To migrate it, run `litek8s dev down` followed by
+`litek8s dev up` for the same name. Data and images survive this restart.
+On macOS, use a VM guest built for the same release as the host executable.
+
+Use `litek8s dev up --security-profile local-compat` when a local client
+requires plain HTTP or permissive Kubernetes authorization. Restart an
+existing cluster to change its profile. Dev refreshes the cluster's private
+credential while it runs. Run `litek8s dev up` for the same name to refresh
+credentials embedded in your current kubeconfig before they expire.
+
 ## Linux: a rootless sandbox
 
 The cluster runs in namespaces of its own, as your user:
@@ -466,11 +483,6 @@ asks for it back.
 
 ## Limits
 
-- No authentication on the API (`--authorization-mode AlwaysAllow`: it
-  listens on 127.0.0.1 only; inside the VM or sandbox, on the cluster's
-  cell, and for multi-node clusters also on its cell address, which only
-  the other cells reach). RBAC objects are stored, not enforced; servers
-  installed with `litek8s install` or `cluster apply` enforce them.
 - hostPorts are not exposed on the host's localhost (NodePorts are); rootless
   cannot bind host ports below 1024.
 - macOS: the first boot formats the data disk (~5 s); DHCP from the

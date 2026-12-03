@@ -1,10 +1,9 @@
 # Authentication and RBAC
 
-From this release, `litek8s apiserver` (and so `litek8s install server` and
-`litek8s cluster apply`) authenticates every client and enforces RBAC, as a
-Kubernetes API server does. Before, every client that reached the port was
-cluster admin, with or without a token. Dev clusters (`litek8s dev`) are
-unchanged: they stay open (`AlwaysAllow`) on 127.0.0.1.
+Servers and newly created dev clusters serve the Kubernetes API over HTTPS
+and enforce RBAC by default. Use the generated kubeconfig to verify the
+server and authenticate. Dev clusters also support an explicit local
+compatibility profile. [Dev cluster API security](dev.md#api-security)
 
 ## Modes
 
@@ -15,7 +14,7 @@ unchanged: they stay open (`AlwaysAllow`) on 127.0.0.1.
 |---|---|---|
 | `RBAC` (default on servers) | 401 / 403 | normal operation |
 | `RBAC-audit` | allowed, logged as `RBAC-audit: would reject ...` / `RBAC-audit: DENY ...` | finding the RBAC a cluster's charts lack before enforcing |
-| `AlwaysAllow` | allowed, nothing checked | the old behavior; dev clusters |
+| `AlwaysAllow` | allowed without RBAC enforcement | local compatibility |
 
 For policy-controlled Kubernetes audit events, use the
 [API request audit log](audit.md). It works with each authorization mode.
@@ -50,8 +49,8 @@ Both settings use the configured `--authorization-mode`.
 - **You (kubectl, Helm, `litek8s ui`)**: a client certificate signed by the
   cluster's client CA. `CN` is the user, each `O` a group. The kubeconfig a
   server writes (`/etc/litek8s/kubeconfig.yaml`) and the context `install
-  --ssh` and `cluster apply` add hold `system:admin` in `system:masters`
-  (allowed everything), valid ten years.
+  --ssh` and `cluster apply` add hold `system:admin` in the RBAC-bound
+  `system:litek8s:administrators` group, valid for seven days.
 - **Pods**: their service account token. The API checks its signature,
   audience, service account, and bound Pod. The Kubernetes option also
   validates Secret and Node bindings.
@@ -61,8 +60,11 @@ Both settings use the configured `--authorization-mode`.
   together with the node's name and password (`x-litek8s-node`,
   `x-litek8s-node-password`): `system:node:<name>` in `system:nodes`, which
   may read Nodes (ClusterRole `system:litek8s:node`).
-- **HA peers**: the join token (`<data-dir>/join-token`), a `system:masters`
-  credential. It also joins nodes, as before; prefer the agent token there.
+- **HA peers**: the join token (`<data-dir>/join-token`) authenticates
+  server enrollment and peer requests over verified TLS. Use
+  `<data-dir>/agent-token` for workers. The join token also grants
+  `system:masters` on the Kubernetes API unless every frontend uses
+  `--disable-join-token-auth`.
 - **Your users, from elsewhere** (kube-apiserver's flags; RBAC binds them
   like any other user or group):
   - `--token-auth-file tokens.csv`: static bearer tokens, one
@@ -100,6 +102,41 @@ system:discovery, system:basic-user, system:public-info-viewer,
 system:auth-delegator, system:monitoring, …) and their bindings are created on
 new and existing clusters. `kubectl auth can-i` and `kubectl auth whoami`
 answer for real.
+
+## HTTPS migration and credentials
+
+For an upgrade with existing plaintext clients, preconfigure
+`--allow-http` on each affected API server. This keeps HTTP and HTTPS
+available on its API listener with the same RBAC policy. Plaintext
+responses include a Kubernetes Warning header. Switch each client to the
+server's kubeconfig and verified HTTPS before removing the override. Agent
+enrollment and peer traffic require verified TLS throughout.
+
+To renew a routine admin kubeconfig, run on a server with access to the
+persisted identity. Use the public API endpoint the client will reach.
+
+```bash
+sudo litek8s server credentials --data-dir /var/lib/litek8s/apiserver \
+  --server https://api.example.com:6443 --output /etc/litek8s/kubeconfig.yaml
+```
+
+Use `--recovery` to issue a one-hour `system:masters` certificate when
+ordinary administrator RBAC needs repair. The output is replaced
+atomically and is readable only by the owner. Refresh any copies or merged
+contexts used on other machines before expiry. Already-issued legacy
+credentials continue to follow their original lifetimes and trust.
+
+## Structured JWT authentication
+
+Use `--authentication-config FILE` for a Kubernetes
+`apiserver.config.k8s.io/v1beta1` `AuthenticationConfiguration`. The file
+supports multiple HTTPS issuers with per-issuer audiences, optional custom
+certificate authorities, and CEL claim and identity rules. A valid change
+takes effect after the next reload. Invalid changes keep the last valid
+configuration active and surface a warning. Select the file or the legacy
+`--oidc-*` flags. Direct username and group claim mappings require an explicit
+prefix, which can be empty for the chosen issuer. With CEL identity mappings,
+tokens containing an email claim require `email_verified: true`.
 
 ## Upgrading a cluster made with an earlier litek8s
 
@@ -218,9 +255,9 @@ servers can read the proxy CA and header configuration in the
 `kube-system/extension-apiserver-authentication` ConfigMap. Forwarding the
 identity and presenting the client certificate both require verified backend TLS.
 
-## Not there yet
+## Limitations
 
-The structured authentication configuration (`--authentication-config`:
-several OIDC issuers, CEL claim mappings); the Node and ABAC authorizers;
-and certificate revocation. See
-[limitations.md](limitations.md).
+Node authorization and NodeRestriction implement a subset of upstream
+rules. In particular, broad kubelet list and watch access and full delegated
+review parity still need qualification. Client certificate revocation and
+CA trust overlap are pending. See [limitations.md](limitations.md).

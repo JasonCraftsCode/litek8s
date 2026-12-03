@@ -367,6 +367,7 @@ pub(crate) struct NetPol {
     /// Serializes loads, so they are applied in order.
     apply_lock: tokio::sync::Mutex<()>,
     changed: Notify,
+    guard_changed: tokio::sync::watch::Sender<()>,
     names: Names,
     /// `None`: this machine's iptables.
     docker: Option<Shell>,
@@ -384,13 +385,23 @@ impl NetPol {
             Target::Node => (Names::node(), None),
             Target::Docker { node, shell } => (Names::docker(&node), Some(shell)),
         };
-        Self { state: Mutex::default(), apply_lock: tokio::sync::Mutex::new(()), changed: Notify::new(), names, docker }
+        Self {
+            state: Mutex::default(), apply_lock: tokio::sync::Mutex::new(()), changed: Notify::new(),
+            guard_changed: tokio::sync::watch::channel(()).0, names, docker,
+        }
     }
 
     /// Changes from the server: `full` replaces every pod's rules; `None`
     /// removes a pod's (no longer isolated).
     pub(crate) fn update(&self, pods: BTreeMap<String, Option<PodRules>>, full: bool) {
         let mut st = self.state.lock().unwrap();
+        let guard_changed = if full {
+            st.rules.values().any(|rules| rules.guard.is_some())
+                || pods.values().flatten().any(|rules| rules.guard.is_some())
+        } else {
+            pods.iter().any(|(uid, rules)| st.rules.get(uid).is_some_and(|rules| rules.guard.is_some())
+                != rules.as_ref().is_some_and(|rules| rules.guard.is_some()))
+        };
         if full {
             st.rules.clear();
             st.synced = true;
@@ -402,7 +413,14 @@ impl NetPol {
             };
         }
         drop(st);
+        if guard_changed {
+            self.guard_changed.send_replace(());
+        }
         self.changed.notify_one();
+    }
+
+    pub(super) fn watch_guard(&self) -> tokio::sync::watch::Receiver<()> {
+        self.guard_changed.subscribe()
     }
 
     /// The server does not send policies (an older one): nothing is isolated.
@@ -462,7 +480,12 @@ impl NetPol {
     async fn apply(&self) -> Result<()> {
         let _held = self.apply_lock.lock().await;
         let result = self.apply_rules().await;
-        self.state.lock().unwrap().guard_failed = result.is_err();
+        let mut state = self.state.lock().unwrap();
+        let failed = result.is_err();
+        if state.guard_failed != failed {
+            state.guard_failed = failed;
+            self.guard_changed.send_replace(());
+        }
         result
     }
 

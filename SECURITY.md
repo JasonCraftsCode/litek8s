@@ -27,30 +27,42 @@ provenance and a CycloneDX SBOM) from v0.2.23 on:
 `LITEK8S_VERIFY=1` with install.sh. See
 [docs/install.md](docs/install.md#verify-a-release).
 
+## Operating a cluster
+
+- Servers and new dev clusters use verified HTTPS and enforce RBAC by default.
+  Use the generated kubeconfig. Plaintext HTTP requires `--allow-http` on the
+  API server or `litek8s dev up --security-profile local-compat` for a dev
+  cluster. The compatibility profile also enables permissive authorization.
+  API warnings appear in the Kubernetes TUI and in `kube-system` Events.
+- Generated routine administrator credentials expire after seven days and
+  can be renewed using local access to a server's data directory. Restrict
+  access to the kubeconfig and the server identity files.
+- Read the effective transport, authorization, audit and Secret write policy
+  from `/litek8s/v1/security`. Limit access to the
+  `litek8s:security-viewer` ClusterRole to operators who need it.
+- Anyone who can connect to the Docker API socket has control over its
+  containers and host mounts. Access to an explicitly configured socket is
+  owner-only unless a trusted group is configured.
+
+See [Authentication and RBAC](docs/auth.md),
+[Dev cluster API security](docs/dev.md#api-security), and the
+[Spec 14 implementation status](docs/specs/14-security-status.md) for
+upgrade instructions and qualification evidence.
+
 ## Known security limitations
 
-These are design gaps of the current version, not vulnerabilities to
-report (but ideas for closing them are welcome):
-
-- **Authentication and RBAC are newer and simpler than upstream's**
-  (docs/limitations.md lists what is missing: no OIDC or webhook
-  authenticators, no Node authorizer, no client certificate revocation).
-  Servers enforce RBAC by default; `--authorization-mode AlwaysAllow` (and
-  every `litek8s dev` cluster, which listens on 127.0.0.1 only) makes every
-  client that reaches the port cluster admin. Keep port 6443 (and the HA
-  Raft port, 6444) on a trusted network or behind a firewall or VPN anyway.
-- The admin kubeconfig a server writes (`/etc/litek8s/kubeconfig.yaml`, or
-  the context `install --ssh` and `cluster apply` add) holds a
-  `system:masters` client certificate valid for ten years; treat it, and
-  `<data-dir>/client-ca.key` and `sa.key`, like the join token.
-- The Docker API socket (`~/.litek8s/docker.sock`) gives whoever can open it
-  the same power as the Docker socket: it is created for your user only.
-- HA peers authenticate with the join token (which also pins the cluster
-  CA): anyone holding it can join a server or a node, and as a bearer token
-  it is a `system:masters` credential. Treat `<data-dir>/join-token` like a
-  password. Nodes join with the agent token (`<data-dir>/agent-token`)
-  instead, which joins nodes and nothing else: anyone holding it can still
-  add a node (and run the pods scheduled there), but not a server, and it
-  reads nothing in the API but the Nodes, as a joined node. Node names are
-  bound to the first machine that joined with them (its node password).
-- The macOS release binary is ad-hoc signed, not notarized.
+- Kubernetes HTTP Node authorization covers individual assigned objects and
+  selected updates. Its access and admission rules cover a subset of upstream
+  Node authorization and NodeRestriction.
+- Embedded HA peer RPCs use verified TLS and a shared join credential.
+  Retain the server join token as a privileged secret. Use the distinct agent
+  token for worker enrollment. Use `--disable-join-token-auth` to retire server
+  join token access to Kubernetes HTTP after migrating clients.
+- Existing clusters retain their legacy client CA during upgrades. New
+  identities use an independent human client CA. Certificate revocation and
+  overlapping CA rotation require further work.
+- Untrusted workloads require the built-in IPv4 guard on crun. External
+  runtime and CNI profiles and dual-stack have no qualified untrusted
+  workload provider.
+- Developer ID signing and notarization depend on the publisher configuring
+  credentials in the release environment.

@@ -189,6 +189,19 @@ The measurements follow metrics-server's definitions. [Enable HPA](kubernetes-in
 | container | rate of `container_cpu_usage_seconds_total` between its last two samples (the `window`, 10 s by default) | last `container_memory_working_set_bytes` |
 | node | rate of `node_cpu_usage_seconds_total` | last `node_memory_working_set_bytes` |
 
+### Scrape authentication
+
+The kubelet-compatible listener serves HTTPS on port 10250. The
+`kube-system/litek8s-kubelet-ca` ConfigMap publishes the serving CA.
+Use a Node hostname covered by the certificate or a Node IP that was
+verified on its agent connection. Grant a scraper `get` on
+`nodes/metrics` for `/metrics/resource`. `/pods` requires `get` on
+`nodes/pods` or `nodes/proxy`. Health probes are separate.
+
+The API server's Prometheus endpoints use the API listener's TLS and
+authorization. `--prometheus-listen 127.0.0.1:PORT` offers a loopback-only
+plaintext listener for local scrape tooling.
+
 The two node series carry the kubelet's `/metrics/resource` names
 (`job="kubelet"`, `metrics_path="/metrics/resource"`). An agent samples
 them from the node's own cgroup when it has one (each node of a `litek8s

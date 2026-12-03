@@ -77,8 +77,10 @@ impl Check {
 
 /// Run the load balancer on `listen`, starting from the `seeds` servers.
 pub async fn run(listen: SocketAddr, seeds: Vec<String>, check: Check) -> Result<()> {
-    if let Check::Https { ca: Some(ca) } = &check {
-        crate::kube::join::pinned_client_config(ca)?;
+    match &check {
+        Check::Https { ca: Some(ca) } => { crate::kube::join::pinned_client_config(ca)?; }
+        Check::Https { ca: None } => eprintln!("lb: HTTPS readiness uses system trust. Supply --ca-file for a private cluster CA."),
+        Check::Http | Check::Tcp => eprintln!("lb: using only the configured servers. Membership discovery requires verified HTTPS."),
     }
     let pool = Arc::new(Mutex::new(Pool::default()));
     for s in &seeds {

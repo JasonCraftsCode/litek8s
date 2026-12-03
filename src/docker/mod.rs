@@ -71,10 +71,13 @@ pub(crate) fn bind_private_socket(path: &std::path::Path, group: Option<&str>) -
     let gid = group.map(group_id).transpose()?;
     let parent = path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     if !parent.exists() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
-        if let Some(gid) = gid {
-            std::os::unix::fs::chown(parent, None, Some(gid))?;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o750))?;
+        let mut missing: Vec<_> = parent.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists()).collect();
+        while let Some(dir) = missing.pop() {
+            std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+            if let Some(gid) = gid {
+                std::os::unix::fs::chown(dir, None, Some(gid))?;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750))?;
+            }
         }
     }
     let parent = parent.canonicalize()?;
@@ -84,10 +87,12 @@ pub(crate) fn bind_private_socket(path: &std::path::Path, group: Option<&str>) -
     anyhow::ensure!(metadata.is_dir() && metadata.uid() == uid,
         "Docker socket directory {} must be owned by this process's user", parent.display());
     let mode = metadata.mode();
+    let system_runtime_dir = cfg!(target_os = "linux") && uid == 0 && parent == Path::new("/run")
+        && mode & 0o022 == 0;
     let private = if let Some(gid) = gid {
         metadata.gid() == gid && mode & 0o027 == 0 && mode & 0o010 != 0
     } else {
-        mode & 0o077 == 0
+        mode & 0o077 == 0 || system_runtime_dir
     };
     anyhow::ensure!(private, "Docker socket directory {} must use mode 0700 or the selected group with mode 0750", parent.display());
     let target = parent.join(path.file_name().context("Docker socket path has no filename")?);
@@ -96,7 +101,6 @@ pub(crate) fn bind_private_socket(path: &std::path::Path, group: Option<&str>) -
             anyhow::ensure!(std::os::unix::net::UnixStream::connect(&target).is_err(),
                 "Docker socket {} is already in use", target.display());
         }
-        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir(&target)?,
         Ok(_) => anyhow::bail!("{} is not a Docker socket", target.display()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -160,4 +164,27 @@ pub(crate) async fn start(settings: Settings, images: Arc<crate::kube::agent::cr
         tokio::spawn(api::serve_tcp(engine.clone(), l));
     }
     Ok(engine)
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn explicit_socket_is_published_privately_and_can_be_restarted() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+        let path = directory.path().join("api.sock");
+        let listener = bind_private_socket(&path, None)?;
+        assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        assert!(bind_private_socket(&path, None).is_err());
+        let client = std::os::unix::net::UnixStream::connect(&path)?;
+        let _ = listener.accept()?;
+        drop((client, listener));
+        let listener = bind_private_socket(&path, None)?;
+        let _client = std::os::unix::net::UnixStream::connect(&path)?;
+        let _ = listener.accept()?;
+        Ok(())
+    }
 }

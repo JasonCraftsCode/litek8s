@@ -709,10 +709,9 @@ impl Shared {
         let vm = self.vm;
         {
             let credentials = async {
-                let request = CellRequest::Credentials { name: name.into() };
                 loop {
-                    if let Some(config) = vm.cells(&request).await?.kubeconfig {
-                        return crate::kube::server::write_private(&chome.join(super::ADMIN_CONFIG), config.as_bytes());
+                    if copy_credentials(&vm, name, &chome).await? {
+                        return Ok(());
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -730,6 +729,7 @@ impl Shared {
         let tasks = vec![
             tokio::spawn(forward_accepts(listener, vm, Some(cell.clone()), CELL_API_PORT, false)),
             tokio::spawn(expose_services(vm, cell.clone(), chome.clone(), port, security_profile, self.publish, integrations.loadbalancer_owner)),
+            tokio::spawn(follow_credentials(vm, cell.clone(), chome.clone())),
             tokio::spawn(serve_docker_socket(socket.clone(), vm, cell.clone())),
             tokio::spawn(expose_docker_ports(vm, cell.clone(), self.publish)),
             tokio::spawn(forward_fs_events(vm, cell.clone())),
@@ -1236,6 +1236,29 @@ fn wanted_ports(services: &Value, owner: crate::integrations::LoadBalancerOwner)
 
 /// Keep a localhost listener for every NodePort / LoadBalancer port,
 /// following the Services through a watch.
+async fn copy_credentials(vm: &VmHandle, name: &str, home: &Path) -> Result<bool> {
+    let reply = vm.cells(&CellRequest::Credentials { name: name.into() }).await
+        .context("read dev VM credentials, using a guest from the same release as the host")?;
+    if let Some(error) = reply.error {
+        bail!("the dev VM did not provide credentials: {error}");
+    }
+    let Some(config) = reply.kubeconfig else { return Ok(false) };
+    let destination = home.join(super::ADMIN_CONFIG);
+    if std::fs::read(&destination).ok().as_deref() != Some(config.as_bytes()) {
+        crate::kube::server::write_private(&destination, config.as_bytes())?;
+    }
+    Ok(true)
+}
+
+async fn follow_credentials(vm: VmHandle, cell: Arc<str>, home: PathBuf) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        if let Err(error) = copy_credentials(&vm, &cell, &home).await {
+            eprintln!("dev-vm: cannot refresh API credentials: {error:#}");
+        }
+    }
+}
+
 async fn expose_services(
     vm: VmHandle,
     cell: Arc<str>,
@@ -1245,15 +1268,17 @@ async fn expose_services(
     publish: super::config::Publish,
     owner: crate::integrations::LoadBalancerOwner,
 ) {
-    let api = match super::dev_endpoint_from_path(&home.join(super::ADMIN_CONFIG), api_port, !security_profile.allows_http()) {
-        Ok(endpoint) => endpoint,
-        Err(error) => {
-            eprintln!("dev-vm: cannot read API credentials for port forwarding: {error}");
-            return;
-        }
-    };
+    let path = home.join(super::ADMIN_CONFIG);
     let listeners: Arc<Mutex<HashMap<u16, Task>>> = Arc::default();
     loop {
+        let api = match super::dev_endpoint_from_path(&path, api_port, !security_profile.allows_http()) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                eprintln!("dev-vm: cannot read API credentials for port forwarding: {error}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
         let list = get(&api, "/api/v1/services").await;
         if let Ok(list) = &list {
             let wanted = wanted_ports(list, owner);
@@ -1274,7 +1299,7 @@ async fn expose_services(
         }
         let rv = list.as_ref().ok().and_then(|l| l.pointer("/metadata/resourceVersion")).and_then(Value::as_str).unwrap_or("").to_string();
         // Block until a Service changes (or the watch ends), then re-list.
-        if wait_for_change(&api, &rv).await.is_err() {
+        if matches!(tokio::time::timeout(Duration::from_secs(60), wait_for_change(&api, &rv)).await, Ok(Err(_))) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }

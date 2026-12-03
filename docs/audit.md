@@ -13,9 +13,15 @@ litek8s install server \
   --audit-log-maxsize 100 --audit-log-maxbackup 7 --audit-log-maxage 14
 ```
 
-Supply those same flags to `litek8s apiserver` when you start it directly.
-Audit logging is off by default. The server validates the policy and opens
-the file before serving. Unknown policy keys fail validation. Restart to
+A new `litek8s install server` service uses a built-in metadata-only
+policy at `<data-dir>/audit.jsonl`. The built-in sink rotates at 16 MiB and
+retains up to three backups. Use `--disable-audit` to turn it off or supply
+the policy and sink flags above. Existing service definitions retain their
+selected audit settings. Use `--default-audit` to opt in when starting
+`litek8s apiserver` directly.
+
+The server validates the policy and opens the file before serving.
+Unknown policy keys fail validation. Restart to
 reload a policy. On HA clusters, configure
 each API server and collect its file separately. If the ingress and serving
 peers both audit a forwarded request, their events share an `auditID`.
@@ -97,8 +103,8 @@ the forwarded addresses only when a trusted proxy manages those headers.
 - `Panic` records an internal panic after audit processing has started.
 - Global and rule `omitStages` are combined. An enabled frontend echoes the
   supplied `Audit-ID` header or generates one for correlation. Internal
-  controller writes, agent protocol traffic, and Raft RPCs bypass HTTP
-  request auditing.
+  controller writes and Raft RPCs bypass HTTP request auditing. Rejected
+  private agent requests produce separate metadata records.
 
 New files are created with mode `0600` and missing directories with mode
 `0700`. The server rotates at `--audit-log-maxsize` MiB (100 by default),
@@ -124,7 +130,8 @@ server emits rate-limited diagnostics without event payloads and reports
 `apiserver_audit_event_total`, `apiserver_audit_error_total`,
 `apiserver_audit_requests_rejected_total`, and
 `litek8s_audit_log_queue_dropped_total` on `/metrics`. Alert on failures
-and provision disk space for the policy's volume.
+and provision disk space for the policy's volume. Recent delivery
+errors also appear as `AuditSinkUnhealthy` in `/litek8s/v1/security`.
 
 The local file output uses v1 JSON with size-based rotation. Audit webhook
 delivery is a separate follow-up.

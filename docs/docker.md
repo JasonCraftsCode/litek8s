@@ -49,6 +49,14 @@ The socket is `$LITEK8S_DOCKER_SOCKET` if set. `litek8s dev down` stops the
 containers with the cluster; `dev up` brings back the ones with a restart
 policy (`always`, `unless-stopped`), as Docker does after a reboot.
 
+### Explicit server socket
+
+`apiserver --docker-socket PATH` creates a socket with mode `0600` in an
+owner-controlled directory. To share access with a trusted local group,
+configure `--docker-socket-group GROUP` and allow that group to traverse
+the path. Group access grants the full Docker API. Root can also use the
+standard `/run` directory on Linux for an owner-only socket.
+
 ## Where containers run
 
 - **Linux:** in the rootless dev sandbox (user, network, mount, PID and

@@ -383,6 +383,27 @@ and denied clients on both; no connection from a denied pod got through
 while `litek8s-apiserver` (server and local agent) restarted; every chain
 gone after the pods were deleted.
 
+## Untrusted namespaces
+
+A namespace labeled `litek8s.dev/isolation=untrusted` requires the built-in
+IPv4 guard and crun. Pods remain unassigned when no eligible node advertises
+the guard. Direct binding to an ineligible node is rejected. The worker
+verifies that the guard is present before starting a workload and stops
+affected workloads when it detects enforcement loss. A running unguarded
+workload must be stopped before its namespace can become untrusted.
+
+The guard permits cluster DNS, blocks node and link-local destinations,
+and requires explicit network policy for private destinations. Host
+networking is rejected under the untrusted profile. The guard applies
+to addresses visible at its filter hook. NodePort traffic may carry
+a translated source address depending on the forwarding path. External
+CRI or CNI and dual-stack profiles still need a qualified guard provider.
+
+`--pod-security-baseline` enables the default baseline policy for ordinary
+namespaces. Before enabling it on an existing cluster, use namespace
+`pod-security.kubernetes.io/warn` and `audit` labels to find affected
+workloads. System namespaces retain their explicit policies.
+
 ## Testing it
 
 `bench/nat-e2e.sh` boots three VMs: a server with a public address and two

@@ -277,6 +277,7 @@ pub(crate) async fn run<R: PodRuntime>(
     let mut link = agent.subscribe_link();
     let mut service_links = agent.watch_service_links();
     let deleting = |pod: &Value| pod.pointer("/metadata/deletionTimestamp").is_some_and(|v| !v.is_null());
+    let mut guard = agent.netpol().map(|policy| policy.watch_guard());
     let (removed, force) = loop {
         if !adopted {
             match w.adopt().await {
@@ -310,7 +311,7 @@ pub(crate) async fn run<R: PodRuntime>(
                         c.stop_probes();
                     }
                 } else {
-                    w.refresh_certificates().await;
+                    w.refresh_projections().await;
                 }
             }
             w.publish_view();
@@ -379,6 +380,11 @@ pub(crate) async fn run<R: PodRuntime>(
                     }
                 }
             },
+            _ = async {
+                if let Some(guard) = &mut guard {
+                    let _ = guard.changed().await;
+                }
+            }, if w.untrusted() && guard.is_some() => {}
             _ = sleep_until(wake) => {}
             _ = sleep_until(resize_at) => {
                 resize_at = None;
@@ -1165,7 +1171,6 @@ impl<R: PodRuntime> Worker<R> {
                 }
                 return;
             }
-            self.wake_in(Duration::from_secs(1));
         }
         if !self.agent.external_policy_ready() {
             self.blocked = Some(("ContainerCreating".into(), "The selected kube-router NetworkPolicy provider is unready".into()));
@@ -2932,14 +2937,15 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
-    /// Pod certificates: renew the ones due (`podcert::ensure` asks for a
-    /// new one from `beginRefreshAt` on and looks at pending requests),
-    /// rewriting the volumes, and wake up for the next one.
-    async fn refresh_certificates(&mut self) {
+    /// Renew service-account tokens and Pod certificates on their own schedules.
+    async fn refresh_projections(&mut self) {
         if self.volumes.is_none() {
             return;
         }
         let now = chrono::Utc::now().timestamp();
+        if let Some(due) = self.agent.refresh_tokens(&self.pod, &self.dir, &self.node, now).await {
+            self.wake_in(Duration::from_secs((due - now).clamp(1, 3600) as u64));
+        }
         let Some(due) = podcert::next_due(&self.dir) else { return };
         if now >= due || std::mem::take(&mut self.certs_due_now) {
             if let Ok(v) = self.agent.prepare_volumes(&self.pod, &self.dir, &self.node).await {

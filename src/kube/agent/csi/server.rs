@@ -13,9 +13,18 @@ use super::DriverReport;
 
 const TOPOLOGY: &str = "litek8s.dev/csi-topology";
 
+fn topology_key_writable(key: &str) -> bool {
+    key.split_once('/').is_some_and(|(domain, _)| {
+        !["kubernetes.io", "k8s.io", "node-restriction.kubernetes.io", "litek8s.dev"].iter().any(|suffix| {
+            domain == *suffix || domain.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.'))
+        })
+    })
+}
+
 pub(in crate::kube::agent) fn update_node(
     api: &ApiState,
     node: &str,
+    uid: Option<&str>,
     drivers: &[DriverReport],
 ) -> Result<(), ApiError> {
     if drivers.len() > super::MAX_DRIVERS {
@@ -24,6 +33,9 @@ pub(in crate::kube::agent) fn update_node(
     let Some(current) = api.get_object("", "nodes", "", node) else {
         return Ok(());
     };
+    if uid.is_some_and(|uid| uid != util::uid(&current) || util::is_deleting(&current)) {
+        return Err(ApiError::bad_request("CSI registration requires the current Node identity"));
+    }
     let mut entries = BTreeMap::new();
     let mut topology = BTreeMap::new();
     for driver in drivers {
@@ -62,23 +74,22 @@ pub(in crate::kube::agent) fn update_node(
         .unwrap()
         .entry("labels")
         .or_insert_with(|| json!({}));
+    let mut owned = BTreeMap::new();
     for (key, old) in &previous {
-        if !topology.contains_key(key) && labels.get(key).and_then(Value::as_str) == Some(old) {
+        if topology_key_writable(key) && !topology.contains_key(key) && labels.get(key).and_then(Value::as_str) == Some(old) {
             labels.as_object_mut().unwrap().remove(key);
         }
     }
     for (key, value) in &topology {
-        if labels
-            .get(*key)
-            .and_then(Value::as_str)
-            .is_some_and(|current| current != *value)
-            && previous.get(*key).map(String::as_str) != labels.get(*key).and_then(Value::as_str)
-        {
-            return Err(ApiError::bad_request(
-                "CSI topology conflicts with a node label",
-            ));
+        let existing = labels.get(*key).and_then(Value::as_str);
+        let can_write = topology_key_writable(key)
+            && (existing.is_none() || previous.get(*key).map(String::as_str) == existing);
+        if can_write {
+            labels[*key] = json!(value);
+            owned.insert(*key, *value);
+        } else if existing != Some(*value) {
+            return Err(ApiError::bad_request("CSI topology conflicts with a protected or operator-owned node label"));
         }
-        labels[*key] = json!(value);
     }
     if !topology.is_empty() || !previous.is_empty() {
         let annotations = updated["metadata"]
@@ -86,7 +97,7 @@ pub(in crate::kube::agent) fn update_node(
             .unwrap()
             .entry("annotations")
             .or_insert_with(|| json!({}));
-        annotations[TOPOLOGY] = json!(serde_json::to_string(&topology).unwrap_or_default());
+        annotations[TOPOLOGY] = json!(serde_json::to_string(&owned).unwrap_or_default());
         annotations["csi.volume.kubernetes.io/nodeid"] = json!(
             serde_json::to_string(
                 &drivers
@@ -97,21 +108,26 @@ pub(in crate::kube::agent) fn update_node(
             .unwrap_or_default()
         );
     }
-    if current != updated {
-        api.update_object("", "nodes", updated)?;
-    }
+    let current = if current == updated { current } else { api.update_object("", "nodes", updated)? };
+    let node_key = crate::kube::store::ObjectKey::new("", "nodes", "", node);
+    let node_rv = crate::kube::store::resource_version(&current)
+        .ok_or_else(|| ApiError::bad_request("CSI registration requires a stored Node revision"))?;
+    let node_uid = util::uid(&current);
     let spec = json!({"drivers": entries.into_values().collect::<Vec<_>>()});
+    let owners = json!([{"apiVersion": "v1", "kind": "Node", "name": node, "uid": node_uid}]);
     if let Some(mut object) = api.get_object(csi::GROUP, "csinodes", "", node) {
-        if object["spec"] != spec {
+        if object["spec"] != spec || object["metadata"]["ownerReferences"] != owners {
             object["spec"] = spec;
-            api.update_object(csi::GROUP, "csinodes", object)?;
+            object["metadata"]["ownerReferences"] = owners;
+            let guard = crate::kube::store::RevisionGuard { key: node_key, rv: node_rv };
+            api.update_object_with_guard(csi::GROUP, "csinodes", object, guard)?;
         }
     } else {
-        api.create_object(csi::GROUP, "csinodes", None, json!({
+        api.create_object_with_precondition(csi::GROUP, "csinodes", None, json!({
             "apiVersion": "storage.k8s.io/v1", "kind": "CSINode",
-            "metadata": {"name": node, "ownerReferences": [{"apiVersion": "v1", "kind": "Node", "name": node, "uid": util::uid(&current)}]},
+            "metadata": {"name": node, "ownerReferences": owners},
             "spec": spec,
-        }))?;
+        }), Some((node_key, node_rv)))?;
     }
     Ok(())
 }

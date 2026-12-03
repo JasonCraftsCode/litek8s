@@ -18,7 +18,7 @@ INSTALL=https://raw.githubusercontent.com/jairoFernandez/litek8s/main/install.sh
 curl -fsSL $INSTALL | sh -s -- server --cluster-init
 
 # Two more join it with the join token the first prints (also in
-# /var/lib/litek8s/apiserver/join-token; a cluster admin credential).
+# /var/lib/litek8s/apiserver/join-token, a privileged secret).
 curl -fsSL $INSTALL | sh -s -- server --server https://192.168.1.10:6443 --token K10...::...
 
 # Agents join any server and learn the others, with the agent token
@@ -66,15 +66,16 @@ directory under the same name or address replaces its old identity.
 built-in load balancer where the clients are (a laptop, or each agent):
 
 ```bash
-litek8s lb --listen 127.0.0.1:6443 --server http://192.168.1.10:6443
-kubectl --server http://127.0.0.1:6443 get nodes
+litek8s lb --listen 127.0.0.1:6443 --server https://192.168.1.10:6443 --ca-file ./cluster-ca.pem
+kubectl --server https://127.0.0.1:6443 --tls-server-name kubernetes.default.svc get nodes
 ```
 
-It learns every server from the one given, checks each one's `/readyz`
-every second and passes whole TCP connections (HTTP or TLS) to a ready one,
-staying with the same server while it is ready. (`--https-check` checks
-`/readyz` over TLS instead, for kube-apiservers that allow anonymous
-`/readyz`; `--tcp-check` only connects.) A virtual IP (keepalived)
+The load balancer checks each target's `/readyz` over verified HTTPS every
+second and passes whole TCP connections to a ready server. Supply
+`--ca-file` with the litek8s cluster's serving CA. `--http-check` selects
+plaintext health checks for servers configured with `--allow-http`.
+`--tcp-check` checks TCP reachability. Both settings use the configured server
+list. Automatic discovery requires verified HTTPS. A virtual IP (keepalived)
 or a DNS name with every server's address also work: every server serves
 the whole API, and `/readyz` says whether it may be used.
 
@@ -170,8 +171,9 @@ lease endpoint reconciler does).
   connection is reused rather than dialed again. A joining server
   fetches the CA (checked against the token's hash), the serving certificate
   and the service account key from the server it joins. Servers join with
-  the join token (`<data-dir>/join-token`), a cluster admin credential;
-  nodes with the agent token (`<data-dir>/agent-token`, the same on every
+  the join token (`<data-dir>/join-token`), which is also an API admin
+  credential unless disabled with `--disable-join-token-auth`. Nodes use
+  the agent token (`<data-dir>/agent-token`, the same on every
   server), which joins nodes and nothing else, as k3s's `--agent-token`.
 - **Timers.** Heartbeats every 300 ms; a follower calls an election after
   the leader lease (3 s) plus a random 1.5–3 s without one, so a dead leader

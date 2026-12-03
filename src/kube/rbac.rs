@@ -16,8 +16,7 @@
 //! writes of roles and bindings, and the access reviews.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
@@ -465,61 +464,25 @@ pub struct Decision {
 }
 
 /// The compiled policy, rebuilt when any RBAC object changed.
+#[derive(Default)]
 pub struct Cache {
-    generation: AtomicU64,
     built: Mutex<Option<(u64, Arc<Policy>)>>,
-    watching: Once,
-}
-
-impl Default for Cache {
-    fn default() -> Self {
-        Self { generation: AtomicU64::new(0), built: Mutex::new(None), watching: Once::new() }
-    }
 }
 
 impl Cache {
-    /// Mark the policy stale (an RBAC object was written).
-    pub fn invalidate(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub fn policy(&self, state: &Arc<ApiState>) -> Arc<Policy> {
-        self.watching.call_once(|| {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                tokio::spawn(follow_changes(state.clone()));
-            }
-        });
-        self.snapshot(state)
-    }
-
-    pub(super) fn snapshot(&self, state: &ApiState) -> Arc<Policy> {
-        let generation = self.generation.load(Ordering::SeqCst);
-        if let Some((g, p)) = self.built.lock().unwrap().as_ref()
-            && *g == generation
-        {
-            return p.clone();
-        }
-        let policy = Arc::new(Policy::load(state));
-        *self.built.lock().unwrap() = Some((generation, policy.clone()));
-        policy
-    }
-}
-
-/// Bump the cache's generation on every change of an RBAC object (also
-/// those other HA servers make, which arrive through the Raft log).
-async fn follow_changes(state: Arc<ApiState>) {
-    loop {
-        let Ok(sub) = state.store().subscribe_for(None, |k: &ObjectKey| k.group == GROUP) else { return };
-        state.rbac.invalidate();
-        let mut live = sub.live;
+    pub fn policy(&self, state: &ApiState) -> Arc<Policy> {
+        let mut built = self.built.lock().unwrap();
         loop {
-            match live.recv().await {
-                Ok(e) if e.key.group == GROUP => state.rbac.invalidate(),
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    state.rbac.invalidate();
-                }
-                Err(_) => break,
+            let generation = state.store().rbac_generation();
+            if let Some((_, policy)) = built.as_ref().filter(|(saved, _)| *saved == generation) {
+                return policy.clone();
+            }
+            let policy = Arc::new(Policy::load(state));
+            // A snapshot installation or replicated grant/revoke can land while
+            // collecting resources. Keep a policy from one store generation.
+            if generation == state.store().rbac_generation() {
+                *built = Some((generation, policy.clone()));
+                return policy;
             }
         }
     }
@@ -800,11 +763,8 @@ pub fn bootstrap_objects() -> Vec<(&'static str, Value)> {
         ("clusterroles", role("system:service-account-issuer-discovery", json!({}), json!([
             {"nonResourceURLs": ["/.well-known/openid-configuration", "/.well-known/openid-configuration/", "/openid/v1/jwks", "/openid/v1/jwks/"], "verbs": ["get"]},
         ]))),
-        // What a node's own identity (the agent token) may read: the Nodes,
-        // as upstream's Node authorizer lets a kubelet.
-        ("clusterroles", role("system:litek8s:node", json!({}), json!([
-            {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list", "watch"]},
-        ]))),
+        // The Node authorizer supplies the scope of each authenticated worker.
+        ("clusterroles", role("system:litek8s:node", json!({}), json!([]))),
         ("clusterroles", role("system:monitoring", json!({}), json!([
             {"nonResourceURLs": ["/healthz", "/healthz/*", "/livez", "/livez/*", "/metrics", "/metrics/slis", "/readyz", "/readyz/*"], "verbs": ["get"]},
         ]))),
@@ -818,6 +778,20 @@ pub fn bootstrap_objects() -> Vec<(&'static str, Value)> {
         ("clusterrolebindings", binding("system:monitoring", "system:monitoring", json!([group("system:monitoring")]))),
     ];
     objects
+}
+
+/// Remove the former bootstrap-wide Node read grant without changing custom roles.
+pub(super) fn remove_legacy_node_grant(api: &ApiState) -> anyhow::Result<()> {
+    let name = "system:litek8s:node";
+    let Some(mut role) = api.get_object(GROUP, "clusterroles", "", name) else { return Ok(()) };
+    let legacy_rules = json!([{"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list", "watch"]}]);
+    if role["rules"] == legacy_rules
+        && role.pointer("/metadata/annotations/rbac.authorization.kubernetes.io~1autoupdate").and_then(Value::as_str) != Some("false")
+    {
+        role["rules"] = json!([]);
+        api.update_object(GROUP, "clusterroles", role).map_err(|err| anyhow::anyhow!(err.message))?;
+    }
+    Ok(())
 }
 
 /// The Role extension API servers read their authentication settings with

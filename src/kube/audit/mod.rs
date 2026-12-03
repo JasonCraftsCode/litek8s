@@ -116,12 +116,43 @@ struct Stats {
     dropped: AtomicU64,
     rejected: AtomicU64,
     last_error: Mutex<Option<Instant>>,
+    last_logged: Mutex<Option<Instant>>,
+    agent_denials: Mutex<AgentDenials>,
+    agent_denials_suppressed: AtomicU64,
+}
+
+#[derive(Default)]
+struct AgentDenials {
+    started: Option<Instant>,
+    total: u8,
+    by_node: HashMap<String, u8>,
+}
+
+impl AgentDenials {
+    fn admit(&mut self, node: &str) -> bool {
+        if self.started.is_none_or(|started| started.elapsed() >= Duration::from_secs(10)) {
+            self.started = Some(Instant::now());
+            self.total = 0;
+            self.by_node.clear();
+        }
+        if self.total >= 64 {
+            return false;
+        }
+        let count = self.by_node.entry(node.to_owned()).or_default();
+        if *count >= 4 {
+            return false;
+        }
+        *count += 1;
+        self.total += 1;
+        true
+    }
 }
 
 impl Stats {
     fn error(&self, error: impl std::fmt::Display) {
         self.errors.fetch_add(1, Relaxed);
-        let mut last = self.last_error.lock().unwrap();
+        *self.last_error.lock().unwrap() = Some(Instant::now());
+        let mut last = self.last_logged.lock().unwrap();
         if last.is_none_or(|time| time.elapsed() >= Duration::from_secs(60)) {
             *last = Some(Instant::now());
             eprintln!("apiserver: audit log: {error}");
@@ -268,7 +299,16 @@ impl Audit {
         }
     }
 
+    pub(super) fn sink_unhealthy(&self) -> bool {
+        self.writer.is_closed() || self.stats.last_error.lock().unwrap()
+            .is_some_and(|time| time.elapsed() < Duration::from_secs(60))
+    }
+
     pub(super) fn agent_denial(&self, node: &str, reason: &'static str) {
+        if !self.stats.agent_denials.lock().unwrap().admit(node) {
+            self.stats.agent_denials_suppressed.fetch_add(1, Relaxed);
+            return;
+        }
         let time = timestamp(Utc::now());
         self.emit_on_drop(Event {
             kind: "Event",
@@ -306,6 +346,10 @@ impl Audit {
             (
                 "litek8s_audit_log_queue_dropped_total",
                 self.stats.dropped.load(Relaxed),
+            ),
+            (
+                "litek8s_audit_agent_denials_suppressed_total",
+                self.stats.agent_denials_suppressed.load(Relaxed),
             ),
         ] {
             let _ = writeln!(out, "# TYPE {name} counter\n{name} {value}");

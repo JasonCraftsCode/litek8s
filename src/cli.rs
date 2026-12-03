@@ -316,6 +316,8 @@ struct Cli {
 struct AuthnArgs {
     #[arg(long, help = "Opt into Kubernetes v1.33 bearer authentication and TokenReview/TokenRequest validation")]
     kubernetes_authentication: bool,
+    #[arg(long, help = "Use the server join token only for enrollment and peer operations, not Kubernetes API authentication")]
+    disable_join_token_auth: bool,
     #[arg(long, value_name = "FILE", conflicts_with = "oidc_issuer_url", help = "Kubernetes AuthenticationConfiguration for JWT issuers and anonymous paths")]
     authentication_config: Option<PathBuf>,
     #[arg(long, value_name = "FILE", help = "Bearer tokens from a CSV file: token,user,uid,\"group1,group2\" per line; read at start")]
@@ -369,6 +371,7 @@ impl AuthnArgs {
         });
         Ok(crate::kube::token_auth::TokenAuthConfig {
             kubernetes_authentication: self.kubernetes_authentication,
+            disable_join_token_auth: self.disable_join_token_auth,
             token_file: self.token_auth_file,
             oidc,
             authentication_config: self.authentication_config,

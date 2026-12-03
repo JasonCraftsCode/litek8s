@@ -596,14 +596,7 @@ impl<R: PodRuntime> Agent<R> {
                 publish(&dir, &stage, fs_group)?;
                 Prepared::Dir(dir)
             } else if let Some(src) = volume.get("projected") {
-                let stage = begin_write(&dir)?;
-                let mode = default_mode(src);
-                if let Err(e) = self.write_projected(&stage, pod, pod_dir, &name, src, mode, node).await {
-                    // Not published: drop the half-written version.
-                    let _ = std::fs::remove_dir_all(&stage);
-                    return Err(e);
-                }
-                publish(&dir, &stage, fs_group)?;
+                self.prepare_projected(pod, pod_dir, &name, src, node, fs_group).await?;
                 Prepared::Dir(dir)
             } else {
                 // Generic ephemeral and the remaining sources use scratch space.
@@ -620,9 +613,60 @@ impl<R: PodRuntime> Agent<R> {
         Ok(out)
     }
 
+    async fn prepare_projected(
+        &self, pod: &Value, pod_dir: &Path, name: &str, source: &Value, node: &Value, fs_group: Option<u32>,
+    ) -> Result<(), String> {
+        let dir = pod_dir.join("volumes").join(name);
+        let stage = begin_write(&dir)?;
+        let mode = source.get("defaultMode").and_then(Value::as_u64).unwrap_or(0o644) as u32;
+        let due = match self.write_projected(&stage, pod, pod_dir, name, source, mode, node).await {
+            Ok(due) => due,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(error);
+            }
+        };
+        publish(&dir, &stage, fs_group)?;
+        if let Some(due) = due {
+            let path = pod_dir.join("token-refresh");
+            std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+            crate::kube::server::write_private(&path.join(name), due.to_string().as_bytes())
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Reconcile only projected volumes with tokens due for renewal. Each
+    /// volume remains on its last successfully published version on failure.
+    pub(super) async fn refresh_tokens(&self, pod: &Value, pod_dir: &Path, node: &Value, now: i64) -> Option<i64> {
+        let mut next = None;
+        let fs_group = pod.pointer("/spec/securityContext/fsGroup").and_then(Value::as_u64).map(|g| g as u32);
+        for volume in pod.pointer("/spec/volumes").and_then(Value::as_array).into_iter().flatten() {
+            let Some(projection) = volume.get("projected") else { continue };
+            if !projection.get("sources").and_then(Value::as_array).into_iter().flatten()
+                .any(|source| source.get("serviceAccountToken").is_some())
+            {
+                continue;
+            }
+            let name = s(volume, "/name");
+            let path = pod_dir.join("token-refresh").join(name);
+            let read_due = || std::fs::read_to_string(&path).ok().and_then(|text| text.parse::<i64>().ok());
+            let mut due = read_due().unwrap_or(now);
+            if due <= now {
+                due = match self.prepare_projected(pod, pod_dir, name, projection, node, fs_group).await {
+                    Ok(()) => read_due().filter(|due| *due > now).unwrap_or(now + 5),
+                    Err(_) => now + 5,
+                };
+            }
+            next = Some(next.map_or(due, |previous: i64| previous.min(due)));
+        }
+        next
+    }
+
     /// The files of a `projected` volume, written to `stage`.
     #[allow(clippy::too_many_arguments)]
-    async fn write_projected(&self, stage: &Path, pod: &Value, pod_dir: &Path, volume: &str, src: &Value, mode: u32, node: &Value) -> Result<(), String> {
+    async fn write_projected(&self, stage: &Path, pod: &Value, pod_dir: &Path, volume: &str, src: &Value, mode: u32, node: &Value) -> Result<Option<i64>, String> {
+        let mut renew_at = None;
         let ns = s(pod, "/metadata/namespace");
         let stage = stage.to_path_buf();
         for (i, source) in src.get("sources").and_then(Value::as_array).into_iter().flatten().enumerate() {
@@ -660,6 +704,9 @@ impl<R: PodRuntime> Agent<R> {
                     .ok_or("failed to get a service account token")?;
                 let path = tok.get("path").and_then(Value::as_str).unwrap_or("token");
                 write_file(&stage, path, token.as_bytes(), mode)?;
+                let due = projected_token_due(&token).unwrap_or_else(|| chrono::Utc::now().timestamp() + 300);
+                renew_at = Some(renew_at.map_or(due, |previous: i64| previous.min(due)));
+
             } else if let Some(pc) = source.get("podCertificate") {
                 let now = chrono::Utc::now().timestamp();
                 let issued = super::podcert::ensure(&LinkPcrApi(self, pod), pod_dir, pod, &format!("{volume}-{i}"), pc, now).await?;
@@ -691,7 +738,7 @@ impl<R: PodRuntime> Agent<R> {
                 }
             }
         }
-        Ok(())
+        Ok(renew_at)
     }
 
     fn write_downward(&self, dir: &Path, pod: &Value, items: Option<&Value>, mode: u32, node: &Value) -> Result<(), String> {
@@ -710,6 +757,15 @@ impl<R: PodRuntime> Agent<R> {
         }
         Ok(())
     }
+}
+
+fn projected_token_due(token: &str) -> Option<i64> {
+    let claims = crate::kube::token_auth::unverified_claims(token)?;
+    let issued = claims["iat"].as_i64()?;
+    let expires = claims["exp"].as_i64()?;
+    let lifetime = expires.checked_sub(issued)?.max(1);
+    let rotation = lifetime.saturating_mul(4) / 5;
+    Some(issued.saturating_add(rotation.min(86_400)))
 }
 
 /// Start writing a new version of a projected volume: a fresh hidden

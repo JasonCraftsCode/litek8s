@@ -329,10 +329,10 @@ impl Manager {
             return Err(e);
         }
         if nodes > 1 {
-            // Workers join once the control plane has written its token.
+            // Workers join once the control plane has written its worker token.
             let m = self.clone();
             std::thread::spawn(move || {
-                let token = spec.data_dir.join("state").join("join-token");
+                let token = spec.data_dir.join("state").join("agent-token");
                 let deadline = Instant::now() + Duration::from_secs(60);
                 while !token.exists() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(50));
@@ -408,7 +408,7 @@ impl Manager {
                 cmd.args(["--listen-also", &format!("{ip}:{CELL_API_PORT}"), "--wireguard-port", &WIREGUARD_PORT.to_string()]);
             }
         } else {
-            let token = std::fs::read_to_string(spec.data_dir.join("state").join("join-token")).context("no join token from the control plane")?;
+            let token = std::fs::read_to_string(spec.data_dir.join("state").join("agent-token")).context("no worker enrollment token from the control plane")?;
             cmd.env("LITEK8S_TOKEN", token.trim());
             cmd.args(["agent", "--join", &format!("https://{server_ip}:{CELL_API_PORT}"), "--node-name", &node_name, "--node-ip", ip]);
             cmd.arg("--node-dir").arg(spec.data_dir.join("workers").join(index.to_string()));

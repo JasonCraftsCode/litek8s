@@ -52,6 +52,7 @@ const LEEWAY: i64 = 30;
 #[derive(Debug, Clone, Default)]
 pub struct TokenAuthConfig {
     pub kubernetes_authentication: bool,
+    pub disable_join_token_auth: bool,
     pub token_file: Option<PathBuf>,
     pub oidc: Option<OidcConfig>,
     pub authentication_config: Option<PathBuf>,
@@ -102,6 +103,7 @@ pub struct WebhookConfig {
 #[derive(Default)]
 pub struct TokenAuth {
     pub(super) kubernetes_authentication: bool,
+    pub(super) disable_join_token_auth: bool,
     static_tokens: HashMap<String, UserInfo>,
     oidc: Option<Oidc>,
     structured: Option<Arc<super::authentication_config::Configuration>>,
@@ -125,7 +127,7 @@ impl TokenAuth {
             .map(super::authentication_config::Configuration::load).transpose()?;
         let oidc = config.oidc.clone().map(Oidc::new).transpose()?;
         let webhook = config.webhook.as_ref().map(Webhook::load).transpose()?;
-        Ok(Self { kubernetes_authentication: config.kubernetes_authentication || structured.is_some(), static_tokens, oidc, structured, webhook })
+        Ok(Self { kubernetes_authentication: config.kubernetes_authentication || structured.is_some(), disable_join_token_auth: config.disable_join_token_auth, static_tokens, oidc, structured, webhook })
     }
 
     /// What the startup line lists.
@@ -230,7 +232,10 @@ fn b64url(s: &str) -> Option<Vec<u8>> {
 }
 
 /// A JWT's payload, signature not checked.
-pub(super) fn unverified_claims(token: &str) -> Option<Value> {
+pub(in crate::kube) fn unverified_claims(token: &str) -> Option<Value> {
+    if token.len() > 64 * 1024 {
+        return None;
+    }
     let mut parts = token.split('.');
     let (_, payload, _) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() {
@@ -364,17 +369,23 @@ impl Oidc {
         Ok(jwks.get("keys").and_then(Value::as_array).cloned().unwrap_or_default())
     }
 
+    pub(super) fn matched_audiences(&self, claims: &Value, wanted: Option<&[&str]>) -> Vec<String> {
+        self.audiences.iter().filter(|audience| {
+            wanted.is_none_or(|wanted| wanted.contains(&audience.as_str()))
+                && match &claims["aud"] {
+                    Value::String(value) => value == *audience,
+                    Value::Array(values) => values.iter().any(|value| value.as_str() == Some(audience.as_str())),
+                    _ => false,
+                }
+        }).cloned().collect()
+    }
+
     pub(super) fn check_claims(&self, claims: &Value, now: i64) -> Result<(), String> {
         let c = &self.config;
         if claims.get("iss").and_then(Value::as_str) != Some(c.issuer_url.as_str()) {
             return Err("oidc: wrong issuer".into());
         }
-        let aud_ok = match claims.get("aud") {
-            Some(Value::String(a)) => self.audiences.contains(a),
-            Some(Value::Array(a)) => a.iter().any(|a| a.as_str().is_some_and(|a| self.audiences.iter().any(|accepted| accepted == a))),
-            _ => false,
-        };
-        if !aud_ok {
+        if self.matched_audiences(claims, None).is_empty() {
             return Err(format!("oidc: token is not for client {:?}", c.client_id));
         }
         let exp = claims.get("exp").and_then(Value::as_f64).ok_or("oidc: token has no exp")? as i64;
@@ -777,9 +788,11 @@ mod tests {
         cfg.username_claim = "sub".into();
         cfg.username_prefix = Some("-".into());
         cfg.required_claims.clear();
-        let o = oidc(cfg);
+        let mut o = oidc(cfg);
         assert_eq!(o.user_of(&claims(json!({})), 1500).unwrap().username, "1234");
         assert!(o.user_of(&claims(json!({"sub": "system:admin"})), 1500).unwrap_err().contains("reserved"));
+        o.config.groups_prefix.clear();
+        assert!(o.user_of(&claims(json!({"groups": [crate::kube::tls::ADMIN_GROUP]})), 1500).is_err());
     }
 
     #[test]
@@ -944,6 +957,7 @@ mod tests {
             token_file: Some(dir.join("tokens.csv")),
             oidc: Some(oidc),
             authentication_config: None,
+            disable_join_token_auth: false,
             webhook: Some(WebhookConfig { config_file: dir.join("webhook.yaml"), cache_ttl: Duration::from_secs(60) }),
         };
         let mut state = super::super::server::ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();

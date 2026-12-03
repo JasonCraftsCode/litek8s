@@ -1671,9 +1671,17 @@ async fn device_plugin_keeps_the_old_attempt_until_its_removal_is_proven() -> Re
     assert_eq!(plugin.calls.starts.load(Ordering::Relaxed), earlier_starts);
     runtime.removal_is_unconfirmed.store(false, Ordering::Relaxed);
     tokio::time::timeout(Duration::from_secs(8), async {
-        while runtime.containers.lock().unwrap().contains_key("old-attempt")
-            || plugin.calls.starts.load(Ordering::Relaxed) == earlier_starts
-        {
+        loop {
+            {
+                let containers = runtime.containers.lock().unwrap();
+                let replacement_exists = containers.values().any(|spec|
+                    spec.env.iter().any(|entry| entry.starts_with("DEVICE_ID=")));
+                if !containers.contains_key("old-attempt") && replacement_exists
+                    && plugin.calls.starts.load(Ordering::Relaxed) > earlier_starts
+                {
+                    break;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })

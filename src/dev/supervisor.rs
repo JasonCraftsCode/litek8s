@@ -258,6 +258,7 @@ pub(super) fn bind_docker_socket(path: &Path) -> Result<std::os::unix::net::Unix
 /// A running cluster, as the supervisor tracks it.
 struct Running {
     socket: PathBuf,
+    credentials: tokio::task::JoinHandle<()>,
 }
 
 struct Env {
@@ -275,16 +276,26 @@ struct Env {
 }
 
 impl Env {
-    fn cell_request(&self, req: &CellRequest, fds: &[RawFd]) -> Result<()> {
+    fn cell_request(&self, req: &CellRequest, fds: &[RawFd]) -> Result<super::env::CellReply> {
         let sock = self.cells.lock().unwrap();
         let reply = super::cells::request_fd(sock.as_raw_fd(), req, fds)?;
-        match reply.error {
-            Some(e) => bail!("{e}"),
-            None => Ok(()),
+        match &reply.error {
+            Some(error) => bail!("{error}"),
+            None => Ok(reply),
         }
     }
 
-    fn start(&self, name: &str, port: Option<u16>, nodes: u32, registries: Option<String>, integrations: crate::integrations::DevIntegrations, security_profile: super::config::SecurityProfile) -> Result<u16> {
+    fn copy_credentials(&self, name: &str, home: &Path) -> Result<bool> {
+        let reply = self.cell_request(&CellRequest::Credentials { name: name.into() }, &[])?;
+        let Some(config) = reply.kubeconfig else { return Ok(false) };
+        let destination = home.join(super::ADMIN_CONFIG);
+        if std::fs::read(&destination).ok().as_deref() != Some(config.as_bytes()) {
+            crate::kube::server::write_private(&destination, config.as_bytes())?;
+        }
+        Ok(true)
+    }
+
+    fn start(self: &Arc<Self>, name: &str, port: Option<u16>, nodes: u32, registries: Option<String>, integrations: crate::integrations::DevIntegrations, security_profile: super::config::SecurityProfile) -> Result<u16> {
         let cluster = Cluster::new(name)?;
         if self.clusters.lock().unwrap().contains_key(name) {
             bail!("cluster {name} is running already");
@@ -304,6 +315,21 @@ impl Env {
         if let Err(e) = self.cell_request(&req, &[listener.as_raw_fd(), docker.as_raw_fd(), broker_sandbox.as_raw_fd(), log.as_raw_fd()]) {
             let _ = std::fs::remove_file(&socket);
             return Err(e);
+        }
+        let export = (|| {
+            let start = std::time::Instant::now();
+            loop {
+                if self.copy_credentials(name, &chome)? {
+                    return Ok(());
+                }
+                anyhow::ensure!(start.elapsed() < Duration::from_secs(20), "timed out waiting for the sandbox API credentials");
+                std::thread::sleep(Duration::from_millis(75));
+            }
+        })();
+        if let Err(error) = export {
+            let _ = self.cell_request(&CellRequest::Stop { name: name.into() }, &[]);
+            let _ = std::fs::remove_file(&socket);
+            return Err(error);
         }
         drop((listener, docker, broker_sandbox, log));
         let ip = self.publish.ipv4();
@@ -328,7 +354,21 @@ impl Env {
                 docker_socket: Some(socket.clone()),
             },
         )?;
-        self.clusters.lock().unwrap().insert(name.into(), Running { socket });
+        let env = Arc::downgrade(self);
+        let cluster_name = name.to_owned();
+        let credentials = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                let Some(env) = env.upgrade() else { return };
+                let name = cluster_name.clone();
+                let chome = chome.clone();
+                let result = tokio::task::spawn_blocking(move || env.copy_credentials(&name, &chome)).await;
+                if let Ok(Err(error)) = result {
+                    eprintln!("dev: cannot refresh API credentials: {error:#}");
+                }
+            }
+        });
+        self.clusters.lock().unwrap().insert(name.into(), Running { socket, credentials });
         eprintln!("dev: cluster {name} started, API on 127.0.0.1:{port}");
         Ok(port)
     }
@@ -340,10 +380,11 @@ impl Env {
             let _ = std::fs::remove_file(super::state_path(&cluster.home(&self.home)));
         }
         if let Some(r) = running {
+            r.credentials.abort();
             let _ = std::fs::remove_file(&r.socket);
         }
         eprintln!("dev: cluster {name} stopped");
-        result
+        result.map(|_| ())
     }
 
     fn names(&self) -> Vec<String> {
@@ -359,7 +400,7 @@ impl Env {
             Request::Node { name, node, up } => {
                 let r = self.cell_request(&CellRequest::Node { name, node, up }, &[]);
                 return match r {
-                    Ok(()) => (Response { running: self.names(), ..Default::default() }, false),
+                    Ok(_) => (Response { running: self.names(), ..Default::default() }, false),
                     Err(e) => (Response::error(format!("{e:#}")), false),
                 };
             }

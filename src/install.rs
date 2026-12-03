@@ -533,23 +533,16 @@ pub async fn install(mut o: InstallOptions) -> Result<()> {
                 let _ = std::fs::remove_file(role.env_file());
             }
         }
-        if let Some(kubeconfig) = &svc.kubeconfig {
-            // The server rewrites it on every start; an existing file keeps
-            // its mode.
-            if let Some(parent) = kubeconfig.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let _ = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(kubeconfig);
-            std::fs::set_permissions(kubeconfig, std::fs::Permissions::from_mode(0o600))?;
-        }
         write_file(&role.unit_path(), &unit, 0o644)?;
         systemctl(&["daemon-reload"])?;
         systemctl(&["enable", "--quiet", role.unit()])?;
         systemctl(&["restart", role.unit()])?;
         println!("started {} (logs: journalctl -u {} -f)", role.unit(), role.unit().trim_end_matches(".service"));
     } else {
-        println!("{} already runs this binary with these flags: nothing to change", role.unit());
+        if role == Role::Server && let (Some(data_dir), Some(kubeconfig)) = (&svc.data_dir, &svc.kubeconfig) {
+            crate::kube::tls::renew_kubeconfig(data_dir, kubeconfig, &format!("https://{}", loopback(&svc)), false)?;
+        }
+        println!("{} already runs this binary with these flags", role.unit());
     }
     let ready = match role {
         Role::Server => wait_server(&svc, o.timeout).await,
@@ -663,13 +656,12 @@ fn print_server_summary(svc: &ServiceArgs) {
          `--authorization-mode RBAC-audit` only logs what RBAC would deny.",
         svc.listen.map_or(6443, |l| l.port())
     );
-    let Some(token) = token else { return };
     let url = join_url(svc);
-    // The agent token joins nodes and nothing else; the join token stays for servers.
-    let agent = read_token(svc, "agent-token").unwrap_or_else(|| token.clone());
-    println!("\nJoin another machine as a node (the agent token, in {DATA_DIR}/agent-token):\n  curl -fsSL {INSTALL_SCRIPT} | sudo sh -s -- agent --join {url} --token {agent}");
-    println!("or, where litek8s is installed:\n  sudo litek8s install agent --join {url} --token {agent}");
-    if svc.ha {
+    if let Some(agent) = read_token(svc, "agent-token") {
+        println!("\nJoin another machine as a node (the agent token, in {DATA_DIR}/agent-token):\n  curl -fsSL {INSTALL_SCRIPT} | sudo sh -s -- agent --join {url} --token {agent}");
+        println!("or, where litek8s is installed:\n  sudo litek8s install agent --join {url} --token {agent}");
+    }
+    if svc.ha && let Some(token) = token {
         println!("\nAdd a server to the control plane (3 or 5 in all; the join token, in {DATA_DIR}/join-token, a cluster admin credential):\n  curl -fsSL {INSTALL_SCRIPT} | sudo sh -s -- server --server {url} --token {token}");
     }
 }
@@ -692,13 +684,20 @@ async fn wait_server(svc: &ServiceArgs, timeout: Duration) -> Result<()> {
     loop {
         let remaining = timeout.saturating_sub(started.elapsed());
         let probe = async {
-            let ca = svc.kubeconfig.as_ref().and_then(|path| std::fs::read_to_string(path).ok())
-                .and_then(|doc| kubeconfig_ca(&doc));
-            let ca = ca.map(Ok).unwrap_or_else(|| crate::kube::tls::stored_ca(dir))?;
+            if let Some(path) = &svc.kubeconfig {
+                let contents = std::fs::read(path).with_context(|| format!("read readiness credentials at {}", path.display()))?;
+                let config: serde_yaml::Value = serde_yaml::from_slice(&contents)?;
+                let context = config["current-context"].as_str().context("the readiness kubeconfig has no context")?;
+                let endpoint = crate::ui::kube_endpoint_for(&config, context, path.parent().unwrap_or(Path::new(".")))?;
+                let response = endpoint.send(hyper::Method::GET, "/readyz", None, Vec::new()).await?;
+                return Ok::<_, anyhow::Error>(response.status().as_u16());
+            }
+            let ca = crate::kube::tls::stored_ca(dir)?;
             let tls = crate::kube::join::pinned_client_config(&ca)?;
-            crate::kube::join::verified_get(&addr.to_string(), "/readyz", tls, crate::kube::join::SERVER_NAME).await
+            crate::kube::join::verified_get(&addr.to_string(), "/readyz", tls, crate::kube::join::SERVER_NAME)
+                .await.map(|(status, _)| status)
         };
-        if matches!(tokio::time::timeout(remaining.min(Duration::from_secs(5)), probe).await, Ok(Ok((200, _)))) {
+        if matches!(tokio::time::timeout(remaining.min(Duration::from_secs(5)), probe).await, Ok(Ok(200))) {
             return Ok(());
         }
         if started.elapsed() >= timeout {

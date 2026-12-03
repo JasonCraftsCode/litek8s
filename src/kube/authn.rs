@@ -167,7 +167,7 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
             return Ok(Some(user.clone()));
         }
         if let Some(token) = bearer_token(authorization) {
-            match authenticate_bearer(state, token, &super::sa_token::DEFAULT_AUDIENCES, node_credentials).await {
+            match authenticate_bearer(state, token, None, node_credentials).await {
                 Ok(identity) => return Ok(Some(identity.user)),
                 Err(error) => {
                     if let Some(cert_error) = &conn.cert_error {
@@ -221,6 +221,7 @@ async fn authenticate_legacy_bearer(state: &ApiState, token: &str, node_credenti
 
 fn join_identity(state: &ApiState, kind: TokenKind, node_credentials: Option<(&str, &str)>) -> Result<UserInfo, String> {
     match kind {
+        TokenKind::Join if state.authz.tokens.disable_join_token_auth => Err("server join credentials cannot authenticate to the Kubernetes API".into()),
         TokenKind::Join => Ok(UserInfo { username: CLUSTER_TOKEN_USER.into(), groups: vec![rbac::MASTERS.into(), NODES.into()], ..Default::default() }.authenticated()),
         TokenKind::Agent => {
             let (node, _) = node_credentials.filter(|(node, password)| join::node_password_matches(state, node, password))
@@ -242,10 +243,11 @@ pub(crate) fn bearer_token(authorization: &str) -> Option<&str> {
 pub(crate) async fn authenticate_bearer(
     state: &ApiState,
     token: &str,
-    wanted: &[&str],
+    audiences: Option<&[&str]>,
     node_credentials: Option<(&str, &str)>,
 ) -> Result<AuthenticatedToken, String> {
     let tokens = &state.authz.tokens;
+    let wanted = audiences.unwrap_or(&super::sa_token::DEFAULT_AUDIENCES);
     let implicit = audience_intersection(&super::sa_token::DEFAULT_AUDIENCES, wanted);
     if !implicit.is_empty()
         && let Some(user) = tokens.static_user(token)
@@ -258,11 +260,7 @@ pub(crate) async fn authenticate_bearer(
         return state.authenticate_service_account(token, wanted);
     }
     if let Some(issuer) = tokens.structured_issuer(token) {
-        if implicit.is_empty() {
-            return Err("JWT review audience is not served by this API".into());
-        }
-        let user = issuer.authenticate(token).await?;
-        return Ok(AuthenticatedToken { user, audiences: implicit });
+        return issuer.authenticate(token, audiences).await;
     }
     if !implicit.is_empty()
         && let Some(oidc) = tokens.oidc_for(token)
@@ -334,7 +332,7 @@ pub(crate) async fn check(
             _ => None,
         },
     };
-    if user.is_none() && !state.authz.tokens.anonymous_allowed(path) {
+    if user.is_none() && path != "/cacerts" && !state.authz.tokens.anonymous_allowed(path) {
         if let Some(audit) = audit {
             Box::pin(audit.begin(method.as_str(), path, query, None, Some("anonymous authentication is disabled for this path".into()))).await;
         }
@@ -460,7 +458,7 @@ pub(super) fn authorization_decision(state: &ApiState, user: &UserInfo, attrs: &
     match state.authz.mode {
         Mode::AlwaysAllow => rbac::Decision { allowed: true, reason: String::new() },
         Mode::Rbac | Mode::RbacAudit => super::node_authz::decide(state, user, attrs)
-            .unwrap_or_else(|| state.rbac.snapshot(state).authorize(user, attrs)),
+            .unwrap_or_else(|| state.rbac.policy(state).authorize(user, attrs)),
     }
 }
 

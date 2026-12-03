@@ -424,10 +424,10 @@ fn api_url(port: u16, secure: bool) -> String {
     format!("{scheme}://127.0.0.1:{port}")
 }
 
-fn credentials_path(state: &DevState) -> Result<PathBuf> {
+pub(crate) fn credentials_path(state: &DevState) -> Result<PathBuf> {
     let home = dev_home()?;
     let cluster = state.cluster()?;
-    Ok(if state.mode == "vm" { cluster.home(&home) } else { cluster.data_dir(&home) }.join(ADMIN_CONFIG))
+    Ok(cluster.home(&home).join(ADMIN_CONFIG))
 }
 
 fn credential_entry(path: &Path, port: u16, secure: bool) -> Result<kubeconfig::ClusterEntry> {
@@ -1634,15 +1634,29 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
     // SAFETY: set before any other thread reads the environment.
     unsafe { std::env::set_var("LITEK8S_LOADBALANCER_IP", "127.0.0.1") };
     let docker = docker_settings(guest, &o.data_dir, o.docker_alias);
-    crate::kube::serve(crate::kube::ApiServerConfig {
+    let data_dir = o.data_dir.join("state");
+    let credentials = o.data_dir.join(ADMIN_CONFIG);
+    let renewal = tokio::spawn({
+        let data_dir = data_dir.clone();
+        let credentials = credentials.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+                if let Err(error) = crate::kube::tls::renew_kubeconfig(&data_dir, &credentials, &format!("https://{listen}"), false) {
+                    eprintln!("dev: could not renew the API credentials: {error:#}");
+                }
+            }
+        }
+    });
+    let result = crate::kube::serve(crate::kube::ApiServerConfig {
         integrations: o.integrations.into(),
         node_integrations: Default::default(),
         listen,
         allow_http: o.local_compat,
         pod_security_baseline: false,
-        data_dir: Some(o.data_dir.join("state")),
+        data_dir: Some(data_dir),
         encryption_provider_config: None,
-        kubeconfig_out: Some(o.data_dir.join(ADMIN_CONFIG)),
+        kubeconfig_out: Some(credentials),
         log_requests: false,
         run_node: true,
         node_name: Some(o.node_name.unwrap_or_else(|| guest::NODE_NAME.into())),
@@ -1676,10 +1690,12 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
         obs: Some(crate::obs::server::ObsConfig { memory_budget: 8 << 20, ..Default::default() }),
         prometheus_listen: None,
         authorization_mode: if o.local_compat { crate::kube::rbac::Mode::AlwaysAllow } else { crate::kube::rbac::Mode::Rbac },
-        token_auth: Default::default(),
+        token_auth: crate::kube::token_auth::TokenAuthConfig { disable_join_token_auth: true, ..Default::default() },
         audit: Default::default(),
     })
-    .await
+    .await;
+    renewal.abort();
+    result
 }
 
 /// The Docker API of a dev cluster: on the socket the supervisor bound
