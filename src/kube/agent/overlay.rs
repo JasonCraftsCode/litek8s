@@ -43,6 +43,8 @@ pub(crate) const MTU: u32 = 1420;
 pub const ANNOTATION_PUBLIC_KEY: &str = "litek8s.dev/wireguard-public-key";
 pub const ANNOTATION_ENDPOINT: &str = "litek8s.dev/wireguard-endpoint";
 pub(super) const ANNOTATION_HOST_SOURCE: &str = "litek8s.dev/wireguard-host-source";
+pub(super) const ANNOTATION_HOST_SOURCE_SESSION: &str = "litek8s.dev/wireguard-host-source-session";
+pub(super) const ANNOTATION_HOST_SOURCES_APPLIED: &str = "litek8s.dev/wireguard-host-sources-applied";
 /// Keepalive towards peers, so NAT mappings of nodes behind a home router
 /// stay open and a peer that roamed (a laptop on another network) is found.
 /// (Only one side of a pair ends up sending them: any packet received also
@@ -83,6 +85,11 @@ pub struct NodePeer {
     /// The node IP to present to a Pod when its proxy connects over the mesh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_source: Option<Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_source_session: Option<u64>,
+    /// This destination confirmed the recipient's source mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_host_source: Option<HostSourceMapping>,
     /// More endpoints to try (where other nodes see this one, behind NAT).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<String>,
@@ -93,6 +100,29 @@ pub struct NodePeer {
     /// also tried (a cloud server's own address is often private).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub server: bool,
+}
+
+/// The rule translating an origin's overlay address to its advertised node IP.
+/// The origin changes the session on each connection, including reconnects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSourceMapping {
+    pub overlay: Ipv4Addr,
+    pub source: Ipv4Addr,
+    pub session: u64,
+}
+
+impl NodePeer {
+    pub(super) fn host_source_mapping(&self) -> Option<HostSourceMapping> {
+        let (overlay, prefix) = parse_cidr(&self.pod_cidr)?;
+        if !(8..=30).contains(&prefix) {
+            return None;
+        }
+        Some(HostSourceMapping {
+            overlay,
+            source: self.host_source.filter(|ip| usable_node_ip(*ip))?,
+            session: self.host_source_session?,
+        })
+    }
 }
 
 /// What the overlay knows of one peer, for metrics.
@@ -481,16 +511,27 @@ impl Overlay {
 
     /// Make the device's peers the other nodes of `peers`, routed as the
     /// server says; `relay`: this node forwards for others.
-    pub async fn apply(&self, peers: &[NodePeer], relay: bool) -> Result<()> {
+    pub async fn apply(&self, peers: &[NodePeer], relay: bool) -> Result<BTreeMap<String, HostSourceMapping>> {
         self.set_relay(relay).await;
         let mine = self.public_key();
-        let others: Vec<NodePeer> = peers.iter().filter(|p| p.public_key != mine).cloned().collect();
+        let others: Vec<NodePeer> = peers.iter().filter(|p| p.public_key != mine).cloned().map(|mut peer| {
+            // Confirmations used by our outbound proxy do not affect the kernel.
+            peer.confirmed_host_source = None;
+            peer
+        }).collect();
         let mut state = self.state.lock().await;
         if state.peers != others {
             let _ = std::fs::write(&self.peers_file, serde_json::to_vec(&others)?);
             state.peers = others;
         }
-        self.sync(&mut state).await
+        self.sync(&mut state).await?;
+        Ok(if self.preserves_host_source {
+            host_source::sources(self.address, &state.peers).into_values()
+                .filter_map(|peer| Some((peer.name.clone(), peer.host_source_mapping()?)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        })
     }
 
     async fn sync(&self, state: &mut State) -> Result<()> {
@@ -669,6 +710,8 @@ mod tests {
             pod_cidr: cidr.into(),
             node_ips: Vec::new(),
             host_source: None,
+            host_source_session: None,
+            confirmed_host_source: None,
             endpoints: Vec::new(),
             via: via.map(str::to_string),
             server: false,

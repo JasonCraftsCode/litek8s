@@ -236,8 +236,10 @@ from that node's host network can also reach ready endpoints on other
 nodes. For runtime-owned Pod addresses, a host client using its own Local
 NodePort reaches the selected Service endpoint directly. Across WireGuard,
 the endpoint sees the originating node's advertised IP on direct and
-relayed routes. On the bundled Linux Pod bridge, a Pod can also reach cluster-wide
-endpoints through another node's Local TCP NodePort. The proxy uses
+relayed routes once the destination agent confirms that it installed the
+origin's source mapping. Until then, the proxy uses its ordinary connection
+to the selected endpoint. On the bundled Linux Pod bridge, a Pod can also
+reach cluster-wide endpoints through another node's Local TCP NodePort. The proxy uses
 `TPROXY` and policy routing on the bridge to preserve the destination
 seen by egress NetworkPolicy. For those Pod clients, the backend sees the
 source address of the proxy's connection. A bundled status address can

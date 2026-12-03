@@ -33,6 +33,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use super::overlay::{HostSourceMapping, NodePeer};
 use super::runtime::{ExecSession, PodRuntime};
 use crate::integrations::LoadBalancerOwner;
 use crate::kube::service::{self, PortKind, has_node_ports, port_number};
@@ -59,9 +60,15 @@ type ServiceEntries = BTreeMap<(String, String), (Value, Option<Value>)>;
 struct ServiceSync {
     owner: LoadBalancerOwner,
     entries: ServiceEntries,
-    /// A new server can explicitly confirm an empty list. An older
-    /// server may send SyncDone before it sends any ServiceUpdate.
-    confirmed: bool,
+    state: SyncState,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum SyncState {
+    #[default]
+    BeforePodSync,
+    Snapshot,
+    AwaitingMarker,
 }
 
 impl Services {
@@ -222,7 +229,15 @@ impl Proxy {
     }
 
     /// Refresh the Pod source networks and the destinations used by bridge TPROXY.
-    pub(crate) fn replace_peers(&self, peer_list: &[super::overlay::NodePeer]) {
+    pub(crate) fn replace_peers(&self, peer_list: &[NodePeer], applied: bool) {
+        let origin = applied.then(|| {
+            let IpAddr::V4(source) = self.node_ip? else { return None };
+            Some(HostSourceMapping {
+                overlay: self.overlay_source?,
+                source,
+                session: peer_list.iter().find(|peer| peer.name == self.node)?.host_source_session?,
+            })
+        }).flatten();
         let mut peers = Vec::new();
         let mut destinations = BTreeSet::new();
         let mut source_preserving_peers = HashMap::new();
@@ -231,7 +246,7 @@ impl Proxy {
                 if !peers.contains(&net) {
                     peers.push(net);
                 }
-                if peer.host_source.is_some() && (8..=30).contains(&net.1) {
+                if origin.is_some() && peer.confirmed_host_source == origin && (8..=30).contains(&net.1) {
                     source_preserving_peers.insert(peer.name.clone(), net);
                 }
             }
@@ -246,6 +261,10 @@ impl Proxy {
             self.changed.notify_one();
         }
         networks.source_preserving_peers = source_preserving_peers;
+    }
+
+    pub(crate) fn clear_confirmed_peers(&self) {
+        self.pod_networks.lock().unwrap().source_preserving_peers.clear();
     }
 
     fn is_pod_network_ip(&self, ip: Ipv4Addr) -> bool {
@@ -305,36 +324,40 @@ impl Proxy {
 
     pub(crate) fn welcome(&self, owner: Option<LoadBalancerOwner>) {
         let mut services = self.services.lock().unwrap();
-        services.staged = Some(ServiceSync {
-            owner: owner.unwrap_or_default(),
-            confirmed: owner.is_some(),
-            ..ServiceSync::default()
-        });
+        // The server versions that announced ownership before the explicit
+        // marker ordered nonempty Service snapshots before SyncDone.
+        let state = if owner.is_some() { SyncState::BeforePodSync } else { SyncState::AwaitingMarker };
+        services.staged = Some(ServiceSync { owner: owner.unwrap_or_default(), state, ..ServiceSync::default() });
     }
 
     pub(crate) fn begin_sync(&self) {
         let mut services = self.services.lock().unwrap();
         let owner = services.staged.as_ref().map_or(services.owner, |stage| stage.owner);
-        services.staged = Some(ServiceSync { owner, confirmed: true, ..ServiceSync::default() });
+        services.staged = Some(ServiceSync { owner, state: SyncState::Snapshot, ..ServiceSync::default() });
     }
 
     pub(crate) fn sync_done(&self) {
         let mut services = self.services.lock().unwrap();
         let Some(stage) = services.staged.take() else { return };
-        services.owner = stage.owner;
-        if stage.confirmed {
+        if stage.state == SyncState::Snapshot {
+            services.owner = stage.owner;
             services.entries = stage.entries;
             services.ready = true;
             self.changed.notify_one();
+        } else {
+            // Legacy servers can finish the Pod sync before streaming
+            // Services, with no boundary between the list and live updates.
+            services.staged = Some(ServiceSync { state: SyncState::AwaitingMarker, ..stage });
         }
     }
 
     pub(crate) fn update(&self, namespace: String, name: String, service: Option<Value>, endpoints: Option<Value>) {
         let mut services = self.services.lock().unwrap();
         let entries = match &mut services.staged {
+            Some(stage) if stage.state == SyncState::AwaitingMarker => return,
             Some(stage) => {
-                // This server sent Service data before SyncDone.
-                stage.confirmed = true;
+                // This server orders the Service list before SyncDone.
+                stage.state = SyncState::Snapshot;
                 &mut stage.entries
             }
             None => &mut services.entries,
@@ -345,7 +368,6 @@ impl Proxy {
             None => entries.remove(&key),
         };
         if services.staged.is_none() {
-            services.ready = true;
             self.changed.notify_one();
         }
     }
@@ -795,6 +817,7 @@ async fn relay_exec(client: TcpStream, session: ExecSession) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::podcert_e2e::FakeRuntime;
     use serde_json::json;
 
     #[test]
@@ -816,14 +839,16 @@ mod tests {
         assert!(!proxy.rules(None).contains("-d 10.42.0.9/32"));
     }
 
-    fn test_peer(name: &str, pod_cidr: &str, node_ips: &[Ipv4Addr], via: Option<&str>) -> super::super::overlay::NodePeer {
-        super::super::overlay::NodePeer {
+    fn test_peer(name: &str, pod_cidr: &str, node_ips: &[Ipv4Addr], via: Option<&str>) -> NodePeer {
+        NodePeer {
             name: name.into(),
             public_key: String::new(),
             endpoint: String::new(),
             pod_cidr: pod_cidr.into(),
             node_ips: node_ips.to_vec(),
             host_source: None,
+            host_source_session: None,
+            confirmed_host_source: None,
             endpoints: Vec::new(),
             via: via.map(str::to_string),
             server: false,
@@ -851,7 +876,7 @@ mod tests {
     fn local_external_nat_uses_bound_ports_and_ready_local_backends() {
         let proxy = Proxy::new("local".into(), "192.0.2.10", None);
         proxy.recognize_pod_networks(["10.42.0.0/16"]);
-        proxy.replace_peers(&[test_peer("remote", "198.18.0.0/24", &[], None)]);
+        proxy.replace_peers(&[test_peer("remote", "198.18.0.0/24", &[], None)], true);
         let svc = json!({"spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local", "clusterIP": "10.43.0.4", "ports": [
             {"name": "web", "port": 80, "nodePort": 30080}, {"name": "unbound", "port": 81, "nodePort": 30081}
         ]}});
@@ -910,8 +935,6 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_keeps_installed_cluster_ips_until_it_gets_a_complete_snapshot() {
-        use super::super::podcert_e2e::FakeRuntime;
-
         async fn wait_for_rules(rt: &FakeRuntime, count: usize) {
             tokio::time::timeout(Duration::from_secs(3), async {
                 while rt.service_rules.lock().unwrap().len() < count {
@@ -926,7 +949,7 @@ mod tests {
         rt.service_rules.lock().unwrap().push(preexisting.clone());
         let task = tokio::spawn(run(proxy.clone(), rt.clone()));
 
-        proxy.replace_peers(&[test_peer("remote", "10.42.1.0/24", &[], None)]);
+        proxy.replace_peers(&[test_peer("remote", "10.42.1.0/24", &[], None)], true);
         tokio::time::sleep(Duration::from_millis(220)).await;
         assert_eq!(*rt.service_rules.lock().unwrap(), [preexisting.clone()]);
         proxy.welcome(Some(LoadBalancerOwner::Bundled));
@@ -944,7 +967,8 @@ mod tests {
         proxy.welcome(Some(LoadBalancerOwner::External));
         proxy.update("ns".into(), "other".into(), Some(service("10.43.0.99")), None);
         proxy.welcome(Some(LoadBalancerOwner::External));
-        proxy.replace_peers(&[]);
+        proxy.begin_sync();
+        proxy.replace_peers(&[], true);
         tokio::time::sleep(Duration::from_millis(220)).await;
         assert_eq!(rt.service_rules.lock().unwrap().len(), 2);
         assert_eq!(proxy.rules(None), installed);
@@ -956,14 +980,42 @@ mod tests {
         assert!(!rules.contains("--dport"), "{rules}");
     }
 
-    #[test]
-    fn legacy_sync_done_does_not_confirm_an_empty_service_list() {
-        let proxy = Proxy::default();
-        proxy.welcome(None);
+    #[tokio::test]
+    async fn legacy_service_updates_wait_for_an_authoritative_snapshot() {
+        let proxy = Arc::new(Proxy::default());
+        let rt = Arc::new(FakeRuntime::default());
+        let installed = "preexisting ClusterIP rules".to_string();
+        rt.service_rules.lock().unwrap().push(installed.clone());
+        let task = tokio::spawn(run(proxy.clone(), rt.clone()));
+
+        // Some legacy servers announce ownership but finish Pod sync before
+        // streaming Services. Neither SyncDone nor subsequent deltas can
+        // replace the installed rules.
+        let service = json!({"spec": {"clusterIP": "10.43.0.20", "ports": [{"port": 80}]}});
+        for owner in [None, Some(LoadBalancerOwner::Bundled)] {
+            proxy.welcome(owner);
+            if owner.is_none() {
+                proxy.update("ns".into(), "early".into(), Some(service.clone()), None);
+            }
+            proxy.sync_done();
+            proxy.update("ns".into(), "web".into(), Some(service.clone()), None);
+            proxy.update("ns".into(), "gone".into(), None, None);
+            assert!(!proxy.ready());
+        }
+        proxy.replace_peers(&[test_peer("remote", "10.42.1.0/24", &[], None)], true);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert_eq!(*rt.service_rules.lock().unwrap(), [installed]);
+
+        proxy.begin_sync();
         proxy.sync_done();
-        assert!(!proxy.ready());
-        proxy.update("ns".into(), "web".into(), Some(json!({})), None);
         assert!(proxy.ready());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while rt.service_rules.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        task.abort();
+        assert!(!rt.service_rules.lock().unwrap()[1].contains("--dport"));
     }
 
     #[test]
@@ -1111,10 +1163,10 @@ mod tests {
         // A peer pod CIDR covers an overlay source the cluster CIDR was not
         // given. The next peer list drops it. The remote host address is
         // never treated as a pod.
-        proxy.replace_peers(&[test_peer("p1", "198.18.0.0/15", &[], None), test_peer("bad", "not-a-cidr", &[], None)]);
+        proxy.replace_peers(&[test_peer("p1", "198.18.0.0/15", &[], None), test_peer("bad", "not-a-cidr", &[], None)], true);
         assert_eq!(proxy.port_target(32000, PortKind::NodePort, [198, 18, 1, 9].into(), None).backends, remote);
         assert!(proxy.port_target(32000, PortKind::NodePort, remote_host, Some(published)).backends.is_empty());
-        proxy.replace_peers(&[test_peer("p2", "198.51.100.0/24", &[], None)]);
+        proxy.replace_peers(&[test_peer("p2", "198.51.100.0/24", &[], None)], true);
         assert!(proxy.port_target(32000, PortKind::NodePort, [198, 18, 1, 9].into(), None).backends.is_empty());
         assert_eq!(proxy.port_target(32000, PortKind::NodePort, [198, 51, 100, 9].into(), None).backends, remote);
         assert_eq!(proxy.port_target(32000, PortKind::NodePort, [10, 42, 1, 9].into(), None).backends, remote);
@@ -1129,7 +1181,7 @@ mod tests {
         let cidr = "10.42.1.0/24";
         let internal = Ipv4Addr::new(192, 168, 77, 90);
         let external = Ipv4Addr::new(203, 0, 113, 9);
-        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[internal, external], None)]);
+        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[internal, external], None)], true);
         assert!(!proxy.local_traffic_source(internal.into(), None));
         let mut service = json!({"spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Local",
             "healthCheckNodePort":32001, "ports":[{"port":80, "nodePort":32000, "protocol":"TCP"},
@@ -1145,7 +1197,7 @@ mod tests {
         }
         assert!(!rules.contains("32001") && !rules.contains("32002"), "{rules}");
         assert!(!proxy.rules(None).contains("32000"));
-        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[external], None)]);
+        proxy.replace_peers(&[test_peer("remote", "10.42.2.0/24", &[external], None)], true);
         let rules = proxy.peer_node_port_rules(cidr, &bound);
         assert!(!rules.contains(&internal.to_string()) && rules.contains(&external.to_string()), "{rules}");
         service["spec"]["externalTrafficPolicy"] = json!("Cluster");
@@ -1169,18 +1221,36 @@ mod tests {
     }
 
     #[test]
-    fn host_source_selection_uses_the_same_pod_route_with_and_without_a_relay() {
+    fn host_source_selection_requires_the_current_origin_mapping_on_either_route() {
         let local = Ipv4Addr::new(192, 168, 77, 82);
         let overlay = Ipv4Addr::new(10, 42, 1, 0);
         let proxy = Proxy::new("lk2".into(), &local.to_string(), Some(overlay));
         proxy.recognize_pod_networks(["10.42.0.0/16"]);
         let dest = Ipv4Addr::new(10, 42, 2, 11);
         let endpoint = Backend { ip: dest.to_string(), port: 8080, node: Some("lk3".into()) };
+        let mut origin = test_peer("lk2", "10.42.1.0/24", &[local], None);
+        origin.host_source = Some(local);
+        origin.host_source_session = Some(2);
+        let mapping = origin.host_source_mapping().unwrap();
 
         for via in [None, Some("lk1")] {
             let mut peer = test_peer("lk3", "10.42.2.0/24", &[], via);
             peer.host_source = Some([192, 168, 77, 83].into());
-            proxy.replace_peers(&[peer]);
+            for confirmation in [
+                None,
+                Some(HostSourceMapping { session: 1, ..mapping }),
+                Some(HostSourceMapping { source: [192, 168, 77, 81].into(), ..mapping }),
+                Some(HostSourceMapping { overlay: [10, 42, 3, 0].into(), ..mapping }),
+            ] {
+                peer.confirmed_host_source = confirmation;
+                proxy.replace_peers(&[origin.clone(), peer.clone()], true);
+                assert_eq!(proxy.endpoint_source(local.into(), &endpoint, dest), None);
+            }
+
+            peer.confirmed_host_source = Some(mapping);
+            proxy.replace_peers(&[origin.clone(), peer.clone()], false);
+            assert_eq!(proxy.endpoint_source(local.into(), &endpoint, dest), None);
+            proxy.replace_peers(&[origin.clone(), peer], true);
             assert_eq!(proxy.endpoint_source(local.into(), &endpoint, dest), Some(overlay));
             assert_eq!(proxy.endpoint_source(Ipv4Addr::LOCALHOST.into(), &endpoint, dest), Some(overlay));
             assert_eq!(proxy.endpoint_source([192, 168, 77, 83].into(), &endpoint, dest), None);
@@ -1188,7 +1258,7 @@ mod tests {
             assert_eq!(proxy.endpoint_source(local.into(), &endpoint, [10, 42, 2, 0].into()), None);
             assert_eq!(proxy.endpoint_source(local.into(), &endpoint, [192, 168, 77, 83].into()), None);
         }
-        proxy.replace_peers(&[test_peer("lk3", "10.42.2.0/24", &[], None)]);
+        proxy.replace_peers(&[], true);
         assert_eq!(proxy.endpoint_source(local.into(), &endpoint, dest), None);
     }
 
@@ -1263,21 +1333,27 @@ mod tests {
             }
         }
         let Some((backend, dest)) = fixture else { return };
-        for via in [None, Some("relay")] {
+        for (via, confirmed) in [(None, true), (Some("relay"), true), (None, false), (Some("relay"), false)] {
             // The two sockets represent the selected Pod target and a
             // conflicting peer listener on the Service's NodePort.
             let unrelated = TcpListener::bind((*dest.ip(), 0)).await.unwrap();
             let node_port = unrelated.local_addr().unwrap().port();
             let proxy = Arc::new(Proxy::new("origin".into(), "192.0.2.5", Some(source)));
             let cidr = format!("{}.0.0.0/8", dest.ip().octets()[0]);
+            let mut origin = test_peer("origin", "127.0.0.0/24", &[], None);
+            origin.host_source = Some([192, 0, 2, 5].into());
+            origin.host_source_session = Some(1);
             let mut peer = test_peer("remote", &cidr, &[*dest.ip()], via);
             peer.host_source = Some([192, 0, 2, 6].into());
-            proxy.replace_peers(&[peer]);
-            let client_addr = SocketAddrV4::new(source, node_port);
+            peer.confirmed_host_source = confirmed.then_some(HostSourceMapping {
+                overlay: source, source: [192, 0, 2, 5].into(), session: 1,
+            });
+            proxy.replace_peers(&[origin, peer], true);
+            let client_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, node_port);
             let (mut client, task) = connect_local_node_port(&proxy, client_addr, dest, "remote").await;
             client.write_all(b"request").await.unwrap();
             let (mut upstream, observed) = tokio::time::timeout(Duration::from_secs(3), backend.accept()).await.unwrap().unwrap();
-            assert_eq!(observed.ip(), source);
+            assert_eq!(observed.ip(), if confirmed { source } else { *dest.ip() });
             let mut body = [0; 7];
             upstream.read_exact(&mut body).await.unwrap();
             assert_eq!(&body, b"request");

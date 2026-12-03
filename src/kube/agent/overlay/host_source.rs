@@ -11,18 +11,16 @@ use crate::vpn::PublicKey;
 const CHAIN: &str = "LITEK8S-HOST-SOURCE";
 const MARK: &str = "0x20000000/0x20000000";
 
+pub(super) fn sources(own: Ipv4Addr, peers: &[NodePeer]) -> BTreeMap<Ipv4Addr, &NodePeer> {
+    peers.iter().filter_map(|peer| {
+        let (net, prefix) = parse_cidr(&peer.pod_cidr)?;
+        PublicKey::parse(&peer.public_key).ok()?;
+        ((8..=30).contains(&prefix) && net != own).then_some((net, peer))
+    }).collect()
+}
+
 pub(super) fn rules(own: Ipv4Addr, pod_cidr: &str, peers: &[NodePeer]) -> String {
-    let sources: BTreeMap<_, _> = peers
-        .iter()
-        .filter_map(|peer| {
-            let (net, prefix) = parse_cidr(&peer.pod_cidr)?;
-            PublicKey::parse(&peer.public_key).ok()?;
-            ((8..=30).contains(&prefix) && net != own).then_some((
-                net,
-                peer.host_source.filter(|ip| super::usable_node_ip(*ip)),
-            ))
-        })
-        .collect();
+    let sources = sources(own, peers);
     let mut mangle = format!("*mangle\n:{CHAIN} - [0:0]\n");
     let mut nat = format!("*nat\n:{CHAIN} - [0:0]\n");
 
@@ -34,8 +32,8 @@ pub(super) fn rules(own: Ipv4Addr, pod_cidr: &str, peers: &[NodePeer]) -> String
             "-A {CHAIN} ! -i {IFACE} -o {IFACE} -s {ip}/32 -j DROP"
         );
     }
-    for (overlay, node) in sources {
-        let Some(node) = node else { continue };
+    for (overlay, peer) in sources {
+        let Some(node) = peer.host_source.filter(|ip| super::usable_node_ip(*ip)) else { continue };
         let _ = writeln!(
             mangle,
             "-A {CHAIN} -i {IFACE} -o {BRIDGE} -s {overlay}/32 -d {pod_cidr} -j MARK --set-xmark {MARK}"

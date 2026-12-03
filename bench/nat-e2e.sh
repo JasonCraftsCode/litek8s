@@ -18,6 +18,8 @@
 #   4. unblock: direct again
 #   5. the M1 (multi-node) and M2 (relay) tiers of the compat corpus, with
 #      node power and path blocking provided by this script
+#   6. repeat the Local NodePort check on direct and relayed routes using
+#      distinct advertised node addresses on the same overlapping LANs
 #
 #   bench/nat-e2e.sh                run it (VMs stay up on failure)
 #   bench/nat-e2e.sh down           stop the VMs and the tunnel
@@ -28,7 +30,7 @@
 #   bench/nat-e2e.sh kubeconfig     print the kubeconfig path
 #
 # Env: LITEK8S_BIN (a linux binary; default: bench/build-linux.sh),
-# E2E_KEEP=1 keeps the VMs after a pass, E2E_PHASES (default "1 2 3 4 5"),
+# E2E_KEEP=1 keeps the VMs after a pass, E2E_PHASES (default "1 2 3 4 5 6"),
 # E2E_SYMMETRIC=1 makes lkn3's NAT symmetric (random ports),
 # E2E_KUBE_PORT (16472), BENCH_LAN_PORT (47750).
 # On an x86_64 Linux host (omarchy) use BENCH_LAN_MCAST=1.
@@ -53,6 +55,7 @@ k() { kubectl --kubeconfig "$KCFG" --request-timeout=15s "$@"; }
 r() { "$VM" ssh "$@"; }
 ssh_port() { echo $((2450 + ${1#lkn})); }
 lan_ip() { echo "192.168.77.$((50 + ${1#lkn}))"; }
+distinct_home_ip() { echo "10.99.0.$((50 + ${1#lkn}))"; }
 is_home() { [[ " ${HOMES[*]} " == *" $1 "* ]]; }
 
 wait_until() { # secs description cmd...
@@ -88,6 +91,7 @@ ip link show home0 >/dev/null 2>&1 || ip link add home0 type veth peer name eth0
 ip addr replace 10.99.0.1/24 dev home0
 ip link set home0 up
 ip -n home link set lo up
+ip -n home addr replace $(distinct_home_ip "$1")/32 dev lo
 ip -n home addr replace $HOME_IP/24 dev eth0
 ip -n home link set eth0 up
 ip -n home route replace default via 10.99.0.1
@@ -99,7 +103,7 @@ EOF
 }
 
 units() { # name
-  local name=$1
+  local name=$1 node_ip=${2:-$HOME_IP}
   if [[ "$name" == "$SERVER" ]]; then
     cat <<EOF
 [Unit]
@@ -131,7 +135,7 @@ EnvironmentFile=/etc/litek8s/agent.env
 # ip netns exec also mounts the namespace's own /sys (crun looks up links
 # there; systemd's NetworkNamespacePath= would leave the host's), without
 # the cgroup tree: mount it again.
-ExecStart=/usr/sbin/ip netns exec home /bin/sh -c 'mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec /usr/local/bin/litek8s agent --join https://$(lan_ip "$SERVER"):6443 --node-ip $HOME_IP --node-dir /var/lib/litek8s/node-agent --runtime crun'
+ExecStart=/usr/sbin/ip netns exec home /bin/sh -c 'mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec /usr/local/bin/litek8s agent --join https://$(lan_ip "$SERVER"):6443 --node-ip $node_ip --node-dir /var/lib/litek8s/node-agent --runtime crun'
 Restart=always
 RestartSec=2
 KillMode=process
@@ -267,7 +271,7 @@ spec:
     - |
       mkdir -p /www/cgi-bin
       hostname > /www/index.html
-      printf '%s\n' '#!/bin/sh' 'echo Content-Type: text/plain' 'echo' 'echo "\$REMOTE_ADDR"' > /www/cgi-bin/clientip
+      printf '%s\n' '#!/bin/sh' 'echo Content-Type: text/plain' 'echo' 'hostname' 'echo "\$REMOTE_ADDR"' > /www/cgi-bin/clientip
       chmod +x /www/cgi-bin/clientip
       exec httpd -f -p 0.0.0.0:8080 -h /www
     readinessProbe: {httpGet: {port: 8080, path: /}}
@@ -316,14 +320,18 @@ traffic() {
 
 # Each home dials its own NodePort with the only endpoint on the other
 # home. Check the backend identity and the peer address it actually sees.
-local_node_port_traffic() {
-  local from to port url
+local_node_port_traffic() { # overlap|distinct
+  local mode=${1:-overlap} from to port ip payload
   for from in "${HOMES[@]}"; do
     to=$([[ "$from" == lkn2 ]] && echo lkn3 || echo lkn2)
-    port=$(k -n nat get svc "local-$to" -o jsonpath='{.spec.ports[0].nodePort}')
-    url="http://$HOME_IP:$port"
-    [[ "$(k -n nat exec "host-$from" -- wget -qO- -T 3 "$url/")" == "on-$to" ]] || return 1
-    [[ "$(k -n nat exec "host-$from" -- wget -qO- -T 3 "$url/cgi-bin/clientip")" == "$HOME_IP" ]] || return 1
+    port=$(k -n nat get svc "local-$to" -o jsonpath='{.spec.ports[0].nodePort}') || return 1
+    ip=$HOME_IP
+    if [[ "$mode" == distinct ]]; then ip=$(distinct_home_ip "$from"); fi
+    payload=$(k -n nat exec "host-$from" -- wget -qO- -T 3 "http://$ip:$port/cgi-bin/clientip") || return 1
+    [[ "$payload" == "$(printf 'on-%s\n%s' "$to" "$ip")" ]] || {
+      log "$from expected on-$to to see $ip, got $payload"
+      return 1
+    }
   done
 }
 
@@ -368,7 +376,7 @@ phase_direct() {
   traffic || fail "traffic between the homes (direct)"
   before=$(relayed_bytes)
   for _ in 1 2 3; do traffic || fail "traffic between the homes (direct)"; done
-  local_node_port_traffic || fail "Local NodePort did not preserve the host source over the direct route"
+  wait_until 30 "Local NodePort preserves the host source over the direct route" local_node_port_traffic
   after=$(relayed_bytes)
   ((after == before)) || fail "still relaying with a direct path ($before -> $after bytes)"
   log "   traffic ok, nothing relayed"
@@ -395,7 +403,7 @@ phase_unblock() {
   echo "unblock_direct_secs=$((SECONDS - t))" >>"$STATE/results"
   before=$(relayed_bytes)
   for _ in 1 2 3; do traffic || fail "traffic between the homes (direct again)"; done
-  local_node_port_traffic || fail "Local NodePort did not preserve the host source over the direct route"
+  wait_until 30 "Local NodePort preserves the host source over the direct route" local_node_port_traffic
   after=$(relayed_bytes)
   ((after == before)) || fail "still relaying after the direct path came back ($before -> $after bytes)"
 }
@@ -411,6 +419,31 @@ phase_corpus() {
   ) 2>&1 | tee "$STATE/corpus.log" >&2
   grep -E '^M[12] +[a-z_]+ +pass' "$STATE/corpus.log" >/dev/null || fail "no compat case ran (see $STATE/corpus.log)"
   if grep -E '^M[12] +[a-z_]+ +(fail|timeout)' "$STATE/corpus.log" >&2; then fail "compat cases failed (see $STATE/corpus.log)"; fi
+}
+
+home_ip_is() {
+  [[ "$(k get node "$1" -o 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')" == "$2" ]]
+}
+
+advertise_home_ip() {
+  units "$1" "$2" | r "$1" 'sudo tee /etc/systemd/system/litek8s-agent.service >/dev/null'
+  r "$1" 'sudo systemctl daemon-reload && sudo systemctl restart litek8s-agent'
+  wait_until 90 "$1 advertises $2" home_ip_is "$1" "$2"
+}
+
+phase_distinct_node_ips() {
+  log "6. use distinct node addresses while both homes keep their overlapping NAT networks"
+  local n
+  for n in "${HOMES[@]}"; do advertise_home_ip "$n" "$(distinct_home_ip "$n")"; done
+  cmd_unblock lkn2 lkn3
+  cmd_forward lkn3 on
+  wait_until 400 "direct route with distinct advertised node addresses" both_direct
+  wait_until 30 "Local NodePort preserves the distinct source over the direct route" local_node_port_traffic distinct
+  cmd_block lkn2 lkn3
+  wait_until 300 "relay route with distinct advertised node addresses" both_relayed
+  wait_until 30 "Local NodePort preserves the distinct source over the relay" local_node_port_traffic distinct
+  cmd_unblock lkn2 lkn3
+  for n in "${HOMES[@]}"; do advertise_home_ip "$n" "$HOME_IP"; done
 }
 
 cmd_run() {
@@ -437,13 +470,14 @@ cmd_run() {
 run_phases() {
   [[ -n "${BIN:-}" ]] || BIN="$(binary)"
   workload
-  for p in ${E2E_PHASES:-1 2 3 4 5}; do
+  for p in ${E2E_PHASES:-1 2 3 4 5 6}; do
     case "$p" in
       1) phase_relay ;;
       2) phase_direct ;;
       3) phase_block ;;
       4) phase_unblock ;;
       5) phase_corpus ;;
+      6) phase_distinct_node_ips ;;
     esac
   done
   log "PASS"

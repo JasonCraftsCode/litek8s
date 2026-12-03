@@ -44,7 +44,7 @@ mod rtt;
 pub mod runtime;
 mod volumes;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -260,6 +260,7 @@ pub(crate) struct Link {
     tx: mpsc::Sender<Frame>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Option<Value>>>>,
     next_id: AtomicU64,
+    host_source_ack: std::sync::atomic::AtomicBool,
 }
 
 impl Link {
@@ -307,6 +308,12 @@ enum StreamInput {
     Resize(u16, u16),
 }
 
+struct OverlayUpdate {
+    peers: Vec<overlay::NodePeer>,
+    relay: bool,
+    link: Arc<Link>,
+}
+
 pub struct Agent<R: PodRuntime> {
     rt: Arc<R>,
     config: AgentConfig,
@@ -327,6 +334,7 @@ pub struct Agent<R: PodRuntime> {
     /// A selected external provider must complete its first policy sync.
     external_policy_ready: Option<std::sync::atomic::AtomicBool>,
     overlay: Option<Arc<overlay::Overlay>>,
+    overlay_updates: watch::Sender<Option<Arc<OverlayUpdate>>>,
     /// The server takes `OverlayStatus` reports on this connection.
     overlay_reports: std::sync::atomic::AtomicBool,
     /// The server takes `PodEvent`s on this connection.
@@ -402,6 +410,7 @@ impl<R: PodRuntime> Agent<R> {
 
     pub fn with_overlay(rt: R, config: AgentConfig, overlay: Option<overlay::Overlay>) -> Arc<Self> {
         let (link, _) = watch::channel(None);
+        let (overlay_updates, peer_updates) = watch::channel(None);
         let profile = config.node.pointer("/metadata/annotations").and_then(|v| v.get(ANNOTATION_NETWORK_PROFILE)).and_then(Value::as_str);
         let builtin_policy = profile.is_none_or(|profile| profile == DEFAULT_NETWORK_PROFILE);
         let external_policy_ready = (profile == Some(kube_router::PROFILE)).then(std::sync::atomic::AtomicBool::default);
@@ -424,6 +433,7 @@ impl<R: PodRuntime> Agent<R> {
             netpol,
             external_policy_ready,
             overlay: overlay.map(Arc::new),
+            overlay_updates,
             overlay_reports: Default::default(),
             pod_events: Default::default(),
             claims: Mutex::default(),
@@ -443,7 +453,13 @@ impl<R: PodRuntime> Agent<R> {
         });
         let _ = agent.proxy.in_pod.set(in_pod);
         agent.proxy.direct.store(agent.rt.reaches_pods_directly(), Ordering::Relaxed);
-        if agent.overlay.is_some() {
+        if let Some(overlay) = &agent.overlay {
+            let overlay = overlay.clone();
+            tokio::spawn(apply_overlay_updates(
+                async move |peers, relay| overlay.apply(peers, relay).await,
+                agent.proxy.clone(),
+                peer_updates,
+            ));
             tokio::spawn(overlay_loop(agent.clone()));
         }
         if agent.csi.is_some() {
@@ -721,8 +737,12 @@ impl<R: PodRuntime> Agent<R> {
             }
         });
         let mut features: Vec<String> = crate::obs::AGENT_FEATURES.iter().map(|f| f.to_string()).collect();
+        let mut node = self.config.node.clone();
         if self.overlay.is_some() {
+            self.clear_overlay_update();
             features.push(OVERLAY_STATUS_FEATURE.into());
+            let session = rand_core::RngCore::next_u64(&mut rand_core::OsRng);
+            node["metadata"]["annotations"][overlay::ANNOTATION_HOST_SOURCE_SESSION] = json!(session.to_string());
         }
         features.push(protocol::MACHINE_FEATURE.into());
         features.push(protocol::POD_EVENTS_FEATURE.into());
@@ -734,11 +754,16 @@ impl<R: PodRuntime> Agent<R> {
             features.push(netpol::FEATURE.into());
             features.push(netpol::GUARD_FEATURE.into());
         }
-        tx.send(Frame::Control(Message::Hello { node: self.config.node.clone(), features }))
+        tx.send(Frame::Control(Message::Hello { node, features }))
             .await
             .ok()
             .context("connection closed")?;
-        let link = Arc::new(Link { tx: tx.clone(), pending: Mutex::new(HashMap::new()), next_id: AtomicU64::new(1) });
+        let link = Arc::new(Link {
+            tx: tx.clone(),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            host_source_ack: Default::default(),
+        });
         let heartbeat_tx = tx.clone();
         let agent = self.clone();
         let heartbeat = tokio::spawn(async move {
@@ -815,6 +840,7 @@ impl<R: PodRuntime> Agent<R> {
             Ok::<_, anyhow::Error>(())
         }
         .await;
+        self.clear_overlay_update();
         heartbeat.abort();
         if let Some(ready) = &self.external_policy_ready {
             ready.store(false, Ordering::Release);
@@ -828,6 +854,13 @@ impl<R: PodRuntime> Agent<R> {
         result
     }
 
+    fn clear_overlay_update(&self) {
+        self.overlay_updates.send_modify(|update| {
+            *update = None;
+            self.proxy.clear_confirmed_peers();
+        });
+    }
+
     fn stream_input(&self, stream: u32, input: StreamInput) {
         if let Some((tx, _)) = self.streams.lock().unwrap().get(&stream) {
             let _ = tx.send(input);
@@ -836,7 +869,7 @@ impl<R: PodRuntime> Agent<R> {
 
     async fn handle(self: &Arc<Self>, link: &Arc<Link>, msg: Message) {
         match msg {
-            Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, network_policy, pod_events, csi_enabled, loadbalancer_owner, .. } => {
+            Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, host_source_ack, network_policy, pod_events, csi_enabled, loadbalancer_owner, .. } => {
                 self.proxy.welcome(loadbalancer_owner);
                 let dns_host = cluster_dns.then(|| cluster_dns_ip.map(|ip| ip.to_string()).unwrap_or_else(|| api_host.clone()));
                 if let Some(np) = self.netpol.clone() {
@@ -852,6 +885,7 @@ impl<R: PodRuntime> Agent<R> {
                 }
                 *self.api.lock().unwrap() = Some(ApiEndpoint { host: api_host, port: api_port, dns_host });
                 self.overlay_reports.store(overlay_status, Ordering::Relaxed);
+                link.host_source_ack.store(host_source_ack, Ordering::Relaxed);
                 self.pod_events.store(pod_events, Ordering::Relaxed);
                 if let Some(csi) = &self.csi {
                     csi.welcomed(csi_enabled);
@@ -867,13 +901,13 @@ impl<R: PodRuntime> Agent<R> {
                 if service_sync {
                     self.proxy.begin_sync();
                 }
-                self.proxy.replace_peers(&peers);
-                if let Some(overlay) = self.overlay.clone() {
-                    tokio::spawn(async move {
-                        if let Err(e) = overlay.apply(&peers, relay).await {
-                            eprintln!("node-agent: WireGuard peers not applied: {e:#}");
-                        }
+                if self.overlay.is_some() {
+                    self.overlay_updates.send_modify(|update| {
+                        self.proxy.replace_peers(&peers, false);
+                        *update = Some(Arc::new(OverlayUpdate { peers, relay, link: link.clone() }));
                     });
+                } else {
+                    self.proxy.replace_peers(&peers, false);
                 }
             }
             Message::NetPolicy { pods, full } => {
@@ -1495,6 +1529,125 @@ pub async fn node_agent_with_integrations(
     agent.proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);
     tokio::spawn(kubelet::serve(agent.clone(), kubelet::PORT));
     Ok(agent)
+}
+
+/// Apply peer snapshots in wire order. Coalesce updates while an apply is in
+/// flight and let it finish, since dropping its future does not stop kernel
+/// writes already dispatched. Only the latest snapshot can become dialable.
+async fn apply_overlay_updates(
+    apply: impl AsyncFn(&[overlay::NodePeer], bool) -> Result<BTreeMap<String, overlay::HostSourceMapping>>,
+    proxy: Arc<proxy::Proxy>,
+    mut updates: watch::Receiver<Option<Arc<OverlayUpdate>>>,
+) {
+    let mut retry = false;
+    loop {
+        if retry {
+            tokio::select! {
+                changed = updates.changed() => if changed.is_err() { return },
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+        } else if updates.changed().await.is_err() {
+            return;
+        }
+        let update = updates.borrow_and_update().clone();
+        let Some(update) = update else {
+            retry = false;
+            continue;
+        };
+        let sources = match apply(&update.peers, update.relay).await {
+            Ok(sources) => {
+                retry = false;
+                sources
+            }
+            Err(e) => {
+                if !retry {
+                    eprintln!("node-agent: WireGuard peers not applied: {e:#}");
+                }
+                retry = true;
+                Default::default()
+            }
+        };
+        let report = if update.link.host_source_ack.load(Ordering::Relaxed) {
+            let mut superseded = updates.clone();
+            tokio::select! {
+                permit = update.link.tx.reserve() => permit.ok(),
+                _ = superseded.changed() => None,
+            }
+        } else {
+            None
+        };
+        let current = updates.borrow();
+        if !current.as_ref().is_some_and(|latest| Arc::ptr_eq(latest, &update)) {
+            retry = false;
+            continue;
+        }
+        if !retry {
+            proxy.replace_peers(&update.peers, true);
+        }
+        if let Some(report) = report {
+            report.send(Frame::Control(Message::HostSourcesApplied { sources }));
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_superseded_peer_apply_finishes_before_the_latest_and_cannot_confirm() {
+    let (tx, mut reports) = mpsc::channel(4);
+    let link = Arc::new(Link {
+        tx,
+        pending: Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(1),
+        host_source_ack: true.into(),
+    });
+    let update = |session: u64| Arc::new(OverlayUpdate {
+        peers: vec![serde_json::from_value(json!({
+            "name": "origin", "publicKey": "", "endpoint": "", "podCidr": "10.42.1.0/24",
+            "hostSource": "192.0.2.1", "hostSourceSession": session,
+        })).unwrap()],
+        relay: false,
+        link: link.clone(),
+    });
+    let (updates, receiver) = watch::channel(None);
+    let started = tokio::sync::Notify::new();
+    let resume = tokio::sync::Notify::new();
+    let legacy_applied = tokio::sync::Notify::new();
+    let applied = Mutex::new(Vec::new());
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            apply_overlay_updates(async |peers, _| {
+                let origin = &peers[0];
+                let mapping = origin.host_source_mapping().unwrap();
+                if mapping.session == 1 {
+                    started.notify_one();
+                    resume.notified().await;
+                }
+                applied.lock().unwrap().push(mapping.session);
+                if mapping.session == 4 {
+                    legacy_applied.notify_one();
+                }
+                Ok(BTreeMap::from([(origin.name.clone(), mapping)]))
+            }, Arc::new(proxy::Proxy::default()), receiver),
+            async {
+                updates.send_replace(Some(update(1)));
+                started.notified().await;
+                updates.send_replace(Some(update(2)));
+                updates.send_replace(Some(update(3)));
+                resume.notify_one();
+                let Some(Frame::Control(Message::HostSourcesApplied { sources })) = reports.recv().await else {
+                    panic!("expected a source confirmation");
+                };
+                assert_eq!(sources["origin"].session, 3);
+                assert_eq!(*applied.lock().unwrap(), [1, 3]);
+                link.host_source_ack.store(false, Ordering::Relaxed);
+                updates.send_replace(Some(update(4)));
+                legacy_applied.notified().await;
+                assert!(matches!(reports.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+                drop(updates);
+            }
+        );
+    }).await.unwrap();
 }
 
 /// The `Hello` feature of agents that report their overlay peers.

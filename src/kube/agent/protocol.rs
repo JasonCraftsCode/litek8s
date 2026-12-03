@@ -78,6 +78,8 @@ pub enum Message {
     /// `crate::kube::agent::relay`), sent when it changes and after each
     /// (re)connection, only to servers whose `Welcome` asked for it.
     OverlayStatus { peers: super::relay::Reports },
+    /// The exact origin mappings successfully installed on this destination.
+    HostSourcesApplied { sources: std::collections::BTreeMap<String, super::overlay::HostSourceMapping> },
     /// An event about one of this node's pods only the node sees (a probe
     /// failed, a container is killed for it), recorded by the server as the
     /// kubelet's. Only to servers whose `Welcome` asked for them.
@@ -118,6 +120,9 @@ pub enum Message {
         /// Send `OverlayStatus` reports (the agent announced `overlay-status`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         overlay_status: bool,
+        /// This server accepts HostSourcesApplied.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        host_source_ack: bool,
         /// `NetPolicy` messages follow (the agent announced `network-policy`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         network_policy: bool,
