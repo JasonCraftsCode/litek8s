@@ -141,11 +141,16 @@ struct HistoryEntry {
     rv: u64,
     key: ObjectKey,
     event: EventType,
+    previous_rv: Option<u64>,
     /// Shared with the object map while this is the current version.
     object: Arc<[u8]>,
 }
 
 impl HistoryEntry {
+    fn at(history: &VecDeque<Self>, rv: u64) -> Option<&Self> {
+        history.binary_search_by_key(&rv, |entry| entry.rv).ok().and_then(|i| history.get(i))
+    }
+
     fn to_event(&self) -> Arc<WatchEvent> {
         Arc::new(WatchEvent {
             rv: self.rv,
@@ -451,12 +456,23 @@ impl Store {
     pub fn lookup_version(&self, key: &ObjectKey, rv: u64) -> Option<Value> {
         let json = {
             let inner = self.inner.lock().unwrap();
-            match inner.objects.get(key).filter(|s| s.rv == rv) {
-                Some(s) => Some(s.json.clone()),
-                None => inner.history.iter().rev().find(|e| e.rv == rv && &e.key == key).map(|e| e.object.clone()),
+            if let Some(stored) = inner.objects.get(key).filter(|s| s.rv == rv) {
+                Some(stored.json.clone())
+            } else {
+                HistoryEntry::at(&inner.history, rv).filter(|entry| &entry.key == key).map(|entry| entry.object.clone())
             }
         };
         json.map(|j| serde_json::from_slice(&j).unwrap_or(Value::Null))
+    }
+
+    /// The object before this event, if its version is still in history.
+    pub(crate) fn previous_object(&self, event: &WatchEvent) -> Option<Value> {
+        let json = {
+            let inner = self.inner.lock().unwrap();
+            let entry = HistoryEntry::at(&inner.history, event.rv).filter(|entry| entry.key == event.key)?;
+            HistoryEntry::at(&inner.history, entry.previous_rv?)?.object.clone()
+        };
+        serde_json::from_slice(&json).ok()
     }
 
     /// An object's resourceVersion, without copying the object.
@@ -783,9 +799,11 @@ impl Store {
         }
         // Serialized once: the object map, the history and the WAL share it.
         let json: Arc<[u8]> = serde_json::to_vec(&stored).unwrap_or_default().into();
-        if event != EventType::Deleted {
-            inner.objects.insert(key.clone(), Stored::with_json(&key, &stored, rv, json.clone()));
-        }
+        let previous_rv = if event != EventType::Deleted {
+            inner.objects.insert(key.clone(), Stored::with_json(&key, &stored, rv, json.clone())).map(|old| old.rv)
+        } else {
+            None
+        };
 
         if key.group == super::apf::GROUP {
             self.apf_changes.send_modify(|generation| *generation += 1);
@@ -840,6 +858,7 @@ impl Store {
             rv,
             key: event.key.clone(),
             event: event.event,
+            previous_rv,
             object: json,
         });
         while inner.history.len() > HISTORY_CAPACITY || (inner.history_bytes > HISTORY_MAX_BYTES && inner.history.len() > 1) {

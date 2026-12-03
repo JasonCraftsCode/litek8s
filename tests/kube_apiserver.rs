@@ -768,6 +768,87 @@ async fn deployment_rolls_out_through_replicasets_and_scheduler() -> Result<()> 
 }
 
 #[tokio::test]
+async fn inter_pod_affinity_requeues_on_namespace_and_peer_label_changes() -> Result<()> {
+    let addr = start_with_controllers().await?;
+    let addr = addr.as_str();
+    for (node, zone) in [("a", "east"), ("b", "west")] {
+        let (code, _) = post(addr, "/api/v1/nodes", json!({"metadata": {"name": node, "labels": {"zone": zone}}})).await?;
+        assert_eq!(code, 201);
+        let status = json!({"metadata": {"name": node, "labels": {"zone": zone}}, "status": {
+            "conditions": [{"type": "Ready", "status": "True"}],
+            "allocatable": {"cpu": "4", "memory": "8Gi", "pods": "110"},
+        }});
+        let (code, _) = call(addr, "PUT", &format!("/api/v1/nodes/{node}/status"), "application/json", &status.to_string()).await?;
+        assert_eq!(code, 200);
+    }
+    let (code, _) = post(addr, "/api/v1/namespaces", json!({"metadata": {"name": "peers"}})).await?;
+    assert_eq!(code, 201);
+    let (code, _) = post(addr, "/api/v1/namespaces/peers/pods", json!({
+        "metadata": {"name": "anchor", "labels": {"app": "anchor", "cohort": "other"}},
+        "spec": {"nodeName": "a", "containers": [{"name": "c", "image": "pause"}]}
+    })).await?;
+    assert_eq!(code, 201);
+
+    let probes = "/api/v1/namespaces/default/pods";
+    let required = "requiredDuringSchedulingIgnoredDuringExecution";
+    let term = json!({"topologyKey": "zone", "labelSelector": {"matchLabels": {"app": "anchor"}},
+        "namespaceSelector": {"matchLabels": {"team": "blue"}}
+    });
+    for (probe, patch_path, patch) in [
+        ("namespace", "/api/v1/namespaces/peers", r#"{"metadata":{"labels":{"team":"blue"}}}"#),
+        ("peer", "/api/v1/namespaces/peers/pods/anchor", r#"{"metadata":{"labels":{"cohort":"first"}}}"#),
+    ] {
+        let mut rule = term.clone();
+        if probe == "peer" {
+            rule["matchLabelKeys"] = json!(["cohort", "missing"]);
+            rule["mismatchLabelKeys"] = json!(["tenant"]);
+        }
+        let path = format!("{probes}/{probe}");
+        let (code, _) = post(addr, probes, json!({
+            "metadata": {"name": probe, "labels": {"cohort": "first", "tenant": "blue"}},
+            "spec": {"containers": [{"name": "c", "image": "pause"}], "affinity": {"podAffinity": {required: [rule]}}}
+        })).await?;
+        assert_eq!(code, 201);
+        eventually("required affinity pending", || async {
+            let (_, pod) = get(addr, &path).await?;
+            let pending = pod["status"]["conditions"].as_array().is_some_and(|conditions| conditions.iter().any(|c| {
+                c["type"] == "PodScheduled" && c["status"] == "False"
+                    && c["message"].as_str().is_some_and(|m| m.contains("didn't match pod affinity rules"))
+            }));
+            Ok(pending.then_some(pod))
+        }).await?;
+        if probe == "peer" {
+            let (code, pod) = call(addr, "PATCH", &path, "application/merge-patch+json", r#"{"metadata":{"labels":{"cohort":"other"}}}"#).await?;
+            assert_eq!(code, 200);
+            assert_eq!(pod["spec"]["affinity"]["podAffinity"][required][0]["labelSelector"]["matchExpressions"],
+                json!([
+                    {"key": "cohort", "operator": "In", "values": ["first"]},
+                    {"key": "tenant", "operator": "NotIn", "values": ["blue"]}
+                ]));
+        }
+        let (code, _) = call(addr, "PATCH", patch_path, "application/merge-patch+json", patch).await?;
+        assert_eq!(code, 200);
+        eventually("required affinity bound", || async {
+            let (_, pod) = get(addr, &path).await?;
+            Ok((pod["spec"]["nodeName"] == "a").then_some(pod))
+        }).await?;
+    }
+
+    let (code, _) = post(addr, probes, json!({
+        "metadata": {"name": "preferred"},
+        "spec": {"containers": [{"name": "c", "image": "pause"}], "affinity": {"podAffinity": {
+            "preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 100, "podAffinityTerm": term}]
+        }}}
+    })).await?;
+    assert_eq!(code, 201);
+    eventually("preferred affinity bound", || async {
+        let (_, pod) = get(addr, &format!("{probes}/preferred")).await?;
+        Ok((pod["spec"]["nodeName"] == "a").then_some(pod))
+    }).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn jobs_complete_and_no_op_updates_keep_the_resource_version() -> Result<()> {
     let addr = start_with_controllers().await?;
     let job = json!({"metadata": {"name": "once"}, "spec": {"template": {"spec": {

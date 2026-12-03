@@ -286,6 +286,7 @@ fn pod_template(template: Option<&Value>, path: &str, errs: &mut Vec<String>) {
     labels(meta.and_then(|m| m.get("labels")), &format!("{path}.metadata.labels"), errs);
     annotations(meta.and_then(|m| m.get("annotations")), &format!("{path}.metadata.annotations"), errs);
     pod_spec(template.and_then(|t| t.get("spec")), &format!("{path}.spec"), errs);
+    affinity_preference_weights(template.and_then(|t| t.get("spec")), &format!("{path}.spec"), errs);
 }
 
 /// The parts of `ValidatePodSpec` clients run into most: containers (at
@@ -383,6 +384,190 @@ fn container_ports(ports: Option<&Value>, path: &str, errs: &mut Vec<String>) {
             port_number(host, &format!("{path}.hostPort"), errs);
         }
         protocol(p, &path, errs);
+    }
+}
+
+const POD_SPEC_IMMUTABLE: &str = "pod updates may not change fields other than \
+    `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,\
+    `spec.tolerations` (only additions to existing tolerations),\
+    `spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative),\
+    `spec.schedulingGates` (only deletions of existing scheduling gates),\
+    `spec.nodeSelector` (only additions, and only while the pod has scheduling gates),\
+    `spec.affinity.nodeAffinity` (only while the pod has scheduling gates)";
+
+/// Preferred inter-pod affinity weights are a JSON integer in `1..=100`,
+/// the same int32 the apiserver admits. Floats such as `50.0`, strings,
+/// and values outside int32 are malformed even when the magnitude would
+/// have fallen in range.
+pub(crate) fn preferred_affinity_weight(weight: Option<&Value>) -> Option<i32> {
+    let value = i32::try_from(weight?.as_i64()?).ok()?;
+    (1..=100).contains(&value).then_some(value)
+}
+
+/// Affinity errors for the effective Pod, after mutating
+/// admission. `old` is `None` on create.
+pub(crate) fn pod_affinity_errors(obj: &Value, old: Option<&Value>) -> Vec<String> {
+    let mut errs = Vec::new();
+    affinity_preference_weights(obj.get("spec"), "spec", &mut errs);
+    if let Some(affinity) = obj.pointer("/spec/affinity").filter(|value| !value.is_null()) {
+        if !affinity.is_object() {
+            errs.push("spec.affinity: Invalid value: must be an object".into());
+        }
+        for field in ["podAffinity", "podAntiAffinity"] {
+            let Some(rules) = affinity.get(field).filter(|value| !value.is_null()) else { continue };
+            let rules_path = format!("spec.affinity.{field}");
+            if !rules.is_object() {
+                errs.push(format!("{rules_path}: Invalid value: must be an object"));
+                continue;
+            }
+            for (preference, weighted) in [
+                ("requiredDuringSchedulingIgnoredDuringExecution", false),
+                ("preferredDuringSchedulingIgnoredDuringExecution", true),
+            ] {
+                for (index, term) in affinity_list(rules, preference, &rules_path, &mut errs).iter().enumerate() {
+                    let path = format!("{rules_path}.{preference}[{index}]");
+                    if weighted {
+                        validate_affinity_term(term.get("podAffinityTerm"), &format!("{path}.podAffinityTerm"), &mut errs);
+                    } else {
+                        validate_affinity_term(Some(term), &path, &mut errs);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(old) = old && super::defaults::inter_pod_affinity_changed(obj, old) {
+        errs.push(format!("spec: Forbidden: {POD_SPEC_IMMUTABLE}"));
+    }
+    errs
+}
+
+fn affinity_list<'a>(parent: &'a Value, field: &str, path: &str, errs: &mut Vec<String>) -> &'a [Value] {
+    match parent.get(field) {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(items)) => items,
+        Some(_) => {
+            errs.push(format!("{path}.{field}: Invalid value: must be an array"));
+            &[]
+        }
+    }
+}
+
+fn validate_affinity_term(term: Option<&Value>, path: &str, errs: &mut Vec<String>) {
+    let topology = term.and_then(|term| term.get("topologyKey")).and_then(Value::as_str).unwrap_or_default();
+    if topology.is_empty() {
+        errs.push(format!("{path}.topologyKey: Required value: can not be empty"));
+    }
+    for msg in is_qualified_name(topology) {
+        errs.push(format!("{path}.topologyKey: Invalid value: {}: {msg}", quote(topology)));
+    }
+    let Some(term) = term else { return };
+    for namespace in affinity_list(term, "namespaces", path, errs) {
+        let namespace = namespace.as_str().unwrap_or_default();
+        for msg in is_dns1123_label(namespace) {
+            errs.push(format!("{path}.namespace: Invalid value: {}: {msg}", quote(namespace)));
+        }
+    }
+    for field in ["labelSelector", "namespaceSelector"] {
+        if let Some(selector) = term.get(field).filter(|selector| !selector.is_null()) {
+            validate_affinity_selector(selector, &format!("{path}.{field}"), errs);
+        }
+    }
+    validate_affinity_label_keys(term, path, errs);
+}
+
+fn validate_affinity_label_keys(term: &Value, path: &str, errs: &mut Vec<String>) {
+    let selector = term.get("labelSelector").filter(|selector| !selector.is_null());
+    let matches = affinity_list(term, "matchLabelKeys", path, errs);
+    let mismatches = affinity_list(term, "mismatchLabelKeys", path, errs);
+    for (field, keys) in [("matchLabelKeys", matches), ("mismatchLabelKeys", mismatches)] {
+        if selector.is_none() && !keys.is_empty() {
+            errs.push(format!("{path}.{field}: Forbidden: must not be specified when labelSelector is not set"));
+            continue;
+        }
+        for (index, key) in keys.iter().enumerate() {
+            let key = key.as_str().unwrap_or_default();
+            for msg in is_qualified_name(key) {
+                errs.push(format!("{path}.{field}[{index}]: Invalid value: {}: {msg}", quote(key)));
+            }
+        }
+    }
+    for (index, key) in matches.iter().enumerate() {
+        if mismatches.contains(key) {
+            errs.push(format!("{path}.matchLabelKeys[{index}]: Invalid value: {key}: exists in both matchLabelKeys and mismatchLabelKeys"));
+        }
+    }
+    let Some(selector) = selector else { return };
+    let mut seen: std::collections::HashSet<&str> = selector.get("matchLabels")
+        .and_then(Value::as_object).into_iter().flat_map(|labels| labels.keys().map(String::as_str)).collect();
+    for expr in selector.get("matchExpressions").and_then(Value::as_array).into_iter().flatten() {
+        let Some(key) = expr.get("key").and_then(Value::as_str) else { continue };
+        // The create strategy has already added an expression for a matching
+        // Pod label. A second occurrence of that key came from the caller.
+        if !seen.insert(key)
+            && let Some(index) = matches.iter().position(|value| value.as_str() == Some(key))
+        {
+            errs.push(format!("{path}[{index}]: Invalid value: {}: exists in both matchLabelKeys and labelSelector", quote(key)));
+        }
+    }
+}
+
+fn validate_affinity_selector(selector: &Value, path: &str, errs: &mut Vec<String>) {
+    if !selector.is_object() {
+        errs.push(format!("{path}: Invalid value: must be an object"));
+        return;
+    }
+    if let Some(match_labels) = selector.get("matchLabels").filter(|value| !value.is_null()) {
+        if !match_labels.as_object().is_some_and(|labels| labels.values().all(|value| value.is_string() || value.is_null())) {
+            errs.push(format!("{path}.matchLabels: Invalid value: must be an object with string values"));
+        } else {
+            labels(Some(match_labels), &format!("{path}.matchLabels"), errs);
+        }
+    }
+    for (index, expr) in affinity_list(selector, "matchExpressions", path, errs).iter().enumerate() {
+        let path = format!("{path}.matchExpressions[{index}]");
+        let key = expr.get("key").and_then(Value::as_str).unwrap_or_default();
+        for msg in is_qualified_name(key) {
+            errs.push(format!("{path}.key: Invalid value: {}: {msg}", quote(key)));
+        }
+        let values = affinity_list(expr, "values", &path, errs);
+        let operator = expr.get("operator").and_then(Value::as_str).unwrap_or_default();
+        match operator {
+            "In" | "NotIn" if values.is_empty() => errs.push(format!("{path}.values: Required value: must be specified when operator is 'In' or 'NotIn'")),
+            "Exists" | "DoesNotExist" if !values.is_empty() => errs.push(format!("{path}.values: Forbidden: may not be specified when operator is 'Exists' or 'DoesNotExist'")),
+            "In" | "NotIn" | "Exists" | "DoesNotExist" => {}
+            _ => errs.push(format!("{path}.operator: Invalid value: {}", quote(operator))),
+        }
+        for (index, value) in values.iter().enumerate() {
+            if !value.is_string() && !value.is_null() {
+                errs.push(format!("{path}.values[{index}]: Invalid value: must be a string"));
+                continue;
+            }
+            for msg in is_label_value(value.as_str().unwrap_or_default()) {
+                errs.push(format!("{path}.values[{index}]: Invalid value: {value}: {msg}"));
+            }
+        }
+    }
+}
+
+/// Preferred inter-pod affinity weights are an int32 in 1..=100. A missing
+/// weight decodes as zero, which is the same invalid value.
+fn affinity_preference_weights(spec: Option<&Value>, path: &str, errs: &mut Vec<String>) {
+    let Some(affinity) = spec.and_then(|s| s.get("affinity")).filter(|affinity| affinity.is_object()) else { return };
+    for field in ["podAffinity", "podAntiAffinity"] {
+        let terms = affinity.pointer(&format!("/{field}/preferredDuringSchedulingIgnoredDuringExecution"));
+        for (index, term) in terms.and_then(Value::as_array).into_iter().flatten().enumerate() {
+            if preferred_affinity_weight(term.get("weight")).is_some() {
+                continue;
+            }
+            let shown = match term.get("weight") {
+                None | Some(Value::Null) => "0".to_string(),
+                Some(Value::Number(number)) => number.as_i64().map(|value| value.to_string()).unwrap_or_else(|| number.to_string()),
+                Some(other) => other.to_string(),
+            };
+            errs.push(format!(
+                "{path}.affinity.{field}.preferredDuringSchedulingIgnoredDuringExecution[{index}].weight: Invalid value: {shown}: must be in the range 1-100"
+            ));
+        }
     }
 }
 
@@ -545,6 +730,57 @@ pub fn default_requests_to_limits(resources: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferred_affinity_weights_are_between_1_and_100_and_edits_are_immutable() {
+        let pod = |weight: Value, anti: Value| {
+            json!({"metadata": {"name": "p"}, "spec": {"containers": [{"name": "c", "image": "pause"}], "affinity": {
+                "podAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{"weight": weight, "podAffinityTerm": {"topologyKey": "zone"}}]},
+                "podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{"weight": anti, "podAffinityTerm": {"topologyKey": "zone"}}]},
+            }}})
+        };
+        let errs = pod_affinity_errors(&pod(json!(0), Value::Null), None);
+        assert!(errs.iter().any(|err| err.contains("podAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight: Invalid value: 0: must be in the range 1-100")), "{errs:?}");
+        assert!(errs.iter().any(|err| err.contains("podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight: Invalid value: 0: must be in the range 1-100")), "{errs:?}");
+        assert!(pod_affinity_errors(&pod(json!(101), json!(1)), None)[0].contains("Invalid value: 101: must be in the range 1-100"));
+        let fractional = pod_affinity_errors(&pod(json!(50.0), json!(1)), None);
+        assert!(fractional.iter().any(|err| err.contains("Invalid value: 50.0: must be in the range 1-100")), "{fractional:?}");
+        let text = pod_affinity_errors(&pod(json!("50"), json!(1)), None);
+        assert!(text.iter().any(|err| err.contains("must be in the range 1-100")), "{text:?}");
+        assert!(pod_affinity_errors(&pod(json!(3_000_000_000u64), json!(1)), None)[0].contains("must be in the range 1-100"));
+        assert!(pod_affinity_errors(&pod(json!(1), json!(100)), None).is_empty(), "{:?}", pod_affinity_errors(&pod(json!(1), json!(100)), None));
+        let mut legacy = pod(json!(50.0), json!(100));
+        legacy["metadata"]["labels"] = json!({"team": "stored"});
+        let stored_errs = pod_affinity_errors(&legacy, None);
+        assert!(stored_errs.iter().any(|err| err.contains("50.0")), "{stored_errs:?}");
+        assert_eq!(pod_affinity_errors(&legacy, Some(&legacy)), stored_errs);
+        let stored = pod(json!(1), json!(100));
+        let mut edited = stored.clone();
+        edited["spec"]["affinity"]["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]["weight"] = json!(2);
+        let errs = pod_affinity_errors(&edited, Some(&stored));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].starts_with("spec: Forbidden: pod updates may not change fields other than "), "{errs:?}");
+        let mut labeled = stored.clone();
+        labeled["metadata"]["labels"] = json!({"team": "a"});
+        assert!(pod_affinity_errors(&labeled, Some(&stored)).is_empty());
+    }
+
+    #[test]
+    fn affinity_rejects_an_effective_selector_with_overlapping_match_keys() {
+        let mut pod = json!({
+            "metadata": {"labels": {"cohort": "one"}},
+            "spec": {"affinity": {"podAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": [{
+                    "topologyKey": "zone",
+                    "labelSelector": {"matchLabels": {"cohort": "two"}},
+                    "matchLabelKeys": ["cohort"],
+                }],
+            }}},
+        });
+        super::super::defaults::pod_affinity_selectors(&mut pod);
+        let errs = pod_affinity_errors(&pod, None);
+        assert!(errs.iter().any(|e| e.contains("exists in both matchLabelKeys and labelSelector")), "{errs:?}");
+    }
 
     #[test]
     fn mount_propagation() {

@@ -70,7 +70,9 @@ impl LabelSelector {
             let values: Vec<String> = expr
                 .get("values")
                 .and_then(Value::as_array)
-                .map(|vs| vs.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .map(|vs| vs.iter().filter_map(|value| {
+                    value.as_str().or_else(|| value.is_null().then_some(""))
+                }).map(str::to_owned).collect())
                 .unwrap_or_default();
             requirements.push(match expr.get("operator").and_then(Value::as_str).unwrap_or_default() {
                 "In" => LabelRequirement::In(key, values),

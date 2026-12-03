@@ -143,6 +143,9 @@ impl<'a> Spread<'a> {
     }
 
     fn is_counted_peer(&self, pod: &Value) -> bool {
+        // Succeeded and Failed Pods are outside the scheduler cache. A
+        // nonterminal Pod with deletionTimestamp is excluded here too;
+        // inter-pod affinity still counts that Pod.
         s(pod, "/metadata/namespace") == self.namespace && is_active(pod)
     }
 

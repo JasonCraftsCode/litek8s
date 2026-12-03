@@ -1146,6 +1146,25 @@ impl PendingUpgrade {
 }
 
 impl Req {
+    #[cfg(test)]
+    pub(crate) fn for_test(method: Method, query: &str, content_type: &str, body: &[u8]) -> Self {
+        Self {
+            method,
+            path: String::new(),
+            query: parse_query(Some(query)),
+            raw_query: query.to_string(),
+            watching: false,
+            deadline: None,
+            accept: String::new(),
+            content_type: content_type.to_string(),
+            body: Bytes::from(body.to_vec()),
+            headers: hyper::HeaderMap::new(),
+            upgrade: std::sync::Mutex::new(None),
+            audit: None,
+            user: None,
+        }
+    }
+
     pub(crate) fn q(&self, key: &str) -> Option<&str> {
         self.query.get(key).map(String::as_str).filter(|v| !v.is_empty())
     }
@@ -1985,7 +2004,7 @@ async fn ha_route(state: &Arc<ApiState>, cluster: &super::ha::Cluster, path: &st
     Ok(None)
 }
 
-async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Option<apf::Seat>) -> Result<Response<Body>, ApiError> {
+pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Option<apf::Seat>) -> Result<Response<Body>, ApiError> {
     if let Some(cluster) = state.ha() {
         if let Some(resp) = ha_route(state, &cluster, path, req).await? {
             return Ok(resp);
@@ -2341,7 +2360,10 @@ async fn resource_request(
         (&Method::DELETE, None, None) => state.delete_collection(rt, ns, req).await,
         (&Method::GET, Some(name), None | Some("status")) => state.get(rt, ns, name, req).await,
         (&Method::GET, Some(name), Some("ephemeralcontainers")) if is_pods(rt) => state.get(rt, ns, name, req).await,
-        (&Method::PUT, Some(name), None | Some("status") | Some("finalize")) => {
+        (&Method::PUT, Some(name), None | Some("status")) => {
+            state.update(rt, ns, name, target.sub.as_deref(), req).await
+        }
+        (&Method::PUT, Some(name), Some("finalize")) if rt.group.is_empty() && rt.plural == "namespaces" => {
             state.update(rt, ns, name, target.sub.as_deref(), req).await
         }
         (&Method::GET, Some(name), Some("approval")) if rt.plural == "certificatesigningrequests" => state.get(rt, ns, name, req).await,
@@ -3064,7 +3086,7 @@ impl ApiState {
             dry_run: req.dry_run(),
             user: req.user.as_ref(),
         };
-        let mut obj = admission::admit(self, &attrs, obj).await?;
+        let mut obj = self.admit_write(&attrs, obj).await?;
         prepare_volume_create(rt, &mut obj)?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         finish_pod_create(rt, &name, &mut obj)?;
@@ -3118,14 +3140,20 @@ impl ApiState {
             .filter(|s| !s.is_empty())
             .map(|s| s.parse::<u64>().map_err(|_| ApiError::bad_request("invalid resourceVersion")))
             .transpose()?;
+        let uid = meta(&obj).get("uid").and_then(Value::as_str).filter(|uid| !uid.is_empty());
+        let protected = is_pod_spec_preserving_subresource(rt, sub);
         let incoming = obj.pointer("/metadata/managedFields").cloned();
         for _ in 0..8 {
             let old = self_get(self, &key, rt, name)?;
+            if protected && uid.is_some_and(|uid| meta(&old).get("uid").and_then(Value::as_str) != Some(uid)) {
+                return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+            }
             let expected = if is_pods(rt) {
                 // Even an unconditional PUT must preserve a binding made
                 // while this request was preparing or in admission.
                 let observed = resource_version(&old);
-                if requested.is_some() && requested != observed {
+                let explicit = requested.filter(|rv| *rv != 0 || !protected);
+                if explicit.is_some() && explicit != observed {
                     return Err(ApiError::from_store(StoreError::Conflict, rt, name));
                 }
                 observed
@@ -3144,7 +3172,7 @@ impl ApiState {
                 dry_run: req.dry_run(),
                 user: req.user.as_ref(),
             };
-            let mut new = admission::admit(self, &attrs, new).await?;
+            let mut new = self.admit_write(&attrs, new).await?;
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, expected)?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
@@ -3159,7 +3187,7 @@ impl ApiState {
                     let stored = self.served_as(rt, vec![stored]).await?.remove(0);
                     return Ok(json_response(StatusCode::OK, &stored));
                 }
-                Err(StoreError::Conflict) if is_pods(rt) && requested.is_none() => continue,
+                Err(StoreError::Conflict) if is_pods(rt) && (requested.is_none() || (protected && requested == Some(0))) => continue,
                 Err(e) => return Err(ApiError::from_store(e, rt, name)),
             }
         }
@@ -3202,6 +3230,9 @@ impl ApiState {
         }
         if is_apply {
             quantity_json::apply_resource_numbers(rt, sub, &mut body);
+            if is_pods(rt) && sub.is_none() {
+                defaults::normalize_pod_affinity_values(&mut body);
+            }
             self.strict_fields(rt, req, &body, true)?;
         }
         let key = key_for(rt, ns, name);
@@ -3230,7 +3261,7 @@ impl ApiState {
                         dry_run: req.dry_run(),
                         user: req.user.as_ref(),
                     };
-                    let mut obj = admission::admit(self, &attrs, obj).await?;
+                    let mut obj = self.admit_write(&attrs, obj).await?;
                     prepare_volume_create(rt, &mut obj)?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
                     finish_pod_create(rt, name, &mut obj)?;
@@ -3250,6 +3281,7 @@ impl ApiState {
                 return Err(ApiError::from_store(StoreError::NotFound, rt, name));
             };
             let stored_rv = resource_version(&old);
+            let explicit_rv = explicit_rv.filter(|rv| *rv != 0 || !is_pod_spec_preserving_subresource(rt, sub));
             if is_pods(rt) && explicit_rv.is_some() && explicit_rv != stored_rv {
                 return Err(ApiError::from_store(StoreError::Conflict, rt, name));
             }
@@ -3301,7 +3333,7 @@ impl ApiState {
                 dry_run: req.dry_run(),
                 user: req.user.as_ref(),
             };
-            let mut new = admission::admit(self, &attrs, new).await?;
+            let mut new = self.admit_write(&attrs, new).await?;
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, explicit_rv.or(stored_rv))?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
@@ -3793,7 +3825,10 @@ impl ApiState {
         let current = scale_of(old);
         let mut desired = current.clone();
         desired["spec"]["replicas"] = json!(replicas);
-        let desired = self.admit_internal(&rt, "UPDATE", ns, &name, Some("scale"), Some(&current), desired)?;
+        let desired = self.admit_internal(
+            &InternalAdmission { rt: &rt, operation: "UPDATE", namespace: ns, name: &name, sub: Some("scale"), old: Some(&current) },
+            desired,
+        )?;
         if desired.pointer("/spec/replicas").and_then(Value::as_i64) != Some(replicas) {
             return Err(ApiError::bad_request("admission changed the autoscaler's replica decision"));
         }
@@ -3813,6 +3848,9 @@ impl ApiState {
         obj: &mut Value,
         check_namespace: bool,
     ) -> Result<(), ApiError> {
+        if is_pods(rt) {
+            defaults::normalize_pod_affinity_values(obj);
+        }
         if !rt.custom {
             super::fields::drop_typed_nulls(&rt.group, &rt.plural, obj);
         }
@@ -3917,6 +3955,9 @@ impl ApiState {
         if !new.is_object() {
             return Err(ApiError::bad_request("the request body must be a JSON object"));
         }
+        if is_pods(rt) && sub.is_none() {
+            defaults::normalize_pod_affinity_values(&mut new);
+        }
         if !rt.custom {
             super::fields::drop_typed_nulls(&rt.group, &rt.plural, &mut new);
         }
@@ -4001,6 +4042,9 @@ impl ApiState {
             }
             m.remove("resourceVersion");
             m.remove("managedFields");
+        }
+        if is_pods(rt) && sub.is_none() {
+            defaults::preserve_pod_affinity(&mut new, old);
         }
         if rt.has_status {
             match old.get("status") {
@@ -5415,6 +5459,85 @@ fn expired_event(rv: u64, current: u64) -> Value {
 // In-process API for controllers, the scheduler and the agent hub. Same
 // defaulting and invariants as HTTP requests, without the HTTP.
 
+struct InternalAdmission<'a> {
+    rt: &'a ResourceType,
+    operation: &'static str,
+    namespace: &'a str,
+    name: &'a str,
+    sub: Option<&'a str>,
+    old: Option<&'a Value>,
+}
+
+fn is_pod_spec_preserving_subresource(rt: &ResourceType, sub: Option<&str>) -> bool {
+    is_pods(rt) && matches!(sub, Some("status" | "ephemeralcontainers"))
+}
+
+fn pod_subresource_version(
+    rt: &ResourceType,
+    sub: Option<&str>,
+    name: &str,
+    old: &Value,
+    supplied: Option<u64>,
+) -> Result<Option<u64>, ApiError> {
+    if !is_pod_spec_preserving_subresource(rt, sub) {
+        return Ok(supplied);
+    }
+    let observed = resource_version(old);
+    if supplied.is_some_and(|rv| rv != 0 && Some(rv) != observed) {
+        return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+    }
+    Ok(observed)
+}
+
+/// Built-in Pod affinity checks on the object mutating admission returned.
+/// Create materializes matchLabelKeys first. An update keeps an error the
+/// stored object already had, and keeps a same-manager selector that
+/// `prepare_update` restored before the webhook ran.
+fn enforce_effective_pod_affinity(attrs: &admission::Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
+    if !is_pods(attrs.rt) || !matches!(attrs.operation, "CREATE" | "UPDATE") {
+        return Ok(());
+    }
+    if let Some(old) = attrs.old {
+        for field in ["name", "namespace", "uid", "creationTimestamp"] {
+            if meta(obj).get(field) != meta(old).get(field) {
+                let error = format!("metadata.{field}: Invalid value: field is immutable");
+                return Err(ApiError::invalid_fields(attrs.rt, attrs.name, &[error]));
+            }
+        }
+    }
+    if let Some(sub) = attrs.sub {
+        if matches!(sub, "status" | "ephemeralcontainers") && let Some(old) = attrs.old {
+            let ephemeral = (sub == "ephemeralcontainers")
+                .then(|| obj.pointer("/spec/ephemeralContainers").cloned())
+                .flatten();
+            let fields = obj.as_object_mut().ok_or_else(|| ApiError::bad_request("Pod must be an object"))?;
+            if let Some(mut spec) = old.get("spec").cloned() {
+                if let Some(ephemeral) = ephemeral && let Some(spec) = spec.as_object_mut() {
+                    spec.insert("ephemeralContainers".into(), ephemeral);
+                }
+                fields.insert("spec".into(), spec);
+            } else {
+                fields.remove("spec");
+            }
+        }
+        return Ok(());
+    }
+    defaults::normalize_pod_affinity_values(obj);
+    if attrs.operation == "CREATE" {
+        defaults::pod_affinity_selectors(obj);
+    }
+    let mut errs = super::validation::pod_affinity_errors(obj, attrs.old);
+    if !errs.is_empty() && let Some(old) = attrs.old {
+        let prior = super::validation::pod_affinity_errors(old, None);
+        errs.retain(|err| !prior.contains(err));
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::invalid_fields(attrs.rt, &name_of(obj), &errs))
+    }
+}
+
 impl ApiState {
     pub fn store(&self) -> &Store {
         &self.store
@@ -5569,22 +5692,52 @@ impl ApiState {
     /// the API: the ValidatingAdmissionPolicies and webhooks that match.
     /// Webhooks are awaited on this thread (`block_in_place`), so a
     /// controller waits for them as it would for an API call.
-    #[allow(clippy::too_many_arguments)]
-    fn admit_internal(&self, rt: &ResourceType, operation: &'static str, ns: &str, name: &str, sub: Option<&str>, old: Option<&Value>, obj: Value) -> Result<Value, ApiError> {
+    /// Pod affinity is checked on the object the mutating webhooks return,
+    /// before validating admission.
+    fn admit_internal(&self, admission: &InternalAdmission<'_>, obj: Value) -> Result<Value, ApiError> {
         let user = super::rbac::UserInfo { username: INTERNAL_USER.into(), ..Default::default() }.authenticated();
-        let attrs = admission::Attributes { rt, operation, namespace: ns, name, sub, old, dry_run: false, user: Some(&user) };
-        if !admission::webhooks_configured(self) {
+        let attrs = admission::Attributes {
+            rt: admission.rt,
+            operation: admission.operation,
+            namespace: admission.namespace,
+            name: admission.name,
+            sub: admission.sub,
+            old: admission.old,
+            dry_run: false,
+            user: Some(&user),
+        };
+        let without_webhooks = |mut obj: Value| {
+            enforce_effective_pod_affinity(&attrs, &mut obj)?;
             admission::validating_policies(self, &attrs, &obj)?;
-            return Ok(obj);
+            Ok(obj)
+        };
+        if !admission::webhooks_configured(self) {
+            return without_webhooks(obj);
         }
         let me = self.me.get().and_then(std::sync::Weak::upgrade);
         let handle = tokio::runtime::Handle::try_current().ok().filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
         let (Some(me), Some(handle)) = (me, handle) else {
             // Only tests run the server this way.
-            admission::validating_policies(self, &attrs, &obj)?;
-            return Ok(obj);
+            return without_webhooks(obj);
         };
-        tokio::task::block_in_place(|| handle.block_on(admission::admit(&me, &attrs, obj)))
+        tokio::task::block_in_place(|| {
+            handle.block_on(async {
+                let mut obj = obj;
+                admission::mutate(&me, &attrs, &mut obj).await?;
+                enforce_effective_pod_affinity(&attrs, &mut obj)?;
+                admission::validate(&me, &attrs, &mut obj).await?;
+                Ok(obj)
+            })
+        })
+    }
+
+    /// HTTP create, update, and apply: mutating admission, then the
+    /// effective Pod affinity, then validating admission.
+    async fn admit_write(self: &Arc<Self>, attrs: &admission::Attributes<'_>, mut obj: Value) -> Result<Value, ApiError> {
+        admission::mutate(self, attrs, &mut obj).await?;
+        enforce_effective_pod_affinity(attrs, &mut obj)?;
+        admission::validate(self, attrs, &mut obj).await?;
+        Ok(obj)
     }
 
     fn internal_rt(&self, group: &str, plural: &str) -> Result<ResourceType, ApiError> {
@@ -5601,7 +5754,17 @@ impl ApiState {
         let generated = name_of(&obj).is_empty();
         self.prepare_create(&rt, ns, &mut obj, true)?;
         let name = name_of(&obj);
-        let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
+        let mut obj = self.admit_internal(
+            &InternalAdmission {
+                rt: &rt,
+                operation: "CREATE",
+                namespace: ns.unwrap_or_default(),
+                name: &name,
+                sub: None,
+                old: None,
+            },
+            obj,
+        )?;
         prepare_volume_create(&rt, &mut obj)?;
         finish_pod_create(&rt, &name, &mut obj)?;
         self.track_fields_as(&rt, None, &mut obj, None, CONTROLLER_MANAGER, None);
@@ -5649,13 +5812,17 @@ impl ApiState {
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, &name))?;
         let old = if is_pods(&rt) || super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
-        let expected = resource_version(&obj);
+        let expected = pod_subresource_version(&rt, sub, &name, &old, resource_version(&obj))?;
         if scheduled_node.is_some() && (expected.is_none() || expected != resource_version(&old)) {
             return Err(ApiError::from_store(StoreError::Conflict, &rt, &name));
         }
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
         let bound_volume_uid = claim_volume_uid(&rt, &new).cloned();
-        let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;
+        let namespace = ns.as_deref().unwrap_or_default();
+        let mut new = self.admit_internal(
+            &InternalAdmission { rt: &rt, operation: "UPDATE", namespace, name: &name, sub, old: Some(&old) },
+            new,
+        )?;
         finish_pod_update(&rt, &name, &old, &mut new, scheduled_node)?;
         keep_claim_volume_uid(&rt, &mut new, bound_volume_uid.as_ref())?;
         let expected = validate_volume_update(&rt, &old, &new, &name, expected)?;
@@ -5690,7 +5857,10 @@ impl ApiState {
         let ns = meta(obj).get("namespace").and_then(Value::as_str).unwrap_or_default();
         let name = name_of(obj);
         let key = key_for(&rt, Some(ns), &name);
-        self.admit_internal(&rt, "DELETE", ns, &name, None, Some(obj), obj.clone())?;
+        self.admit_internal(
+            &InternalAdmission { rt: &rt, operation: "DELETE", namespace: ns, name: &name, sub: None, old: Some(obj) },
+            obj.clone(),
+        )?;
         self.delete_object(&rt, &key, obj.clone(), resource_version(obj))
             .map_err(|e| ApiError::from_store(e, &rt, &name))
     }
@@ -6360,6 +6530,202 @@ mod tests {
         forged["users"][0]["user"]["client-key-data"] = b64.encode(other.1).into();
         let forged = crate::ui::kube_endpoint_for(&forged, "litek8s", dir.path()).unwrap();
         assert!(forged.json(Method::GET, "/api/v1/namespaces/kube-system/secrets", None).await.is_err());
+    }
+
+    fn request(method: Method, query: &str, content_type: &str, body: &[u8]) -> Req {
+        Req::for_test(method, query, content_type, body)
+    }
+
+    fn merged_selector(pod: &Value) -> Value {
+        pod["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]
+            ["labelSelector"]["matchExpressions"]
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn match_label_keys_expand_on_create_and_survive_an_equivalent_apply() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let policy = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": {"name": "merged"},
+            "spec": {
+                "matchConstraints": {"resourceRules": [{"operations": ["CREATE", "UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"]}]},
+                "validations": [{"expression": "object.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchExpressions[1].key == 'cohort' && object.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchExpressions[1].values[0] == 'first' && object.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchExpressions[2].operator == 'NotIn'"}],
+            },
+        });
+        api.store()
+            .create(
+                ObjectKey::new(
+                    "admissionregistration.k8s.io",
+                    "validatingadmissionpolicies",
+                    "",
+                    "merged",
+                ),
+                policy,
+            )
+            .unwrap();
+        api.store()
+            .create(
+                ObjectKey::new(
+                    "admissionregistration.k8s.io",
+                    "validatingadmissionpolicybindings",
+                    "",
+                    "merged",
+                ),
+                json!({
+                    "apiVersion": "admissionregistration.k8s.io/v1",
+                    "kind": "ValidatingAdmissionPolicyBinding",
+                    "metadata": {"name": "merged"},
+                    "spec": {"policyName": "merged", "validationActions": ["Deny"]},
+                }),
+            )
+            .unwrap();
+        let expected = json!([
+            {"key": "track", "operator": "In", "values": ["yes"]},
+            {"key": "cohort", "operator": "In", "values": ["first"]},
+            {"key": "tenant", "operator": "NotIn", "values": ["blue"]},
+        ]);
+        let affinity = json!({"podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+            "topologyKey": "zone",
+            "labelSelector": {"matchLabels": {"app": "web"}, "matchExpressions": [{"key": "track", "operator": "In", "values": ["yes"]}]},
+            "matchLabelKeys": ["cohort", "missing"],
+            "mismatchLabelKeys": ["tenant"],
+        }]}});
+        let pod = |name: &str| {
+            json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": name, "namespace": "default", "labels": {"cohort": "first", "tenant": "blue"}},
+                "spec": {"containers": [{"name": "c", "image": "pause"}], "affinity": affinity},
+            })
+        };
+
+        let posted = request(
+            Method::POST,
+            "",
+            "application/json",
+            &serde_json::to_vec(&pod("posted")).unwrap(),
+        );
+        assert_eq!(
+            route(&api, "/api/v1/namespaces/default/pods", &posted, None)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            merged_selector(&api.get_object("", "pods", "default", "posted").unwrap()),
+            expected
+        );
+
+        let applied = request(
+            Method::PATCH,
+            "fieldManager=kubectl",
+            "application/apply-patch+yaml",
+            &serde_json::to_vec(&pod("applied")).unwrap(),
+        );
+        assert_eq!(
+            route(&api, "/api/v1/namespaces/default/pods/applied", &applied, None)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            merged_selector(&api.get_object("", "pods", "default", "applied").unwrap()),
+            expected
+        );
+
+        let internal = api
+            .create_object("", "pods", Some("default"), pod("internal"))
+            .unwrap();
+        assert_eq!(merged_selector(&internal), expected);
+
+        let changed = request(
+            Method::PATCH,
+            "",
+            "application/merge-patch+json",
+            br#"{"metadata":{"labels":{"cohort":"second","tenant":"blue"}}}"#,
+        );
+        assert_eq!(
+            route(&api, "/api/v1/namespaces/default/pods/applied", &changed, None)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            merged_selector(&api.get_object("", "pods", "default", "applied").unwrap()),
+            expected
+        );
+
+        let mut relabeled = pod("applied");
+        relabeled["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("labels");
+        let again = request(
+            Method::PATCH,
+            "fieldManager=kubectl",
+            "application/apply-patch+yaml",
+            &serde_json::to_vec(&relabeled).unwrap(),
+        );
+        assert_eq!(
+            route(&api, "/api/v1/namespaces/default/pods/applied", &again, None)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let stored = api.get_object("", "pods", "default", "applied").unwrap();
+        assert_eq!(merged_selector(&stored), expected);
+        assert_ne!(
+            stored
+                .pointer("/metadata/labels/cohort")
+                .and_then(Value::as_str),
+            Some("first")
+        );
+
+        relabeled["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+            [0]["topologyKey"] = json!("rack");
+        let edited = request(
+            Method::PATCH,
+            "fieldManager=kubectl",
+            "application/apply-patch+yaml",
+            &serde_json::to_vec(&relabeled).unwrap(),
+        );
+        let err = route(&api, "/api/v1/namespaces/default/pods/applied", &edited, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message
+                .contains("pod updates may not change fields other than"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            merged_selector(&api.get_object("", "pods", "default", "applied").unwrap()),
+            expected
+        );
+
+        let heavy = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "heavy"}, "spec": {
+            "containers": [{"name": "c", "image": "pause"}],
+            "affinity": {"podAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 101, "podAffinityTerm": {"topologyKey": "zone", "labelSelector": {"matchLabels": {"app": "web"}}}}]}},
+        }});
+        let rejected = request(
+            Method::POST,
+            "",
+            "application/json",
+            &serde_json::to_vec(&heavy).unwrap(),
+        );
+        let err = route(&api, "/api/v1/namespaces/default/pods", &rejected, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("must be in the range 1-100"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
