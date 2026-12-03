@@ -1861,8 +1861,7 @@ mod tests {
         }
     }
 
-    async fn connect_local_node_port(proxy: &Arc<Proxy>, addr: SocketAddrV4, backend: SocketAddrV4, backend_node: &str) -> (TcpStream, tokio::task::AbortHandle) {
-        let listener = TcpListener::bind(addr).await.unwrap();
+    async fn connect_local_node_port(proxy: &Arc<Proxy>, listener: TcpListener, backend: SocketAddrV4, backend_node: &str) -> (TcpStream, tokio::task::AbortHandle) {
         let addr = listener.local_addr().unwrap();
         proxy.update(
             "default".into(),
@@ -1906,7 +1905,8 @@ mod tests {
         }
         let Some(source) = usable_source else { return };
         let proxy = Arc::new(Proxy::new("local".into(), &source.to_string(), None));
-        let (_client, task) = connect_local_node_port(&proxy, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), dest, "local").await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (_client, task) = connect_local_node_port(&proxy, listener, dest, "local").await;
         let (_, peer) = tokio::time::timeout(Duration::from_secs(3), backend.accept()).await.unwrap().unwrap();
         task.abort();
         assert_eq!(peer.ip(), IpAddr::V4(source));
@@ -1935,8 +1935,18 @@ mod tests {
         for (via, confirmed) in [(None, true), (Some("relay"), true), (None, false), (Some("relay"), false)] {
             // The two sockets represent the selected Pod target and a
             // conflicting peer listener on the Service's NodePort.
-            let unrelated = TcpListener::bind((*dest.ip(), 0)).await.unwrap();
-            let node_port = unrelated.local_addr().unwrap().port();
+            let mut attempts = 0;
+            let (listener, unrelated) = loop {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                match TcpListener::bind((*dest.ip(), port)).await {
+                    Ok(unrelated) => break (listener, unrelated),
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempts < 15 => {
+                        attempts += 1;
+                    }
+                    Err(error) => panic!("could not bind the peer NodePort listener: {error}"),
+                }
+            };
             let proxy = Arc::new(Proxy::new("origin".into(), "192.0.2.5", Some(source)));
             let cidr = format!("{}.0.0.0/8", dest.ip().octets()[0]);
             let mut origin = test_peer("origin", "127.0.0.0/24", &[], None);
@@ -1948,8 +1958,7 @@ mod tests {
                 overlay: source, source: [192, 0, 2, 5].into(), session: 1,
             });
             proxy.replace_peers(&[origin, peer], &[], Some(1));
-            let client_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, node_port);
-            let (mut client, task) = connect_local_node_port(&proxy, client_addr, dest, "remote").await;
+            let (mut client, task) = connect_local_node_port(&proxy, listener, dest, "remote").await;
             client.write_all(b"request").await.unwrap();
             let (mut upstream, observed) = tokio::time::timeout(Duration::from_secs(3), backend.accept()).await.unwrap().unwrap();
             assert_eq!(observed.ip(), if confirmed { source } else { *dest.ip() });
