@@ -185,10 +185,11 @@ mod socket_tests {
         let path = directory.path().join("api.sock");
         let listener = bind_private_socket(&path, None)?;
         assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
-        assert!(bind_private_socket(&path, None).is_err());
         let client = std::os::unix::net::UnixStream::connect(&path)?;
-        let _ = listener.accept()?;
-        drop((client, listener));
+        let (accepted, _) = listener.accept()?;
+        assert!(bind_private_socket(&path, None).is_err());
+        let (probe, _) = listener.accept()?;
+        drop((probe, accepted, client, listener));
         let listener = bind_private_socket(&path, None)?;
         let _client = std::os::unix::net::UnixStream::connect(&path)?;
         let _ = listener.accept()?;

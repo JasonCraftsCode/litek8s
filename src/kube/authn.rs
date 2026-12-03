@@ -125,10 +125,12 @@ pub fn is_public(method: &Method, path: &str) -> bool {
 
 /// Agent RPCs authenticate at their handlers, including first-time joins.
 pub(crate) fn is_agent_rpc(method: &Method, path: &str) -> bool {
-    matches!(
-        (method, path.trim_end_matches('/')),
-        (&Method::GET, "/apis/agent.litek8s.dev/v1/connect") | (&Method::POST, "/apis/agent.litek8s.dev/v1/join")
-    )
+    let endpoint = match *method {
+        Method::GET => "connect",
+        Method::POST => "join",
+        _ => return false,
+    };
+    path.split('/').filter(|part| !part.is_empty()).eq(["apis", "agent.litek8s.dev", "v1", endpoint])
 }
 
 pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

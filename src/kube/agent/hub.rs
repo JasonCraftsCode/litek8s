@@ -1921,7 +1921,7 @@ fn create_pcr(api: &ApiState, node: &str, ns: &str, request: &str, scoped: Optio
     }) {
         if certificates::pcr_outcome(old) != Ok(None) {
             let mut cleanup = fence.clone();
-            if let Some(rv) = crate::kube::store::resource_version(&pod) {
+            if cleanup.guard.is_some() && let Some(rv) = crate::kube::store::resource_version(&pod) {
                 let key = crate::kube::store::ObjectKey::new("", "pods", ns, pod_name);
                 cleanup.guards.push(RevisionGuard { key, rv });
             }
@@ -2053,12 +2053,12 @@ fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str,
                 // The kubelet's events for containers that just started
                 // (counted: a crash loop repeats them).
                 for (name, image) in started {
-                    util::record_event_counted(api, &pod, "Normal", "Pulled", &format!("Container image \"{image}\" already present on machine"), "kubelet");
-                    util::record_event_counted(api, &pod, "Normal", "Created", &format!("Created container: {name}"), "kubelet");
-                    util::record_event_counted(api, &pod, "Normal", "Started", &format!("Started container {name}"), "kubelet");
+                    util::record_event_counted_fenced(api, &pod, "Normal", "Pulled", &format!("Container image \"{image}\" already present on machine"), "kubelet", &fence);
+                    util::record_event_counted_fenced(api, &pod, "Normal", "Created", &format!("Created container: {name}"), "kubelet", &fence);
+                    util::record_event_counted_fenced(api, &pod, "Normal", "Started", &format!("Started container {name}"), "kubelet", &fence);
                 }
                 for (type_, reason, message) in waiting {
-                    util::record_event_counted(api, &pod, type_, reason, &message, "kubelet");
+                    util::record_event_counted_fenced(api, &pod, type_, reason, &message, "kubelet", &fence);
                 }
                 return;
             }
