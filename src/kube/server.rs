@@ -4850,17 +4850,17 @@ impl ApiState {
                 return Err(ApiError::from_store(StoreError::Conflict, rt, name));
             }
         }
-        let expected = opts
+        let requested_revision = opts
             .pointer("/preconditions/resourceVersion")
             .and_then(Value::as_str)
             .and_then(|s| s.parse().ok());
         let observed = resource_version(&old);
-        if expected.is_some() && expected != observed {
+        if requested_revision.is_some() && requested_revision != observed {
             return Err(ApiError::from_store(StoreError::Conflict, rt, name));
         }
         // Admission can run while another request replaces the object.
         // Commit only against the object whose UID and contents were checked.
-        let expected = expected.or(observed);
+        let expected = requested_revision.or(observed);
         let dry_run = req.dry_run() || opts.get("dryRun").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
         let presented = dra_api::versioned(rt).then(|| dra_api::serve_as(rt, old.clone()));
         let admitted = presented.as_ref().unwrap_or(&old);
@@ -4950,10 +4950,38 @@ impl ApiState {
         if orphan && !deleting_event {
             self.orphan_dependents(&old);
         }
-        let result = self
-            .delete_object_observed(&storage_rt, &key, old, expected, grace, None, view.as_ref())
-            .map_err(|e| ApiError::from_store(e, rt, name))?;
+        let result = if is_pods(rt) && requested_revision.is_none() {
+            self.delete_pod_with_retry(rt, &key, old, grace, req).await?
+        } else {
+            self.delete_object_observed(&storage_rt, &key, old, expected, grace, None, view.as_ref())
+                .map_err(|e| ApiError::from_store(e, rt, name))?
+        };
         Ok(json_response(StatusCode::OK, &self.delete_response_object(rt, result)))
+    }
+
+    /// Pod status and scheduling can change between admission and the delete.
+    /// Recheck admission on the new revision while keeping the original UID.
+    async fn delete_pod_with_retry(
+        self: &Arc<Self>, rt: &ResourceType, key: &ObjectKey, mut old: Value, grace: Option<i64>, req: &Req,
+    ) -> Result<Value, ApiError> {
+        let uid = meta(&old).get("uid").cloned();
+        for attempt in 1..=8 {
+            let observed = resource_version(&old);
+            match self.delete_object_grace(rt, key, old, observed, grace, None) {
+                Err(StoreError::Conflict) if attempt < 8 => {}
+                result => return result.map_err(|e| ApiError::from_store(e, rt, &key.name)),
+            }
+            old = self.store.get(key).ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, &key.name))?;
+            if meta(&old).get("uid") != uid.as_ref() {
+                break;
+            }
+            let attrs = admission::Attributes {
+                rt, operation: "DELETE", namespace: &key.namespace, name: &key.name, sub: None,
+                old: Some(&old), dry_run: false, user: req.user.as_ref(),
+            };
+            admission::admit(self, &attrs, old.clone()).await?;
+        }
+        Err(ApiError::from_store(StoreError::Conflict, rt, &key.name))
     }
 
     fn delete_response_object(&self, rt: &ResourceType, object: Value) -> Value {
@@ -11068,6 +11096,33 @@ mod tests {
                 assert_eq!(api.store.get(&alternate).unwrap()["metadata"]["uid"], "older");
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pod_delete_retries_status_conflicts_without_deleting_a_replacement() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let rt = api.builtin("", "pods");
+        let key = ObjectKey::new("", "pods", "default", "job");
+        let manifest = json!({"metadata":{"name":"job"},"spec":{"containers":[{"name":"task","image":"busybox"}]}});
+        let old = api.create_object("", "pods", Some("default"), manifest.clone())?;
+        let mut finished = old.clone();
+        finished["status"]["phase"] = json!("Failed");
+        let finished = api.store.update(key.clone(), finished, resource_version(&old))?;
+
+        let conditional = json!({"preconditions":{"resourceVersion":old["metadata"]["resourceVersion"]}}).to_string();
+        let req = Req::for_test(Method::DELETE, "", "application/json", conditional.as_bytes());
+        assert!(api.delete(&rt, Some("default"), "job", &req).await.unwrap_err().is_conflict());
+
+        let req = Req::for_test(Method::DELETE, "", "application/json", b"{}");
+        let removed = api.delete_pod_with_retry(&rt, &key, old, None, &req).await?;
+        assert_eq!(removed["status"]["phase"], "Failed");
+        assert!(api.store.get(&key).is_none());
+
+        let replacement = api.create_object("", "pods", Some("default"), manifest)?;
+        assert_ne!(replacement["metadata"]["uid"], finished["metadata"]["uid"]);
+        assert!(api.delete_pod_with_retry(&rt, &key, finished, None, &req).await.unwrap_err().is_conflict());
+        assert_eq!(api.store.get(&key), Some(replacement));
         Ok(())
     }
 
