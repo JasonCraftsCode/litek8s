@@ -1,6 +1,17 @@
 //! Offline migration archives. Only resourceVersions are rewritten. The
 //! local CA, API credentials, service-account keys and join identity live
 //! separately from object persistence.
+//!
+//! Archive version 1 is unchanged: keys stay sorted and the digest covers
+//! that order. Import does not follow key order for a same-UID Event pair.
+//! The copy with the greater source resourceVersion is imported later, and
+//! equal source revisions stay equal, so finalizer authority is not reversed.
+//! A non-event keeps the revision it would get from key order.
+//!
+//! An interrupted etcd import can commit one copy of an equal-revision pair
+//! before the process stops. Resume writes the other copy alone, so that
+//! copy becomes newer. WAL import is a single write into a new directory and
+//! does not split the pair.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -280,6 +291,73 @@ fn read_local(path: &Path, raft: bool) -> Result<Archive> {
     Archive::new(revision, objects.into_iter().collect())
 }
 
+/// Import groups. Each group shares one resourceVersion and later groups
+/// receive later revisions. Same-UID Event copies are grouped so the
+/// authoritative copy stays newer; every other object stays in key order.
+fn event_import_groups(objects: &[(ObjectKey, Value)]) -> Vec<Vec<usize>> {
+    let n = objects.len();
+    let mut peer = vec![None; n];
+    for i in 0..n {
+        if peer[i].is_some() {
+            continue;
+        }
+        for j in (i + 1)..n {
+            if same_event_pair(&objects[i], &objects[j]) {
+                peer[i] = Some(j);
+                peer[j] = Some(i);
+                break;
+            }
+        }
+    }
+    let mut emitted = vec![false; n];
+    let mut deferred = vec![None; n];
+    let mut groups = Vec::new();
+    for i in 0..n {
+        if !emitted[i] {
+            if let Some(j) = peer[i].filter(|&j| j > i && !emitted[j]) {
+                let left = resource_version(&objects[i].1).unwrap_or(0);
+                let right = resource_version(&objects[j].1).unwrap_or(0);
+                match left.cmp(&right) {
+                    std::cmp::Ordering::Equal => {
+                        groups.push(vec![i, j]);
+                        emitted[i] = true;
+                        emitted[j] = true;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        // Key order would make the older copy newer. Write it
+                        // in this slot and the authoritative copy in its slot.
+                        groups.push(vec![j]);
+                        emitted[j] = true;
+                        deferred[j] = Some(i);
+                        emitted[i] = true;
+                    }
+                    std::cmp::Ordering::Less => {
+                        groups.push(vec![i]);
+                        emitted[i] = true;
+                    }
+                }
+            } else {
+                groups.push(vec![i]);
+                emitted[i] = true;
+            }
+        }
+        if let Some(extra) = deferred[i].take() {
+            groups.push(vec![extra]);
+        }
+    }
+    groups
+}
+
+fn same_event_pair(left: &(ObjectKey, Value), right: &(ObjectKey, Value)) -> bool {
+    let event = |key: &ObjectKey| key.resource == "events" && (key.group.is_empty() || key.group == "events.k8s.io");
+    event(&left.0)
+        && event(&right.0)
+        && left.0.group != right.0.group
+        && left.0.namespace == right.0.namespace
+        && left.0.name == right.0.name
+        && crate::kube::server::same_event_identity(&left.1, &right.1)
+}
+
 fn import_wal(archive: &Archive, dir: &Path) -> Result<()> {
     ensure!(
         !super::super::ha::is_member(dir) && !dir.join(super::MARKER).exists(),
@@ -288,16 +366,19 @@ fn import_wal(archive: &Archive, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join("objects.wal");
     write_new(&path, |out| {
-        for (index, (key, object)) in archive.objects.iter().enumerate() {
+        for (index, group) in event_import_groups(&archive.objects).iter().enumerate() {
             let rv = archive
                 .revision
                 .checked_add(index as u64 + 1)
                 .context("resourceVersion overflow importing WAL")?;
-            let mut object = object.clone();
-            stamp(&mut object, rv)?;
-            let bytes = serde_json::to_vec(&object)?;
-            out.write_all(&wal_line(rv, key, Some(&bytes)))?;
-            out.write_all(b"\n")?;
+            for &object_index in group {
+                let (key, object) = &archive.objects[object_index];
+                let mut object = object.clone();
+                stamp(&mut object, rv)?;
+                let bytes = serde_json::to_vec(&object)?;
+                out.write_all(&wal_line(rv, key, Some(&bytes)))?;
+                out.write_all(b"\n")?;
+            }
         }
         if archive.objects.is_empty() && archive.revision > 0 {
             out.write_all(&wal_line(
@@ -371,18 +452,23 @@ async fn import_etcd(archive: &Archive, store: &Store, backend: &Backend) -> Res
         backend.revision(started.header)?;
         ensure!(started.succeeded, "failed to mark the import in progress");
     }
-    for (key, object) in &archive.objects {
-        if store.get(key).is_some() {
+    for group in event_import_groups(&archive.objects) {
+        let pending: Vec<usize> = group.into_iter().filter(|index| store.get(&archive.objects[*index].0).is_none()).collect();
+        if pending.is_empty() {
             continue;
         }
-        let key = keys.object(key);
-        let response = backend
-            .client
-            .txn(
-                vec![fence(), version(&key, 0)],
-                vec![put(&key, serde_json::to_vec(object)?, 0)],
-            )
-            .await?;
+        // One transaction gives an equal-revision pair the same mod_revision.
+        // Resume writes whatever is still absent; a pair split by a crash
+        // cannot share a revision again.
+        let mut compares = vec![fence()];
+        let mut ops = Vec::with_capacity(pending.len());
+        for index in pending {
+            let (object_key, object) = &archive.objects[index];
+            let key = keys.object(object_key);
+            compares.push(version(&key, 0));
+            ops.push(put(&key, serde_json::to_vec(object)?, 0));
+        }
+        let response = backend.client.txn(compares, ops).await?;
         backend.revision(response.header)?;
         ensure!(response.succeeded, "etcd import write conflicted");
     }
@@ -479,6 +565,67 @@ mod tests {
                     .into_iter()
                     .map(|obj| (key.clone(), obj))
                     .collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
+    fn event_object(uid: &str, rv: u64, finalizers: &[&str]) -> Value {
+        let mut metadata = serde_json::json!({
+            "name": "notice",
+            "namespace": "default",
+            "uid": uid,
+            "resourceVersion": rv.to_string(),
+        });
+        if !finalizers.is_empty() {
+            metadata["finalizers"] = serde_json::json!(finalizers);
+        }
+        serde_json::json!({"apiVersion": "v1", "kind": "Event", "metadata": metadata})
+    }
+
+    #[test]
+    fn import_preserves_event_finalizer_authority() -> Result<()> {
+        let core = ObjectKey::new("", "events", "default", "notice");
+        let between = ObjectKey::new("", "pods", "default", "web");
+        let mirror = ObjectKey::new("events.k8s.io", "events", "default", "notice");
+        let pod = serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "default", "uid": "pod", "resourceVersion": "4"}
+        });
+        for (core_rv, mirror_rv, groups) in [
+            (9, 3, vec![vec![2], vec![1], vec![0]]),
+            (3, 9, vec![vec![0], vec![1], vec![2]]),
+            (6, 6, vec![vec![0, 2], vec![1]]),
+        ] {
+            let revision = core_rv.max(mirror_rv).max(4);
+            let archive = Archive::new(revision, vec![
+                (core.clone(), event_object("same", core_rv, &["example.dev/keep"])),
+                (between.clone(), pod.clone()),
+                (mirror.clone(), event_object("same", mirror_rv, &["example.dev/keep", "example.dev/stale"])),
+            ])?;
+            assert_eq!(event_import_groups(&archive.objects), groups, "core {core_rv} mirror {mirror_rv}");
+            let dir = tempfile::tempdir()?;
+            import_wal(&archive, dir.path())?;
+            let store = Store::open(Some(dir.path()))?;
+            let core_got = resource_version(&store.get(&core).unwrap()).unwrap();
+            let mirror_got = resource_version(&store.get(&mirror).unwrap()).unwrap();
+            let pod_got = resource_version(&store.get(&between).unwrap()).unwrap();
+            if core_rv > mirror_rv {
+                assert!(core_got > mirror_got, "{core_got} vs {mirror_got}");
+            } else if mirror_rv > core_rv {
+                assert!(mirror_got > core_got, "{core_got} vs {mirror_got}");
+            } else {
+                assert_eq!(core_got, mirror_got);
+            }
+            if core_rv == mirror_rv {
+                assert!(pod_got > core_got);
+            } else {
+                assert!(pod_got > core_got.min(mirror_got) && pod_got < core_got.max(mirror_got));
+            }
+            assert_eq!(store.get(&core).unwrap()["metadata"]["finalizers"], serde_json::json!(["example.dev/keep"]));
+            assert_eq!(
+                store.get(&mirror).unwrap()["metadata"]["finalizers"],
+                serde_json::json!(["example.dev/keep", "example.dev/stale"])
             );
         }
         Ok(())

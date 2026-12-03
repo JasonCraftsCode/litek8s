@@ -1247,6 +1247,21 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_stays_open_until_the_same_revision_batch_is_consumed() {
+        let store = Store::open(None).unwrap();
+        store.restore(Vec::new(), 4);
+        let mut sub = store.subscribe(Some(4)).unwrap();
+        let first = key("first");
+        let second = key("second");
+        store.apply_external(vec![(first, Some(cm("first")), 5), (second, Some(cm("second")), 5)]);
+        assert_eq!(store.bookmark_progress(&sub.live), Ok(None));
+        assert_eq!(sub.live.try_recv().unwrap().key.name, "first");
+        assert_eq!(store.bookmark_progress(&sub.live), Ok(None));
+        assert_eq!(sub.live.try_recv().unwrap().key.name, "second");
+        assert_eq!(store.bookmark_progress(&sub.live), Ok(Some(5)));
+    }
+
+    #[test]
     fn bookmark_does_not_advance_a_watch_across_snapshot_replacement() {
         let store = Store::open(None).unwrap();
         let old = store.subscribe(None).unwrap();

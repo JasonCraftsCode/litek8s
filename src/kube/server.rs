@@ -2273,23 +2273,80 @@ fn copy_event_deletion_meta(peer: &Value, target_meta: &mut serde_json::Map<Stri
     }
 }
 
+fn finalizer_list(obj: &Value) -> Vec<Value> {
+    meta(obj).get("finalizers").and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+fn list_contains(items: &[Value], item: &Value) -> bool {
+    items.iter().any(|other| other == item)
+}
+
+/// Reconcile `target` finalizers with a newer peer, relative to the object
+/// the request started from. A benign write echoes `old` and adopts the
+/// peer's additions and removals. A request removes a finalizer only when
+/// that finalizer was in `old` and is absent from the request; that removal
+/// wins over the peer. Additions the request did not see stay.
 fn carry_event_peer_finalizers(old: &Value, peer: &Value, target: &mut Value) {
     if resource_version(peer) <= resource_version(old) {
         return;
     }
-    let old_items = meta(old).get("finalizers").and_then(Value::as_array);
-    if let Some(peer_items) = meta(peer).get("finalizers").and_then(Value::as_array) {
-        for item in peer_items.iter().filter(|item| !old_items.is_some_and(|items| items.contains(item))) {
-            let items = target["metadata"].as_object_mut().unwrap().entry("finalizers").or_insert_with(|| json!([]));
-            if !items.is_array() {
-                *items = json!([]);
-            }
-            let items = items.as_array_mut().unwrap();
-            if !items.contains(item) {
-                items.push(item.clone());
+    let old_items = finalizer_list(old);
+    let peer_items = finalizer_list(peer);
+    let request_items = finalizer_list(target);
+    let reconciled = if request_items == old_items {
+        peer_items
+    } else {
+        let mut reconciled = Vec::new();
+        for item in &request_items {
+            let removed_by_peer = list_contains(&old_items, item) && !list_contains(&peer_items, item);
+            if !removed_by_peer && !list_contains(&reconciled, item) {
+                reconciled.push(item.clone());
             }
         }
+        for item in &peer_items {
+            let added_by_peer = !list_contains(&old_items, item);
+            let removed_by_request = list_contains(&old_items, item) && !list_contains(&request_items, item);
+            if added_by_peer && !removed_by_request && !list_contains(&reconciled, item) {
+                reconciled.push(item.clone());
+            }
+        }
+        reconciled
+    };
+    let metadata = target["metadata"].as_object_mut().unwrap();
+    if reconciled.is_empty() {
+        metadata.remove("finalizers");
+    } else {
+        metadata.insert("finalizers".into(), Value::Array(reconciled));
     }
+}
+
+/// The peer observed for one Event delete decision. The paired delete uses
+/// this revision and does not adopt a newer object.
+///
+/// The revision is the existing mutation `expected_rv` (or the mirror
+/// delete's resourceVersion precondition). Raft logs gain no field, so older
+/// logs still decode and older followers still enforce the revision the
+/// leader proposes. An older leader can still re-read the peer; the fence
+/// applies once this version proposes the delete.
+#[derive(Clone, Debug)]
+pub(crate) struct EventDeleteFence {
+    pub(crate) key: ObjectKey,
+    pub(crate) action: EventDeleteAction,
+    /// Same-UID peer at `action`'s revision. Later reads are not a substitute.
+    same: Option<Value>,
+    /// The same-UID peer is newer than the object being deleted and still
+    /// has finalizers. Deleting it would drop finalizers this decision did
+    /// not observe as gone.
+    blocks_delete: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum EventDeleteAction {
+    /// Delete the same-UID peer only while it remains at this revision.
+    DeleteAt(u64),
+    /// Do not delete the peer key. `None` means it was absent; `Some` is a
+    /// different event that must remain at that revision.
+    Leave(Option<u64>),
 }
 
 fn event_followup_error(error: StoreError) -> StoreError {
@@ -3131,34 +3188,43 @@ impl ApiState {
                 return Ok(old);
             }
             let mut marked = old.clone();
-            if let Some(peer) = event_peer(key)
-                && let Some(peer) = self.store.get(&peer).filter(|peer| same_event_identity(&old, peer))
-            {
-                if super::controllers::util::is_deleting(&peer) {
-                    copy_event_deletion_meta(&peer, marked["metadata"].as_object_mut().unwrap());
+            let fence = self.event_delete_fence(key, &old);
+            if let Some(peer) = fence.as_ref().and_then(|fence| fence.same.as_ref()) {
+                if super::controllers::util::is_deleting(peer) {
+                    copy_event_deletion_meta(peer, marked["metadata"].as_object_mut().unwrap());
                 }
-                carry_event_peer_finalizers(&old, &peer, &mut marked);
+                carry_event_peer_finalizers(&old, peer, &mut marked);
             }
-            if !meta(&marked).contains_key("deletionTimestamp") {
-                marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
-                marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+            if has_finalizers(&marked) {
+                if !meta(&marked).contains_key("deletionTimestamp") {
+                    marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                    marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+                }
+                return self.mark_for_deletion(key, marked, expected, precondition);
             }
-            return self.mark_for_deletion(key, marked, expected, precondition);
+            // The newer peer removed the finalizers this object still showed.
+            if let Some(fence) = fence {
+                if !meta(&marked).contains_key("deletionTimestamp") {
+                    marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                    marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+                }
+                return self.delete_event_fenced(key, marked, expected, &fence);
+            }
         }
-        if let Some(peer) = event_peer(key) {
-            if let Some(peer_obj) = self.store.get(&peer).filter(|peer| same_event_identity(&old, peer) && has_finalizers(peer)) {
-                if super::controllers::util::is_deleting(&peer_obj) {
+        if let Some(fence) = self.event_delete_fence(key, &old) {
+            if let Some(peer_obj) = fence.same.as_ref().filter(|peer| has_finalizers(peer)) {
+                if super::controllers::util::is_deleting(peer_obj) {
                     return Err(StoreError::Conflict);
                 }
-                if resource_version(&peer_obj) > resource_version(&old) {
+                if resource_version(peer_obj) > resource_version(&old) {
                     let mut marked = old.clone();
-                    carry_event_peer_finalizers(&old, &peer_obj, &mut marked);
+                    carry_event_peer_finalizers(&old, peer_obj, &mut marked);
                     marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
                     marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
                     return self.mark_for_deletion(key, marked, expected, precondition);
                 }
             }
-            return self.delete_event(key, peer, old, expected);
+            return self.delete_event_fenced(key, old, expected, &fence);
         }
         let gone = self.store.mutate(MutationKind::Delete, key.clone(), None, expected, precondition)?;
         self.after_delete(rt, &gone);
@@ -3380,8 +3446,11 @@ impl ApiState {
     ) -> Result<Value, StoreError> {
         match self.update_action(&key, &new, expected)? {
             UpdateAction::Delete => {
-                if let Some(peer) = event_peer(&key) {
-                    return self.delete_event(&key, peer, new, expected);
+                // Finalizers were already reconciled with the peer. Fence the
+                // paired delete to that peer revision; a newer object conflicts
+                // instead of becoming the delete target.
+                if let Some(fence) = self.event_delete_fence(&key, &self.store.get(&key).unwrap_or_else(|| new.clone())) {
+                    return self.delete_event_fenced(&key, new, expected, &fence);
                 }
                 let gone = self.store.delete(&key, expected)?;
                 self.after_delete(rt, &gone);
@@ -3400,15 +3469,21 @@ impl ApiState {
     /// controller API uses the same mutation and watches its commit too.
     async fn commit_http_update(&self, rt: &ResourceType, key: ObjectKey, new: Value, expected: Option<u64>) -> Result<Value, StoreError> {
         let Some(backend) = &self.etcd else { return self.commit_update(rt, key, new, expected) };
-        let (kind, object) = match self.update_action(&key, &new, expected)? {
+        let action = self.update_action(&key, &new, expected)?;
+        let fence = if matches!(action, UpdateAction::Delete) {
+            let stored = self.store.get(&key);
+            self.event_delete_fence(&key, stored.as_ref().unwrap_or(&new))
+        } else {
+            None
+        };
+        let (kind, object) = match action {
             UpdateAction::Delete => (MutationKind::Delete, None),
             UpdateAction::Write => (MutationKind::Update, Some(new)),
             UpdateAction::Unchanged(current) => return Ok(current),
         };
-        let peer = if kind == MutationKind::Delete { event_peer(&key) } else { None };
         let mutation = Mutation::new(kind, key, object, expected)?;
-        if let Some(peer) = peer {
-            return backend.delete_event(mutation, peer).await;
+        if let Some(fence) = fence {
+            return backend.delete_event(mutation, fence).await;
         }
         let stored = backend.write(mutation).await?;
         if kind == MutationKind::Delete {
@@ -3744,8 +3819,8 @@ impl ApiState {
             if !super::controllers::util::is_deleting(old) && super::controllers::util::is_deleting(&mirror) {
                 copy_event_deletion_meta(&mirror, &mut old_meta);
             }
-            // A write through a lagging representation can only remove
-            // finalizers visible on the object it started with.
+            // A lagging write keeps the finalizer changes it actually made.
+            // Newer peer removals and additions survive a label-only update.
             carry_event_peer_finalizers(old, &mirror, &mut new);
         }
         {
@@ -4792,10 +4867,26 @@ impl ApiState {
         }
     }
 
-    fn delete_event(&self, key: &ObjectKey, peer: ObjectKey, mut event: Value, expected: Option<u64>) -> Result<Value, StoreError> {
+    /// One observation of the Event's peer. Callers pass this fence through
+    /// the delete; a later read must not replace it.
+    fn event_delete_fence(&self, key: &ObjectKey, event: &Value) -> Option<EventDeleteFence> {
+        let peer_key = event_peer(key)?;
+        let observed = self.store.get(&peer_key);
+        let same = observed.as_ref().filter(|peer| same_event_identity(event, peer)).cloned();
+        let action = match &same {
+            Some(peer) => EventDeleteAction::DeleteAt(resource_version(peer)?),
+            None => EventDeleteAction::Leave(observed.as_ref().and_then(resource_version)),
+        };
+        let blocks_delete = same.as_ref().is_some_and(|peer| has_finalizers(peer) && resource_version(peer) > resource_version(event));
+        Some(EventDeleteFence { key: peer_key, action, same, blocks_delete })
+    }
+
+    fn delete_event_fenced(
+        &self, key: &ObjectKey, mut event: Value, expected: Option<u64>, fence: &EventDeleteFence,
+    ) -> Result<Value, StoreError> {
         if let Some(backend) = &self.etcd {
             let mutation = Mutation::new(MutationKind::Delete, key.clone(), None, expected)?;
-            return backend.delete_event_blocking(mutation, peer);
+            return backend.delete_event_blocking(mutation, fence.clone());
         }
         let current = self.store.get(key).ok_or(StoreError::NotFound)?;
         let revision = resource_version(&current).ok_or(StoreError::Conflict)?;
@@ -4808,22 +4899,45 @@ impl ApiState {
         }
         // Keep the requested Event as the durable cleanup record until its
         // mirror is gone. A stopped writer can resume from this object.
-        let marked = if same_content(&current, &event) {
-            current
-        } else {
+        let wrote = !same_content(&current, &event);
+        let marked = if wrote {
             self.store.update(key.clone(), event, Some(revision))?
+        } else {
+            current
         };
-        self.finish_event_delete(key, marked).map_err(event_followup_error)
+        // A peer-revision conflict before the cleanup record is written is a
+        // conflict. After that write, the primary is already committed.
+        self.finish_event_delete_fenced(key, marked, fence).map_err(|error| if wrote { event_followup_error(error) } else { error })
     }
 
     fn finish_event_delete(&self, key: &ObjectKey, event: Value) -> Result<Value, StoreError> {
-        let mirror_key = event_peer(key).expect("Event storage key");
+        let fence = self.event_delete_fence(key, &event).ok_or(StoreError::Conflict)?;
+        self.finish_event_delete_fenced(key, event, &fence)
+    }
+
+    fn finish_event_delete_fenced(&self, key: &ObjectKey, event: Value, fence: &EventDeleteFence) -> Result<Value, StoreError> {
         let revision = resource_version(&event).ok_or(StoreError::Conflict)?;
         let result = (|| {
-            if let Some(mirror) = self.store.get(&mirror_key).filter(|mirror| same_event_identity(&event, mirror)) {
-                match self.store.mutate(MutationKind::Delete, mirror_key, None, resource_version(&mirror), Some((key.clone(), revision))) {
-                    Ok(_) | Err(StoreError::NotFound) => {}
-                    Err(error) => return Err(error),
+            match fence.action {
+                EventDeleteAction::DeleteAt(peer_rv) => {
+                    match self.store.mutate(
+                        MutationKind::Delete, fence.key.clone(), None, Some(peer_rv), Some((key.clone(), revision)),
+                    ) {
+                        Ok(_) | Err(StoreError::NotFound) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                // A different event, or no peer, stays. If that observation
+                // is no longer true, refuse rather than delete a new object.
+                EventDeleteAction::Leave(Some(peer_rv)) => {
+                    if self.store.resource_version_of(&fence.key) != Some(peer_rv) {
+                        return Err(StoreError::Conflict);
+                    }
+                }
+                EventDeleteAction::Leave(None) => {
+                    if self.store.resource_version_of(&fence.key).is_some() {
+                        return Err(StoreError::Conflict);
+                    }
                 }
             }
             self.store.delete(key, Some(revision))
@@ -4856,11 +4970,22 @@ impl ApiState {
             let key = ObjectKey::new(group, "events", ns, name);
             if let Some(event) = self.store.get(&key).filter(super::controllers::util::is_deleting) {
                 let result = if event_delete_pending(&event) {
-                    if let Some(peer) = event_peer(&key) && self.etcd.is_some() {
+                    let Some(fence) = self.event_delete_fence(&key, &event) else {
+                        return Err(ApiError::from_store(StoreError::Conflict, &self.builtin(group, "events"), name));
+                    };
+                    if fence.blocks_delete {
+                        let peer = fence.same.as_ref().ok_or_else(|| {
+                            ApiError::from_store(StoreError::Conflict, &self.builtin(group, "events"), name)
+                        })?;
+                        let mut updated = event.clone();
+                        carry_event_peer_finalizers(&event, peer, &mut updated);
+                        let revision = resource_version(&event);
+                        self.store.update(key, updated, revision).map(|_| ())
+                    } else if self.etcd.is_some() {
                         let expected = resource_version(&event);
-                        self.delete_event(&key, peer, event, expected).map(|_| ())
+                        self.delete_event_fenced(&key, event, expected, &fence).map(|_| ())
                     } else {
-                        self.finish_event_delete(&key, event).map(|_| ())
+                        self.finish_event_delete_fenced(&key, event, &fence).map(|_| ())
                     }
                 } else {
                     self.sync_event_deletion(&key, &event)
@@ -5079,8 +5204,11 @@ impl ApiState {
                     }
                 }
             }
-            // Not kept for the life of the watch.
+            // Not kept for the life of the watch. This backlog was copied under
+            // the store lock with the live receiver, so its highest revision
+            // has no unpublished sibling.
             drop(backlog);
+            let mut seen_rv = last_rv;
             let mut skip_through = last_rv;
             let mut live = live;
             let deadline = tokio::time::Instant::now() + timeout;
@@ -5094,20 +5222,22 @@ impl ApiState {
                             return;
                         }
                         if bookmarks {
-                            // etcd can advance through unrelated revisions
+                            // Advertise only a closed revision. A quiescent
+                            // receiver has consumed every event published so
+                            // far, including the previous same-revision batch.
+                            // etcd can also advance through unrelated revisions
                             // without broadcasting object changes.
-                            if state.etcd.is_some() {
-                                match state.store.bookmark_progress(&live) {
-                                    Ok(Some(current)) => {
-                                        last_rv = last_rv.max(current);
-                                        skip_through = skip_through.max(last_rv);
-                                    }
-                                    Ok(None) => {}
-                                    Err(_) => {
-                                        let _ = tx.send(encode(expired_event(last_rv, state.store.current_rv()))).await;
-                                        return;
-                                    }
+                            match state.store.bookmark_progress(&live) {
+                                Ok(Some(current)) => {
+                                    close_watch_revision(&mut seen_rv, &mut skip_through, current);
+                                    last_rv = skip_through;
                                 }
+                                Ok(None) => last_rv = skip_through,
+                                Err(_) if state.etcd.is_some() => {
+                                    let _ = tx.send(encode(expired_event(skip_through, state.store.current_rv()))).await;
+                                    return;
+                                }
+                                Err(_) => last_rv = skip_through,
                             }
                             let bookmark = json!({"type": "BOOKMARK", "object": {
                                 "kind": rt.kind, "apiVersion": rt.api_version(),
@@ -5130,30 +5260,33 @@ impl ApiState {
                             } else {
                                 &*e
                             };
+                            // A sibling at e.rv may still be unpublished. Close only
+                            // the previous revision; resume and bookmarks stay there.
+                            note_watch_revision(&mut seen_rv, &mut skip_through, e.rv);
+                            last_rv = skip_through;
                             if let Some(kind) = classify(e, &mut seen) {
-                                last_rv = last_rv.max(e.rv);
                                 let event = json!({"type": kind, "object": e.object});
                                 if tx.send(encode(event)).await.is_err() {
                                     return;
                                 }
-                            } else {
-                                last_rv = last_rv.max(e.rv.saturating_sub(1));
                             }
                         }
                         // Fell behind the live feed (a burst of writes):
                         // catch up from the history, or end the watch if it
                         // no longer reaches back; clients then re-list.
+                        // Resume from the closed revision, not the open one.
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let Ok(caught_up) = state.store.subscribe_for(Some(last_rv), &wanted) else {
-                                let _ = tx.send(encode(expired_event(last_rv, state.store.current_rv()))).await;
+                            let Ok(caught_up) = state.store.subscribe_for(Some(skip_through), &wanted) else {
+                                let _ = tx.send(encode(expired_event(skip_through, state.store.current_rv()))).await;
                                 return;
                             };
                             live = caught_up.live;
+                            let mut snapshot_rv = skip_through;
                             for e in &caught_up.backlog {
                                 if e.rv <= skip_through {
                                     continue;
                                 }
-                                last_rv = last_rv.max(e.rv);
+                                snapshot_rv = snapshot_rv.max(e.rv);
                                 let converted;
                                 let e = if rt.custom && e.key.resource == rt.plural && e.key.group == rt.group {
                                     converted = view(e).await;
@@ -5168,7 +5301,17 @@ impl ApiState {
                                     }
                                 }
                             }
-                            skip_through = skip_through.max(last_rv);
+                            match state.store.bookmark_progress(&live) {
+                                Ok(Some(current)) => close_watch_revision(&mut seen_rv, &mut skip_through, current.max(snapshot_rv)),
+                                // A same-revision event may already be queued.
+                                // Leave the snapshot's highest revision open.
+                                Ok(None) => seen_rv = seen_rv.max(snapshot_rv),
+                                Err(_) => {
+                                    let _ = tx.send(encode(expired_event(skip_through, state.store.current_rv()))).await;
+                                    return;
+                                }
+                            }
+                            last_rv = skip_through;
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             if state.etcd.is_some() {
@@ -5224,6 +5367,24 @@ fn event_last_seen(event: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
         .filter_map(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
         .map(|t| t.with_timezone(&chrono::Utc))
         .max()
+}
+
+/// Record a live watch event. `closed_rv` stays strictly behind `event_rv`
+/// so a same-revision sibling that has not been broadcast is still delivered
+/// on resume. A later revision closes the previous one: it was broadcast
+/// only after that revision's batch.
+fn note_watch_revision(seen_rv: &mut u64, closed_rv: &mut u64, event_rv: u64) {
+    if event_rv > *seen_rv {
+        *closed_rv = (*closed_rv).max(*seen_rv);
+        *seen_rv = event_rv;
+    }
+}
+
+/// The receiver is quiescent through `through`, or a history snapshot taken
+/// under the store lock has every event of that revision.
+fn close_watch_revision(seen_rv: &mut u64, closed_rv: &mut u64, through: u64) {
+    *seen_rv = (*seen_rv).max(through);
+    *closed_rv = (*closed_rv).max(through);
 }
 
 /// The watch event that ends a watch whose resourceVersion is too old.
@@ -6012,6 +6173,142 @@ mod tests {
         assert_eq!(event["type"], "DELETED");
         assert_eq!(event.pointer("/object/metadata/name"), Some(&json!("shared-rv")));
         assert_eq!(event.pointer("/object/metadata/resourceVersion"), Some(&json!(delete_rv.to_string())));
+        Ok(())
+    }
+
+    #[test]
+    fn watch_resume_stays_behind_an_open_same_revision() {
+        let mut seen = 4;
+        let mut closed = 4;
+        note_watch_revision(&mut seen, &mut closed, 5);
+        note_watch_revision(&mut seen, &mut closed, 5);
+        assert_eq!((seen, closed), (5, 4));
+        assert!(5 > closed, "catch-up from the closed revision still includes both events");
+        note_watch_revision(&mut seen, &mut closed, 6);
+        assert_eq!((seen, closed), (6, 5));
+        close_watch_revision(&mut seen, &mut closed, 6);
+        assert_eq!((seen, closed), (6, 6));
+    }
+
+    #[tokio::test]
+    async fn watch_delivers_every_same_revision_delete() -> anyhow::Result<()> {
+        use http_body_util::BodyExt;
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let first = ObjectKey::new("", "configmaps", "default", "first");
+        let second = ObjectKey::new("", "configmaps", "default", "second");
+        let base = api.store.current_rv();
+        let cm = |name: &str| json!({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": name, "namespace": "default", "uid": name}
+        });
+        api.store.apply_external(vec![
+            (first.clone(), Some(cm("first")), base + 1),
+            (second.clone(), Some(cm("second")), base + 2),
+        ]);
+        let since = (base + 2).to_string();
+        let req = Req {
+            method: Method::GET, path: "/api/v1/namespaces/default/configmaps".into(),
+            query: HashMap::from([("watch".into(), "true".into()), ("resourceVersion".into(), since)]),
+            raw_query: String::new(), accept: String::new(), content_type: String::new(),
+            body: Bytes::new(), headers: Default::default(), upgrade: Default::default(), user: None,
+        };
+        let rt = api.resource("", "configmaps").unwrap();
+        let mut resp = api.watch(&rt, Some("default"), &req)?;
+        let delete_rv = base + 3;
+        api.store.apply_external(vec![(first, None, delete_rv), (second, None, delete_rv)]);
+        for name in ["first", "second"] {
+            let frame = tokio::time::timeout(Duration::from_secs(2), resp.body_mut().frame())
+                .await
+                .context("timed out waiting for a same-revision DELETED watch event")?
+                .context("watch stream ended")??;
+            let event: Value = serde_json::from_slice(&frame.into_data().unwrap())?;
+            assert_eq!(event["type"], "DELETED");
+            assert_eq!(event.pointer("/object/metadata/name"), Some(&json!(name)));
+            assert_eq!(event.pointer("/object/metadata/resourceVersion"), Some(&json!(delete_rv.to_string())));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_event_label_update_does_not_restore_removed_finalizers() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = || ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false);
+        let core = ObjectKey::new("", "events", "default", "held");
+        let alternate = ObjectKey::new("events.k8s.io", "events", "default", "held");
+        {
+            let api = open()?;
+            api.create_object("", "events", Some("default"), json!({"metadata":{
+                "name": "held", "finalizers": ["example.dev/hold", "example.dev/keep"]
+            }}))?;
+            let mut drop_hold = api.store.get(&core).unwrap();
+            drop_hold["metadata"]["finalizers"] = json!(["example.dev/keep"]);
+            api.store.make_wal_appender_read_only_at(api.store.current_rv() + 2);
+            assert_eq!(api.update_object("", "events", drop_hold).unwrap_err().code, StatusCode::GATEWAY_TIMEOUT);
+        }
+        let api = Arc::new(open()?);
+        assert_eq!(api.store.get(&core).unwrap()["metadata"]["finalizers"], json!(["example.dev/keep"]));
+        assert_eq!(
+            api.store.get(&alternate).unwrap()["metadata"]["finalizers"],
+            json!(["example.dev/hold", "example.dev/keep"])
+        );
+        let rt = api.resource("events.k8s.io", "events").unwrap();
+        let req = Req {
+            method: Method::PATCH,
+            path: "/apis/events.k8s.io/v1/namespaces/default/events/held".into(),
+            query: HashMap::new(), raw_query: String::new(), accept: String::new(),
+            content_type: "application/json-patch+json".into(),
+            body: Bytes::from_static(br#"[{"op":"add","path":"/metadata/labels","value":{"side":"stale"}}]"#),
+            headers: Default::default(), upgrade: Default::default(), user: None,
+        };
+        assert_eq!(api.patch(&rt, Some("default"), "held", None, &req).await?.status(), StatusCode::OK);
+        for key in [&core, &alternate] {
+            let current = api.store.get(key).unwrap();
+            assert_eq!(current["metadata"]["finalizers"], json!(["example.dev/keep"]), "{current}");
+            assert_eq!(current["metadata"]["labels"]["side"], "stale");
+        }
+
+        let mut newer = api.store.get(&core).unwrap();
+        newer["metadata"]["finalizers"] = json!(["example.dev/keep", "example.dev/added"]);
+        let core_rv = resource_version(&newer);
+        api.store.update(core.clone(), newer, core_rv).unwrap();
+        let mut request = api.store.get(&alternate).unwrap();
+        request["metadata"]["finalizers"] = json!(["example.dev/extra"]);
+        api.update_object("events.k8s.io", "events", request)?;
+        for key in [&core, &alternate] {
+            let fins = api.store.get(key).unwrap()["metadata"]["finalizers"].as_array().unwrap().clone();
+            assert!(fins.contains(&json!("example.dev/extra")), "{fins:?}");
+            assert!(fins.contains(&json!("example.dev/added")), "{fins:?}");
+            assert!(!fins.iter().any(|item| item == "example.dev/keep" || item == "example.dev/hold"), "{fins:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_event_delete_does_not_drop_a_newer_peer_finalizer() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let core = ObjectKey::new("", "events", "default", "held");
+        let mirror = ObjectKey::new("events.k8s.io", "events", "default", "held");
+        api.create_object("", "events", Some("default"), json!({"metadata":{"name":"held"}}))?;
+        let event = api.store.get(&core).unwrap();
+        let fence = api.event_delete_fence(&core, &event).unwrap();
+        let EventDeleteAction::DeleteAt(observed) = fence.action else {
+            panic!("mirror should be deleted at its observed revision");
+        };
+        assert_eq!(observed, resource_version(&api.store.get(&mirror).unwrap()).unwrap());
+        let mut held = api.store.get(&mirror).unwrap();
+        held["metadata"]["finalizers"] = json!(["example.dev/hold"]);
+        api.store.update(mirror.clone(), held, Some(observed)).unwrap();
+        assert_eq!(api.finish_event_delete_fenced(&core, event, &fence).unwrap_err(), StoreError::Conflict);
+        assert_eq!(api.store.get(&mirror).unwrap()["metadata"]["finalizers"], json!(["example.dev/hold"]));
+        assert!(api.store.get(&core).is_some());
+
+        api.delete_named("", "events", "default", "held")?;
+        for key in [&core, &mirror] {
+            let current = api.store.get(key).unwrap();
+            assert!(super::super::controllers::util::is_deleting(&current), "{current}");
+            assert_eq!(current["metadata"]["finalizers"], json!(["example.dev/hold"]));
+        }
         Ok(())
     }
 

@@ -527,11 +527,11 @@ impl Backend {
         self.write_with_event_mirror(mutation, None).await
     }
 
-    pub(crate) async fn delete_event(&self, mutation: Mutation, mirror: ObjectKey) -> Result<Value, StoreError> {
+    pub(crate) async fn delete_event(&self, mutation: Mutation, mirror: super::server::EventDeleteFence) -> Result<Value, StoreError> {
         self.write_with_event_mirror(mutation, Some(mirror)).await
     }
 
-    async fn write_with_event_mirror(&self, mutation: Mutation, mirror: Option<ObjectKey>) -> Result<Value, StoreError> {
+    async fn write_with_event_mirror(&self, mutation: Mutation, mirror: Option<super::server::EventDeleteFence>) -> Result<Value, StoreError> {
         let unavailable = |e: anyhow::Error| StoreError::Unavailable(e.to_string());
         let _permit = tokio::time::timeout(DEADLINE, self.write_lock.lock())
             .await
@@ -603,21 +603,24 @@ impl Backend {
         }
         let mut compares = vec![fence, precondition];
         compares.extend(other);
-        // Both Event representations must disappear at the same etcd revision.
-        // An unrelated legacy Event under the same name keeps its own UID.
+        // The finalizer decision already observed this peer. A newer object
+        // fails the revision compare; it is not a new delete target. The
+        // transaction stays delete-only so a NOSPACE alarm can still free space.
         let mirror = if let Some(mirror) = mirror {
-            let mirror_key = self.keys.object(&mirror);
-            match store.get(&mirror) {
-                Some(peer) if super::server::same_event_identity(&object, &peer) => {
-                    let rv = super::store::resource_version(&peer).ok_or(StoreError::Conflict)?;
+            let mirror_key = self.keys.object(&mirror.key);
+            match mirror.action {
+                super::server::EventDeleteAction::DeleteAt(rv) => {
                     compares.push(modification(&mirror_key, self.etcd_rv(rv).map_err(unavailable)?));
                     ops.push(wire::Op {
                         request: Some(wire::op::Request::Delete(wire::Delete { key: mirror_key.clone() })),
                     });
-                    Some((mirror, mirror_key))
+                    Some((mirror.key, mirror_key))
                 }
-                Some(_) => None,
-                None => {
+                super::server::EventDeleteAction::Leave(Some(rv)) => {
+                    compares.push(modification(&mirror_key, self.etcd_rv(rv).map_err(unavailable)?));
+                    None
+                }
+                super::server::EventDeleteAction::Leave(None) => {
                     compares.push(version(&mirror_key, 0));
                     None
                 }
@@ -715,11 +718,11 @@ impl Backend {
         Ok(object)
     }
 
-    pub(crate) fn delete_event_blocking(&self, mutation: Mutation, mirror: ObjectKey) -> Result<Value, StoreError> {
+    pub(crate) fn delete_event_blocking(&self, mutation: Mutation, mirror: super::server::EventDeleteFence) -> Result<Value, StoreError> {
         self.write_blocking(mutation, Some(mirror))
     }
 
-    fn write_blocking(&self, mutation: Mutation, mirror: Option<ObjectKey>) -> Result<Value, StoreError> {
+    fn write_blocking(&self, mutation: Mutation, mirror: Option<super::server::EventDeleteFence>) -> Result<Value, StoreError> {
         let backend = self
             .me
             .upgrade()

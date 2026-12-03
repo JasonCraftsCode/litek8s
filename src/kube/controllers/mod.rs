@@ -175,11 +175,17 @@ pub async fn run(api: Arc<ApiState>) {
                 None => {}
             }
             // Batch whatever else is already queued before reconciling.
+            // An empty channel does not close the open revision: its sibling
+            // may not have been broadcast yet. Only a quiescent receiver,
+            // checked under the store lock, has consumed that revision.
             while !lagged {
                 match live.try_recv() {
                     Ok(event) => manager.observe_at(&event, skip_through, &mut completed_rv, &mut pending_rv),
                     Err(TryRecvError::Empty) => {
-                        completed_rv = pending_rv;
+                        match manager.api.store().bookmark_progress(&live) {
+                            Ok(quiescent) => note_feed_idle(&mut completed_rv, &mut pending_rv, &mut skip_through, quiescent),
+                            Err(_) => break 'feed,
+                        }
                         break;
                     }
                     Err(TryRecvError::Lagged(_)) => lagged = true,
@@ -188,20 +194,36 @@ pub async fn run(api: Arc<ApiState>) {
             }
             // Fell behind the live feed (a burst of writes): catch up from
             // the store's history, as watches do. Only when the history no
-            // longer reaches back does it take a full resync.
+            // longer reaches back does it take a full resync. Resume from the
+            // last closed revision so a same-revision event still in flight
+            // is replayed, and do not close the open revision unless the new
+            // receiver is quiescent.
             if lagged {
                 let Ok(caught_up) = manager.api.store().subscribe(Some(completed_rv)) else { break 'feed };
                 live = caught_up.live;
                 for event in &caught_up.backlog {
                     manager.observe_at(event, skip_through, &mut completed_rv, &mut pending_rv);
                 }
-                completed_rv = pending_rv;
-                skip_through = pending_rv;
+                match manager.api.store().bookmark_progress(&live) {
+                    Ok(quiescent) => note_feed_idle(&mut completed_rv, &mut pending_rv, &mut skip_through, quiescent),
+                    Err(_) => break 'feed,
+                }
             }
         }
         // Fell behind the change feed: start over from a full resync.
         eprintln!("controllers: fell behind the change feed, resyncing");
     }
+}
+
+/// Close the feed cursor through `quiescent` only when the store lock proved
+/// the receiver has every event published through that revision. `None` means
+/// a same-revision sibling may still be unpublished or queued, so the open
+/// revision stays open and catch-up will replay it.
+fn note_feed_idle(completed_rv: &mut u64, pending_rv: &mut u64, skip_through: &mut u64, quiescent: Option<u64>) {
+    let Some(rv) = quiescent.filter(|rv| *rv >= *pending_rv) else { return };
+    *completed_rv = rv;
+    *pending_rv = rv;
+    *skip_through = (*skip_through).max(rv);
 }
 
 async fn gc_scan_done(scan: &mut Option<tokio::task::JoinHandle<Vec<(String, String)>>>) -> Vec<(String, String)> {
@@ -350,7 +372,8 @@ impl Manager {
 
     /// [`observe`](Self::observe) a feed event once: skip what `skip_through`
     /// already covers, keep observing multiple keys that share a revision, and
-    /// advance `completed_rv` once a higher revision starts.
+    /// advance `completed_rv` once a higher revision starts. The open revision
+    /// stays incomplete until [`note_feed_idle`] sees a quiescent receiver.
     fn observe_at(&mut self, event: &WatchEvent, skip_through: u64, completed_rv: &mut u64, pending_rv: &mut u64) {
         if event.rv <= skip_through {
             return;
@@ -713,5 +736,45 @@ mod tests {
         assert_eq!(pending_rv, 5);
         assert!(manager.queue.contains(&WorkKey { kind: Kind::EventCleanup, namespace: "default".into(), name: "first".into() }));
         assert!(manager.queue.contains(&WorkKey { kind: Kind::EventCleanup, namespace: "default".into(), name: "second".into() }));
+    }
+
+    #[test]
+    fn same_revision_catch_up_does_not_pass_an_unbroadcast_sibling() {
+        let mut completed_rv = 4;
+        let mut pending_rv = 4;
+        let mut skip_through = 4;
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let mut manager = Manager {
+            api,
+            queue: BTreeSet::new(),
+            timers: BTreeMap::new(),
+            deleted: BTreeMap::new(),
+            unschedulable: BTreeSet::new(),
+            health: HashMap::new(),
+            pending: HashMap::new(),
+            gc_scan: None,
+            gc_rescan: false,
+            hpa: Default::default(),
+        };
+        let event = |name: &str| WatchEvent {
+            rv: 5,
+            key: ObjectKey::new("", "configmaps", "default", name),
+            event: EventType::Deleted,
+            object: json!({"metadata":{"name":name,"namespace":"default"}}),
+        };
+        let first = event("first");
+        manager.observe_at(&first, skip_through, &mut completed_rv, &mut pending_rv);
+        // Empty channel, sibling not yet broadcast.
+        note_feed_idle(&mut completed_rv, &mut pending_rv, &mut skip_through, None);
+        assert_eq!((completed_rv, pending_rv, skip_through), (4, 5, 4));
+        assert_eq!(completed_rv, 4, "catch-up resumes where the sibling is still visible");
+        let second = event("second");
+        manager.observe_at(&second, skip_through, &mut completed_rv, &mut pending_rv);
+        assert_eq!(skip_through, 4, "the open revision is still delivered");
+        note_feed_idle(&mut completed_rv, &mut pending_rv, &mut skip_through, Some(5));
+        assert_eq!((completed_rv, pending_rv, skip_through), (5, 5, 5));
+        let queued = manager.queue.len();
+        manager.observe_at(&second, skip_through, &mut completed_rv, &mut pending_rv);
+        assert_eq!(manager.queue.len(), queued);
     }
 }
