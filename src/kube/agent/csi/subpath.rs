@@ -174,9 +174,15 @@ fn mkdir_with_mode(parent: &File, name: &OsStr, mode: libc::mode_t) -> io::Resul
     // mkdirat inherits setgid from the immediate parent and cannot set the
     // set-ID bits independently. The creation event identifies the precise
     // inode to chmod even if the new directory is renamed.
-    let creation = (inherited != set_id)
-        .then(|| watch_creation(parent))
-        .transpose()?;
+    let creation = if inherited != set_id {
+        // open_by_handle_at expects a directory opened for reading. The
+        // path descriptor remains the authority for locating that directory.
+        let mount = open_beneath(parent, Path::new("."), libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let events = watch_creation(&mount)?;
+        Some((mount, events))
+    } else {
+        None
+    };
     let name = CString::new(name.as_encoded_bytes())?;
     // SAFETY: parent is a confined directory and name is one path component.
     if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) } != 0 {
@@ -187,8 +193,8 @@ fn mkdir_with_mode(parent: &File, name: &OsStr, mode: libc::mode_t) -> io::Resul
             Err(error)
         };
     }
-    if let Some(events) = creation {
-        chmod_created(parent, events, mode)?;
+    if let Some((mount, events)) = creation {
+        chmod_created(&mount, events, mode)?;
     }
     Ok(())
 }
@@ -205,7 +211,7 @@ fn watch_creation(parent: &File) -> io::Result<File> {
         )
     };
     if fd < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(directory_creation_error("watch CSI subPath creation"));
     }
     // SAFETY: events owns this new descriptor.
     let events = unsafe { File::from_raw_fd(fd) };
@@ -220,7 +226,7 @@ fn watch_creation(parent: &File) -> io::Result<File> {
         )
     } < 0
     {
-        return Err(io::Error::last_os_error());
+        return Err(directory_creation_error("mark the CSI subPath parent"));
     }
     Ok(events)
 }
@@ -242,14 +248,19 @@ fn chmod_created(parent: &File, mut events: File, mode: libc::mode_t) -> io::Res
         )
     };
     if fd < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(directory_creation_error("open the created CSI subPath by handle"));
     }
     // SAFETY: created owns the new descriptor until after fchmod returns.
     let created = unsafe { File::from_raw_fd(fd) };
     if unsafe { libc::fchmod(created.as_raw_fd(), mode) } < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(directory_creation_error("set the mode on the created CSI subPath"));
     }
     Ok(())
+}
+
+fn directory_creation_error(operation: &str) -> io::Error {
+    let error = io::Error::last_os_error();
+    io::Error::new(error.kind(), format!("{operation}: {error}"))
 }
 
 fn created_directory_handle(mut events: &[u8], thread: libc::pid_t) -> Option<&[u8]> {
