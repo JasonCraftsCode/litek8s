@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -21,13 +21,13 @@ use tokio::time::Instant;
 use super::cdi;
 use super::podcert;
 use super::probe::{self, ProbeKind, ProbeResult, ProbeTarget};
-use super::protocol::Message;
+use super::protocol::{Frame, Message};
 use super::runtime::{
     ContainerInfo, ContainerSpec, LABEL_ATTEMPT, LABEL_CONTAINER, LABEL_HASH, LABEL_NODE, LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LABEL_ROLE,
     LABEL_SERVICE_ENV_HASH, LABEL_VOLUME_SOURCES_HASH, MountSource, MountSpec, PodRuntime, Propagation, RuntimeContainer, RuntimeContainerState, SandboxInfo, SandboxSpec,
 };
 use super::volumes::{self, Prepared};
-use super::{Agent, ImageError, ImagePull, ImagePullPolicy, PodView};
+use super::{Agent, ImageError, ImagePull, ImagePullPolicy, Link, PodView};
 use crate::kube::controllers::util::hash_of;
 use crate::kube::quantity;
 
@@ -189,7 +189,7 @@ struct Worker<R: PodRuntime> {
     blocked: Option<(String, String)>,
     start_time: String,
     condition_times: HashMap<String, (String, String)>,
-    last_sent: Option<Value>,
+    last_sent: Option<(Weak<Link>, Value)>,
     wake_at: Option<Instant>,
     /// An answer to a pending PodCertificateRequest arrived.
     certs_due_now: bool,
@@ -296,7 +296,7 @@ pub(crate) async fn run<R: PodRuntime>(
                 w.on_exit(&id).await;
             }
         }
-        if adopted && !finished {
+        let report_link = if adopted && !finished {
             if !w.terminal {
                 let had_volumes = w.volumes.is_some();
                 w.step().await;
@@ -314,15 +314,18 @@ pub(crate) async fn run<R: PodRuntime>(
                 }
             }
             w.publish_view();
-            w.report().await;
-        }
+            w.report().await
+        } else {
+            // The API already records the terminal status for adopted Pods.
+            agent.link()
+        };
         if adopted && w.terminal {
             // Also finish release for Pods whose terminal phase survived an
             // agent restart. Their recorded status is already authoritative.
             w.release_terminal_sandbox().await;
             if w.sandbox_stopped {
                 if w.release_devices(false).await {
-                    w.release_completed_resources().await;
+                    w.release_completed_resources(report_link.as_deref()).await;
                 } else {
                     w.wake_in(CLEANUP_RETRY);
                 }
@@ -405,8 +408,7 @@ pub(crate) async fn run<R: PodRuntime>(
             }
         }
     };
-    let removed = w.teardown(force, removed, &mut rx).await;
-    w.finish_teardown(removed, &mut rx).await;
+    w.teardown(force, removed, &mut rx).await;
 }
 
 async fn sleep_until(at: Option<Instant>) {
@@ -459,27 +461,107 @@ async fn stop_with_teardown_deadline<R: PodRuntime>(rt: &R, id: &str, deadline: 
 }
 
 impl<R: PodRuntime> Worker<R> {
-    async fn finish_teardown(&mut self, mut removed: bool, rx: &mut mpsc::UnboundedReceiver<PodMsg>) {
+    async fn finish_teardown(&mut self, mut removed: bool, messages: &mut mpsc::UnboundedReceiver<PodMsg>) {
+        use crate::kube::controllers::{csi, dra, util};
+
+        let volumes = self.volumes.take();
+        let csi_cleanup = async {
+            if let Some(csi) = &self.agent.csi {
+                while csi.has_mounts(&self.uid) {
+                    match csi.cleanup_pod(&self.uid).await {
+                        Ok(()) => break,
+                        Err(error) => {
+                            eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid);
+                            tokio::time::sleep(CLEANUP_RETRY).await;
+                        }
+                    }
+                }
+            }
+        };
+        let device_cleanup = async {
+            while !self.release_devices(true).await {
+                tokio::time::sleep(CLEANUP_RETRY).await;
+            }
+        };
+        // A Pod update can remove protection while the journal still owes
+        // NodeUnprepare. Keep polling local cleanup until it completes.
+        let dra_cleanup = async {
+            while !self.release_dra().await {
+                tokio::time::sleep(CLEANUP_RETRY).await;
+            }
+        };
+        let file_cleanup = async {
+            for (_, prepared) in volumes.into_iter().flatten() {
+                if let Prepared::Named { volume, claim: None, .. } = prepared {
+                    let _ = self.agent.runtime().remove_volume(&volume).await;
+                }
+            }
+            let check_mounts = super::pod_dir_overlaps_kubelet(&self.agent.config().root_dir);
+            let _ = super::remove_pod_dir(&self.dir, check_mounts, true);
+        };
+        tokio::pin!(csi_cleanup, device_cleanup, dra_cleanup, file_cleanup);
+        let mut csi_done = false;
+        let mut devices_done = false;
+        let mut dra_done = self.agent.dra.as_ref().is_none_or(|dra| !dra.has_claims(&self.uid));
+        let mut files_done = false;
+        let mut updated_pod = None;
+        let mut messages_open = true;
+        let mut link = self.agent.subscribe_link();
+        let mut reports = tokio::time::interval_at(Instant::now() + CLEANUP_RETRY, CLEANUP_RETRY);
+        reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut report_due = false;
         loop {
-            if removed || !self.deleting() {
-                return;
+            let pod = updated_pod.as_ref().unwrap_or(&self.pod);
+            let csi_protected = csi::pod_protected(pod);
+            let dra_protected = dra::pod_protected(pod);
+            let deleting = !removed && util::is_deleting(pod);
+            let dra_released = dra_done && dra_protected && self.agent.dra.is_some();
+            let report_pending = deleting && devices_done
+                && (csi_done && csi_protected || dra_released);
+            if files_done {
+                if !deleting {
+                    return;
+                }
+                if !csi_protected && !dra_protected {
+                    if let Some(link) = self.agent.link() {
+                        link.send(self.stopped_notice(false, false)).await;
+                    }
+                    return;
+                }
             }
-            let dra_released = self.release_dra().await;
-            self.report_stopped(self.csi_released(), dra_released).await;
-            if !crate::kube::controllers::csi::pod_protected(&self.pod)
-                && !crate::kube::controllers::dra::pod_protected(&self.pod)
-            {
-                return;
+            if report_due && report_pending {
+                reports.reset();
+                let csi_released = csi_done && csi_protected && self.csi_cleanup_confirmed();
+                if (csi_released || dra_released) && let Some(link) = self.agent.link() {
+                    self.try_report_stopped(&link, csi_released, dra_released);
+                }
             }
-            tokio::select! {
-                message = rx.recv() => match message {
-                    Some(PodMsg::Update(pod)) => self.pod = pod,
-                    Some(PodMsg::Delete { .. }) => removed = true,
-                    None => return,
-                    _ => {}
-                },
-                _ = tokio::time::sleep(CLEANUP_RETRY) => {}
-            }
+
+            // Keep local completions across reconnects. The server acknowledges
+            // each release by removing its finalizer.
+            report_due = tokio::select! {
+                () = &mut csi_cleanup, if !csi_done => { csi_done = true; true }
+                () = &mut device_cleanup, if !devices_done => { devices_done = true; true }
+                () = &mut file_cleanup, if csi_done && devices_done && dra_done && !files_done => {
+                    files_done = true;
+                    false
+                }
+                () = &mut dra_cleanup, if devices_done && !dra_done => {
+                    dra_done = true;
+                    true
+                }
+                message = messages.recv(), if messages_open => {
+                    match message {
+                        Some(PodMsg::Update(pod)) => updated_pod = Some(pod),
+                        Some(PodMsg::Delete { .. }) => removed = true,
+                        None => { removed = true; messages_open = false; }
+                        _ => {}
+                    }
+                    false
+                }
+                _ = link.changed(), if report_pending => true,
+                _ = reports.tick(), if report_pending => true,
+            };
         }
     }
 
@@ -529,16 +611,15 @@ impl<R: PodRuntime> Worker<R> {
         !plugins.manager.has_allocations(&self.uid)
     }
 
-    fn csi_released(&self) -> bool {
-        crate::kube::controllers::csi::pod_protected(&self.pod)
-            && self.agent.csi.as_ref().map_or_else(
-                || super::csi::NodeVolumes::verify_disabled(&self.agent.config().root_dir).is_ok(),
-                |csi| !csi.has_mounts(&self.uid),
-            )
+    fn csi_cleanup_confirmed(&self) -> bool {
+        self.agent.csi.as_ref().map_or_else(
+            || super::csi::NodeVolumes::verify_disabled(&self.agent.config().root_dir).is_ok(),
+            |csi| !csi.has_mounts(&self.uid),
+        )
     }
 
     async fn release_dra(&self) -> bool {
-        let Some(dra) = self.agent.dra.as_ref().filter(|_| crate::kube::controllers::dra::pod_protected(&self.pod)) else {
+        let Some(dra) = &self.agent.dra else {
             return false;
         };
         match dra.cleanup(&self.uid, || false).await {
@@ -550,28 +631,30 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
-    async fn report_stopped(&self, csi_released: bool, dra_released: bool) {
-        if self.agent.device_plugins.as_ref()
-            .is_some_and(|plugins| plugins.manager.has_allocations(&self.uid))
-        {
-            return;
-        }
-        if let Some(link) = self.agent.link() {
-            link.send(Message::PodTerminated {
-                namespace: self.ns.clone(),
-                name: self.name.clone(),
-                uid: self.uid.clone(),
-                csi_released,
-                dra_released,
-            }).await;
+    fn stopped_notice(&self, csi_released: bool, dra_released: bool) -> Message {
+        Message::PodTerminated {
+            namespace: self.ns.clone(),
+            name: self.name.clone(),
+            uid: self.uid.clone(),
+            csi_released,
+            dra_released,
         }
     }
 
-    async fn release_completed_resources(&mut self) {
+    fn try_report_stopped(&self, link: &Link, csi_released: bool, dra_released: bool) {
+        // A full or disconnected session leaves protection in place. The
+        // worker retries while polling both drivers independently.
+        let _ = link.tx.try_send(Frame::Control(self.stopped_notice(csi_released, dra_released)));
+    }
+
+    async fn release_completed_resources(&mut self, report_link: Option<&Link>) {
         use crate::kube::controllers::{csi, dra};
 
         let csi_protected = csi::pod_protected(&self.pod);
-        if !csi_protected && !dra::pod_protected(&self.pod) {
+        let dra_protected = dra::pod_protected(&self.pod);
+        let release_dra = dra_protected
+            || self.agent.dra.as_ref().is_some_and(|dra| dra.has_claims(&self.uid));
+        if !csi_protected && !release_dra {
             return;
         }
         // Report each release as its driver completes so a pending unpublish
@@ -587,17 +670,17 @@ impl<R: PodRuntime> Worker<R> {
                     eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid);
                     return;
                 }
-                if self.csi_released() {
-                    self.report_stopped(true, false).await;
+                if self.csi_cleanup_confirmed() && let Some(link) = report_link {
+                    self.try_report_stopped(link, true, false);
                 }
             },
             async {
-                if self.release_dra().await {
-                    self.report_stopped(false, true).await;
+                if release_dra && self.release_dra().await && dra_protected && let Some(link) = report_link {
+                    self.try_report_stopped(link, false, true);
                 }
             },
         );
-        // Retry only until the API acknowledges cleanup by removing protection.
+        // Retry unfinished local cleanup and notices awaiting acknowledgement.
         self.wake_in(CLEANUP_RETRY);
     }
 
@@ -2755,16 +2838,30 @@ impl<R: PodRuntime> Worker<R> {
         status
     }
 
-    async fn report(&mut self) {
+    // Release notices use the same link as the terminal status so the API
+    // observes the phase change before it acts on cleanup.
+    async fn report(&mut self) -> Option<Arc<Link>> {
         let status = self.status();
-        if self.last_sent.as_ref() == Some(&status) {
-            return;
+        let link = self.agent.link()?;
+        let session = Arc::downgrade(&link);
+        if self.last_sent.as_ref().is_some_and(|(last_link, last_status)| last_link.ptr_eq(&session) && *last_status == status) {
+            return Some(link);
         }
-        let Some(link) = self.agent.link() else { return };
         let msg = Message::PodStatus { namespace: self.ns.clone(), name: self.name.clone(), uid: self.uid.clone(), status: status.clone() };
-        if link.send(msg).await {
-            self.last_sent = Some(status);
+        let sent = if self.terminal {
+            // Terminal cleanup must continue while the session queue is full.
+            link.tx.try_send(Frame::Control(msg)).is_ok()
+        } else {
+            link.send(msg).await
+        };
+        if sent {
+            self.last_sent = Some((session, status));
+            return Some(link);
         }
+        if self.terminal {
+            self.wake_in(CLEANUP_RETRY);
+        }
+        None
     }
 
     fn publish_view(&self) {
@@ -2850,7 +2947,7 @@ impl<R: PodRuntime> Worker<R> {
         Ok(())
     }
 
-    async fn teardown(&mut self, force: bool, mut removed: bool, messages: &mut mpsc::UnboundedReceiver<PodMsg>) -> bool {
+    async fn teardown(&mut self, force: bool, mut removed: bool, messages: &mut mpsc::UnboundedReceiver<PodMsg>) {
         let rt = self.agent.runtime().clone();
         let initial_deadline = teardown_deadline(&self.pod, force);
         let (shorten, deadline) = watch::channel(initial_deadline);
@@ -2964,46 +3061,7 @@ impl<R: PodRuntime> Worker<R> {
         if let Some(sb) = self.sandbox.take() {
             self.agent.untrack_container(&sb.id);
         }
-        let dra_protected = self.agent.dra.is_some() && crate::kube::controllers::dra::pod_protected(&self.pod);
-        let (devices_released, wait_for_devices) = oneshot::channel();
-        tokio::join!(
-            async {
-                if let Some(csi) = &self.agent.csi {
-                    while csi.has_mounts(&self.uid) {
-                        match csi.cleanup_pod(&self.uid).await {
-                            Ok(()) => break,
-                            Err(error) => {
-                                eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid);
-                                tokio::time::sleep(CLEANUP_RETRY).await;
-                            }
-                        }
-                    }
-                }
-                if dra_protected && self.csi_released() && wait_for_devices.await.is_ok() {
-                    self.report_stopped(true, false).await;
-                }
-            },
-            async {
-                while !self.release_devices(true).await {
-                    tokio::time::sleep(CLEANUP_RETRY).await;
-                }
-                let _ = devices_released.send(());
-                if dra_protected {
-                    while !self.release_dra().await {
-                        tokio::time::sleep(CLEANUP_RETRY).await;
-                    }
-                    self.report_stopped(false, true).await;
-                }
-            },
-        );
-        for (_, prepared) in self.volumes.take().into_iter().flatten() {
-            if let Prepared::Named { volume, claim: None, .. } = prepared {
-                let _ = rt.remove_volume(&volume).await;
-            }
-        }
-        let check_mounts = super::pod_dir_overlaps_kubelet(&self.agent.config().root_dir);
-        let _ = super::remove_pod_dir(&self.dir, check_mounts, true);
-        removed
+        self.finish_teardown(removed, messages).await;
     }
 }
 
