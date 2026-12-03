@@ -2116,8 +2116,12 @@ pub(super) fn is_dra_claim_status(rt: &ResourceType, sub: Option<&str>) -> bool 
     sub == Some("status") && is_dra_claim(rt)
 }
 
-fn is_dra_claim(rt: &ResourceType) -> bool {
+pub(super) fn is_dra_claim(rt: &ResourceType) -> bool {
     rt.group == super::controllers::dra::GROUP && rt.plural == super::controllers::dra::CLAIMS
+}
+
+pub(super) fn claim_resource_version_has_wrong_type(obj: &Value) -> bool {
+    obj.pointer("/metadata/resourceVersion").is_some_and(|rv| !rv.is_null() && !rv.is_string())
 }
 
 const DRA_STATUS_RESET_METADATA: &[&str] = &[
@@ -3464,6 +3468,11 @@ impl ApiState {
                 Some(value) => { map.insert(field.into(), value.clone()); }
                 None => { map.remove(field); }
             }
+            let mut errors = Vec::new();
+            super::validation::object_meta(&a.rt.group, &a.rt.kind, obj, &mut errors);
+            if !errors.is_empty() {
+                return Err(ApiError::invalid_fields(a.rt, a.name, &errors));
+            }
         }
         self.validate_dra_shape(a.rt, obj, a.old, a.sub)?;
         if claim_status && let Some(old) = a.old {
@@ -3493,7 +3502,7 @@ impl ApiState {
         if !new.is_object() {
             return Err(ApiError::bad_request("the request body must be a JSON object"));
         }
-        if is_dra_claim(rt) && new.pointer("/metadata/resourceVersion").is_some_and(|rv| !rv.is_null() && !rv.is_string()) {
+        if is_dra_claim(rt) && claim_resource_version_has_wrong_type(&new) {
             return Err(ApiError::bad_request("invalid resourceVersion"));
         }
         if !rt.custom {
@@ -3538,7 +3547,10 @@ impl ApiState {
             if is_dra_claim(rt) {
                 // Mutating admission sees the submitted spec and metadata.
                 // The status strategy restores the stored values afterwards.
-                if let Some(spec) = new.as_object_mut().unwrap().remove("spec") {
+                if let Some(mut spec) = new.as_object_mut().unwrap().remove("spec") {
+                    if rt.version == "v1beta1" {
+                        defaults::dra_claim_status_spec(&mut spec);
+                    }
                     result_fields.insert("spec".into(), spec);
                 } else {
                     result_fields.remove("spec");
@@ -5231,15 +5243,12 @@ impl ApiState {
             .get(&key)
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, &rt, &name))?;
         let old = if super::controllers::hpa::api::versioned(&rt) { serve_builtin(&rt, old) } else { old };
-        let expected = resource_version(&obj);
         let expected = if is_dra_claim(&rt) {
-            let observed = resource_version(&old);
-            if expected.is_some() && expected != observed {
-                return Err(ApiError::from_store(StoreError::Conflict, &rt, &name));
-            }
-            observed
+            // Admission checks the final candidate's version against `old`.
+            // Independently fence the commit with that same snapshot.
+            resource_version(&old)
         } else {
-            expected
+            resource_version(&obj)
         };
         let new = self.prepare_update(&rt, &old, obj, sub, &name)?;
         let mut new = self.admit_internal(&rt, "UPDATE", ns.as_deref().unwrap_or_default(), &name, sub, Some(&old), new)?;

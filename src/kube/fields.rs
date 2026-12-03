@@ -258,6 +258,8 @@ pub fn drop_nulls(v: &mut Value) {
 /// stored as written, nulls included, and the controllers find their
 /// revision by comparing it.
 pub fn drop_typed_nulls(group: &str, plural: &str, v: &mut Value) {
+    // Keep the existing client validation and its field-specific errors.
+    let _ = normalize_claim_annotations(group, plural, v);
     let raw = match (group, plural) {
         ("apps", "controllerrevisions") => v.as_object_mut().and_then(|m| m.remove("data")),
         _ => None,
@@ -266,6 +268,40 @@ pub fn drop_typed_nulls(group: &str, plural: &str, v: &mut Value) {
     if let (Some(raw), Some(map)) = (raw, v.as_object_mut()) {
         map.insert("data".into(), raw);
     }
+}
+
+/// Normalize nulls in typed claim annotations and report the first map with
+/// a type error. Null entries decode to empty strings and null maps are omitted.
+pub(super) fn normalize_claim_annotations(group: &str, plural: &str, obj: &mut Value) -> Result<(), &'static str> {
+    use super::controllers::dra::{CLAIMS, GROUP};
+
+    let fields: &[(&str, &str)] = match (group, plural) {
+        (GROUP, CLAIMS) => &[("/metadata", "metadata.annotations")],
+        (GROUP, "resourceclaimtemplates") => &[
+            ("/metadata", "metadata.annotations"),
+            ("/spec/metadata", "spec.metadata.annotations"),
+        ],
+        _ => return Ok(()),
+    };
+    let mut invalid = None;
+    for &(parent, field) in fields {
+        let Some(metadata) = obj.pointer_mut(parent).and_then(Value::as_object_mut) else { continue };
+        match metadata.get_mut("annotations") {
+            Some(Value::Object(entries)) => {
+                for value in entries.values_mut() {
+                    if value.is_null() {
+                        *value = Value::String(String::new());
+                    } else if !value.is_string() {
+                        invalid.get_or_insert(field);
+                    }
+                }
+            }
+            Some(Value::Null) => { metadata.remove("annotations"); }
+            Some(_) => { invalid.get_or_insert(field); }
+            None => {}
+        }
+    }
+    invalid.map_or(Ok(()), Err)
 }
 
 /// Fill in `default`s the schema declares for missing fields (also inside

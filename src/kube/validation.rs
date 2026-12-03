@@ -171,8 +171,6 @@ fn name_rule(group: &str, kind: &str) -> Option<fn(&str) -> Vec<String>> {
     })
 }
 
-/// `ValidateObjectMeta`: the name (and generateName) by the kind's rule,
-/// label and annotation keys and values.
 fn webhook_match_expressions(obj: &Value) -> Vec<&str> {
     obj.get("webhooks")
         .and_then(Value::as_array)
@@ -239,7 +237,8 @@ fn validate_admission_policy(obj: &Value, old: Option<&Value>, errs: &mut Vec<St
     }
 }
 
-fn object_meta(group: &str, kind: &str, obj: &Value, errs: &mut Vec<String>) {
+/// Validate the name and generateName by the kind's rule, plus labels and annotations.
+pub(super) fn object_meta(group: &str, kind: &str, obj: &Value, errs: &mut Vec<String>) {
     let meta = obj.get("metadata");
     let field = |f: &str| meta.and_then(|m| m.get(f));
     if let Some(rule) = name_rule(group, kind) {
