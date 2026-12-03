@@ -4859,6 +4859,14 @@ fn enforce_effective_pod_affinity(attrs: &admission::Attributes<'_>, obj: &mut V
     if !is_pods(attrs.rt) || !matches!(attrs.operation, "CREATE" | "UPDATE") {
         return Ok(());
     }
+    if let Some(old) = attrs.old {
+        for field in ["name", "namespace", "uid", "creationTimestamp"] {
+            if meta(obj).get(field) != meta(old).get(field) {
+                let error = format!("metadata.{field}: Invalid value: field is immutable");
+                return Err(ApiError::invalid_fields(attrs.rt, attrs.name, &[error]));
+            }
+        }
+    }
     if let Some(sub) = attrs.sub {
         if matches!(sub, "status" | "ephemeralcontainers") && let Some(old) = attrs.old {
             let ephemeral = (sub == "ephemeralcontainers")
@@ -4876,6 +4884,7 @@ fn enforce_effective_pod_affinity(attrs: &admission::Attributes<'_>, obj: &mut V
         }
         return Ok(());
     }
+    defaults::normalize_pod_affinity_values(obj);
     if attrs.operation == "CREATE" {
         defaults::pod_affinity_selectors(obj);
     }

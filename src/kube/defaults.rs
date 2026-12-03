@@ -26,42 +26,71 @@ fn set_default(map: &mut Map<String, Value>, key: &str, value: Value) {
 
 /// Snapshot the Pod's labels in affinity selectors at creation, as in v1.33.
 pub(super) fn pod_affinity_selectors(pod: &mut Value) {
-    let Some(affinity) = pod.pointer("/spec/affinity") else { return };
-    if affinity.get("podAffinity").is_none() && affinity.get("podAntiAffinity").is_none() {
-        return;
-    }
     let Some(labels) = pod.pointer("/metadata/labels").and_then(Value::as_object).cloned() else { return };
-    let affinity = &mut pod["spec"]["affinity"];
+    let Some(affinity) = pod.pointer_mut("/spec/affinity") else { return };
     for field in ["podAffinity", "podAntiAffinity"] {
         let Some(rules) = affinity.get_mut(field) else { continue };
-        for (field, weighted) in [
-            ("requiredDuringSchedulingIgnoredDuringExecution", false),
-            ("preferredDuringSchedulingIgnoredDuringExecution", true),
-        ] {
-            for rule in rules.get_mut(field).and_then(Value::as_array_mut).into_iter().flatten() {
-                let Some(term) = (if weighted { rule.get_mut("podAffinityTerm") } else { Some(rule) }) else { continue };
-                if !term.get("labelSelector").is_some_and(Value::is_object) {
-                    continue;
-                }
-                let mut expressions = Vec::new();
-                for (field, operator) in [("matchLabelKeys", "In"), ("mismatchLabelKeys", "NotIn")] {
-                    for key in term.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-                        if let Some(label) = labels.get(key).and_then(Value::as_str) {
-                            expressions.push(json!({"key": key, "operator": operator, "values": [label]}));
-                        }
-                    }
-                }
-                if !expressions.is_empty() {
-                    let selector = term["labelSelector"].as_object_mut().unwrap();
-                    let matches = selector.entry("matchExpressions").or_insert_with(|| json!([]));
-                    if matches.is_null() {
-                        *matches = json!([]);
-                    }
-                    if let Some(matches) = matches.as_array_mut() {
-                        matches.extend(expressions);
+        visit_affinity_terms(rules, |term| {
+            if !term.get("labelSelector").is_some_and(Value::is_object) { return; }
+            let mut expressions = Vec::new();
+            for (field, operator) in [("matchLabelKeys", "In"), ("mismatchLabelKeys", "NotIn")] {
+                for key in term.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                    if let Some(label) = labels.get(key).and_then(Value::as_str) {
+                        expressions.push(json!({"key": key, "operator": operator, "values": [label]}));
                     }
                 }
             }
+            if !expressions.is_empty() {
+                let matches = obj_entry(term, "labelSelector").entry("matchExpressions").or_insert_with(|| json!([]));
+                if matches.is_null() {
+                    *matches = json!([]);
+                }
+                if let Some(matches) = matches.as_array_mut() {
+                    matches.extend(expressions);
+                }
+            }
+        });
+    }
+}
+
+fn visit_affinity_terms(rules: &mut Value, mut visit: impl FnMut(&mut Value)) {
+    for (field, weighted) in [
+        ("requiredDuringSchedulingIgnoredDuringExecution", false),
+        ("preferredDuringSchedulingIgnoredDuringExecution", true),
+    ] {
+        for rule in rules.get_mut(field).and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(term) = if weighted { rule.get_mut("podAffinityTerm") } else { Some(rule) } {
+                visit(term);
+            }
+        }
+    }
+}
+
+fn normalize_affinity_rule_values(rules: &mut Value) {
+    visit_affinity_terms(rules, |term| {
+        for field in ["labelSelector", "namespaceSelector"] {
+            let Some(selector) = term.get_mut(field) else { continue };
+            if let Some(labels) = selector.get_mut("matchLabels").and_then(Value::as_object_mut) {
+                for label in labels.values_mut().filter(|value| value.is_null()) {
+                    *label = json!("");
+                }
+            }
+            for expr in selector.get_mut("matchExpressions").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(values) = expr.get_mut("values").and_then(Value::as_array_mut) {
+                    for value in values.iter_mut().filter(|value| value.is_null()) {
+                        *value = json!("");
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub(super) fn normalize_pod_affinity_values(pod: &mut Value) {
+    let Some(affinity) = pod.pointer_mut("/spec/affinity") else { return };
+    for field in ["podAffinity", "podAntiAffinity"] {
+        if let Some(rules) = affinity.get_mut(field) {
+            normalize_affinity_rule_values(rules);
         }
     }
 }
@@ -119,10 +148,9 @@ pub(super) fn inter_pod_affinity_changed(pod: &Value, old: &Value) -> bool {
 }
 
 fn canonical_rules(rules: Option<&Value>) -> Value {
+    let mut rules = rules.map(canonical).unwrap_or(Value::Null);
+    normalize_affinity_rule_values(&mut rules);
     rules
-        .filter(|rules| !rules.is_null())
-        .map(canonical)
-        .unwrap_or(Value::Null)
 }
 
 fn split_rules(rules: Option<&Value>) -> (Option<Value>, Vec<Value>) {
@@ -131,26 +159,7 @@ fn split_rules(rules: Option<&Value>) -> (Option<Value>, Vec<Value>) {
     };
     let mut rules = rules.clone();
     let mut suffix = Vec::new();
-    for (field, weighted) in [
-        ("requiredDuringSchedulingIgnoredDuringExecution", false),
-        ("preferredDuringSchedulingIgnoredDuringExecution", true),
-    ] {
-        for rule in rules
-            .get_mut(field)
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
-            let Some(term) = (if weighted {
-                rule.get_mut("podAffinityTerm")
-            } else {
-                Some(rule)
-            }) else {
-                continue;
-            };
-            suffix.extend(strip_merged_suffix(term));
-        }
-    }
+    visit_affinity_terms(&mut rules, |term| suffix.extend(strip_merged_suffix(term)));
     (Some(rules), suffix)
 }
 
