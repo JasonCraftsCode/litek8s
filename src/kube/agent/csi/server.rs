@@ -26,6 +26,7 @@ pub(in crate::kube::agent) fn update_node(
     node: &str,
     uid: Option<&str>,
     drivers: &[DriverReport],
+    fence: &crate::kube::store::CommitFence,
 ) -> Result<(), ApiError> {
     if drivers.len() > super::MAX_DRIVERS {
         return Err(ApiError::bad_request("too many CSI drivers on one node"));
@@ -108,7 +109,7 @@ pub(in crate::kube::agent) fn update_node(
             .unwrap_or_default()
         );
     }
-    let current = if current == updated { current } else { api.update_object("", "nodes", updated)? };
+    let current = if current == updated { current } else { api.update_object_fenced("", "nodes", updated, fence.clone())? };
     let node_key = crate::kube::store::ObjectKey::new("", "nodes", "", node);
     let node_rv = crate::kube::store::resource_version(&current)
         .ok_or_else(|| ApiError::bad_request("CSI registration requires a stored Node revision"))?;
@@ -119,15 +120,16 @@ pub(in crate::kube::agent) fn update_node(
         if object["spec"] != spec || object["metadata"]["ownerReferences"] != owners {
             object["spec"] = spec;
             object["metadata"]["ownerReferences"] = owners;
-            let guard = crate::kube::store::RevisionGuard { key: node_key, rv: node_rv };
-            api.update_object_with_guard(csi::GROUP, "csinodes", object, guard)?;
+            let mut fence = fence.clone();
+            fence.guards.push(crate::kube::store::RevisionGuard { key: node_key, rv: node_rv });
+            api.update_object_fenced(csi::GROUP, "csinodes", object, fence)?;
         }
     } else {
-        api.create_object_with_precondition(csi::GROUP, "csinodes", None, json!({
+        api.create_object_fenced(csi::GROUP, "csinodes", None, json!({
             "apiVersion": "storage.k8s.io/v1", "kind": "CSINode",
             "metadata": {"name": node, "ownerReferences": owners},
             "spec": spec,
-        }), Some((node_key, node_rv)))?;
+        }), Some((node_key, node_rv)), fence.clone())?;
     }
     Ok(())
 }

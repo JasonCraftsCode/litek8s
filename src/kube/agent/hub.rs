@@ -29,6 +29,7 @@ use super::overlay::{
     ANNOTATION_ENDPOINT, ANNOTATION_HOST_SOURCE, ANNOTATION_HOST_SOURCE_SESSION,
     ANNOTATION_HOST_SOURCES_APPLIED, ANNOTATION_PUBLIC_KEY, HostSourceMapping, NodePeer,
 };
+use crate::kube::store::{CommitFence, RevisionGuard};
 use super::protocol::{Frame, Message, PodIdentity, read_frame, write_frame};
 use super::relay::{self, MeshNode, Route};
 use crate::integrations::CloudProvider;
@@ -241,10 +242,18 @@ impl AgentHub {
         {
             eprintln!("apiserver: upgrade node {node_name} to enforce external LoadBalancer ownership on its listeners");
         }
+        let credential_key = crate::kube::join::worker_credential_key(&node_name);
+        let credential_revision = authenticated.as_ref().map(|(_, _, _, revision)| *revision);
+        let credential_fence = CommitFence {
+            guard: credential_revision.map(|rv| RevisionGuard { key: credential_key.clone(), rv }),
+            ..Default::default()
+        };
+        anyhow::ensure!(credential_revision.is_none_or(|revision| api.store().resource_version_of(&credential_key) == Some(revision)),
+            "Node credential changed before registration");
         if api.integrations().enable_csi && !features.iter().any(|feature| feature == super::csi::FEATURE)
             && api.get_object(crate::kube::controllers::csi::GROUP, "csinodes", "", &node_name).is_some()
         {
-            super::csi::server::update_node(&api, &node_name, authenticated.as_ref().map(|(_, uid, _, _)| uid.as_str()), &[])?;
+            super::csi::server::update_node(&api, &node_name, authenticated.as_ref().map(|(_, uid, _, _)| uid.as_str()), &[], &credential_fence)?;
         }
         // A confirmation belongs to the connection that installed the rules.
         // Ignore any applied state supplied as part of a Node registration.
@@ -264,14 +273,12 @@ impl AgentHub {
         if expected == super::kube_router::PROFILE {
             let mut initial = node.clone();
             set_runtime_unready(&mut initial["status"]);
-            register_node(&api, &initial, authenticated.as_ref().map(|(_, uid, _, _)| uid.as_str()))?;
+            register_node(&api, &initial, authenticated.as_ref().map(|(_, uid, _, _)| uid.as_str()), &credential_fence)?;
         } else {
-            register_node(&api, &node, authenticated.as_ref().map(|(_, uid, _, _)| uid.as_str()))?;
+            register_node(&api, &node, authenticated.as_ref().map(|(_, uid, _, _)| uid.as_str()), &credential_fence)?;
         }
-        let trusted_ip = authenticated.as_ref().and_then(|(_, _, peer, _)| *peer).filter(|ip| !ip.is_loopback());
+        let trusted_ip = authenticated.as_ref().and_then(|(_, _, peer, _)| *peer).map(|ip| ip.to_canonical()).filter(|ip| !ip.is_loopback());
         let local = authenticated.is_none();
-        let credential_revision = authenticated.as_ref().map(|(_, _, _, revision)| *revision);
-        let credential_key = crate::kube::join::worker_credential_key(&node_name);
         let node_uid = authenticated.map(|(_, uid, _, _)| uid).or_else(|| {
             api.get_object("", "nodes", "", &node_name).map(|node| util::uid(&node).to_owned())
         }).context("Node disappeared during agent registration")?;
@@ -455,12 +462,12 @@ impl AgentHub {
                         let _ = tx.send(Frame::Control(Message::GetResult { id, object })).await;
                     }
                     Frame::Control(Message::CsiNode { drivers }) if api.integrations().enable_csi => {
-                        if let Err(error) = super::csi::server::update_node(&api, &node_name, Some(&node_uid), &drivers) {
+                        if let Err(error) = super::csi::server::update_node(&api, &node_name, Some(&node_uid), &drivers, &credential_fence) {
                             api.audit_agent_denial(&node_name, "csi-registration");
                             eprintln!("apiserver: CSI registration on {node_name}: {error}");
                         }
                     }
-                    Frame::Control(msg) => handle_message(&api, &node_name, Some(&node_uid), &tx, &streams, local_backing, msg).await,
+                    Frame::Control(msg) => handle_message(&api, &node_name, Some(&node_uid), &tx, &streams, local_backing, msg, &credential_fence).await,
                     Frame::Data { stream, channel, bytes } => {
                         let sender = streams.lock().unwrap().get(&stream).cloned();
                         if let Some(sender) = sender {
@@ -529,7 +536,7 @@ fn kubelet_review_result(id: u64, code: u16) -> Frame {
 fn kubelet_certificate_ips(node: &Value, local: bool, peer: Option<std::net::IpAddr>) -> Vec<std::net::IpAddr> {
     node.pointer("/status/addresses").and_then(Value::as_array).into_iter().flatten()
         .filter(|address| matches!(util::s(address, "/type"), "InternalIP" | "ExternalIP"))
-        .filter_map(|address| util::s(address, "/address").parse::<std::net::IpAddr>().ok())
+        .filter_map(|address| util::s(address, "/address").parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical()))
         .filter(|address| !address.is_unspecified() && (local || Some(*address) == peer))
         .collect()
 }
@@ -568,7 +575,7 @@ fn restrict_hello(node: &mut Value) {
 
 /// Create or refresh the Node an agent describes. Retry against the latest
 /// object if a controller writes between the read and either update.
-fn register_node(api: &ApiState, node: &Value, expected_uid: Option<&str>) -> Result<(), ApiError> {
+fn register_node(api: &ApiState, node: &Value, expected_uid: Option<&str>, fence: &CommitFence) -> Result<(), ApiError> {
     let name = util::name(node);
     let external_cloud = api.integrations().cloud_provider == CloudProvider::External;
     let mut node = node.clone();
@@ -585,14 +592,14 @@ fn register_node(api: &ApiState, node: &Value, expected_uid: Option<&str>) -> Re
     }
     let mut retries = 7;
     loop {
-        match refresh_node(api, &name, &node, external_cloud, provided_ip, expected_uid) {
+        match refresh_node(api, &name, &node, external_cloud, provided_ip, expected_uid, fence) {
             Err(e) if retries > 0 && (e.is_conflict() || e.is_already_exists() || e.is_not_found()) => retries -= 1,
             result => return result,
         }
     }
 }
 
-fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool, provided_ip: Option<&str>, expected_uid: Option<&str>) -> Result<(), ApiError> {
+fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool, provided_ip: Option<&str>, expected_uid: Option<&str>, fence: &CommitFence) -> Result<(), ApiError> {
     let existing = api.get_object("", "nodes", "", name);
     if let Some(uid) = expected_uid
         && !existing.as_ref().is_some_and(|node| util::uid(node) == uid && !util::is_deleting(node))
@@ -648,7 +655,7 @@ fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool, 
                 crate::kube::join::advertise_provided_node_ip(&mut updated, provided_ip);
             }
             if updated != existing {
-                api.update_object("", "nodes", updated)?
+                api.update_object_fenced("", "nodes", updated, fence.clone())?
             } else {
                 existing
             }
@@ -656,7 +663,10 @@ fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool, 
         None => crate::kube::join::create_agent_node(api, node.clone(), provided_ip)?,
     };
     let status = node.get("status").cloned().unwrap_or_else(|| json!({}));
-    util::write_status(api, "", "nodes", &current, node_status(api, &current, status))
+    let status = node_status(api, &current, status);
+    let mut updated = current;
+    updated["status"] = status;
+    api.update_status_guarded("", "nodes", updated, fence.clone()).map(|_| ())
 }
 
 fn node_status(api: &ApiState, current: &Value, mut announced: Value) -> Value {
@@ -1529,6 +1539,7 @@ async fn handle_message(
     streams: &Arc<Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>>,
     local_backing: bool,
     msg: Message,
+    credential_fence: &CommitFence,
 ) {
     match msg {
         Message::PodStatus { namespace, name, uid, status } => {
@@ -1551,7 +1562,7 @@ async fn handle_message(
             }
         }
         Message::Get { id, resource, namespace, name, pod } => {
-            let (mut object, denied) = lookup_for_session(api, node, uid, &resource, &namespace, &name, pod.as_ref());
+            let (mut object, denied) = lookup_for_session(api, node, uid, &resource, &namespace, &name, pod.as_ref(), credential_fence);
             if resource == "persistentvolumes" && object.as_ref().is_some_and(|pv| {
                 // Older agents use this lookup as their final reclaim check.
                 (local_volume::reclaim_requested(pv, node) && local_volume::reclaim_blocked(api, pv))
@@ -1590,16 +1601,25 @@ pub(in crate::kube) fn referenced_object(api: &ApiState, node: &str, resource: &
 fn lookup_for_session(
     api: &ApiState, node: &str, uid: Option<&str>, resource: &str, namespace: &str, name: &str,
     pod: Option<&PodIdentity>,
+    credential_fence: &CommitFence,
 ) -> (Option<Value>, bool) {
+    if let Some(result) = pod_input_lookup(api, node, uid, resource, namespace, name, pod) {
+        return result;
+    }
     for _ in 0..3 {
         let revision = api.store().current_rv();
-        if uid.is_some_and(|uid| current_node(api, node, uid).is_none()) {
-            return (None, true);
-        }
-        let result = lookup(api, node, resource, namespace, name, pod);
-        // Mutating operations have their own object commit guards.
         let mutates = resource == "podcertificaterequests/create"
             || resource == super::csi::expansion::RESOURCE && super::csi::expansion::is_report(name);
+        let mut fence = credential_fence.clone();
+        if let Some(uid) = uid {
+            let Some(node_object) = current_node(api, node, uid) else { return (None, true) };
+            if mutates {
+                let Some(rv) = crate::kube::store::resource_version(&node_object) else { return (None, true) };
+                let key = crate::kube::store::ObjectKey::new("", "nodes", "", node);
+                fence.guards.push(RevisionGuard { key, rv });
+            }
+        }
+        let result = lookup_fenced(api, node, resource, namespace, name, pod, &fence);
         if mutates || api.store().current_rv() == revision
         {
             return result;
@@ -1607,6 +1627,37 @@ fn lookup_for_session(
     }
     // Contention is transient and carries no authorization verdict.
     (None, false)
+}
+
+fn pod_input_lookup(
+    api: &ApiState, node: &str, uid: Option<&str>, resource: &str, namespace: &str, name: &str,
+    identity: Option<&PodIdentity>,
+) -> Option<(Option<Value>, bool)> {
+    if !matches!(resource, "configmaps" | "secrets" | "persistentvolumeclaims" | "serviceaccounts") {
+        return None;
+    }
+    if identity.is_some_and(|identity| identity.namespace != namespace) {
+        return Some((None, true));
+    }
+    use crate::kube::store::ObjectKey;
+    let input = ObjectKey::new("", resource, namespace, name);
+    let node_key = ObjectKey::new("", "nodes", "", node);
+    let pod_key = identity.map(|identity| ObjectKey::new("", "pods", namespace, &identity.name));
+    let (object, current_node, pods) = api.store().pod_input_snapshot(&input, &node_key, pod_key.as_ref());
+    if uid.is_some_and(|uid| !current_node.as_ref().is_some_and(|node| util::uid(node) == uid && !util::is_deleting(node))) {
+        return Some((None, true));
+    }
+    let allowed = pods.iter().any(|pod|
+        util::is_active(pod) && util::s(pod, "/spec/nodeName") == node && !util::uid(pod).is_empty()
+            && identity.is_none_or(|identity| identity.uid == util::uid(pod))
+            && match resource {
+                "configmaps" | "secrets" => references_object(pod, resource, name),
+                "persistentvolumeclaims" => references_claim(pod, name),
+                "serviceaccounts" => service_account(pod) == name,
+                _ => false,
+            }
+    );
+    Some((if allowed { object } else { None }, !allowed))
 }
 
 /// Objects an agent may read: only what pods need.
@@ -1618,6 +1669,16 @@ fn lookup(
     name: &str,
     identity: Option<&PodIdentity>,
 ) -> (Option<Value>, bool) {
+    lookup_fenced(api, node, resource, namespace, name, identity, &CommitFence::default())
+}
+
+fn lookup_fenced(
+    api: &ApiState, node: &str, resource: &str, namespace: &str, name: &str,
+    identity: Option<&PodIdentity>, fence: &CommitFence,
+) -> (Option<Value>, bool) {
+    if let Some(result) = pod_input_lookup(api, node, None, resource, namespace, name, identity) {
+        return result;
+    }
     let assigned = |pod: &Value| {
         util::s(pod, "/spec/nodeName") == node && util::is_active(pod) && !util::uid(pod).is_empty()
     };
@@ -1638,16 +1699,6 @@ fn lookup(
         }
         api.store().list("", "pods", namespace).0.iter().any(|pod| assigned(pod) && matches(pod))
     };
-    // A declared reference stays authorized while an optional object is absent.
-    let core_reference = match resource {
-        "configmaps" | "secrets" => Some(on_node(Some(namespace), &|pod| references_object(pod, resource, name))),
-        "persistentvolumeclaims" => Some(on_node(Some(namespace), &|pod| references_claim(pod, name))),
-        "serviceaccounts" => Some(on_node(Some(namespace), &|pod| service_account(pod) == name)),
-        _ => None,
-    };
-    if let Some(allowed) = core_reference {
-        return (allowed.then(|| api.get_object("", resource, namespace, name)).flatten(), !allowed);
-    }
     let object = (|| match resource {
         "dra-claim-context" if api.integrations().enable_dra => {
             let request: Value = serde_json::from_str(name).ok()?;
@@ -1661,7 +1712,7 @@ fn lookup(
             })
         }
         "csi-volume-context" if api.integrations().enable_csi => super::csi::server::volume_context(api, node, namespace, name),
-        super::csi::expansion::RESOURCE if api.integrations().enable_csi => super::csi::expansion::handle(api, node, namespace, name),
+        super::csi::expansion::RESOURCE if api.integrations().enable_csi => super::csi::expansion::handle(api, node, namespace, name, fence),
         "csi-inline-volume-context" if api.integrations().enable_csi => super::csi::server::inline_volume_context(api, node, namespace, name),
         // `name`: a `clusterTrustBundle` projection (JSON).
         "clustertrustbundles" if namespace.is_empty() => {
@@ -1681,7 +1732,7 @@ fn lookup(
         }
         // `name`: JSON {podName, source, signerName, maxExpirationSeconds,
         // stubPKCS10Request, unverifiedUserAnnotations}.
-        "podcertificaterequests/create" => Some(match create_pcr(api, node, namespace, name, scoped.as_ref()) {
+        "podcertificaterequests/create" => Some(match create_pcr(api, node, namespace, name, scoped.as_ref(), fence) {
             Ok(pcr) => pcr,
             Err(e) => json!({"error": e}),
         }),
@@ -1806,7 +1857,7 @@ pub const PCR_SOURCE_LABEL: &str = "litek8s.dev/pod-certificate-source";
 /// pod, service account and node identities from the store (an agent can
 /// only ask for its own pods), owned by the pod. Earlier finished requests
 /// of the same projection are removed.
-fn create_pcr(api: &ApiState, node: &str, ns: &str, request: &str, scoped: Option<&Value>) -> Result<Value, String> {
+fn create_pcr(api: &ApiState, node: &str, ns: &str, request: &str, scoped: Option<&Value>, fence: &CommitFence) -> Result<Value, String> {
     let req: Value = serde_json::from_str(request).map_err(|e| format!("bad request: {e}"))?;
     let pod_name = util::s(&req, "/podName");
     let pod = api.get_object("", "pods", ns, pod_name).ok_or_else(|| format!("pod {ns}/{pod_name} not found"))?;
@@ -1869,8 +1920,8 @@ fn create_pcr(api: &ApiState, node: &str, ns: &str, request: &str, scoped: Optio
     });
     let pod_revision = crate::kube::store::resource_version(&pod).ok_or("Pod revision unavailable")?;
     let pod_key = crate::kube::store::ObjectKey::new("", "pods", ns, pod_name);
-    api.create_object_with_precondition(certificates::GROUP, "podcertificaterequests", Some(ns), pcr,
-        Some((pod_key, pod_revision))).map_err(|error| error.message)
+    api.create_object_fenced(certificates::GROUP, "podcertificaterequests", Some(ns), pcr,
+        Some((pod_key, pod_revision)), fence.clone()).map_err(|error| error.message)
 }
 
 /// (name, image) of containers whose running instance is new in `status`.
@@ -2064,7 +2115,7 @@ mod tests {
         for expect_visible in [false, true] {
             handle_message(&api, "worker", None, &tx, &streams, true, Message::Get {
                 id: 1, resource: "persistentvolumes".into(), namespace: String::new(), name: "disk".into(), pod: None,
-            }).await;
+            }, &CommitFence::default()).await;
             let Some(Frame::Control(Message::GetResult { object, .. })) = rx.recv().await else {
                 panic!("missing volume lookup response");
             };

@@ -2079,7 +2079,7 @@ async fn handle_http(
         let uses_rbac = path == super::security::PATH || (state.authz.mode != super::rbac::Mode::AlwaysAllow
             && !super::authn::is_agent_rpc(method, path)
             && (!super::authn::is_public(method, path) || headers.contains_key("impersonate-user")));
-        if let Some(cluster) = state.ha() && uses_rbac {
+        if let Some(cluster) = state.ha() && (uses_rbac || super::authn::is_agent_rpc(method, path)) {
             cluster.read_barrier().await.map_err(|error| ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", format!("cannot confirm authorization state: {error}"),
             ))?;
@@ -6233,6 +6233,9 @@ impl ApiState {
         if token.len() > 32 * 1024 || join::token_kind(self, token).is_some() {
             return 401;
         }
+        if let Some(cluster) = self.ha() && cluster.read_barrier().await.is_err() {
+            return 503;
+        }
         let identity = super::authn::authenticate_bearer(self, token, None, None).await;
         let Ok(identity) = identity else { return 401 };
         let mut attrs = super::rbac::Attributes::resource("get", "", "nodes", "", node);
@@ -8844,12 +8847,12 @@ impl ApiState {
 
     /// Create an object; `metadata.generateName` is honoured.
     pub(crate) fn create_object(&self, group: &str, plural: &str, ns: Option<&str>, obj: Value) -> Result<Value, ApiError> {
-        self.create_object_with_precondition(group, plural, ns, obj, None)
+        self.create_object_fenced(group, plural, ns, obj, None, Default::default())
     }
 
-    pub(crate) fn create_object_with_precondition(
+    pub(crate) fn create_object_fenced(
         &self, group: &str, plural: &str, ns: Option<&str>, mut obj: Value,
-        protects: Option<(ObjectKey, u64)>,
+        protects: Option<(ObjectKey, u64)>, fence: super::store::CommitFence,
     ) -> Result<Value, ApiError> {
         let rt = self.internal_rt(group, plural)?;
         let precondition = self.crd_create_precondition(&rt)?.or(protects);
@@ -8899,7 +8902,7 @@ impl ApiState {
             let group = Self::event_create_storage(&mut key, &mut input);
             let absent = event_peer(&key);
             let committed = self
-                .commit_guarded(MutationKind::Create, key, Some(input), None, precondition.clone(), absent.clone())
+                .commit_guarded_with_fence(MutationKind::Create, key, Some(input), None, (precondition, absent.clone()), fence.clone())
                 .map_err(|error| self.map_event_create_conflict(error, absent.as_ref()));
             match committed {
                 Ok(stored) => {
@@ -8952,12 +8955,10 @@ impl ApiState {
         self.internal_update(group, plural, obj, None, None, Default::default())
     }
 
-    pub(crate) fn update_object_with_guard(
-        &self, group: &str, plural: &str, obj: Value, guard: super::store::RevisionGuard,
+    pub(crate) fn update_object_fenced(
+        &self, group: &str, plural: &str, obj: Value, fence: super::store::CommitFence,
     ) -> Result<Value, ApiError> {
-        self.internal_update(group, plural, obj, None, None, super::store::CommitFence {
-            guard: Some(guard), ..Default::default()
-        })
+        self.internal_update(group, plural, obj, None, None, fence)
     }
 
     /// Commit the bundled scheduler's assignment through Pod admission.

@@ -138,12 +138,13 @@ sudo litek8s server worker-enrollment --data-dir /var/lib/litek8s/apiserver \
 
 Provide the file's contents as the worker's join token. Set
 `--node-name worker-a` when starting or installing the agent. The token pins
-the cluster CA and authorizes enrollment for that name during its lifetime.
+the cluster CA and can enroll that name once during its lifetime.
 After a successful enrollment, the worker uses its own password on verified
 TLS connections. Keep its node directory private and persistent. Deleting
 the Node or its password record invalidates the enrolled identity and
-closes existing sessions. To enroll a replacement, let the previous
-enrollment token expire and provision a fresh token and node directory.
+closes existing sessions. To enroll a replacement, provision a fresh token
+and node directory. Issue a new token if enrollment was interrupted before
+the server committed the worker credential.
 
 ## Structured JWT authentication
 

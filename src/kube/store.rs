@@ -706,6 +706,26 @@ impl Store {
         ApfSnapshot { generation: self.apf_generation(), objects }
     }
 
+    /// Read a Pod's input and the objects that authorize access at one revision.
+    pub(crate) fn pod_input_snapshot(
+        &self, input: &ObjectKey, node: &ObjectKey, pod: Option<&ObjectKey>,
+    ) -> (Option<Value>, Option<Value>, Vec<Value>) {
+        let (input, node, pods) = {
+            let inner = self.inner.lock().unwrap();
+            let get = |key| inner.objects.get(key).map(|object| object.json.clone());
+            let pods: Vec<_> = if let Some(key) = pod {
+                get(key).into_iter().collect()
+            } else {
+                inner.objects.range(range_start("", "pods", Some(&input.namespace))..)
+                    .take_while(|(key, _)| key.group.is_empty() && key.resource == "pods" && key.namespace == input.namespace)
+                    .map(|(_, object)| object.json.clone()).collect()
+            };
+            (get(input), get(node), pods)
+        };
+        let parse = |bytes: Arc<[u8]>| serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (input.map(parse), node.map(parse), pods.into_iter().map(parse).collect())
+    }
+
     /// All objects of one resource, optionally restricted to a namespace, in
     /// key order, plus the resourceVersion the snapshot was taken at.
     pub fn list(&self, group: &str, resource: &str, namespace: Option<&str>) -> (Vec<Value>, u64) {

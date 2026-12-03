@@ -156,9 +156,10 @@ pub(in crate::kube::agent) fn handle(
     node: &str,
     namespace: &str,
     query: &str,
+    fence: &crate::kube::store::CommitFence,
 ) -> Option<Value> {
     let request: Request<'_> = serde_json::from_str(query).ok()?;
-    match handle_request(api, node, namespace, request) {
+    match handle_request(api, node, namespace, request, fence) {
         Ok(response) => Some(response),
         Err(error) => Some(json!({"error": error.to_string()})),
     }
@@ -169,6 +170,7 @@ fn handle_request(
     node: &str,
     namespace: &str,
     request: Request<'_>,
+    fence: &crate::kube::store::CommitFence,
 ) -> Result<Value, ApiError> {
     let absent = if request.report.is_some() {
         json!(false)
@@ -212,18 +214,16 @@ fn handle_request(
             }
             _ => return Ok(absent),
         }
-        use crate::kube::store::{CommitFence, ObjectKey, RevisionGuard, resource_version};
+        use crate::kube::store::{ObjectKey, RevisionGuard, resource_version};
         let Some(pod_revision) = resource_version(&pod) else { return Ok(absent) };
         let Some(pv_revision) = resource_version(&pv) else { return Ok(absent) };
         let mut updated = claim;
         updated["status"] = status;
-        let fence = CommitFence {
-            guards: vec![
-                RevisionGuard { key: ObjectKey::new("", "pods", namespace, consumer.pod), rv: pod_revision },
-                RevisionGuard { key: ObjectKey::new("", "persistentvolumes", "", &util::name(&pv)), rv: pv_revision },
-            ],
-            ..Default::default()
-        };
+        let mut fence = fence.clone();
+        fence.guards.extend([
+            RevisionGuard { key: ObjectKey::new("", "pods", namespace, consumer.pod), rv: pod_revision },
+            RevisionGuard { key: ObjectKey::new("", "persistentvolumes", "", &util::name(&pv)), rv: pv_revision },
+        ]);
         return match api.update_status_guarded("", "persistentvolumeclaims", updated, fence) {
             Ok(_) => Ok(json!(true)),
             Err(error) if error.is_conflict() => Ok(absent),
@@ -678,7 +678,7 @@ mod tests {
         };
         let request = |node, outcome| {
             let query = serde_json::to_string(&consume(outcome)).unwrap();
-            handle(&api, node, "default", &query).unwrap()
+            handle(&api, node, "default", &query, &Default::default()).unwrap()
         };
         let mark = |resize, outcome| Some(Report { resize, outcome });
         let mut pv = disk(&api);
@@ -774,7 +774,7 @@ mod tests {
                 consumer: Consumer { pod: "writer", uid: &uid, claim: "data" },
                 report: outcome,
             }).unwrap();
-            handle(&api, "node-a", "default", &query).unwrap()
+            handle(&api, "node-a", "default", &query, &Default::default()).unwrap()
         };
         let mut pv = disk(&api);
         pv["spec"]["capacity"]["storage"] = json!("256Mi");
@@ -846,10 +846,10 @@ mod tests {
         pvc["status"]["allocatedResources"] = json!({"storage": "128Mi"});
         pvc["status"]["allocatedResourceStatuses"] = json!({"storage": IN_PROGRESS});
         api.update_status("", "persistentvolumeclaims", pvc)?;
-        let plan: Plan = serde_json::from_value(handle(&api, "node-a", "default", &query(None)).unwrap())?;
+        let plan: Plan = serde_json::from_value(handle(&api, "node-a", "default", &query(None), &Default::default()).unwrap())?;
         api.store().set_replicator(std::sync::Arc::new(StatusConflict));
         let report = query(Some(Report { resize: plan.resize, outcome: Outcome::Complete }));
-        assert_eq!(handle(&api, "node-a", "default", &report), Some(json!(false)));
+        assert_eq!(handle(&api, "node-a", "default", &report, &Default::default()), Some(json!(false)));
         Ok(())
     }
 

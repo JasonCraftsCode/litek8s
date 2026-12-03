@@ -503,6 +503,10 @@ enum Command {
         docker_socket: Option<PathBuf>,
         #[arg(long, requires = "docker_socket", help = "Allow this Unix group to administer the Docker engine socket")]
         docker_socket_group: Option<String>,
+        #[arg(long, requires = "docker_socket", value_name = "PATH", help = "Expose a Docker container summary API on a separate Unix socket")]
+        docker_read_only_socket: Option<PathBuf>,
+        #[arg(long, requires = "docker_read_only_socket", help = "Allow this Unix group to read container summaries")]
+        docker_read_only_group: Option<String>,
         #[arg(long, value_name = "FILE", help = "Registry mirrors, credentials and TLS for image pulls (k3s registries.yaml format; default /etc/litek8s/registries.yaml when it exists); read at start")]
         registry_config: Option<PathBuf>,
         #[arg(long, requires = "data_dir", help = "Start a highly available control plane with this server as its first member (a single server's objects move into it)")]
@@ -966,6 +970,8 @@ pub async fn run() -> Result<()> {
             disable_loadbalancer_ports,
             docker_socket,
             docker_socket_group,
+            docker_read_only_socket,
+            docker_read_only_group,
             registry_config,
             cluster_init,
             server,
@@ -992,9 +998,12 @@ pub async fn run() -> Result<()> {
             let docker = match &docker_socket {
                 Some(path) => {
                     let listener = crate::docker::bind_private_socket(path, docker_socket_group.as_deref())?;
+                    let read_only_listener = docker_read_only_socket.as_ref()
+                        .map(|path| crate::docker::bind_private_socket(path, docker_read_only_group.as_deref())).transpose()?;
                     Some(crate::docker::Settings {
                         root: data_dir.clone().unwrap_or_else(|| std::env::temp_dir().join("litek8s")).join("docker"),
                         listener: Some(listener),
+                        read_only_listener,
                         tcp: None,
                         publisher: crate::docker::Publisher::Local,
                         socket_aliases: vec![path.to_string_lossy().to_string()],

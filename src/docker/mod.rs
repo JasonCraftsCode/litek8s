@@ -56,6 +56,8 @@ pub struct Settings {
     /// An already bound listener for clients (the dev supervisor binds the
     /// host socket before the sandbox starts).
     pub listener: Option<std::os::unix::net::UnixListener>,
+    /// Private or group-only access to container summaries.
+    pub read_only_listener: Option<std::os::unix::net::UnixListener>,
     /// Also serve on this TCP address (the VM).
     pub tcp: Option<std::net::SocketAddr>,
     pub publisher: Publisher,
@@ -149,6 +151,11 @@ pub(crate) async fn start(settings: Settings, images: Arc<crate::kube::agent::cr
         l.set_nonblocking(true)?;
         let l = tokio::net::UnixListener::from_std(l)?;
         tokio::spawn(api::serve_unix(engine.clone(), l));
+    }
+    if let Some(listener) = settings.read_only_listener {
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::UnixListener::from_std(listener)?;
+        tokio::spawn(api::serve_unix_read_only(engine.clone(), listener));
     }
     // Only the socket file is replaced: the directory (maybe created first
     // by a pod's DirectoryOrCreate hostPath) stays, so mounts of it see the

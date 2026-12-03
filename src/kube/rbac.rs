@@ -783,14 +783,20 @@ pub fn bootstrap_objects() -> Vec<(&'static str, Value)> {
 /// Update the early administrator binding while preserving operator-managed subjects.
 pub(super) fn migrate_admin_group(api: &ApiState) -> anyhow::Result<()> {
     let Some(mut binding) = api.get_object(GROUP, "clusterrolebindings", "", "litek8s:administrators") else { return Ok(()) };
-    let legacy = json!([{"kind": "Group", "apiGroup": GROUP, "name": "litek8s:administrators"}]);
-    if binding["subjects"] == legacy
-        && binding.pointer("/roleRef/name").and_then(Value::as_str) == Some("cluster-admin")
+    let legacy = json!({"kind": "Group", "apiGroup": GROUP, "name": "litek8s:administrators"});
+    if binding.pointer("/roleRef/name").and_then(Value::as_str) == Some("cluster-admin")
         && binding.pointer("/metadata/labels/kubernetes.io~1bootstrapping").and_then(Value::as_str) == Some("rbac-defaults")
         && binding.pointer("/metadata/annotations/rbac.authorization.kubernetes.io~1autoupdate").and_then(Value::as_str) == Some("true")
+        && let Some(subjects) = binding["subjects"].as_array_mut()
     {
-        binding["subjects"][0]["name"] = json!(super::tls::ADMIN_GROUP);
-        api.update_object(GROUP, "clusterrolebindings", binding).map_err(|err| anyhow::anyhow!(err.message))?;
+        let mut changed = false;
+        for subject in subjects.iter_mut().filter(|subject| **subject == legacy) {
+            subject["name"] = json!(super::tls::ADMIN_GROUP);
+            changed = true;
+        }
+        if changed {
+            api.update_object(GROUP, "clusterrolebindings", binding).map_err(|err| anyhow::anyhow!(err.message))?;
+        }
     }
     Ok(())
 }

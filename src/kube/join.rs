@@ -178,8 +178,8 @@ pub(crate) fn write_worker_enrollment(data: &Path, node: &str, lifetime: std::ti
     super::server::write_private(output, Token::format(Some(&ca), &credential).as_bytes())
 }
 
-fn worker_enrollment_matches(api: &ApiState, presented: &str, node: &str) -> bool {
-    fn verify(secret: &str, presented: &str, node: &str) -> Option<()> {
+fn worker_enrollment(api: &ApiState, presented: &str, node: &str) -> Option<WorkerEnrollment> {
+    fn verify(secret: &str, presented: &str, node: &str) -> Option<WorkerEnrollment> {
         if presented.len() > 1250 { return None }
         let token = Token::parse(presented).ok()?;
         let (payload, signature) = token.secret.strip_prefix(WORKER_ENROLLMENT)?.strip_prefix('.')?.split_once('.')?;
@@ -187,9 +187,37 @@ fn worker_enrollment_matches(api: &ApiState, presented: &str, node: &str) -> boo
         ring::hmac::verify(&worker_mac(secret), payload.as_bytes(), &signature).ok()?;
         let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).ok()?;
         let enrollment: WorkerEnrollment = serde_json::from_slice(&decoded).ok()?;
-        (enrollment.node == node && enrollment.expires > chrono::Utc::now().timestamp()).then_some(())
+        (enrollment.node == node && enrollment.expires > chrono::Utc::now().timestamp()
+            && enrollment.nonce.len() == 32 && enrollment.nonce.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then_some(enrollment)
     }
-    verify(api.join_secret(), presented, node).is_some()
+    verify(api.join_secret(), presented, node)
+}
+
+fn consume_worker_enrollment(api: &ApiState, enrollment: &WorkerEnrollment) -> Result<(), ApiError> {
+    use super::store::{ObjectKey, StoreError, resource_version};
+    use hyper::StatusCode;
+    const GROUP: &str = "internal.litek8s.dev";
+    const RESOURCE: &str = "workerenrollments";
+    let key = ObjectKey::new(GROUP, RESOURCE, "", &enrollment.nonce);
+    let now = chrono::Utc::now().timestamp();
+    if enrollment.expires <= now {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "worker enrollment token has expired"));
+    }
+    // Mark before issuing a Node credential. Keep expired records for the
+    // maximum in-flight allowance so concurrent requests cannot reuse one.
+    for (old, _) in api.store().list_raw(GROUP, RESOURCE, None).0 {
+        if let Some(record) = api.store().get(&old)
+            && record["expires"].as_i64().is_some_and(|expires| expires + 60 <= now)
+        {
+            let _ = api.store().delete(&old, resource_version(&record));
+        }
+    }
+    match api.store().create(key, json!({"expires": enrollment.expires})) {
+        Ok(_) => Ok(()),
+        Err(StoreError::AlreadyExists) => Err(ApiError::new(StatusCode::CONFLICT, "Conflict", "worker enrollment token has already been used")),
+        Err(_) => Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "could not record worker enrollment")),
+    }
 }
 
 /// Which of the cluster's secrets a presented token carries.
@@ -280,8 +308,8 @@ pub(crate) fn authorize(api: &ApiState, authorization: &str, node: &str, passwor
             Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "worker credential no longer matches its Node"))
         };
     }
-    let scoped = worker_enrollment_matches(api, presented, node);
-    if kind.is_none() && !scoped {
+    let enrollment = worker_enrollment(api, presented, node);
+    if kind.is_none() && enrollment.is_none() {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "invalid join token"));
     }
     if !valid_node_name(node) {
@@ -290,9 +318,12 @@ pub(crate) fn authorize(api: &ApiState, authorization: &str, node: &str, passwor
     if password.len() < 16 {
         return Err(ApiError::bad_request("missing node password"));
     }
+    if let Some(enrollment) = &enrollment {
+        consume_worker_enrollment(api, enrollment)?;
+    }
     check_node_password(api, node, password)
         .map_err(|message| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", message))?;
-    Ok(scoped)
+    Ok(enrollment.is_some())
 }
 
 /// Connections use the credential of an enrolled Node and retain its UID.
@@ -984,8 +1015,15 @@ impl Client {
                 "providedNodeIPv6": provided_node_ip_v6,
                 "networkProfile": (profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(profile.as_str()),
                 "serviceDataplane": options.service_dataplane});
-            let headers = self.credentials();
-            let (status, body) = request(io, &self.authority, "POST", "/apis/agent.litek8s.dev/v1/join", &headers, serde_json::to_vec(&body)?).await?;
+            let mut headers = self.credentials();
+            let request_body = serde_json::to_vec(&body)?;
+            let (mut status, mut body) = request(io, &self.authority, "POST", "/apis/agent.litek8s.dev/v1/join", &headers, request_body.clone()).await?;
+            if status == 409 && !self.worker_password_auth && self.token.secret.starts_with(WORKER_ENROLLMENT) {
+                // The enrollment response may have been lost after the server committed.
+                headers[0].1 = format!("Bearer {WORKER_PASSWORD}");
+                let io = self.dial(self.tls.as_ref()).await?;
+                (status, body) = request(io, &self.authority, "POST", "/apis/agent.litek8s.dev/v1/join", &headers, request_body).await?;
+            }
             if status != 200 {
                 let message = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string));
                 bail!("join refused ({status}): {}", message.unwrap_or_else(|| String::from_utf8_lossy(&body).to_string()));
@@ -1159,9 +1197,10 @@ mod tests {
         let worker = format!("Bearer {WORKER_PASSWORD}");
         assert!(authorize_connection(&api, &worker, "worker-a", password).is_ok());
         assert!(join(&worker, "worker-b").is_err());
-        api.store().delete(&worker_credential_key("worker-a"), None)?;
+        api.store().delete(&worker_credential_key("worker-a"), None).map_err(|error| anyhow::anyhow!("{error:?}"))?;
         assert!(authorize_connection(&api, &worker, "worker-a", password).is_err());
         assert!(join(&worker, "worker-a").is_err());
+        assert!(join(&auth, "worker-a").is_err());
         Ok(())
     }
 

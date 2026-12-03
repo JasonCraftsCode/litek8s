@@ -1709,6 +1709,7 @@ fn docker_settings(guest: bool, data_dir: &Path, alias: Option<String>) -> Optio
         return Some(crate::docker::Settings {
             root,
             listener: None,
+            read_only_listener: None,
             tcp: Some(std::net::SocketAddr::from(([127, 0, 0, 1], crate::docker::GUEST_PORT))),
             publisher: crate::docker::Publisher::Local,
             socket_aliases: alias.into_iter().collect(),
@@ -1728,6 +1729,7 @@ fn docker_settings(guest: bool, data_dir: &Path, alias: Option<String>) -> Optio
         Some(crate::docker::Settings {
             root,
             listener: Some(listener),
+            read_only_listener: None,
             tcp: None,
             publisher: crate::docker::Publisher::Broker,
             socket_aliases: vec![alias.unwrap_or_else(|| crate::docker::host_socket_path().to_string_lossy().to_string())],
