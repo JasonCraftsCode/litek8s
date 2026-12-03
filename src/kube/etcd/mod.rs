@@ -1439,7 +1439,7 @@ mod tests {
         });
         let backend = Arc::new_cyclic(|me| Backend {
             me: me.clone(), client: Client { endpoints: vec![endpoint], preferred: AtomicUsize::new(0) },
-            keys, cluster_id: 1, revision_base: offset, token: Vec::new(), multi: Some(multi),
+            keys, encryption: None, cluster_id: 1, revision_base: offset, token: Vec::new(), multi: Some(multi),
             allow_shared_identity: false, lease: AtomicI64::new(1), owns_lease: AtomicBool::new(true),
             watch_ready: AtomicBool::new(true), store: Arc::downgrade(&store), progress: Notify::new(),
             watch_restart: Notify::new(), write_lock: tokio::sync::Mutex::new(()),
