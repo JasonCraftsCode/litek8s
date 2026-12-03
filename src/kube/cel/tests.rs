@@ -122,8 +122,49 @@ fn type_checks() {
     bad("math.greatest(1, 2) == 2", "1:1: undeclared reference to 'math'");
     bad("cel.bind(x, 1, x > 0)", "undeclared reference to 'cel'");
     bad("self.o['x'] == 'a'", "found no matching overload for '_[_]' applied to '(selfType1.o, string)'");
-    ok("semver('1.10.0').isGreaterThan(semver('1.9.0')) && semver('1.2.3').compareTo(semver('1.0.0')) > 0");
-    bad("semver(1).major() == 1", "found no matching overload for 'semver'");
+    bad("semver('1.2.3').major() == 1", "undeclared reference to 'semver'");
+    bad("semver(1).major() == 1", "undeclared reference to 'semver'");
+}
+
+fn check_env(rule: &str, semver: check::SemverLib) -> Result<check::Checked, String> {
+    let d = decl(json!({"type": "object"}));
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert("self".to_string(), check::Var { ty: d.ty(), decl: Some(d) });
+    let p = parse::parse(rule).map_err(|e| e.render(rule))?;
+    check::check_with(&p, &vars, semver)
+}
+
+#[test]
+fn semver_library_follows_the_kubernetes_environment() {
+    let fresh = check_env("isSemver('v1', true)", check::SemverLib::Strict).err().expect("fresh normalize overload");
+    assert!(fresh.contains("no matching overload for 'isSemver'"), "{fresh}");
+    assert!(check_env("isSemver('1.2.3') && semver('1.2.3').major() == 1", check::SemverLib::Strict).is_ok());
+    assert!(check_env("isSemver('v1', true) && semver('v1.0', true) == semver('1.0.0')", check::SemverLib::Normalize).is_ok());
+    let crd = check_env("semver('1.2.3').major() == 1", check::SemverLib::Absent).err().expect("crd semver");
+    assert!(crd.contains("undeclared reference to 'semver'"), "{crd}");
+}
+
+#[test]
+fn absent_domain_presence_keeps_nested_guards() {
+    let attributes = Val::DefaultMap(
+        std::collections::BTreeMap::from([(
+            "known".into(),
+            Val::Map(std::collections::BTreeMap::from([("model".into(), Val::Str("A100".into()))])),
+        )]),
+        Box::new(Val::Map(std::collections::BTreeMap::new())),
+    );
+    let mut env = Env::default();
+    env.vars.insert(
+        "device".into(),
+        Val::Map(std::collections::BTreeMap::from([("attributes".into(), attributes)])),
+    );
+    let run = |src: &str| compile(src).unwrap().eval(&env).unwrap();
+    assert_eq!(run("has(device.attributes.vendor)"), Val::Bool(true));
+    assert_eq!(run("has(device.attributes.known)"), Val::Bool(true));
+    assert_eq!(run("has(device.attributes['vendor'].model)"), Val::Bool(false));
+    assert_eq!(run("has(device.attributes['known'].model)"), Val::Bool(true));
+    assert_eq!(run("'vendor' in device.attributes"), Val::Bool(false));
+    assert_eq!(run("device.attributes.vendor.size() == 0"), Val::Bool(true));
 }
 
 #[test]

@@ -84,6 +84,9 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
             }
         }
         (super::certificates::GROUP, kind) => errs.extend(super::certificates::validate(kind, obj, old)),
+        ("resource.k8s.io", "DeviceClass" | "ResourceClaim" | "ResourceClaimTemplate") => {
+            errs.extend(super::controllers::dra::validate_expressions(kind, obj, old));
+        }
         ("", "Pod") if old.is_none() => {
             errs.extend(super::certificates::projection_errors(obj));
             for field in ["initContainers", "containers"] {

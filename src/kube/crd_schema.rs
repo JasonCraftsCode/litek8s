@@ -349,10 +349,11 @@ fn rule_vars(decl: &Rc<check::Decl>, optional_old: bool) -> BTreeMap<String, che
 /// Errors for a CRD's schemas, in the API server's field-error form.
 /// Rules that the old CRD already had are not re-checked for cost.
 pub fn validate_crd(crd: &Value, old: Option<&Value>) -> Vec<String> {
-    let mut existing: Vec<String> = Vec::new();
+    let mut existing_rules: Vec<String> = Vec::new();
+    let mut existing_messages: Vec<String> = Vec::new();
     if let Some(old) = old {
         for (_, s) in schema_roots(old) {
-            collect_rules(&s, &mut existing);
+            collect_rules(&s, &mut existing_rules, &mut existing_messages);
         }
     }
     let mut errs = Vec::new();
@@ -387,7 +388,8 @@ pub fn validate_crd(crd: &Value, old: Option<&Value>) -> Vec<String> {
             for (i, r) in rules_of(&site.schema).iter().enumerate() {
                 let at = format!("{}.x-kubernetes-validations[{i}]", site.path);
                 let src = str_of(r, "rule");
-                let preexisting = existing.iter().any(|e| e == src);
+                let preexisting = existing_rules.iter().any(|e| e == src);
+                let semver = if preexisting { check::SemverLib::Normalize } else { check::SemverLib::Absent };
                 let optional_old = flag(r, "optionalOldSelf");
                 let vars = rule_vars(&decl, optional_old);
                 let program = match cel::parse::parse(src) {
@@ -397,7 +399,7 @@ pub fn validate_crd(crd: &Value, old: Option<&Value>) -> Vec<String> {
                         continue;
                     }
                 };
-                let checked = match check::check(&program, &vars) {
+                let checked = match check::check_with(&program, &vars, semver) {
                     Ok(ch) => ch,
                     Err(e) => {
                         c.cel_errs.push(format!("{at}.rule: Invalid value: {}: compilation failed: {e}", rule_repr(r)));
@@ -426,7 +428,9 @@ pub fn validate_crd(crd: &Value, old: Option<&Value>) -> Vec<String> {
                     c.cel_errs.push(format!("{at}.optionalOldSelf: Invalid value: true: may not be set if oldSelf is not used in rule"));
                 }
                 if let Some(me) = r.get("messageExpression").and_then(Value::as_str).filter(|m| !m.trim().is_empty()) {
-                    let parsed = cel::parse::parse(me).map_err(|e| e.render(me)).and_then(|p| check::check(&p, &vars).map(|ch| (p, ch)));
+                    let message_stored = existing_messages.iter().any(|e| e == me);
+                    let message_semver = if message_stored { check::SemverLib::Normalize } else { check::SemverLib::Absent };
+                    let parsed = cel::parse::parse(me).map_err(|e| e.render(me)).and_then(|p| check::check_with(&p, &vars, message_semver).map(|ch| (p, ch)));
                     match parsed {
                         Err(e) => c.cel_errs.push(format!("{at}.messageExpression: Invalid value: {}: messageExpression compilation failed: {e}", rule_repr(r))),
                         Ok((p, ch)) => {
@@ -462,19 +466,22 @@ pub fn validate_crd(crd: &Value, old: Option<&Value>) -> Vec<String> {
     errs
 }
 
-fn collect_rules(s: &Value, out: &mut Vec<String>) {
+fn collect_rules(s: &Value, rules: &mut Vec<String>, messages: &mut Vec<String>) {
     match s {
         Value::Object(m) => {
             for r in rules_of(s) {
-                out.push(str_of(r, "rule").to_string());
+                rules.push(str_of(r, "rule").to_string());
+                if let Some(message) = r.get("messageExpression").and_then(Value::as_str) {
+                    messages.push(message.to_string());
+                }
             }
             for (k, v) in m {
                 if k != "x-kubernetes-validations" && k != "default" && k != "enum" && k != "example" {
-                    collect_rules(v, out);
+                    collect_rules(v, rules, messages);
                 }
             }
         }
-        Value::Array(a) => a.iter().for_each(|v| collect_rules(v, out)),
+        Value::Array(a) => a.iter().for_each(|v| collect_rules(v, rules, messages)),
         _ => {}
     }
 }
@@ -1041,6 +1048,23 @@ mod tests {
             let errors = validate(&json!({"http2FrameSize": size}), None, &schema);
             assert_eq!(errors.len(), 1, "{errors:?}");
         }
+    }
+
+    #[test]
+    fn new_crd_rules_have_no_semver_library() {
+        let schema = json!({"type": "string", "x-kubernetes-validations": [
+            {"rule": "isSemver(self, true) || semver(self) == semver('1.0.0')"}
+        ]});
+        let created = validate_crd(&crd(schema.clone()), None);
+        assert!(created.iter().any(|err| err.contains("undeclared reference to 'isSemver'")), "{created:?}");
+        assert!(validate_crd(&crd(schema.clone()), Some(&crd(schema))).is_empty());
+        let added = json!({"type": "string", "x-kubernetes-validations": [
+            {"rule": "self == self"},
+            {"rule": "semver('1.0.0') == semver('1.0.0')"},
+        ]});
+        let old = json!({"type": "string", "x-kubernetes-validations": [{"rule": "self == self"}]});
+        let errs = validate_crd(&crd(added), Some(&crd(old)));
+        assert!(errs.iter().any(|err| err.contains("undeclared reference to 'semver'")), "{errs:?}");
     }
 
     #[test]

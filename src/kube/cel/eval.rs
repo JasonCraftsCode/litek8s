@@ -118,7 +118,12 @@ pub(super) fn eval(e: &Expr, env: &Env, scope: &mut Scope) -> Result<Val, String
             lookup(env, scope, name)
         }
         Kind::Select { operand, field, test: true, .. } => Ok(Val::Bool(match eval(operand, env, scope)? {
-            Val::Map(m) | Val::DefaultMap(m, _) => m.contains_key(field),
+            Val::Map(m) => m.contains_key(field),
+            // A domain map's Find reports the empty default as found, so
+            // `has(device.attributes.vendor)` is true when `vendor` is
+            // absent. The value itself is an ordinary empty map, and
+            // `has(device.attributes['vendor'].model)` stays false.
+            Val::DefaultMap(_, _) => true,
             Val::Null => false,
             other => return Err(format!("invalid type for field selection: {}", other.type_name())),
         })),

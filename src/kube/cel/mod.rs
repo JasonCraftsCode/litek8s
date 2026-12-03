@@ -44,9 +44,12 @@ pub enum Val {
     List(Vec<Val>),
     Map(BTreeMap<String, Val>),
     /// A map that returns a default value on lookup (`m[k]` / `m.k`) for
-    /// missing keys while keeping membership (`k in m`), `has()`, `size()`,
-    /// and comprehensions scoped to the present keys. Used for DRA
-    /// `device.attributes` and `device.capacity` domain maps.
+    /// missing keys. `has(m.k)` is true for every field, because the CEL
+    /// domain mapper reports that default as found. Membership (`k in m`),
+    /// `size()`, and comprehensions stay scoped to the present keys. The
+    /// default value is an ordinary map, so a nested `has()` still sees
+    /// only keys that are really there. Used for DRA `device.attributes`
+    /// and `device.capacity` domain maps.
     DefaultMap(BTreeMap<String, Val>, Box<Val>),
     /// Nanoseconds.
     Duration(i64),

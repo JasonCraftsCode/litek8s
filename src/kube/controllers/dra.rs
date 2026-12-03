@@ -322,54 +322,59 @@ fn selector_programs(selectors: &[Value]) -> Result<Vec<cel::Program>, String> {
         .collect()
 }
 
-fn device_env(id: DeviceId<'_>, device: &Value) -> cel::Env {
-    fn qualified(
-        value: Option<&Value>,
-        driver: &str,
-        convert: impl Fn(&Value) -> Option<Val>,
-    ) -> Val {
-        let mut domains: BTreeMap<String, BTreeMap<String, Val>> = BTreeMap::new();
-        for (key, value) in value.and_then(Value::as_object).into_iter().flatten() {
-            let (domain, name) = key.split_once('/').unwrap_or((driver, key));
-            if let Some(value) = convert(value) {
-                domains
-                    .entry(domain.into())
-                    .or_default()
-                    .insert(name.into(), value);
-            }
-        }
-        Val::DefaultMap(
+fn qualified(
+    value: Option<&Value>,
+    driver: &str,
+    mut convert: impl FnMut(&str, &Value) -> Result<Option<Val>, String>,
+) -> Result<Val, String> {
+    let mut domains: BTreeMap<String, BTreeMap<String, Val>> = BTreeMap::new();
+    for (key, value) in value.and_then(Value::as_object).into_iter().flatten() {
+        let (domain, name) = key.split_once('/').unwrap_or((driver, key));
+        if let Some(value) = convert(key, value)? {
             domains
-                .into_iter()
-                .map(|(domain, values)| (domain, Val::Map(values)))
-                .collect(),
-            Box::new(Val::Map(BTreeMap::new())),
-        )
+                .entry(domain.into())
+                .or_default()
+                .insert(name.into(), value);
+        }
     }
-    let attributes = qualified(device.pointer("/basic/attributes"), id.driver, |value| {
-        value
-            .get("bool")
-            .and_then(Value::as_bool)
-            .map(Val::Bool)
-            .or_else(|| value.get("int").and_then(Value::as_i64).map(Val::Int))
-            .or_else(|| {
-                value
-                    .get("string")
-                    .and_then(Value::as_str)
-                    .map(|v| Val::Str(v.into()))
-            })
-            .or_else(|| {
-                value
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .and_then(|v| cel::lib::Semver::parse(v).ok())
-                    .map(Val::Semver)
-            })
-    });
-    let capacity = qualified(device.pointer("/basic/capacity"), id.driver, |value| {
-        cel::lib::Quantity::parse(value.get("value")?.as_str()?).map(Val::Quantity)
-    });
-    cel::Env {
+    Ok(Val::DefaultMap(
+        domains
+            .into_iter()
+            .map(|(domain, values)| (domain, Val::Map(values)))
+            .collect(),
+        Box::new(Val::Map(BTreeMap::new())),
+    ))
+}
+
+fn attribute_value(key: &str, value: &Value) -> Result<Option<Val>, String> {
+    if let Some(v) = value.get("bool").and_then(Value::as_bool) {
+        return Ok(Some(Val::Bool(v)));
+    }
+    if let Some(v) = value.get("int").and_then(Value::as_i64) {
+        return Ok(Some(Val::Int(v)));
+    }
+    if let Some(v) = value.get("string").and_then(Value::as_str) {
+        return Ok(Some(Val::Str(v.into())));
+    }
+    if value.get("version").is_some() {
+        let raw = value.get("version").and_then(Value::as_str).unwrap_or("");
+        return cel::lib::Semver::parse(raw)
+            .map(|parsed| Some(Val::Semver(parsed)))
+            .map_err(|err| format!("attribute {key}: parse semantic version: {err}"));
+    }
+    Ok(None)
+}
+
+fn device_env(id: DeviceId<'_>, device: &Value) -> Result<cel::Env, String> {
+    let attributes = qualified(device.pointer("/basic/attributes"), id.driver, attribute_value)?;
+    let capacity = qualified(device.pointer("/basic/capacity"), id.driver, |_key, value| {
+        Ok(value
+            .get("value")
+            .and_then(Value::as_str)
+            .and_then(cel::lib::Quantity::parse)
+            .map(Val::Quantity))
+    })?;
+    Ok(cel::Env {
         vars: BTreeMap::from([(
             "device".into(),
             Val::Map(BTreeMap::from([
@@ -380,7 +385,105 @@ fn device_env(id: DeviceId<'_>, device: &Value) -> cel::Env {
         )]),
         cost_limit: 10_000,
         ..Default::default()
+    })
+}
+
+const SELECTOR_MAX_LENGTH: usize = 10 * 1024;
+
+fn device_vars() -> BTreeMap<String, cel::check::Var> {
+    use std::rc::Rc;
+
+    use cel::check::{Decl, DeclKind, Ty, Var};
+    fn scalar(ty: Ty) -> Rc<Decl> {
+        Rc::new(Decl { name: ty.name(), kind: DeclKind::Scalar(ty), max_elements: 0, min_size: 0 })
     }
+    fn map_type(key: Rc<Decl>, value: Rc<Decl>) -> Rc<Decl> {
+        let name = format!("map({}, {})", key.name, value.name);
+        Rc::new(Decl { name, kind: DeclKind::Map(key, value), max_elements: 0, min_size: 0 })
+    }
+    let string = scalar(Ty::Str);
+    let attributes = map_type(string.clone(), map_type(string.clone(), scalar(Ty::Dyn)));
+    let capacity = map_type(string.clone(), map_type(string.clone(), scalar(Ty::Quantity)));
+    let device = Rc::new(Decl {
+        name: "kubernetes.DRADevice".into(),
+        kind: DeclKind::Object(BTreeMap::from([
+            ("driver".into(), string),
+            ("attributes".into(), attributes),
+            ("capacity".into(), capacity),
+        ])),
+        max_elements: 0,
+        min_size: 0,
+    });
+    BTreeMap::from([(
+        "device".into(),
+        Var { ty: device.ty(), decl: Some(device) },
+    )])
+}
+
+fn compile_selector(expression: &str, stored: bool) -> Result<(), String> {
+    if expression.len() > SELECTOR_MAX_LENGTH {
+        return Err(format!("Too long: may not be more than {SELECTOR_MAX_LENGTH} bytes"));
+    }
+    let program = cel::parse::parse(expression).map_err(|err| format!("compilation failed: {}", err.render(expression)))?;
+    let semver = if stored { cel::check::SemverLib::Normalize } else { cel::check::SemverLib::Strict };
+    let checked = cel::check::check_with(&program, &device_vars(), semver).map_err(|err| format!("compilation failed: {err}"))?;
+    if !matches!(checked.result, cel::check::Ty::Bool | cel::check::Ty::Dyn) {
+        return Err(format!("must evaluate to bool or the unknown type, not {}", checked.result.name()));
+    }
+    Ok(())
+}
+
+fn validate_selector_list(selectors: Option<&Value>, path: &str, stored: bool, errs: &mut Vec<String>) {
+    for (i, selector) in selectors.and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let expression = selector.pointer("/cel/expression").and_then(Value::as_str).unwrap_or("");
+        let at = format!("{path}[{i}].cel.expression");
+        if let Err(err) = compile_selector(expression, stored) {
+            if err.starts_with("Too long:") {
+                errs.push(format!("{at}: {err}"));
+            } else {
+                errs.push(format!("{at}: Invalid value: \"{expression}\": {err}"));
+            }
+        }
+    }
+}
+
+fn validate_claim_spec(spec: Option<&Value>, path: &str, stored: bool, errs: &mut Vec<String>) {
+    let requests = spec.and_then(|spec| spec.pointer("/devices/requests")).and_then(Value::as_array);
+    for (i, request) in requests.into_iter().flatten().enumerate() {
+        validate_selector_list(request.get("selectors"), &format!("{path}.devices.requests[{i}].selectors"), stored, errs);
+        validate_selector_list(
+            request.pointer("/exactly/selectors"),
+            &format!("{path}.devices.requests[{i}].exactly.selectors"),
+            stored,
+            errs,
+        );
+        let subs = request.get("firstAvailable").and_then(Value::as_array);
+        for (j, sub) in subs.into_iter().flatten().enumerate() {
+            validate_selector_list(
+                sub.get("selectors"),
+                &format!("{path}.devices.requests[{i}].firstAvailable[{j}].selectors"),
+                stored,
+                errs,
+            );
+        }
+    }
+}
+
+/// CEL admission for DRA selectors. Creates use the fresh 1.33 environment.
+/// An unchanged DeviceClass selector list, and any update of an immutable
+/// claim or template spec, uses the stored environment.
+pub(crate) fn validate_expressions(kind: &str, obj: &Value, old: Option<&Value>) -> Vec<String> {
+    let mut errs = Vec::new();
+    match kind {
+        "DeviceClass" => {
+            let stored = old.is_some_and(|old| obj.pointer("/spec/selectors") == old.pointer("/spec/selectors"));
+            validate_selector_list(obj.pointer("/spec/selectors"), "spec.selectors", stored, &mut errs);
+        }
+        "ResourceClaim" => validate_claim_spec(obj.get("spec"), "spec", old.is_some(), &mut errs),
+        "ResourceClaimTemplate" => validate_claim_spec(obj.pointer("/spec/spec"), "spec.spec", old.is_some(), &mut errs),
+        _ => {}
+    }
+    errs
 }
 
 struct Request {
@@ -620,7 +723,7 @@ impl Claims {
                     if request.count.is_some() && used.contains(&id) {
                         continue;
                     }
-                    let env = device_env(id, device);
+                    let env = device_env(id, device)?;
                     let mut selected = true;
                     for program in &request.selectors {
                         match program.eval(&env)? {
@@ -1322,5 +1425,116 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("Dynamic Resource Allocation is disabled"), "{error}");
+    }
+
+    #[test]
+    fn dra_fresh_selector_rejects_normalized_semver() {
+        let api = api(None);
+        setup(&api);
+        let error = api
+            .create_object(
+                GROUP,
+                CLAIMS,
+                Some("default"),
+                json!({
+                    "metadata": {"name": "gpu"},
+                    "spec": {"devices": {"requests": [{
+                        "name": "gpu", "deviceClassName": "gpu.example.com",
+                        "selectors": [{"cel": {"expression": "isSemver('v1', true)"}}],
+                    }]}}
+                }),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("no matching overload for 'isSemver'"), "{error}");
+        let class = api.get_object(GROUP, "deviceclasses", "", "gpu.example.com").unwrap();
+        let mut changed = class.clone();
+        changed["spec"]["selectors"][0]["cel"]["expression"] = json!("isSemver('v1', true)");
+        let error = api.update_object(GROUP, "deviceclasses", changed).unwrap_err();
+        assert!(error.to_string().contains("no matching overload for 'isSemver'"), "{error}");
+        let mut kept = class.clone();
+        kept["metadata"]["labels"] = json!({"kept": "yes"});
+        api.update_object(GROUP, "deviceclasses", kept).unwrap();
+    }
+
+    #[test]
+    fn dra_stored_selector_evaluates_normalized_semver() {
+        let api = api(None);
+        setup(&api);
+        create(
+            &api,
+            GROUP,
+            "resourceslices",
+            None,
+            slice_with("gpus", vec![device("new", json!({"attributes": {"driverVersion": {"version": "1.2.0"}}}))]),
+        );
+        api.store()
+            .create(
+                ObjectKey::new(GROUP, CLAIMS, "default", "gpu"),
+                json!({
+                    "metadata": {"name": "gpu", "namespace": "default"},
+                    "spec": {"devices": {"requests": [{
+                        "name": "gpu", "deviceClassName": "gpu.example.com",
+                        "selectors": [{"cel": {"expression": "device.attributes['gpu.example.com'].driverVersion.isGreaterThan(semver('v1.0', true))"}}],
+                    }]}}
+                }),
+            )
+            .unwrap();
+        pod_for(&api, "consumer", &["gpu"]);
+        let bound = schedule(&api, "consumer");
+        assert_eq!(bound["spec"]["nodeName"], "node-b", "{}", message(&api, "consumer"));
+        let allocated = api.get_object(GROUP, CLAIMS, "default", "gpu").unwrap();
+        assert_eq!(allocated["status"]["allocation"]["devices"]["results"][0]["device"], "new");
+    }
+
+    #[test]
+    fn dra_absent_domain_is_present_for_has() {
+        let api = api(None);
+        setup(&api);
+        create(
+            &api,
+            GROUP,
+            "resourceslices",
+            None,
+            slice_with("gpus", vec![device("plain", json!({}))]),
+        );
+        claim(
+            &api,
+            "gpu",
+            json!({"devices": {"requests": [{
+                "name": "gpu", "deviceClassName": "gpu.example.com",
+                "selectors": [{"cel": {"expression": "has(device.attributes.vendor) && !has(device.attributes['vendor'].model)"}}],
+            }]}}),
+        );
+        pod_for(&api, "consumer", &["gpu"]);
+        let bound = schedule(&api, "consumer");
+        assert_eq!(bound["spec"]["nodeName"], "node-b", "{}", message(&api, "consumer"));
+        let allocated = api.get_object(GROUP, CLAIMS, "default", "gpu").unwrap();
+        assert_eq!(allocated["status"]["allocation"]["devices"]["results"][0]["device"], "plain");
+    }
+
+    #[test]
+    fn dra_unparseable_version_fails_before_the_selector() {
+        let api = api(None);
+        setup(&api);
+        create(
+            &api,
+            GROUP,
+            "resourceslices",
+            None,
+            slice_with("gpus", vec![device("bad", json!({"attributes": {"driverVersion": {"version": "v1.2.0"}}}))]),
+        );
+        claim(
+            &api,
+            "gpu",
+            json!({"devices": {"requests": [{
+                "name": "gpu", "deviceClassName": "gpu.example.com",
+                "selectors": [{"cel": {"expression": "!has(device.attributes['gpu.example.com'].driverVersion)"}}],
+            }]}}),
+        );
+        pod_for(&api, "consumer", &["gpu"]);
+        schedule(&api, "consumer");
+        assert!(api.get_object("", "pods", "default", "consumer").unwrap()["spec"]["nodeName"].is_null());
+        assert!(message(&api, "consumer").contains("parse semantic version"), "{}", message(&api, "consumer"));
+        assert!(api.get_object(GROUP, CLAIMS, "default", "gpu").unwrap().pointer("/status/allocation").is_none());
     }
 }

@@ -323,6 +323,22 @@ pub struct Checked {
     pub self_max: u64,
 }
 
+/// SemVer library visible in one Kubernetes 1.33.13 CEL environment.
+///
+/// The default compatibility version is 1.32. New CRD rules therefore have
+/// no SemVer library. Fresh DRA selectors still have library version 0
+/// (strict `semver` / `isSemver` only). Stored expressions, CRD and DRA,
+/// have library version 1, which adds the normalize overload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemverLib {
+    /// New CRD rules: `semver` is not declared.
+    Absent,
+    /// Fresh DRA selectors: strict one-argument parsing only.
+    Strict,
+    /// Stored expressions: `semver(text, normalize)` and `isSemver(text, normalize)`.
+    Normalize,
+}
+
 struct Checker<'a> {
     vars: &'a BTreeMap<String, Var>,
     scope: Vec<(String, Var)>,
@@ -330,6 +346,7 @@ struct Checker<'a> {
     types: HashMap<u32, Ty>,
     decls: HashMap<u32, Rc<Decl>>,
     refs: Vec<String>,
+    semver: SemverLib,
 }
 
 const TYPE_IDENTS: &[(&str, Ty)] = &[
@@ -671,6 +688,9 @@ impl Checker<'_> {
     fn call(&mut self, e: &Expr, target: Option<&Expr>, func: &str, args: &[Expr]) -> Ty {
         let recv = target.map(|t| self.check(t));
         let arg_types: Vec<Ty> = args.iter().map(|a| self.check(a)).collect();
+        if self.semver == SemverLib::Absent && matches!(func, "semver" | "isSemver" | "major" | "minor" | "patch") {
+            return self.err(e.pos, format!("undeclared reference to '{func}' (in container '')"));
+        }
         if !FUNCTIONS.contains(&func) {
             return self.err(e.pos, format!("undeclared reference to '{func}' (in container '')"));
         }
@@ -713,7 +733,12 @@ impl Checker<'_> {
             }
             _ => {}
         }
-        match call_type(recv.as_ref(), func, &arg_types) {
+        // Library version 0 has no normalize overload. Stored expressions do.
+        let strict_only = self.semver == SemverLib::Strict
+            && target.is_none()
+            && matches!(func, "semver" | "isSemver")
+            && args.len() == 2;
+        match if strict_only { None } else { call_type(recv.as_ref(), func, &arg_types) } {
             Some(t) => t,
             None => {
                 let types: Vec<String> = arg_types.iter().map(Ty::name).collect();
@@ -895,10 +920,15 @@ pub fn call_type(recv: Option<&Ty>, func: &str, args: &[Ty]) -> Option<Ty> {
     }
 }
 
-/// Type-check `program` with these variables. Errors are rendered the
-/// cel-go way (`ERROR: <input>:1:5: undefined field 'foo'` ...).
+/// Type-check `program` as a newly submitted CRD rule (no SemVer library).
 pub fn check(program: &Program, vars: &BTreeMap<String, Var>) -> Result<Checked, String> {
-    let mut c = Checker { vars, scope: Vec::new(), errors: Vec::new(), types: HashMap::new(), decls: HashMap::new(), refs: Vec::new() };
+    check_with(program, vars, SemverLib::Absent)
+}
+
+/// Type-check `program` with these variables and this SemVer library.
+/// Errors are rendered the cel-go way (`ERROR: <input>:1:5: undefined field 'foo'` ...).
+pub fn check_with(program: &Program, vars: &BTreeMap<String, Var>, semver: SemverLib) -> Result<Checked, String> {
+    let mut c = Checker { vars, scope: Vec::new(), errors: Vec::new(), types: HashMap::new(), decls: HashMap::new(), refs: Vec::new(), semver };
     let result = c.check(&program.root);
     if !c.errors.is_empty() {
         c.errors.sort_by_key(|e| e.pos);
