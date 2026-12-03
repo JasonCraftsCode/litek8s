@@ -22,11 +22,10 @@ use hyper::header::{CONTENT_TYPE, HeaderValue, USER_AGENT};
 use hyper::{Request, Response, StatusCode};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
 use super::rbac::{Attributes, UserInfo, attributes_of};
-use super::server::{ApiError, Body, MAX_BODY_BYTES, full, random_uid};
+use super::server::{ApiError, Body, MAX_BODY_BYTES, first_query_bool, first_query_value, full, random_uid};
 use file::LogFile;
 use policy::{Level, Policy, Selection, Stage};
 
@@ -128,12 +127,6 @@ impl Stats {
 struct WriteEvent {
     event: Event,
     written: Option<oneshot::Sender<bool>>,
-}
-
-enum Queued {
-    Accepted(oneshot::Receiver<bool>),
-    Full(Event),
-    Closed,
 }
 
 impl Audit {
@@ -246,44 +239,6 @@ impl Audit {
             self.stats.dropped.fetch_add(1, Relaxed);
             self.stats.error(error);
         }
-    }
-
-    /// Queue `event`. `Accepted` means the sink has the item. `Full` returns
-    /// it so the caller can wait without dropping the only copy on cancel.
-    fn try_queue(&self, event: Event) -> Queued {
-        let (written, wait) = oneshot::channel();
-        match self.writer.try_send(WriteEvent {
-            event,
-            written: Some(written),
-        }) {
-            Ok(()) => {
-                self.stats.events.fetch_add(1, Relaxed);
-                Queued::Accepted(wait)
-            }
-            Err(TrySendError::Full(pending)) => Queued::Full(pending.event),
-            Err(TrySendError::Closed(_)) => {
-                self.stats.error("writer stopped");
-                Queued::Closed
-            }
-        }
-    }
-
-    async fn queue_when_full(&self, event: Event) -> Option<oneshot::Receiver<bool>> {
-        let (written, wait) = oneshot::channel();
-        if self
-            .writer
-            .send(WriteEvent {
-                event,
-                written: Some(written),
-            })
-            .await
-            .is_err()
-        {
-            self.stats.error("writer stopped");
-            return None;
-        }
-        self.stats.events.fetch_add(1, Relaxed);
-        Some(wait)
     }
 
     #[cfg(test)]
@@ -519,7 +474,8 @@ impl RequestAudit {
         user: Option<&UserInfo>,
         auth_failure: Option<String>,
     ) -> bool {
-        let attrs = audit_attributes(method, path, query);
+        let raw_query = self.uri.split_once('?').map(|(_, query)| query).unwrap_or("");
+        let attrs = audit_attributes(method, path, query, raw_query);
         let Some(selection) = self.audit.policy.select(&attrs, user) else {
             return true;
         };
@@ -529,8 +485,7 @@ impl RequestAudit {
         // otherwise record ResponseComplete while the stream stays open. A form
         // body is not available yet; `observe_parsed_log_follow` applies it
         // once the handler's parser has seen the bounded body.
-        let raw_query = self.uri.split_once('?').map(|(_, query)| query).unwrap_or("");
-        let builtin_log_follow = path.trim_end_matches('/') == "/litek8s/v1/logs"
+        let builtin_log_follow = path == "/litek8s/v1/logs"
             && crate::obs::api::Params::parse(raw_query, b"", "").is_follow();
         let long_running = !failed_authentication
             && (builtin_log_follow
@@ -968,7 +923,7 @@ fn new_id() -> HeaderValue {
     HeaderValue::from_str(&random_uid()).unwrap()
 }
 
-fn audit_attributes(method: &str, path: &str, query: &HashMap<String, String>) -> Attributes {
+fn audit_attributes(method: &str, path: &str, query: &HashMap<String, String>, raw_query: &str) -> Attributes {
     let mut attrs = attributes_of(method, path, query);
     if !attrs.resource_request {
         attrs.verb = method.to_ascii_lowercase();
@@ -977,13 +932,17 @@ fn audit_attributes(method: &str, path: &str, query: &HashMap<String, String>) -
         // has none. RBAC may already have copied a raw single-term
         // `metadata.name` value; stock unescapes it and rejects names that
         // are not valid path segments before `resourceNames` can match.
-        if matches!(attrs.verb.as_str(), "list" | "watch") && path_object_name(path).is_empty() {
+        let (path_name, prefix_watch) = path_object_name(path);
+        if matches!(attrs.verb.as_str(), "list" | "watch") && path_name.is_empty() {
             attrs.name.clear();
-            if let Some(selector) = query.get("fieldSelector")
-                && let Some(name) = super::selector::FieldSelector::stock_exact_name(selector)
-                && valid_path_segment_name(&name)
-            {
-                attrs.name = name;
+            if !prefix_watch {
+                attrs.verb = if first_query_bool(raw_query, "watch") { "watch" } else { "list" }.into();
+                if let Some(selector) = first_query_value(raw_query, "fieldSelector")
+                    && let Some(name) = super::selector::FieldSelector::stock_exact_name(&selector)
+                    && valid_path_segment_name(&name)
+                {
+                    attrs.name = name;
+                }
             }
         }
         if method == "GET"
@@ -1000,8 +959,8 @@ fn audit_attributes(method: &str, path: &str, query: &HashMap<String, String>) -
     attrs
 }
 
-/// Object name from the URL, before the field-selector shortcut in RBAC.
-fn path_object_name(path: &str) -> String {
+/// Object name from the URL and whether the watch verb itself is in the path.
+fn path_object_name(path: &str) -> (&str, bool) {
     let parts: Vec<&str> = path
         .trim_matches('/')
         .split('/')
@@ -1010,9 +969,10 @@ fn path_object_name(path: &str) -> String {
     let mut rest: &[&str] = match parts.as_slice() {
         ["api", _, rest @ ..] => rest,
         ["apis", _, _, rest @ ..] => rest,
-        _ => return String::new(),
+        _ => return ("", false),
     };
-    if rest.first() == Some(&"watch") {
+    let prefix_watch = rest.first() == Some(&"watch");
+    if prefix_watch {
         rest = rest.get(1..).unwrap_or(&[]);
     }
     if rest.first() == Some(&"namespaces") && rest.len() > 1 {
@@ -1020,7 +980,7 @@ fn path_object_name(path: &str) -> String {
             rest = &rest[2..];
         }
     }
-    rest.get(1).unwrap_or(&"").to_string()
+    (rest.get(1).copied().unwrap_or_default(), prefix_watch)
 }
 
 /// `path.IsValidPathSegmentName` from Kubernetes v1.33.13: not `.` or `..`,
@@ -1049,28 +1009,27 @@ impl Completion {
     /// this owner before the acknowledgement await, which is the window where
     /// the sink already has the item.
     async fn deliver(&mut self, audit: &Audit, stage: Stage, terminal: bool) {
-        let event = {
-            let record = self.record.as_mut().unwrap();
-            record.event.set_stage(stage);
-            record.event.clone()
-        };
-        let ack = match audit.try_queue(event) {
-            Queued::Accepted(ack) => Some(ack),
-            Queued::Closed => None,
-            Queued::Full(event) => audit.queue_when_full(event).await,
-        };
-        if let Some(ack) = ack {
+        self.record.as_mut().unwrap().event.set_stage(stage);
+        let Ok(permit) = audit.writer.reserve().await else {
+            audit.stats.error("writer stopped");
             if terminal {
                 self.settle();
-            } else {
-                self.started_accepted = true;
             }
-            #[cfg(test)]
-            audit.pause_after_accept().await;
-            let _ = ack.await;
-        } else if terminal {
-            self.settle();
-        }
+            return;
+        };
+        let event = if terminal {
+            self.settled = true;
+            self.record.take().unwrap().event
+        } else {
+            self.started_accepted = true;
+            self.record.as_ref().unwrap().event.clone()
+        };
+        let (written, ack) = oneshot::channel();
+        permit.send(WriteEvent { event, written: Some(written) });
+        audit.stats.events.fetch_add(1, Relaxed);
+        #[cfg(test)]
+        audit.pause_after_accept().await;
+        let _ = ack.await;
     }
 }
 
@@ -1173,50 +1132,66 @@ mod tests {
     fn audit_attributes_extracts_exact_name_from_valid_multi_term_selector() {
         let query = |selector: &str| HashMap::from([("fieldSelector".into(), selector.into())]);
         let path = "/api/v1/namespaces/default/pods";
+        let resolve = |path: &str, selector: &str| audit_attributes(
+            "GET", path, &query(selector), &format!("fieldSelector={selector}")
+        );
 
-        let multi = audit_attributes("GET", path, &query("metadata.name=target,status.phase=Running"));
+        let multi = resolve(path, "metadata.name=target,status.phase=Running");
         assert_eq!(multi.name, "target");
         // Unrelated RBAC attribute extraction stays unchanged.
         assert_eq!(attributes_of("GET", path, &query("metadata.name=target,status.phase=Running")).name, "");
 
-        let reordered = audit_attributes("GET", path, &query("status.phase=Running,metadata.name==target"));
+        let reordered = resolve(path, "status.phase=Running,metadata.name==target");
         assert_eq!(reordered.name, "target");
 
-        let invalid = audit_attributes("GET", path, &query("metadata.name=target,not-a-selector"));
+        let invalid = resolve(path, "metadata.name=target,not-a-selector");
         assert_eq!(invalid.name, "");
 
-        let negated = audit_attributes("GET", path, &query("metadata.name!=target,status.phase=Running"));
+        let negated = resolve(path, "metadata.name!=target,status.phase=Running");
         assert_eq!(negated.name, "");
 
-        let escaped = audit_attributes("GET", path, &query(r"metadata.name=target,status.phase=a\,b"));
+        let escaped = resolve(path, r"metadata.name=target,status.phase=a\,b");
         assert_eq!(escaped.name, "target");
-        let escaped_name = audit_attributes("GET", path, &query(r"status.phase=Running,metadata.name=a\,b"));
+        let escaped_name = resolve(path, r"status.phase=Running,metadata.name=a\,b");
         assert_eq!(escaped_name.name, "a,b");
-        let bad_escape = audit_attributes("GET", path, &query(r"metadata.name=target,status.phase=a\x"));
+        let bad_escape = resolve(path, r"metadata.name=target,status.phase=a\x");
         assert_eq!(bad_escape.name, "");
 
         // A single term is what RBAC copies raw. Audit still unescapes it.
-        let escaped_equals = audit_attributes("GET", path, &query(r"metadata.name=a\=b"));
+        let escaped_equals = resolve(path, r"metadata.name=a\=b");
         assert_eq!(escaped_equals.name, "a=b");
         assert_eq!(
             attributes_of("GET", path, &query(r"metadata.name=a\=b")).name,
             r"a\=b"
         );
         assert_eq!(
-            audit_attributes("GET", path, &query("metadata.name=名前")).name,
+            resolve(path, "metadata.name=名前").name,
             "名前"
         );
         for bad in [".", "..", "a/b", "a%b"] {
             assert_eq!(
-                audit_attributes("GET", path, &query(&format!("metadata.name={bad}"))).name,
+                resolve(path, &format!("metadata.name={bad}")).name,
                 "",
                 "{bad}"
             );
         }
         let named = "/api/v1/watch/namespaces/default/pods/web";
-        let kept = audit_attributes("GET", named, &query("metadata.name=other"));
+        let kept = resolve(named, "metadata.name=other");
         assert_eq!(kept.verb, "watch");
         assert_eq!(kept.name, "web");
+
+        let legacy = resolve("/api/v1/watch/pods", r"metadata.name=a\=b");
+        assert_eq!(legacy.verb, "watch");
+        assert!(legacy.name.is_empty());
+
+        let first = audit_attributes(
+            "GET",
+            path,
+            &query("metadata.name=wrong"),
+            "watch=true&watch=false&fieldSelector=metadata.name%3Dfirst&fieldSelector=metadata.name%3Dwrong",
+        );
+        assert_eq!(first.verb, "watch");
+        assert_eq!(first.name, "first");
     }
 
     #[test]

@@ -73,7 +73,8 @@ pub(crate) async fn log(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req) 
     let uid = util::uid(&pod);
     let truthy = |k: &str| matches!(req.q(k), Some("true" | "1"));
     let num = |k: &str| req.q(k).and_then(|v| v.parse::<i64>().ok());
-    let (follow, previous, timestamps) = (truthy("follow"), truthy("previous"), truthy("timestamps"));
+    let follow = super::server::first_query_bool(req.raw_query(), "follow");
+    let (previous, timestamps) = (truthy("previous"), truthy("timestamps"));
     let (tail_lines, since_seconds, limit_bytes) = (num("tailLines"), num("sinceSeconds"), num("limitBytes"));
     let mut handle = state
         .hub

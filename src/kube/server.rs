@@ -1421,14 +1421,25 @@ fn text_response(body: &'static str) -> Response<Body> {
 }
 
 fn parse_query(raw: Option<&str>) -> HashMap<String, String> {
-    raw.unwrap_or_default()
+    query_pairs(raw.unwrap_or_default()).collect()
+}
+
+fn query_pairs(raw: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    raw
         .split('&')
         .filter(|p| !p.is_empty())
         .map(|pair| {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             (percent_decode(k), percent_decode(v))
         })
-        .collect()
+}
+
+pub(super) fn first_query_value(raw: &str, key: &str) -> Option<String> {
+    query_pairs(raw).find_map(|(name, value)| (name == key).then_some(value))
+}
+
+pub(super) fn first_query_bool(raw: &str, key: &str) -> bool {
+    first_query_value(raw, key).is_some_and(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -1573,7 +1584,7 @@ async fn handle_http(
     let content_type = header(CONTENT_TYPE);
     // The log handler's follow bit, including a form body. Query values still
     // win. The body stays out of the audit event.
-    if path.trim_end_matches('/') == "/litek8s/v1/logs"
+    if path == "/litek8s/v1/logs"
         && let Some(audit) = &mut audit
     {
         let follow = crate::obs::api::Params::parse(parts.uri.query().unwrap_or(""), &body, &content_type).is_follow();
@@ -5434,6 +5445,21 @@ mod tests {
         assert_eq!(q["labelSelector"], "app=web,tier in (a)");
         assert_eq!(q["watch"], "true");
         assert_eq!(q["x"], "");
+    }
+
+    #[test]
+    fn kubernetes_query_booleans_use_the_first_value() {
+        for (query, expected) in [
+            ("", false),
+            ("follow=true&follow=false", true),
+            ("follow=false&follow=true", false),
+            ("follow=0", false),
+            ("follow=FaLsE", false),
+            ("follow=TRUE", true),
+            ("follow=", true),
+        ] {
+            assert_eq!(first_query_bool(query, "follow"), expected, "{query}");
+        }
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use chrono::{Duration, NaiveDateTime, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 
 pub(super) const DEFAULT_MAX_SIZE_MIB: u64 = 100;
 const BACKUP_TIMESTAMP: &str = "%Y-%m-%dT%H-%M-%S%.3f";
@@ -19,6 +19,7 @@ pub(super) struct LogFile {
     max_bytes: u64,
     max_backups: usize,
     max_age: Option<Duration>,
+    last_rotation: Option<DateTime<Utc>>,
     /// Set when retention still has to succeed. A rotation sets it as soon
     /// as the previous file is renamed, including when the replacement file
     /// cannot be opened. Startup cleanup sets it when that first pass fails.
@@ -54,6 +55,7 @@ impl LogFile {
             max_bytes,
             max_backups,
             max_age,
+            last_rotation: newest_backup(path),
             pending_prune: false,
         };
         let prune_error = match prune(&log) {
@@ -136,7 +138,10 @@ impl LogFile {
 
     fn rotate_reopening(&mut self, reopen: impl FnOnce(&Path) -> io::Result<(File, u64)>) -> io::Result<()> {
         let (prefix, suffix) = backup_parts(&self.path);
-        let mut stamp = Utc::now();
+        // A short burst can rotate more than once within one millisecond.
+        // Count pruning can free a lower timestamp before the next rename.
+        let now = Utc::now();
+        let mut stamp = self.last_rotation.map_or(now, |last| now.max(last + Duration::milliseconds(1)));
         loop {
             let mut name = prefix.clone();
             name.push(stamp.format(BACKUP_TIMESTAMP).to_string());
@@ -144,6 +149,7 @@ impl LogFile {
             let backup = self.path.with_file_name(name);
             if !backup.try_exists()? {
                 fs::rename(&self.path, backup)?;
+                self.last_rotation = Some(stamp);
                 break;
             }
             stamp += Duration::milliseconds(1);
@@ -194,6 +200,17 @@ impl LogFile {
         }
         Ok(())
     }
+}
+
+fn newest_backup(path: &Path) -> Option<DateTime<Utc>> {
+    let (prefix, suffix) = backup_parts(path);
+    fs::read_dir(parent(path))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| backup_timestamp(&entry.file_name(), &prefix, &suffix))
+        .map(|stamp| stamp.and_utc())
+        .max()
 }
 
 fn open_append(path: &Path) -> io::Result<(File, u64)> {
@@ -269,6 +286,25 @@ mod tests {
             .collect::<io::Result<Vec<_>>>()?;
         contents.sort();
         assert_eq!(contents, ["four\n", "three\n", "unrelated\n"]);
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_after_reopen_keeps_order_when_the_wall_clock_is_behind() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("audit.jsonl");
+        let later = Utc::now() + Duration::hours(1);
+        let previous = dir.path().join(format!("audit-{}.jsonl", later.format(BACKUP_TIMESTAMP)));
+        fs::write(&previous, "old\n")?;
+        fs::write(&path, "rotate-me\n")?;
+
+        let (mut log, _) = LogFile::open(&path, 10, 1, None)?;
+        assert!(log.write(b"next\n")?.is_none());
+        assert!(!previous.exists());
+        let appends = fs::read_dir(dir.path())?
+            .map(|entry| fs::read_to_string(entry?.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        assert!(appends.iter().any(|entry| entry == "rotate-me\n"));
         Ok(())
     }
 
