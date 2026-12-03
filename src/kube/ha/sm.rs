@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::log::SnapshotNotifier;
-use super::types::{Applied, Command, EVENT_GUARD_GENERATION, ServerNode, TypeConfig, event_guard_generation};
+use super::types::{Applied, Command, EVENT_GUARD_GENERATION, Entry, ServerNode, TypeConfig, event_guard_generation};
 use crate::kube::encryption::Encryption;
 use crate::kube::store::{self, ObjectKey, Store, StoreError};
 
@@ -429,7 +429,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
 
     async fn apply<I>(&mut self, entries: I) -> Result<Vec<Applied>, StorageError<NodeId>>
     where
-        I: IntoIterator<Item = openraft::Entry<TypeConfig>> + Send,
+        I: IntoIterator<Item = Entry> + Send,
         I::IntoIter: Send,
     {
         let mut out = Vec::new();
@@ -441,8 +441,8 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     self.membership = StoredMembership::new(Some(entry.log_id), m);
                     out.push(Applied(None));
                 }
-                EntryPayload::Normal(cmd) => {
-                    let result = self.apply_command(entry.log_id.index, entry.log_id.leader_id.term, cmd);
+                EntryPayload::Normal(proposal) => {
+                    let result = self.apply_command(entry.log_id.index, entry.log_id.leader_id.term, proposal.command);
                     out.push(Applied(Some(result)));
                 }
             }
@@ -569,7 +569,7 @@ mod tests {
     use super::super::test_encryption;
     use super::*;
     use crate::kube::store::{Mutation, MutationKind};
-    use openraft::{CommittedLeaderId, Entry};
+    use openraft::CommittedLeaderId;
     use serde_json::json;
 
     fn cmd(session: u64, seq: u64, kind: MutationKind, name: &str, expected: Option<u64>, value: Option<i64>) -> Command {
@@ -625,10 +625,10 @@ mod tests {
         Ok(())
     }
 
-    fn entries(cmds: Vec<Command>, from: u64) -> Vec<Entry<TypeConfig>> {
+    fn entries(cmds: Vec<Command>, from: u64) -> Vec<Entry> {
         cmds.into_iter()
             .enumerate()
-            .map(|(i, c)| Entry { log_id: LogId::new(CommittedLeaderId::new(1, 1), from + i as u64), payload: EntryPayload::Normal(c) })
+            .map(|(i, c)| Entry { log_id: LogId::new(CommittedLeaderId::new(1, 1), from + i as u64), payload: EntryPayload::Normal(c.into()) })
             .collect()
     }
 
@@ -941,11 +941,11 @@ mod tests {
         sm.apply(entries(vec![cmd(1, 1, MutationKind::Create, "a", None, Some(1))], 1)).await.unwrap();
         let mut same_term = cmd(1, 2, MutationKind::Update, "a", Some(1), Some(2));
         same_term.mutation.term = Some(1);
-        let ok = sm.apply(vec![Entry { log_id: LogId::new(CommittedLeaderId::new(1, 1), 2), payload: EntryPayload::Normal(same_term) }]).await.unwrap();
+        let ok = sm.apply(vec![Entry { log_id: LogId::new(CommittedLeaderId::new(1, 1), 2), payload: EntryPayload::Normal(same_term.into()) }]).await.unwrap();
         assert!(ok[0].0.as_ref().unwrap().is_ok());
         let mut later = cmd(1, 3, MutationKind::Update, "a", None, Some(3));
         later.mutation.term = Some(1);
-        let conflict = sm.apply(vec![Entry { log_id: LogId::new(CommittedLeaderId::new(9, 9), 3), payload: EntryPayload::Normal(later) }]).await.unwrap();
+        let conflict = sm.apply(vec![Entry { log_id: LogId::new(CommittedLeaderId::new(9, 9), 3), payload: EntryPayload::Normal(later.into()) }]).await.unwrap();
         assert!(matches!(conflict[0].0, Some(Err(StoreError::Conflict))));
         assert_eq!(store.get(&ObjectKey::new("", "configmaps", "default", "a")).unwrap()["data"]["v"], "2");
     }

@@ -1,6 +1,9 @@
 //! The Raft type configuration of the replicated object store.
 
-use openraft::{Entry, EntryPayload};
+use std::fmt;
+
+use openraft::entry::{FromAppData, RaftEntry, RaftPayload};
+use openraft::{EntryPayload, LogId, Membership, MessageSummary, RaftLogId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,9 +26,9 @@ pub fn mutation_generation(mutation: &Mutation) -> u32 {
     }
 }
 
-pub fn entry_generation(entry: &Entry<TypeConfig>) -> u32 {
+pub fn entry_generation(entry: &Entry) -> u32 {
     match &entry.payload {
-        EntryPayload::Normal(command) => mutation_generation(&command.mutation),
+        EntryPayload::Normal(proposal) => mutation_generation(&proposal.command.mutation),
         _ => 0,
     }
 }
@@ -105,6 +108,27 @@ mod tests {
     }
 
     #[test]
+    fn guarded_entry_keeps_legacy_wire_format() -> anyhow::Result<()> {
+        use openraft::CommittedLeaderId;
+        use serde_json::json;
+
+        let key = ObjectKey::new("", "configmaps", "default", "test");
+        let mut mutation = Mutation::new(MutationKind::Create, key, Some(json!({"data": {"x": "1"}})), None).unwrap();
+        mutation.term = Some(4);
+        let command = Command { session: 1, seq: 1, acked: 1, mutation };
+        let log_id = LogId::new(CommittedLeaderId::new(4, 1), 2);
+        let historical = json!({"log_id": log_id, "payload": {"Normal": command}});
+        let mut entry = Entry::from_app_data(Proposal { command, proposing_term: Some(4) });
+        entry.set_log_id(&log_id);
+        assert_eq!(serde_json::to_value(&entry)?, historical);
+
+        let restored: Entry = serde_json::from_str(&historical.to_string())?;
+        assert_eq!(serde_json::to_value(&restored)?, historical);
+        assert!(matches!(restored.payload, EntryPayload::Normal(Proposal { proposing_term: None, .. })));
+        Ok(())
+    }
+
+    #[test]
     fn parent_capabilities_are_independent() {
         let event_only = ServerNode { enforces_precondition: true, ..Default::default() };
         let scale_only = ServerNode { mutation: MULTI_MUTATION_GUARD, ..Default::default() };
@@ -153,17 +177,90 @@ pub struct Command {
     pub mutation: Mutation,
 }
 
+/// The term of the leader's capability check is local to the submission.
+/// Normal entries still encode exactly the original Command on disk and wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Proposal {
+    pub command: Command,
+    #[serde(skip)]
+    pub proposing_term: Option<u64>,
+}
+
+impl From<Command> for Proposal {
+    fn from(command: Command) -> Self {
+        Self { command, proposing_term: None }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entry {
+    pub log_id: LogId<u64>,
+    pub payload: EntryPayload<TypeConfig>,
+}
+
+impl fmt::Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.log_id, self.payload.summary())
+    }
+}
+
+impl RaftLogId<u64> for Entry {
+    fn get_log_id(&self) -> &LogId<u64> {
+        &self.log_id
+    }
+
+    fn set_log_id(&mut self, log_id: &LogId<u64>) {
+        self.log_id = *log_id;
+        if let EntryPayload::Normal(proposal) = &self.payload
+            && proposal.proposing_term.is_some_and(|term| term != log_id.leader_id.term)
+        {
+            // OpenRaft assigns the log ID in the same core operation that
+            // accepts a client write. Across terms, the local membership lock
+            // could not protect the check. Append a legacy-compatible blank
+            // so the unchecked command cannot enter the log.
+            self.payload = EntryPayload::Blank;
+        }
+    }
+}
+
+impl RaftPayload<u64, ServerNode> for Entry {
+    fn is_blank(&self) -> bool {
+        self.payload.is_blank()
+    }
+
+    fn get_membership(&self) -> Option<&Membership<u64, ServerNode>> {
+        self.payload.get_membership()
+    }
+}
+
+impl RaftEntry<u64, ServerNode> for Entry {
+    fn new_blank(log_id: LogId<u64>) -> Self {
+        Self { log_id, payload: EntryPayload::Blank }
+    }
+
+    fn new_membership(log_id: LogId<u64>, membership: Membership<u64, ServerNode>) -> Self {
+        Self { log_id, payload: EntryPayload::Membership(membership) }
+    }
+}
+
+impl FromAppData<Proposal> for Entry {
+    fn from_app_data(proposal: Proposal) -> Self {
+        Self { log_id: LogId::default(), payload: EntryPayload::Normal(proposal) }
+    }
+}
+
 /// What applying an entry gave: `None` for blank and membership entries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Applied(pub Option<Result<Value, StoreError>>);
 
 openraft::declare_raft_types!(
     pub TypeConfig:
-        D            = Command,
+        D            = Proposal,
         R            = Applied,
         NodeId       = u64,
         Node         = ServerNode,
-        Entry        = openraft::Entry<TypeConfig>,
+        Entry        = Entry,
         SnapshotData = tokio::fs::File,
         Responder    = openraft::impls::OneshotResponder<TypeConfig>,
         AsyncRuntime = openraft::TokioRuntime,

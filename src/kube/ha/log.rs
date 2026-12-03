@@ -24,11 +24,11 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Context, ensure};
 use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
-use openraft::{Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, StorageError, StorageIOError, Vote};
+use openraft::{EntryPayload, ErrorSubject, ErrorVerb, LogId, StorageError, StorageIOError, Vote};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::types::{Command, TypeConfig};
+use super::types::{Command, Entry, TypeConfig};
 use crate::kube::encryption::{self, Encryption};
 
 /// Start a new segment once the current one is this large.
@@ -46,10 +46,11 @@ fn log_err(e: impl std::error::Error + 'static) -> StorageError<NodeId> {
     io_err(ErrorSubject::Logs, ErrorVerb::Write, e)
 }
 
-fn encode_entry(entry: &Entry<TypeConfig>, encryption: Option<&Encryption>) -> anyhow::Result<Vec<u8>> {
-    if let (Some(encryption), EntryPayload::Normal(command)) = (encryption, &entry.payload)
-        && encryption.encrypts(&command.mutation.key)
+fn encode_entry(entry: &Entry, encryption: Option<&Encryption>) -> anyhow::Result<Vec<u8>> {
+    if let (Some(encryption), EntryPayload::Normal(proposal)) = (encryption, &entry.payload)
+        && encryption.encrypts(&proposal.command.mutation.key)
     {
+        let command = &proposal.command;
         let mut payload = SEALED_ENTRY_V1.to_vec();
         serde_json::to_writer(&mut payload, &entry.log_id)?;
         let record = encryption
@@ -62,7 +63,7 @@ fn encode_entry(entry: &Entry<TypeConfig>, encryption: Option<&Encryption>) -> a
     Ok(serde_json::to_vec(entry)?)
 }
 
-fn decode_entry(payload: &[u8], encryption: Option<&Encryption>) -> anyhow::Result<Entry<TypeConfig>> {
+fn decode_entry(payload: &[u8], encryption: Option<&Encryption>) -> anyhow::Result<Entry> {
     if payload.first() == Some(&encryption::MARKER) {
         let versioned = payload
             .strip_prefix(SEALED_ENTRY_V1)
@@ -80,12 +81,12 @@ fn decode_entry(payload: &[u8], encryption: Option<&Encryption>) -> anyhow::Resu
         );
         return Ok(Entry {
             log_id,
-            payload: EntryPayload::Normal(command),
+            payload: EntryPayload::Normal(command.into()),
         });
     }
-    let entry: Entry<TypeConfig> = serde_json::from_slice(payload)?;
-    if let (Some(encryption), EntryPayload::Normal(command)) = (encryption, &entry.payload) {
-        encryption.check_plaintext(&command.mutation.key)?;
+    let entry: Entry = serde_json::from_slice(payload)?;
+    if let (Some(encryption), EntryPayload::Normal(proposal)) = (encryption, &entry.payload) {
+        encryption.check_plaintext(&proposal.command.mutation.key)?;
     }
     Ok(entry)
 }
@@ -119,7 +120,7 @@ fn is_torn_frame(tail: &[u8], offset: usize, expected_index: u64) -> bool {
             let mut ids = serde_json::Deserializer::from_slice(fields).into_iter::<LogId<NodeId>>();
             ids.next().is_some_and(|id| id.is_ok_and(|id| id.index == expected_index))
                 && fields[ids.byte_offset()..].starts_with(b",\"payload\":")
-                && serde_json::from_slice::<Entry<TypeConfig>>(written).is_err_and(|e| e.is_eof())
+                && serde_json::from_slice::<Entry>(written).is_err_and(|e| e.is_eof())
         }
         Some(&encryption::MARKER) => {
             let Some((id, envelope)) = written
@@ -468,7 +469,7 @@ impl LogStore {
     }
 
     /// Lay out `entries` in the log (in memory) and queue their write.
-    fn queue_entries(&self, entries: impl IntoIterator<Item = Entry<TypeConfig>>, done: Done) -> Result<(), StorageError<NodeId>> {
+    fn queue_entries(&self, entries: impl IntoIterator<Item = Entry>, done: Done) -> Result<(), StorageError<NodeId>> {
         // Encode the whole batch before changing the index or active offsets.
         let entries = entries
             .into_iter()
@@ -751,7 +752,7 @@ impl Inner {
     }
 }
 
-fn read_entries(sources: Vec<Source>, encryption: Option<&Encryption>) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+fn read_entries(sources: Vec<Source>, encryption: Option<&Encryption>) -> Result<Vec<Entry>, StorageError<NodeId>> {
     let mut out = Vec::with_capacity(sources.len());
     for source in sources {
         let (bytes, log_id): (std::borrow::Cow<'_, [u8]>, _) = match source {
@@ -776,7 +777,7 @@ fn bounds<RB: RangeBounds<u64>>(range: &RB) -> (Bound<u64>, Bound<u64>) {
 }
 
 impl RaftLogReader<TypeConfig> for LogReader {
-    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(&mut self, range: RB) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(&mut self, range: RB) -> Result<Vec<Entry>, StorageError<NodeId>> {
         let (s, e) = bounds(&range);
         let sources = self.inner.lock().unwrap().read_range(s, e);
         read_entries(sources, self.encryption.as_deref())
@@ -784,7 +785,7 @@ impl RaftLogReader<TypeConfig> for LogReader {
 }
 
 impl RaftLogReader<TypeConfig> for LogStore {
-    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(&mut self, range: RB) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(&mut self, range: RB) -> Result<Vec<Entry>, StorageError<NodeId>> {
         let (s, e) = bounds(&range);
         let sources = self.inner.lock().unwrap().read_range(s, e);
         read_entries(sources, self.encryption.as_deref())
@@ -872,7 +873,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 
     async fn append<I>(&mut self, entries: I, callback: LogFlushed<TypeConfig>) -> Result<(), StorageError<NodeId>>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + Send,
+        I: IntoIterator<Item = Entry> + Send,
         I::IntoIter: Send,
     {
         self.queue_entries(entries, Done::Raft(callback))
@@ -933,11 +934,11 @@ mod tests {
     use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
     use serde_json::json;
 
-    fn entry(term: u64, index: u64) -> Entry<TypeConfig> {
+    fn entry(term: u64, index: u64) -> Entry {
         Entry { log_id: LogId::new(CommittedLeaderId::new(term, 1), index), payload: EntryPayload::Blank }
     }
 
-    async fn append(log: &mut LogStore, entries: Vec<Entry<TypeConfig>>) {
+    async fn append(log: &mut LogStore, entries: Vec<Entry>) {
         let (tx, rx) = mpsc::channel();
         log.queue_entries(entries, Done::Test(tx)).unwrap();
         rx.recv().unwrap().unwrap();
@@ -986,16 +987,16 @@ mod tests {
                     Some(11),
                 )
                 .unwrap(),
-            }),
+            }.into()),
         };
-        let mut expected: Vec<Entry<TypeConfig>> = vec![
+        let mut expected: Vec<Entry> = vec![
             cmd(1, "secrets", "legacy-visible"),
             cmd(2, "secrets", "old-confidential"),
             cmd(3, "secrets", "new-confidential"),
             cmd(4, "configmaps", "public-visible"),
         ];
-        let EntryPayload::Normal(command) = &mut expected[2].payload else { unreachable!() };
-        command.mutation.term = Some(2);
+        let EntryPayload::Normal(proposal) = &mut expected[2].payload else { unreachable!() };
+        proposal.command.mutation.term = Some(2);
         for (policy, range) in [(None, 0..1), (Some(old.clone()), 1..2), (Some(rotated.clone()), 2..4)] {
             let mut log = LogStore::open_with_encryption(dir.path(), policy, None).unwrap();
             append(&mut log, expected[range].to_vec()).await;
@@ -1143,7 +1144,7 @@ mod tests {
                 None,
             )
             .unwrap(),
-        });
+        }.into());
         for policy in [None, Some(test_encryption(&[("local", 1)], false))] {
             let dir = tempfile::tempdir().unwrap();
             let open = || LogStore::open_with_encryption(dir.path(), policy.clone(), None);

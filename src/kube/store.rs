@@ -790,6 +790,16 @@ impl Store {
         check_service_ports(&self.inner.lock().unwrap(), key, Some(object))
     }
 
+    /// Check a replicated write against one allocation snapshot. A create
+    /// cannot use the existing object's allocation even if it is soon deleted.
+    pub(super) fn check_service_write_ports(&self, mutation: &Mutation, object: &Value) -> Result<bool, StoreError> {
+        let inner = self.inner.lock().unwrap();
+        if mutation.kind == MutationKind::Create && inner.objects.contains_key(&mutation.key) {
+            return Err(StoreError::AlreadyExists);
+        }
+        check_service_ports(&inner, &mutation.key, Some(object))
+    }
+
     pub fn create(&self, key: ObjectKey, object: Value) -> Result<Value, StoreError> {
         self.create_fenced(key, object, CommitFence::default())
     }
