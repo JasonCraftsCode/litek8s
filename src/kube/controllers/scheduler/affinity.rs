@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::PodsByNode;
 use super::s;
+use crate::kube::controllers::util::is_terminal;
 use crate::kube::selector::LabelSelector;
 use crate::kube::server::ApiState;
 
@@ -168,7 +169,7 @@ impl<'a> Cycle<'a> {
                     .filter_map(move |weighted| {
                         Some((
                             Term::parse(weighted.get("podAffinityTerm")?, ns),
-                            weighted.get("weight")?.as_i64()? * sign,
+                            signed_weight(weighted.get("weight")?, sign)?,
                         ))
                     })
             })
@@ -185,12 +186,17 @@ impl<'a> Cycle<'a> {
                 continue;
             }
             for peer in peers {
+                // Succeeded and Failed Pods leave the scheduler cache. A
+                // nonterminal Pod with deletionTimestamp still counts.
+                if !affinity_peer(peer) {
+                    continue;
+                }
                 cycle.adjust(node, peer, 1);
                 for (term, weight) in &preferred {
                     if term.matches(peer, &cycle.namespaces, false)
                         && let Some(domain) = term.domain(node)
                     {
-                        *cycle.scores.entry(domain).or_default() += weight;
+                        add_score(&mut cycle.scores, domain, *weight);
                     }
                 }
                 cycle.score_peer_rules(node, peer);
@@ -217,7 +223,7 @@ impl<'a> Cycle<'a> {
             if term.matches(self.pod, &self.namespaces, true)
                 && let Some(domain) = term.domain(node)
             {
-                *self.scores.entry(domain).or_default() += weight;
+                add_score(&mut self.scores, domain, weight);
             }
         };
         for term in terms(&rules["podAffinity"], REQUIRED_TERMS) {
@@ -227,15 +233,20 @@ impl<'a> Cycle<'a> {
             for weighted in terms(&rules[field], PREFERRED_TERMS) {
                 if let (Some(term), Some(weight)) = (
                     weighted.get("podAffinityTerm"),
-                    weighted.get("weight").and_then(Value::as_i64),
+                    weighted
+                        .get("weight")
+                        .and_then(|weight| signed_weight(weight, sign)),
                 ) {
-                    score(term, weight * sign);
+                    score(term, weight);
                 }
             }
         }
     }
 
     pub(super) fn adjust(&mut self, node: &'a Value, peer: &'a Value, delta: i64) {
+        if !affinity_peer(peer) {
+            return;
+        }
         let bump = |counts: &mut TopologyCounts<'a>, term: &Term<'a>| {
             if let Some(pair) = term.domain(node) {
                 let count = counts.entry(pair).or_default();
@@ -300,16 +311,36 @@ impl<'a> Cycle<'a> {
             .collect();
         if let Some((&min, &max)) = scores.iter().min().zip(scores.iter().max()) {
             for score in &mut scores {
-                let normalized = if max == min {
+                let span = max.saturating_sub(min);
+                let normalized = if span == 0 {
                     0
                 } else {
-                    (100.0 * ((*score - min) as f64 / (max - min) as f64)) as i64
+                    (i128::from(100) * i128::from(score.saturating_sub(min)) / i128::from(span))
+                        as i64
                 };
-                *score = PLUGIN_WEIGHT * normalized;
+                *score = PLUGIN_WEIGHT.saturating_mul(normalized);
             }
         }
         scores
     }
+}
+
+/// Preferred weights outside 1–100 are ignored. A negative or overflowing
+/// stored weight must not flip affinity into anti-affinity or wrap the sum.
+fn signed_weight(weight: &Value, sign: i64) -> Option<i64> {
+    let weight = weight
+        .as_i64()
+        .filter(|weight| (1..=100).contains(weight))?;
+    Some(weight.saturating_mul(sign))
+}
+
+fn add_score<'a>(scores: &mut TopologyCounts<'a>, domain: (&'a str, &'a str), weight: i64) {
+    let entry = scores.entry(domain).or_default();
+    *entry = entry.saturating_add(weight);
+}
+
+fn affinity_peer(pod: &Value) -> bool {
+    !is_terminal(pod)
 }
 
 fn node_counts<'m>(
@@ -382,9 +413,21 @@ mod tests {
         drop(cycle);
 
         peers[0]["metadata"]["labels"]["team"] = json!("a");
-        // An assigned Pod remains a peer until its Node or the Pod leaves the snapshot.
+        let cycle = Cycle::new(&api, &incoming, &nodes, &assigned(&peers));
+        assert_eq!(cycle.filter(&nodes[1]), Ok(()));
+        drop(cycle);
+        // Succeeded and Failed leave the cache, including while terminating.
+        // A Running Pod with deletionTimestamp stays a peer.
         peers[0]["status"]["phase"] = json!("Succeeded");
         peers[0]["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        let cycle = Cycle::new(&api, &incoming, &nodes, &assigned(&peers));
+        assert_eq!(cycle.filter(&nodes[1]), Err(REQUIRED));
+        drop(cycle);
+        peers[0]["status"]["phase"] = json!("Failed");
+        let cycle = Cycle::new(&api, &incoming, &nodes, &assigned(&peers));
+        assert_eq!(cycle.filter(&nodes[1]), Err(REQUIRED));
+        drop(cycle);
+        peers[0]["status"]["phase"] = json!("Running");
         let cycle = Cycle::new(&api, &incoming, &nodes, &assigned(&peers));
         assert_eq!(cycle.filter(&nodes[1]), Ok(()));
         assert_eq!(cycle.filter(&nodes[2]), Err(REQUIRED));
@@ -503,5 +546,110 @@ mod tests {
         let unconstrained = pod("default", "", json!({"app": "client"}), Value::Null);
         let cycle = Cycle::new(&api, &unconstrained, &nodes, &assigned(&peers));
         assert_eq!(cycle.scores(nodes[..3].iter()), vec![200, 180, 0]);
+    }
+
+    #[test]
+    fn terminal_peers_drop_out_of_both_directions_and_preemption_simulation() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let nodes = [node("a", json!({"kubernetes.io/hostname": "a"}))];
+        let incoming = pod(
+            "default",
+            "",
+            json!({"app": "new"}),
+            json!({"podAntiAffinity": {REQUIRED_TERMS: [term("kubernetes.io/hostname", json!({"app": "web"}))]}}),
+        );
+        let mut running = pod("default", "a", json!({"app": "web"}), Value::Null);
+        running["status"]["phase"] = json!("Running");
+        let mut terminating = running.clone();
+        terminating["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        let mut succeeded = running.clone();
+        succeeded["status"]["phase"] = json!("Succeeded");
+        let mut failed = running.clone();
+        failed["status"]["phase"] = json!("Failed");
+        failed["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        let existing = pod(
+            "default",
+            "a",
+            json!({}),
+            json!({"podAntiAffinity": {REQUIRED_TERMS: [term("kubernetes.io/hostname", json!({"app": "new"}))]}}),
+        );
+        let mut existing_done = existing.clone();
+        existing_done["status"]["phase"] = json!("Succeeded");
+        let done = [succeeded.clone(), failed.clone(), existing_done];
+        let cycle = Cycle::new(&api, &incoming, &nodes, &assigned(&done));
+        assert_eq!(cycle.filter(&nodes[0]), Ok(()));
+
+        let peers = [
+            running.clone(),
+            terminating.clone(),
+            succeeded,
+            failed,
+            existing,
+        ];
+        let mut cycle = Cycle::new(&api, &incoming, &nodes, &assigned(&peers));
+        assert_eq!(cycle.filter(&nodes[0]), Err(ANTI));
+        cycle.adjust(&nodes[0], &peers[3], -1);
+        assert_eq!(cycle.filter(&nodes[0]), Err(ANTI));
+        cycle.adjust(&nodes[0], &peers[2], -1);
+        assert_eq!(cycle.filter(&nodes[0]), Err(ANTI));
+        cycle.adjust(&nodes[0], &peers[1], -1);
+        assert_eq!(cycle.filter(&nodes[0]), Err(ANTI));
+        cycle.adjust(&nodes[0], &peers[0], -1);
+        assert_eq!(cycle.filter(&nodes[0]), Err(EXISTING_ANTI));
+        let mut existing_live = peers[4].clone();
+        existing_live["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        existing_live["status"]["phase"] = json!("Running");
+        cycle.adjust(&nodes[0], &peers[4], -1);
+        cycle.adjust(&nodes[0], &existing_live, 1);
+        assert_eq!(cycle.filter(&nodes[0]), Err(EXISTING_ANTI));
+        cycle.adjust(&nodes[0], &existing_live, -1);
+        assert_eq!(cycle.filter(&nodes[0]), Ok(()));
+    }
+
+    #[test]
+    fn invalid_preferred_weights_cannot_invert_or_overflow_the_score() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let nodes = [
+            node("a", json!({"zone": "east"})),
+            node("b", json!({"zone": "west"})),
+        ];
+        let preferred = |weight: Value, anti: bool| {
+            let field = if anti {
+                "podAntiAffinity"
+            } else {
+                "podAffinity"
+            };
+            json!({field: {PREFERRED_TERMS: [{"weight": weight, "podAffinityTerm": term("zone", json!({"app": "peer"}))}]}})
+        };
+        let peer = pod("default", "a", json!({"app": "peer"}), Value::Null);
+        for weight in [
+            json!(0),
+            json!(-5),
+            json!(101),
+            json!(i64::MAX),
+            json!(i64::MIN),
+        ] {
+            for anti in [false, true] {
+                let incoming = pod("default", "", json!({}), preferred(weight.clone(), anti));
+                let peers = [peer.clone()];
+                let cycle = Cycle::new(&api, &incoming, &nodes, &assigned(&peers));
+                assert_eq!(
+                    cycle.scores(nodes.iter()),
+                    vec![0, 0],
+                    "{weight} anti={anti}"
+                );
+            }
+        }
+        let mut huge = peer.clone();
+        huge["spec"]["affinity"] = preferred(json!(i64::MIN), true);
+        let incoming = pod(
+            "default",
+            "",
+            json!({"app": "peer"}),
+            preferred(json!(10), false),
+        );
+        let peers = [huge];
+        let cycle = Cycle::new(&api, &incoming, &nodes, &assigned(&peers));
+        assert_eq!(cycle.scores(nodes.iter()), vec![200, 0]);
     }
 }

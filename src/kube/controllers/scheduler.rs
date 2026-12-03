@@ -1386,15 +1386,23 @@ mod tests {
                 "topologyKey": "kubernetes.io/hostname", "labelSelector": {"matchLabels": {"matches": "yes"}}
             }]}});
             let (labeled, constrained) = if reverse { ("high", "blocker") } else { ("blocker", "high") };
-            add_pod(&api, "free-to-stay", json!({"nodeName": "a", "priority": 0, "containers": [container("100m", "1Mi")]}));
-            add_pod(&api, "blocker", json!({"nodeName": "a", "priority": 1, "containers": [container("100m", "1Mi")]}));
-            add_pod(&api, "high", json!({"priority": 10, "containers": [container("100m", "1Mi")]}));
-            let mut peer = get_pod(&api, labeled).unwrap();
-            peer["metadata"]["labels"] = json!({"matches": "yes"});
-            api.update_object("", "pods", peer).unwrap();
-            let mut peer = get_pod(&api, constrained).unwrap();
-            peer["spec"]["affinity"] = anti;
-            api.update_object("", "pods", peer).unwrap();
+            let place = |name: &str, priority: i64, node: &str| {
+                let mut metadata = json!({"name": name});
+                if name == labeled {
+                    metadata["labels"] = json!({"matches": "yes"});
+                }
+                let mut spec = json!({"priority": priority, "containers": [container("100m", "1Mi")]});
+                if !node.is_empty() {
+                    spec["nodeName"] = json!(node);
+                }
+                if name == constrained {
+                    spec["affinity"] = anti.clone();
+                }
+                api.create_object("", "pods", Some("default"), json!({"metadata": metadata, "spec": spec})).unwrap();
+            };
+            place("free-to-stay", 0, "a");
+            place("blocker", 1, "a");
+            place("high", 10, "");
 
             assert!(matches!(schedule(&api, "default", "high").unwrap(), Outcome::PlacementBlocked { affinity: true, .. }));
             assert!(evicted(&api, "blocker"));

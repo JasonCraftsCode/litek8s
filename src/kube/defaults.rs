@@ -66,6 +66,165 @@ pub(super) fn pod_affinity_selectors(pod: &mut Value) {
     }
 }
 
+/// Keep the create-time selector when an equivalent update drops the
+/// expressions merged from matchLabelKeys and mismatchLabelKeys. A real
+/// affinity edit is left in place for validation to reject.
+pub(super) fn preserve_pod_affinity(pod: &mut Value, old: &Value) {
+    let Some(old_affinity) = old
+        .pointer("/spec/affinity")
+        .filter(|affinity| !affinity.is_null())
+    else {
+        return;
+    };
+    if pod.pointer("/spec/affinity").is_none_or(Value::is_null) {
+        return;
+    }
+    for field in ["podAffinity", "podAntiAffinity"] {
+        let old_rules = old_affinity.get(field).filter(|rules| !rules.is_null());
+        let new_rules = pod
+            .pointer(&format!("/spec/affinity/{field}"))
+            .filter(|rules| !rules.is_null());
+        let (old_stripped, old_suffix) = split_rules(old_rules);
+        let (new_stripped, new_suffix) = split_rules(new_rules);
+        if canonical_rules(new_stripped.as_ref()) != canonical_rules(old_stripped.as_ref()) {
+            continue;
+        }
+        // A client that rewrites the merged requirements is changing affinity.
+        // Omitting them, as server-side apply of the original manifest does, is not.
+        if !new_suffix.is_empty()
+            && canonical(&Value::Array(new_suffix)) != canonical(&Value::Array(old_suffix))
+        {
+            continue;
+        }
+        let Some(old_rules) = old_rules else {
+            if let Some(affinity) = pod
+                .get_mut("spec")
+                .and_then(|spec| spec.get_mut("affinity"))
+                .and_then(Value::as_object_mut)
+            {
+                affinity.remove(field);
+            }
+            continue;
+        };
+        pod["spec"]["affinity"][field] = old_rules.clone();
+    }
+}
+
+/// Pod affinity and anti-affinity, compared with object-key order ignored.
+pub(super) fn inter_pod_affinity_changed(pod: &Value, old: &Value) -> bool {
+    ["podAffinity", "podAntiAffinity"].into_iter().any(|field| {
+        canonical_rules(pod.pointer(&format!("/spec/affinity/{field}")))
+            != canonical_rules(old.pointer(&format!("/spec/affinity/{field}")))
+    })
+}
+
+fn canonical_rules(rules: Option<&Value>) -> Value {
+    rules
+        .filter(|rules| !rules.is_null())
+        .map(canonical)
+        .unwrap_or(Value::Null)
+}
+
+fn split_rules(rules: Option<&Value>) -> (Option<Value>, Vec<Value>) {
+    let Some(rules) = rules else {
+        return (None, Vec::new());
+    };
+    let mut rules = rules.clone();
+    let mut suffix = Vec::new();
+    for (field, weighted) in [
+        ("requiredDuringSchedulingIgnoredDuringExecution", false),
+        ("preferredDuringSchedulingIgnoredDuringExecution", true),
+    ] {
+        for rule in rules
+            .get_mut(field)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let Some(term) = (if weighted {
+                rule.get_mut("podAffinityTerm")
+            } else {
+                Some(rule)
+            }) else {
+                continue;
+            };
+            suffix.extend(strip_merged_suffix(term));
+        }
+    }
+    (Some(rules), suffix)
+}
+
+/// The API server appends one requirement per present label, match keys
+/// first and mismatch keys second. Drop that suffix, not an earlier copy
+/// the user wrote themselves. The popped requirements come back last-first.
+fn strip_merged_suffix(term: &mut Value) -> Vec<Value> {
+    let match_keys = string_list(term.get("matchLabelKeys"));
+    let mismatch_keys = string_list(term.get("mismatchLabelKeys"));
+    let Some(expressions) = term
+        .pointer_mut("/labelSelector/matchExpressions")
+        .and_then(Value::as_array_mut)
+    else {
+        return Vec::new();
+    };
+    let mut popped = Vec::new();
+    for key in mismatch_keys.iter().rev() {
+        if let Some(expression) = pop_generated(expressions, key, "NotIn") {
+            popped.push(expression);
+        }
+    }
+    for key in match_keys.iter().rev() {
+        if let Some(expression) = pop_generated(expressions, key, "In") {
+            popped.push(expression);
+        }
+    }
+    if expressions.is_empty()
+        && let Some(selector) = term.get_mut("labelSelector").and_then(Value::as_object_mut)
+    {
+        selector.remove("matchExpressions");
+    }
+    popped
+}
+
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect()
+}
+
+fn pop_generated(expressions: &mut Vec<Value>, key: &str, operator: &str) -> Option<Value> {
+    let generated = expressions.last().is_some_and(|last| {
+        last.get("key").and_then(Value::as_str) == Some(key)
+            && last.get("operator").and_then(Value::as_str) == Some(operator)
+            && last
+                .get("values")
+                .and_then(Value::as_array)
+                .is_some_and(|values| values.len() == 1 && values[0].is_string())
+    });
+    generated.then(|| expressions.pop()).flatten()
+}
+
+fn canonical(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+        Value::Object(map) => {
+            let mut keys: Vec<_> = map.keys().cloned().collect();
+            keys.sort();
+            let mut out = Map::new();
+            for key in keys {
+                let Some(child) = map.get(&key).filter(|child| !child.is_null()) else {
+                    continue;
+                };
+                out.insert(key, canonical(child));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 /// `serviceAccount` is the pod's ServiceAccount object, if it exists (for
 /// `automountServiceAccountToken: false`). `suffix` names the token volume.
 /// `toleration_seconds` are the default not-ready and unreachable
@@ -470,4 +629,68 @@ mod tests {
         pod_on_create(&mut none, None, "abcde", (300, 300));
         assert!(none["spec"].get("imagePullSecrets").is_none());
     }
+
+    #[test]
+    fn equivalent_affinity_keeps_the_merged_selector_and_a_real_edit_does_not() {
+        let mut created = json!({"metadata": {"labels": {"cohort": "first", "tenant": "blue"}}, "spec": {"affinity": {"podAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": [{
+                "topologyKey": "zone",
+                "labelSelector": {"matchLabels": {"app": "web"}, "matchExpressions": [
+                    {"key": "track", "operator": "In", "values": ["yes"]},
+                ]},
+                "matchLabelKeys": ["cohort", "missing"],
+                "mismatchLabelKeys": ["tenant"],
+            }],
+        }}}});
+        pod_affinity_selectors(&mut created);
+        let selector = &created["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+            [0]["labelSelector"]["matchExpressions"];
+        assert_eq!(
+            selector,
+            &json!([
+                {"key": "track", "operator": "In", "values": ["yes"]},
+                {"key": "cohort", "operator": "In", "values": ["first"]},
+                {"key": "tenant", "operator": "NotIn", "values": ["blue"]},
+            ])
+        );
+
+        let mut again = created.clone();
+        again["metadata"]["labels"]["cohort"] = json!("second");
+        again["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+            [0]["labelSelector"]["matchExpressions"] = json!([
+            {"key": "track", "operator": "In", "values": ["yes"]},
+        ]);
+        preserve_pod_affinity(&mut again, &created);
+        assert_eq!(
+            again["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+                [0]["labelSelector"]["matchExpressions"],
+            created["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+                [0]["labelSelector"]["matchExpressions"]
+        );
+        assert!(!inter_pod_affinity_changed(&again, &created));
+
+        let mut rewritten = created.clone();
+        rewritten["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+            [0]["labelSelector"]["matchExpressions"][1]["values"] = json!(["second"]);
+        preserve_pod_affinity(&mut rewritten, &created);
+        assert_eq!(
+            rewritten["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+                [0]["labelSelector"]["matchExpressions"][1]["values"],
+            json!(["second"])
+        );
+        assert!(inter_pod_affinity_changed(&rewritten, &created));
+
+        let mut edited = again;
+        edited["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+            [0]["topologyKey"] = json!("rack");
+        let stored = created.clone();
+        preserve_pod_affinity(&mut edited, &stored);
+        assert_eq!(
+            edited["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+                [0]["topologyKey"],
+            "rack"
+        );
+        assert!(inter_pod_affinity_changed(&edited, &stored));
+    }
+
 }

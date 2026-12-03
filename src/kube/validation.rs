@@ -27,7 +27,12 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         }
         ("", "PodTemplate") => pod_template(obj.get("template"), "template", &mut errs),
         ("", "ReplicationController") => pod_template(obj.pointer("/spec/template"), "spec.template", &mut errs),
-        ("", "Pod") => pod_spec(obj.get("spec"), "spec", &mut errs),
+        ("", "Pod") => {
+            pod_spec(obj.get("spec"), "spec", &mut errs);
+            if let Some(old) = old && super::defaults::inter_pod_affinity_changed(obj, old) {
+                errs.push(format!("spec: Forbidden: {POD_SPEC_IMMUTABLE}"));
+            }
+        }
         ("", "Service") => service(obj, &mut errs),
         ("autoscaling", "HorizontalPodAutoscaler") => errs.extend(super::controllers::hpa::api::validate(obj)),
         _ => {}
@@ -317,6 +322,7 @@ fn pod_spec(spec: Option<&Value>, path: &str, errs: &mut Vec<String>) {
             }
         }
     }
+    affinity_preference_weights(spec, path, errs);
     match spec.and_then(|s| s.get("restartPolicy")).and_then(Value::as_str) {
         // Unset or empty is defaulted, or left to the Job's own check.
         None | Some("" | "Always" | "OnFailure" | "Never") => {}
@@ -383,6 +389,45 @@ fn container_ports(ports: Option<&Value>, path: &str, errs: &mut Vec<String>) {
         }
         protocol(p, &path, errs);
     }
+}
+
+const POD_SPEC_IMMUTABLE: &str = "pod updates may not change fields other than \
+    `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,\
+    `spec.tolerations` (only additions to existing tolerations),\
+    `spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative),\
+    `spec.schedulingGates` (only deletions of existing scheduling gates),\
+    `spec.nodeSelector` (only additions, and only while the pod has scheduling gates),\
+    `spec.affinity.nodeAffinity` (only while the pod has scheduling gates)";
+
+/// Preferred inter-pod affinity weights are an int32 in 1..=100. A missing
+/// weight decodes as zero, which is the same invalid value.
+fn affinity_preference_weights(spec: Option<&Value>, path: &str, errs: &mut Vec<String>) {
+    let Some(affinity) = spec.and_then(|s| s.get("affinity")).filter(|affinity| affinity.is_object()) else { return };
+    for field in ["podAffinity", "podAntiAffinity"] {
+        let terms = affinity.pointer(&format!("/{field}/preferredDuringSchedulingIgnoredDuringExecution"));
+        for (index, term) in terms.and_then(Value::as_array).into_iter().flatten().enumerate() {
+            if preference_weight(term.get("weight")).is_some() {
+                continue;
+            }
+            let shown = match term.get("weight") {
+                None | Some(Value::Null) => "0".to_string(),
+                Some(Value::Number(number)) => number.as_i64().map(|value| value.to_string()).unwrap_or_else(|| number.to_string()),
+                Some(other) => other.to_string(),
+            };
+            errs.push(format!(
+                "{path}.affinity.{field}.preferredDuringSchedulingIgnoredDuringExecution[{index}].weight: Invalid value: {shown}: must be in the range 1-100"
+            ));
+        }
+    }
+}
+
+fn preference_weight(weight: Option<&Value>) -> Option<i64> {
+    let number = weight?.as_number()?;
+    if let Some(value) = number.as_i64() {
+        return (1..=100).contains(&value).then_some(value);
+    }
+    let value = number.as_f64()?;
+    (value.fract() == 0.0 && (1.0..=100.0).contains(&value)).then_some(value as i64)
 }
 
 /// `ValidateService`'s type and ports.
@@ -544,6 +589,30 @@ pub fn default_requests_to_limits(resources: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferred_affinity_weights_are_between_1_and_100_and_edits_are_immutable() {
+        let pod = |weight: Value, anti: Value| {
+            json!({"metadata": {"name": "p"}, "spec": {"containers": [{"name": "c", "image": "pause"}], "affinity": {
+                "podAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{"weight": weight, "podAffinityTerm": {"topologyKey": "zone"}}]},
+                "podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{"weight": anti, "podAffinityTerm": {"topologyKey": "zone"}}]},
+            }}})
+        };
+        let errs = validate("", "Pod", &pod(json!(0), Value::Null), None);
+        assert!(errs.iter().any(|err| err.contains("podAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight: Invalid value: 0: must be in the range 1-100")), "{errs:?}");
+        assert!(errs.iter().any(|err| err.contains("podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight: Invalid value: 0: must be in the range 1-100")), "{errs:?}");
+        assert!(validate("", "Pod", &pod(json!(101), json!(1)), None)[0].contains("Invalid value: 101: must be in the range 1-100"));
+        assert!(validate("", "Pod", &pod(json!(1), json!(100)), None).is_empty(), "{:?}", validate("", "Pod", &pod(json!(1), json!(100)), None));
+        let stored = pod(json!(1), json!(100));
+        let mut edited = stored.clone();
+        edited["spec"]["affinity"]["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]["weight"] = json!(2);
+        let errs = validate("", "Pod", &edited, Some(&stored));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].starts_with("spec: Forbidden: pod updates may not change fields other than "), "{errs:?}");
+        let mut labeled = stored.clone();
+        labeled["metadata"]["labels"] = json!({"team": "a"});
+        assert!(validate("", "Pod", &labeled, Some(&stored)).is_empty());
+    }
 
     #[test]
     fn mount_propagation() {

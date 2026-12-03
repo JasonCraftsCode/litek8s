@@ -173,11 +173,34 @@ fn webhook_matches(api: &ApiState, hook: &Value, a: &Attributes, obj: &Value) ->
 /// Run mutating then validating webhooks on `obj`; returns the (possibly
 /// patched) object.
 pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Value) -> Result<Value, ApiError> {
+    mutate(api, a, &mut obj).await?;
+    validate(api, a, &obj).await?;
+    Ok(obj)
+}
+
+/// Mutating webhooks only. Pod matchLabelKeys expansion runs after this and
+/// before [`validate`].
+pub(crate) async fn mutate(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
+    webhooks(api, a, obj, true).await
+}
+
+/// Validating webhooks, then validating admission policies.
+pub(crate) async fn validate(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &Value) -> Result<(), ApiError> {
+    let mut obj = obj.clone();
+    webhooks(api, a, &mut obj, false).await?;
+    validating_policies(api, a, &obj)?;
+    Ok(())
+}
+
+async fn webhooks(api: &Arc<ApiState>, a: &Attributes<'_>, obj: &mut Value, mutating_pass: bool) -> Result<(), ApiError> {
     // Webhook configurations themselves are never subject to webhooks.
     if a.rt.group == "admissionregistration.k8s.io" {
-        return Ok(obj);
+        return Ok(());
     }
     for (plural, mutating) in [("mutatingwebhookconfigurations", true), ("validatingwebhookconfigurations", false)] {
+        if mutating != mutating_pass {
+            continue;
+        }
         let (mut configs, _) = api.store().list("admissionregistration.k8s.io", plural, None);
         if configs.is_empty() {
             continue;
@@ -219,7 +242,7 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
                                     .and_then(|b| serde_json::from_slice(&b).ok())
                                     .unwrap_or(Value::Null);
                                 if ops.is_array() {
-                                    patch::json_patch(&mut obj, &ops).map_err(|e| {
+                                    patch::json_patch(obj, &ops).map_err(|e| {
                                         ApiError::new(
                                             StatusCode::INTERNAL_SERVER_ERROR,
                                             "InternalError",
@@ -242,8 +265,7 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
             }
         }
     }
-    validating_policies(api, a, &obj)?;
-    Ok(obj)
+    Ok(())
 }
 
 /// ValidatingAdmissionPolicies: every binding whose policy matches the
@@ -1690,5 +1712,31 @@ mod tests {
         let mut ok = deployment_pod("web-2");
         ok["metadata"]["labels"]["app"] = json!("b");
         api.create_object("", "pods", Some("default"), ok).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn match_label_keys_expand_after_the_mutating_webhook() {
+        let api = api();
+        api.adopt();
+        let patch = b64_patch(json!([{"op": "add", "path": "/metadata/labels/cohort", "value": "first"}]));
+        let s = server(Duration::ZERO, Box::new(move |_: &str, body: &Value| review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": patch})))).await;
+        webhook_config(&api, true, "label", json!([url_hook("label.example.com", &s, "/", json!({}))]));
+        policy(&api, "snap", json!({"matchConstraints": pod_constraints(), "validations": [{
+            "expression": "object.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchExpressions[0].key == 'cohort' && object.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchExpressions[0].values[0] == 'first'",
+        }]}));
+        binding(&api, "snap", json!({"policyName": "snap", "validationActions": ["Deny"]}));
+        let created = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "snap", "labels": {"app": "web"}},
+            "spec": {"containers": [{"name": "c", "image": "pause"}], "affinity": {"podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+                "topologyKey": "zone",
+                "labelSelector": {"matchLabels": {"app": "web"}},
+                "matchLabelKeys": ["cohort"],
+            }]}}},
+        })).unwrap();
+        assert_eq!(created["metadata"]["labels"]["cohort"], "first");
+        assert_eq!(
+            created["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]["labelSelector"]["matchExpressions"],
+            json!([{"key": "cohort", "operator": "In", "values": ["first"]}])
+        );
     }
 }

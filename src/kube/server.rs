@@ -2578,10 +2578,9 @@ impl ApiState {
             dry_run: req.dry_run(),
             user: req.user.as_ref(),
         };
-        let mut obj = admission::admit(self, &attrs, obj).await?;
+        let mut obj = self.admit_create(&attrs, obj).await?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         if is_pods(rt) {
-            defaults::pod_affinity_selectors(&mut obj);
             // Mutating webhooks may add containers: default them too.
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
@@ -2714,11 +2713,8 @@ impl ApiState {
                         dry_run: req.dry_run(),
                         user: req.user.as_ref(),
                     };
-                    let mut obj = admission::admit(self, &attrs, obj).await?;
+                    let mut obj = self.admit_create(&attrs, obj).await?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
-                    if is_pods(rt) {
-                        defaults::pod_affinity_selectors(&mut obj);
-                    }
                     set_managed_fields(&mut obj, entries);
                     if req.dry_run() {
                         return Ok(json_response(StatusCode::CREATED, &obj));
@@ -3418,6 +3414,9 @@ impl ApiState {
             }
             m.remove("resourceVersion");
             m.remove("managedFields");
+        }
+        if is_pods(rt) && sub.is_none() {
+            defaults::preserve_pod_affinity(&mut new, old);
         }
         if rt.has_status {
             match old.get("status") {
@@ -4934,20 +4933,72 @@ impl ApiState {
     /// controller waits for them as it would for an API call.
     #[allow(clippy::too_many_arguments)]
     fn admit_internal(&self, rt: &ResourceType, operation: &'static str, ns: &str, name: &str, sub: Option<&str>, old: Option<&Value>, obj: Value) -> Result<Value, ApiError> {
+        self.admit_internal_phase(rt, operation, ns, name, sub, old, obj, true, true)
+    }
+
+    /// Mutating half of [`Self::admit_internal`]. Create expands Pod affinity
+    /// after this and before [`Self::validate_internal`].
+    fn mutate_internal(&self, rt: &ResourceType, operation: &'static str, ns: &str, name: &str, sub: Option<&str>, old: Option<&Value>, obj: Value) -> Result<Value, ApiError> {
+        self.admit_internal_phase(rt, operation, ns, name, sub, old, obj, true, false)
+    }
+
+    fn validate_internal(&self, rt: &ResourceType, operation: &'static str, ns: &str, name: &str, sub: Option<&str>, old: Option<&Value>, obj: &Value) -> Result<(), ApiError> {
+        self.admit_internal_phase(rt, operation, ns, name, sub, old, obj.clone(), false, true).map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_internal_phase(
+        &self,
+        rt: &ResourceType,
+        operation: &'static str,
+        ns: &str,
+        name: &str,
+        sub: Option<&str>,
+        old: Option<&Value>,
+        obj: Value,
+        mutate: bool,
+        validate: bool,
+    ) -> Result<Value, ApiError> {
         let user = super::rbac::UserInfo { username: INTERNAL_USER.into(), ..Default::default() }.authenticated();
         let attrs = admission::Attributes { rt, operation, namespace: ns, name, sub, old, dry_run: false, user: Some(&user) };
         if !admission::webhooks_configured(self) {
-            admission::validating_policies(self, &attrs, &obj)?;
+            if validate {
+                admission::validating_policies(self, &attrs, &obj)?;
+            }
             return Ok(obj);
         }
         let me = self.me.get().and_then(std::sync::Weak::upgrade);
         let handle = tokio::runtime::Handle::try_current().ok().filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
         let (Some(me), Some(handle)) = (me, handle) else {
             // Only tests run the server this way.
-            admission::validating_policies(self, &attrs, &obj)?;
+            if validate {
+                admission::validating_policies(self, &attrs, &obj)?;
+            }
             return Ok(obj);
         };
-        tokio::task::block_in_place(|| handle.block_on(admission::admit(&me, &attrs, obj)))
+        tokio::task::block_in_place(|| {
+            handle.block_on(async {
+                let mut obj = obj;
+                if mutate {
+                    admission::mutate(&me, &attrs, &mut obj).await?;
+                }
+                if validate {
+                    admission::validate(&me, &attrs, &obj).await?;
+                }
+                Ok(obj)
+            })
+        })
+    }
+
+    /// HTTP create: mutating admission, then Pod matchLabelKeys expansion,
+    /// then validating admission.
+    async fn admit_create(self: &Arc<Self>, attrs: &admission::Attributes<'_>, mut obj: Value) -> Result<Value, ApiError> {
+        admission::mutate(self, attrs, &mut obj).await?;
+        if is_pods(attrs.rt) {
+            defaults::pod_affinity_selectors(&mut obj);
+        }
+        admission::validate(self, attrs, &obj).await?;
+        Ok(obj)
     }
 
     fn internal_rt(&self, group: &str, plural: &str) -> Result<ResourceType, ApiError> {
@@ -4964,9 +5015,12 @@ impl ApiState {
         let generated = name_of(&obj).is_empty();
         self.prepare_create(&rt, ns, &mut obj, true)?;
         let name = name_of(&obj);
-        let mut obj = self.admit_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
+        let mut obj = self.mutate_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, obj)?;
         if is_pods(&rt) {
             defaults::pod_affinity_selectors(&mut obj);
+        }
+        self.validate_internal(&rt, "CREATE", ns.unwrap_or_default(), &name, None, None, &obj)?;
+        if is_pods(&rt) {
             for field in ["initContainers", "containers"] {
                 if let Some(list) = obj.pointer_mut(&format!("/spec/{field}")) {
                     defaults::containers(list);
@@ -5382,6 +5436,213 @@ mod tests {
         forged["users"][0]["user"]["client-key-data"] = b64.encode(other.1).into();
         let forged = crate::ui::kube_endpoint_for(&forged, "litek8s", dir.path()).unwrap();
         assert!(forged.json(Method::GET, "/api/v1/namespaces/kube-system/secrets", None).await.is_err());
+    }
+
+    fn request(method: Method, query: &str, content_type: &str, body: &[u8]) -> Req {
+        Req {
+            method,
+            path: String::new(),
+            query: parse_query(Some(query)),
+            raw_query: query.to_string(),
+            accept: String::new(),
+            content_type: content_type.to_string(),
+            body: Bytes::from(body.to_vec()),
+            headers: hyper::HeaderMap::new(),
+            upgrade: std::sync::Mutex::new(None),
+            user: None,
+        }
+    }
+
+    fn merged_selector(pod: &Value) -> Value {
+        pod["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]
+            ["labelSelector"]["matchExpressions"]
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn match_label_keys_expand_on_create_and_survive_an_equivalent_apply() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let policy = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": {"name": "merged"},
+            "spec": {
+                "matchConstraints": {"resourceRules": [{"operations": ["CREATE", "UPDATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"]}]},
+                "validations": [{"expression": "object.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchExpressions[1].key == 'cohort' && object.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchExpressions[1].values[0] == 'first' && object.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchExpressions[2].operator == 'NotIn'"}],
+            },
+        });
+        api.store()
+            .create(
+                ObjectKey::new(
+                    "admissionregistration.k8s.io",
+                    "validatingadmissionpolicies",
+                    "",
+                    "merged",
+                ),
+                policy,
+            )
+            .unwrap();
+        api.store()
+            .create(
+                ObjectKey::new(
+                    "admissionregistration.k8s.io",
+                    "validatingadmissionpolicybindings",
+                    "",
+                    "merged",
+                ),
+                json!({
+                    "apiVersion": "admissionregistration.k8s.io/v1",
+                    "kind": "ValidatingAdmissionPolicyBinding",
+                    "metadata": {"name": "merged"},
+                    "spec": {"policyName": "merged", "validationActions": ["Deny"]},
+                }),
+            )
+            .unwrap();
+        let expected = json!([
+            {"key": "track", "operator": "In", "values": ["yes"]},
+            {"key": "cohort", "operator": "In", "values": ["first"]},
+            {"key": "tenant", "operator": "NotIn", "values": ["blue"]},
+        ]);
+        let affinity = json!({"podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+            "topologyKey": "zone",
+            "labelSelector": {"matchLabels": {"app": "web"}, "matchExpressions": [{"key": "track", "operator": "In", "values": ["yes"]}]},
+            "matchLabelKeys": ["cohort", "missing"],
+            "mismatchLabelKeys": ["tenant"],
+        }]}});
+        let pod = |name: &str| {
+            json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": name, "namespace": "default", "labels": {"cohort": "first", "tenant": "blue"}},
+                "spec": {"containers": [{"name": "c", "image": "pause"}], "affinity": affinity},
+            })
+        };
+
+        let posted = request(
+            Method::POST,
+            "",
+            "application/json",
+            &serde_json::to_vec(&pod("posted")).unwrap(),
+        );
+        assert_eq!(
+            route(&api, "/api/v1/namespaces/default/pods", &posted)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            merged_selector(&api.get_object("", "pods", "default", "posted").unwrap()),
+            expected
+        );
+
+        let applied = request(
+            Method::PATCH,
+            "fieldManager=kubectl",
+            "application/apply-patch+yaml",
+            &serde_json::to_vec(&pod("applied")).unwrap(),
+        );
+        assert_eq!(
+            route(&api, "/api/v1/namespaces/default/pods/applied", &applied)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            merged_selector(&api.get_object("", "pods", "default", "applied").unwrap()),
+            expected
+        );
+
+        let internal = api
+            .create_object("", "pods", Some("default"), pod("internal"))
+            .unwrap();
+        assert_eq!(merged_selector(&internal), expected);
+
+        let changed = request(
+            Method::PATCH,
+            "",
+            "application/merge-patch+json",
+            br#"{"metadata":{"labels":{"cohort":"second","tenant":"blue"}}}"#,
+        );
+        assert_eq!(
+            route(&api, "/api/v1/namespaces/default/pods/applied", &changed)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            merged_selector(&api.get_object("", "pods", "default", "applied").unwrap()),
+            expected
+        );
+
+        let mut relabeled = pod("applied");
+        relabeled["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("labels");
+        let again = request(
+            Method::PATCH,
+            "fieldManager=kubectl",
+            "application/apply-patch+yaml",
+            &serde_json::to_vec(&relabeled).unwrap(),
+        );
+        assert_eq!(
+            route(&api, "/api/v1/namespaces/default/pods/applied", &again)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let stored = api.get_object("", "pods", "default", "applied").unwrap();
+        assert_eq!(merged_selector(&stored), expected);
+        assert_ne!(
+            stored
+                .pointer("/metadata/labels/cohort")
+                .and_then(Value::as_str),
+            Some("first")
+        );
+
+        relabeled["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+            [0]["topologyKey"] = json!("rack");
+        let edited = request(
+            Method::PATCH,
+            "fieldManager=kubectl",
+            "application/apply-patch+yaml",
+            &serde_json::to_vec(&relabeled).unwrap(),
+        );
+        let err = route(&api, "/api/v1/namespaces/default/pods/applied", &edited)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message
+                .contains("pod updates may not change fields other than"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            merged_selector(&api.get_object("", "pods", "default", "applied").unwrap()),
+            expected
+        );
+
+        let heavy = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "heavy"}, "spec": {
+            "containers": [{"name": "c", "image": "pause"}],
+            "affinity": {"podAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 101, "podAffinityTerm": {"topologyKey": "zone", "labelSelector": {"matchLabels": {"app": "web"}}}}]}},
+        }});
+        let rejected = request(
+            Method::POST,
+            "",
+            "application/json",
+            &serde_json::to_vec(&heavy).unwrap(),
+        );
+        let err = route(&api, "/api/v1/namespaces/default/pods", &rejected)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("must be in the range 1-100"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
