@@ -347,19 +347,31 @@ impl NodeVolumes {
                 .position(|m| m.target == target)
                 .context("CSI journal changed during cleanup")?;
             let mount = journal[index].clone();
-            let driver = self
-                .drivers
-                .read()
-                .await
-                .get(&mount.driver)
-                .cloned()
-                .context("CSI driver is not registered for cleanup")?;
             ensure!(
                 safe_component(uid)
                     && Path::new(&mount.target).starts_with(self.kubelet.join("pods").join(uid)),
                 "unexpected CSI publish path in journal"
             );
+            let shared = journal.iter().enumerate().any(|(i, other)| {
+                i != index && other.driver == mount.driver && other.id == mount.id
+            });
+            // A recorded unpublish with no stage left has no RPC pending.
+            // Local inline path removal must not wait for driver registration.
+            let pending_rpc = !mount.unpublished || (!mount.staging.is_empty() && !shared);
+            let driver = if pending_rpc {
+                Some(
+                    self.drivers
+                        .read()
+                        .await
+                        .get(&mount.driver)
+                        .cloned()
+                        .context("CSI driver is not registered for cleanup")?,
+                )
+            } else {
+                None
+            };
             if !mount.unpublished {
+                let driver = driver.as_ref().context("CSI driver is not registered for cleanup")?;
                 let result = rpc::<wire::Empty>(
                     &driver.client,
                     "/csi.v1.Node/NodeUnpublishVolume",
@@ -392,10 +404,8 @@ impl NodeVolumes {
             if mount.inline {
                 inline::remove_target(Path::new(&mount.target))?;
             }
-            let shared = journal.iter().enumerate().any(|(i, other)| {
-                i != index && other.driver == mount.driver && other.id == mount.id
-            });
             if !mount.staging.is_empty() && !shared {
+                let driver = driver.as_ref().context("CSI driver is not registered for cleanup")?;
                 ensure!(
                     Path::new(&mount.staging).starts_with(
                         self.kubelet

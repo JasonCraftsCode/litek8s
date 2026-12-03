@@ -218,6 +218,28 @@ Pod gets new storage even if it has the same name. Keep the driver and
 the agent's `csi-mounts.json` through teardown and node restarts. The
 litek8s Pod cleanup finalizer waits for confirmation from the node.
 
+A Pod that already has the older named scratch volume for the same
+`volumes[].csi` entry keeps that volume until the Pod is deleted. The
+agent does not publish a second store beside it. Creating a new Pod is
+the recreation boundary, including a replacement with the same name.
+Only an init container, app container, or ephemeral container mount
+causes a volume to be published, so an unused inline volume does not
+wait on the driver. After `NodeUnpublishVolume` is recorded in
+`csi-mounts.json`, local inline path removal does not need the driver
+to be registered. A pending unpublish or unstage still does.
+
+Pod `fsGroup` still changes ownership of projected files only. Inline
+and persistent CSI mounts do not apply `CSIDriver.spec.fsGroupPolicy`
+or pass a mount group to the driver. That ownership limit belongs to
+the persistent mounter. A stopped Docker sandbox keeps its address
+until Pod teardown removes the container; the crun runtime releases
+the address when the sandbox stops.
+
+These checks are covered in process. The parent Linux workflow still
+needs `bench/csi-inline-e2e.sh` for the bundled fixture and again with
+`--reference`. That gate passed on the predecessor and was not rerun
+for this correction.
+
 On the disposable Spec 12 bundled fixture, enable CSI on the server and
 workers and run the gate with the fixture's `BENCH_WORK` and `KUBECONFIG`.
 

@@ -253,4 +253,35 @@ mod tests {
         server.abort();
         Ok(())
     }
+
+    #[tokio::test]
+    async fn unpublished_inline_cleans_up_without_a_driver() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut node = NodeVolumes::new(dir.path());
+        node.kubelet = dir.path().join("kubelet");
+        let target = node.kubelet.join("pods").join(UID).join("volumes/kubernetes.io~csi/inline~data/mount");
+        std::fs::create_dir_all(&target)?;
+        let mount = |unpublished: bool| Mount {
+            pod: UID.into(),
+            driver: DRIVER.into(),
+            id: inline_id(UID, "data"),
+            staging: String::new(),
+            target: target.to_str().unwrap().into(),
+            unpublished,
+            inline: true,
+        };
+        node.save(&[mount(false)])?;
+        let pending = node.cleanup_pod(UID).await.unwrap_err();
+        assert!(pending.to_string().contains("not registered"));
+        assert!(target.is_dir());
+        assert!(node.has_mounts(UID));
+
+        node.save(&[mount(true)])?;
+        node.cleanup_pod(UID).await?;
+        assert!(!target.exists());
+        assert!(!node.kubelet.join("pods").join(UID).exists());
+        assert!(!node.has_mounts(UID));
+        node.cleanup_pod(UID).await?;
+        Ok(())
+    }
 }

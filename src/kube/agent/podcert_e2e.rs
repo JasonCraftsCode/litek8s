@@ -21,6 +21,11 @@ use crate::kube::{ApiState, certificates, x509};
 pub(super) struct FakeRuntime {
     containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
+    pub(super) listed: Mutex<Vec<RuntimeContainer>>,
+    pub(super) stopped: Mutex<Vec<String>>,
+    pub(super) removed: Mutex<Vec<String>>,
+    pub(super) volumes: Mutex<Vec<String>>,
+    pub(super) ensured: Mutex<Vec<String>>,
 }
 
 impl PodRuntime for FakeRuntime {
@@ -34,14 +39,21 @@ impl PodRuntime for FakeRuntime {
         self.image_pulls.lock().unwrap().push(always);
         Ok(())
     }
-    async fn ensure_volume(&self, _: &str, _: HashMap<String, String>) -> Result<bool> {
-        Ok(true)
+    async fn ensure_volume(&self, name: &str, _: HashMap<String, String>) -> Result<bool> {
+        self.ensured.lock().unwrap().push(name.to_string());
+        let mut volumes = self.volumes.lock().unwrap();
+        let fresh = !volumes.iter().any(|volume| volume == name);
+        if fresh {
+            volumes.push(name.to_string());
+        }
+        Ok(fresh)
     }
-    async fn remove_volume(&self, _: &str) -> Result<()> {
+    async fn remove_volume(&self, name: &str) -> Result<()> {
+        self.volumes.lock().unwrap().retain(|volume| volume != name);
         Ok(())
     }
     async fn list_volumes(&self, _: &str) -> Result<Vec<String>> {
-        Ok(Vec::new())
+        Ok(self.volumes.lock().unwrap().clone())
     }
     async fn run_sandbox(&self, spec: &SandboxSpec) -> Result<SandboxInfo> {
         Ok(SandboxInfo { id: format!("sb-{}", spec.name), ip: Some("10.42.0.2".into()) })
@@ -61,15 +73,23 @@ impl PodRuntime for FakeRuntime {
         let known = self.containers.lock().unwrap().contains_key(id);
         Ok(known.then(|| ContainerInfo { running: true, started_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() }))
     }
-    async fn stop(&self, _: &str, _: Duration) -> Result<()> {
+    async fn stop(&self, id: &str, _: Duration) -> Result<()> {
+        self.stopped.lock().unwrap().push(id.to_string());
+        for container in self.listed.lock().unwrap().iter_mut() {
+            if container.id == id {
+                container.running = false;
+            }
+        }
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
+        self.removed.lock().unwrap().push(id.to_string());
         self.containers.lock().unwrap().remove(id);
+        self.listed.lock().unwrap().retain(|container| container.id != id);
         Ok(())
     }
     async fn list(&self) -> Result<Vec<RuntimeContainer>> {
-        Ok(Vec::new())
+        Ok(self.listed.lock().unwrap().clone())
     }
     async fn exec(&self, _: &str, _: Vec<String>, _: bool, _: bool) -> Result<ExecSession> {
         bail!("no exec in the fake runtime")

@@ -10,7 +10,7 @@
 //!   bind-mounted read-only.
 //! - `hostPath` is a bind mount.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -37,6 +37,21 @@ pub(crate) fn pv_volume_name(pv: &str) -> String {
 
 pub(crate) fn empty_dir_volume(uid: &str, name: &str) -> String {
     format!("litek8s-ed-{}-{name}", &uid[..8.min(uid.len())])
+}
+
+/// Volumes an init, app, or ephemeral container actually mounts.
+pub(crate) fn mounted_volume_names(pod: &Value) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for field in ["/spec/initContainers", "/spec/containers", "/spec/ephemeralContainers"] {
+        for container in pod.pointer(field).and_then(Value::as_array).into_iter().flatten() {
+            for mount in container.get("volumeMounts").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(name) = mount.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+    }
+    names
 }
 
 fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
@@ -174,15 +189,36 @@ impl<R: PodRuntime> Agent<R> {
         self.lookup(resource, ns, name).await.ok().flatten()
     }
 
+    /// The named scratch volume inline CSI used before publication existed.
+    async fn legacy_inline_scratch(&self, uid: &str, volume: &str) -> Result<Option<String>, String> {
+        let expected = empty_dir_volume(uid, volume);
+        let names = match self.runtime().list_volumes(&format!("{LABEL_POD_UID}={uid}")).await {
+            Ok(names) => names,
+            Err(error) if error.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)) => Vec::new(),
+            Err(error) => return Err(format!("{error:#}")),
+        };
+        Ok(names.into_iter().find(|name| name == &expected))
+    }
+
     /// Make every volume of `pod` available; errors read like the kubelet's
     /// (they end up in the pod's waiting reason).
     pub(crate) async fn prepare_volumes(&self, pod: &Value, pod_dir: &Path, node: &Value) -> Result<HashMap<String, Prepared>, String> {
         let ns = s(pod, "/metadata/namespace");
         let uid = s(pod, "/metadata/uid");
         let fs_group = pod.pointer("/spec/securityContext/fsGroup").and_then(Value::as_u64).map(|g| g as u32);
+        let mounted = mounted_volume_names(pod);
+        let defined = pod.pointer("/spec/volumes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+        if let Some(name) = mounted.iter().find(|name| !defined.iter().any(|volume| s(volume, "/name") == name.as_str())) {
+            return Err(format!("volume \"{name}\" not found"));
+        }
         let mut out = HashMap::new();
-        for volume in pod.pointer("/spec/volumes").and_then(Value::as_array).into_iter().flatten() {
+        for volume in defined {
             let name = s(volume, "/name").to_string();
+            // The kubelet does not publish a volume no container mounts, so an
+            // unused inline volume cannot block the Pod on the driver.
+            if !mounted.contains(&name) {
+                continue;
+            }
             let dir = pod_dir.join("volumes").join(&name);
             let default_mode = |src: &Value| src.get("defaultMode").and_then(Value::as_u64).map(|m| m as u32).unwrap_or(0o644);
             let prepared = if let Some(ed) = volume.get("emptyDir") {
@@ -255,13 +291,22 @@ impl<R: PodRuntime> Agent<R> {
                     }
                 }
             } else if let Some(source) = volume.get("csi").filter(|source| !source.is_null()) {
-                let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
-                let request = serde_json::json!({"pod": s(pod, "/metadata/name"), "uid": uid, "volume": name});
-                let inputs = self.lookup("csi-inline-volume-context", ns, &request.to_string()).await?
-                    .ok_or("inline CSI volume is unavailable for this Pod")?;
-                let path = csi.publish_inline(pod, &name, source, &inputs).await.map_err(|e| e.to_string())?;
-                let read_only = source.get("readOnly").and_then(Value::as_bool) == Some(true);
-                Prepared::Csi { path, read_only }
+                // A Pod that already has the pre-publication scratch volume keeps
+                // that one store until teardown. Publishing beside it would split
+                // the same UID onto new storage at the next container start.
+                // `fsGroup` is not applied: the driver owns CSI mount contents,
+                // the same limit as persistent volumes.
+                if let Some(volume) = self.legacy_inline_scratch(uid, &name).await? {
+                    Prepared::Named { volume, fresh: false, empty_dir: true }
+                } else {
+                    let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
+                    let request = serde_json::json!({"pod": s(pod, "/metadata/name"), "uid": uid, "volume": name});
+                    let inputs = self.lookup("csi-inline-volume-context", ns, &request.to_string()).await?
+                        .ok_or("inline CSI volume is unavailable for this Pod")?;
+                    let path = csi.publish_inline(pod, &name, source, &inputs).await.map_err(|e| e.to_string())?;
+                    let read_only = source.get("readOnly").and_then(Value::as_bool) == Some(true);
+                    Prepared::Csi { path, read_only }
+                }
             } else if let Some(path) = volume.pointer("/hostPath/path").and_then(Value::as_str) {
                 // Where containers see this host's files (crun): the
                 // kubelet's type checks, and DirectoryOrCreate/FileOrCreate.
@@ -578,6 +623,87 @@ mod tests {
         assert_eq!(resource_ref(&pod, "c", "limits.memory", None, &node), (64 * 1024 * 1024).to_string());
         assert_eq!(resource_ref(&pod, "c", "limits.memory", Some(&json!("1Mi")), &node), "64");
         assert_eq!(resource_ref(&pod, "c", "requests.cpu", Some(&json!("1m")), &node), "4000");
+    }
+
+    #[tokio::test]
+    async fn inline_csi_keeps_legacy_scratch_and_skips_unreferenced_volumes() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let legacy = empty_dir_volume(uid, "data");
+        let root = tempfile::tempdir().unwrap();
+        let runtime = super::super::podcert_e2e::FakeRuntime::default();
+        runtime.volumes.lock().unwrap().push(legacy.clone());
+        let agent = agent_with(runtime, &root);
+        let scratch = json!({
+            "metadata": {"uid": uid, "name": "kept", "namespace": "demo"},
+            "spec": {
+                "initContainers": [{"name": "init", "image": "busybox"}],
+                "containers": [{
+                    "name": "app", "image": "busybox",
+                    "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+                }],
+                "ephemeralContainers": [{
+                    "name": "debug", "image": "busybox",
+                    "volumeMounts": [{"name": "notes", "mountPath": "/notes"}],
+                }],
+                "volumes": [
+                    {"name": "data", "csi": {"driver": "inline.test.csi"}},
+                    {"name": "notes", "emptyDir": {}},
+                    {"name": "spare", "csi": {"driver": "inline.test.csi"}},
+                ],
+            },
+        });
+        let prepared = agent.prepare_volumes(&scratch, root.path(), &json!({})).await.unwrap();
+        match prepared.get("data") {
+            Some(Prepared::Named { volume, fresh: false, empty_dir: true }) => assert_eq!(volume.as_str(), legacy),
+            other => panic!("legacy scratch was replaced: {other:?}"),
+        }
+        assert!(prepared.contains_key("notes"));
+        assert!(!prepared.contains_key("spare"), "an unmounted inline volume must not publish");
+        assert!(!agent.runtime().ensured.lock().unwrap().iter().any(|name| name == &legacy), "keeping the scratch volume must not create another one");
+        let again = agent.prepare_volumes(&scratch, root.path(), &json!({})).await.unwrap();
+        assert!(matches!(again.get("data"), Some(Prepared::Named { volume, .. }) if volume.as_str() == legacy));
+
+        let fresh = json!({
+            "metadata": {"uid": "fd197ab1-3162-46be-96c5-2536c6103de0", "name": "new", "namespace": "demo"},
+            "spec": {
+                "containers": [{
+                    "name": "app", "image": "busybox",
+                    "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+                }],
+                "volumes": [{"name": "data", "csi": {"driver": "inline.test.csi"}}],
+            },
+        });
+        let error = agent.prepare_volumes(&fresh, root.path(), &json!({})).await.unwrap_err();
+        assert!(error.contains("not connected"), "{error}");
+        let created = empty_dir_volume("fd197ab1-3162-46be-96c5-2536c6103de0", "data");
+        assert!(!agent.runtime().ensured.lock().unwrap().iter().any(|name| name == &created));
+
+        for (field, container) in [("initContainers", "init"), ("ephemeralContainers", "debug")] {
+            let pod = json!({
+                "metadata": {"uid": format!("pod-{field}"), "name": "use", "namespace": "demo"},
+                "spec": {
+                    "containers": [{"name": "app", "image": "busybox"}],
+                    field: [{
+                        "name": container, "image": "busybox",
+                        "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+                    }],
+                    "volumes": [{"name": "data", "csi": {"driver": "inline.test.csi"}}],
+                },
+            });
+            let error = agent.prepare_volumes(&pod, root.path(), &json!({})).await.unwrap_err();
+            assert!(error.contains("not connected"), "{field}: {error}");
+        }
+    }
+
+    fn agent_with(runtime: super::super::podcert_e2e::FakeRuntime, root: &tempfile::TempDir) -> std::sync::Arc<super::Agent<super::super::podcert_e2e::FakeRuntime>> {
+        super::Agent::new(runtime, super::super::AgentConfig {
+            node_name: "worker".into(),
+            root_dir: root.path().to_path_buf(),
+            node: json!({"metadata": {"name": "worker"}}),
+            node_ip: "10.0.0.1".into(),
+            devices: Default::default(),
+            enable_csi: true,
+        })
     }
 }
 

@@ -243,8 +243,10 @@ pub(crate) async fn run<R: PodRuntime>(
             break;
         }
         if adopted && finished {
-            // The phase survived an agent restart. Finish CSI cleanup
-            // without running the pod again or rewriting its status.
+            // The phase survived an agent restart. The previous process can
+            // exit before its asynchronous sandbox stop, so finish that
+            // release here. Do not run the pod again or rewrite its status.
+            w.release_terminal_sandbox().await;
             w.release_completed_csi().await;
         } else if adopted {
             w.step().await;
@@ -361,6 +363,33 @@ impl<R: PodRuntime> Worker<R> {
         self.wake_in(Duration::from_secs(5));
     }
 
+    fn volumes_cover_mounts(&self) -> bool {
+        let Some(volumes) = &self.volumes else { return false };
+        volumes::mounted_volume_names(&self.pod).iter().all(|name| volumes.contains_key(name))
+    }
+
+    /// Stop a sandbox that is still holding its address. Exited containers
+    /// are left in place so their logs stay readable, and the recorded
+    /// terminal status is not rebuilt from this worker.
+    async fn release_terminal_sandbox(&mut self) {
+        if self.sandbox_stopped {
+            return;
+        }
+        let Some(sandbox_id) = self.sandbox.as_ref().map(|sandbox| sandbox.id.clone()) else { return };
+        // Set before the runtime call: an exit observed during the stop
+        // must not recreate the sandbox or its containers.
+        self.sandbox_stopped = true;
+        let rt = self.agent.runtime().clone();
+        if let Ok(containers) = rt.list().await {
+            for container in containers {
+                if container.running && container.id != sandbox_id && container.labels.get(LABEL_POD_UID) == Some(&self.uid) {
+                    let _ = rt.stop(&container.id, Duration::from_secs(1)).await;
+                }
+            }
+        }
+        let _ = rt.stop(&sandbox_id, Duration::from_secs(1)).await;
+    }
+
     fn wake_in(&mut self, delay: Duration) {
         let at = Instant::now() + delay;
         self.wake_at = Some(self.wake_at.map_or(at, |w| w.min(at)));
@@ -409,6 +438,7 @@ impl<R: PodRuntime> Worker<R> {
             container.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox")
         };
         let strict = runtime.reports_runtime_health();
+        let terminal = matches!(s(&self.pod, "/status/phase"), "Succeeded" | "Failed");
         let mut mine: Vec<_> = runtime.list().await?.into_iter()
             .filter(|c| c.labels.get(LABEL_POD_UID) == Some(&self.uid))
             .collect();
@@ -427,6 +457,11 @@ impl<R: PodRuntime> Worker<R> {
         let Some((sandbox, ip)) = adopted else {
             mine.sort_by_key(is_sandbox);
             for container in &mine {
+                // A finished Pod keeps exited containers for logs. A stopped
+                // sandbox is still removed so it does not keep the address.
+                if terminal && !is_sandbox(container) {
+                    continue;
+                }
                 let result = runtime.remove(&container.id).await;
                 if strict {
                     result?;
@@ -444,6 +479,11 @@ impl<R: PodRuntime> Worker<R> {
         let all_inits_done = !mine.is_empty();
         for c in &mine {
             if c.labels.get(LABEL_ROLE).map(String::as_str) == Some("sandbox") {
+                continue;
+            }
+            if terminal {
+                // Do not remove containers while adopting a finished Pod.
+                // The sandbox stop below releases the address; logs stay.
                 continue;
             }
             let cname = c.labels.get(LABEL_CONTAINER).cloned().unwrap_or_default();
@@ -559,13 +599,9 @@ impl<R: PodRuntime> Worker<R> {
         }
         if self.failed.is_some() || self.succeeded() {
             // Finished: free the sandbox (and its address); exited
-            // containers stay for `kubectl logs`.
-            if let Some(sb) = self.sandbox.as_ref().filter(|_| !self.sandbox_stopped) {
-                let id = sb.id.clone();
-                self.sandbox_stopped = true;
-                let rt = self.agent.runtime().clone();
-                tokio::spawn(async move { rt.stop(&id, Duration::from_secs(1)).await });
-            }
+            // containers stay for `kubectl logs`. Wait for the stop so a
+            // process exit cannot leave it running for the next adoption.
+            self.release_terminal_sandbox().await;
             return;
         }
         self.blocked = None;
@@ -578,7 +614,7 @@ impl<R: PodRuntime> Worker<R> {
             self.blocked = Some(("CreateContainerConfigError".into(), error.to_string()));
             return;
         }
-        if self.volumes.is_none() {
+        if !self.volumes_cover_mounts() {
             match self.agent.prepare_volumes(&self.pod, &self.dir, &self.node).await {
                 Ok(v) => self.volumes = Some(v),
                 Err(e) => {
@@ -2101,5 +2137,61 @@ mod tests {
         assert_eq!(expand("$(MISSING)", &env), "$(MISSING)");
         assert_eq!(expand("$$(A)", &env), "$(A)");
         assert_eq!(expand("cost $5", &env), "cost $5");
+    }
+
+    #[tokio::test]
+    async fn adopted_terminal_pod_stops_sandbox_without_dropping_logs() {
+        let uid = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let root = tempfile::tempdir().unwrap();
+        let runtime = super::super::podcert_e2e::FakeRuntime::default();
+        let labels = |role: &str, name: &str| {
+            let mut labels = HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string()), (LABEL_ROLE.to_string(), role.to_string())]);
+            if !name.is_empty() {
+                labels.insert(LABEL_CONTAINER.to_string(), name.to_string());
+            }
+            labels
+        };
+        runtime.listed.lock().unwrap().extend([
+            super::super::runtime::RuntimeContainer { id: "sb-1".into(), running: true, labels: labels("sandbox", "") },
+            super::super::runtime::RuntimeContainer { id: "app-done".into(), running: false, labels: labels("container", "app") },
+            super::super::runtime::RuntimeContainer { id: "app-live".into(), running: true, labels: labels("container", "extra") },
+        ]);
+        let agent = super::Agent::new(runtime, super::super::AgentConfig {
+            node_name: "worker".into(),
+            root_dir: root.path().to_path_buf(),
+            node: json!({"metadata": {"name": "worker"}}),
+            node_ip: "10.0.0.5".into(),
+            devices: Default::default(),
+            enable_csi: false,
+        });
+        let pod = json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "demo"},
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{"name": "app", "image": "busybox"}, {"name": "extra", "image": "busybox"}],
+            },
+            "status": {
+                "phase": "Succeeded",
+                "containerStatuses": [{"name": "app", "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}],
+            },
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+        let mut released = false;
+        for _ in 0..50 {
+            if agent.runtime().stopped.lock().unwrap().iter().any(|id| id == "sb-1") {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(released, "adopted terminal sandbox was left running");
+        let stopped = agent.runtime().stopped.lock().unwrap().clone();
+        let removed = agent.runtime().removed.lock().unwrap().clone();
+        assert!(stopped.iter().any(|id| id == "app-live"));
+        assert!(!removed.iter().any(|id| id == "app-done" || id == "app-live" || id == "sb-1"));
+        assert!(agent.views.lock().unwrap().get(uid).is_none(), "terminal status must not be republished");
+        tx.send(PodMsg::Delete).unwrap();
+        worker.await.unwrap();
     }
 }

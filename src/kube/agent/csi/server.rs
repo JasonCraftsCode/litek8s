@@ -217,12 +217,7 @@ pub(in crate::kube::agent) fn inline_volume_context(
         .as_object()?;
     let driver = source.get("driver")?.as_str()?;
     let driver = api.get_object(csi::GROUP, "csidrivers", "", driver);
-    let ephemeral = driver
-        .as_ref()
-        .filter(|driver| !util::is_deleting(driver))
-        .and_then(|driver| driver.pointer("/spec/volumeLifecycleModes"))
-        .and_then(Value::as_array)
-        .is_some_and(|modes| modes.iter().any(|mode| mode == "Ephemeral"));
+    let ephemeral = driver_allows_ephemeral(driver.as_ref());
     if !ephemeral {
         return Some(
             json!({"error": "CSI driver has not opted into the Ephemeral volume lifecycle"}),
@@ -248,6 +243,16 @@ pub(in crate::kube::agent) fn inline_volume_context(
     } else {
         Some(json!({"error": "waiting for CSI pod mount protection"}))
     }
+}
+
+/// Ephemeral inline volumes require an explicit lifecycle mode. An omitted
+/// list means Persistent, including when Persistent is also advertised.
+fn driver_allows_ephemeral(driver: Option<&Value>) -> bool {
+    driver
+        .filter(|driver| !util::is_deleting(driver))
+        .and_then(|driver| driver.pointer("/spec/volumeLifecycleModes"))
+        .and_then(Value::as_array)
+        .is_some_and(|modes| modes.iter().any(|mode| mode == "Ephemeral"))
 }
 
 fn secret(api: &ApiState, reference: &Value) -> Option<Map<String, Value>> {
@@ -276,6 +281,19 @@ fn secret_data(api: &ApiState, namespace: &str, name: &str) -> Option<Map<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ephemeral_lifecycle_requires_an_explicit_mode() {
+        assert!(!driver_allows_ephemeral(None));
+        assert!(!driver_allows_ephemeral(Some(&json!({"spec": {}}))));
+        assert!(!driver_allows_ephemeral(Some(&json!({"spec": {"volumeLifecycleModes": ["Persistent"]}}))));
+        assert!(driver_allows_ephemeral(Some(&json!({"spec": {"volumeLifecycleModes": ["Ephemeral"]}}))));
+        assert!(driver_allows_ephemeral(Some(&json!({"spec": {"volumeLifecycleModes": ["Persistent", "Ephemeral"]}}))));
+        assert!(!driver_allows_ephemeral(Some(&json!({
+            "metadata": {"deletionTimestamp": "2026-01-01T00:00:00Z"},
+            "spec": {"volumeLifecycleModes": ["Ephemeral"]},
+        }))));
+    }
 
     #[test]
     fn inline_csi_context_checks_opt_in_scope_and_cleanup_fence() -> anyhow::Result<()> {
