@@ -4681,7 +4681,7 @@ impl ApiState {
                 // Only the peer has recorded deletion. Leave its finalizers
                 // for GC and Event reconciliation.
                 copy_event_deletion_meta(peer, old["metadata"].as_object_mut().unwrap());
-                events::carry_deletion_propagation(peer, &mut old);
+                events::carry_deletion_propagation(peer, resource_version(&old), &mut old);
                 return Ok(json_response(StatusCode::OK, &self.event_api_version(rt, old)));
             }
         }
@@ -4876,15 +4876,22 @@ impl ApiState {
             None => self.event_delete_fence(key, &old)?,
         };
         if let Some(fence) = fence.as_ref() {
+            use super::controllers::util::is_deleting;
             let mut marked = old.clone();
             if let Some(peer) = &fence.same {
                 if fence.peer_authoritative {
                     marked = events::convert(&key.group, peer.clone());
                 }
-                if super::controllers::util::is_deleting(&old) {
+                if is_deleting(&old) {
                     copy_event_deletion_meta(&old, marked["metadata"].as_object_mut().unwrap());
-                } else if super::controllers::util::is_deleting(peer) {
+                    if fence.peer_authoritative && !is_deleting(peer) {
+                        events::carry_deletion_propagation(&old, resource_version(peer), &mut marked);
+                    }
+                } else if is_deleting(peer) {
                     copy_event_deletion_meta(peer, marked["metadata"].as_object_mut().unwrap());
+                    if !fence.peer_authoritative {
+                        events::carry_deletion_propagation(peer, resource_version(&old), &mut marked);
+                    }
                 }
             }
             if has_finalizers(&marked) {
@@ -5712,15 +5719,16 @@ impl ApiState {
         }
         let mut old_meta = meta(old).clone();
         if let Some(view) = &peer && let Some(mirror) = &view.same {
-            if !super::controllers::util::is_deleting(old)
-                && super::controllers::util::is_deleting(mirror)
-            {
-                copy_event_deletion_meta(mirror, &mut old_meta);
-            }
             // A lagging write keeps the finalizer changes it actually made.
             // Newer peer removals and additions survive a label-only update.
             if view.peer_authoritative {
                 carry_event_peer_finalizers(old, mirror, &mut new);
+            }
+            if !super::controllers::util::is_deleting(old)
+                && super::controllers::util::is_deleting(mirror)
+            {
+                copy_event_deletion_meta(mirror, &mut old_meta);
+                events::carry_deletion_propagation(mirror, resource_version(old), &mut new);
             }
         }
         {
@@ -7238,7 +7246,7 @@ impl ApiState {
                 let mut reconciled = events::convert(&key.group, peer.clone());
                 copy_event_deletion_meta(&event, reconciled["metadata"].as_object_mut().unwrap());
                 if !peer_deleting {
-                    events::carry_deletion_propagation(&event, &mut reconciled);
+                    events::carry_deletion_propagation(&event, resource_version(peer), &mut reconciled);
                 }
                 let (precondition, absent) = self.peer_mutation_guard(None, Some(&view))?;
                 event = self.commit_guarded(
@@ -9074,6 +9082,7 @@ mod tests {
         write_admin_kubeconfig(&config, state.tls().unwrap(), addr)?;
         let doc = serde_yaml::from_str(&std::fs::read_to_string(config)?)?;
         let client = crate::ui::kube_endpoint_for(&doc, "litek8s", dir.path())?;
+        let open_store = Arc::downgrade(&state.store);
         let task = tokio::spawn(serve_listener(state, listener));
         let body = |name| json!({
             "metadata": {"name": name},
@@ -9084,16 +9093,26 @@ mod tests {
             }
         });
         let uri = "/api/v1/namespaces/default/services";
-        let post = |name| client.send(Method::POST, uri, Some("application/json"), serde_json::to_vec(&body(name)).unwrap());
+        let post = |name| client.send_with(
+            Method::POST, uri, &[("connection", "close")], Some("application/json"),
+            serde_json::to_vec(&body(name)).unwrap(),
+        );
         let (a, b) = tokio::try_join!(post("a"), post("b"))?;
-        let stored = match (a.status(), b.status()) {
-            (StatusCode::CREATED, StatusCode::UNPROCESSABLE_ENTITY) => a,
-            (StatusCode::UNPROCESSABLE_ENTITY, StatusCode::CREATED) => b,
+        let (stored, rejected) = match (a.status(), b.status()) {
+            (StatusCode::CREATED, StatusCode::UNPROCESSABLE_ENTITY) => (a, b),
+            (StatusCode::UNPROCESSABLE_ENTITY, StatusCode::CREATED) => (b, a),
             statuses => panic!("expected one claimant, got {statuses:?}"),
         };
         let stored: Value = serde_json::from_slice(&stored.into_body().collect().await?.to_bytes())?;
+        rejected.into_body().collect().await?;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
+        // The listener spawns a separate task for each accepted connection.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while open_store.strong_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.context("HTTP connections retained the WAL after shutdown")?;
 
         let reloaded = Arc::new(open(network.clone())?);
         let claimed = reloaded.store.list("", "services", Some("default")).0.into_iter()
@@ -10229,6 +10248,62 @@ mod tests {
                 assert_eq!(current["metadata"]["uid"], "other-owner");
                 assert_eq!(current["metadata"]["finalizers"], json!(["foregroundDeletion"]));
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_collection_ttl_and_patch_preserve_an_older_orphan_policy() -> anyhow::Result<()> {
+        for operation in ["collection", "ttl", "patch"] {
+            let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+            let core = ObjectKey::new("", "events", "default", "held");
+            let alternate = event_peer(&core).unwrap();
+            let current = json!({"apiVersion":"v1", "kind":"Event", "message":"current",
+                "metadata":{"name":"held", "namespace":"default", "uid":"owner"}});
+            let mut marked = events::convert(&alternate.group, current.clone());
+            marked["note"] = json!("older");
+            marked["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+            marked["metadata"]["finalizers"] = json!(["orphan"]);
+            api.store.create(alternate.clone(), marked).unwrap();
+            api.store.create(core.clone(), current).unwrap();
+            let dependent = ObjectKey::new("", "configmaps", "default", "dependent");
+            api.store.create(dependent.clone(), json!({
+                "apiVersion":"v1", "kind":"ConfigMap", "metadata":{
+                    "name":"dependent", "namespace":"default", "uid":"dependent-uid",
+                    "ownerReferences":[{"apiVersion":"v1", "kind":"Event", "name":"held", "uid":"owner",
+                        "blockOwnerDeletion":true}]
+                }
+            })).unwrap();
+
+            let rt = api.builtin("", "events");
+            match operation {
+                "collection" => {
+                    let req = Req::for_test(Method::DELETE, "fieldSelector=metadata.name=held", "", b"");
+                    assert_eq!(api.delete_collection(&rt, Some("default"), &req).await?.status(), StatusCode::OK);
+                }
+                // This is the deletion entry point used by Event TTL cleanup.
+                "ttl" => { api.delete_named("", "events", "default", "held")?; }
+                "patch" => {
+                    let req = Req::for_test(Method::PATCH, "", "application/merge-patch+json",
+                        br#"{"metadata":{"labels":{"updated":"yes"}}}"#);
+                    assert_eq!(api.patch(&rt, Some("default"), "held", None, &req).await?.status(), StatusCode::OK);
+                }
+                _ => unreachable!(),
+            }
+            let pending = api.get_logical_object(&core).with_context(|| format!("{operation} removed the Event before GC"))?;
+            assert_eq!(pending["metadata"]["finalizers"], json!(["orphan"]), "{operation}");
+            assert_eq!(pending["message"], "current", "{operation}");
+
+            let controllers = tokio::spawn(super::super::controllers::run(api.clone()));
+            let done = tokio::time::timeout(Duration::from_secs(5), async {
+                while api.store.get(&core).is_some() || api.store.get(&alternate).is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+            controllers.abort();
+            done.with_context(|| format!("controllers did not finish Event deletion after {operation}"))?;
+            let dependent = api.store.get(&dependent).with_context(|| format!("{operation} caused GC to delete the dependent"))?;
+            assert_eq!(dependent["metadata"]["ownerReferences"], json!([]), "{operation}");
         }
         Ok(())
     }
