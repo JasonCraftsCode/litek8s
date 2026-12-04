@@ -320,9 +320,14 @@ pub(crate) async fn admit(api: &Arc<ApiState>, a: &Attributes<'_>, mut obj: Valu
     Ok(obj)
 }
 
+pub(crate) struct Mutation {
+    pub mutated: bool,
+    /// When a policy changes the object, preserve the input for field ownership.
+    pub submitted: Option<Value>,
+}
+
 /// Run mutating policies and webhooks before Pod matchLabelKeys expansion.
-/// If a policy changes the object, return the input for field ownership.
-pub(crate) async fn mutate(api: &ApiState, a: &Attributes<'_>, obj: &mut Value) -> Result<Option<Value>, ApiError> {
+pub(crate) async fn mutate(api: &ApiState, a: &Attributes<'_>, obj: &mut Value) -> Result<Mutation, ApiError> {
     if defaults_service(a) {
         ApiState::default_service_fields(a.rt, obj)?;
     }
@@ -363,7 +368,7 @@ pub(crate) async fn mutate(api: &ApiState, a: &Attributes<'_>, obj: &mut Value) 
             metadata.remove("managedFields");
         }
     }
-    Ok(original.filter(|_| policy_changed))
+    Ok(Mutation { mutated, submitted: original.filter(|_| policy_changed) })
 }
 
 /// Validating webhooks, then validating admission policies.

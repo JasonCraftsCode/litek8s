@@ -1253,6 +1253,8 @@ async fn feed_pods(
         // revision. Older agents still get one ServiceUpdate per Service,
         // in the same order, and no snapshot.
         let mut previous_services = std::mem::take(&mut service_names);
+        let mut slice_services = HashMap::new();
+        let mut slice_revision = 0;
         if let Some(frames) = frames {
             for frame in frames {
                 if tx.send(Frame::Control(frame)).await.is_err() {
@@ -1260,11 +1262,18 @@ async fn feed_pods(
                 }
             }
         } else {
-            let slices = if bundled_services { api.store().list("discovery.k8s.io", "endpointslices", None).0 } else { Vec::new() };
+            let slices = if bundled_services {
+                let (slices, revision) = api.store().list("discovery.k8s.io", "endpointslices", None);
+                slice_revision = revision;
+                slices
+            } else {
+                Vec::new()
+            };
             let mut service_slices: HashMap<_, Vec<_>> = HashMap::new();
             for slice in &slices {
                 let name = endpoint_slice_service(slice);
                 if !name.is_empty() {
+                    slice_services.insert(util::ns_name(slice), name.to_owned());
                     service_slices.entry((util::s(slice, "/metadata/namespace"), name)).or_default().push(slice);
                 }
             }
@@ -1459,11 +1468,20 @@ async fn feed_pods(
                     service_update(&api, &event.key.namespace, &event.key.name, bundled_services)
                 }
                 ("discovery.k8s.io", "endpointslices") if bundled_services => {
-                    let name = endpoint_slice_service(&event.object);
-                    let previous = (event.event == EventType::Modified).then(|| api.store().previous_object(&event)).flatten();
-                    if let Some(old_name) = previous.as_ref().map(endpoint_slice_service)
-                        .filter(|old_name| !old_name.is_empty() && *old_name != name)
-                        && tx.send(Frame::Control(service_update(&api, &event.key.namespace, old_name, true))).await.is_err()
+                    if event.rv <= slice_revision {
+                        continue;
+                    }
+                    let key = (event.key.namespace.clone(), event.key.name.clone());
+                    let name = if event.event == EventType::Deleted { "" } else { endpoint_slice_service(&event.object) };
+                    let previous = if name.is_empty() {
+                        slice_services.remove(&key)
+                    } else {
+                        slice_services.insert(key, name.to_owned())
+                    };
+                    // An old Service may still have this slice in the agent's
+                    // dataplane, even when store history no longer has it.
+                    if let Some(old_name) = previous.filter(|old_name| old_name != name)
+                        && tx.send(Frame::Control(service_update(&api, &event.key.namespace, &old_name, true))).await.is_err()
                     {
                         return;
                     }
@@ -2630,21 +2648,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bundled_service_updates_follow_slice_changes() {
-        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
-        for name in ["web", "other"] {
-            api.create_object("", "services", Some("default"), json!({
-                "metadata": {"name": name}, "spec": {"ports": [{"name": "http", "port": 80}]},
-            })).unwrap();
-        }
-        let mut slice = api.create_object("discovery.k8s.io", "endpointslices", Some("default"), json!({
-            "metadata": {"name": "slice", "labels": {"kubernetes.io/service-name": "web"}},
-            "addressType": "IPv4", "ports": [{"name": "http", "port": 8080}],
-            "endpoints": [
-                {"addresses": ["10.42.1.4"], "nodeName": "worker"},
-                {"addresses": ["10.42.1.5"], "conditions": {"ready": false}},
-            ],
-        })).unwrap();
+    async fn bundled_service_updates_follow_slice_changes_after_wal_replay() {
+        let data = tempfile::tempdir().unwrap();
+        let mut slice = {
+            let api = ApiState::open(Some(data.path()), "127.0.0.1:0".into(), false).unwrap();
+            for name in ["web", "other"] {
+                api.create_object("", "services", Some("default"), json!({
+                    "metadata": {"name": name}, "spec": {"ports": [{"name": "http", "port": 80}]},
+                })).unwrap();
+            }
+            api.create_object("discovery.k8s.io", "endpointslices", Some("default"), json!({
+                "metadata": {"name": "slice", "labels": {"kubernetes.io/service-name": "web"}},
+                "addressType": "IPv4", "ports": [{"name": "http", "port": 8080}],
+                "endpoints": [
+                    {"addresses": ["10.42.1.4"], "nodeName": "worker"},
+                    {"addresses": ["10.42.1.5"], "conditions": {"ready": false}},
+                ],
+            })).unwrap()
+        };
+        let api = Arc::new(ApiState::open(Some(data.path()), "127.0.0.1:0".into(), false).unwrap());
         let (tx, mut rx) = mpsc::channel(32);
         let feed = tokio::spawn(feed_pods(api.clone(), "worker".into(), tx, None, false, None, false, false));
         tokio::time::timeout(std::time::Duration::from_secs(3), async {

@@ -29,6 +29,7 @@ pub(super) struct FakeRuntime {
     pub(super) cri: bool,
     resize: bool,
     pub(super) resize_failures: Mutex<usize>,
+    pub(super) blocked_resize: Mutex<Option<String>>,
     resize_restarts: Mutex<Vec<String>>,
     pub(super) prepared_volume_roots: Mutex<Vec<(String, String)>>,
     pub(super) containers: Mutex<HashMap<String, ContainerSpec>>,
@@ -316,6 +317,9 @@ impl PodRuntime for FakeRuntime {
     }
 
     async fn update_resources(&self, id: &str, _: &Value, desired: &Value, spec_hash: &str) -> Result<()> {
+        if self.blocked_resize.lock().unwrap().as_deref() == Some(id) {
+            bail!("memory limit (16777216) below current usage (25000000)");
+        }
         let mut failures = self.resize_failures.lock().unwrap();
         if *failures > 0 {
             *failures -= 1;

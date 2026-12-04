@@ -669,7 +669,7 @@ impl ApiState {
             rt, operation: "CREATE", namespace: ns.unwrap_or_default(), name: &name,
             sub: None, old: None, dry_run: false, user: None,
         };
-        self.settle_admitted_write(&attrs, &mut obj, &mut allocation)
+        self.settle_admitted_write(&attrs, &mut obj, &mut allocation, false)
             .map_err(|e| anyhow::anyhow!(e.message))?;
         prepare_volume_create(rt, &mut obj).map_err(|e| anyhow::anyhow!(e.message))?;
         match self.store.create(key, obj) {
@@ -3470,7 +3470,7 @@ async fn resource_request(
                 dry_run: false,
                 user: req.user.as_ref(),
             };
-            let submitted = admission::mutate(state, &attrs, &mut opts).await?;
+            let submitted = admission::mutate(state, &attrs, &mut opts).await?.submitted;
             admission::validate(state, &attrs, &mut opts).await?;
             let effective = submitted.as_ref().map(|_| &opts);
             super::pod_streams::exec(state, ns.unwrap_or_default(), name, req, sub == "attach", effective).await
@@ -4033,6 +4033,17 @@ fn spec_part(obj: &Value) -> Value {
     v
 }
 
+fn default_pod_resources(pod: &mut Value, ranges: &[Value], untrusted: bool) {
+    super::validation::default_limit_range_resources(pod, ranges);
+    if untrusted {
+        super::podsecurity::default_resources(pod);
+    }
+    if let Some(spec) = pod.get("spec").and_then(Value::as_object) {
+        let qos = defaults::qos_class(spec);
+        pod["status"] = json!({"phase": "Pending", "qosClass": qos});
+    }
+}
+
 fn finish_pod_create(rt: &ResourceType, name: &str, pod: &mut Value) -> Result<(), ApiError> {
     if !is_pods(rt) {
         return Ok(());
@@ -4480,7 +4491,7 @@ impl ApiState {
             if super::podsecurity::untrusted(namespace.as_ref()) {
                 super::podsecurity::harden(pod, namespace.as_ref());
             }
-            self.check_pod_security(ns, pod)?;
+            self.check_pod_security(ns, namespace.as_ref(), pod)?;
         }
         let metadata = meta(pod);
         if metadata.get("annotations").is_some_and(|annotations| !annotations.is_object() && !annotations.is_null()) {
@@ -5515,7 +5526,7 @@ impl ApiState {
 
     fn adopt_storage_protection(&self, key: &ObjectKey, object: &mut Value) {
         use super::controllers::{dra, local_volume, util};
-        if key.group == dra::GROUP && key.resource == dra::CLAIMS && !util::is_deleting(object) {
+        if self.integrations.enable_dra && key.group == dra::GROUP && key.resource == dra::CLAIMS && !util::is_deleting(object) {
             dra::protect_reserved_claim(object);
         }
         if key.group.is_empty() && !util::is_deleting(object) {
@@ -6230,7 +6241,7 @@ impl ApiState {
         self.enforce_crd_schema(rt, obj, None)?;
         if !is_service(rt) {
             validate_builtin(rt, obj, None, &name_of(obj))?;
-            if let (true, Some(ns)) = (rt.namespaced, ns) {
+            if let (true, Some(ns)) = (rt.namespaced && !is_pods(rt), ns) {
                 self.check_create_quota(rt, ns, obj)?;
             }
         }
@@ -6332,7 +6343,7 @@ impl ApiState {
         {
             return Err(ApiError::invalid(a.rt, a.name, "spec is immutable"));
         }
-        if claim {
+        if claim && self.integrations.enable_dra {
             // A regular write cannot remove protection while consumers remain.
             dra::protect_reserved_claim(obj);
         }
@@ -7205,20 +7216,18 @@ impl ApiState {
             && (self.pod_security_baseline || self.store.get(&pod_security_default_key()).is_some())
     }
 
-    fn check_pod_security(&self, ns: &str, pod: &Value) -> Result<(), ApiError> {
-        let namespace = self.store.get(&ObjectKey::new("", "namespaces", "", ns));
+    fn check_pod_security(&self, ns: &str, namespace: Option<&Value>, pod: &Value) -> Result<(), ApiError> {
         let baseline = self.baseline_for(ns);
-        super::podsecurity::observe(namespace.as_ref(), pod);
-        if let Some(message) = super::podsecurity::enforcement(namespace.as_ref(), baseline).check(pod) {
+        super::podsecurity::observe(namespace, pod);
+        if let Some(message) = super::podsecurity::enforcement(namespace, baseline).check(pod) {
             let name = name_of(pod);
             return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", format!("pods \"{name}\" is forbidden: {message}")));
         }
         Ok(())
     }
 
-    /// Admission for a new pod: RuntimeClass (must exist; adds its overhead
-    /// and scheduling constraints) and LimitRanger.
-    fn admit_pod(&self, rt: &ResourceType, ns: &str, pod: &mut Value) -> Result<(), ApiError> {
+    /// Resolve RuntimeClass and PriorityClass and default the submitted Pod's resources.
+    fn admit_pod(&self, ns: &str, pod: &mut Value, untrusted: bool) -> Result<(), ApiError> {
         let name = name_of(pod);
         let forbidden = |msg: String| {
             ApiError::new(StatusCode::FORBIDDEN, "Forbidden", format!("pods \"{name}\" is forbidden: {msg}"))
@@ -7274,19 +7283,7 @@ impl ApiState {
             }
         }
         let (ranges, _) = self.store.list("", "limitranges", Some(ns));
-        let errs = super::validation::apply_limit_ranges(pod, &ranges);
-        if !errs.is_empty() {
-            return Err(forbidden(super::validation::join(&errs)));
-        }
-        let namespace = self.store.get(&ObjectKey::new("", "namespaces", "", ns));
-        if super::podsecurity::untrusted(namespace.as_ref()) {
-            super::podsecurity::default_resources(pod);
-        }
-        if let Some(spec) = pod.get("spec").and_then(Value::as_object) {
-            let qos = defaults::qos_class(spec);
-            pod["status"]["qosClass"] = json!(qos);
-        }
-        let _ = rt;
+        default_pod_resources(pod, &ranges, untrusted);
         Ok(())
     }
 
@@ -7382,13 +7379,14 @@ impl ApiState {
                         .to_string();
                     let sa = self.store.get(&ObjectKey::new("", "serviceaccounts", &ns, &sa_name));
                     let namespace = self.store.get(&ObjectKey::new("", "namespaces", "", &ns));
-                    if super::podsecurity::untrusted(namespace.as_ref()) {
+                    let untrusted = super::podsecurity::untrusted(namespace.as_ref());
+                    if untrusted {
                         super::podsecurity::harden(obj, namespace.as_ref());
                     } else if let Some(a) = obj.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut) {
                         a.remove(super::podsecurity::ISOLATION);
                     }
                     defaults::pod_on_create(obj, sa.as_ref(), &random_suffix(), (self.lifecycle.not_ready_toleration_secs, self.lifecycle.unreachable_toleration_secs));
-                    self.admit_pod(rt, &ns, obj)?;
+                    self.admit_pod(&ns, obj, untrusted)?;
                 } else if let Some(old) = old {
                     super::podsecurity::keep_annotations(obj, old);
                 }
@@ -9276,7 +9274,7 @@ impl ApiState {
         let policies = admission::mutating::active(self, &attrs);
         let webhooks = admission::webhooks_configured(self);
         let mut without_webhooks = |mut obj: Value| {
-            self.settle_admitted_write(&attrs, &mut obj, allocation)?;
+            self.settle_admitted_write(&attrs, &mut obj, allocation, false)?;
             self.prepare_dra_after_mutation(&attrs, &mut obj, false)?;
             admission::settle_pvc_admission(self, &attrs, &mut obj)?;
             admission::validating_policies(self, &attrs, &obj)?;
@@ -9304,9 +9302,26 @@ impl ApiState {
 
     /// Apply built-in write rules to the effective object before validating admission.
     fn settle_admitted_write(
-        &self, attrs: &admission::Attributes<'_>, obj: &mut Value, allocation: &mut ServiceAllocation<'_>,
+        &self, attrs: &admission::Attributes<'_>, obj: &mut Value, allocation: &mut ServiceAllocation<'_>, mutated: bool,
     ) -> Result<(), ApiError> {
         enforce_effective_pod_affinity(attrs, obj)?;
+        if is_pods(attrs.rt) && attrs.operation == "CREATE" && attrs.sub.is_none() {
+            let (ranges, _) = self.store.list("", "limitranges", Some(attrs.namespace));
+            if mutated {
+                let namespace = self.store.get(&ObjectKey::new("", "namespaces", "", attrs.namespace));
+                default_pod_resources(obj, &ranges, super::podsecurity::untrusted(namespace.as_ref()));
+                validate_builtin(attrs.rt, obj, None, &name_of(obj))?;
+            }
+            let errors = super::validation::limit_range_errors(obj, &ranges);
+            if !errors.is_empty() {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Forbidden",
+                    format!(r#"pods "{}" is forbidden: {}"#, name_of(obj), super::validation::join(&errors)),
+                ));
+            }
+            self.check_create_quota(attrs.rt, attrs.namespace, obj)?;
+        }
         if attrs.sub == Some("status") && is_storage_version_migration(attrs.rt)
             && let Some(old) = attrs.old
         {
@@ -9350,11 +9365,11 @@ impl ApiState {
     async fn admit_write_tracked(
         &self, attrs: &admission::Attributes<'_>, mut obj: Value, allocation: &mut ServiceAllocation<'_>,
     ) -> Result<(Value, Option<Value>), ApiError> {
-        let submitted = admission::mutate(self, attrs, &mut obj).await?;
+        let admission::Mutation { mutated, submitted } = admission::mutate(self, attrs, &mut obj).await?;
         if let Some(submitted) = &submitted {
             self.settle_policy_write(attrs, submitted, &mut obj)?;
         }
-        self.settle_admitted_write(attrs, &mut obj, allocation)?;
+        self.settle_admitted_write(attrs, &mut obj, allocation, mutated)?;
         if attrs.rt.group == "coordination.k8s.io" && attrs.rt.plural == "leases" {
             let verb = if attrs.operation == "CREATE" { "create" } else { "update" };
             super::node_authz::restrict_lease(attrs.user, attrs.rt, verb, attrs.namespace, attrs.name)?;
@@ -9391,7 +9406,7 @@ impl ApiState {
             }
         }
         self.enforce_crd_schema(a.rt, obj, a.old)?;
-        if !is_service(a.rt) {
+        if !(is_service(a.rt) || is_pods(a.rt) && a.operation == "CREATE" && a.sub.is_none()) {
             validate_builtin(a.rt, obj, a.old, &name_of(obj))?;
         }
         Ok(())
@@ -9514,7 +9529,7 @@ impl ApiState {
             rt: &rt, operation: "CREATE", namespace, name: &name, sub: None,
             old: None, dry_run: false, user: Some(&user),
         };
-        let submitted = admission::mutate(self, &attrs, &mut obj).await?;
+        let submitted = admission::mutate(self, &attrs, &mut obj).await?.submitted;
         admission::validate(self, &attrs, &mut obj).await?;
         if name_of(&obj) != name {
             return Err(ApiError::invalid(&rt, &name, "admission changed the object name"));
@@ -11292,7 +11307,7 @@ mod tests {
             rt: &rt, operation: "CREATE", namespace: "default", name: "first",
             sub: None, old: None, dry_run: false, user: None,
         };
-        api.settle_admitted_write(&attrs, &mut first, &mut held).unwrap();
+        api.settle_admitted_write(&attrs, &mut first, &mut held, false).unwrap();
 
         let attrs = admission::Attributes { name: "second", ..attrs };
         let mut second = json!({"metadata": {"name": "second"}, "spec": {
@@ -11302,20 +11317,20 @@ mod tests {
         }});
         {
             let mut incoming = api.service_allocation(false);
-            let conflict = api.settle_admitted_write(&attrs, &mut second.clone(), &mut incoming).unwrap_err();
+            let conflict = api.settle_admitted_write(&attrs, &mut second.clone(), &mut incoming, false).unwrap_err();
             assert!(conflict.message.contains("spec.clusterIPs[1]"), "{conflict}");
         }
         second["spec"]["clusterIPs"][1] = json!("fd43:43:43::26");
         {
             let mut incoming = api.service_allocation(false);
-            let conflict = api.settle_admitted_write(&attrs, &mut second.clone(), &mut incoming).unwrap_err();
+            let conflict = api.settle_admitted_write(&attrs, &mut second.clone(), &mut incoming, false).unwrap_err();
             assert!(conflict.message.contains("spec.healthCheckNodePort"), "{conflict}");
         }
         assert_eq!(api.allocated.lock().unwrap().len(), 3);
 
         drop(held);
         let mut incoming = api.service_allocation(false);
-        api.settle_admitted_write(&attrs, &mut second, &mut incoming).unwrap();
+        api.settle_admitted_write(&attrs, &mut second, &mut incoming, false).unwrap();
         assert!(incoming.reserved.iter().any(|claim| claim == "port:30080"));
         assert_eq!(second["spec"]["ipFamilies"], json!(["IPv4", "IPv6"]));
         assert_ne!(second["spec"]["ports"][0]["nodePort"], 30080);

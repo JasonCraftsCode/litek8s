@@ -21,6 +21,24 @@ async fn start() -> Result<String> {
     Ok(addr)
 }
 
+async fn wait_cli_server(kubeconfig: &std::path::Path) -> Result<String> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(content) = std::fs::read(kubeconfig)
+                && let Ok(config) = serde_yaml::from_slice::<Value>(&content)
+                && let Some(addr) = config.pointer("/clusters/0/cluster/server").and_then(Value::as_str)
+                && let Some(addr) = addr.strip_prefix("https://")
+                && matches!(get(addr, "/readyz").await, Ok((200, _)))
+            {
+                return addr.to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("API server did not become ready")
+}
+
 /// One request on a fresh connection; returns (status, parsed JSON body).
 async fn call(addr: &str, method: &str, path: &str, content_type: &str, body: &str) -> Result<(u16, Value)> {
     call_accept(addr, method, path, "application/json", content_type, body).await
@@ -194,31 +212,11 @@ async fn standalone_wal_encrypts_api_secret_writes_and_replays_after_restart() -
             .stdout(Stdio::null());
         cmd
     };
-    let wait_ready = || async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Ok(content) = std::fs::read(&kubeconfig)
-                    && let Ok(config) = serde_yaml::from_slice::<Value>(&content)
-                    && let Some(addr) = config
-                        .pointer("/clusters/0/cluster/server")
-                        .and_then(Value::as_str)
-                    && let Some(addr) = addr.strip_prefix("https://")
-                    && matches!(get(addr, "/readyz").await, Ok((200, _)))
-                {
-                    return addr.to_string();
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .context("encrypted WAL API server did not become ready")
-    };
-
     let mut first = command()
         .arg("--encryption-provider-config")
         .arg(&policy)
         .spawn()?;
-    let addr = wait_ready().await?;
+    let addr = wait_cli_server(&kubeconfig).await?;
     let secret = json!({
         "apiVersion": "v1", "kind": "Secret", "metadata": {"name": "wal-secret"},
         "data": {"password": "YXBpLXRlc3Qtc2VjcmV0"}
@@ -248,7 +246,7 @@ async fn standalone_wal_encrypts_api_secret_writes_and_replays_after_restart() -
         .arg("--encryption-provider-config")
         .arg(&policy)
         .spawn()?;
-    let addr = wait_ready().await?;
+    let addr = wait_cli_server(&kubeconfig).await?;
     let (status, read) = get(&addr, &format!("{resource}/wal-secret")).await?;
     assert_eq!(status, 200, "{read}");
     assert_eq!(read["data"], created["data"]);
@@ -3522,6 +3520,54 @@ async fn pod_resize_strategic_patch_updates_only_container_cpu_and_memory() -> R
     let body = json!({"spec":{"containers":[{"name":"c1","resources":{"requests":{"cpu":"30m"}}}]}});
     assert_eq!(call(&addr, "PATCH", parent, strategic, &body.to_string()).await?.0, 422);
     assert_eq!(get(&addr, parent).await?.1["spec"], resized["spec"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dra_v1_external_allocation_survives_restart_with_scheduling_disabled() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let kubeconfig = root.path().join("kubeconfig");
+    let spawn = || {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_litek8s"))
+            .kill_on_drop(true)
+            .env("LITEK8S_HOME", root.path().join("home"))
+            .args(["apiserver", "--listen", "127.0.0.1:0", "--no-node", "--no-cluster-dns",
+                "--no-observability", "--in-cluster-port", "0", "--allow-http", "--authorization-mode", "AlwaysAllow"])
+            .arg("--data-dir").arg(root.path().join("state"))
+            .arg("--kubeconfig").arg(&kubeconfig)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+    };
+    let mut server = spawn()?;
+    let addr = wait_cli_server(&kubeconfig).await?;
+    let collection = "/apis/resource.k8s.io/v1/namespaces/default/resourceclaims";
+    let item = format!("{collection}/external");
+    let (code, created) = post(&addr, collection, json!({
+        "apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaim", "metadata": {"name": "external"},
+        "spec": {"devices": {"requests": [{"name": "gpu", "exactly": {"deviceClassName": "dra.example.com"}}]}},
+    })).await?;
+    assert_eq!(code, 201, "{created}");
+    let status = json!({
+        "allocation": {"devices": {"results": [{"request": "gpu", "driver": "dra.example.com", "pool": "pool", "device": "gpu0"}]}},
+        "reservedFor": [{"resource": "pods", "name": "consumer", "uid": "external-consumer"}],
+    });
+    let (code, allocated) = call(&addr, "PATCH", &format!("{item}/status"), "application/merge-patch+json",
+        &json!({"status": status}).to_string()).await?;
+    assert_eq!(code, 200, "{allocated}");
+    let (code, marked) = call(&addr, "PATCH", &item, "application/merge-patch+json",
+        r#"{"metadata":{"labels":{"origin":"external"}}}"#).await?;
+    assert_eq!(code, 200, "{marked}");
+    assert!(marked.pointer("/metadata/finalizers").is_none());
+    server.kill().await?;
+    std::fs::remove_file(&kubeconfig)?;
+
+    let mut restarted = spawn()?;
+    let addr = wait_cli_server(&kubeconfig).await?;
+    let (code, read) = get(&addr, &item).await?;
+    assert_eq!(code, 200, "{read}");
+    assert_eq!(read["status"], allocated["status"]);
+    assert_eq!(get(&addr, "/litek8s/v1/integrations").await?.1["enableDra"], false);
+    restarted.kill().await?;
     Ok(())
 }
 

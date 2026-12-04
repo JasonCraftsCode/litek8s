@@ -528,6 +528,97 @@ async fn equivalent_rules_evaluate_the_matched_crd_version() {
     assert_eq!(changed["spec"]["value"], "v1/v2/mutation.test/v1");
 }
 
+async fn assert_pod_create_denied(api: &Arc<ApiState>, message: &str) {
+    let http = create(api, PODS, pod()).await;
+    let apply = request(
+        api, Method::PATCH, &format!("{PODS}/p"), "fieldManager=author",
+        "application/apply-patch+yaml", pod(),
+    ).await;
+    let controller = api.create_object("", "pods", Some("default"), pod());
+    for result in [http, apply, controller] {
+        let error = result.unwrap_err();
+        assert_eq!(error.code, StatusCode::FORBIDDEN, "{error}");
+        assert!(error.message.contains(message), "{error}");
+    }
+    assert!(api.get_object("", "pods", "default", "p").is_none());
+}
+
+#[tokio::test]
+async fn pod_create_enforces_limit_range_after_policy_injects_sidecar() {
+    let api = api();
+    create(&api, "/api/v1/namespaces/default/limitranges", json!({
+        "metadata": {"name": "cpu"},
+        "spec": {"limits": [{"type": "Container", "default": {"cpu": "200m"}, "max": {"cpu": "500m"}}]},
+    })).await.unwrap();
+    let config = policy(
+        "inject",
+        rules("", "pods"),
+        vec![apply(r#"Object{spec: Object.spec{containers: [
+            Object.spec.containers{name: 'sidecar', image: 'nginx',
+                resources: Object.spec.containers.resources{limits: {'cpu': '1'}}}
+        ]}}"#)],
+    );
+    install(&api, config, binding("inject", "inject")).await;
+
+    assert_pod_create_denied(&api, "maximum cpu usage per Container is 500m, but limit is 1").await;
+}
+
+#[tokio::test]
+async fn pod_create_counts_defaulted_sidecar_resources_against_quota() {
+    let api = api();
+    create(&api, "/api/v1/namespaces/default/limitranges", json!({
+        "metadata": {"name": "defaults"},
+        "spec": {"limits": [{"type": "Container", "default": {"cpu": "100m"}}]},
+    })).await.unwrap();
+    let quota = "/api/v1/namespaces/default/resourcequotas";
+    create(&api, quota, json!({
+        "metadata": {"name": "cpu"},
+        "spec": {"hard": {"requests.cpu": "150m"}},
+    })).await.unwrap();
+    let mut config = policy(
+        "inject",
+        rules("", "pods"),
+        vec![apply(r#"Object{spec: Object.spec{containers: [
+            Object.spec.containers{name: 'sidecar', image: 'nginx'}
+        ]}}"#)],
+    );
+    config["spec"]["matchConditions"] = json!([{
+        "name": "original-container-defaulted",
+        "expression": "object.spec.containers[0].resources.limits.cpu == '100m'",
+    }]);
+    install(&api, config, binding("inject", "inject")).await;
+
+    assert_pod_create_denied(&api, "exceeded quota: cpu, requested: requests.cpu=200m").await;
+    request(
+        &api, Method::PATCH, &format!("{quota}/cpu"), "", "application/merge-patch+json",
+        json!({"spec": {"hard": {"requests.cpu": "200m"}}}),
+    ).await.unwrap();
+    let stored = create(&api, PODS, pod()).await.unwrap();
+    let sidecar = stored["spec"]["containers"].as_array().unwrap().iter()
+        .find(|container| container["name"] == "sidecar").unwrap();
+    assert_eq!(sidecar["resources"], json!({"requests": {"cpu": "100m"}, "limits": {"cpu": "100m"}}));
+}
+
+#[tokio::test]
+async fn pod_create_enforces_namespace_security_after_policy_injects_sidecar() {
+    let api = api();
+    request(
+        &api, Method::PATCH, "/api/v1/namespaces/default", "", "application/merge-patch+json",
+        json!({"metadata": {"labels": {"pod-security.kubernetes.io/enforce": "baseline"}}}),
+    ).await.unwrap();
+    let config = policy(
+        "inject",
+        rules("", "pods"),
+        vec![apply(r#"Object{spec: Object.spec{containers: [
+            Object.spec.containers{name: 'sidecar', image: 'nginx',
+                securityContext: Object.spec.containers.securityContext{privileged: true}}
+        ]}}"#)],
+    );
+    install(&api, config, binding("inject", "inject")).await;
+
+    assert_pod_create_denied(&api, "violates PodSecurity \"baseline:latest\": privileged").await;
+}
+
 #[tokio::test]
 async fn controller_writes_use_mutating_policies_without_claiming_fields() {
     let api = api();

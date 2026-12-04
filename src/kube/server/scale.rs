@@ -356,7 +356,7 @@ impl ApiState {
         };
         let requested = replicas_of(&desired)?;
         let mut desired = desired;
-        let submitted = admission::mutate(self, &attrs, &mut desired).await?;
+        let submitted = admission::mutate(self, &attrs, &mut desired).await?.submitted;
         let replicas = replicas_of(&desired)?;
         if matches!(write, ScaleWrite::Hpa { .. }) && replicas != requested {
             return Err(ApiError::bad_request(

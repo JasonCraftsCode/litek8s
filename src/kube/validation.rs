@@ -964,37 +964,49 @@ fn resource<'a>(c: &'a Value, kind: &str, res: &str) -> Option<&'a Value> {
     c.get("resources")?.get(kind)?.get(res)
 }
 
-/// LimitRanger: fill missing container requests and limits from the
-/// namespace's `Container` LimitRanges, then enforce their min and max.
-/// Requests that are still missing default to the limits, as the API server's
-/// pod defaulting does.
-pub fn apply_limit_ranges(pod: &mut Value, ranges: &[Value]) -> Vec<String> {
-    let mut errs = Vec::new();
-    let items: Vec<&Value> = ranges
+fn container_limits(ranges: &[Value]) -> Vec<&Value> {
+    ranges
         .iter()
         .flat_map(|r| r.pointer("/spec/limits").and_then(Value::as_array).into_iter().flatten())
         .filter(|l| l.get("type").and_then(Value::as_str) == Some("Container"))
-        .collect();
-    for field in ["initContainers", "containers"] {
-        let Some(containers) = pod.pointer_mut(&format!("/spec/{field}")).and_then(Value::as_array_mut) else { continue };
-        for c in containers {
-            let resources = c.as_object_mut().unwrap().entry("resources").or_insert_with(|| json!({}));
+        .collect()
+}
+
+/// Default container resources before mutating admission and for any containers it adds.
+pub(super) fn default_limit_range_resources(pod: &mut Value, ranges: &[Value]) {
+    let items = container_limits(ranges);
+    for field in ["/spec/initContainers", "/spec/containers"] {
+        for container in pod.pointer_mut(field).and_then(Value::as_array_mut).into_iter().flatten() {
+            let Some(container) = container.as_object_mut() else { continue };
+            let resources = container.entry("resources").or_insert_with(|| json!({}));
             if !resources.is_object() {
                 *resources = json!({});
             }
-            // Pod defaulting runs before admission.
             default_requests_to_limits(resources);
             for item in &items {
                 for (from, to) in [("default", "limits"), ("defaultRequest", "requests")] {
                     for (res, q) in item.get(from).and_then(Value::as_object).into_iter().flatten() {
                         let target = resources.as_object_mut().unwrap().entry(to).or_insert_with(|| json!({}));
-                        if target.get(res).is_none() {
-                            target[res] = q.clone();
+                        if let Some(target) = target.as_object_mut() {
+                            target.entry(res).or_insert_with(|| q.clone());
                         }
                     }
                 }
             }
             default_requests_to_limits(resources);
+        }
+    }
+}
+
+/// Check LimitRange bounds on the effective container resources.
+pub(super) fn limit_range_errors(pod: &Value, ranges: &[Value]) -> Vec<String> {
+    let items = container_limits(ranges);
+    let mut errs = Vec::new();
+    if items.is_empty() {
+        return errs;
+    }
+    for field in ["/spec/initContainers", "/spec/containers"] {
+        for c in pod.pointer(field).and_then(Value::as_array).into_iter().flatten() {
             for item in &items {
                 for (res, min) in item.get("min").and_then(Value::as_object).into_iter().flatten() {
                     let min_v = min.as_str().and_then(quantity::parse_milli);
@@ -1031,6 +1043,12 @@ pub fn apply_limit_ranges(pod: &mut Value, ranges: &[Value]) -> Vec<String> {
     errs
 }
 
+/// Apply LimitRanger defaults and check the candidate.
+pub(super) fn apply_limit_ranges(pod: &mut Value, ranges: &[Value]) -> Vec<String> {
+    default_limit_range_resources(pod, ranges);
+    limit_range_errors(pod, ranges)
+}
+
 /// `requests[r]` defaults to `limits[r]` when only the limit is set.
 pub fn default_requests_to_limits(resources: &mut Value) {
     let Some(limits) = resources.get("limits").and_then(Value::as_object).cloned() else { return };
@@ -1038,10 +1056,9 @@ pub fn default_requests_to_limits(resources: &mut Value) {
         return;
     }
     let requests = resources.as_object_mut().unwrap().entry("requests").or_insert_with(|| json!({}));
+    let Some(requests) = requests.as_object_mut() else { return };
     for (res, q) in limits {
-        if requests.get(&res).is_none() {
-            requests[res] = q;
-        }
+        requests.entry(res).or_insert(q);
     }
 }
 

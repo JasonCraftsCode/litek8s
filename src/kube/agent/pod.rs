@@ -93,6 +93,8 @@ struct Container {
     running_since: Option<Instant>,
     pending_start: Option<PendingStart>,
     effective_resources: Option<Value>,
+    /// Last grant that is safe to use for a new attempt during a resize.
+    start_resources: Option<Value>,
     restarting_for_resize: bool,
     resource_update_pending: bool,
 }
@@ -139,6 +141,7 @@ impl Container {
             running_since: None,
             pending_start: None,
             effective_resources: None,
+            start_resources: None,
             restarting_for_resize: false,
             resource_update_pending: false,
         }
@@ -235,31 +238,42 @@ pub(crate) async fn run<R: PodRuntime>(
     mut rx: mpsc::UnboundedReceiver<PodMsg>,
 ) {
     let uid = s(&pod, "/metadata/uid").to_string();
-    let containers = |field: &str, init: bool| -> Vec<Container> {
+    let can_resize = agent.runtime().supports_resize();
+    let mut resize_requested = false;
+    let mut containers = |field: &str, init: bool, statuses: Option<&str>| -> Vec<Container> {
         pod.pointer(field)
             .and_then(Value::as_array)
-            .map(|cs| cs.iter().map(|c| Container::new(c, init)).collect())
+            .map(|cs| cs.iter().map(|spec| {
+                let mut c = Container::new(spec, init);
+                if can_resize && let Some(statuses) = statuses {
+                    let desired = resize::requirements(spec);
+                    let prior = resize::status_for(&pod, statuses, &spec["name"]);
+                    let allocated = prior.and_then(|status| status.get("allocatedResources"));
+                    let effective = prior.and_then(|status| status.get("resources"));
+                    let needs_grant = allocated.is_some_and(|a| !resize::lists_equal(a, &desired["requests"]))
+                        || effective.is_some_and(|r| !resize::resources_equal(r, &desired));
+                    resize_requested |= needs_grant;
+                    c.start_resources = if needs_grant {
+                        effective.filter(|r| allocated.is_none_or(|a| resize::requests_fit(r, a))).cloned()
+                    } else {
+                        Some(desired)
+                    };
+                }
+                c
+            }).collect())
             .unwrap_or_default()
     };
     let finished = matches!(s(&pod, "/status/phase"), "Succeeded" | "Failed");
-    let resize_requested = agent.runtime().supports_resize() && resize::CONTAINERS.iter().any(|(field, statuses)| {
-        pod["spec"][*field].as_array().into_iter().flatten().any(|container| {
-            let prior = resize::status_for(&pod, statuses, &container["name"]);
-            prior.and_then(|s| s.get("allocatedResources")).is_some_and(|allocated| {
-                !resize::lists_equal(allocated, &resize::requirements(container)["requests"])
-            })
-        })
-    });
     let mut w = Worker {
         dir: agent.config().root_dir.join("pods").join(&uid),
         node: agent.config().node.clone(),
         agent: agent.clone(),
         ns: s(&pod, "/metadata/namespace").to_string(),
         name: s(&pod, "/metadata/name").to_string(),
-        init: containers("/spec/initContainers", true),
-        main: containers("/spec/containers", false)
+        init: containers("/spec/initContainers", true, Some("initContainerStatuses")),
+        main: containers("/spec/containers", false, Some("containerStatuses"))
             .into_iter()
-            .chain(containers("/spec/ephemeralContainers", false).into_iter().map(|mut c| {
+            .chain(containers("/spec/ephemeralContainers", false, None).into_iter().map(|mut c| {
                 c.ephemeral = true;
                 c
             }))
@@ -1265,34 +1279,32 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
-    async fn reconcile_resource_resize(&mut self) -> bool {
+    async fn reconcile_resource_resize(&mut self) {
         if !self.agent.runtime().supports_resize() {
-            return true;
+            return;
         }
         let mut work = Vec::new();
         let mut restarting = false;
         for (init, slots) in [(true, &self.init), (false, &self.main)] {
             for (index, c) in slots.iter().enumerate().filter(|(_, c)| !c.ephemeral) {
                 restarting |= c.restarting_for_resize;
-                if !c.running() {
+                if !c.running() && c.pending_start.is_none() {
                     continue;
                 }
-                if let (Some(id), Some(actual)) = (&c.id, &c.effective_resources) {
-                    let interrupted = c.restarting_for_resize || c.resource_update_pending;
-                    if !interrupted && resize::resources_equal(actual, &c.spec["resources"]) {
-                        continue;
-                    }
-                    let desired = resize::requirements(&c.spec);
-                    if interrupted || !resize::resources_equal(actual, &desired) {
-                        let restart = c.restarting_for_resize || resize::restart_required(&c.spec, actual, &desired);
-                        work.push((init, index, id.clone(), actual.clone(), desired, restart));
-                    }
+                let actual = c.effective_resources.as_ref().or(c.start_resources.as_ref());
+                let interrupted = c.restarting_for_resize || c.resource_update_pending;
+                if !interrupted && actual.is_some_and(|r| resize::resources_equal(r, &c.spec["resources"])) {
+                    continue;
+                }
+                let desired = resize::requirements(&c.spec);
+                if interrupted || actual.is_none_or(|r| !resize::resources_equal(r, &desired)) {
+                    let release = actual.and_then(|r| resize::memory_release(r, &desired));
+                    work.push((init, index, desired, release));
                 }
             }
         }
-        if work.is_empty() && !self.resize_requested && !restarting {
-            self.resize_condition = None;
-            return true;
+        if work.is_empty() && !self.resize_requested && !restarting && self.resize_condition.is_none() {
+            return;
         }
 
         let revision = resize::revision(&self.pod);
@@ -1314,7 +1326,7 @@ impl<R: PodRuntime> Worker<R> {
                     .unwrap_or("Waiting for resource allocation from the API server");
                 self.resize_condition = Some(("PodResizePending", Some(reason), message.into()));
                 self.wake_in(Duration::from_secs(if reason == "Infeasible" { 15 } else { 2 }));
-                return false;
+                return;
             }
             self.resize_grant = Some(revision);
             self.resize_requested = false;
@@ -1325,24 +1337,48 @@ impl<R: PodRuntime> Worker<R> {
         if entered_progress && !work.is_empty() {
             self.report().await;
         }
-        let rt = self.agent.runtime().clone();
-        for (init, index, id, actual, desired, restart) in work {
-            let result = if restart {
-                self.restart_for_resource_resize(init, index, &id).await
-            } else {
-                let slot = if init { &self.init[index] } else { &self.main[index] };
-                rt.update_resources(&id, &actual, &desired, &Self::resize_hash(&slot.spec)).await
-            };
-            let slot = if init { &mut self.init[index] } else { &mut self.main[index] };
-            if !restart {
-                slot.resource_update_pending = result.is_err();
-                if result.is_ok() {
-                    slot.effective_resources = Some(desired);
+        let mut releasing = false;
+        for (init, index, _, release) in &work {
+            let (init, index) = (*init, *index);
+            let slot = if init { &self.init[index] } else { &self.main[index] };
+            if slot.resource_update_pending && slot.running() && !slot.restarting_for_resize {
+                // An interrupted crun update may have applied only some fields.
+                // Restore the last committed settings before using them to plan releases.
+                let id = slot.id.as_ref().expect("running container has an ID");
+                let actual = slot.effective_resources.as_ref().expect("running crun container has resources");
+                if let Err(error) = self.agent.runtime().update_resources(id, actual, actual, &Self::resize_hash(&slot.spec)).await {
+                    self.resource_resize_error(error);
+                    return;
                 }
+                let slot = if init { &mut self.init[index] } else { &mut self.main[index] };
+                slot.resource_update_pending = false;
             }
-            if let Err(error) = result {
-                self.resize_condition = Some(("PodResizeInProgress", Some("Error"), format!("{error:#}")));
-                self.wake_in(Duration::from_secs(2));
+            if let Some(release) = release {
+                let slot = if init { &mut self.init[index] } else { &mut self.main[index] };
+                slot.start_resources = Some(release.clone());
+                if let Err(error) = self.apply_resource_resize(init, index, release).await {
+                    self.resource_resize_error(error);
+                    releasing = true;
+                }
+                let slot = if init { &self.init[index] } else { &self.main[index] };
+                releasing |= slot.restarting_for_resize && slot.running();
+            }
+            // The cgroup may still be alive while an earlier start is being confirmed.
+            let slot = if init { &self.init[index] } else { &self.main[index] };
+            releasing |= slot.pending_start.is_some();
+        }
+        // Confirm the releases before increasing another container's memory,
+        // including when the increase would be applied by a new attempt.
+        if releasing {
+            self.wake_in(Duration::from_secs(2));
+            return;
+        }
+        for slot in self.init.iter_mut().chain(&mut self.main).filter(|c| !c.ephemeral) {
+            slot.start_resources = Some(resize::requirements(&slot.spec));
+        }
+        for (init, index, desired, _) in work {
+            if let Err(error) = self.apply_resource_resize(init, index, &desired).await {
+                self.resource_resize_error(error);
             }
         }
         if self.resize_condition.as_ref().is_some_and(|(_, reason, _)| reason.is_none())
@@ -1350,7 +1386,33 @@ impl<R: PodRuntime> Worker<R> {
         {
             self.resize_condition = None;
         }
-        true
+    }
+
+    fn resource_resize_error(&mut self, error: anyhow::Error) {
+        self.resize_condition = Some(("PodResizeInProgress", Some("Error"), format!("{error:#}")));
+        self.wake_in(Duration::from_secs(2));
+    }
+
+    async fn apply_resource_resize(&mut self, init: bool, index: usize, desired: &Value) -> anyhow::Result<()> {
+        let slot = if init { &self.init[index] } else { &self.main[index] };
+        if !slot.running() {
+            return Ok(());
+        }
+        let id = slot.id.as_ref().expect("running container has an ID");
+        let actual = slot.effective_resources.as_ref().expect("running crun container has resources");
+        if slot.restarting_for_resize || resize::restart_required(&slot.spec, actual, desired) {
+            return self.restart_for_resource_resize(init, index, &id.clone()).await;
+        }
+        if resize::resources_equal(actual, desired) {
+            return Ok(());
+        }
+        let result = self.agent.runtime().update_resources(id, actual, desired, &Self::resize_hash(&slot.spec)).await;
+        let slot = if init { &mut self.init[index] } else { &mut self.main[index] };
+        slot.resource_update_pending = result.is_err();
+        if result.is_ok() {
+            slot.effective_resources = Some(desired.clone());
+        }
+        result
     }
 
     async fn restart_for_resource_resize(&mut self, init: bool, index: usize, id: &str) -> anyhow::Result<()> {
@@ -1469,9 +1531,7 @@ impl<R: PodRuntime> Worker<R> {
             }
         }
 
-        if !self.reconcile_resource_resize().await {
-            return;
-        }
+        self.reconcile_resource_resize().await;
         if !self.initialized {
             for i in 0..self.init.len() {
                 let c = &self.init[i];
@@ -1512,6 +1572,9 @@ impl<R: PodRuntime> Worker<R> {
         let policy = self.restart_policy().to_string();
         for i in 0..self.main.len() {
             let c = &self.main[i];
+            if self.agent.runtime().supports_resize() && !c.ephemeral && c.start_resources.is_none() {
+                continue;
+            }
             let wants_start = match &c.state {
                 State::Running { .. } => false,
                 State::Waiting { .. } => !c.ephemeral || c.attempts == 0,
@@ -1814,6 +1877,9 @@ impl<R: PodRuntime> Worker<R> {
     async fn start(&mut self, init: bool, i: usize) -> bool {
         let (image, policy, new_pull) = {
             let c = if init { &self.init[i] } else { &self.main[i] };
+            if self.agent.runtime().supports_resize() && !c.ephemeral && c.start_resources.is_none() {
+                return false;
+            }
             let policy = match s(&c.spec, "/imagePullPolicy") {
                 "Always" => ImagePullPolicy::Always,
                 "Never" => ImagePullPolicy::Never,
@@ -1946,6 +2012,14 @@ impl<R: PodRuntime> Worker<R> {
             }
             let slot = if init { &self.init[index] } else { &self.main[index] };
             let stale = async {
+                if runtime.supports_resize() && !slot.ephemeral {
+                    let Some(allowed) = &slot.start_resources else {
+                        return Ok(true);
+                    };
+                    if info.pod_resources.as_ref().is_some_and(|configured| !resize::resources_equal(configured, allowed)) {
+                        return Ok(true);
+                    }
+                }
                 let mounts_changed = self.created_volume_sources_changed(slot, info);
                 let Some(hash) = &info.unstarted_service_env_hash else {
                     return if mounts_changed {
@@ -2020,7 +2094,8 @@ impl<R: PodRuntime> Worker<R> {
                         resize::status_for(&self.pod, field, &slot.spec["name"])
                             .filter(|status| s(status, "/containerID").strip_prefix("crun://") == Some(&id))
                             .and_then(|status| status.get("resources").cloned())
-                    }).or_else(|| Some(resize::requirements(&slot.spec)));
+                    }).or_else(|| slot.start_resources.clone())
+                        .or_else(|| Some(resize::requirements(&slot.spec)));
                     slot.restarting_for_resize = info.restarting_for_resize;
                     slot.resource_update_pending = info.resource_update_pending;
                 }
@@ -2855,7 +2930,13 @@ impl<R: PodRuntime> Worker<R> {
         if let Some(pod_labels) = self.pod.pointer("/metadata/labels").filter(|l| l.as_object().is_some_and(|o| !o.is_empty())) {
             labels.insert(crate::obs::logs::LABEL_POD_LABELS.into(), pod_labels.to_string());
         }
-        let resources = can_resize.then(|| resize::requirements(spec));
+        let resources = if can_resize {
+            Some(if c.ephemeral { resize::requirements(spec) } else {
+                c.start_resources.clone().ok_or("waiting for resource allocation")?
+            })
+        } else {
+            None
+        };
         let mut run = ContainerSpec {
             name: self.container_name(c),
             image: c.image().to_string(),
@@ -5976,29 +6057,28 @@ mod tests {
         worker.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn pod_resize_retries_runtime_and_resumes_restart_in_same_sandbox() {
-        use super::super::protocol::Frame;
-        let dir = tempfile::tempdir().unwrap();
-        let agent = Agent::new(FakeRuntime::with_resize(), super::super::AgentConfig {
+    fn resize_test_agent(dir: &std::path::Path) -> Arc<Agent<FakeRuntime>> {
+        Agent::new(FakeRuntime::with_resize(), super::super::AgentConfig {
             node_name: "worker".into(),
-            root_dir: dir.path().to_path_buf(),
+            root_dir: dir.to_path_buf(),
             node: json!({"metadata":{"name":"worker"}}),
             node_ip: "10.0.0.5".into(),
             devices: Default::default(),
             enable_csi: false,
             enable_dra: false,
             service_dataplane: Default::default(),
-        });
-        let runtime = agent.runtime();
+        })
+    }
+
+    fn resize_test_link(agent: &Agent<FakeRuntime>, grant: Value) -> (JoinHandle<()>, mpsc::Receiver<Frame>) {
         let mut link_frames = agent.install_test_link();
         let link = agent.link().unwrap();
-        let (reports, mut frames) = mpsc::channel(32);
+        let (reports, frames) = mpsc::channel(32);
         let server = tokio::spawn(async move {
             while let Some(frame) = link_frames.recv().await {
                 match frame {
                     Frame::Control(Message::Get { id, resource, .. }) if resource == resize::RESOURCE => {
-                        let _ = link.pending.lock().unwrap().remove(&id).unwrap().send(Some(json!({})));
+                        let _ = link.pending.lock().unwrap().remove(&id).unwrap().send(Some(grant.clone()));
                     }
                     frame => {
                         if reports.send(frame).await.is_err() {
@@ -6008,6 +6088,127 @@ mod tests {
                 }
             }
         });
+        (server, frames)
+    }
+
+    fn resize_test_ready(status: &Value) -> bool {
+        status["containerStatuses"].as_array().is_some_and(|entries| entries.iter().all(|entry| entry["ready"] == true))
+    }
+
+    #[tokio::test]
+    async fn pod_resize_pending_keeps_restarting_containers_at_granted_resources() {
+        for reason in ["Deferred", "Infeasible"] {
+            let dir = tempfile::tempdir().unwrap();
+            let agent = resize_test_agent(dir.path());
+            let (server, mut frames) = resize_test_link(&agent, json!({"reason": reason}));
+            let mut pod = json!({"metadata":{"uid":"pending-resize","name":"resize","namespace":"demo","generation":1},
+                "spec":{"restartPolicy":"Always","containers":[
+                    {"name":"main","image":"cached:test","resources":{"requests":{"cpu":"100m"}}},
+                    {"name":"helper","image":"cached:test","resources":{"requests":{"cpu":"10m"}}},
+                ]}});
+            let (tx, rx) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+            let original = wait_for_pod_status(&mut frames, "both containers to start", resize_test_ready).await;
+
+            pod["metadata"]["generation"] = json!(2);
+            pod["spec"]["containers"][0]["resources"]["requests"]["cpu"] = json!("2");
+            tx.send(PodMsg::Update(pod)).unwrap();
+            let pending_reason = |status: &Value| status["conditions"].as_array().is_some_and(|conditions| {
+                conditions.iter().any(|c| c["type"] == "PodResizePending" && c["reason"] == reason)
+            });
+            wait_for_pod_status(&mut frames, "allocation to remain pending", pending_reason).await;
+
+            for index in [1, 0] {
+                let id = original["containerStatuses"][index]["containerID"].as_str().unwrap().strip_prefix("crun://").unwrap();
+                agent.runtime().listed.lock().unwrap().iter_mut().find(|c| c.id == id).unwrap().state = RuntimeContainerState::Exited;
+                tx.send(PodMsg::Died(id.into())).unwrap();
+                let restarted = wait_for_pod_status(&mut frames, "the container to restart while allocation is pending", |status| {
+                    pending_reason(status) && resize_test_ready(status) && status["containerStatuses"][index]["restartCount"] == 1
+                }).await;
+                let attempt = &restarted["containerStatuses"][index];
+                assert_eq!(attempt["resources"], original["containerStatuses"][index]["resources"]);
+                assert_ne!(attempt["containerID"], original["containerStatuses"][index]["containerID"]);
+            }
+
+            tx.send(PodMsg::Delete { force: true }).unwrap();
+            worker.await.unwrap();
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn pod_resize_waits_for_memory_release_before_growing_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = resize_test_agent(dir.path());
+        let runtime = agent.runtime();
+        let (server, mut frames) = resize_test_link(&agent, json!({}));
+        let uid = "memory-swap";
+        let mut pod = json!({"metadata":{"uid":uid,"name":"resize","namespace":"demo","generation":1},
+            "spec":{"restartPolicy":"Always","containers":[
+                {"name":"receiver","image":"cached:test","resources":{"requests":{"memory":"16Mi"},"limits":{"memory":"16Mi"}}},
+                {"name":"donor","image":"cached:test","resources":{"requests":{"memory":"32Mi"},"limits":{"memory":"32Mi"}}},
+            ]}});
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+        let original = wait_for_pod_status(&mut frames, "both containers to start", resize_test_ready).await;
+        let sandbox = agent.views.lock().unwrap()[uid].sandbox.clone().unwrap();
+        runtime.listed.lock().unwrap().push(RuntimeContainer {
+            id: sandbox,
+            state: RuntimeContainerState::Running,
+            labels: HashMap::from([(LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into())]),
+        });
+        let original_status = &original["containerStatuses"];
+        let id = |index: usize| original_status[index]["containerID"].as_str().unwrap().strip_prefix("crun://").unwrap();
+        *runtime.blocked_resize.lock().unwrap() = Some(id(1).into());
+        pod["metadata"]["generation"] = json!(2);
+        pod["spec"]["containers"][0]["resources"] = original_status[1]["resources"].clone();
+        pod["spec"]["containers"][1]["resources"] = original_status[0]["resources"].clone();
+        tx.send(PodMsg::Update(pod.clone())).unwrap();
+        let has_error = |status: &Value| status["conditions"].as_array().is_some_and(|conditions| {
+            conditions.iter().any(|c| c["type"] == "PodResizeInProgress" && c["reason"] == "Error")
+        });
+        let stalled = wait_for_pod_status(&mut frames, "the memory decrease to fail", has_error).await;
+        assert_eq!(stalled["containerStatuses"], *original_status);
+        assert_eq!(runtime.containers.lock().unwrap()[id(0)].pod_resources.as_ref(), Some(&original_status[0]["resources"]));
+
+        worker.abort();
+        let _ = worker.await;
+        pod["status"] = stalled;
+        // Recreate the allocation that the server records independently of actual usage.
+        for (index, size) in ["32Mi", "16Mi"].into_iter().enumerate() {
+            pod["status"]["containerStatuses"][index]["allocatedResources"]["memory"] = json!(size);
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+        wait_for_pod_status(&mut frames, "the adopted worker to retry the memory decrease", has_error).await;
+        runtime.listed.lock().unwrap().iter_mut().find(|c| c.id == id(0)).unwrap().state = RuntimeContainerState::Exited;
+        tx.send(PodMsg::Died(id(0).into())).unwrap();
+        let restarted = wait_for_pod_status(&mut frames, "the receiver to restart at its old size", |status| {
+            has_error(status) && resize_test_ready(status) && status["containerStatuses"][0]["restartCount"] == 1
+        }).await;
+        assert_eq!(restarted["containerStatuses"][0]["resources"], original_status[0]["resources"]);
+
+        *runtime.blocked_resize.lock().unwrap() = None;
+        tx.send(PodMsg::Wake).unwrap();
+        let updated = wait_for_pod_status(&mut frames, "both memory resizes to finish", |status| {
+            status["containerStatuses"][0]["resources"] == original_status[1]["resources"]
+                && status["containerStatuses"][1]["resources"] == original_status[0]["resources"]
+                && !has_error(status)
+        }).await;
+        assert_eq!(updated["containerStatuses"][0]["containerID"], restarted["containerStatuses"][0]["containerID"]);
+        assert_eq!(updated["containerStatuses"][1]["containerID"], original_status[1]["containerID"]);
+
+        tx.send(PodMsg::Delete { force: true }).unwrap();
+        worker.await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pod_resize_retries_runtime_and_resumes_restart_in_same_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = resize_test_agent(dir.path());
+        let runtime = agent.runtime();
+        let (server, mut frames) = resize_test_link(&agent, json!({}));
 
         let uid = "pod-resize";
         let mut pod = json!({"metadata":{"uid":uid,"name":"resize","namespace":"demo","generation":1},
@@ -6019,9 +6220,7 @@ mod tests {
             ]}});
         let (tx, rx) = mpsc::unbounded_channel();
         let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
-        let is_ready = |status: &Value| status["containerStatuses"].as_array()
-            .is_some_and(|entries| entries.iter().all(|entry| entry["ready"] == true));
-        let original = wait_for_pod_status(&mut frames, "both containers to start", is_ready).await;
+        let original = wait_for_pod_status(&mut frames, "both containers to start", resize_test_ready).await;
         let main = original["containerStatuses"][0]["containerID"].clone();
         let helper = original["containerStatuses"][1]["containerID"].clone();
         let sandbox = agent.views.lock().unwrap()[uid].sandbox.clone().unwrap();
@@ -6063,7 +6262,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
         let restarted = wait_for_pod_status(&mut frames, "the interrupted resize to restart the helper", |status| {
-            is_ready(status) && status["containerStatuses"][1]["restartCount"] == 1
+            resize_test_ready(status) && status["containerStatuses"][1]["restartCount"] == 1
                 && !status["conditions"].as_array().unwrap().iter().any(|c| c["type"] == "PodResizeInProgress")
         }).await;
         assert_eq!(restarted["containerStatuses"][0]["containerID"], main);

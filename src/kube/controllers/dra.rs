@@ -144,17 +144,17 @@ pub(crate) fn protected_child(key: &ObjectKey, object: &Value) -> bool {
 }
 
 pub(crate) fn verify_disabled(store: &Store) -> anyhow::Result<()> {
-    let active_claim = store.keys_of_resource(GROUP, CLAIMS).iter().any(|key| {
-        store.get(key).is_some_and(|claim| has_finalizer(&claim, CLAIM_PROTECTION)
-            || has_reservations(&claim)
-            || !list(&claim, "/status/allocation/devices/results").is_empty()
-            || !list(&claim, "/status/devices").is_empty())
+    // The stable API can persist allocator status while the local scheduler
+    // is disabled. The built-in allocator adds cleanup protection before it
+    // reserves a claim, and the agent protects a Pod before preparing devices.
+    let protected_claim = store.keys_of_resource(GROUP, CLAIMS).iter().any(|key| {
+        store.get(key).is_some_and(|claim| has_finalizer(&claim, CLAIM_PROTECTION))
     });
     let protected_pod = store.keys_of_resource("", "pods").iter().any(|key| {
         store.get(key).as_ref().is_some_and(pod_protected)
     });
     anyhow::ensure!(
-        !active_claim && !protected_pod,
+        !protected_claim && !protected_pod,
         "the cluster still has active DRA allocations or cleanup finalizers; finish DRA cleanup before disabling scheduling"
     );
     Ok(())
@@ -1621,7 +1621,7 @@ mod tests {
             let rv = crate::kube::store::resource_version(&claim);
             claim["status"] = status;
             claim = api.store().update(key.clone(), claim, rv).unwrap();
-            assert!(verify_disabled(api.store()).is_err());
+            verify_disabled(api.store()).unwrap();
         }
         let rv = crate::kube::store::resource_version(&claim);
         claim["status"] = json!({});

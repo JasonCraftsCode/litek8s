@@ -82,12 +82,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Prepare qualified PGO data when available
+      - name: Prepare release PGO data
         env:
           RUST_TARGET: ${{ matrix.arch }}-unknown-linux-musl
         run: |
           profile="$RUST_TARGET.profdata"
-          if [[ -f "pgo/$profile.gz" ]]; then
+          if [[ "$RUST_TARGET" == aarch64-* || -f "pgo/$profile.gz" ]]; then
+            test -s "pgo/$RUST_TARGET.source.sha256"
+            test -s "pgo/$RUST_TARGET.binary.sha256"
             gzip -dc "pgo/$profile.gz" >"pgo/$profile"
             (cd pgo && sha256sum --check "$profile.sha256")
           fi
@@ -105,12 +107,22 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" target
 
       - name: Check the binary
+        env:
+          RUST_TARGET: ${{ matrix.arch }}-unknown-linux-musl
         run: |
-          bin=target/musl/${{ matrix.arch }}-unknown-linux-musl/release/litek8s
+          bin="target/musl/$RUST_TARGET/release/litek8s"
           file "$bin"
           file "$bin" | grep -Eq 'static(ally|-pie) linked' || { echo "::error::not a static binary"; exit 1; }
           "$bin" --version
           ls -l "$bin"
+          qualification="pgo/$RUST_TARGET.source.sha256"
+          if [[ -f "$qualification" ]]; then
+            if [[ $(bash dev/release/qualification-inputs.sh) == "$(cat "$qualification")" ]]; then
+              sha256sum --check "pgo/$RUST_TARGET.binary.sha256"
+            else
+              echo "::notice::The executable uses the checked-in PGO profile with a different source revision"
+            fi
+          fi
 
       - name: Package
         env:

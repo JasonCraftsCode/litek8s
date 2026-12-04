@@ -244,8 +244,9 @@ fn seed_allocation(pod: &mut Value, field: &str, container: &Value, actual: &Val
     if status.get("allocatedResources").is_none() {
         status["allocatedResources"] = request_map(actual);
     }
-    if status.get("resources").is_none() && util::s(status, "/containerID").starts_with("crun://") {
-        // An older bundled agent has a running attempt without resize fields.
+    let id = util::s(status, "/containerID");
+    if status.get("resources").is_none() && (id.is_empty() || id.starts_with("crun://")) {
+        // Keep the previous limits for a first start or an older crun attempt.
         status["resources"] = actual.clone();
     }
 }
@@ -353,6 +354,13 @@ pub(crate) fn request_map(resources: &Value) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+pub(crate) fn requests_fit(resources: &Value, allocated: &Value) -> bool {
+    fields(&resources["requests"]).all(|(name, requested)| {
+        allocated.get(name).and_then(|granted| quantity::cmp_exact(requested, granted))
+            .map_or_else(|| !quantity::is_positive_quantity(requested), |order| !order.is_gt())
+    })
+}
+
 /// Kubernetes allocates minimum CPU shares when no request is specified.
 pub(crate) fn cpu_request(resources: &Value) -> i64 {
     resources
@@ -374,6 +382,28 @@ pub(crate) fn memory_limit(resources: &Value) -> Option<i64> {
         .and_then(quantity::positive_units)
 }
 
+/// Return an intermediate target that releases memory without increasing either
+/// the request or the cgroup limit. A missing or zero limit is unlimited.
+pub(crate) fn memory_release(actual: &Value, desired: &Value) -> Option<Value> {
+    let request = |resources: &Value| {
+        resources.pointer("/requests/memory").and_then(quantity::milli_of).unwrap_or_default()
+    };
+    let requests = request(desired).cmp(&request(actual));
+    let limit = |resources| memory_limit(resources).map(i128::from).unwrap_or(i128::MAX);
+    let limits = limit(desired).cmp(&limit(actual));
+    if !requests.is_lt() && !limits.is_lt() {
+        return None;
+    }
+    let mut target = desired.clone();
+    if requests.is_gt() {
+        target["requests"]["memory"] = actual["requests"].get("memory").cloned().unwrap_or(json!(0));
+    }
+    if limits.is_gt() {
+        target["limits"]["memory"] = actual["limits"]["memory"].clone();
+    }
+    Some(target)
+}
+
 pub(crate) fn revision(pod: &Value) -> String {
     let resources: Vec<_> = CONTAINERS
         .iter()
@@ -389,7 +419,7 @@ pub(crate) fn revision(pod: &Value) -> String {
 }
 
 /// Keep a grant when a worker's earlier status report races with allocation.
-/// The worker still owns the actuated resources and container identity.
+/// Also retain the seeded baseline until the first attempt reports its settings.
 pub(crate) fn preserve_allocations(pod: &Value, status: &mut Value) {
     for (_, field) in CONTAINERS {
         for entry in status
@@ -399,11 +429,18 @@ pub(crate) fn preserve_allocations(pod: &Value, status: &mut Value) {
             .flatten()
         {
             let id = util::s(entry, "/containerID");
-            if (id.is_empty() || id.starts_with("crun://"))
-                && let Some(allocated) = status_for(pod, field, &entry["name"])
-                    .and_then(|old| old.get("allocatedResources"))
+            let pending_start = id.is_empty();
+            if (pending_start || id.starts_with("crun://"))
+                && let Some(old) = status_for(pod, field, &entry["name"])
             {
-                entry["allocatedResources"] = allocated.clone();
+                if let Some(allocated) = old.get("allocatedResources") {
+                    entry["allocatedResources"] = allocated.clone();
+                }
+                if pending_start && util::s(old, "/containerID").is_empty()
+                    && entry.get("resources").is_none() && let Some(resources) = old.get("resources")
+                {
+                    entry["resources"] = resources.clone();
+                }
             }
         }
     }
@@ -513,6 +550,37 @@ pub(crate) fn allocate(
 mod tests {
     use super::*;
     use crate::kube::server::ApiState;
+
+    #[test]
+    fn pod_resize_keeps_the_previous_limit_before_the_first_attempt() -> anyhow::Result<()> {
+        let old = json!({
+            "metadata": {"generation": 1},
+            "spec": {"nodeName": "worker", "containers": [{
+                "name": "app", "image": "nginx", "resources": {
+                    "requests": {"memory": "8Mi"}, "limits": {"memory": "16Mi"}
+                }
+            }]}
+        });
+        let mut requested = old.clone();
+        requested["spec"]["containers"][0]["resources"]["limits"]["memory"] = json!("32Mi");
+        let pending = prepare(&old, &requested).map_err(anyhow::Error::msg)?;
+        let mut stale = json!({"containerStatuses": [{"name": "app", "state": {"waiting": {}}}]});
+        preserve_allocations(&pending, &mut stale);
+        let baseline = &stale["containerStatuses"][0];
+        assert_eq!(baseline["allocatedResources"]["memory"], "8Mi");
+        assert_eq!(baseline["resources"]["limits"]["memory"], "16Mi");
+        Ok(())
+    }
+
+    #[test]
+    fn pod_resize_stages_mixed_memory_changes_at_the_lower_values() {
+        let before = json!({"requests": {"memory": "8Mi"}, "limits": {"memory": "32Mi"}});
+        let after = json!({"requests": {"memory": "16Mi"}, "limits": {"memory": "16Mi"}});
+        let intermediate = json!({"requests": {"memory": "8Mi"}, "limits": {"memory": "16Mi"}});
+        assert_eq!(memory_release(&before, &after), Some(intermediate.clone()));
+        assert_eq!(memory_release(&after, &before), Some(intermediate));
+        assert_eq!(memory_release(&before, &before), None);
+    }
 
     #[test]
     fn pod_resize_grants_distinguish_allocated_and_actuated_resources() -> anyhow::Result<()> {

@@ -82,9 +82,27 @@ tar -xzf runner.tar.gz
 mapfile -d '' -t options <arguments
 compat/conformance.sh "${options[@]}"
 GUEST
-if "$vm" ssh "$driver" "test -d '$guest/report'"; then
-    # shellcheck disable=SC2029
-    "$vm" ssh "$driver" "tar -C '$guest' -czf - report" >"$output/report.tar.gz"
-    tar -C "$output" -xzf "$output/report.tar.gz"
+# shellcheck disable=SC2029
+if ! "$vm" ssh "$driver" "tar -C '$guest' -czf - report" >"$output/report.tar.gz" ||
+    ! tar -C "$output" -xzf "$output/report.tar.gz"; then
+    echo "Could not retrieve the conformance report from the driver VM" >&2
+    ((rc != 0)) || rc=1
+elif ((rc == 0)); then
+    report="$output/report"
+    for file in run.json selection.json list-tests.txt summary.md; do
+        if [[ ! -s "$report/$file" ]]; then
+            echo "Conformance report is missing $file" >&2
+            rc=1
+        fi
+    done
+    for phase in parallel serial; do
+        if [[ -d "$report/$phase" && ! -s "$report/$phase/e2e.log" ]]; then
+            echo "Conformance report is missing $phase/e2e.log" >&2
+            rc=1
+        fi
+    done
+    if ((rc == 0)); then
+        python3 "$root/compat/conformance_summary.py" "$report" >"$output/verification.log" 2>&1 || rc=$?
+    fi
 fi
 exit "$rc"
