@@ -20,6 +20,8 @@ Product vs development on one machine: the released litek8s (Homebrew) uses the 
 
 Unit tests live next to the code (`#[cfg(test)]`). `tests/kube_apiserver.rs` exercises the API server over HTTP, `tests/ha.rs` a 3-server Raft control plane, `tests/obs_api.rs` the observability API, `tests/mcp.rs` drives `litek8s mcp` over stdio against an in-process API server; none needs Docker. Container execution on crun is only tested on Linux (bench/vm.sh); things that need a Docker API (the dev VM's guest build, bench/build-linux.sh, k3d baselines) can use litek8s's own (`eval "$(dev/lk env)"` or `eval "$(dev/stable.sh env)"`, see docs/develop-without-docker.md).
 
+Run the bundled Linux benchmarks and bundled Kubernetes conformance and non-conformance e2e tests with 1 vCPU, 512 MiB RAM, an 8 GiB OS disk, and an 8 GiB data disk per litek8s node. Use `bench/run.sh kube-crun` and compare matching release builds. Retain raw results for PSS, cgroup memory, guest `MemAvailable`, idle CPU, and Pod readiness. [Small-host fixture](bench/SPEC13-FOOTPRINT.md)
+
 Kubernetes compatibility corpus (needs kubectl, perl, python3; L4 needs helm):
 ```bash
 cargo run --release -- apiserver --kubeconfig /tmp/litek8s.kubeconfig &

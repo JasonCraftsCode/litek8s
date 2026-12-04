@@ -30,6 +30,8 @@ the slow VM disks. One server of the same shape for comparison: litek8s
 
 ## Setup
 
+For new `bench/ha.sh up litek8s` runs, each server and worker defaults to 1 vCPU, 512 MiB RAM, an 8 GiB OS disk, and an 8 GiB data disk. To reproduce the historical sizing below, set `HA_SERVER_CPUS=2 HA_SERVER_MEM=2048 BENCH_DISK=40G BENCH_DATA_DISK=none`.
+
 `bench/ha.sh` on `omarchy` (AMD Ryzen 7 5800X, 16 threads, 31 GiB; host
 filesystem btrfs): qemu + KVM inside a Docker container given `/dev/kvm`,
 all files in a scratch directory. Five Ubuntu 24.04 amd64 guests on one

@@ -35,7 +35,7 @@ SPEC13_MEM_FLOOR_MIB="$floor_1cpu" bench/spec13-footprint.sh pair 1 \
 
 Create the parent results directory first. Each output directory must be new. Set `floor_1cpu` and `floor_2cpu` to recorded whole-MiB floors below the observed baseline minima with enough margin for measured run-to-run variation. The discovery floor collects observations. The recorded per-shape floor is used for the base-against-base and subsequent comparisons. Repeat the last command with 2 vCPUs and `floor_2cpu` when qualifying the second shape. A pair runs three sequential trials per lane in base/head, head/base, base/head order. Run each pair on a quiet host with a free SSH port. The default is 22453. If needed set `SPEC13_SSH_PORT` before invoking the runner.
 
-Each trial gets a fresh 12 GiB guest OS overlay and a separate 8 GiB virtio disk formatted as ext4 and mounted at `/var/lib/litek8s`. The WAL, crun image store, and provisioned local volume must all be on that disk. The mounted filesystem and the service unit survive the deliberate `systemctl restart` in every cycle. The harness tears down the VM and its two disks after collecting evidence. The shared cache retains the pinned OS image. The guest has no swap and uses the default bundled controllers, policy, networking, StorageClass and observability. The first cycle starts with a cold crun image cache and subsequent cycles reuse it. All Pods use the same pinned BusyBox image. The disk cache mode defaults to `none`.
+Each trial gets a fresh 8 GiB OS disk and a separate 8 GiB virtio data disk formatted as ext4 and mounted at `/var/lib/litek8s`. The WAL, crun image store, and provisioned local volume must all be on that disk. Set `BENCH_DISK=12G` to repeat the previous layout or `BENCH_DATA_DISK=4G` for a smaller data disk trial. The mounted filesystem and the service unit survive the deliberate `systemctl restart` in every cycle. The harness tears down the VM and its two disks after collecting evidence. The shared cache retains the pinned OS image. The guest has no swap and uses the default bundled controllers, policy, networking, StorageClass and observability. The first cycle starts with a cold crun image cache and subsequent cycles reuse it. All Pods use the same pinned BusyBox image. The disk cache mode defaults to `none`.
 
 ## Workload and gates
 
@@ -64,7 +64,8 @@ for round in 1 2 3; do
   for lane in "${lanes[@]}"; do
     if [ "$lane" = base ]; then binary=$base; revision=$base_rev; else binary=$head; revision=$head_rev; fi
     out="results/1g-$lane/r$round-on"
-    BENCH_VM_ARCH=amd64 LITEK8S_ARCH=amd64 VM_MEM=1024 VM_CPUS=2 \
+    BENCH_VM_ARCH=amd64 LITEK8S_ARCH=amd64 VM_MEM=1024 VM_CPUS=2 BENCH_DISK=12G BENCH_DATA_DISK=none \
+      KUBE_PROBE_URL=http://127.0.0.1:6443 \
       IDLE_SECS=300 SETTLE_SECS=60 TTR_RUNS=5 BENCH_HOST_kubecrun= KEEP_VMS= KUBE_ARGS= \
       OUT="$out" LITEK8S_BIN="$binary" bench/run.sh kube-crun
     printf '%s\n' "$revision" >"$out/revision.txt"
@@ -82,5 +83,5 @@ Set both lanes to the same baseline artifact first to establish repeatability. K
 
 ```sh
 python3 bench/test-spec13-footprint.py
-shellcheck bench/spec13-footprint.sh bench/node/spec13-footprint-guest.sh bench/node/spec13-footprint-qemu
+shellcheck bench/spec13-footprint.sh bench/node/spec13-footprint-guest.sh bench/vm.sh
 ```

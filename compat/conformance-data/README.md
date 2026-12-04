@@ -32,6 +32,26 @@ python3 -m unittest discover -s compat -p test_conformance.py
 
 Each results directory contains the raw list output, preflight reports, live JUnit and Ginkgo logs where available, and `run.json` and `selection.json` for reproducing the summary. Regenerate it with `python3 compat/conformance_summary.py <results-dir>`. Qualification requires both phases to exit successfully and every selected spec to have a passing outcome in its assigned phase. The filtered skip in the other phase is ignored.
 
+## Bundled Linux fixture
+
+Each litek8s node has 1 vCPU, 512 MiB RAM, an 8 GiB OS disk, and an 8 GiB data disk. The data disk holds the API store, images, container data, and local volumes. The fixture has one schedulable control-plane node and two workers. The separate Linux driver defaults to one Ginkgo worker for the bundled fixture. `BENCH_DATA_DISK=4G` selects a smaller data disk for a separate trial.
+
+```sh
+export BENCH_WORK="$(mktemp -d)" BENCH_LAN_PORT=47860 SPEC12_PROFILE=bundled
+export LITEK8S_BIN=/absolute/path/to/litek8s
+export KUBECONFIG="$BENCH_WORK/spec12.kubeconfig"
+bench/spec12-cluster.sh up
+bench/spec13-conformance-driver.sh "$BENCH_WORK/conformance" --version v1.37.3 \
+  --qualify --target bundled --revision "$revision" --build-flags "$build_flags" \
+  --runtime crun --network-profile bundled-wireguard --seed 137003
+bench/spec13-conformance-driver.sh "$BENCH_WORK/non-conformance" --version v1.37.3 \
+  --target bundled --runtime crun --network-profile bundled-wireguard --seed 137003 \
+  --focus='.' --skip='\[Conformance\]'
+bench/spec12-cluster.sh down
+```
+
+Use a fresh `BENCH_WORK` and cluster for independent runs. Narrow `--focus` for a targeted non-conformance check.
+
 ## Pin verification
 
 The released `e2e.test --list-tests` and Ginkgo dry-run JUnit matched both pinned inventories on Darwin arm64, Linux amd64 and Linux arm64. The Linux checks ran in diskless guests without a cluster. Both releases selected 29 serial cases, alongside 390 parallel cases in v1.33.13 and 433 in v1.37.3. The v1.37.3 runner also retained the JUnit and log from a focused setup abort with a deliberately missing kubeconfig and exited with status 1.

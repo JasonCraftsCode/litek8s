@@ -7,6 +7,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 vm="$here/vm.sh"
 # shellcheck source=spec12-vm-state.sh
 source "$here/spec12-vm-state.sh"
+# shellcheck source=bundled-vm-defaults.sh
+source "$here/bundled-vm-defaults.sh"
 : "${BENCH_WORK:?Set BENCH_WORK to a dedicated scratch directory}"
 [[ "$BENCH_WORK" == /* ]] || { echo "BENCH_WORK must be absolute" >&2; exit 2; }
 export BENCH_WORK
@@ -31,10 +33,17 @@ for name in lk1 lk2 lk3; do
 done
 
 boot() {
-    "$vm" up "lk$1" "$((ssh_base + $1))" "${SPEC12_VM_MEM:-3072}" "${SPEC12_VM_CPUS:-2}" "$(node_ip "$1")"
+    BENCH_DISK="${BENCH_DISK:-$BUNDLED_VM_DISK}" BENCH_DATA_DISK="${BENCH_DATA_DISK:-$BUNDLED_VM_DATA_DISK}" \
+        "$vm" up "lk$1" "$((ssh_base + $1))" "${SPEC12_VM_MEM:-$BUNDLED_VM_MEM_MIB}" \
+        "${SPEC12_VM_CPUS:-$BUNDLED_VM_CPUS}" "$(node_ip "$1")"
     r "lk$1" "bash -s -- '$(node_ip "$1")'" <<'SH'
 set -euo pipefail
 ip=$1
+# Keep the fixture paths used by the upgrade and restart checks.
+if mountpoint -q /var/lib/litek8s; then
+    sudo install -d -m 0700 /var/lib/litek8s/spec12
+    sudo ln -sT /var/lib/litek8s/spec12 /var/lib/spec12
+fi
 printf -v mac '52:54:00:77:4d:%02x' "${ip##*.}"
 iface=$(ip -o link | awk -v mac="$mac" '$0 ~ mac {sub(/:$/, "", $2); print $2}')
 test -n "$iface"

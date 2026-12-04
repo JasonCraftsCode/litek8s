@@ -51,8 +51,32 @@ present = [(tag, label) for tag, label in SYSTEMS if load(f"{tag}.idle0.mem.json
 out = []
 p = out.append
 env = load("env.json") or {}
-p(f"Run `{os.path.basename(DIR.rstrip('/'))}` — {env.get('vm_cpus')} vCPU / {env.get('vm_mem_mib')} MiB guest "
+default_shape = env.get("vm_cpus"), env.get("vm_mem_mib"), env.get("vm_disk"), env.get("vm_data_disk")
+kubecrun_shape = (
+    env.get("kubecrun_vm_cpus", default_shape[0]),
+    env.get("kubecrun_vm_mem_mib", default_shape[1]),
+    env.get("kubecrun_vm_disk", default_shape[2]),
+    env.get("kubecrun_vm_data_disk", default_shape[3]),
+)
+
+
+def guest_shape(shape):
+    cpus, memory, os_disk, data_disk = shape
+    description = f"{cpus} vCPU / {memory} MiB"
+    if os_disk:
+        description += f" / {os_disk} OS disk"
+    if data_disk and data_disk != "none":
+        description += f" / {data_disk} data disk"
+    return description
+
+
+shapes = {kubecrun_shape if tag == "kubecrun" else default_shape for tag, _ in present}
+shape = guest_shape(next(iter(shapes), default_shape)) + " guest " if len(shapes) <= 1 else ""
+p(f"Run `{os.path.basename(DIR.rstrip('/'))}` — {shape}"
   f"on {env.get('host')}, idle window {env.get('idle_secs')}s, litek8s `{env.get('litek8s_commit')}`.\n")
+if len(shapes) > 1:
+    p(f"Guest sizes differ. litek8s with crun used {guest_shape(kubecrun_shape)}. "
+      f"The other systems used {guest_shape(default_shape)}.\n")
 
 if present:
     p("### Idle memory (PSS MiB; RSS in parentheses)\n")

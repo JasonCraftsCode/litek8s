@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Prepare the mounted data disk and leave the resource measurement to Python.
+# Verify the mounted data disk and leave the resource measurement to Python.
 set -euo pipefail
 umask 077
 cpus=$1 sha=$2 kubectl_sha=$3 floor=$4 idle=$5 cycles=$6
-device=/dev/disk/by-id/virtio-litek8s-spec13
+device=/dev/disk/by-id/virtio-litek8s-data
 data=/var/lib/litek8s
 unit=litek8s.service
 
@@ -23,14 +23,7 @@ chmod 0755 litek8s kubectl
 # somewhat less visible in /proc/meminfo because of boot/kernel reservations.
 awk '/^MemTotal:/ { found=1; if ($2 < 393216 || $2 > 524288) exit 1 } END { if (!found) exit 1 }' /proc/meminfo
 test "$(wc -l </proc/swaps)" -eq 1
-udevadm settle --timeout=15
 test -b "$device"
-test -z "$(lsblk -nro MOUNTPOINT "$device")"
-test -z "$(lsblk -nro FSTYPE "$device")"
-mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 "$device"
-mkdir -p "$data"
-test -z "$(ls -A "$data")"
-mount "$device" "$data"
 test "$(findmnt -n -o MAJ:MIN --mountpoint "$data")" = "$(lsblk -ndo MAJ:MIN "$device")"
 
 if ! command -v crun >/dev/null || ! command -v iptables >/dev/null; then

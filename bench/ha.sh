@@ -2,8 +2,10 @@
 # A highly available control plane on local VMs (bench/vm.sh), litek8s or
 # k3s with embedded etcd, for the HA benchmark (bench/HA.md):
 #
-#   lk1..lk3  API servers (each also a node), 2 vCPU / 2 GiB
-#   lk4       an agent node, 2 vCPU / 2 GiB
+#   lk1..lk3  API servers (each also a node)
+#   lk4       an agent node
+#             litek8s nodes use 1 vCPU / 512 MiB / 8 GiB OS / 8 GiB data.
+#             k3s nodes use 2 vCPU / 2 GiB.
 #   lk5       the client: `litek8s lb` on 127.0.0.1:6443 in front of the three
 #             servers, kubectl, the compat corpus and the conformance suite
 #             run here (it is on the VMs' LAN), 4 vCPU / 4 GiB
@@ -29,6 +31,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 WORK="${BENCH_WORK:-$HERE/.work}"
 VM="$HERE/vm.sh"
+# shellcheck source=bundled-vm-defaults.sh
+source "$HERE/bundled-vm-defaults.sh"
 STATE="$WORK/ha"
 mkdir -p "$STATE"
 K3S_VERSION="${K3S_VERSION:-v1.33.4+k3s1}"
@@ -145,15 +149,27 @@ runner_tools() {
   r lk5 'mkdir -p ~/lk && tar -xzf /tmp/compat.tgz -C ~/lk'
 }
 
+boot_cluster_node() {
+  local k="$1" i="$2" mem=2048 cpus=2 disk=12G data_disk=none
+  if [[ "$k" == litek8s ]]; then
+    mem=$BUNDLED_VM_MEM_MIB cpus=$BUNDLED_VM_CPUS disk=$BUNDLED_VM_DISK data_disk=$BUNDLED_VM_DATA_DISK
+  fi
+  BENCH_DISK="${BENCH_DISK:-$disk}" BENCH_DATA_DISK="${BENCH_DATA_DISK:-$data_disk}" \
+    "$VM" up "lk$i" "$(ssh_port "$i")" "${HA_SERVER_MEM:-$mem}" "${HA_SERVER_CPUS:-$cpus}" "$(lan_ip "$i")"
+}
+
 cmd_up() {
-  local k="${1:-litek8s}" i
+  local k="${1:-litek8s}" i pid
+  local -a boots=()
   echo "$k" >"$STATE/kind"
   "$VM" key >/dev/null # the base image, once, before the parallel boots
   for i in 1 2 3 4; do
-    "$VM" up "lk$i" "$(ssh_port "$i")" "${HA_SERVER_MEM:-2048}" "${HA_SERVER_CPUS:-2}" "$(lan_ip "$i")" &
+    boot_cluster_node "$k" "$i" &
+    boots+=("$!")
   done
-  "$VM" up lk5 "$(ssh_port 5)" "${HA_RUNNER_MEM:-4096}" "${HA_RUNNER_CPUS:-4}" "$(lan_ip 5)" &
-  wait
+  BENCH_DATA_DISK=none "$VM" up lk5 "$(ssh_port 5)" "${HA_RUNNER_MEM:-4096}" "${HA_RUNNER_CPUS:-4}" "$(lan_ip 5)" &
+  boots+=("$!")
+  for pid in "${boots[@]}"; do wait "$pid"; done
   for i in 1 2 3 4 5; do
     { base_packages "lk$i"; install_litek8s "lk$i"; } &
   done
@@ -181,12 +197,15 @@ cmd_up() {
 
 # One server (lk1, same shape) and the client (lk5): the baselines.
 cmd_up_single() {
-  local k="${1:-litek8s}" i
+  local k="${1:-litek8s}" i node_boot runner_boot
   echo "$k-single" >"$STATE/kind"
   "$VM" key >/dev/null
-  "$VM" up lk1 "$(ssh_port 1)" "${HA_SERVER_MEM:-2048}" "${HA_SERVER_CPUS:-2}" "$(lan_ip 1)" &
-  "$VM" up lk5 "$(ssh_port 5)" "${HA_RUNNER_MEM:-4096}" "${HA_RUNNER_CPUS:-4}" "$(lan_ip 5)" &
-  wait
+  boot_cluster_node "$k" 1 &
+  node_boot=$!
+  BENCH_DATA_DISK=none "$VM" up lk5 "$(ssh_port 5)" "${HA_RUNNER_MEM:-4096}" "${HA_RUNNER_CPUS:-4}" "$(lan_ip 5)" &
+  runner_boot=$!
+  wait "$node_boot"
+  wait "$runner_boot"
   for i in 1 5; do base_packages "lk$i"; install_litek8s "lk$i"; done
   runner_tools
   if [[ "$k" == k3s ]]; then

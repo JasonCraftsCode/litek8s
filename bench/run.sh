@@ -6,17 +6,20 @@
 #                                        (default: kube-crun k3s k3s-minimal)
 #
 # kube-crun is `litek8s apiserver` with pods on crun (the shipping configuration),
-# kube the same with pods on Docker. Each system gets a fresh throwaway VM from
-# bench/vm.sh (Ubuntu 24.04 arm64, 2 vCPU, 1 GiB RAM, no swap: an AWS t4g.micro
-# shape), shut down at the end of its phase unless KEEP_VMS is set.
+# kube the same with pods on Docker. Each system gets a fresh throwaway Ubuntu
+# VM from bench/vm.sh, shut down at the end of its phase unless KEEP_VMS is set.
+# kube-crun defaults to 1 vCPU, 512 MiB RAM and 8 GiB each for OS and data.
+# The generic footprint phases default to 2 vCPUs, 1 GiB RAM and a 12 GiB disk.
 # Raw JSON lands in bench/results/<timestamp>/; bench/report.py renders tables.
 # (Older result directories also hold `litek8s`/`rpc` files: those phases
 # measured the legacy daemon, removed in 0.2.0.)
 #
 # Knobs (env): IDLE_SECS=300 SETTLE_SECS=60 TTR_RUNS=5
-#              K3S_VERSION=<tag, default: k3s stable channel> VM_MEM=1024 VM_CPUS=2
+#              K3S_VERSION=<tag, default: k3s stable channel>
+#              VM_MEM=<MiB> VM_CPUS=<count> BENCH_DISK=<size, e.g. 8G> BENCH_DATA_DISK=<size|none>
 #              KEEP_VMS=1 (leave VMs running) LITEK8S_BIN=<prebuilt linux binary>
 #              KUBE_ARGS=<extra `litek8s apiserver` flags, e.g. --no-observability>
+#              KUBE_PROBE_URL=http://127.0.0.1:6443 (for historical HTTP benchmarks)
 #              PORT_<KUBECRUN|KUBE|K3S|K3SMIN>=<ssh port> (with BENCH_WORK, parallel runs)
 #              LITEK8S_ARCH=amd64|arm64 (default: the host's; on x86_64 Linux the VMs are
 #              amd64 under KVM, see vm.sh)
@@ -31,10 +34,16 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 VM="$HERE/vm.sh"
+# shellcheck source=bundled-vm-defaults.sh
+source "$HERE/bundled-vm-defaults.sh"
 IDLE_SECS="${IDLE_SECS:-300}"
 SETTLE_SECS="${SETTLE_SECS:-60}"
 TTR_RUNS="${TTR_RUNS:-5}"
 K3S_VERSION="${K3S_VERSION:-}"
+KUBECRUN_VM_MEM="${VM_MEM:-$BUNDLED_VM_MEM_MIB}"
+KUBECRUN_VM_CPUS="${VM_CPUS:-$BUNDLED_VM_CPUS}"
+KUBECRUN_VM_DISK="${BENCH_DISK:-$BUNDLED_VM_DISK}"
+KUBECRUN_VM_DATA_DISK="${BENCH_DATA_DISK:-$BUNDLED_VM_DATA_DISK}"
 VM_MEM="${VM_MEM:-1024}"
 VM_CPUS="${VM_CPUS:-2}"
 OUT="${OUT:-$HERE/results/$(date -u +%Y%m%dT%H%M%SZ)}"
@@ -164,7 +173,14 @@ linux_binary() {
 #   phase_kube crun    -> pods on crun directly (no daemon; one small shim per container)
 phase_kube() {
   local rt="${1:-docker}" tag vm bin binary_sha256 port
-  if [[ "$rt" == crun ]]; then tag=kubecrun vm=kubecrun port="$PORT_KUBECRUN"; else tag=kube vm=kube port="$PORT_KUBE"; fi
+  if [[ "$rt" == crun ]]; then
+    tag=kubecrun vm=kubecrun port="$PORT_KUBECRUN"
+    local VM_MEM="$KUBECRUN_VM_MEM" VM_CPUS="$KUBECRUN_VM_CPUS"
+    local -x BENCH_DISK="$KUBECRUN_VM_DISK" BENCH_DATA_DISK="$KUBECRUN_VM_DATA_DISK"
+    local KUBE_URL="${KUBE_PROBE_URL:-https://127.0.0.1:6443}"
+  else
+    tag=kube vm=kube port="$PORT_KUBE"
+  fi
   bin="$(linux_binary)"
   binary_sha256=$(shasum -a 256 < "$bin")
   log "$tag: preparing VM"
@@ -186,7 +202,8 @@ phase_kube() {
     mkdir -p /var/lib/litek8s
     systemd-run --unit=litek8s --quiet /usr/local/bin/litek8s apiserver --listen 127.0.0.1:6443 \
       --data-dir /var/lib/litek8s/apiserver --kubeconfig /root/litek8s.kubeconfig --runtime '"$rt"' '"${KUBE_ARGS:-}"'
-    for i in $(seq 1 100); do curl -sf '"$KUBE_URL"'/readyz >/dev/null && break; sleep 0.1; done'
+    for i in $(seq 1 100); do probe.py kube-health '"$KUBE_URL"' >/dev/null 2>&1 && exit 0; sleep 0.1; done
+    probe.py kube-health '"$KUBE_URL"''
   if [[ "$rt" == docker ]]; then
     # Pull the pod sandbox and service-proxy helper images now, as k3s ships its pause image.
     rroot "$vm" 'docker pull -q busybox:1.36 >/dev/null; docker pull -q rancher/klipper-lb:v0.4.13 >/dev/null'
@@ -614,6 +631,9 @@ PY' | save "$tag.info.json"
 {
   echo "{\"started\": \"$(date -u +%FT%TZ)\", \"idle_secs\": $IDLE_SECS, \"settle_secs\": $SETTLE_SECS,"
   echo " \"ttr_runs\": $TTR_RUNS, \"vm_mem_mib\": $VM_MEM, \"vm_cpus\": $VM_CPUS,"
+  echo " \"vm_disk\": \"${BENCH_DISK:-12G}\", \"vm_data_disk\": \"${BENCH_DATA_DISK:-none}\","
+  echo " \"kubecrun_vm_mem_mib\": $KUBECRUN_VM_MEM, \"kubecrun_vm_cpus\": $KUBECRUN_VM_CPUS, \"kubecrun_vm_disk\": \"$KUBECRUN_VM_DISK\", \"kubecrun_vm_data_disk\": \"$KUBECRUN_VM_DATA_DISK\","
+  echo " \"kubecrun_probe_url\": \"${KUBE_PROBE_URL:-https://127.0.0.1:6443}\","
   echo " \"argo_vm_mem_mib\": $ARGO_VM_MEM, \"argo_vm_cpus\": $ARGO_VM_CPUS, \"argo_runs\": $ARGO_RUNS,"
   echo " \"argo_chart_version\": \"$ARGO_CHART_VERSION\", \"helm\": \"$HELM_VERSION\", \"kubectl\": \"$KUBECTL_VERSION\","
   echo " \"host\": \"$(sysctl -n machdep.cpu.brand_string 2>/dev/null || sed -n 's/^model name[^:]*: //p' /proc/cpuinfo 2>/dev/null | head -1 || uname -m)\","

@@ -2,7 +2,7 @@
 
 Qualify the bundled Linux litek8s release against the full Kubernetes v1.37.3 conformance suite. Start on Linux ARM64 with crun, bundled networking and policy, and the built-in local StorageClass with CSI disabled. The v1.37.3 inventory contains 462 `[Conformance]` specs. Use v1.37.3 for the first baseline and pin the exact patch release for each later qualification. [Kubernetes releases](https://kubernetes.io/releases/) · [v1.37.3 conformance inventory](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/conformance/testdata/conformance.yaml)
 
-The release also needs to preserve the footprint that makes the built-in Rust stack practical on small machines, including a Linux VPS with 512 MiB RAM, 1–2 vCPUs, and attached persistent storage. Track that footprint with the existing Linux benchmark, using the embedded store and controllers, crun, and built-in networking, storage, and observability at their defaults.
+The release also needs to preserve the footprint that makes the built-in Rust stack practical on small machines. The bundled target is a Linux VPS with 1 vCPU, 512 MiB RAM, an 8 GiB OS disk, and an 8 GiB data disk. Track that footprint with the existing Linux benchmark, using the embedded store and controllers, crun, and built-in networking, storage, and observability at their defaults.
 
 ## Platform coverage
 
@@ -38,10 +38,10 @@ The v1.37.3 Pod resize tests use Linux CPU quota constants compiled into the tes
 ```sh
 bench/spec13-conformance-driver.sh "$result" --version v1.37.3 \
   --qualify --target bundled --revision "$revision" --build-flags "$build_flags" \
-  --runtime crun --network-profile bundled-wireguard --nodes 2 --seed 137003
+  --runtime crun --network-profile bundled-wireguard --nodes 1 --seed 137003
 ```
 
-The driver boots a separate guest, keeps the fixture's three Kubernetes nodes, and copies the reports into `"$result/report"`. Set `SPEC13_DRIVER_SSH_PORT` for concurrent fixtures. Use `--list-only` on the host to validate the Darwin inventory and use the Darwin runner for focused checks that are independent of Linux-specific client constants. [Upstream non-Linux defaults](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/cm/helpers_unsupported.go)
+The driver boots a separate guest, keeps the fixture's three Kubernetes nodes, and copies the reports into `"$result/report"`. For the bundled fixture it defaults to one Ginkgo worker. The same cluster profile supports the non-conformance selection. Set `SPEC13_DRIVER_SSH_PORT` for concurrent fixtures. Use `--list-only` on the host to validate the Darwin inventory and use the Darwin runner for focused checks that are independent of Linux-specific client constants. [Fixture commands](../../compat/conformance-data/README.md#bundled-linux-fixture) · [Upstream non-Linux defaults](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/cm/helpers_unsupported.go)
 
 ## API, controller, and runtime work
 
@@ -61,9 +61,9 @@ For each piece, retain the upstream reference result, focused e2e output, Rust t
 
 ## Resource budget on small Linux hosts
 
-The published release benchmark measured **23.2 MiB idle PSS** and **33.5 MiB orchestrator PSS with five nginx Pods**, including their runtime shims in the second figure. Use `bench/run.sh kube-crun` on the same 2-vCPU, 1-GiB amd64/KVM guest shape with observability enabled. Record guest `MemAvailable` alongside PSS to show the memory left for the OS and workloads on the benchmark guest. [Published numbers](../numbers.md) · [Benchmark method](../../bench/RESULTS.md#footprint-of-the-v021-release-2026-10-21-x86_64kvm)
+The published release benchmark measured **23.2 MiB idle PSS** and **33.5 MiB orchestrator PSS with five nginx Pods** on a 2-vCPU, 1-GiB amd64/KVM guest, including runtime shims in the second figure. New `bench/run.sh kube-crun` runs use the bundled small-host profile with observability enabled. Record guest `MemAvailable` alongside PSS to show the memory left for the OS and workloads. [Published numbers](../numbers.md) · [Historical benchmark method](../../bench/RESULTS.md#footprint-of-the-v021-release-2026-10-21-x86_64kvm)
 
-Use the standard workflow and upgrade fixtures for API and Node readiness, Service traffic, DNS, and local volume persistence through Pod replacement and service restart. Run the full conformance suite on the multi-node fixture sized for upstream e2e. Reserve 512 MiB guests for explicitly requested low-memory testing.
+Use the bundled multi-node fixture for the full conformance suite, non-conformance e2e, workflow checks, and upgrade tests. It assigns the same CPU, memory, and storage profile to each Kubernetes node. The Linux driver runs separately. Use equivalent resources for both systems when measuring against a stock Kubernetes reference.
 
 The [small-host fixture](../../bench/SPEC13-FOOTPRINT.md) documents both 512-MiB shapes, the paired runs, and the historical 1-GiB workload.
 
@@ -72,14 +72,14 @@ Reuse Spec 12's paired method. Run base against base on each footprint fixture b
 ## Final PGO and before-and-after measurements
 
 1. Train profile-guided optimization (PGO) data on the integrated ARM64 source with shipping `v1.37.3+litek8s` metadata. Use the pinned static musl toolchain and release settings from [release.yml](../../.github/workflows/release.yml). Exercise resize and mutating admission policy during training. Retain the raw and merged LLVM profiles, exact workloads, compiler and linker settings, and executable checksums. Run the full v1.37.3 suite on the resulting ARM64 PGO release binary. For amd64, qualify the build configuration used by its release job. [PGO procedure](../../bench/PGO.md)
-2. Compare PGO builds before and after Spec 13. Use the recorded post-Spec 12 revision and the integrated v1.37 revision with the same static musl toolchain, release flags, PGO weights, and benchmark workloads. Match the architecture, guest OS, CPU, memory, storage, runtime, and cache state. Run at least three matched trials per build and report the medians and ranges. Include the paired API and real-Pod benchmarks, the five PGO roles, and the standard 1-GiB benchmark when native amd64/KVM is available. Feed the qualified profile for its target into [release.yml](../../.github/workflows/release.yml). [Paired API benchmark](../../bench/PERF.md) · [Real-Pod benchmark](../../bench/PGO.md)
+2. Compare PGO builds before and after Spec 13. Use the recorded post-Spec 12 revision and the integrated v1.37 revision with the same static musl toolchain, release flags, PGO weights, and benchmark workloads. Match the architecture, guest OS, CPU, memory, storage, runtime, and cache state. Run at least three matched trials per build and report the medians and ranges. Include the paired API and real-Pod benchmarks, the five PGO roles, and the small-host footprint benchmark when native amd64/KVM is available. Feed the qualified profile for its target into [release.yml](../../.github/workflows/release.yml). [Paired API benchmark](../../bench/PERF.md) · [Real-Pod benchmark](../../bench/PGO.md)
 3. Publish before-and-after graphs with the release report. Record idle and loaded PSS, cgroup memory, guest headroom, idle CPU, API and Node readiness, workload timing, API throughput and p99 latency, and stripped and unstripped executable sizes where available. Include build revisions, VM configuration, trial ranges, and links to the raw measurements. Keep the original fixture with the historical website figures.
 
 ## Release acceptance
 
 - Run the full Rust test suite from the final revision and use the exact qualified release binary (PGO if adopted, otherwise standard release, matching `release.yml`) for the binary-driven checks, including the compatibility corpus, release smoke and upgrade tests, and upstream Kubernetes conformance. Verify the shipping server and node version metadata reports `v1.37.3+litek8s`. At the v1.37.3 pin, require all **462 distinct expected specs to pass**, with zero failed, missing, or runtime-skipped specs across the two phases. Repeat from a fresh cluster to confirm reproducibility.
 - Rerun the completed Spec 12 bundled workflow catalog with its pinned clients and require all mandatory workflows to pass with no score regression against the final post-Spec 12 score. Re-verify affected post-Spec 12 external and integration paths (at minimum DRA, CSI, CRI/CNI, and APF where v1.37 schema or API changes touch them). Run the affected performance comparisons against the recorded pre-Spec 13 baseline. Keep `kubectl v1.33.13` as a legacy workflow check and exercise `kubectl v1.37.3` with the v1.37 suite and the API compatibility corpus; if a v1.37 conformance requirement conflicts with a `kubectl v1.33.13` client quirk, v1.37 behavior takes precedence.
-- Require the qualified release binary to complete the standard 1-GiB footprint benchmark on native amd64/KVM when that host is available. Report the measurements alongside the historical v0.2.1 figures, with the final graphs and raw results.
+- Require the qualified release binary to complete the small-host footprint benchmark on native amd64/KVM when that host is available. Reproduce the original guest shape for any direct comparison with the historical v0.2.1 figures. Include the final graphs and raw results.
 - Run the [bundled live upgrade check](#bundled-live-upgrade-check) from the accepted pre-Spec 13 revision. Exercise HA restart and recovery when storage or controller coordination changes affect that path.
 - Publish the release revision, profile, exact suite version, commands, and artifacts in [compat/CONFORMANCE.md](../../compat/CONFORMANCE.md). Update the public compatibility claims and the conformance runner's default after qualification. Use the test record to scope the claims to the verified runtime and platform.
 

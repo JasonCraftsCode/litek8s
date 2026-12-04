@@ -53,29 +53,17 @@ class ShellTests(unittest.TestCase):
                     self.assertIn(expected, result.stderr)
                     self.assertFalse(target.exists())
 
-    def test_qemu_wrapper_appends_a_second_block_device(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fake = Path(tmp) / "fake qemu"
-            fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
-            fake.chmod(0o700)
-            disk = f"{tmp}/disk with spaces.qcow2"
-            env = {**os.environ, "SPEC13_QEMU": str(fake), "SPEC13_DISK": disk, "BENCH_DISK_CACHE": "none"}
-            args = [str(HERE / "node/spec13-footprint-qemu"), "-m", "512", "-smp", "2", "-drive", "root disk"]
-            observed = subprocess.check_output(args, env=env, text=True).splitlines()
-            self.assertEqual(observed, [*args[1:], "-drive", f"if=none,id=spec13,format=qcow2,file={disk},cache=none",
-                                        "-device", "virtio-blk-pci,drive=spec13,serial=litek8s-spec13"])
-
     def test_failed_guest_returns_status_and_preserves_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "bin").mkdir()
             (root / "node").symlink_to(HERE / "node", target_is_directory=True)
-            for name in ("spec13-footprint.sh", "spec13-footprint-report.py"):
+            for name in ("spec13-footprint.sh", "spec13-footprint-report.py", "bundled-vm-defaults.sh"):
                 shutil.copy2(HERE / name, root)
             stubs = {
                 "bin/uname": 'case $1 in -s) echo Darwin;; -m) echo arm64;; *) echo fake-host;; esac',
                 "bin/qemu-system-aarch64": 'test "$1" = --version && echo fake-qemu',
-                "bin/qemu-img": 'test "$1" = create && touch "$5"',
+                "bin/qemu-img": 'exit 0',
                 "bin/git": 'printf "0000000000000000000000000000000000000000\\n"',
                 "bin/sysctl": 'echo fake-cpu',
                 "vm.sh": '''
@@ -83,7 +71,7 @@ printf '%s\\n' "$*" >> "$TRACE"
 case $1 in
     key) mkdir -p "$BENCH_WORK/images" ;;
     up) test "$*" = 'up spec13 22453 512 2'
-        test -f "$SPEC13_DISK"
+        test "$BENCH_DISK:$BENCH_DATA_DISK" = '8G:8G'
         mkdir -p "$BENCH_WORK/vms/$2"
         touch "$BENCH_WORK/vms/$2/port" ;;
     ssh) case $3 in

@@ -18,7 +18,7 @@ under `/var/lib/spec12` and sets the guest's `LITEK8S_HOME` there.
 
 ```bash
 fixture=$(mktemp -d /tmp/lk-spec13.XXXXXX)
-export BENCH_VM_ARCH=amd64 SPEC12_VM_MEM=4096 SPEC12_VM_CPUS=2 BENCH_DISK=32G
+export BENCH_VM_ARCH=amd64 SPEC12_VM_MEM=4096 SPEC12_VM_CPUS=2 BENCH_DISK=32G BENCH_DATA_DISK=none
 unset SPEC12_ENABLE_DRA
 export SPEC12_UPSTREAM_PROFILE=v1.37.3
 

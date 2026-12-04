@@ -1,6 +1,0 @@
-#!/usr/bin/env bash
-# Launch the usual bench/vm.sh guest with a separate persistent data disk.
-set -euo pipefail
-exec "$SPEC13_QEMU" "$@" \
-    -drive "if=none,id=spec13,format=qcow2,file=$SPEC13_DISK,cache=$BENCH_DISK_CACHE" \
-    -device virtio-blk-pci,drive=spec13,serial=litek8s-spec13

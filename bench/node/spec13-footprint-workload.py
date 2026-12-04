@@ -22,6 +22,7 @@ import probe
 
 IMAGE = "docker.io/library/busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 DATA = Path("/var/lib/litek8s")
+KUBECONFIG = DATA / "kubeconfig"
 APISERVER_DATA = DATA / "apiserver"
 CRUN_DATA = APISERVER_DATA / "node-agent/crun"
 EVIDENCE = Path("evidence")
@@ -46,7 +47,7 @@ def command(*args, timeout=15, input=None):
 
 
 def kubectl(*args, **kwargs):
-    return command("./kubectl", "--kubeconfig", str(DATA / "kubeconfig"),
+    return command("./kubectl", "--kubeconfig", str(KUBECONFIG),
                    "--cache-dir", "/tmp/spec13-kubectl-cache", "--request-timeout=5s", *args, **kwargs)
 
 
@@ -136,11 +137,8 @@ def load_api_context():
     return context
 
 
-def api_get(path, timeout=REQUEST_SECS, context=None):
-    if context is None:
-        client = http.client.HTTPConnection("127.0.0.1", 6443, timeout=timeout)
-    else:
-        client = http.client.HTTPSConnection("127.0.0.1", 6443, timeout=timeout, context=context)
+def api_get(path, *, context, timeout=REQUEST_SECS):
+    client = http.client.HTTPSConnection("127.0.0.1", 6443, timeout=timeout, context=context)
     try:
         client.request("GET", path)
         response = client.getresponse()
@@ -237,6 +235,11 @@ class Workload:
             pid = int(properties["MainPID"])
             start = int(properties["ExecMainStartTimestampMonotonic"])
             if pid and pid != old_pid and start:
+                if self.api_context is None:
+                    if not KUBECONFIG.is_file():
+                        time.sleep(0.15)
+                        continue
+                    self.api_context = load_api_context()
                 try:
                     status, _ = self.probe_api("/readyz", action)
                 except ConnectionRefusedError:
@@ -246,8 +249,6 @@ class Workload:
                 if status == 200:
                     if api_ready is None:
                         api_ready = timestamp()
-                    if self.api_context is None:
-                        self.api_context = load_api_context()
                     status, body = self.probe_api(NODE_PATH, action)
                     require(status in (200, 404), f"Node GET returned HTTP {status} during {action}")
                     if status == 200:

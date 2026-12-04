@@ -5,6 +5,8 @@ umask 077
 
 here=$(cd "$(dirname "$0")" && pwd)
 vm="$here/vm.sh"
+# shellcheck source=bundled-vm-defaults.sh
+source "$here/bundled-vm-defaults.sh"
 name=spec13
 guest=/home/bench/spec13
 
@@ -22,6 +24,7 @@ Required environment:
 
 Optional: SPEC13_SSH_PORT (22453), SPEC13_IDLE_SECS (120),
 SPEC13_CYCLES (2 or more), BENCH_DISK_CACHE (none), BENCH_VM_ARCH (amd64/arm64).
+BENCH_DISK and BENCH_DATA_DISK override the 8 GiB OS and 8 GiB data disks.
 OUT must be new. BUILD_INFO records release build settings for the supplied artifacts.
 EOF
 }
@@ -89,6 +92,9 @@ fi
     shasum -a 256 spec13-footprint.sh spec13-footprint-report.py vm.sh node/spec13-footprint-* node/probe.py
 ) >"$out/host.txt"
 work=$BENCH_WORK
+os_disk=${BENCH_DISK:-$BUNDLED_VM_DISK}
+data_disk=${BENCH_DATA_DISK:-$BUNDLED_VM_DATA_DISK}
+[[ $data_disk != none ]] || die 'the footprint workload requires a data disk'
 BENCH_WORK="$work" "$vm" key >/dev/null
 
 run_case() (
@@ -117,16 +123,10 @@ run_case() (
     trap 'exit 143' TERM
 
     ln -s "$work/images" "$scratch/images"
-    mkdir -p "$scratch/qemu/bin"
-    # Scope the extra virtio disk to this launch. vm.sh also locates arm64
-    # firmware relative to the launcher, so keep that lookup equivalent.
-    ln -s "$(dirname "$actual_qemu")/../share" "$scratch/qemu/share"
-    ln -s "$here/node/spec13-footprint-qemu" "$scratch/qemu/bin/$qemu"
-    qemu-img create -q -f qcow2 "$scratch/data.qcow2" 8G
-    export SPEC13_QEMU="$actual_qemu" SPEC13_DISK="$scratch/data.qcow2"
     printf '%s\n' "$label $rev" >&2
     uptime >"$dest/host-load.before.txt"
-    PATH="$scratch/qemu/bin:$PATH" BENCH_DISK=12G "$vm" up "$name" "$port" 512 "$cpus" >"$dest/vm.log" 2>&1
+    BENCH_DISK="$os_disk" BENCH_DATA_DISK="$data_disk" \
+        "$vm" up "$name" "$port" 512 "$cpus" >"$dest/vm.log" 2>&1
     "$vm" ssh "$name" "mkdir '$guest' '$guest/evidence'"
     "$vm" scp "$name" "$binary" "$guest/litek8s"
     "$vm" scp "$name" "$SPEC13_KUBECTL" "$guest/kubectl"
@@ -143,7 +143,7 @@ run_case() (
     printf '%s\n' "$label" >"$dest/lane.txt"
     printf '%s\n' "$rev" >"$dest/revision.txt"
     printf '%s\n' "$sha" >"$dest/binary-sha256.txt"
-    printf '%s\n' "$BENCH_IMAGE_SHA256 $BENCH_VM_ARCH $BENCH_DISK_CACHE" >"$dest/vm-profile.txt"
+    printf '%s\n' "$BENCH_IMAGE_SHA256 $BENCH_VM_ARCH $BENCH_DISK_CACHE $os_disk $data_disk" >"$dest/vm-profile.txt"
     if (( rc != 0 )); then
         printf 'spec13: trial failed, see %s/workload.log\n' "$dest" >&2
     fi

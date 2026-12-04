@@ -23,6 +23,8 @@
 # BENCH_DISK_CACHE=none opens the disk image with O_DIRECT: a guest flush
 # then costs what it costs on a real disk, instead of writing back every
 # dirty page of the whole image from the host's page cache.
+# BENCH_DATA_DISK (for example, 8G) adds an ext4 disk at /var/lib/litek8s.
+# Set it to none to run with just the OS disk.
 #
 # To benchmark real machines instead (e.g. fresh EC2 t4g.micro instances),
 # export BENCH_HOST_<name>=user@host[:port] (and BENCH_KEY if
@@ -132,6 +134,19 @@ runcmd:
   - systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer man-db.timer motd-news.timer snapd.service snapd.socket snapd.seeded.service fwupd-refresh.timer 2>/dev/null || true
   - systemctl mask snapd.service snapd.socket 2>/dev/null || true
 EOF
+  if [[ -f "$dir/data.qcow2" ]]; then
+    cat >>"$dir/seed/user-data" <<'EOF'
+  - |
+    set -eu
+    disk=/dev/disk/by-id/virtio-litek8s-data
+    udevadm settle --timeout=15
+    test -b "$disk"
+    mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 "$disk"
+    mkdir -p /var/lib/litek8s
+    printf '%s /var/lib/litek8s ext4 defaults 0 2\n' "$disk" >>/etc/fstab
+    mount /var/lib/litek8s
+EOF
+  fi
   rm -f "$dir/seed.iso"
   if command -v hdiutil >/dev/null; then
     hdiutil makehybrid -quiet -o "$dir/seed.iso" -iso -joliet -default-volume-name cidata "$dir/seed"
@@ -153,7 +168,10 @@ cmd_up() {
   rm -rf "$dir"; mkdir -p "$dir"
   echo "$port" >"$dir/port"
   echo "$mem $cpus $lan_ip" >"$dir/shape"
-  qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$dir/disk.qcow2" ${BENCH_DISK:-12G}
+  qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$dir/disk.qcow2" "${BENCH_DISK:-12G}"
+  if [[ ${BENCH_DATA_DISK:-none} != none ]]; then
+    qemu-img create -q -f qcow2 "$dir/data.qcow2" "$BENCH_DATA_DISK"
+  fi
   make_seed "$dir" "$name" "$lan_ip"
   if [[ "$VM_ARCH" == arm64 ]]; then
     local share; share="$(dirname "$(command -v qemu-system-aarch64)")/../share/qemu"
@@ -167,7 +185,7 @@ cmd_up() {
 
 # Start qemu on the VM's existing disk and wait for ssh.
 boot() {
-  local name="$1" dir="$WORK/vms/$1" port mem cpus lan_ip lan=()
+  local name="$1" dir="$WORK/vms/$1" port mem cpus lan_ip lan=() data_drive=()
   port="$(port_of "$name")"
   read -r mem cpus lan_ip <"$dir/shape"
   if [[ -n "$lan_ip" ]]; then
@@ -185,14 +203,18 @@ boot() {
   fi
   local machine=()
   if [[ "$VM_ARCH" == arm64 ]]; then
-    machine=(qemu-system-aarch64 -machine virt,accel=hvf -cpu host
+    machine=(qemu-system-aarch64 -machine "virt,accel=hvf" -cpu host
              -drive "if=pflash,format=raw,readonly=on,file=$dir/efi-code.fd"
              -drive "if=pflash,format=raw,file=$dir/efi-vars.fd")
   elif [[ "${BENCH_VM_FUNCTIONAL_TCG:-0}" == 1 ]]; then
-    machine=(qemu-system-x86_64 -machine q35 -accel tcg,thread=multi -cpu max)
+    machine=(qemu-system-x86_64 -machine q35 -accel "tcg,thread=multi" -cpu max)
   else
     # The cloud image boots with SeaBIOS too.
-    machine=(qemu-system-x86_64 -machine q35,accel=kvm -cpu host)
+    machine=(qemu-system-x86_64 -machine "q35,accel=kvm" -cpu host)
+  fi
+  if [[ -f "$dir/data.qcow2" ]]; then
+    data_drive=(-drive "if=none,id=lkdata,format=qcow2,file=$dir/data.qcow2${BENCH_DISK_CACHE:+,cache=$BENCH_DISK_CACHE}"
+                -device "virtio-blk-pci,drive=lkdata,serial=litek8s-data")
   fi
   "${machine[@]}" \
     -name "$name" -smp "$cpus" -m "$mem" \
@@ -200,6 +222,7 @@ boot() {
     -drive if=virtio,format=raw,readonly=on,file="$dir/seed.iso" \
     -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=n0,mac=52:54:00:12:34:56 \
     ${lan[@]+"${lan[@]}"} \
+    ${data_drive[@]+"${data_drive[@]}"} \
     -device virtio-rng-pci \
     -display none -serial "file:$dir/serial.log" \
     -daemonize -pidfile "$dir/qemu.pid"
@@ -207,6 +230,14 @@ boot() {
   for _ in $(seq 1 120); do
     # shellcheck disable=SC2046
     if ssh $(ssh_opts "$port") bench@127.0.0.1 'cloud-init status --wait >/dev/null 2>&1; true' 2>/dev/null; then
+      # shellcheck disable=SC2016 # Expand disk inspection commands inside the guest.
+      if [[ -f "$dir/data.qcow2" ]] && ! cmd_ssh "$name" '
+        disk=/dev/disk/by-id/virtio-litek8s-data
+        test -b "$disk" && mountpoint -q /var/lib/litek8s &&
+          test "$(findmnt -n -o MAJ:MIN --mountpoint /var/lib/litek8s)" = "$(lsblk -ndo MAJ:MIN "$disk")"'; then
+        echo "vm $name failed to mount its data disk at /var/lib/litek8s" >&2
+        return 1
+      fi
       echo "vm $name up" >&2; return 0
     fi
     sleep 3

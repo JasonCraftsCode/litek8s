@@ -22,8 +22,10 @@ shift
 
 # shellcheck source=SCRIPTDIR/spec12-vm-state.sh
 source "$here/spec12-vm-state.sh"
+runner_defaults=()
 if spec12_owns "$BENCH_WORK" bundled; then
     api_ip=192.168.77.81
+    runner_defaults=(--nodes 1 --target bundled --runtime crun --network-profile bundled-wireguard)
 elif spec12_owns "$BENCH_WORK" reference-v1.37.3 || spec12_owns "$BENCH_WORK" reference; then
     api_ip=192.168.77.11
 else
@@ -61,12 +63,12 @@ cluster=$(kubectl --kubeconfig "$scratch/kubeconfig" config view -o jsonpath='{.
 api_name=kubernetes.default.svc
 kubectl --kubeconfig "$scratch/kubeconfig" config set-cluster "$cluster" \
     --server="https://$api_name:6443" --tls-server-name="$api_name" >/dev/null
-printf '%s\0' "$@" --out "$guest/report" >"$scratch/arguments"
+printf '%s\0' "${runner_defaults[@]}" "$@" --out "$guest/report" >"$scratch/arguments"
 tar --no-xattrs -C "$root" -czf "$scratch/runner.tar.gz" compat/conformance.sh compat/conformance_runner.py \
     compat/conformance_summary.py compat/conformance-data
 
 driver_started=1
-"$vm" up "$driver" "$driver_ssh" 3072 2 192.168.77.99 >"$output/driver.log" 2>&1
+BENCH_DATA_DISK=none "$vm" up "$driver" "$driver_ssh" 3072 2 192.168.77.99 >"$output/driver.log" 2>&1
 "$vm" ssh "$driver" "umask 077 && mkdir '$guest'"
 printf '%s %s\n' "$api_ip" "$api_name" | "$vm" ssh "$driver" 'sudo tee -a /etc/hosts >/dev/null'
 for file in runner.tar.gz kubeconfig arguments; do

@@ -737,7 +737,7 @@ the guest needs more; another dev VM on the same Mac, up for a day with one
 cluster: 1050 MiB). Stopping the VM (`dev down` of its last cluster) hands
 it back ([docs/dev.md](../docs/dev.md#memory-on-macos)).
 
-**Rerun:** `LITEK8S_BIN=<linux binary> bench/run.sh kube-crun k3s-minimal`,
+**Historical rerun:** `VM_CPUS=2 VM_MEM=1024 BENCH_DISK=12G BENCH_DATA_DISK=none KUBE_PROBE_URL=http://127.0.0.1:6443 LITEK8S_BIN=<linux binary> bench/run.sh kube-crun k3s-minimal`,
 `KUBE_ARGS=--no-observability` for the other column;
 `python3 bench/results/2026-10-21-footprint-x86-kvm/summarize.py <results dir>`
 after collecting rounds as `r<N>-{on,off,k3s}`.
