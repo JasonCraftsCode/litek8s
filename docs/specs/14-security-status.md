@@ -1,9 +1,8 @@
 # Spec 14 implementation status
 
-**December 3, 2026.** Development branch `spec14/security-hardening`, based
-on `48377ee3` and updated with `main` through `84fa782a`.
-The main branch is awaiting completion of the remaining implementation
-and qualification gates.
+**December 3, 2026.** Spec 14 was developed on `spec14/security-hardening`,
+based on `48377ee3` and updated with `main` through `84fa782a`.
+The final product changes are recorded through `30949bd8`.
 
 [Spec 14](14-security-hardening.md) · [Spec 12 baseline evidence](12-workflow-status.md)
 
@@ -194,6 +193,10 @@ and qualification gates.
 - All 85 L0–L3 compatibility cases passed on the bundled three-node ARM64
   fixture with `--pod-security-baseline` enabled at `8d986f01`. See
   `/tmp/litek8s-spec14-baseline-policy-e7cf2b96.log`.
+- The [full Kubernetes v1.33.13 conformance suite with Baseline enabled](../../bench/results/2026-12-03-spec14-arm64/conformance-baseline.md)
+  passed all 419 cases at `8d986f01`. The explicit flag exercised the same
+  Pod admission policy that fresh systemd installs now select. Separate
+  installed-cluster checks verified how that choice is recorded and shared.
 - With `--pod-security-baseline` enabled, the same three-node profile
   scored 92/100 and passed every required Spec 12 workflow. The profile
   disabled HPA and omitted its eight optional points. See
