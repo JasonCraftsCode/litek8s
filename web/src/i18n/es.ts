@@ -84,11 +84,11 @@ export const es: Dict = {
       ...s,
       ...[
         { label: 'Corpus de compatibilidad', note: 'kubectl, CRDs, workloads, red, 47 charts de Helm' },
-        { label: 'Conformance de Kubernetes v1.33', note: '419 specs, Linux' },
+        { label: 'Conformidad con Kubernetes v1.37.3', note: '462 pruebas, Linux ARM64 con crun', ref: 'Kubernetes de referencia: 462/462' },
       ][i],
     })),
     footnote:
-      'En macOS un cluster de desarrollo corre en una pequeña VM Linux, y el Monitor de Actividad muestra la VM entera: unos 240 MiB recién iniciada, ~380 MiB después de descargar y correr 5 pods de nginx, porque macOS conserva cada página que el guest tocó hasta que la VM se detiene. La conformance es de Linux con crun; la última corrida completa en macOS pasó 413/419 (5 specs necesitan DNS por TCP en el puerto 53 o un binding de hostPort, 1 era un watch ya corregido). Un plano de control HA de 3 servidores sigue siendo linealizable ante caídas del líder y particiones, y un cluster de 3 nodos corrió 21 h bajo carga sin fugas.',
+      'En macOS un cluster de desarrollo corre en una pequeña VM Linux, y el Monitor de Actividad muestra la VM entera: unos 240 MiB recién iniciada, ~380 MiB después de descargar y correr 5 pods de nginx, porque macOS conserva cada página que el guest tocó hasta que la VM se detiene. La conformidad con v1.37.3 se verificó en Linux ARM64 con crun. La prueba histórica de v1.33.13 en macOS con Docker pasó 413/419 (5 specs necesitan DNS por TCP en el puerto 53 o un binding de hostPort, 1 era un watch ya corregido). Un plano de control HA de 3 servidores sigue siendo linealizable ante caídas del líder y particiones, y un cluster de 3 nodos corrió 21 h bajo carga sin fugas.',
     footLinks: [
       { label: 'Memoria en macOS', href: `${docs('dev')}#memoria-en-macos` },
       { label: 'bench/HA.md', href: blob('bench/HA.md') },

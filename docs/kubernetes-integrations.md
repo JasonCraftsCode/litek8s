@@ -65,10 +65,11 @@ Pods at individual nodes.
 Use stock `kube-scheduler` v1.33.13 with a kubeconfig for a dedicated identity.
 The [lab RBAC manifest](../compat/fixtures/external-scheduler-rbac.yaml) shows
 permissions for scheduling and a Lease in a dedicated namespace. Use a
-protected client key or token. Keep `DynamicResourceAllocation` disabled, its
-default in v1.33.13, because litek8s lacks the resource claim API. The lab
-disables the scheduler's HTTPS listener. Configure authentication and
-authorization separately if exposing that listener.
+protected client key or token. Keep `DynamicResourceAllocation` disabled for
+this fixture's standard Pod placement checks. The DRA workflow has its own
+driver and node configuration. The lab disables the scheduler's HTTPS
+listener. Configure authentication and authorization if exposing that
+listener. [DRA workflow](dra.md)
 
 ```yaml
 apiVersion: kubescheduler.config.k8s.io/v1

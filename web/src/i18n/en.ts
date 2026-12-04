@@ -71,7 +71,7 @@ export const en = {
           ['~', 500],
           ['$', 'kubectl get nodes'],
           ['>', '<span class="dim">NAME          STATUS   ROLES           AGE   VERSION</span>'],
-          ['>', 'litek8s-dev   <span class="ok">Ready</span>    control-plane   3s    v1.33.0+litek8s'],
+          ['>', 'litek8s-dev   <span class="ok">Ready</span>    control-plane   3s    v1.37.3+litek8s'],
         ],
       },
       {
@@ -208,17 +208,17 @@ export const en = {
         src: 'compat/RESULTS.md',
       },
       {
-        label: 'Kubernetes v1.33 conformance',
-        note: '419 specs, Linux',
-        value: 419,
-        of: 419,
-        ref: 'k3s: 416/419',
+        label: 'Kubernetes v1.37.3 conformance',
+        note: '462 specs, bundled Linux ARM64 with crun',
+        value: 462,
+        of: 462,
+        ref: 'Stock Kubernetes: 462/462',
         href: blob('compat/CONFORMANCE.md'),
         src: 'compat/CONFORMANCE.md',
       },
     ],
     footnote:
-      'On macOS a dev cluster runs in a small Linux VM, and Activity Monitor shows the whole VM: about 240 MiB fresh, ~380 MiB after pulling and running 5 nginx pods, as macOS keeps every page the guest has touched until the VM stops. Conformance is from Linux with crun; the last full macOS run passed 413/419 (5 specs need TCP DNS on port 53 or a hostPort binding, 1 was a watch fixed since). A 3-server HA control plane stays linearizable under leader kills and partitions, and a 3-node cluster ran 21 h under churn with no leak.',
+      'On macOS a dev cluster runs in a small Linux VM, and Activity Monitor shows the whole VM: about 240 MiB fresh, ~380 MiB after pulling and running 5 nginx pods, as macOS keeps every page the guest has touched until the VM stops. The v1.37.3 conformance result uses Linux ARM64 with crun. The historical v1.33.13 macOS run with Docker passed 413/419 (5 specs need TCP DNS on port 53 or a hostPort binding, 1 was a watch fixed since). A 3-server HA control plane stays linearizable under leader kills and partitions, and a 3-node cluster ran 21 h under churn with no leak.',
     footLinks: [
       { label: 'Memory on macOS', href: '/docs/dev/#memory-on-macos' },
       { label: 'bench/HA.md', href: blob('bench/HA.md') },
