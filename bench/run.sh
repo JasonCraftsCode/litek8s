@@ -628,6 +628,11 @@ PY' | save "$tag.info.json"
 
 # ------------------------------------------------------------------ main
 
+if [[ ${BENCH_RESOURCE_TRIAL:-} == 1 ]]; then
+  [[ $# == 1 && $1 == kube-crun ]] || { echo "BENCH_RESOURCE_TRIAL expects kube-crun" >&2; exit 2; }
+  exec python3 "$HERE/resource-trial.py" single kubecrun "$PORT_KUBECRUN" "$(linux_binary)" "$OUT"
+fi
+
 {
   echo "{\"started\": \"$(date -u +%FT%TZ)\", \"idle_secs\": $IDLE_SECS, \"settle_secs\": $SETTLE_SECS,"
   echo " \"ttr_runs\": $TTR_RUNS, \"vm_mem_mib\": $VM_MEM, \"vm_cpus\": $VM_CPUS,"

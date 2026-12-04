@@ -1,0 +1,39 @@
+There are 30 section headers, starting at offset 0x2f1edc50:
+
+Section Headers:
+  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            0000000000000000 000000 000000 00      0   0  0
+  [ 1] .init             PROGBITS        0000000000400190 000190 000010 00  AX  0   0  4
+  [ 2] .text             PROGBITS        00000000004001c0 0001c0 24008d0 00  AX  0   0 64
+  [ 3] .fini             PROGBITS        0000000002800a90 2400a90 000010 00  AX  0   0  4
+  [ 4] .rodata           PROGBITS        0000000002801000 2401000 2dbaa8 00   A  0   0 4096
+  [ 5] .debug_gdb_scripts PROGBITS        0000000002adcaa8 26dcaa8 000022 01 AMS  0   0  1
+  [ 6] .eh_frame_hdr     PROGBITS        0000000002adcacc 26dcacc 05eef4 00   A  0   0  4
+  [ 7] .gcc_except_table PROGBITS        0000000002b3b9c0 273b9c0 35c070 00   A  0   0  4
+  [ 8] .eh_frame         PROGBITS        0000000002ea3110 2aa3110 2c9308 00  WA  0   0  8
+  [ 9] .tdata            PROGBITS        000000000316c418 2d6c418 0000a1 00 WAT  0   0  8
+  [10] .tbss             NOBITS          000000000316c4c0 2d6c4b9 000278 00 WAT  0   0  8
+  [11] .init_array       INIT_ARRAY      000000000316c4c0 2d6c4c0 000018 08  WA  0   0  8
+  [12] .fini_array       FINI_ARRAY      000000000316c4d8 2d6c4d8 000008 08  WA  0   0  8
+  [13] .data.rel.ro      PROGBITS        000000000316c4e0 2d6c4e0 142038 00  WA  0   0 32
+  [14] .got              PROGBITS        00000000032ae518 2eae518 001ad8 08  WA  0   0  8
+  [15] .data             PROGBITS        00000000032b0000 2eb0000 005d48 00  WA  0   0  8
+  [16] .bss              NOBITS          00000000032b5d50 2eb5d48 001ae0 00  WA  0   0 16
+  [17] .comment          PROGBITS        0000000000000000 2eb5d48 00006a 01  MS  0   0  1
+  [18] .debug_aranges    PROGBITS        0000000000000000 2eb5dc0 152920 00      0   0 16
+  [19] .debug_info       PROGBITS        0000000000000000 30086e0 1011c4e4 00      0   0  1
+  [20] .debug_abbrev     PROGBITS        0000000000000000 13124bc4 11312c 00      0   0  1
+  [21] .debug_line       PROGBITS        0000000000000000 13237cf0 27db438 00      0   0  1
+  [22] .debug_frame      PROGBITS        0000000000000000 15a13128 0062f8 00      0   0  8
+  [23] .debug_str        PROGBITS        0000000000000000 15a19420 684128e 01  MS  0   0  1
+  [24] .debug_loc        PROGBITS        0000000000000000 1c25a6ae dbc9b44 00      0   0  1
+  [25] .debug_ranges     PROGBITS        0000000000000000 29e24200 47fdc60 00      0   0 16
+  [26] .debug_macro      PROGBITS        0000000000000000 2e621e60 001cc3 00      0   0  1
+  [27] .symtab           SYMTAB          0000000000000000 2e623b28 5cac30 18     28 198086  8
+  [28] .strtab           STRTAB          0000000000000000 2ebee758 5ff3c3 00      0   0  1
+  [29] .shstrtab         STRTAB          0000000000000000 2f1edb1b 000130 00      0   0  1
+Key to Flags:
+  W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
+  L (link order), O (extra OS processing required), G (group), T (TLS),
+  C (compressed), x (unknown), o (OS specific), E (exclude),
+  D (mbind), p (processor specific)

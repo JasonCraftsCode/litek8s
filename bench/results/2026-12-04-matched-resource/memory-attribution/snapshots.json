@@ -1,0 +1,989 @@
+[
+  {
+    "build": "public",
+    "round": 1,
+    "binary_sha256": "c03da0f38c9e3b6c35e39c85f3e278480851568f11d69117beb895c9a586fa8d",
+    "http_requests": 120,
+    "snapshots": {
+      "ready": {
+        "rollup_bytes": {
+          "Rss": 23068672,
+          "Pss": 23064576,
+          "Pss_Anon": 1179648,
+          "Pss_File": 21884928,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".note.gnu.build-id": 36.0,
+          ".init": 16.0,
+          ".text": 19316912.0,
+          "padding/headers": 3875.0,
+          ".fini": 16.0,
+          ".rodata": 1708032.0,
+          ".eh_frame": 24632.0,
+          ".tdata": 161.0,
+          ".init_array": 24.0,
+          ".fini_array": 8.0,
+          ".data.rel.ro": 821464.0,
+          ".got": 5656.0,
+          ".data": 4096.0
+        },
+        "allocator_bytes": {
+          "live_requested": 583985,
+          "resident_live_payload": 510257.0,
+          "resident_empty_slots": 206944.0,
+          "resident_slack_headers_padding": 138863.0,
+          "resident_metadata_pages": 16384.0,
+          "resident_total": 872448.0,
+          "live_allocations": 3448,
+          "groups": 306,
+          "metadata_pages": 4
+        }
+      },
+      "idle": {
+        "rollup_bytes": {
+          "Rss": 24879104,
+          "Pss": 23662592,
+          "Pss_Anon": 1548288,
+          "Pss_File": 22114304,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".note.gnu.build-id": 36.0,
+          ".init": 16.0,
+          ".text": 19877720.0,
+          "padding/headers": 2167.5,
+          ".fini": 8.0,
+          ".rodata": 1476608.0,
+          ".eh_frame": 12316.0,
+          ".tdata": 80.5,
+          ".init_array": 12.0,
+          ".fini_array": 4.0,
+          ".data.rel.ro": 738412.0,
+          ".got": 2828.0,
+          ".data": 4096.0
+        },
+        "allocator_bytes": {
+          "live_requested": 832283,
+          "resident_live_payload": 770843.0,
+          "resident_empty_slots": 219200.0,
+          "resident_slack_headers_padding": 197797.0,
+          "resident_metadata_pages": 20480.0,
+          "resident_total": 1208320.0,
+          "live_allocations": 6108,
+          "groups": 434,
+          "metadata_pages": 5
+        }
+      },
+      "after-workload": {
+        "rollup_bytes": {
+          "Rss": 25251840,
+          "Pss": 23630848,
+          "Pss_Anon": 1855488,
+          "Pss_File": 21775360,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".note.gnu.build-id": 36.0,
+          ".init": 16.0,
+          ".text": 19671439.99999993,
+          "padding/headers": 1598.333333333333,
+          ".fini": 5.333333333333333,
+          ".rodata": 1399466.6666666642,
+          ".eh_frame": 8210.666666666666,
+          ".tdata": 53.666666666666664,
+          ".init_array": 8.0,
+          ".fini_array": 2.6666666666666665,
+          ".data.rel.ro": 688882.6666666663,
+          ".got": 1885.3333333333333,
+          ".data": 4096.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1052673,
+          "resident_live_payload": 995329.0,
+          "resident_empty_slots": 252944.0,
+          "resident_slack_headers_padding": 238575.0,
+          "resident_metadata_pages": 28672.0,
+          "resident_total": 1515520.0,
+          "live_allocations": 7631,
+          "groups": 517,
+          "metadata_pages": 7
+        }
+      }
+    }
+  },
+  {
+    "build": "spec14",
+    "round": 1,
+    "binary_sha256": "c16c99ca81c8a104929f62b05d245c57b50c6a72ae35570f3ff584f00e4b4a96",
+    "http_requests": 120,
+    "snapshots": {
+      "ready": {
+        "rollup_bytes": {
+          "Rss": 30887936,
+          "Pss": 30883840,
+          "Pss_Anon": 1785856,
+          "Pss_File": 29097984,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".init": 16.0,
+          ".text": 26031248.0,
+          "padding/headers": 2913.0,
+          ".fini": 16.0,
+          ".rodata": 1813248.0,
+          ".debug_gdb_scripts": 34.0,
+          ".eh_frame_hdr": 58588.0,
+          ".eh_frame": 27448.0,
+          ".tdata": 193.0,
+          ".init_array": 24.0,
+          ".fini_array": 8.0,
+          ".data.rel.ro": 1145072.0,
+          ".got": 6888.0,
+          ".data": 12288.0
+        },
+        "allocator_bytes": {
+          "live_requested": 833910,
+          "resident_live_payload": 747894.0,
+          "resident_empty_slots": 165488.0,
+          "resident_slack_headers_padding": 172058.0,
+          "resident_metadata_pages": 16384.0,
+          "resident_total": 1101824.0,
+          "live_allocations": 4725,
+          "groups": 363,
+          "metadata_pages": 4
+        }
+      },
+      "idle": {
+        "rollup_bytes": {
+          "Rss": 33710080,
+          "Pss": 32493568,
+          "Pss_Anon": 2371584,
+          "Pss_File": 30121984,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".init": 16.0,
+          ".text": 27500904.0,
+          "padding/headers": 1673.5,
+          ".fini": 8.0,
+          ".rodata": 1565440.0,
+          ".debug_gdb_scripts": 34.0,
+          ".eh_frame_hdr": 58588.0,
+          ".eh_frame": 13724.0,
+          ".tdata": 96.5,
+          ".init_array": 12.0,
+          ".fini_array": 4.0,
+          ".data.rel.ro": 965752.0,
+          ".got": 3444.0,
+          ".data": 12288.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1164567,
+          "resident_live_payload": 1094935.0,
+          "resident_empty_slots": 262784.0,
+          "resident_slack_headers_padding": 239721.0,
+          "resident_metadata_pages": 24576.0,
+          "resident_total": 1622016.0,
+          "live_allocations": 7607,
+          "groups": 511,
+          "metadata_pages": 6
+        }
+      },
+      "after-workload": {
+        "rollup_bytes": {
+          "Rss": 34463744,
+          "Pss": 32842752,
+          "Pss_Anon": 2797568,
+          "Pss_File": 30045184,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".init": 16.0,
+          ".text": 27572997.333332997,
+          "padding/headers": 1260.3333333333333,
+          ".fini": 5.333333333333333,
+          ".rodata": 1482837.33333333,
+          ".debug_gdb_scripts": 34.0,
+          ".eh_frame_hdr": 58588.0,
+          ".eh_frame": 9149.333333333332,
+          ".tdata": 64.33333333333333,
+          ".init_array": 8.0,
+          ".fini_array": 2.6666666666666665,
+          ".data.rel.ro": 905978.666666667,
+          ".got": 2296.0,
+          ".data": 12288.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1504175,
+          "resident_live_payload": 1414063.0,
+          "resident_empty_slots": 308800.0,
+          "resident_slack_headers_padding": 296465.0,
+          "resident_metadata_pages": 28672.0,
+          "resident_total": 2048000.0,
+          "live_allocations": 9215,
+          "groups": 613,
+          "metadata_pages": 7
+        }
+      }
+    }
+  },
+  {
+    "build": "public",
+    "round": 2,
+    "binary_sha256": "c03da0f38c9e3b6c35e39c85f3e278480851568f11d69117beb895c9a586fa8d",
+    "http_requests": 120,
+    "snapshots": {
+      "ready": {
+        "rollup_bytes": {
+          "Rss": 21499904,
+          "Pss": 21495808,
+          "Pss_Anon": 978944,
+          "Pss_File": 20516864,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".note.gnu.build-id": 36.0,
+          ".init": 16.0,
+          ".text": 18145456.0,
+          "padding/headers": 3875.0,
+          ".fini": 16.0,
+          ".rodata": 1576960.0,
+          ".eh_frame": 24632.0,
+          ".tdata": 161.0,
+          ".init_array": 24.0,
+          ".fini_array": 8.0,
+          ".data.rel.ro": 755928.0,
+          ".got": 5656.0,
+          ".data": 4096.0
+        },
+        "allocator_bytes": {
+          "live_requested": 458864,
+          "resident_live_payload": 376944.0,
+          "resident_empty_slots": 215312.0,
+          "resident_slack_headers_padding": 104064.0,
+          "resident_metadata_pages": 16384.0,
+          "resident_total": 712704.0,
+          "live_allocations": 1895,
+          "groups": 233,
+          "metadata_pages": 4
+        }
+      },
+      "idle": {
+        "rollup_bytes": {
+          "Rss": 24870912,
+          "Pss": 23654400,
+          "Pss_Anon": 1536000,
+          "Pss_File": 22118400,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".note.gnu.build-id": 36.0,
+          ".init": 16.0,
+          ".text": 19881816.0,
+          "padding/headers": 2167.5,
+          ".fini": 8.0,
+          ".rodata": 1476608.0,
+          ".eh_frame": 12316.0,
+          ".tdata": 80.5,
+          ".init_array": 12.0,
+          ".fini_array": 4.0,
+          ".data.rel.ro": 738412.0,
+          ".got": 2828.0,
+          ".data": 4096.0
+        },
+        "allocator_bytes": {
+          "live_requested": 835047,
+          "resident_live_payload": 765415.0,
+          "resident_empty_slots": 205408.0,
+          "resident_slack_headers_padding": 196537.0,
+          "resident_metadata_pages": 20480.0,
+          "resident_total": 1187840.0,
+          "live_allocations": 6093,
+          "groups": 440,
+          "metadata_pages": 5
+        }
+      },
+      "after-workload": {
+        "rollup_bytes": {
+          "Rss": 25538560,
+          "Pss": 23917568,
+          "Pss_Anon": 2015232,
+          "Pss_File": 21902336,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".note.gnu.build-id": 36.0,
+          ".init": 16.0,
+          ".text": 19798415.99999993,
+          "padding/headers": 1598.333333333333,
+          ".fini": 5.333333333333333,
+          ".rodata": 1399466.6666666642,
+          ".eh_frame": 8210.666666666666,
+          ".tdata": 53.666666666666664,
+          ".init_array": 8.0,
+          ".fini_array": 2.6666666666666665,
+          ".data.rel.ro": 688882.6666666663,
+          ".got": 1885.3333333333333,
+          ".data": 4096.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1055421,
+          "resident_live_payload": 993981.0,
+          "resident_empty_slots": 403568.0,
+          "resident_slack_headers_padding": 240851.0,
+          "resident_metadata_pages": 28672.0,
+          "resident_total": 1667072.0,
+          "live_allocations": 7616,
+          "groups": 542,
+          "metadata_pages": 7
+        }
+      }
+    }
+  },
+  {
+    "build": "spec14",
+    "round": 2,
+    "binary_sha256": "c16c99ca81c8a104929f62b05d245c57b50c6a72ae35570f3ff584f00e4b4a96",
+    "http_requests": 120,
+    "snapshots": {
+      "ready": {
+        "rollup_bytes": {
+          "Rss": 28725248,
+          "Pss": 28721152,
+          "Pss_Anon": 1527808,
+          "Pss_File": 27193344,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".init": 16.0,
+          ".text": 24192144.0,
+          "padding/headers": 2913.0,
+          ".fini": 16.0,
+          ".rodata": 1813248.0,
+          ".debug_gdb_scripts": 34.0,
+          ".eh_frame_hdr": 58588.0,
+          ".eh_frame": 27448.0,
+          ".tdata": 193.0,
+          ".init_array": 24.0,
+          ".fini_array": 8.0,
+          ".data.rel.ro": 1079536.0,
+          ".got": 6888.0,
+          ".data": 12288.0
+        },
+        "allocator_bytes": {
+          "live_requested": 668871,
+          "resident_live_payload": 599239.0,
+          "resident_empty_slots": 150192.0,
+          "resident_slack_headers_padding": 127113.0,
+          "resident_metadata_pages": 16384.0,
+          "resident_total": 892928.0,
+          "live_allocations": 2998,
+          "groups": 254,
+          "metadata_pages": 4
+        }
+      },
+      "idle": {
+        "rollup_bytes": {
+          "Rss": 33075200,
+          "Pss": 31860736,
+          "Pss_Anon": 2310144,
+          "Pss_File": 29550592,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".init": 16.0,
+          ".text": 26929512.0,
+          "padding/headers": 1673.5,
+          ".fini": 8.0,
+          ".rodata": 1565440.0,
+          ".debug_gdb_scripts": 34.0,
+          ".eh_frame_hdr": 58588.0,
+          ".eh_frame": 13724.0,
+          ".tdata": 96.5,
+          ".init_array": 12.0,
+          ".fini_array": 4.0,
+          ".data.rel.ro": 965752.0,
+          ".got": 3444.0,
+          ".data": 12288.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1168622,
+          "resident_live_payload": 1103086.0,
+          "resident_empty_slots": 222160.0,
+          "resident_slack_headers_padding": 239426.0,
+          "resident_metadata_pages": 24576.0,
+          "resident_total": 1589248.0,
+          "live_allocations": 7590,
+          "groups": 504,
+          "metadata_pages": 6
+        }
+      },
+      "after-workload": {
+        "rollup_bytes": {
+          "Rss": 33832960,
+          "Pss": 32212992,
+          "Pss_Anon": 2707456,
+          "Pss_File": 29505536,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".init": 16.0,
+          ".text": 27033007.999999665,
+          "padding/headers": 1260.3333333333333,
+          ".fini": 5.333333333333333,
+          ".rodata": 1482837.33333333,
+          ".debug_gdb_scripts": 34.0,
+          ".eh_frame_hdr": 58588.0,
+          ".eh_frame": 9149.333333333332,
+          ".tdata": 64.33333333333333,
+          ".init_array": 8.0,
+          ".fini_array": 2.6666666666666665,
+          ".data.rel.ro": 905978.666666667,
+          ".got": 2296.0,
+          ".data": 12288.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1501014,
+          "resident_live_payload": 1410902.0,
+          "resident_empty_slots": 249600.0,
+          "resident_slack_headers_padding": 293290.0,
+          "resident_metadata_pages": 28672.0,
+          "resident_total": 1982464.0,
+          "live_allocations": 9196,
+          "groups": 598,
+          "metadata_pages": 7
+        }
+      }
+    }
+  },
+  {
+    "build": "public",
+    "round": 3,
+    "binary_sha256": "c03da0f38c9e3b6c35e39c85f3e278480851568f11d69117beb895c9a586fa8d",
+    "http_requests": 120,
+    "snapshots": {
+      "ready": {
+        "rollup_bytes": {
+          "Rss": 21504000,
+          "Pss": 21499904,
+          "Pss_Anon": 1003520,
+          "Pss_File": 20496384,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".note.gnu.build-id": 36.0,
+          ".init": 16.0,
+          ".text": 18124976.0,
+          "padding/headers": 3875.0,
+          ".fini": 16.0,
+          ".rodata": 1576960.0,
+          ".eh_frame": 24632.0,
+          ".tdata": 161.0,
+          ".init_array": 24.0,
+          ".fini_array": 8.0,
+          ".data.rel.ro": 755928.0,
+          ".got": 5656.0,
+          ".data": 4096.0
+        },
+        "allocator_bytes": {
+          "live_requested": 458865,
+          "resident_live_payload": 381041.0,
+          "resident_empty_slots": 231264.0,
+          "resident_slack_headers_padding": 104495.0,
+          "resident_metadata_pages": 16384.0,
+          "resident_total": 733184.0,
+          "live_allocations": 1895,
+          "groups": 239,
+          "metadata_pages": 4
+        }
+      },
+      "idle": {
+        "rollup_bytes": {
+          "Rss": 24879104,
+          "Pss": 23662592,
+          "Pss_Anon": 1523712,
+          "Pss_File": 22138880,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".note.gnu.build-id": 36.0,
+          ".init": 16.0,
+          ".text": 19902296.0,
+          "padding/headers": 2167.5,
+          ".fini": 8.0,
+          ".rodata": 1476608.0,
+          ".eh_frame": 12316.0,
+          ".tdata": 80.5,
+          ".init_array": 12.0,
+          ".fini_array": 4.0,
+          ".data.rel.ro": 738412.0,
+          ".got": 2828.0,
+          ".data": 4096.0
+        },
+        "allocator_bytes": {
+          "live_requested": 835078,
+          "resident_live_payload": 765446.0,
+          "resident_empty_slots": 189840.0,
+          "resident_slack_headers_padding": 195690.0,
+          "resident_metadata_pages": 20480.0,
+          "resident_total": 1171456.0,
+          "live_allocations": 6093,
+          "groups": 440,
+          "metadata_pages": 5
+        }
+      },
+      "after-workload": {
+        "rollup_bytes": {
+          "Rss": 25477120,
+          "Pss": 23856128,
+          "Pss_Anon": 1994752,
+          "Pss_File": 21861376,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".note.gnu.build-id": 36.0,
+          ".init": 16.0,
+          ".text": 19757455.99999993,
+          "padding/headers": 1598.333333333333,
+          ".fini": 5.333333333333333,
+          ".rodata": 1399466.6666666642,
+          ".eh_frame": 8210.666666666666,
+          ".tdata": 53.666666666666664,
+          ".init_array": 8.0,
+          ".fini_array": 2.6666666666666665,
+          ".data.rel.ro": 688882.6666666663,
+          ".got": 1885.3333333333333,
+          ".data": 4096.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1055548,
+          "resident_live_payload": 998204.0,
+          "resident_empty_slots": 359504.0,
+          "resident_slack_headers_padding": 239732.0,
+          "resident_metadata_pages": 28672.0,
+          "resident_total": 1626112.0,
+          "live_allocations": 7616,
+          "groups": 546,
+          "metadata_pages": 7
+        }
+      }
+    }
+  },
+  {
+    "build": "spec14",
+    "round": 3,
+    "binary_sha256": "c16c99ca81c8a104929f62b05d245c57b50c6a72ae35570f3ff584f00e4b4a96",
+    "http_requests": 120,
+    "snapshots": {
+      "ready": {
+        "rollup_bytes": {
+          "Rss": 28741632,
+          "Pss": 28737536,
+          "Pss_Anon": 1548288,
+          "Pss_File": 27189248,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".init": 16.0,
+          ".text": 24188048.0,
+          "padding/headers": 2913.0,
+          ".fini": 16.0,
+          ".rodata": 1813248.0,
+          ".debug_gdb_scripts": 34.0,
+          ".eh_frame_hdr": 58588.0,
+          ".eh_frame": 27448.0,
+          ".tdata": 193.0,
+          ".init_array": 24.0,
+          ".fini_array": 8.0,
+          ".data.rel.ro": 1079536.0,
+          ".got": 6888.0,
+          ".data": 12288.0
+        },
+        "allocator_bytes": {
+          "live_requested": 668871,
+          "resident_live_payload": 607431.0,
+          "resident_empty_slots": 162224.0,
+          "resident_slack_headers_padding": 127369.0,
+          "resident_metadata_pages": 16384.0,
+          "resident_total": 913408.0,
+          "live_allocations": 2998,
+          "groups": 258,
+          "metadata_pages": 4
+        }
+      },
+      "idle": {
+        "rollup_bytes": {
+          "Rss": 32108544,
+          "Pss": 31512576,
+          "Pss_Anon": 2342912,
+          "Pss_File": 29169664,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".init": 16.0,
+          ".text": 26213520.0,
+          "padding/headers": 2905.5,
+          ".fini": 16.0,
+          ".rodata": 1776384.0,
+          ".debug_gdb_scripts": 34.0,
+          ".eh_frame_hdr": 58588.0,
+          ".eh_frame": 26012.0,
+          ".tdata": 96.5,
+          ".init_array": 12.0,
+          ".fini_array": 4.0,
+          ".data.rel.ro": 1076344.0,
+          ".got": 3444.0,
+          ".data": 12288.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1168651,
+          "resident_live_payload": 1099019.0,
+          "resident_empty_slots": 259136.0,
+          "resident_slack_headers_padding": 239285.0,
+          "resident_metadata_pages": 24576.0,
+          "resident_total": 1622016.0,
+          "live_allocations": 7590,
+          "groups": 510,
+          "metadata_pages": 6
+        }
+      },
+      "after-workload": {
+        "rollup_bytes": {
+          "Rss": 32985088,
+          "Pss": 31570944,
+          "Pss_Anon": 2781184,
+          "Pss_File": 28789760,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".init": 16.0,
+          ".text": 26244114.666666467,
+          "padding/headers": 1671.0,
+          ".fini": 8.0,
+          ".rodata": 1553151.9999999998,
+          ".debug_gdb_scripts": 34.0,
+          ".eh_frame_hdr": 58588.0,
+          ".eh_frame": 13245.333333333334,
+          ".tdata": 64.33333333333333,
+          ".init_array": 8.0,
+          ".fini_array": 2.6666666666666665,
+          ".data.rel.ro": 904613.3333333333,
+          ".got": 2296.0,
+          ".data": 12288.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1501187,
+          "resident_live_payload": 1411075.0,
+          "resident_empty_slots": 310048.0,
+          "resident_slack_headers_padding": 294109.0,
+          "resident_metadata_pages": 28672.0,
+          "resident_total": 2043904.0,
+          "live_allocations": 9199,
+          "groups": 605,
+          "metadata_pages": 7
+        }
+      }
+    }
+  },
+  {
+    "build": "public",
+    "round": 4,
+    "binary_sha256": "c03da0f38c9e3b6c35e39c85f3e278480851568f11d69117beb895c9a586fa8d",
+    "http_requests": 120,
+    "snapshots": {
+      "ready": {
+        "rollup_bytes": {
+          "Rss": 21512192,
+          "Pss": 21508096,
+          "Pss_Anon": 999424,
+          "Pss_File": 20508672,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".note.gnu.build-id": 36.0,
+          ".init": 16.0,
+          ".text": 18137264.0,
+          "padding/headers": 3875.0,
+          ".fini": 16.0,
+          ".rodata": 1576960.0,
+          ".eh_frame": 24632.0,
+          ".tdata": 161.0,
+          ".init_array": 24.0,
+          ".fini_array": 8.0,
+          ".data.rel.ro": 755928.0,
+          ".got": 5656.0,
+          ".data": 4096.0
+        },
+        "allocator_bytes": {
+          "live_requested": 458890,
+          "resident_live_payload": 376970.0,
+          "resident_empty_slots": 231264.0,
+          "resident_slack_headers_padding": 104470.0,
+          "resident_metadata_pages": 16384.0,
+          "resident_total": 729088.0,
+          "live_allocations": 1895,
+          "groups": 239,
+          "metadata_pages": 4
+        }
+      },
+      "idle": {
+        "rollup_bytes": {
+          "Rss": 24920064,
+          "Pss": 23703552,
+          "Pss_Anon": 1478656,
+          "Pss_File": 22224896,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".note.gnu.build-id": 36.0,
+          ".init": 16.0,
+          ".text": 19988312.0,
+          "padding/headers": 2167.5,
+          ".fini": 8.0,
+          ".rodata": 1476608.0,
+          ".eh_frame": 12316.0,
+          ".tdata": 80.5,
+          ".init_array": 12.0,
+          ".fini_array": 4.0,
+          ".data.rel.ro": 738412.0,
+          ".got": 2828.0,
+          ".data": 4096.0
+        },
+        "allocator_bytes": {
+          "live_requested": 834734,
+          "resident_live_payload": 769198.0,
+          "resident_empty_slots": 157424.0,
+          "resident_slack_headers_padding": 195682.0,
+          "resident_metadata_pages": 20480.0,
+          "resident_total": 1142784.0,
+          "live_allocations": 6090,
+          "groups": 434,
+          "metadata_pages": 5
+        }
+      },
+      "after-workload": {
+        "rollup_bytes": {
+          "Rss": 25509888,
+          "Pss": 23888896,
+          "Pss_Anon": 1937408,
+          "Pss_File": 21951488,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".note.gnu.build-id": 36.0,
+          ".init": 16.0,
+          ".text": 19847567.99999993,
+          "padding/headers": 1598.333333333333,
+          ".fini": 5.333333333333333,
+          ".rodata": 1399466.6666666642,
+          ".eh_frame": 8210.666666666666,
+          ".tdata": 53.666666666666664,
+          ".init_array": 8.0,
+          ".fini_array": 2.6666666666666665,
+          ".data.rel.ro": 688882.6666666663,
+          ".got": 1885.3333333333333,
+          ".data": 4096.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1054996,
+          "resident_live_payload": 997652.0,
+          "resident_empty_slots": 311248.0,
+          "resident_slack_headers_padding": 239388.0,
+          "resident_metadata_pages": 28672.0,
+          "resident_total": 1576960.0,
+          "live_allocations": 7613,
+          "groups": 532,
+          "metadata_pages": 7
+        }
+      },
+      "under-load": {
+        "rollup_bytes": {
+          "Rss": 25501696,
+          "Pss": 23880704,
+          "Pss_Anon": 1929216,
+          "Pss_File": 21951488,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".note.gnu.build-id": 36.0,
+          ".init": 16.0,
+          ".text": 19847567.99999993,
+          "padding/headers": 1598.333333333333,
+          ".fini": 5.333333333333333,
+          ".rodata": 1399466.6666666642,
+          ".eh_frame": 8210.666666666666,
+          ".tdata": 53.666666666666664,
+          ".init_array": 8.0,
+          ".fini_array": 2.6666666666666665,
+          ".data.rel.ro": 688882.6666666663,
+          ".got": 1885.3333333333333,
+          ".data": 4096.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1050988,
+          "resident_live_payload": 993644.0,
+          "resident_empty_slots": 309232.0,
+          "resident_slack_headers_padding": 237220.0,
+          "resident_metadata_pages": 28672.0,
+          "resident_total": 1568768.0,
+          "live_allocations": 7550,
+          "groups": 532,
+          "metadata_pages": 7
+        }
+      }
+    }
+  },
+  {
+    "build": "spec14",
+    "round": 4,
+    "binary_sha256": "c16c99ca81c8a104929f62b05d245c57b50c6a72ae35570f3ff584f00e4b4a96",
+    "http_requests": 120,
+    "snapshots": {
+      "ready": {
+        "rollup_bytes": {
+          "Rss": 28389376,
+          "Pss": 28385280,
+          "Pss_Anon": 1540096,
+          "Pss_File": 26845184,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".init": 16.0,
+          ".text": 23995536.0,
+          "padding/headers": 2913.0,
+          ".fini": 16.0,
+          ".rodata": 1755904.0,
+          ".debug_gdb_scripts": 34.0,
+          ".eh_frame_hdr": 58588.0,
+          ".eh_frame": 27448.0,
+          ".tdata": 193.0,
+          ".init_array": 24.0,
+          ".fini_array": 8.0,
+          ".data.rel.ro": 985328.0,
+          ".got": 6888.0,
+          ".data": 12288.0
+        },
+        "allocator_bytes": {
+          "live_requested": 668866,
+          "resident_live_payload": 603330.0,
+          "resident_empty_slots": 158064.0,
+          "resident_slack_headers_padding": 127438.0,
+          "resident_metadata_pages": 16384.0,
+          "resident_total": 905216.0,
+          "live_allocations": 2998,
+          "groups": 264,
+          "metadata_pages": 4
+        }
+      },
+      "idle": {
+        "rollup_bytes": {
+          "Rss": 32747520,
+          "Pss": 32061440,
+          "Pss_Anon": 2330624,
+          "Pss_File": 29730816,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".init": 16.0,
+          ".text": 26877072.0,
+          "padding/headers": 2905.5,
+          ".fini": 16.0,
+          ".rodata": 1719040.0,
+          ".debug_gdb_scripts": 34.0,
+          ".eh_frame_hdr": 58588.0,
+          ".eh_frame": 26012.0,
+          ".tdata": 96.5,
+          ".init_array": 12.0,
+          ".fini_array": 4.0,
+          ".data.rel.ro": 1031288.0,
+          ".got": 3444.0,
+          ".data": 12288.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1168626,
+          "resident_live_payload": 1098994.0,
+          "resident_empty_slots": 242640.0,
+          "resident_slack_headers_padding": 239422.0,
+          "resident_metadata_pages": 24576.0,
+          "resident_total": 1605632.0,
+          "live_allocations": 7590,
+          "groups": 505,
+          "metadata_pages": 6
+        }
+      },
+      "after-workload": {
+        "rollup_bytes": {
+          "Rss": 33488896,
+          "Pss": 32045056,
+          "Pss_Anon": 2715648,
+          "Pss_File": 29329408,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".init": 16.0,
+          ".text": 26885821.33333308,
+          "padding/headers": 1671.0,
+          ".fini": 8.0,
+          ".rodata": 1495807.9999999998,
+          ".debug_gdb_scripts": 34.0,
+          ".eh_frame_hdr": 58588.0,
+          ".eh_frame": 13245.333333333334,
+          ".tdata": 64.33333333333333,
+          ".init_array": 8.0,
+          ".fini_array": 2.6666666666666665,
+          ".data.rel.ro": 859557.3333333334,
+          ".got": 2296.0,
+          ".data": 12288.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1500882,
+          "resident_live_payload": 1414866.0,
+          "resident_empty_slots": 237936.0,
+          "resident_slack_headers_padding": 292798.0,
+          "resident_metadata_pages": 28672.0,
+          "resident_total": 1974272.0,
+          "live_allocations": 9196,
+          "groups": 596,
+          "metadata_pages": 7
+        }
+      },
+      "under-load": {
+        "rollup_bytes": {
+          "Rss": 33484800,
+          "Pss": 32040960,
+          "Pss_Anon": 2711552,
+          "Pss_File": 29329408,
+          "Pss_Shmem": 0
+        },
+        "elf_file_pss_bytes": {
+          ".init": 16.0,
+          ".text": 26885821.33333308,
+          "padding/headers": 1671.0,
+          ".fini": 8.0,
+          ".rodata": 1495807.9999999998,
+          ".debug_gdb_scripts": 34.0,
+          ".eh_frame_hdr": 58588.0,
+          ".eh_frame": 13245.333333333334,
+          ".tdata": 64.33333333333333,
+          ".init_array": 8.0,
+          ".fini_array": 2.6666666666666665,
+          ".data.rel.ro": 859557.3333333334,
+          ".got": 2296.0,
+          ".data": 12288.0
+        },
+        "allocator_bytes": {
+          "live_requested": 1496794,
+          "resident_live_payload": 1410778.0,
+          "resident_empty_slots": 239168.0,
+          "resident_slack_headers_padding": 291558.0,
+          "resident_metadata_pages": 28672.0,
+          "resident_total": 1970176.0,
+          "live_allocations": 9133,
+          "groups": 594,
+          "metadata_pages": 7
+        }
+      }
+    }
+  }
+]

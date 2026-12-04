@@ -1,0 +1,15 @@
+{
+  "status": "failed",
+  "start_utc_ns": 1796414815038257000,
+  "end_utc_ns": 1796414915466237000,
+  "topology": "single",
+  "nodes": [
+    "kubecrun"
+  ],
+  "binary_sha256": "c03da0f38c9e3b6c35e39c85f3e278480851568f11d69117beb895c9a586fa8d",
+  "image_cache_policy": "setup",
+  "settle_s": 15,
+  "idle_s": 15,
+  "peak_s": 24,
+  "interval_s": 1
+}

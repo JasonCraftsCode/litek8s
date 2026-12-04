@@ -1,0 +1,67 @@
+ELF Header:
+  Magic:   7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00 
+  Class:                             ELF64
+  Data:                              2's complement, little endian
+  Version:                           1 (current)
+  OS/ABI:                            UNIX - System V
+  ABI Version:                       0
+  Type:                              EXEC (Executable file)
+  Machine:                           AArch64
+  Version:                           0x1
+  Entry point address:               0x461a08
+  Start of program headers:          64 (bytes into file)
+  Start of section headers:          42884080 (bytes into file)
+  Flags:                             0x0
+  Size of this header:               64 (bytes)
+  Size of program headers:           56 (bytes)
+  Number of program headers:         6
+  Size of section headers:           64 (bytes)
+  Number of section headers:         19
+  Section header string table index: 18
+
+Section Headers:
+  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            0000000000000000 000000 000000 00      0   0  0
+  [ 1] .init             PROGBITS        0000000000400190 000190 000010 00  AX  0   0  4
+  [ 2] .text             PROGBITS        00000000004001c0 0001c0 1f52c60 00  AX  0   0 64
+  [ 3] .fini             PROGBITS        0000000002352e20 1f52e20 000010 00  AX  0   0  4
+  [ 4] .rodata           PROGBITS        0000000002353000 1f53000 2bdb58 00   A  0   0 4096
+  [ 5] .debug_gdb_scripts PROGBITS        0000000002610b58 2210b58 000022 01 AMS  0   0  1
+  [ 6] .eh_frame_hdr     PROGBITS        0000000002610b7c 2210b7c 0541d4 00   A  0   0  4
+  [ 7] .gcc_except_table PROGBITS        0000000002664d50 2264d50 2adebc 00   A  0   0  4
+  [ 8] .eh_frame         PROGBITS        000000000292e630 251e630 298d48 00  WA  0   0  8
+  [ 9] .tdata            PROGBITS        0000000002bc7378 27b7378 0000a1 00 WAT  0   0  8
+  [10] .tbss             NOBITS          0000000002bc7420 27b7419 000218 00 WAT  0   0  8
+  [11] .init_array       INIT_ARRAY      0000000002bc7420 27b7420 000018 08  WA  0   0  8
+  [12] .fini_array       FINI_ARRAY      0000000002bc7438 27b7438 000008 08  WA  0   0  8
+  [13] .data.rel.ro      PROGBITS        0000000002bc7440 27b7440 1271d8 00  WA  0   0 32
+  [14] .got              PROGBITS        0000000002cee618 28de618 0019e8 08  WA  0   0  8
+  [15] .data             PROGBITS        0000000002cf0000 28e0000 005ad8 00  WA  0   0  8
+  [16] .bss              NOBITS          0000000002cf5ae0 28e5ad8 001ab0 00  WA  0   0 16
+  [17] .comment          PROGBITS        0000000000000000 28e5ad8 00006a 01  MS  0   0  1
+  [18] .shstrtab         STRTAB          0000000000000000 28e5b42 0000ad 00      0   0  1
+Key to Flags:
+  W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
+  L (link order), O (extra OS processing required), G (group), T (TLS),
+  C (compressed), x (unknown), o (OS specific), E (exclude),
+  D (mbind), p (processor specific)
+
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000400000 0x0000000000400000 0x2512c0c 0x2512c0c R E 0x10000
+  LOAD           0x251e630 0x000000000292e630 0x000000000292e630 0x3c74a8 0x3c8f60 RW  0x10000
+  TLS            0x27b7378 0x0000000002bc7378 0x0000000002bc7378 0x0000a1 0x0002c0 R   0x8
+  GNU_EH_FRAME   0x2210b7c 0x0000000002610b7c 0x0000000002610b7c 0x0541d4 0x0541d4 R   0x4
+  GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0x10
+  GNU_RELRO      0x251e630 0x000000000292e630 0x000000000292e630 0x3c19d0 0x3c19d0 R   0x1
+
+ Section to Segment mapping:
+  Segment Sections...
+   00     .init .text .fini .rodata .debug_gdb_scripts .eh_frame_hdr .gcc_except_table 
+   01     .eh_frame .tdata .init_array .fini_array .data.rel.ro .got .data .bss 
+   02     .tdata .tbss 
+   03     .eh_frame_hdr 
+   04     
+   05     .eh_frame .tdata .init_array .fini_array .data.rel.ro .got 
+
+There is no dynamic section in this file.

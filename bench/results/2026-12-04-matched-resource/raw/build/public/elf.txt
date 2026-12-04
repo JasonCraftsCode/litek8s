@@ -1,0 +1,69 @@
+ELF Header:
+  Magic:   7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00 
+  Class:                             ELF64
+  Data:                              2's complement, little endian
+  Version:                           1 (current)
+  OS/ABI:                            UNIX - System V
+  ABI Version:                       0
+  Type:                              EXEC (Executable file)
+  Machine:                           AArch64
+  Version:                           0x1
+  Entry point address:               0x4601b8
+  Start of program headers:          64 (bytes into file)
+  Start of section headers:          38224040 (bytes into file)
+  Flags:                             0x0
+  Size of this header:               64 (bytes)
+  Size of program headers:           56 (bytes)
+  Number of program headers:         7
+  Size of section headers:           64 (bytes)
+  Number of section headers:         19
+  Section header string table index: 18
+
+Section Headers:
+  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            0000000000000000 000000 000000 00      0   0  0
+  [ 1] .note.gnu.build-id NOTE            00000000004001c8 0001c8 000024 00   A  0   0  4
+  [ 2] .init             PROGBITS        00000000004001ec 0001ec 000010 00  AX  0   0  4
+  [ 3] .text             PROGBITS        0000000000400200 000200 1ace0b0 00  AX  0   0 64
+  [ 4] .fini             PROGBITS        0000000001ece2b0 1ace2b0 000010 00  AX  0   0  4
+  [ 5] .rodata           PROGBITS        0000000001ecf000 1acf000 2a30e0 00   A  0   0 4096
+  [ 6] .eh_frame_hdr     PROGBITS        00000000021720e0 1d720e0 0679e4 00   A  0   0  4
+  [ 7] .gcc_except_table PROGBITS        00000000021d9ac4 1dd9ac4 231f78 00   A  0   0  4
+  [ 8] .eh_frame         PROGBITS        0000000002416058 2016058 33ffe0 00  WA  0   0  8
+  [ 9] .tdata            PROGBITS        0000000002756038 2356038 0000a1 00 WAT  0   0  8
+  [10] .tbss             NOBITS          00000000027560e0 23560d9 0001f0 00 WAT  0   0  8
+  [11] .init_array       INIT_ARRAY      00000000027560e0 23560e0 000018 08  WA  0   0  8
+  [12] .fini_array       FINI_ARRAY      00000000027560f8 23560f8 000008 08  WA  0   0  8
+  [13] .data.rel.ro      PROGBITS        0000000002756100 2356100 1188d8 00  WA  0   0 32
+  [14] .got              PROGBITS        000000000286e9d8 246e9d8 001618 08  WA  0   0  8
+  [15] .data             PROGBITS        0000000002870000 2470000 003fa0 00  WA  0   0  8
+  [16] .bss              NOBITS          0000000002873fa0 2473fa0 001ab0 00  WA  0   0 16
+  [17] .comment          PROGBITS        0000000000000000 2473fa0 000059 01  MS  0   0  1
+  [18] .shstrtab         STRTAB          0000000000000000 2473ff9 0000ad 00      0   0  1
+Key to Flags:
+  W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
+  L (link order), O (extra OS processing required), G (group), T (TLS),
+  C (compressed), x (unknown), o (OS specific), E (exclude),
+  D (mbind), p (processor specific)
+
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000400000 0x0000000000400000 0x200ba3c 0x200ba3c R E 0x10000
+  LOAD           0x2016058 0x0000000002416058 0x0000000002416058 0x45df48 0x45f9f8 RW  0x10000
+  NOTE           0x0001c8 0x00000000004001c8 0x00000000004001c8 0x000024 0x000024 R   0x4
+  TLS            0x2356038 0x0000000002756038 0x0000000002756038 0x0000a1 0x000298 R   0x8
+  GNU_EH_FRAME   0x1d720e0 0x00000000021720e0 0x00000000021720e0 0x0679e4 0x0679e4 R   0x4
+  GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0x10
+  GNU_RELRO      0x2016058 0x0000000002416058 0x0000000002416058 0x459fa8 0x459fa8 R   0x1
+
+ Section to Segment mapping:
+  Segment Sections...
+   00     .note.gnu.build-id .init .text .fini .rodata .eh_frame_hdr .gcc_except_table 
+   01     .eh_frame .tdata .init_array .fini_array .data.rel.ro .got .data .bss 
+   02     .note.gnu.build-id 
+   03     .tdata .tbss 
+   04     .eh_frame_hdr 
+   05     
+   06     .eh_frame .tdata .init_array .fini_array .data.rel.ro .got 
+
+There is no dynamic section in this file.

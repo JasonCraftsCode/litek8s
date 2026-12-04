@@ -1,0 +1,13 @@
+{
+  "revision": "d4c8481a9f5dd483adb37564b5638974f0b67d79",
+  "target": "aarch64-unknown-linux-musl",
+  "linkage": "static musl",
+  "binary_sha256": "c03da0f38c9e3b6c35e39c85f3e278480851568f11d69117beb895c9a586fa8d",
+  "stripped_bytes": 38225256,
+  "stripped_mib": 36.454444885253906,
+  "unstripped_bytes": null,
+  "unstripped_mib": null,
+  "archive_sha256": "dbcca28ce11e0b04ab89fdf9d759db746276c0e7faccf1703c45794c6520bcbc",
+  "source": "https://github.com/jairoFernandez/litek8s/releases/tag/v0.2.26",
+  "workflow": "https://github.com/jairoFernandez/litek8s/blob/d4c8481a9f5dd483adb37564b5638974f0b67d79/.github/workflows/release.yml"
+}

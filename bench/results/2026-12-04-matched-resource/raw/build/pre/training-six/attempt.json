@@ -1,0 +1,30 @@
+{
+  "status": "failed",
+  "start_utc_ns": 1796415135105122000,
+  "end_utc_ns": 1796415161792360000,
+  "topology": "six",
+  "nodes": [
+    "lk1",
+    "lk2",
+    "lk3",
+    "lk4",
+    "lk5",
+    "lk6"
+  ],
+  "binary_sha256": "562863e13865384786edaacc8df44ce62b6d646b803e04bb64dc43502a333be4",
+  "image_cache_policy": "setup",
+  "settle_s": 15,
+  "idle_s": 15,
+  "peak_s": 24,
+  "interval_s": 1,
+  "host_load_at_start": [
+    7.90869140625,
+    6.73388671875,
+    4.392578125
+  ],
+  "host_load_at_end": [
+    10.35498046875,
+    7.4677734375,
+    4.74072265625
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "start_utc_ns": 1796414999415313000,
+  "end_utc_ns": 1796415085390888000,
+  "topology": "single",
+  "nodes": [
+    "kubecrun"
+  ],
+  "binary_sha256": "562863e13865384786edaacc8df44ce62b6d646b803e04bb64dc43502a333be4",
+  "image_cache_policy": "setup",
+  "settle_s": 15,
+  "idle_s": 15,
+  "peak_s": 24,
+  "interval_s": 1
+}

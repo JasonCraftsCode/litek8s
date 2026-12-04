@@ -313,6 +313,7 @@ cmd_down() {
 }
 
 case "${1:-}" in
+  resource-trial) shift; python3 "$HERE/resource-trial.py" six "$@" ;;
   up) shift; cmd_up "$@" ;;
   up-single) shift; cmd_up_single "$@" ;;
   push) cmd_push ;;

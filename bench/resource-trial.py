@@ -1,0 +1,307 @@
+"""Run one matched resource trial using disposable bench/vm.sh guests."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import time
+
+HERE = Path(__file__).resolve().parent
+STATE = "/var/lib/litek8s"
+IDLE_SECONDS = 15
+WORKLOAD_SECONDS = 24
+SETTLE_SECONDS = 15
+KERNEL = "6.8.0-147-generic"
+CRUN = "1.14.1-1"
+JOIN_TOKEN = re.compile(rb"K10[0-9a-f]{64}::[A-Za-z0-9+/_=-]+")
+
+
+def save_json(path, data):
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+
+class Trial:
+    def __init__(self, topology, node, port, binary, output):
+        self.output = output
+        self.binary = binary
+        self.topology = topology
+        self.nodes = [node] if topology == "single" else [f"lk{i}" for i in range(1, 7)]
+        self.ports = {name: port + i for i, name in enumerate(self.nodes)}
+        self.ips = {name: f"192.168.77.{11 + i}" for i, name in enumerate(self.nodes)}
+        self.units = {name: "litek8s-agent" if i >= 3 else "litek8s-apiserver"
+                      for i, name in enumerate(self.nodes)}
+        self.profile = os.environ.get("BENCH_TRAIN_PROFILES")
+        self.hpa = os.environ.get("BENCH_VERIFY_HPA") == "1"
+        self.cache = Path(os.environ["BENCH_WORK"]) / "resource-images.tar.gz"
+        self.packages = self.cache.with_name("runtime-debs.tar.gz")
+        self.sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+        if os.environ.get("BENCH_RESOURCE_MEASUREMENT") and not self.cache.is_file():
+            raise RuntimeError("measurement requires the pinned, preseeded image cache")
+
+    def vm(self, *args, **kwargs):
+        return subprocess.run([HERE / "vm.sh", *args], check=True, **kwargs)
+
+    def ssh(self, node, script, **kwargs):
+        return self.vm("ssh", node, script, **kwargs)
+
+    def per_node(self, function):
+        with ThreadPoolExecutor(max_workers=len(self.nodes)) as pool:
+            return list(pool.map(function, self.nodes))
+
+    def provision(self, node):
+        args = [node, str(self.ports[node]), "512", "1"]
+        if self.topology == "six":
+            args.append(self.ips[node])
+        with (self.output / f"{node}-provision.log").open("wb") as log:
+            self.vm("up", *args, stdout=log, stderr=log,
+                    env={**os.environ, "BENCH_DISK": "8G", "BENCH_DATA_DISK": "8G"})
+            if self.packages.is_file():
+                self.vm("scp", node, self.packages, "/tmp/runtime-debs.tar.gz")
+            self.ssh(node, f"""set -e
+                test "$(uname -r)" = {KERNEL}
+                test "$(uname -m)" = aarch64
+                test "$(nproc)" = 1
+                test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+                if test -f /tmp/runtime-debs.tar.gz; then
+                    mkdir -p /tmp/runtime-debs
+                    tar -xzf /tmp/runtime-debs.tar.gz -C /tmp/runtime-debs
+                    sudo dpkg -i /tmp/runtime-debs/*.deb
+                else
+                    sudo apt-get update -qq
+                    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun={CRUN} iptables
+                fi
+                test "$(dpkg-query -W -f='${{Version}}' crun)" = {CRUN}
+                crun --version
+                uname -a
+                dpkg-query -W crun iptables
+                lsblk -b
+                free -m
+                printf '%s  %s\n' 2ac674525a9b20b1e0c97989c254c1054924f1e208da108aebe44d1e67b43689 /usr/bin/crun | sha256sum -c
+            """, stdout=log, stderr=log)
+        self.vm("scp", node, self.binary, "/tmp/litek8s")
+        for local, remote in [("probe.py", "probe.py"),
+                              ("resource-sample.py", "resource-sample.py"),
+                              ("resource-workload.py", "resource-workload.py")]:
+            self.vm("scp", node, HERE / "node" / local, f"/tmp/{remote}")
+        if self.cache.exists():
+            self.vm("scp", node, self.cache, "/tmp/resource-images.tar.gz")
+        self.ssh(node, f"""set -e
+            if ! getent -s files hosts {node} >/dev/null; then
+                printf '127.0.1.1 %s\n' {node} | sudo tee -a /etc/hosts >/dev/null
+            fi
+            printf '%s  %s\n' {self.sha} /tmp/litek8s | sha256sum -c
+            sudo install /tmp/litek8s /usr/local/bin/litek8s
+            LITEK8S_HOME={STATE}/home /usr/local/bin/litek8s --version
+            sudo mkdir -p {STATE}/node/crun/images {STATE}/home {STATE}/resource-pgo
+            if test -f /tmp/resource-images.tar.gz; then
+                sudo tar -xzf /tmp/resource-images.tar.gz -C {STATE}/node/crun/images
+            fi
+            if systemctl is-active --quiet systemd-resolved; then
+                sudo install -d /etc/systemd/resolved.conf.d
+                printf '[Resolve]\nDNSStubListener=no\n' | sudo tee /etc/systemd/resolved.conf.d/bench.conf >/dev/null
+                if test "$(readlink -f /etc/resolv.conf)" = /run/systemd/resolve/stub-resolv.conf; then
+                    sudo ln -sfn /run/systemd/resolve/resolv.conf /etc/resolv.conf
+                fi
+                sudo systemctl restart systemd-resolved
+            fi
+        """)
+        if (self.output / f"{node}-provision.log").stat().st_size == 0:
+            raise RuntimeError(f"{node} provision did not record fixture information")
+
+    def start(self, node, token=None):
+        unit = self.units[node]
+        addr = "127.0.0.1" if self.topology == "single" else self.ips[node]
+        first = self.nodes[0]
+        if unit == "litek8s-agent":
+            args = f"agent --join=https://{self.ips[first]}:6443"
+        else:
+            args = (f"apiserver --listen={addr if self.topology == 'single' else '0.0.0.0'}:6443 "
+                    f"--data-dir={STATE}/api --kubeconfig=/root/litek8s.kubeconfig")
+            if self.topology == "six":
+                args += " --cluster-init" if node == first else f" --server=https://{self.ips[first]}:6443"
+        token_file = ""
+        if token is not None:
+            if not token.startswith("K10"):
+                raise RuntimeError(f"unexpected token format for {node}")
+            self.ssh(node, f"sudo install -m 0600 /dev/null /run/bench-join.env && sudo tee /run/bench-join.env >/dev/null",
+                     input=f"LITEK8S_TOKEN={token}\n", text=True)
+            token_file = "EnvironmentFile=/run/bench-join.env"
+        profile = f"Environment=LLVM_PROFILE_FILE={STATE}/resource-pgo/%%p-%%m.profraw" if self.profile else ""
+        service = f"""[Service]
+Environment=LITEK8S_HOME={STATE}/home
+{token_file}
+{profile}
+ExecStart=/usr/local/bin/litek8s {args} --runtime=crun --node-name={node} --node-dir={STATE}/node --node-ip={addr}
+Delegate=yes
+KillMode=process
+Restart=on-failure
+"""
+        self.ssh(node, f"sudo tee /etc/systemd/system/{unit}.service >/dev/null && "
+                 f"sudo systemctl daemon-reload && sudo systemctl start {unit}",
+                 input=service, text=True)
+        if unit == "litek8s-apiserver":
+            self.ssh(node, """for _ in $(seq 1 90); do
+                if sudo test -s /root/litek8s.kubeconfig &&
+                    sudo python3 /tmp/probe.py kube-health https://127.0.0.1:6443 >/dev/null 2>&1; then exit 0; fi
+                sleep 1
+            done
+            exit 1""")
+
+    def workload(self, name, *args):
+        outfile = self.output / f"{name}.json"
+        with outfile.open("wb") as stream:
+            remote = shlex.join(["sudo", "python3", "/tmp/resource-workload.py", name, ",".join(self.nodes), *map(str, args)])
+            self.ssh(self.nodes[0], remote, stdout=stream)
+        return json.loads(outfile.read_bytes())
+
+    def roles(self, snapshot):
+        if self.topology == "single":
+            return {self.nodes[0]: "single"}
+        if len(snapshot["raft"]) != 3:
+            raise RuntimeError("missing Raft role observations")
+        return {**{r["name"]: "leader" if r["leader"] else "follower" for r in snapshot["raft"]},
+                **dict.fromkeys(self.nodes[3:], "worker")}
+
+    def sample(self, phase, roles, seconds):
+        starts = time.time_ns() + 5_000_000_000
+        if phase == "peak":
+            first = self.nodes[0]
+            command = shlex.join(["/usr/bin/python3", "/tmp/resource-workload.py",
+                                  "exercise", ",".join(self.nodes), str(starts + 100_000_000), str(seconds)])
+            self.ssh(first, "sudo systemd-run --quiet --no-block --unit=resource-client "
+                     f"--property=StandardOutput=file:/tmp/resource-results.json {command}",
+                     stdin=subprocess.DEVNULL)
+
+        def collect(node):
+            filename = self.output / f"{node}-{phase}.jsonl"
+            with filename.open("wb") as stream:
+                remote = f"sudo python3 /tmp/resource-sample.py {self.units[node]} {node} {roles[node]} {phase} {seconds} {starts}"
+                self.ssh(node, remote, stdin=subprocess.DEVNULL, stdout=stream)
+
+        self.per_node(collect)
+        if phase == "peak":
+            with (self.output / "exercise.json").open("wb") as stream:
+                self.ssh(first, "for _ in $(seq 1 10); do "
+                         "if test -s /tmp/resource-results.json; then cat /tmp/resource-results.json; exit; fi; "
+                         "sleep 1; done; sudo journalctl -u resource-client --no-pager >&2; exit 1",
+                         stdout=stream)
+            json.loads((self.output / "exercise.json").read_bytes())
+
+    def save_evidence(self, node):
+        if not (Path(os.environ["BENCH_WORK"]) / "vms" / node / "port").is_file():
+            return
+        unit = self.units[node]
+        result = self.ssh(node, f"sudo journalctl -b -u {unit} --no-pager; sudo journalctl -b -k --no-pager; "
+                          f"systemctl show {unit} -p ExecStart -p MainPID -p NRestarts -p Result", capture_output=True)
+        (self.output / f"{node}-journal.log").write_bytes(JOIN_TOKEN.sub(b"[join token redacted]", result.stdout))
+
+    def attempt(self):
+        if self.profile and os.environ.get("BENCH_RESOURCE_MEASUREMENT"):
+            raise RuntimeError("instrumented binaries are for training only")
+        self.vm("key", stdout=subprocess.DEVNULL)
+        if self.topology == "six":
+            self.vm("lanhub-start")
+        self.per_node(self.provision)
+        first = self.nodes[0]
+        self.start(first)
+        if self.topology == "six":
+            server_token = self.token(first, "join-token")
+            for node in self.nodes[1:3]:
+                self.start(node, server_token)
+            worker_token = self.token(first, "agent-token")
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                list(pool.map(lambda node: self.start(node, worker_token), self.nodes[3:]))
+        prepare = self.workload("prepare", "Never" if self.cache.exists() else "IfNotPresent")
+        if not self.cache.exists():
+            pending = self.cache.with_suffix(".partial")
+            with pending.open("wb") as stream:
+                self.ssh(self.nodes[0], f"sudo tar -czf - -C {STATE}/node/crun/images .", stdout=stream)
+            pending.replace(self.cache)
+        if self.hpa:
+            self.workload("hpa")
+            return
+
+        time.sleep(SETTLE_SECONDS)
+        roles = self.roles(prepare)
+        self.sample("idle", roles, IDLE_SECONDS)
+        idle_end = self.workload("snapshot")
+        (self.output / "snapshot.json").replace(self.output / "idle-end.json")
+        self.sample("peak", roles, WORKLOAD_SECONDS)
+        peak_end = self.workload("snapshot")
+        (self.output / "snapshot.json").replace(self.output / "peak-end.json")
+        for snapshot in [idle_end, peak_end]:
+            if self.roles(snapshot) != roles or snapshot["raft_term"] != prepare["raft_term"]:
+                raise RuntimeError("Raft roles or term changed during the measurement")
+        if os.environ.get("BENCH_RESOURCE_MEASUREMENT"):
+            if any(event.get("reason") == "Pulling" for event in peak_end["events"]):
+                raise RuntimeError("unexpected image pull in the benchmark fixture")
+        for node in self.nodes:
+            samples = []
+            for phase, seconds in [("idle", IDLE_SECONDS), ("peak", WORKLOAD_SECONDS)]:
+                rows = [json.loads(line) for line in (self.output / f"{node}-{phase}.jsonl").read_text().splitlines()]
+                if [row["tick"] for row in rows] != list(range(seconds + 1)):
+                    raise RuntimeError(f"missing {phase} samples on {node}")
+                times = [row["monotonic_ns"] for row in rows]
+                if any(abs((b - a) - 1_000_000_000) > 200_000_000 for a, b in zip(times, times[1:])):
+                    raise RuntimeError(f"{node} missed a one-second sampling interval during {phase}")
+                samples.extend(rows)
+            for key in ["process", "shim"]:
+                if len({(row[key]["pid"], row[key]["start_ticks"]) for row in samples}) != 1:
+                    raise RuntimeError(f"{node} {key} restarted during measurement")
+        if self.profile:
+            self.workload("cleanup")
+            for node in self.nodes:
+                self.ssh(node, f"sudo systemctl stop {self.units[node]}")
+                dest = Path(self.profile) / f"{self.topology}-{node}.tar.gz"
+                with dest.open("wb") as stream:
+                    self.ssh(node, f"sudo tar -czf - -C {STATE}/resource-pgo .", stdout=stream)
+
+    def token(self, node, filename):
+        return self.ssh(node, f"sudo cat {STATE}/api/{filename}", stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True).stdout.strip()
+
+    def run(self):
+        start = time.time_ns()
+        load_at_start = os.getloadavg()
+        status = "failed"
+        try:
+            self.attempt()
+            status = "completed"
+        finally:
+            save_json(self.output / "attempt.json", {
+                "status": status, "start_utc_ns": start, "end_utc_ns": time.time_ns(),
+                "topology": self.topology, "nodes": self.nodes, "binary_sha256": self.sha,
+                "image_cache_policy": "preseeded" if os.environ.get("BENCH_RESOURCE_MEASUREMENT") else "setup",
+                "settle_s": SETTLE_SECONDS, "idle_s": IDLE_SECONDS, "peak_s": WORKLOAD_SECONDS,
+                "interval_s": 1,
+                "host_load_at_start": load_at_start, "host_load_at_end": os.getloadavg(),
+            })
+            def dispose(node):
+                try:
+                    self.save_evidence(node)
+                except subprocess.CalledProcessError as error:
+                    print(error, flush=True)
+                serial = Path(os.environ["BENCH_WORK"]) / "vms" / node / "serial.log"
+                if serial.is_file() and status == "failed":
+                    (self.output / f"{node}-serial.log").write_bytes(
+                        JOIN_TOKEN.sub(b"[join token redacted]", serial.read_bytes()))
+                self.vm("down", node)
+
+            self.per_node(dispose)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("topology", choices=["single", "six"])
+    parser.add_argument("node")
+    parser.add_argument("port", type=int)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+    Trial(**vars(args)).run()

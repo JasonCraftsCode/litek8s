@@ -1,0 +1,30 @@
+{
+  "status": "completed",
+  "start_utc_ns": 1796417574131653000,
+  "end_utc_ns": 1796417663912842000,
+  "topology": "six",
+  "nodes": [
+    "lk1",
+    "lk2",
+    "lk3",
+    "lk4",
+    "lk5",
+    "lk6"
+  ],
+  "binary_sha256": "a2be29e68bb4d9fe9e26d06936cce0bccdf5ea061e10cf5883a2e7f3fc00c24a",
+  "image_cache_policy": "preseeded",
+  "settle_s": 15,
+  "idle_s": 15,
+  "peak_s": 24,
+  "interval_s": 1,
+  "host_load_at_start": [
+    2.67822265625,
+    3.02392578125,
+    3.37353515625
+  ],
+  "host_load_at_end": [
+    2.45263671875,
+    2.92333984375,
+    3.30126953125
+  ]
+}

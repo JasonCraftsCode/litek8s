@@ -1,0 +1,29 @@
+{
+  "revision": "bf8ac05827df3c000d6aebf3bda29e7758b7438f",
+  "target": "aarch64-unknown-linux-musl",
+  "linkage": "static musl",
+  "binary_sha256": "c16c99ca81c8a104929f62b05d245c57b50c6a72ae35570f3ff584f00e4b4a96",
+  "stripped_bytes": 51602376,
+  "stripped_mib": 49.21186065673828,
+  "unstripped_bytes": 832825152,
+  "unstripped_mib": 794.2439575195312,
+  "toolchain": {
+    "rustc": "rustc 1.90.0 (1159e78c4 2025-09-14)",
+    "rust_host": "aarch64-unknown-linux-gnu",
+    "llvm": "20.1.8",
+    "musl": "1.2.4-2",
+    "cc": "aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0"
+  },
+  "release_flags": [
+    "--release",
+    "--locked",
+    "LITEK8S_RELEASE=1",
+    "opt-level=3",
+    "debuginfo=2",
+    "-Cprofile-use=<revision-specific profile>",
+    "strip --strip-all"
+  ],
+  "profile_sha256": "6a5cff9bbe91f3cc20c6a3e745af60537051c222dbc30457e778a4eb4c86d937",
+  "unstripped_sha256": "1263d2fe673a9da0392541f095d2decb85e9efa51b12d7bb8d1b394700e80a4f",
+  "profile_origin": "retained revision-specific five-role training"
+}

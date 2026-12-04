@@ -1,0 +1,83 @@
+{
+  "base": {
+    "rollup_bytes": {
+      "Rss": 40960,
+      "Pss": 36864,
+      "Pss_Anon": 24576,
+      "Pss_File": 12288,
+      "Pss_Shmem": 0
+    },
+    "elf_file_pss_bytes": {
+      ".rodata": 115.5,
+      ".eh_frame_hdr": 14.0,
+      ".eh_frame": 58.0,
+      "padding/headers": 4136.5,
+      ".text": 7964.0
+    },
+    "allocator_bytes": {
+      "live_requested": 17,
+      "resident_live_payload": 17.0,
+      "resident_empty_slots": 3984.0,
+      "resident_slack_headers_padding": 95.0,
+      "resident_metadata_pages": 4096.0,
+      "resident_total": 8192.0,
+      "live_allocations": 1,
+      "groups": 4,
+      "metadata_pages": 1
+    }
+  },
+  "live": {
+    "rollup_bytes": {
+      "Rss": 9707520,
+      "Pss": 9703424,
+      "Pss_Anon": 9691136,
+      "Pss_File": 12288,
+      "Pss_Shmem": 0
+    },
+    "elf_file_pss_bytes": {
+      ".rodata": 115.5,
+      ".eh_frame_hdr": 14.0,
+      ".eh_frame": 58.0,
+      "padding/headers": 4136.5,
+      ".text": 7964.0
+    },
+    "allocator_bytes": {
+      "live_requested": 8388625,
+      "resident_live_payload": 8388625.0,
+      "resident_empty_slots": 7552.0,
+      "resident_slack_headers_padding": 1200751.0,
+      "resident_metadata_pages": 16384.0,
+      "resident_total": 9613312.0,
+      "live_allocations": 8193,
+      "groups": 309,
+      "metadata_pages": 4
+    }
+  },
+  "half": {
+    "rollup_bytes": {
+      "Rss": 9707520,
+      "Pss": 9703424,
+      "Pss_Anon": 9691136,
+      "Pss_File": 12288,
+      "Pss_Shmem": 0
+    },
+    "elf_file_pss_bytes": {
+      ".rodata": 115.5,
+      ".eh_frame_hdr": 14.0,
+      ".eh_frame": 58.0,
+      "padding/headers": 4136.5,
+      ".text": 7964.0
+    },
+    "allocator_bytes": {
+      "live_requested": 4194321,
+      "resident_live_payload": 4194321.0,
+      "resident_empty_slots": 4727296.0,
+      "resident_slack_headers_padding": 675311.0,
+      "resident_metadata_pages": 16384.0,
+      "resident_total": 9613312.0,
+      "live_allocations": 4097,
+      "groups": 309,
+      "metadata_pages": 4
+    }
+  }
+}
