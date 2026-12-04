@@ -155,8 +155,13 @@ and qualification gates.
   musl builds hit `EINVAL` making `/run/netns` shared in the rootless dev
   setup. The candidate's worker completed authenticated enrollment before
   the mount failed. The matching control is recorded in
-  `/tmp/litek8s-spec14-musl-rootless-baseline.log`. Full Kubernetes
-  conformance uses the standard rootful three-node fixture.
+  `/tmp/litek8s-spec14-musl-rootless-baseline.log`.
+- The full pinned Kubernetes v1.33.13 suite at `8d986f01` passed all 419
+  selected cases on the standard rootful three-node ARM64 crun fixture.
+  Both parallel and serial runs exited successfully. The
+  [result summary](../../bench/results/2026-12-03-spec14-arm64/conformance.md)
+  covers the 390 parallel and 29 serial cases. JUnit data is under
+  `conformance-host/results` in the disposable fixture directory.
 - The three-node Spec 12 bundled workflow at `8d986f01` scored 92/100
   and passed all required cases and all 85 L0–L3 compatibility cases.
   The profile disables HPA and omitted those eight optional points. The
@@ -222,7 +227,8 @@ and qualification gates.
 Record the final candidate and merge revisions and associate each
 verification run with its build, backing store, runtime and network
 profile. Use the repository's paired API benchmark and PGO workload
-harness for resource validation. The pinned full conformance suite and
-signed release qualification still need completion.
+harness for resource validation. Signed release qualification needs the
+publisher's Developer ID and notarization credentials. Verify Gatekeeper
+and `dev up` with the resulting distribution artifact.
 
 [Spec 14 qualification](14-security-hardening.md#order-qualification-and-handoff)
