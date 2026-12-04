@@ -118,12 +118,42 @@ and qualification gates.
   expired addresses in the shared catalog. The fixture also passed the
   standalone-to-multi-server client CA rotation checks and Warning Event
   checks. See `/tmp/litek8s-spec14-real-etcd-8d986f01-2.log`.
-- Stock Headlamp v0.46.0 on the ARM64 crun fixture returned the
-  `PlaintextHttpEnabled` Warning Event through its Kubernetes proxy. A
-  ServiceAccount with the `litek8s:security-events` Role could read it and a
-  ServiceAccount without the role received 403. The fixture ran the
-  unmodified container image as UID 0 with capabilities dropped and a
-  private writable temporary volume. See `/tmp/litek8s-spec14-headlamp-4.log`.
+- At `8d986f01`, the stock Headlamp v0.46.0 container on ARM64 crun
+  returned the `PlaintextHttpEnabled` Warning Event through its Kubernetes
+  proxy. A ServiceAccount with the `litek8s:security-events` Role could read
+  it. A ServiceAccount without the role received 403. See
+  `/tmp/litek8s-spec14-headlamp-stock-8d986f01.log`.
+- Three embedded Raft frontends at `8d986f01` rolled through client CA
+  overlap, activation and retirement. The old client certificate was
+  rejected on all frontends after retirement. An existing ServiceAccount
+  token continued to work. Revoking a separate client certificate through
+  the shared ConfigMap took effect on all three frontends. See
+  `/tmp/litek8s-spec14-raft-human-ca-8d986f01.log`.
+- The API benchmark compared `48377ee3` and `8d986f01` across three pairs.
+  No scenario exceeded the 20% regression threshold in all three pairs.
+  Median write-to-watch p99 was 0.161 and 0.181 ms. The runner reported
+  high host load. The log is `/tmp/litek8s-spec14-api-perf-8d986f01.log`.
+- The same revisions ran three pairs of the single-node PGO workload on
+  the standard 2 GiB, two-vCPU VM. Both plain-release binaries were stripped
+  static musl builds. Idle PSS was 33.137 and 33.914 MiB, idle CPU was
+  0.052% and 0.050% of one core, and Pod LIST p99 was 0.653 and 1.425 ms.
+  All 960 Service probes passed. The matched binaries, checksums and raw
+  results are in `pgo-final/musl` in the disposable fixture directory. An
+  earlier run used different linkage across revisions and was superseded
+  by this comparison.
+- A serial debug-build measurement at `8d986f01` used a verified client
+  certificate and 300 requests per keep-alive case. Median request time
+  was 0.205 ms with permissive authorization, 0.208 ms with RBAC, and
+  0.409 ms with RBAC and metadata audit. The median with a full TLS
+  connection per request was 2.216 ms over 100 requests. The plaintext
+  override added a 99-byte Warning header. See
+  `/tmp/litek8s-spec14-api-security-cost.log`.
+- On the same Ubuntu fixture, both the candidate and pre-Spec 14 static
+  musl builds hit `EINVAL` making `/run/netns` shared in the rootless dev
+  setup. The candidate's worker completed authenticated enrollment before
+  the mount failed. The matching control is recorded in
+  `/tmp/litek8s-spec14-musl-rootless-baseline.log`. Full Kubernetes
+  conformance uses the standard rootful three-node fixture.
 
 ## Release gates
 
