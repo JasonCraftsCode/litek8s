@@ -17,6 +17,7 @@
 # Knobs (env): IDLE_SECS=300 SETTLE_SECS=60 TTR_RUNS=5
 #              K3S_VERSION=<tag, default: k3s stable channel>
 #              VM_MEM=<MiB> VM_CPUS=<count> BENCH_DISK=<size, e.g. 8G> BENCH_DATA_DISK=<size|none>
+#              BENCH_FEATURE_COVERAGE=1 (instrumented kube-crun or argocd-litek8s; see bench/FEATURE-COVERAGE.md)
 #              KEEP_VMS=1 (leave VMs running) LITEK8S_BIN=<prebuilt linux binary>
 #              KUBE_ARGS=<extra `litek8s apiserver` flags, e.g. --no-observability>
 #              KUBE_PROBE_URL=http://127.0.0.1:6443 (for historical HTTP benchmarks)
@@ -71,6 +72,39 @@ log() { printf '\033[1;34m[bench %s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; 
 rsh() { local vm="$1"; shift; "$VM" ssh "$vm" "$@"; }
 rroot() { local vm="$1"; shift; "$VM" ssh "$vm" sudo bash -c "$(printf '%q' "$*")"; }
 save() { cat >"$OUT/$1"; }
+
+coverage_unit_args=""
+if [[ ${BENCH_CHECK_UNUSED:-0} == 1 && ${BENCH_FEATURE_COVERAGE:-0} != 1 ]]; then
+  echo "BENCH_CHECK_UNUSED needs BENCH_FEATURE_COVERAGE=1" >&2
+  exit 2
+fi
+if [[ ${BENCH_FEATURE_COVERAGE:-0} == 1 ]]; then
+  [[ ${#PHASES[@]} == 1 && ( ${PHASES[0]} == kube-crun || ${PHASES[0]} == argocd-litek8s ) &&
+     -n ${LITEK8S_BIN:-} && ${BENCH_RESOURCE_TRIAL:-0} != 1 ]] || {
+    echo "Feature coverage needs an instrumented LITEK8S_BIN and one kube-crun or argocd-litek8s phase" >&2; exit 2;
+  }
+  coverage_unit_args="--property=EnvironmentFile=/run/litek8s-feature-coverage.env"
+fi
+
+prepare_coverage() {
+  [[ -n $coverage_unit_args ]] || return 0
+  # EnvironmentFile leaves LLVM's PID substitution literal. Each child gets its own file.
+  rroot "$1" 'install -d -m 0700 /var/lib/litek8s/feature-coverage &&
+    echo LLVM_PROFILE_FILE=/var/lib/litek8s/feature-coverage/%p.profraw > /run/litek8s-feature-coverage.env'
+}
+
+collect_coverage() {
+  [[ -n $coverage_unit_args ]] || return 0
+  local vm=$1 tag=$2 bin=$3 pid guest_sha host_sha
+  pid=$(rroot "$vm" 'systemctl show litek8s -p MainPID --value')
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || { echo "Missing litek8s MainPID" >&2; return 1; }
+  guest_sha=$(rroot "$vm" "sha256sum /proc/$pid/exe")
+  host_sha=$(shasum -a 256 < "$bin")
+  [[ ${guest_sha%% *} == "${host_sha%% *}" ]] || { echo "Running binary differs from LITEK8S_BIN" >&2; return 1; }
+  # SIGTERM flushes the main process in a build with litek8s_pgo_training.
+  rroot "$vm" "set -e; systemctl stop litek8s; test -s /var/lib/litek8s/feature-coverage/$pid.profraw; cat /var/lib/litek8s/feature-coverage/$pid.profraw" > "$OUT/$tag.profraw"
+  echo "${host_sha%% *}" > "$OUT/$tag.binary.sha256"
+}
 
 # ------------------------------------------------------------------ manifests
 
@@ -198,9 +232,10 @@ phase_kube() {
     install_docker "$vm"
   fi
   "$VM" scp "$vm" "$bin" /tmp/litek8s
+  prepare_coverage "$vm"
   rroot "$vm" 'install -m 755 /tmp/litek8s /usr/local/bin/litek8s && rm /tmp/litek8s
     mkdir -p /var/lib/litek8s
-    systemd-run --unit=litek8s --quiet /usr/local/bin/litek8s apiserver --listen 127.0.0.1:6443 \
+    systemd-run --unit=litek8s --quiet '"$coverage_unit_args"' /usr/local/bin/litek8s apiserver --listen 127.0.0.1:6443 \
       --data-dir /var/lib/litek8s/apiserver --kubeconfig /root/litek8s.kubeconfig --runtime '"$rt"' '"${KUBE_ARGS:-}"'
     for i in $(seq 1 100); do probe.py kube-health '"$KUBE_URL"' >/dev/null 2>&1 && exit 0; sleep 0.1; done
     probe.py kube-health '"$KUBE_URL"''
@@ -257,6 +292,7 @@ PY" | save $tag.size.json
   # The object log, not the crun image store and container root filesystems
   # under node-agent/crun (du would also descend into the mounted rootfs).
   rroot "$vm" "du -sbx --exclude=crun /var/lib/litek8s/apiserver | cut -f1" | save $tag.idle5.statefile-bytes.txt
+  collect_coverage "$vm" "$tag" "$bin"
   [[ -n "${KEEP_VMS:-}" ]] || "$VM" down "$vm"
 }
 
@@ -395,9 +431,10 @@ phase_argocd() {
       for i in 1 2 3 4 5; do apt-get update -qq && break; sleep 10; done
       apt-get install -y -qq crun iptables >/dev/null'
     "$VM" scp "$vm" "$bin" /tmp/litek8s
+    prepare_coverage "$vm"
     rroot "$vm" 'install -m 755 /tmp/litek8s /usr/local/bin/litek8s && rm /tmp/litek8s
       mkdir -p /var/lib/litek8s
-      systemd-run --unit=litek8s --quiet /usr/local/bin/litek8s apiserver --listen 127.0.0.1:6443 \
+      systemd-run --unit=litek8s --quiet '"$coverage_unit_args"' /usr/local/bin/litek8s apiserver --listen 127.0.0.1:6443 \
         --data-dir /var/lib/litek8s/apiserver --kubeconfig /root/litek8s.kubeconfig --runtime crun
       for i in $(seq 1 100); do curl -sf '"$KUBE_URL"'/readyz >/dev/null && break; sleep 0.1; done'
   fi
@@ -494,6 +531,7 @@ print(json.dumps({
 PY' | save "$tag.info.json"
   rroot "$vm" "dmesg | grep -iE 'out of memory|oom-kill|killed process' || true" | save "$tag.oom.txt"
   host_snap | save "$tag.host.end.json"
+  collect_coverage "$vm" "$tag" "$bin"
   [[ -n "${KEEP_VMS:-}" ]] || "$VM" down "$vm"
 }
 
@@ -637,6 +675,7 @@ fi
 
 {
   echo "{\"started\": \"$(date -u +%FT%TZ)\", \"idle_secs\": $IDLE_SECS, \"settle_secs\": $SETTLE_SECS,"
+  if [[ -n $coverage_unit_args ]]; then echo ' "instrumentation": "rust-source-coverage",'; fi
   echo " \"ttr_runs\": $TTR_RUNS, \"vm_mem_mib\": $VM_MEM, \"vm_cpus\": $VM_CPUS,"
   echo " \"vm_disk\": \"${BENCH_DISK:-12G}\", \"vm_data_disk\": \"${BENCH_DATA_DISK:-none}\","
   echo " \"kubecrun_vm_mem_mib\": $KUBECRUN_VM_MEM, \"kubecrun_vm_cpus\": $KUBECRUN_VM_CPUS, \"kubecrun_vm_disk\": \"$KUBECRUN_VM_DISK\", \"kubecrun_vm_data_disk\": \"$KUBECRUN_VM_DATA_DISK\","
@@ -661,6 +700,13 @@ for p in "${PHASES[@]}"; do
     *) echo "unknown phase $p" >&2; exit 2 ;;
   esac
 done
+if [[ -n $coverage_unit_args ]]; then
+  tag=kubecrun
+  [[ ${PHASES[0]} == kube-crun ]] || tag=argocd-litek8s
+  set -- "$LITEK8S_BIN" "$OUT/$tag.profraw" --output "$OUT/$tag.feature-coverage.json"
+  if [[ ${BENCH_CHECK_UNUSED:-0} == 1 ]]; then set -- "$@" --check-unused; fi
+  exec python3 "$HERE/feature-coverage.py" "$@"
+fi
 log "done: $OUT"
 python3 "$HERE/report.py" "$OUT" || true
 if ls "$OUT"/argocd-*.install-cold.json >/dev/null 2>&1; then python3 "$HERE/argocd_report.py" "$OUT" || true; fi

@@ -1,0 +1,501 @@
+{
+  "binary_sha256": "e0690f44b55d38511a1a7d15e143835ad3066e4478522e8425b7b546fbcd1263",
+  "profiles": [
+    {
+      "name": "kubecrun.profraw",
+      "sha256": "c7eff5169b963dc2a4484264033188429fdfdeaae4a21150ff8c1b6f7f4e44ec"
+    }
+  ],
+  "features": {
+    "CSI": {
+      "covered": 85,
+      "mapped": 2892,
+      "files": {
+        "agent/csi/block.rs": {
+          "covered": 0,
+          "mapped": 55,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/expansion.rs": {
+          "covered": 0,
+          "mapped": 413,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/inline.rs": {
+          "covered": 0,
+          "mapped": 77,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/mod.rs": {
+          "covered": 0,
+          "mapped": 647,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/server.rs": {
+          "covered": 0,
+          "mapped": 253,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/subpath.rs": {
+          "covered": 0,
+          "mapped": 352,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "controllers/csi.rs": {
+          "covered": 85,
+          "mapped": 1095,
+          "executed_ranges": [
+            [
+              38,
+              38
+            ],
+            [
+              40,
+              57
+            ],
+            [
+              60,
+              61
+            ],
+            [
+              202,
+              211
+            ],
+            [
+              213,
+              217
+            ],
+            [
+              227,
+              229
+            ],
+            [
+              270,
+              281
+            ],
+            [
+              285,
+              287
+            ],
+            [
+              293,
+              294
+            ],
+            [
+              298,
+              298
+            ],
+            [
+              300,
+              304
+            ],
+            [
+              306,
+              310
+            ],
+            [
+              313,
+              313
+            ],
+            [
+              338,
+              342
+            ],
+            [
+              344,
+              344
+            ],
+            [
+              346,
+              351
+            ],
+            [
+              358,
+              358
+            ],
+            [
+              969,
+              970
+            ],
+            [
+              972,
+              973
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "verify_disabled",
+              "line": 38,
+              "count": 1
+            },
+            {
+              "name": "claims",
+              "line": 202,
+              "count": 89
+            },
+            {
+              "name": "pod_protected",
+              "line": 213,
+              "count": 140
+            },
+            {
+              "name": "assignment_annotation",
+              "line": 227,
+              "count": 44
+            },
+            {
+              "name": "prepare_volume_assignment",
+              "line": 270,
+              "count": 22
+            },
+            {
+              "name": "remove_assignment",
+              "line": 300,
+              "count": 66
+            },
+            {
+              "name": "preserve_assignment",
+              "line": 306,
+              "count": 44
+            },
+            {
+              "name": "publication_keys",
+              "line": 338,
+              "count": 306
+            },
+            {
+              "name": "restore_publication_annotations",
+              "line": 346,
+              "count": 306
+            },
+            {
+              "name": "retain_pod_cleanup",
+              "line": 969,
+              "count": 55
+            }
+          ]
+        }
+      }
+    },
+    "etcd": {
+      "covered": 11,
+      "mapped": 2235,
+      "files": {
+        "etcd/migration.rs": {
+          "covered": 0,
+          "mapped": 768,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "etcd/mod.rs": {
+          "covered": 8,
+          "mapped": 1047,
+          "executed_ranges": [
+            [
+              1170,
+              1173
+            ],
+            [
+              1186,
+              1187
+            ],
+            [
+              1192,
+              1193
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "validate_data_dir",
+              "line": 1170,
+              "count": 1
+            }
+          ]
+        },
+        "etcd/multi.rs": {
+          "covered": 3,
+          "mapped": 420,
+          "executed_ranges": [
+            [
+              37,
+              39
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "current_term",
+              "line": 37,
+              "count": 1
+            }
+          ]
+        }
+      }
+    },
+    "CRI": {
+      "covered": 0,
+      "mapped": 1759,
+      "files": {
+        "agent/cri.rs": {
+          "covered": 0,
+          "mapped": 1396,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/cri/logs.rs": {
+          "covered": 0,
+          "mapped": 102,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/cri/streaming.rs": {
+          "covered": 0,
+          "mapped": 192,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/cri/volumes.rs": {
+          "covered": 0,
+          "mapped": 69,
+          "executed_ranges": [],
+          "hit_declarations": []
+        }
+      }
+    },
+    "DRA": {
+      "covered": 31,
+      "mapped": 1794,
+      "files": {
+        "agent/dra/mod.rs": {
+          "covered": 0,
+          "mapped": 345,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "controllers/dra.rs": {
+          "covered": 28,
+          "mapped": 886,
+          "executed_ranges": [
+            [
+              24,
+              28
+            ],
+            [
+              30,
+              32
+            ],
+            [
+              57,
+              60
+            ],
+            [
+              114,
+              114
+            ],
+            [
+              116,
+              120
+            ],
+            [
+              130,
+              132
+            ],
+            [
+              150,
+              150
+            ],
+            [
+              154,
+              154
+            ],
+            [
+              157,
+              157
+            ],
+            [
+              160,
+              161
+            ],
+            [
+              164,
+              165
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "list",
+              "line": 24,
+              "count": 1070
+            },
+            {
+              "name": "has_claims",
+              "line": 30,
+              "count": 985
+            },
+            {
+              "name": "validate_pod",
+              "line": 57,
+              "count": 22
+            },
+            {
+              "name": "has_finalizer",
+              "line": 116,
+              "count": 85
+            },
+            {
+              "name": "pod_protected",
+              "line": 130,
+              "count": 85
+            },
+            {
+              "name": "verify_disabled",
+              "line": 150,
+              "count": 1
+            }
+          ]
+        },
+        "controllers/dra/api.rs": {
+          "covered": 3,
+          "mapped": 563,
+          "executed_ranges": [
+            [
+              39,
+              41
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "versioned",
+              "line": 39,
+              "count": 1154
+            }
+          ]
+        }
+      }
+    },
+    "HPA": {
+      "covered": 17,
+      "mapped": 2068,
+      "files": {
+        "controllers/hpa/adapter.rs": {
+          "covered": 0,
+          "mapped": 146,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "controllers/hpa/api.rs": {
+          "covered": 3,
+          "mapped": 502,
+          "executed_ranges": [
+            [
+              13,
+              15
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "versioned",
+              "line": 13,
+              "count": 541
+            }
+          ]
+        },
+        "controllers/hpa/metrics.rs": {
+          "covered": 0,
+          "mapped": 259,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "controllers/hpa/mod.rs": {
+          "covered": 14,
+          "mapped": 674,
+          "executed_ranges": [
+            [
+              139,
+              141
+            ],
+            [
+              237,
+              247
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "default",
+              "line": 139,
+              "count": 1
+            },
+            {
+              "name": "default",
+              "line": 237,
+              "count": 1
+            }
+          ]
+        },
+        "controllers/hpa/replicas.rs": {
+          "covered": 0,
+          "mapped": 487,
+          "executed_ranges": [],
+          "hit_declarations": []
+        }
+      }
+    },
+    "/scale": {
+      "covered": 0,
+      "mapped": 529,
+      "files": {
+        "server/scale.rs": {
+          "covered": 0,
+          "mapped": 529,
+          "executed_ranges": [],
+          "hit_declarations": []
+        }
+      }
+    },
+    "RolloutPolicy": {
+      "covered": 0,
+      "mapped": 619,
+      "files": {
+        "controllers/rollout.rs": {
+          "covered": 0,
+          "mapped": 619,
+          "executed_ranges": [],
+          "hit_declarations": []
+        }
+      }
+    }
+  },
+  "entry_line_counts": {
+    "agent/cri.rs::run_sandbox": 0,
+    "agent/cri.rs::run_container": 0,
+    "agent/crun/mod.rs::run_container": 11,
+    "agent/csi/mod.rs::connect_driver": 0,
+    "agent/csi/mod.rs::publish": 0,
+    "agent/csi/mod.rs::unpublish": 0,
+    "agent/csi/mod.rs::run": 0,
+    "agent/dra/mod.rs::prepare": 0,
+    "agent/dra/mod.rs::rpc": 0,
+    "agent/dra/mod.rs::run": 0,
+    "controllers/csi.rs::reconcile_claim": 0,
+    "controllers/csi.rs::reconcile_volume": 0,
+    "controllers/deployment.rs::reconcile": 89,
+    "controllers/dra.rs::choose": 0,
+    "controllers/dra.rs::reserve": 0,
+    "controllers/dra.rs::reconcile_claim": 0,
+    "controllers/hpa/mod.rs::reconcile": 0,
+    "controllers/rollout.rs::reconcile_at": 0,
+    "etcd/mod.rs::open_inner": 0,
+    "etcd/mod.rs::open_watch": 0,
+    "server/scale.rs::load_scale": 0,
+    "server/scale.rs::scale": 0,
+    "server/scale.rs::update_hpa_scale": 0,
+    "server/scale.rs::write_scale": 0
+  },
+  "checked_unused": true,
+  "violations": []
+}

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build stock, training, or PGO litek8s on Linux from the same checkout/toolchain.
+# Build a stock, instrumented, or PGO binary on Linux.
 set -euo pipefail
 
-[[ $# -eq 2 ]] || { echo "usage: $0 stock|train|merge|optimize|optimize-core|optimize-shim OUTPUT_DIR" >&2; exit 2; }
+[[ $# -eq 2 ]] || { echo "usage: $0 stock|coverage|train|merge|optimize|optimize-core|optimize-shim OUTPUT_DIR" >&2; exit 2; }
 [[ $(uname -s) == Linux ]] || { echo "Build and train on the Linux release target under test." >&2; exit 2; }
 mode=$1
 mkdir -p "$2"
@@ -18,6 +18,9 @@ flags=${RUSTFLAGS:-}
 
 case "$mode" in
     stock) ;;
+    coverage)
+        flags+=" --cfg litek8s_pgo_training -Cinstrument-coverage"
+        ;;
     train)
         mkdir -p "$out/raw"
         flags+=" --cfg litek8s_pgo_training -Cprofile-generate=$out/raw"

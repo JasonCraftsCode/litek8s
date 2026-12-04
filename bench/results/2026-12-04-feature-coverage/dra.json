@@ -1,0 +1,1566 @@
+{
+  "binary_sha256": "e0690f44b55d38511a1a7d15e143835ad3066e4478522e8425b7b546fbcd1263",
+  "profiles": [
+    {
+      "name": "dra.profraw",
+      "sha256": "c87393a53744fd39ad4eab387d45595d66afe6f2e2e37987c7e1cde997b1499e"
+    }
+  ],
+  "features": {
+    "CSI": {
+      "covered": 85,
+      "mapped": 2892,
+      "files": {
+        "agent/csi/block.rs": {
+          "covered": 0,
+          "mapped": 55,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/expansion.rs": {
+          "covered": 0,
+          "mapped": 413,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/inline.rs": {
+          "covered": 0,
+          "mapped": 77,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/mod.rs": {
+          "covered": 0,
+          "mapped": 647,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/server.rs": {
+          "covered": 0,
+          "mapped": 253,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/subpath.rs": {
+          "covered": 0,
+          "mapped": 352,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "controllers/csi.rs": {
+          "covered": 85,
+          "mapped": 1095,
+          "executed_ranges": [
+            [
+              38,
+              38
+            ],
+            [
+              40,
+              57
+            ],
+            [
+              60,
+              61
+            ],
+            [
+              202,
+              211
+            ],
+            [
+              213,
+              217
+            ],
+            [
+              227,
+              229
+            ],
+            [
+              270,
+              281
+            ],
+            [
+              285,
+              287
+            ],
+            [
+              293,
+              294
+            ],
+            [
+              298,
+              298
+            ],
+            [
+              300,
+              304
+            ],
+            [
+              306,
+              310
+            ],
+            [
+              313,
+              313
+            ],
+            [
+              338,
+              342
+            ],
+            [
+              344,
+              344
+            ],
+            [
+              346,
+              351
+            ],
+            [
+              358,
+              358
+            ],
+            [
+              969,
+              970
+            ],
+            [
+              972,
+              973
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "verify_disabled",
+              "line": 38,
+              "count": 1
+            },
+            {
+              "name": "claims",
+              "line": 202,
+              "count": 5
+            },
+            {
+              "name": "pod_protected",
+              "line": 213,
+              "count": 6
+            },
+            {
+              "name": "assignment_annotation",
+              "line": 227,
+              "count": 2
+            },
+            {
+              "name": "prepare_volume_assignment",
+              "line": 270,
+              "count": 2
+            },
+            {
+              "name": "remove_assignment",
+              "line": 300,
+              "count": 4
+            },
+            {
+              "name": "preserve_assignment",
+              "line": 306,
+              "count": 2
+            },
+            {
+              "name": "publication_keys",
+              "line": 338,
+              "count": 32
+            },
+            {
+              "name": "restore_publication_annotations",
+              "line": 346,
+              "count": 32
+            },
+            {
+              "name": "retain_pod_cleanup",
+              "line": 969,
+              "count": 3
+            }
+          ]
+        }
+      }
+    },
+    "etcd": {
+      "covered": 11,
+      "mapped": 2235,
+      "files": {
+        "etcd/migration.rs": {
+          "covered": 0,
+          "mapped": 768,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "etcd/mod.rs": {
+          "covered": 8,
+          "mapped": 1047,
+          "executed_ranges": [
+            [
+              1170,
+              1173
+            ],
+            [
+              1186,
+              1187
+            ],
+            [
+              1192,
+              1193
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "validate_data_dir",
+              "line": 1170,
+              "count": 1
+            }
+          ]
+        },
+        "etcd/multi.rs": {
+          "covered": 3,
+          "mapped": 420,
+          "executed_ranges": [
+            [
+              37,
+              39
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "current_term",
+              "line": 37,
+              "count": 1
+            }
+          ]
+        }
+      }
+    },
+    "CRI": {
+      "covered": 0,
+      "mapped": 1759,
+      "files": {
+        "agent/cri.rs": {
+          "covered": 0,
+          "mapped": 1396,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/cri/logs.rs": {
+          "covered": 0,
+          "mapped": 102,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/cri/streaming.rs": {
+          "covered": 0,
+          "mapped": 192,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/cri/volumes.rs": {
+          "covered": 0,
+          "mapped": 69,
+          "executed_ranges": [],
+          "hit_declarations": []
+        }
+      }
+    },
+    "DRA": {
+      "covered": 847,
+      "mapped": 1794,
+      "files": {
+        "agent/dra/mod.rs": {
+          "covered": 106,
+          "mapped": 345,
+          "executed_ranges": [
+            [
+              126,
+              134
+            ],
+            [
+              136,
+              138
+            ],
+            [
+              148,
+              149
+            ],
+            [
+              151,
+              151
+            ],
+            [
+              154,
+              154
+            ],
+            [
+              161,
+              176
+            ],
+            [
+              178,
+              182
+            ],
+            [
+              188,
+              188
+            ],
+            [
+              190,
+              192
+            ],
+            [
+              195,
+              204
+            ],
+            [
+              206,
+              213
+            ],
+            [
+              216,
+              217
+            ],
+            [
+              225,
+              225
+            ],
+            [
+              227,
+              228
+            ],
+            [
+              230,
+              235
+            ],
+            [
+              238,
+              239
+            ],
+            [
+              280,
+              280
+            ],
+            [
+              329,
+              332
+            ],
+            [
+              334,
+              335
+            ],
+            [
+              341,
+              342
+            ],
+            [
+              347,
+              347
+            ],
+            [
+              426,
+              429
+            ],
+            [
+              431,
+              432
+            ],
+            [
+              434,
+              436
+            ],
+            [
+              446,
+              446
+            ],
+            [
+              452,
+              452
+            ],
+            [
+              458,
+              463
+            ],
+            [
+              467,
+              468
+            ],
+            [
+              479,
+              481
+            ],
+            [
+              489,
+              489
+            ],
+            [
+              492,
+              492
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "new",
+              "line": 126,
+              "count": 1
+            },
+            {
+              "name": "welcomed",
+              "line": 136,
+              "count": 1
+            },
+            {
+              "name": "load",
+              "line": 148,
+              "count": 2
+            },
+            {
+              "name": "save",
+              "line": 161,
+              "count": 1
+            },
+            {
+              "name": "plugin",
+              "line": 178,
+              "count": 1
+            },
+            {
+              "name": "prepare",
+              "line": 190,
+              "count": 1
+            },
+            {
+              "name": "orphans",
+              "line": 329,
+              "count": 1
+            },
+            {
+              "name": "run",
+              "line": 426,
+              "count": 1
+            }
+          ]
+        },
+        "controllers/dra.rs": {
+          "covered": 596,
+          "mapped": 886,
+          "executed_ranges": [
+            [
+              24,
+              28
+            ],
+            [
+              30,
+              32
+            ],
+            [
+              34,
+              36
+            ],
+            [
+              42,
+              42
+            ],
+            [
+              44,
+              48
+            ],
+            [
+              57,
+              59
+            ],
+            [
+              61,
+              62
+            ],
+            [
+              64,
+              66
+            ],
+            [
+              68,
+              70
+            ],
+            [
+              74,
+              76
+            ],
+            [
+              78,
+              90
+            ],
+            [
+              92,
+              94
+            ],
+            [
+              99,
+              99
+            ],
+            [
+              101,
+              104
+            ],
+            [
+              109,
+              109
+            ],
+            [
+              113,
+              114
+            ],
+            [
+              116,
+              120
+            ],
+            [
+              122,
+              128
+            ],
+            [
+              130,
+              132
+            ],
+            [
+              134,
+              136
+            ],
+            [
+              167,
+              169
+            ],
+            [
+              172,
+              173
+            ],
+            [
+              175,
+              176
+            ],
+            [
+              192,
+              201
+            ],
+            [
+              231,
+              232
+            ],
+            [
+              237,
+              237
+            ],
+            [
+              239,
+              243
+            ],
+            [
+              245,
+              249
+            ],
+            [
+              268,
+              279
+            ],
+            [
+              281,
+              284
+            ],
+            [
+              287,
+              306
+            ],
+            [
+              308,
+              314
+            ],
+            [
+              316,
+              318
+            ],
+            [
+              321,
+              333
+            ],
+            [
+              336,
+              344
+            ],
+            [
+              347,
+              348
+            ],
+            [
+              356,
+              361
+            ],
+            [
+              363,
+              367
+            ],
+            [
+              370,
+              383
+            ],
+            [
+              386,
+              390
+            ],
+            [
+              392,
+              392
+            ],
+            [
+              413,
+              434
+            ],
+            [
+              443,
+              443
+            ],
+            [
+              447,
+              453
+            ],
+            [
+              457,
+              475
+            ],
+            [
+              477,
+              478
+            ],
+            [
+              480,
+              480
+            ],
+            [
+              482,
+              485
+            ],
+            [
+              487,
+              487
+            ],
+            [
+              490,
+              490
+            ],
+            [
+              492,
+              494
+            ],
+            [
+              496,
+              500
+            ],
+            [
+              506,
+              506
+            ],
+            [
+              508,
+              508
+            ],
+            [
+              510,
+              518
+            ],
+            [
+              520,
+              521
+            ],
+            [
+              530,
+              530
+            ],
+            [
+              535,
+              540
+            ],
+            [
+              542,
+              542
+            ],
+            [
+              546,
+              547
+            ],
+            [
+              551,
+              552
+            ],
+            [
+              554,
+              557
+            ],
+            [
+              562,
+              563
+            ],
+            [
+              568,
+              569
+            ],
+            [
+              575,
+              577
+            ],
+            [
+              581,
+              583
+            ],
+            [
+              615,
+              622
+            ],
+            [
+              633,
+              634
+            ],
+            [
+              637,
+              645
+            ],
+            [
+              647,
+              651
+            ],
+            [
+              653,
+              654
+            ],
+            [
+              656,
+              657
+            ],
+            [
+              674,
+              675
+            ],
+            [
+              679,
+              692
+            ],
+            [
+              697,
+              706
+            ],
+            [
+              708,
+              708
+            ],
+            [
+              710,
+              710
+            ],
+            [
+              721,
+              725
+            ],
+            [
+              727,
+              731
+            ],
+            [
+              733,
+              733
+            ],
+            [
+              737,
+              738
+            ],
+            [
+              742,
+              746
+            ],
+            [
+              748,
+              752
+            ],
+            [
+              754,
+              754
+            ],
+            [
+              756,
+              757
+            ],
+            [
+              761,
+              763
+            ],
+            [
+              766,
+              773
+            ],
+            [
+              775,
+              775
+            ],
+            [
+              778,
+              778
+            ],
+            [
+              785,
+              785
+            ],
+            [
+              787,
+              793
+            ],
+            [
+              796,
+              798
+            ],
+            [
+              816,
+              816
+            ],
+            [
+              818,
+              835
+            ],
+            [
+              849,
+              849
+            ],
+            [
+              851,
+              853
+            ],
+            [
+              855,
+              856
+            ],
+            [
+              859,
+              861
+            ],
+            [
+              863,
+              871
+            ],
+            [
+              873,
+              876
+            ],
+            [
+              879,
+              879
+            ],
+            [
+              881,
+              882
+            ],
+            [
+              885,
+              886
+            ],
+            [
+              888,
+              893
+            ],
+            [
+              895,
+              898
+            ],
+            [
+              904,
+              905
+            ],
+            [
+              916,
+              931
+            ],
+            [
+              933,
+              935
+            ],
+            [
+              937,
+              940
+            ],
+            [
+              942,
+              944
+            ],
+            [
+              946,
+              947
+            ],
+            [
+              950,
+              950
+            ],
+            [
+              952,
+              952
+            ],
+            [
+              954,
+              958
+            ],
+            [
+              964,
+              964
+            ],
+            [
+              966,
+              973
+            ],
+            [
+              975,
+              979
+            ],
+            [
+              982,
+              983
+            ],
+            [
+              999,
+              1007
+            ],
+            [
+              1018,
+              1019
+            ],
+            [
+              1025,
+              1027
+            ],
+            [
+              1029,
+              1034
+            ],
+            [
+              1037,
+              1044
+            ],
+            [
+              1046,
+              1050
+            ],
+            [
+              1060,
+              1060
+            ],
+            [
+              1062,
+              1064
+            ],
+            [
+              1067,
+              1068
+            ],
+            [
+              1070,
+              1082
+            ],
+            [
+              1084,
+              1085
+            ],
+            [
+              1087,
+              1090
+            ],
+            [
+              1095,
+              1100
+            ],
+            [
+              1102,
+              1105
+            ],
+            [
+              1108,
+              1108
+            ],
+            [
+              1110,
+              1112
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "list",
+              "line": 24,
+              "count": 64
+            },
+            {
+              "name": "has_claims",
+              "line": 30,
+              "count": 4
+            },
+            {
+              "name": "claim_name",
+              "line": 34,
+              "count": 6
+            },
+            {
+              "name": "claim_names",
+              "line": 44,
+              "count": 4
+            },
+            {
+              "name": "validate_pod",
+              "line": 57,
+              "count": 2
+            },
+            {
+              "name": "has_finalizer",
+              "line": 116,
+              "count": 12
+            },
+            {
+              "name": "add_finalizer",
+              "line": 122,
+              "count": 2
+            },
+            {
+              "name": "pod_protected",
+              "line": 130,
+              "count": 8
+            },
+            {
+              "name": "protect_pod",
+              "line": 134,
+              "count": 1
+            },
+            {
+              "name": "has_reservations",
+              "line": 167,
+              "count": 2
+            },
+            {
+              "name": "protect_reserved_claim",
+              "line": 172,
+              "count": 2
+            },
+            {
+              "name": "resolve_templates",
+              "line": 192,
+              "count": 1
+            },
+            {
+              "name": "reserved_for",
+              "line": 239,
+              "count": 2
+            },
+            {
+              "name": "allocation",
+              "line": 245,
+              "count": 7
+            },
+            {
+              "name": "eligible_devices",
+              "line": 268,
+              "count": 1
+            },
+            {
+              "name": "from_list",
+              "line": 356,
+              "count": 2
+            },
+            {
+              "name": "program",
+              "line": 363,
+              "count": 1
+            },
+            {
+              "name": "qualified",
+              "line": 370,
+              "count": 2
+            },
+            {
+              "name": "device_env",
+              "line": 413,
+              "count": 1
+            },
+            {
+              "name": "device_vars",
+              "line": 443,
+              "count": 2
+            },
+            {
+              "name": "scalar",
+              "line": 447,
+              "count": 10
+            },
+            {
+              "name": "map_type",
+              "line": 450,
+              "count": 8
+            },
+            {
+              "name": "compile_selector",
+              "line": 477,
+              "count": 2
+            },
+            {
+              "name": "validate_selector_list",
+              "line": 496,
+              "count": 5
+            },
+            {
+              "name": "validate_claim_spec",
+              "line": 510,
+              "count": 2
+            },
+            {
+              "name": "validate_expressions",
+              "line": 535,
+              "count": 3
+            },
+            {
+              "name": "validate_claim_status",
+              "line": 551,
+              "count": 1
+            },
+            {
+              "name": "config_entries",
+              "line": 615,
+              "count": 2
+            },
+            {
+              "name": "load",
+              "line": 637,
+              "count": 1
+            },
+            {
+              "name": "tainted",
+              "line": 775,
+              "count": 1
+            },
+            {
+              "name": "on_node",
+              "line": 787,
+              "count": 1
+            },
+            {
+              "name": "matches_selectors",
+              "line": 885,
+              "count": 1
+            },
+            {
+              "name": "choose",
+              "line": 916,
+              "count": 3
+            },
+            {
+              "name": "reserve",
+              "line": 966,
+              "count": 1
+            },
+            {
+              "name": "release",
+              "line": 999,
+              "count": 4
+            },
+            {
+              "name": "reconcile_claim",
+              "line": 1029,
+              "count": 4
+            },
+            {
+              "name": "node_claims",
+              "line": 1067,
+              "count": 1
+            }
+          ]
+        },
+        "controllers/dra/api.rs": {
+          "covered": 145,
+          "mapped": 563,
+          "executed_ranges": [
+            [
+              39,
+              41
+            ],
+            [
+              43,
+              47
+            ],
+            [
+              49,
+              49
+            ],
+            [
+              51,
+              57
+            ],
+            [
+              59,
+              63
+            ],
+            [
+              65,
+              65
+            ],
+            [
+              67,
+              77
+            ],
+            [
+              79,
+              86
+            ],
+            [
+              88,
+              88
+            ],
+            [
+              90,
+              92
+            ],
+            [
+              95,
+              97
+            ],
+            [
+              99,
+              100
+            ],
+            [
+              102,
+              111
+            ],
+            [
+              113,
+              121
+            ],
+            [
+              123,
+              125
+            ],
+            [
+              127,
+              129
+            ],
+            [
+              131,
+              134
+            ],
+            [
+              148,
+              154
+            ],
+            [
+              165,
+              168
+            ],
+            [
+              173,
+              173
+            ],
+            [
+              175,
+              175
+            ],
+            [
+              178,
+              181
+            ],
+            [
+              183,
+              183
+            ],
+            [
+              187,
+              189
+            ],
+            [
+              191,
+              193
+            ],
+            [
+              448,
+              449
+            ],
+            [
+              452,
+              453
+            ],
+            [
+              472,
+              472
+            ],
+            [
+              486,
+              489
+            ],
+            [
+              491,
+              497
+            ],
+            [
+              513,
+              515
+            ],
+            [
+              517,
+              517
+            ],
+            [
+              525,
+              526
+            ],
+            [
+              653,
+              661
+            ],
+            [
+              663,
+              668
+            ],
+            [
+              670,
+              672
+            ],
+            [
+              676,
+              677
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "versioned",
+              "line": 39,
+              "count": 108
+            },
+            {
+              "name": "claim_spec_path",
+              "line": 43,
+              "count": 54
+            },
+            {
+              "name": "array_mut",
+              "line": 51,
+              "count": 22
+            },
+            {
+              "name": "move_fields",
+              "line": 59,
+              "count": 17
+            },
+            {
+              "name": "convert",
+              "line": 67,
+              "count": 23
+            },
+            {
+              "name": "serve_as",
+              "line": 123,
+              "count": 17
+            },
+            {
+              "name": "canonical",
+              "line": 131,
+              "count": 5
+            },
+            {
+              "name": "defaults",
+              "line": 148,
+              "count": 8
+            },
+            {
+              "name": "set_generation",
+              "line": 178,
+              "count": 7
+            },
+            {
+              "name": "values",
+              "line": 191,
+              "count": 1
+            },
+            {
+              "name": "validate_spec",
+              "line": 448,
+              "count": 4
+            },
+            {
+              "name": "prepare_claim_status",
+              "line": 486,
+              "count": 1
+            },
+            {
+              "name": "new_admin_request",
+              "line": 653,
+              "count": 5
+            }
+          ]
+        }
+      }
+    },
+    "HPA": {
+      "covered": 17,
+      "mapped": 2068,
+      "files": {
+        "controllers/hpa/adapter.rs": {
+          "covered": 0,
+          "mapped": 146,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "controllers/hpa/api.rs": {
+          "covered": 3,
+          "mapped": 502,
+          "executed_ranges": [
+            [
+              13,
+              15
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "versioned",
+              "line": 13,
+              "count": 37
+            }
+          ]
+        },
+        "controllers/hpa/metrics.rs": {
+          "covered": 0,
+          "mapped": 259,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "controllers/hpa/mod.rs": {
+          "covered": 14,
+          "mapped": 674,
+          "executed_ranges": [
+            [
+              139,
+              141
+            ],
+            [
+              237,
+              247
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "default",
+              "line": 139,
+              "count": 1
+            },
+            {
+              "name": "default",
+              "line": 237,
+              "count": 1
+            }
+          ]
+        },
+        "controllers/hpa/replicas.rs": {
+          "covered": 0,
+          "mapped": 487,
+          "executed_ranges": [],
+          "hit_declarations": []
+        }
+      }
+    },
+    "/scale": {
+      "covered": 0,
+      "mapped": 529,
+      "files": {
+        "server/scale.rs": {
+          "covered": 0,
+          "mapped": 529,
+          "executed_ranges": [],
+          "hit_declarations": []
+        }
+      }
+    },
+    "RolloutPolicy": {
+      "covered": 0,
+      "mapped": 619,
+      "files": {
+        "controllers/rollout.rs": {
+          "covered": 0,
+          "mapped": 619,
+          "executed_ranges": [],
+          "hit_declarations": []
+        }
+      }
+    }
+  },
+  "entry_line_counts": {
+    "agent/cri.rs::run_sandbox": 0,
+    "agent/cri.rs::run_container": 0,
+    "agent/crun/mod.rs::run_container": 0,
+    "agent/csi/mod.rs::connect_driver": 0,
+    "agent/csi/mod.rs::publish": 0,
+    "agent/csi/mod.rs::unpublish": 0,
+    "agent/csi/mod.rs::run": 0,
+    "agent/dra/mod.rs::prepare": 1,
+    "agent/dra/mod.rs::rpc": 0,
+    "agent/dra/mod.rs::run": 1,
+    "controllers/csi.rs::reconcile_claim": 0,
+    "controllers/csi.rs::reconcile_volume": 0,
+    "controllers/deployment.rs::reconcile": 0,
+    "controllers/dra.rs::choose": 3,
+    "controllers/dra.rs::reserve": 1,
+    "controllers/dra.rs::reconcile_claim": 4,
+    "controllers/hpa/mod.rs::reconcile": 0,
+    "controllers/rollout.rs::reconcile_at": 0,
+    "etcd/mod.rs::open_inner": 0,
+    "etcd/mod.rs::open_watch": 0,
+    "server/scale.rs::load_scale": 0,
+    "server/scale.rs::scale": 0,
+    "server/scale.rs::update_hpa_scale": 0,
+    "server/scale.rs::write_scale": 0
+  },
+  "checked_unused": true,
+  "violations": [
+    "unexpected execution in agent/dra/mod.rs (106 lines)",
+    "unexpected execution controllers/dra.rs::claim_name on line 34",
+    "unexpected execution controllers/dra.rs::claim_names on line 44",
+    "unexpected execution controllers/dra.rs::add_finalizer on line 122",
+    "unexpected execution controllers/dra.rs::protect_pod on line 134",
+    "unexpected execution controllers/dra.rs::has_reservations on line 167",
+    "unexpected execution controllers/dra.rs::protect_reserved_claim on line 172",
+    "unexpected execution controllers/dra.rs::resolve_templates on line 192",
+    "unexpected execution controllers/dra.rs::reserved_for on line 239",
+    "unexpected execution controllers/dra.rs::allocation on line 245",
+    "unexpected execution controllers/dra.rs::eligible_devices on line 268",
+    "unexpected execution controllers/dra.rs::from_list on line 356",
+    "unexpected execution controllers/dra.rs::program on line 363",
+    "unexpected execution controllers/dra.rs::qualified on line 370",
+    "unexpected execution controllers/dra.rs::device_env on line 413",
+    "unexpected execution controllers/dra.rs::device_vars on line 443",
+    "unexpected execution controllers/dra.rs::scalar on line 447",
+    "unexpected execution controllers/dra.rs::map_type on line 450",
+    "unexpected execution controllers/dra.rs::compile_selector on line 477",
+    "unexpected execution controllers/dra.rs::validate_selector_list on line 496",
+    "unexpected execution controllers/dra.rs::validate_claim_spec on line 510",
+    "unexpected execution controllers/dra.rs::validate_expressions on line 535",
+    "unexpected execution controllers/dra.rs::validate_claim_status on line 551",
+    "unexpected execution controllers/dra.rs::config_entries on line 615",
+    "unexpected execution controllers/dra.rs::load on line 637",
+    "unexpected execution controllers/dra.rs::tainted on line 775",
+    "unexpected execution controllers/dra.rs::on_node on line 787",
+    "unexpected execution controllers/dra.rs::matches_selectors on line 885",
+    "unexpected execution controllers/dra.rs::choose on line 916",
+    "unexpected execution controllers/dra.rs::reserve on line 966",
+    "unexpected execution controllers/dra.rs::release on line 999",
+    "unexpected execution controllers/dra.rs::reconcile_claim on line 1029",
+    "unexpected execution controllers/dra.rs::node_claims on line 1067",
+    "unexpected execution controllers/dra/api.rs::claim_spec_path on line 43",
+    "unexpected execution controllers/dra/api.rs::array_mut on line 51",
+    "unexpected execution controllers/dra/api.rs::move_fields on line 59",
+    "unexpected execution controllers/dra/api.rs::convert on line 67",
+    "unexpected execution controllers/dra/api.rs::serve_as on line 123",
+    "unexpected execution controllers/dra/api.rs::canonical on line 131",
+    "unexpected execution controllers/dra/api.rs::defaults on line 148",
+    "unexpected execution controllers/dra/api.rs::set_generation on line 178",
+    "unexpected execution controllers/dra/api.rs::values on line 191",
+    "unexpected execution controllers/dra/api.rs::validate_spec on line 448",
+    "unexpected execution controllers/dra/api.rs::prepare_claim_status on line 486",
+    "unexpected execution controllers/dra/api.rs::new_admin_request on line 653",
+    "missing workload control agent/crun/mod.rs::run_container",
+    "missing workload control controllers/deployment.rs::reconcile"
+  ]
+}

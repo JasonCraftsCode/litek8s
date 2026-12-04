@@ -1,0 +1,1763 @@
+{
+  "binary_sha256": "e0690f44b55d38511a1a7d15e143835ad3066e4478522e8425b7b546fbcd1263",
+  "profiles": [
+    {
+      "name": "hpa.profraw",
+      "sha256": "8a5b20eea182145758b77cfffedb6a8c4a623350f65b887b9771e7d8d50bc796"
+    }
+  ],
+  "features": {
+    "CSI": {
+      "covered": 85,
+      "mapped": 2892,
+      "files": {
+        "agent/csi/block.rs": {
+          "covered": 0,
+          "mapped": 55,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/expansion.rs": {
+          "covered": 0,
+          "mapped": 413,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/inline.rs": {
+          "covered": 0,
+          "mapped": 77,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/mod.rs": {
+          "covered": 0,
+          "mapped": 647,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/server.rs": {
+          "covered": 0,
+          "mapped": 253,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/csi/subpath.rs": {
+          "covered": 0,
+          "mapped": 352,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "controllers/csi.rs": {
+          "covered": 85,
+          "mapped": 1095,
+          "executed_ranges": [
+            [
+              38,
+              38
+            ],
+            [
+              40,
+              57
+            ],
+            [
+              60,
+              61
+            ],
+            [
+              202,
+              211
+            ],
+            [
+              213,
+              217
+            ],
+            [
+              227,
+              229
+            ],
+            [
+              270,
+              281
+            ],
+            [
+              285,
+              287
+            ],
+            [
+              293,
+              294
+            ],
+            [
+              298,
+              298
+            ],
+            [
+              300,
+              304
+            ],
+            [
+              306,
+              310
+            ],
+            [
+              313,
+              313
+            ],
+            [
+              338,
+              342
+            ],
+            [
+              344,
+              344
+            ],
+            [
+              346,
+              351
+            ],
+            [
+              358,
+              358
+            ],
+            [
+              969,
+              970
+            ],
+            [
+              972,
+              973
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "verify_disabled",
+              "line": 38,
+              "count": 1
+            },
+            {
+              "name": "claims",
+              "line": 202,
+              "count": 19
+            },
+            {
+              "name": "pod_protected",
+              "line": 213,
+              "count": 27
+            },
+            {
+              "name": "assignment_annotation",
+              "line": 227,
+              "count": 11
+            },
+            {
+              "name": "prepare_volume_assignment",
+              "line": 270,
+              "count": 5
+            },
+            {
+              "name": "remove_assignment",
+              "line": 300,
+              "count": 16
+            },
+            {
+              "name": "preserve_assignment",
+              "line": 306,
+              "count": 11
+            },
+            {
+              "name": "publication_keys",
+              "line": 338,
+              "count": 56
+            },
+            {
+              "name": "restore_publication_annotations",
+              "line": 346,
+              "count": 56
+            },
+            {
+              "name": "retain_pod_cleanup",
+              "line": 969,
+              "count": 13
+            }
+          ]
+        }
+      }
+    },
+    "etcd": {
+      "covered": 11,
+      "mapped": 2235,
+      "files": {
+        "etcd/migration.rs": {
+          "covered": 0,
+          "mapped": 768,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "etcd/mod.rs": {
+          "covered": 8,
+          "mapped": 1047,
+          "executed_ranges": [
+            [
+              1170,
+              1173
+            ],
+            [
+              1186,
+              1187
+            ],
+            [
+              1192,
+              1193
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "validate_data_dir",
+              "line": 1170,
+              "count": 1
+            }
+          ]
+        },
+        "etcd/multi.rs": {
+          "covered": 3,
+          "mapped": 420,
+          "executed_ranges": [
+            [
+              37,
+              39
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "current_term",
+              "line": 37,
+              "count": 2
+            }
+          ]
+        }
+      }
+    },
+    "CRI": {
+      "covered": 0,
+      "mapped": 1759,
+      "files": {
+        "agent/cri.rs": {
+          "covered": 0,
+          "mapped": 1396,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/cri/logs.rs": {
+          "covered": 0,
+          "mapped": 102,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/cri/streaming.rs": {
+          "covered": 0,
+          "mapped": 192,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "agent/cri/volumes.rs": {
+          "covered": 0,
+          "mapped": 69,
+          "executed_ranges": [],
+          "hit_declarations": []
+        }
+      }
+    },
+    "DRA": {
+      "covered": 31,
+      "mapped": 1794,
+      "files": {
+        "agent/dra/mod.rs": {
+          "covered": 0,
+          "mapped": 345,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "controllers/dra.rs": {
+          "covered": 28,
+          "mapped": 886,
+          "executed_ranges": [
+            [
+              24,
+              28
+            ],
+            [
+              30,
+              32
+            ],
+            [
+              57,
+              60
+            ],
+            [
+              114,
+              114
+            ],
+            [
+              116,
+              120
+            ],
+            [
+              130,
+              132
+            ],
+            [
+              150,
+              150
+            ],
+            [
+              154,
+              154
+            ],
+            [
+              157,
+              157
+            ],
+            [
+              160,
+              161
+            ],
+            [
+              164,
+              165
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "list",
+              "line": 24,
+              "count": 63
+            },
+            {
+              "name": "has_claims",
+              "line": 30,
+              "count": 49
+            },
+            {
+              "name": "validate_pod",
+              "line": 57,
+              "count": 5
+            },
+            {
+              "name": "has_finalizer",
+              "line": 116,
+              "count": 14
+            },
+            {
+              "name": "pod_protected",
+              "line": 130,
+              "count": 14
+            },
+            {
+              "name": "verify_disabled",
+              "line": 150,
+              "count": 1
+            }
+          ]
+        },
+        "controllers/dra/api.rs": {
+          "covered": 3,
+          "mapped": 563,
+          "executed_ranges": [
+            [
+              39,
+              41
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "versioned",
+              "line": 39,
+              "count": 298
+            }
+          ]
+        }
+      }
+    },
+    "HPA": {
+      "covered": 762,
+      "mapped": 2068,
+      "files": {
+        "controllers/hpa/adapter.rs": {
+          "covered": 0,
+          "mapped": 146,
+          "executed_ranges": [],
+          "hit_declarations": []
+        },
+        "controllers/hpa/api.rs": {
+          "covered": 124,
+          "mapped": 502,
+          "executed_ranges": [
+            [
+              13,
+              15
+            ],
+            [
+              21,
+              22
+            ],
+            [
+              24,
+              25
+            ],
+            [
+              28,
+              28
+            ],
+            [
+              30,
+              34
+            ],
+            [
+              37,
+              38
+            ],
+            [
+              67,
+              68
+            ],
+            [
+              82,
+              86
+            ],
+            [
+              95,
+              96
+            ],
+            [
+              98,
+              99
+            ],
+            [
+              104,
+              106
+            ],
+            [
+              114,
+              116
+            ],
+            [
+              123,
+              123
+            ],
+            [
+              277,
+              278
+            ],
+            [
+              323,
+              324
+            ],
+            [
+              326,
+              333
+            ],
+            [
+              339,
+              343
+            ],
+            [
+              345,
+              346
+            ],
+            [
+              348,
+              351
+            ],
+            [
+              395,
+              395
+            ],
+            [
+              426,
+              428
+            ],
+            [
+              430,
+              431
+            ],
+            [
+              437,
+              438
+            ],
+            [
+              445,
+              449
+            ],
+            [
+              451,
+              451
+            ],
+            [
+              453,
+              454
+            ],
+            [
+              456,
+              457
+            ],
+            [
+              461,
+              465
+            ],
+            [
+              469,
+              473
+            ],
+            [
+              477,
+              477
+            ],
+            [
+              480,
+              487
+            ],
+            [
+              490,
+              490
+            ],
+            [
+              492,
+              492
+            ],
+            [
+              496,
+              497
+            ],
+            [
+              501,
+              501
+            ],
+            [
+              504,
+              505
+            ],
+            [
+              509,
+              509
+            ],
+            [
+              513,
+              514
+            ],
+            [
+              517,
+              526
+            ],
+            [
+              531,
+              531
+            ],
+            [
+              537,
+              541
+            ],
+            [
+              582,
+              583
+            ],
+            [
+              585,
+              587
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "versioned",
+              "line": 13,
+              "count": 437
+            },
+            {
+              "name": "defaults",
+              "line": 21,
+              "count": 128
+            },
+            {
+              "name": "take_annotation",
+              "line": 82,
+              "count": 508
+            },
+            {
+              "name": "validate_metric_annotation",
+              "line": 98,
+              "count": 2
+            },
+            {
+              "name": "metric_key",
+              "line": 114,
+              "count": 4
+            },
+            {
+              "name": "canonical",
+              "line": 277,
+              "count": 127
+            },
+            {
+              "name": "serve_as",
+              "line": 345,
+              "count": 120
+            },
+            {
+              "name": "validate",
+              "line": 426,
+              "count": 1
+            },
+            {
+              "name": "integer_in",
+              "line": 585,
+              "count": 2
+            }
+          ]
+        },
+        "controllers/hpa/metrics.rs": {
+          "covered": 63,
+          "mapped": 259,
+          "executed_ranges": [
+            [
+              31,
+              31
+            ],
+            [
+              33,
+              34
+            ],
+            [
+              36,
+              38
+            ],
+            [
+              40,
+              40
+            ],
+            [
+              62,
+              63
+            ],
+            [
+              66,
+              70
+            ],
+            [
+              73,
+              76
+            ],
+            [
+              78,
+              80
+            ],
+            [
+              232,
+              239
+            ],
+            [
+              241,
+              242
+            ],
+            [
+              252,
+              261
+            ],
+            [
+              263,
+              265
+            ],
+            [
+              267,
+              268
+            ],
+            [
+              276,
+              276
+            ],
+            [
+              279,
+              284
+            ],
+            [
+              292,
+              292
+            ],
+            [
+              294,
+              294
+            ],
+            [
+              296,
+              301
+            ],
+            [
+              305,
+              306
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "from_builtin",
+              "line": 31,
+              "count": 2
+            },
+            {
+              "name": "builtin",
+              "line": 62,
+              "count": 3
+            },
+            {
+              "name": "selected_api_service",
+              "line": 78,
+              "count": 3
+            },
+            {
+              "name": "new",
+              "line": 232,
+              "count": 3
+            },
+            {
+              "name": "uses_network",
+              "line": 263,
+              "count": 3
+            },
+            {
+              "name": "local",
+              "line": 267,
+              "count": 3
+            },
+            {
+              "name": "local_resource",
+              "line": 296,
+              "count": 3
+            }
+          ]
+        },
+        "controllers/hpa/mod.rs": {
+          "covered": 384,
+          "mapped": 674,
+          "executed_ranges": [
+            [
+              61,
+              72
+            ],
+            [
+              102,
+              108
+            ],
+            [
+              111,
+              114
+            ],
+            [
+              116,
+              120
+            ],
+            [
+              122,
+              123
+            ],
+            [
+              139,
+              141
+            ],
+            [
+              145,
+              147
+            ],
+            [
+              149,
+              159
+            ],
+            [
+              161,
+              166
+            ],
+            [
+              169,
+              173
+            ],
+            [
+              176,
+              179
+            ],
+            [
+              188,
+              190
+            ],
+            [
+              208,
+              209
+            ],
+            [
+              211,
+              212
+            ],
+            [
+              237,
+              247
+            ],
+            [
+              266,
+              267
+            ],
+            [
+              269,
+              270
+            ],
+            [
+              272,
+              273
+            ],
+            [
+              275,
+              278
+            ],
+            [
+              316,
+              318
+            ],
+            [
+              322,
+              325
+            ],
+            [
+              337,
+              340
+            ],
+            [
+              342,
+              351
+            ],
+            [
+              356,
+              368
+            ],
+            [
+              371,
+              372
+            ],
+            [
+              378,
+              381
+            ],
+            [
+              383,
+              397
+            ],
+            [
+              445,
+              445
+            ],
+            [
+              447,
+              455
+            ],
+            [
+              460,
+              463
+            ],
+            [
+              465,
+              468
+            ],
+            [
+              477,
+              480
+            ],
+            [
+              482,
+              482
+            ],
+            [
+              485,
+              485
+            ],
+            [
+              504,
+              505
+            ],
+            [
+              535,
+              537
+            ],
+            [
+              548,
+              549
+            ],
+            [
+              555,
+              556
+            ],
+            [
+              559,
+              573
+            ],
+            [
+              580,
+              581
+            ],
+            [
+              589,
+              596
+            ],
+            [
+              598,
+              598
+            ],
+            [
+              606,
+              607
+            ],
+            [
+              622,
+              622
+            ],
+            [
+              624,
+              630
+            ],
+            [
+              633,
+              641
+            ],
+            [
+              659,
+              662
+            ],
+            [
+              680,
+              682
+            ],
+            [
+              684,
+              686
+            ],
+            [
+              689,
+              696
+            ],
+            [
+              698,
+              706
+            ],
+            [
+              708,
+              708
+            ],
+            [
+              711,
+              715
+            ],
+            [
+              717,
+              717
+            ],
+            [
+              719,
+              719
+            ],
+            [
+              728,
+              728
+            ],
+            [
+              730,
+              733
+            ],
+            [
+              737,
+              742
+            ],
+            [
+              745,
+              745
+            ],
+            [
+              747,
+              749
+            ],
+            [
+              752,
+              763
+            ],
+            [
+              771,
+              773
+            ],
+            [
+              783,
+              783
+            ],
+            [
+              802,
+              809
+            ],
+            [
+              811,
+              813
+            ],
+            [
+              815,
+              818
+            ],
+            [
+              820,
+              827
+            ],
+            [
+              848,
+              866
+            ],
+            [
+              868,
+              872
+            ],
+            [
+              874,
+              874
+            ],
+            [
+              891,
+              903
+            ],
+            [
+              905,
+              905
+            ],
+            [
+              907,
+              910
+            ],
+            [
+              912,
+              914
+            ],
+            [
+              917,
+              918
+            ],
+            [
+              923,
+              923
+            ],
+            [
+              926,
+              926
+            ],
+            [
+              928,
+              932
+            ],
+            [
+              934,
+              938
+            ],
+            [
+              940,
+              947
+            ],
+            [
+              949,
+              952
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "new",
+              "line": 61,
+              "count": 4
+            },
+            {
+              "name": "live_objects",
+              "line": 102,
+              "count": 1
+            },
+            {
+              "name": "default",
+              "line": 139,
+              "count": 1
+            },
+            {
+              "name": "enqueue",
+              "line": 145,
+              "count": 1
+            },
+            {
+              "name": "drop",
+              "line": 188,
+              "count": 1
+            },
+            {
+              "name": "drop",
+              "line": 208,
+              "count": 1
+            },
+            {
+              "name": "default",
+              "line": 237,
+              "count": 1
+            },
+            {
+              "name": "retain_scale_work",
+              "line": 266,
+              "count": 3
+            },
+            {
+              "name": "scale_busy",
+              "line": 275,
+              "count": 3
+            },
+            {
+              "name": "save_completed_scale",
+              "line": 316,
+              "count": 1
+            },
+            {
+              "name": "complete_scale",
+              "line": 342,
+              "count": 1
+            },
+            {
+              "name": "cancel_collection",
+              "line": 371,
+              "count": 3
+            },
+            {
+              "name": "samples",
+              "line": 383,
+              "count": 3
+            },
+            {
+              "name": "reconcile",
+              "line": 447,
+              "count": 3
+            },
+            {
+              "name": "new",
+              "line": 802,
+              "count": 3
+            },
+            {
+              "name": "condition",
+              "line": 811,
+              "count": 10
+            },
+            {
+              "name": "rescaled",
+              "line": 815,
+              "count": 1
+            },
+            {
+              "name": "warning",
+              "line": 820,
+              "count": 2
+            },
+            {
+              "name": "metrics",
+              "line": 848,
+              "count": 3
+            },
+            {
+              "name": "object",
+              "line": 928,
+              "count": 3
+            },
+            {
+              "name": "write",
+              "line": 949,
+              "count": 2
+            }
+          ]
+        },
+        "controllers/hpa/replicas.rs": {
+          "covered": 191,
+          "mapped": 487,
+          "executed_ranges": [
+            [
+              22,
+              25
+            ],
+            [
+              27,
+              34
+            ],
+            [
+              37,
+              41
+            ],
+            [
+              47,
+              50
+            ],
+            [
+              53,
+              54
+            ],
+            [
+              58,
+              60
+            ],
+            [
+              103,
+              106
+            ],
+            [
+              108,
+              110
+            ],
+            [
+              294,
+              304
+            ],
+            [
+              314,
+              316
+            ],
+            [
+              318,
+              321
+            ],
+            [
+              324,
+              324
+            ],
+            [
+              329,
+              331
+            ],
+            [
+              333,
+              343
+            ],
+            [
+              347,
+              348
+            ],
+            [
+              351,
+              351
+            ],
+            [
+              353,
+              359
+            ],
+            [
+              361,
+              368
+            ],
+            [
+              373,
+              373
+            ],
+            [
+              376,
+              376
+            ],
+            [
+              378,
+              378
+            ],
+            [
+              382,
+              383
+            ],
+            [
+              385,
+              385
+            ],
+            [
+              387,
+              387
+            ],
+            [
+              389,
+              393
+            ],
+            [
+              395,
+              398
+            ],
+            [
+              402,
+              405
+            ],
+            [
+              409,
+              411
+            ],
+            [
+              414,
+              414
+            ],
+            [
+              416,
+              418
+            ],
+            [
+              420,
+              423
+            ],
+            [
+              426,
+              428
+            ],
+            [
+              437,
+              446
+            ],
+            [
+              450,
+              450
+            ],
+            [
+              453,
+              455
+            ],
+            [
+              457,
+              462
+            ],
+            [
+              473,
+              481
+            ],
+            [
+              483,
+              485
+            ],
+            [
+              487,
+              504
+            ],
+            [
+              568,
+              568
+            ],
+            [
+              570,
+              587
+            ],
+            [
+              589,
+              589
+            ],
+            [
+              595,
+              595
+            ],
+            [
+              598,
+              598
+            ],
+            [
+              600,
+              600
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "container_specs",
+              "line": 22,
+              "count": 4
+            },
+            {
+              "name": "sample_usable",
+              "line": 27,
+              "count": 1
+            },
+            {
+              "name": "tolerance",
+              "line": 103,
+              "count": 4
+            },
+            {
+              "name": "within_tolerance",
+              "line": 108,
+              "count": 2
+            },
+            {
+              "name": "recommendation",
+              "line": 294,
+              "count": 3
+            },
+            {
+              "name": "start",
+              "line": 473,
+              "count": 1
+            },
+            {
+              "name": "record_scale",
+              "line": 483,
+              "count": 1
+            },
+            {
+              "name": "normalize",
+              "line": 487,
+              "count": 1
+            },
+            {
+              "name": "normalize_legacy",
+              "line": 570,
+              "count": 1
+            }
+          ]
+        }
+      }
+    },
+    "/scale": {
+      "covered": 224,
+      "mapped": 529,
+      "files": {
+        "server/scale.rs": {
+          "covered": 224,
+          "mapped": 529,
+          "executed_ranges": [
+            [
+              40,
+              42
+            ],
+            [
+              44,
+              46
+            ],
+            [
+              54,
+              55
+            ],
+            [
+              59,
+              61
+            ],
+            [
+              67,
+              68
+            ],
+            [
+              70,
+              72
+            ],
+            [
+              76,
+              80
+            ],
+            [
+              83,
+              84
+            ],
+            [
+              87,
+              87
+            ],
+            [
+              89,
+              93
+            ],
+            [
+              95,
+              97
+            ],
+            [
+              99,
+              101
+            ],
+            [
+              108,
+              108
+            ],
+            [
+              112,
+              119
+            ],
+            [
+              121,
+              131
+            ],
+            [
+              153,
+              168
+            ],
+            [
+              309,
+              322
+            ],
+            [
+              324,
+              338
+            ],
+            [
+              341,
+              341
+            ],
+            [
+              343,
+              344
+            ],
+            [
+              347,
+              361
+            ],
+            [
+              365,
+              367
+            ],
+            [
+              369,
+              373
+            ],
+            [
+              379,
+              381
+            ],
+            [
+              387,
+              388
+            ],
+            [
+              391,
+              392
+            ],
+            [
+              394,
+              394
+            ],
+            [
+              396,
+              396
+            ],
+            [
+              398,
+              399
+            ],
+            [
+              411,
+              411
+            ],
+            [
+              413,
+              413
+            ],
+            [
+              415,
+              422
+            ],
+            [
+              424,
+              424
+            ],
+            [
+              429,
+              433
+            ],
+            [
+              436,
+              438
+            ],
+            [
+              440,
+              440
+            ],
+            [
+              443,
+              443
+            ],
+            [
+              445,
+              447
+            ],
+            [
+              449,
+              451
+            ],
+            [
+              453,
+              454
+            ],
+            [
+              458,
+              459
+            ],
+            [
+              461,
+              472
+            ],
+            [
+              530,
+              535
+            ],
+            [
+              538,
+              538
+            ],
+            [
+              594,
+              599
+            ],
+            [
+              620,
+              620
+            ],
+            [
+              630,
+              632
+            ],
+            [
+              634,
+              639
+            ],
+            [
+              641,
+              646
+            ],
+            [
+              648,
+              662
+            ]
+          ],
+          "hit_declarations": [
+            {
+              "name": "scale_fields",
+              "line": 40,
+              "count": 1
+            },
+            {
+              "name": "is_deleting",
+              "line": 44,
+              "count": 4
+            },
+            {
+              "name": "view",
+              "line": 54,
+              "count": 4
+            },
+            {
+              "name": "hpa_scale_resource",
+              "line": 67,
+              "count": 4
+            },
+            {
+              "name": "scale_webhook_required",
+              "line": 83,
+              "count": 3
+            },
+            {
+              "name": "scale_read_needs_webhook",
+              "line": 89,
+              "count": 3
+            },
+            {
+              "name": "scale_write_needs_webhook",
+              "line": 95,
+              "count": 1
+            },
+            {
+              "name": "scale_definition_guard",
+              "line": 99,
+              "count": 4
+            },
+            {
+              "name": "scale_update_is_remote",
+              "line": 112,
+              "count": 1
+            },
+            {
+              "name": "load_scale",
+              "line": 121,
+              "count": 3
+            },
+            {
+              "name": "update_hpa_scale",
+              "line": 309,
+              "count": 1
+            },
+            {
+              "name": "write_scale",
+              "line": 324,
+              "count": 1
+            },
+            {
+              "name": "replicas_of",
+              "line": 530,
+              "count": 2
+            },
+            {
+              "name": "project",
+              "line": 594,
+              "count": 4
+            }
+          ]
+        }
+      }
+    },
+    "RolloutPolicy": {
+      "covered": 0,
+      "mapped": 619,
+      "files": {
+        "controllers/rollout.rs": {
+          "covered": 0,
+          "mapped": 619,
+          "executed_ranges": [],
+          "hit_declarations": []
+        }
+      }
+    }
+  },
+  "entry_line_counts": {
+    "agent/cri.rs::run_sandbox": 0,
+    "agent/cri.rs::run_container": 0,
+    "agent/crun/mod.rs::run_container": 3,
+    "agent/csi/mod.rs::connect_driver": 0,
+    "agent/csi/mod.rs::publish": 0,
+    "agent/csi/mod.rs::unpublish": 0,
+    "agent/csi/mod.rs::run": 0,
+    "agent/dra/mod.rs::prepare": 0,
+    "agent/dra/mod.rs::rpc": 0,
+    "agent/dra/mod.rs::run": 0,
+    "controllers/csi.rs::reconcile_claim": 0,
+    "controllers/csi.rs::reconcile_volume": 0,
+    "controllers/deployment.rs::reconcile": 14,
+    "controllers/dra.rs::choose": 0,
+    "controllers/dra.rs::reserve": 0,
+    "controllers/dra.rs::reconcile_claim": 0,
+    "controllers/hpa/mod.rs::reconcile": 3,
+    "controllers/rollout.rs::reconcile_at": 0,
+    "etcd/mod.rs::open_inner": 0,
+    "etcd/mod.rs::open_watch": 0,
+    "server/scale.rs::load_scale": 3,
+    "server/scale.rs::scale": 0,
+    "server/scale.rs::update_hpa_scale": 1,
+    "server/scale.rs::write_scale": 1
+  },
+  "checked_unused": true,
+  "violations": [
+    "unexpected execution controllers/hpa/api.rs::defaults on line 21",
+    "unexpected execution controllers/hpa/api.rs::take_annotation on line 82",
+    "unexpected execution controllers/hpa/api.rs::validate_metric_annotation on line 98",
+    "unexpected execution controllers/hpa/api.rs::metric_key on line 114",
+    "unexpected execution controllers/hpa/api.rs::canonical on line 277",
+    "unexpected execution controllers/hpa/api.rs::serve_as on line 345",
+    "unexpected execution controllers/hpa/api.rs::validate on line 426",
+    "unexpected execution controllers/hpa/api.rs::integer_in on line 585",
+    "unexpected execution in controllers/hpa/metrics.rs (63 lines)",
+    "unexpected execution controllers/hpa/mod.rs::new on line 61",
+    "unexpected execution controllers/hpa/mod.rs::live_objects on line 102",
+    "unexpected execution controllers/hpa/mod.rs::enqueue on line 145",
+    "unexpected execution controllers/hpa/mod.rs::drop on line 188",
+    "unexpected execution controllers/hpa/mod.rs::drop on line 208",
+    "unexpected execution controllers/hpa/mod.rs::retain_scale_work on line 266",
+    "unexpected execution controllers/hpa/mod.rs::scale_busy on line 275",
+    "unexpected execution controllers/hpa/mod.rs::save_completed_scale on line 316",
+    "unexpected execution controllers/hpa/mod.rs::complete_scale on line 342",
+    "unexpected execution controllers/hpa/mod.rs::cancel_collection on line 371",
+    "unexpected execution controllers/hpa/mod.rs::samples on line 383",
+    "unexpected execution controllers/hpa/mod.rs::reconcile on line 447",
+    "unexpected execution controllers/hpa/mod.rs::new on line 802",
+    "unexpected execution controllers/hpa/mod.rs::condition on line 811",
+    "unexpected execution controllers/hpa/mod.rs::rescaled on line 815",
+    "unexpected execution controllers/hpa/mod.rs::warning on line 820",
+    "unexpected execution controllers/hpa/mod.rs::metrics on line 848",
+    "unexpected execution controllers/hpa/mod.rs::object on line 928",
+    "unexpected execution controllers/hpa/mod.rs::write on line 949",
+    "unexpected execution in controllers/hpa/replicas.rs (191 lines)",
+    "unexpected execution in server/scale.rs (224 lines)"
+  ]
+}
