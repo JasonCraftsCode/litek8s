@@ -81,6 +81,12 @@ with SHA-256 `4672ffdef018672e623ba38e601dc8cf2bc51cfda0288630f5d657a13849a276`.
 The companion from the same linker inputs is 66,028,608 bytes with
 symbols. [macOS tests](../../target/spec13/host-gc-final.wrm96u/nextest.log) · [Linux tests](../../target/spec13/linux-musl-gc-final.MGR8Oc/tests.log) · [Build and package sizes](../../target/spec13/merged-pgo-package.copjWw/sizes.txt) · [Release profile](../../pgo/README.md)
 
+ARM64 release qualification uses the PGO executable. The corrected
+standard run passed all 433 parallel cases and was stopped during serial
+execution when the release gate moved to PGO. The PGO executable passed
+the garbage-collection cycle case and both scheduler preemption cases
+in a focused run on a fresh cluster. [Interrupted standard report](../../target/spec13/arm64-merged-stock-linux.WTIKcU/conformance-linux/report/summary.md) · [PGO diagnostic](../../target/spec13/arm64-pgo-focused.mGKlcm/conformance-linux/report/summary.md)
+
 ## Initial baseline checks
 
 - The released v1.37.3 test binary and the pinned conformance YAML have the same 462 distinct full names after normalizing whitespace. The binary lists 433 parallel and 29 serial cases. Twenty-two names carry a minimum kubelet version above the unchanged litek8s metadata. The lab-only revision `2c284193821a814a2e4063287fd022a801abfa29` changes server and node version reporting to `v1.37.3+litek8s`. [Inventory check](../../target/spec13/input/inventory-check.txt) · [Version-gated names](../../target/spec13/input/inventory-name-delta.json)
