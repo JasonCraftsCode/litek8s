@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, watch};
 
-use crate::integrations::{CloudProvider, LoadBalancerOwner, PodRoutesOwner, ServerIntegrations};
+use crate::integrations::{CloudProvider, HpaController, LoadBalancerOwner, PodRoutesOwner, ServerIntegrations};
 
 use super::super::{ha::net::Peers, join, sa_token::TokenSigner, store::{ObjectKey, Store}, tls::ServerTls};
 use super::{Backend, modification, point, put, uuid, version, wire};
@@ -50,6 +50,7 @@ pub(crate) struct Options {
     pub address: String,
     pub endpoint: SocketAddr,
     pub settings: Value,
+    pub inherit_hpa_controller: bool,
     pub loadbalancer_owner: LoadBalancerOwner,
     pub cloud_provider: CloudProvider,
     pub pod_routes_owner: PodRoutesOwner,
@@ -61,6 +62,7 @@ pub(crate) struct Multi {
     pub address: String,
     pub endpoint: SocketAddr,
     pub peers: Peers,
+    pub hpa_controller: HpaController,
     pub pod_security_baseline_on_install: bool,
     pub(super) record: Vec<u8>,
     active: watch::Sender<Option<i64>>,
@@ -358,10 +360,15 @@ impl Multi {
         Ok(installed)
     }
 
-    fn install(identity: &Identity, dir: &Path, opts: Options) -> Result<Self> {
+    fn install(identity: &Identity, dir: &Path, mut opts: Options) -> Result<Self> {
         let signer = TokenSigner::from_key(&identity.sa_key)?;
         let tls = ServerTls::from_identity(&identity.tls, &signer)?;
+        if opts.inherit_hpa_controller && let Some(mode) = identity.settings.get("hpa") {
+            opts.settings["hpa"] = mode.clone();
+        }
         identity.check_options(&opts, &tls)?;
+        let hpa_controller = serde_json::from_value(opts.settings["hpa"].clone())
+            .context("invalid HPA controller in the shared etcd cluster identity")?;
         identity.install(dir, &tls)?;
         let peers = Peers::new(tls.ca_pem(), &hex::encode(signer.seed("etcd-frontend")))?;
         let record = serde_json::to_vec(&WriterRecord {
@@ -372,6 +379,7 @@ impl Multi {
             address: opts.address,
             endpoint: opts.endpoint,
             peers,
+            hpa_controller,
             pod_security_baseline_on_install: identity.pod_security_baseline_on_install,
             record,
             active: watch::Sender::new(None),
@@ -459,6 +467,7 @@ impl Multi {
             address: "localhost:6443".into(),
             endpoint: "127.0.0.1:6443".parse()?,
             peers: Peers::new(tls.ca_pem(), "fixture")?,
+            hpa_controller: HpaController::default(),
             pod_security_baseline_on_install: false,
             record: b"fixture-writer".to_vec(),
             active: watch::Sender::new(Some(term)),
@@ -631,7 +640,8 @@ mod tests {
         let options = |pod_security_baseline_on_install| Options {
             address: "127.0.0.1:6443".into(),
             endpoint: ([192, 0, 2, 1], 6443).into(),
-            settings: json!({}),
+            settings: json!({"hpa": "builtin"}),
+            inherit_hpa_controller: false,
             loadbalancer_owner: LoadBalancerOwner::Bundled,
             cloud_provider: CloudProvider::None,
             pod_routes_owner: PodRoutesOwner::Bundled,
@@ -652,12 +662,39 @@ mod tests {
     }
 
     #[test]
+    fn omitted_hpa_flag_inherits_the_existing_etcd_identity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let options = |mode, inherit_hpa_controller| Options {
+            address: "127.0.0.1:6443".into(),
+            endpoint: ([192, 0, 2, 1], 6443).into(),
+            settings: json!({"hpa": mode}),
+            inherit_hpa_controller,
+            loadbalancer_owner: LoadBalancerOwner::Bundled,
+            cloud_provider: CloudProvider::None,
+            pod_routes_owner: PodRoutesOwner::Bundled,
+            token: None,
+            pod_security_baseline_on_install: false,
+        };
+        let legacy = Identity::candidate(root.path(), &options(HpaController::Disabled, false), false)?;
+        let frontend = root.path().join("frontend");
+        let multi = Multi::install(&legacy, &frontend, options(HpaController::Builtin, true))?;
+        assert_eq!(multi.hpa_controller, HpaController::Disabled);
+        assert!(Multi::install(&legacy, &frontend, options(HpaController::Builtin, false)).is_err());
+
+        let fresh = Identity::candidate(root.path(), &options(HpaController::default(), true), false)?;
+        let multi = Multi::install(&fresh, &root.path().join("fresh"), options(HpaController::default(), true))?;
+        assert_eq!(multi.hpa_controller, HpaController::Builtin);
+        Ok(())
+    }
+
+    #[test]
     fn multi_server_identity_agrees_on_cloud_and_network_ownership() -> Result<()> {
         let root = tempfile::tempdir()?;
         let options = |loadbalancer_owner| Options {
             address: "127.0.0.1:6443".into(),
             endpoint: ([192, 0, 2, 1], 6443).into(),
-            settings: json!({"clusterCIDR": "10.42.0.0/16"}),
+            settings: json!({"clusterCIDR": "10.42.0.0/16", "hpa": "builtin"}),
+            inherit_hpa_controller: false,
             loadbalancer_owner,
             cloud_provider: CloudProvider::None,
             pod_routes_owner: PodRoutesOwner::Bundled,

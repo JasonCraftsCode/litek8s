@@ -788,6 +788,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             address,
             endpoint,
             token: config.token.clone(),
+            inherit_hpa_controller: config.integrations.inherit_hpa_controller,
             loadbalancer_owner: config.integrations.loadbalancer_owner,
             cloud_provider: config.integrations.cloud_provider,
             pod_routes_owner: config.integrations.pod_routes_owner,
@@ -842,6 +843,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     };
     state.network = config.network.clone();
     state.node_integrations = config.node_integrations.clone();
+    if let Some(multi) = etcd.as_ref().and_then(|backend| backend.multi()) {
+        config.integrations.hpa_controller = multi.hpa_controller;
+    }
     state.integrations = config.integrations;
     if state.integrations.enable_dra {
         state.registry.enable_dra();

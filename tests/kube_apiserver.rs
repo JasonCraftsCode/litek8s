@@ -2631,12 +2631,22 @@ async fn hpa_behavior_defaults_match_dry_run_and_committed_versions() -> Result<
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?.to_string();
-    let state = Arc::new(ApiState::open(None, addr.clone(), false)?);
-    let controllers = tokio::spawn(litek8s::kube::controllers::run(state.clone()));
-    let server = tokio::spawn(serve_listener(state, listener));
+async fn hpa_is_builtin_by_default_and_can_be_disabled() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let kubeconfig = root.path().join("kubeconfig");
+    let command = || {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_litek8s"));
+        cmd.kill_on_drop(true)
+            .env("LITEK8S_HOME", root.path().join("home"))
+            .args(["apiserver", "--listen", "127.0.0.1:0", "--no-node", "--no-cluster-dns",
+                "--no-observability", "--in-cluster-port", "0", "--allow-http", "--authorization-mode", "AlwaysAllow"])
+            .arg("--data-dir").arg(root.path().join("state"))
+            .arg("--kubeconfig").arg(&kubeconfig)
+            .stdout(std::process::Stdio::null());
+        cmd
+    };
+    let mut disabled = command().arg("--hpa-controller=disabled").spawn()?;
+    let addr = wait_cli_server(&kubeconfig).await?;
     let (code, integrations) = get(&addr, "/litek8s/v1/integrations").await?;
     assert_eq!(code, 200, "{integrations}");
     assert_eq!(integrations["hpaController"], "disabled");
@@ -2673,9 +2683,21 @@ async fn hpa_disabled_keeps_api_storage_and_manual_scale() -> Result<()> {
     let (_, hpa) = get(&addr, &format!("{hpas}/manual")).await?;
     assert!(hpa["status"].is_null());
     assert_eq!(get(&addr, &scale).await?.1["spec"]["replicas"], 5);
-    controllers.abort();
-    server.abort();
-    let _ = tokio::join!(controllers, server);
+    disabled.kill().await?;
+    std::fs::remove_file(&kubeconfig)?;
+
+    let mut builtin = command().spawn()?;
+    let addr = wait_cli_server(&kubeconfig).await?;
+    assert_eq!(get(&addr, "/litek8s/v1/integrations").await?.1["hpaController"], "builtin");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if get(&addr, &scale).await?.1["spec"]["replicas"] == 4 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.context("default HPA controller did not reconcile the stored HPA")??;
+    builtin.kill().await?;
     Ok(())
 }
 

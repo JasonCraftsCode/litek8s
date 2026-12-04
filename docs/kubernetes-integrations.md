@@ -15,7 +15,7 @@ Each option below selects a specific external dependency or controller.
 | `--service-dataplane=builtin\|external` | apiserver, agent | builtin |
 | `--enable-csi` | apiserver and each participating agent | off |
 | `--local-provisioner=enabled\|disabled` | apiserver | enabled |
-| `--hpa-controller=disabled\|builtin` | apiserver | disabled |
+| `--hpa-controller=builtin\|disabled` | apiserver | builtin |
 | `--scheduler=builtin\|external` | apiserver | builtin |
 | `--loadbalancer-owner=bundled\|external` | apiserver | bundled |
 | `--cloud-provider=none\|external` | apiserver | none |
@@ -31,7 +31,8 @@ reports the selected server and network modes. Nodes report runtime
 version in `status.nodeInfo` and dependency health through `Ready`.
 
 For a local dev cluster, `config.yaml` accepts the controller and local
-provisioner settings. Start or restart the dev cluster to apply them.
+provisioner settings. HPA runs by default. Set `hpaController: disabled`
+to turn it off. Start or restart the dev cluster to apply these settings.
 
 ```yaml
 integrations:
@@ -262,6 +263,9 @@ The first frontend persists the serving certificate and CA, service-account
 signing key, and join secret under the dedicated etcd prefix. Every frontend
 derives the same client CA from the signing key. A replacement with an empty
 data directory loads the same identity and accepts existing credentials.
+When `--hpa-controller` is omitted, existing frontends use the HPA mode
+recorded in the shared identity. A new cluster records `builtin` by default.
+An explicit flag must agree with the stored mode.
 Treat etcd snapshots and prefix access as access to cluster private keys
 and Kubernetes Secrets.
 
@@ -810,8 +814,8 @@ the writer's container identity and data checksum.
 
 ## Workload controllers
 
-Pass `--hpa-controller=builtin` to the API server to reconcile
-`autoscaling/v1` and `autoscaling/v2` HPAs. The controller uses discovery to
+The built-in HPA controller reconciles `autoscaling/v1` and `autoscaling/v2`
+HPAs by default. The controller uses discovery to
 resolve a namespaced target in the HPA's namespace and reads and writes its
 `/scale` subresource. This covers built-in workloads and CRDs served by litek8s.
 For a custom target, enable `subresources.scale` on a served CRD version and
@@ -820,7 +824,7 @@ Set `labelSelectorPath` to the string field that selects the workload's Pods.
 The workload controller is responsible for maintaining that selector and
 reconciling the replica field into actual Pods.
 Use `--hpa-controller=disabled` to keep HPA objects and manual `/scale`
-available with built-in reconciliation disabled. This is the default.
+available with built-in reconciliation disabled.
 The controller samples CPU and memory with the selected resource metrics
 provider. Utilization targets need resource requests. Stale and missing
 measurements are accounted for conservatively when considering scale-in.

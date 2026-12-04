@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The built-in Horizontal Pod Autoscaler runs by default on API servers
+  and local dev clusters. Use `--hpa-controller=disabled` on the API
+  server or `integrations.hpaController: disabled` in dev `config.yaml`
+  to turn off built-in reconciliation. Existing multi-frontend etcd
+  clusters keep their stored HPA mode.
 - **The docs and the agent skill tell the same story about building
   images**: the skill said a `docker build` on the cluster's socket makes
   the image a pod's `image:` right away, and listed `docker push` as

@@ -1,4 +1,4 @@
-//! Opt-in control-plane integrations shared by the CLI and cluster launchers.
+//! Control-plane integrations shared by the CLI and cluster launchers.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -26,8 +26,8 @@ pub enum LocalProvisioner {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum HpaController {
-    #[default]
     Disabled,
+    #[default]
     Builtin,
 }
 
@@ -98,8 +98,12 @@ pub struct ServerIntegrations {
     #[arg(long, value_enum, default_value = "enabled")]
     pub local_provisioner: LocalProvisioner,
     /// Horizontal Pod Autoscaler reconciliation.
-    #[arg(long, value_enum, default_value = "disabled")]
+    #[arg(long, value_enum, default_value = "builtin")]
     pub hpa_controller: HpaController,
+    /// An omitted CLI flag lets an existing multi-frontend etcd cluster keep its stored mode.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub inherit_hpa_controller: bool,
     /// Owner of the default-scheduler profile.
     #[arg(long, value_enum, default_value = "builtin")]
     pub scheduler: Scheduler,
@@ -186,7 +190,7 @@ impl ServerIntegrations {
 pub struct DevIntegrations {
     #[arg(long, value_enum, default_value = "enabled")]
     pub local_provisioner: LocalProvisioner,
-    #[arg(long, value_enum, default_value = "disabled")]
+    #[arg(long, value_enum, default_value = "builtin")]
     pub hpa_controller: HpaController,
     #[arg(long, value_enum, default_value = "builtin")]
     pub scheduler: Scheduler,
@@ -208,8 +212,8 @@ impl DevIntegrations {
         if self.local_provisioner == LocalProvisioner::Disabled {
             args.push("--local-provisioner=disabled".into());
         }
-        if self.hpa_controller == HpaController::Builtin {
-            args.push("--hpa-controller=builtin".into());
+        if self.hpa_controller == HpaController::Disabled {
+            args.push("--hpa-controller=disabled".into());
         }
         if self.scheduler == Scheduler::External {
             args.push("--scheduler=external".into());

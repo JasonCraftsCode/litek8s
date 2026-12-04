@@ -985,7 +985,8 @@ fn command() -> clap::Command {
 }
 
 pub async fn run() -> Result<()> {
-    let cli = Cli::from_arg_matches(&command().get_matches()).unwrap_or_else(|e| e.exit());
+    let matches = command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     match cli.command {
         Command::Apiserver {
@@ -1036,6 +1037,8 @@ pub async fn run() -> Result<()> {
             audit,
             obs,
         } => {
+            integrations.inherit_hpa_controller = matches.subcommand_matches("apiserver")
+                .and_then(|args| args.value_source("hpa_controller")) == Some(clap::parser::ValueSource::DefaultValue);
             integrations.enable_csi = node_integrations.enable_csi;
             integrations.enable_dra = node_integrations.enable_dra;
             crate::kube::encryption::validate_backend(
