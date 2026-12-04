@@ -3343,9 +3343,9 @@ async fn resource_request(
         if let Some(name) = target.name {
             let mut query = req.query.clone();
             query.insert("fieldSelector".into(), format!("metadata.name={name}"));
-            return state.watch(&target.rt, ns, &req.clone_with_query(query), seat).await;
+            return Box::pin(state.watch(&target.rt, ns, &req.clone_with_query(query), seat)).await;
         }
-        return state.watch(&target.rt, ns, req, seat).await;
+        return Box::pin(state.watch(&target.rt, ns, req, seat)).await;
     }
     if group.is_empty() {
         // `.../pods/<name>[:port]/proxy/<path>`: the rest of the URL is the
@@ -3386,9 +3386,9 @@ async fn resource_request(
     match (&req.method, target.name.as_deref(), target.sub.as_deref()) {
         (&Method::GET, None, None) => {
             if req.watching {
-                state.watch(rt, ns, req, seat).await
+                Box::pin(state.watch(rt, ns, req, seat)).await
             } else {
-                state.list(rt, ns, req).await
+                Box::pin(state.list(rt, ns, req)).await
             }
         }
         (&Method::POST, None, None) if is_review(rt) => state.review(rt, ns, req).await,
@@ -4043,12 +4043,13 @@ impl ApiState {
     fn node_collection_guard(
         &self, rt: &ResourceType, fields: &FieldSelector, req: &Req,
     ) -> Result<Option<super::node_authz::WatchGuard>, ApiError> {
-        let node = req.user.as_ref().filter(|user| !user.is_master()).and_then(super::node_authz::node_name);
-        if let Some(node) = node && rt.group.is_empty()
+        if let Some(user) = req.user.as_ref().filter(|user| !user.is_master())
+            && let Some(node) = super::node_authz::node_name(user)
+            && rt.group.is_empty()
             && (rt.plural == "nodes" && fields.exact_name() == Some(node)
                 || rt.plural == "pods" && fields.exact_pod_node() == Some(node))
         {
-            return super::node_authz::WatchGuard::open(self, node, req.header("authorization"), req.header(join::PASSWORD_HEADER)).map(Some);
+            return super::node_authz::WatchGuard::open(self, node, user.node_password.as_ref()).map(Some);
         }
         Ok(None)
     }
@@ -8347,6 +8348,22 @@ impl ApiState {
                     // matching update is ADDED even on a resumed watch.
                     seen.insert(format!("{}/{}", e.key.namespace, e.key.name), false);
                     return true;
+                }
+                if let Some(guard) = guard.as_ref().filter(|_| resumed && pod_defaults && e.event == super::store::EventType::Modified) {
+                    let key = format!("{}/{}", e.key.namespace, e.key.name);
+                    if !seen.contains_key(&key) {
+                        if let Some(previous) = state.store.previous_object(e) {
+                            let matched = guard.owns_pod(&previous) && sel_labels.matches(&previous)
+                                && sel_fields.matches_with_pod_defaults(&previous, true);
+                            seen.insert(key, matched);
+                        } else if guard.owns_pod(&e.object)
+                            && !(sel_labels.matches(&e.object) && sel_fields.matches_with_pod_defaults(&e.object, true))
+                        {
+                            let status = watch_expired("Previous Pod selection is unavailable. Relist to resume.".into());
+                            let _ = tx.send(encode(status)).await;
+                            return false;
+                        }
+                    }
                 }
                 if let Some(kind) = classify(e, seen) {
                     // A scoped kubelet watch never returns the new object of
@@ -13142,6 +13159,11 @@ mod tests {
             assert_eq!(rbac::review_access(&api, rbac::Mode::Rbac, &user, &spec, None)["allowed"], false);
         }
 
+        for selector in [json!({"rawSelector": "spec.nodeName=worker", "requirements": {}}),
+            json!({"rawSelector": true, "requirements": [{"key":"spec.nodeName","operator":"In","values":["worker"]}]})] {
+            let spec = json!({"resourceAttributes":{"resource":"pods","verb":"watch","fieldSelector":selector}});
+            assert_eq!(rbac::review_access(&api, rbac::Mode::Rbac, &user, &spec, None)["allowed"], false);
+        }
         let mut req = Req::for_test(Method::GET,
             "fieldSelector=spec.nodeName%3Dworker&watch=true&sendInitialEvents=true", "", b"");
         req.user = Some(user.clone());
@@ -13153,16 +13175,16 @@ mod tests {
         let bookmark = watch.frame().await.unwrap()?.into_data().unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&bookmark)?["type"], "BOOKMARK");
 
-        let mut phase = Req::for_test(Method::GET,
-            "fieldSelector=spec.nodeName%3Dworker,status.phase%3DPending&watch=true", "", b"");
-        phase.user = Some(user.clone());
         let own = ObjectKey::new("", "pods", "default", "own");
         let mut owner_pod = api.store().get(&own).unwrap();
         owner_pod["status"]["phase"] = json!("Pending");
         api.store().update(own.clone(), owner_pod.clone(), None).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let mut phase = Req::for_test(Method::GET, &format!(
+            "fieldSelector=spec.nodeName%3Dworker,status.phase%3DPending&watch=true&resourceVersion={}",
+            api.store().current_rv()
+        ), "", b"");
+        phase.user = Some(user.clone());
         let mut phase_watch = api.watch(&pods, None, &phase, None).await.map_err(|err| anyhow::anyhow!(err.message))?.into_body();
-        let first = phase_watch.frame().await.unwrap()?.into_data().unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&first)?["type"], "ADDED");
         owner_pod["status"]["phase"] = json!("Running");
         api.store().update(own, owner_pod, None).map_err(|err| anyhow::anyhow!("{err:?}"))?;
         let departed = tokio::time::timeout(Duration::from_secs(2), phase_watch.frame()).await?.unwrap()?.into_data().unwrap();

@@ -81,6 +81,7 @@ impl Conn {
                                 uid: identity.uid,
                                 groups: identity.groups,
                                 extra,
+                                ..Default::default()
                             }
                             .authenticated(),
                         ),
@@ -182,7 +183,9 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
         }
     }
     let authorization = header("authorization");
-    if let Some(token) = bearer_token(authorization)
+    let legacy_bearer = || authorization.strip_prefix("Bearer ").or_else(|| authorization.strip_prefix("bearer ")).map(str::trim);
+    let token = if state.authz.tokens.kubernetes_authentication { bearer_token(authorization) } else { legacy_bearer() };
+    if let Some(token) = token
         && !conn.encrypted && join::token_kind(state, token) == Some(TokenKind::WorkerPassword)
     {
         return Err("worker authentication requires verified TLS".into());
@@ -196,7 +199,7 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
             check_certificate_revocation(state, user)?;
             return Ok(Some(user.clone()));
         }
-        if let Some(token) = bearer_token(authorization) {
+        if let Some(token) = token {
             match authenticate_bearer(state, token, None, node_credentials).await {
                 Ok(identity) => return Ok(Some(identity.user)),
                 Err(error) => {
@@ -212,8 +215,8 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
         }
         return Ok(None);
     }
-    if let Some(token) = authorization.strip_prefix("Bearer ").or_else(|| authorization.strip_prefix("bearer ")) {
-        return authenticate_legacy_bearer(state, token.trim(), node_credentials).await.map(Some);
+    if let Some(token) = token {
+        return authenticate_legacy_bearer(state, token, node_credentials).await.map(Some);
     }
     if let Some(error) = &conn.cert_error {
         return Err(error.clone());
@@ -263,12 +266,13 @@ fn join_identity(state: &ApiState, kind: TokenKind, node_credentials: Option<(&s
         TokenKind::Join if state.authz.tokens.disable_join_token_auth => Err("server join credentials cannot authenticate to the Kubernetes API".into()),
         TokenKind::Join => Ok(UserInfo { username: CLUSTER_TOKEN_USER.into(), groups: vec![rbac::MASTERS.into(), NODES.into()], ..Default::default() }.authenticated()),
         TokenKind::Agent | TokenKind::WorkerPassword => {
-            let (node, _) = node_credentials.filter(|(node, password)| match kind {
-                TokenKind::WorkerPassword => join::worker_password_matches(state, node, password),
-                _ => join::node_password_matches(state, node, password),
-            })
-                .ok_or("the agent token authenticates only a joined node (its name and node password)")?;
-            Ok(UserInfo { username: format!("system:node:{node}"), groups: vec![NODES.into()], ..Default::default() }.authenticated())
+            let denied = "the agent token authenticates only a joined node (its name and node password)";
+            let (node, password) = node_credentials.ok_or(denied)?;
+            let authority = join::node_password_authority(state, node, password, kind == TokenKind::WorkerPassword).ok_or(denied)?;
+            Ok(UserInfo {
+                username: format!("system:node:{node}"), groups: vec![NODES.into()],
+                node_password: Some(authority), ..Default::default()
+            }.authenticated())
         }
     }
 }
@@ -586,7 +590,7 @@ fn impersonate(state: &Arc<ApiState>, user: UserInfo, headers: &HeaderMap) -> Re
             }
         }
     }
-    let mut out = UserInfo { username: name.clone(), uid, groups, extra };
+    let mut out = UserInfo { username: name.clone(), uid, groups, extra, ..Default::default() };
     if let Some((ns, _)) = name.strip_prefix("system:serviceaccount:").and_then(|r| r.split_once(':')) {
         for g in ["system:serviceaccounts".to_string(), format!("system:serviceaccounts:{ns}")] {
             if !out.groups.contains(&g) {

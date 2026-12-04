@@ -451,26 +451,26 @@ fn scoped_password_matches(secret: &Value, password: &str, uid: &str) -> bool {
         && secret["metadata"]["annotations"][PASSWORD_NODE_UID] == uid
 }
 
-/// Whether the enrolled credential still belongs to the current Node.
-pub(crate) fn node_password_matches(api: &ApiState, node: &str, password: &str) -> bool {
-    credential_matches(api, node, password, false)
+/// Verify the node and its password at a single committed store revision.
+pub(crate) fn node_password_authority(api: &ApiState, node: &str, password: &str, scoped: bool) -> Option<(String, u64)> {
+    if !valid_node_name(node) || password.len() < 16 {
+        return None;
+    }
+    let node_key = ObjectKey::new("", "nodes", "", node);
+    let (current, secret) = api.store().event_pair(&node_key, &worker_credential_key(node));
+    let (_, current) = current.filter(|(_, node)| !util::is_deleting(node))?;
+    let (revision, secret) = secret?;
+    let uid = util::uid(&current);
+    let matches = if scoped {
+        scoped_password_matches(&secret, password, &uid)
+    } else {
+        password_matches(&secret, password, &uid) && enrollment_owns_node(&secret, &current)
+    };
+    matches.then_some((uid, revision))
 }
 
 pub(crate) fn worker_password_matches(api: &ApiState, node: &str, password: &str) -> bool {
-    credential_matches(api, node, password, true)
-}
-
-fn credential_matches(api: &ApiState, node: &str, password: &str, scoped: bool) -> bool {
-    valid_node_name(node) && password.len() >= 16
-        && api.get_object("", "nodes", "", node).is_some_and(|current| {
-            let uid = util::uid(&current);
-            !util::is_deleting(&current) && api.get_object("", "secrets", "kube-system", &format!("{node}{PASSWORD_SUFFIX}"))
-                .is_some_and(|secret| if scoped {
-                    scoped_password_matches(&secret, password, &uid)
-                } else {
-                    password_matches(&secret, password, &uid) && enrollment_owns_node(&secret, &current)
-                })
-        })
+    node_password_authority(api, node, password, true).is_some()
 }
 
 fn pending_owner(credential: &Value) -> Option<String> {
@@ -1458,6 +1458,17 @@ mod tests {
         let auth = format!("Bearer {WORKER_PASSWORD}");
         let credential_revision = authorize_connection(&api, &auth, "w1", &current)
             .map_err(|error| anyhow::anyhow!(error.message))?.1;
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("authorization", format!("Bearer   {WORKER_PASSWORD}").parse()?);
+        headers.insert(NODE_HEADER, "w1".parse()?);
+        headers.insert(PASSWORD_HEADER, current.parse()?);
+        let conn = super::super::authn::Conn { encrypted: true, ..Default::default() };
+        let user = super::super::authn::authenticate(&api, &headers, &conn).await
+            .map_err(anyhow::Error::msg)?.unwrap();
+        assert!(super::super::authn::authenticate(&api, &headers, &Default::default()).await.is_err());
+        let guard = super::super::node_authz::WatchGuard::open(&api, "w1", user.node_password.as_ref())
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        assert!(guard.valid(&api));
         assert!(renew_worker_password(&api, &auth, "other-node", &current, &next).is_err());
         let legacy = format!("Bearer {}", api.agent_token());
         assert!(renew_worker_password(&api, &legacy, "w1", &current, &next).is_err());
@@ -1466,6 +1477,7 @@ mod tests {
         // committed it. Recreate the client before it receives confirmation.
         super::super::server::write_private(&worker_dir.join(NEXT_PASSWORD_FILE), next.as_bytes())?;
         renew_worker_password(&api, &auth, "w1", &current, &next).map_err(|error| anyhow::anyhow!(error.message))?;
+        assert!(!guard.valid(&api));
         drop(client);
         assert!(authorize_connection(&api, &auth, "w1", &current).is_err());
         let mut restarted = Client::new(&addr, &token, "w1", &worker_dir)?;
@@ -1559,11 +1571,11 @@ mod tests {
         assert_eq!(token_kind(&api, "K10::node:wrong"), None);
         let (_, pending) = authorize(&api, &agent, "n1", "0123456789abcdef0123").unwrap();
         // A node's password is its identity only once its own Node exists.
-        assert!(!node_password_matches(&api, "n1", "0123456789abcdef0123"));
+        assert!(!node_password_authority(&api, "n1", "0123456789abcdef0123", false).is_some());
         allocate_pod_cidrs_for_enrollment(&api, "n1", None, None, None, Some(&pending)).unwrap();
-        assert!(node_password_matches(&api, "n1", "0123456789abcdef0123"));
-        assert!(!node_password_matches(&api, "n1", "another-password-0000"));
-        assert!(!node_password_matches(&api, "n2", "0123456789abcdef0123"));
+        assert!(node_password_authority(&api, "n1", "0123456789abcdef0123", false).is_some());
+        assert!(!node_password_authority(&api, "n1", "another-password-0000", false).is_some());
+        assert!(!node_password_authority(&api, "n2", "0123456789abcdef0123", false).is_some());
     }
 
     #[test]
@@ -1585,7 +1597,7 @@ mod tests {
         assert!(allocate(&enrolled).unwrap_err().is_conflict());
         assert!(api.get_object("", "nodes", "", "n1").is_none());
         handle_join(&api, &agent, password, br#"{"node":"n1"}"#).unwrap();
-        assert!(node_password_matches(&api, "n1", password));
+        assert!(node_password_authority(&api, "n1", password, false).is_some());
     }
 
     #[test]

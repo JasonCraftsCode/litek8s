@@ -411,7 +411,7 @@ impl JwtAuthenticator {
                 extra.insert(key.to_owned(), values);
             }
         }
-        let user = UserInfo { username, uid, groups, extra };
+        let user = UserInfo { username, uid, groups, extra, ..Default::default() };
         let mapped = serde_json::json!({
             "username": user.username, "uid": user.uid, "groups": user.groups, "extra": user.extra,
         });

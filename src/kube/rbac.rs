@@ -66,6 +66,10 @@ pub struct UserInfo {
     pub groups: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Vec<String>>,
+    /// Local proof of node password authentication, excluded from API users,
+    /// reviews and peer-forwarded identities.
+    #[serde(skip)]
+    pub(crate) node_password: Option<(String, u64)>,
 }
 
 impl UserInfo {
@@ -611,14 +615,22 @@ pub fn check_escalation(state: &Arc<ApiState>, user: &UserInfo, plural: &str, na
 
 fn reviewed_pod_node(spec: &Value) -> Option<String> {
     let selector = spec.pointer("/resourceAttributes/fieldSelector")?;
-    if let Some(raw) = selector.get("rawSelector").and_then(Value::as_str).filter(|raw| !raw.is_empty()) {
-        if selector.get("requirements").and_then(Value::as_array).is_some_and(|requirements| !requirements.is_empty()) {
+    let raw = match selector.get("rawSelector") {
+        Some(value) => value.as_str()?,
+        None => "",
+    };
+    let requirements = match selector.get("requirements") {
+        Some(value) => value.as_array()?.as_slice(),
+        None => &[],
+    };
+    if !raw.is_empty() {
+        if !requirements.is_empty() {
             return None;
         }
         return super::selector::FieldSelector::parse(raw).ok()?.exact_pod_node().map(str::to_owned);
     }
     let mut node = None;
-    for requirement in selector.get("requirements")?.as_array()? {
+    for requirement in requirements {
         let key = requirement.get("key")?.as_str()?;
         let operator = requirement.get("operator")?.as_str()?;
         let values = match requirement.get("values") {
@@ -684,6 +696,7 @@ pub fn spec_user(spec: &Value) -> UserInfo {
         uid: spec.get("uid").and_then(Value::as_str).unwrap_or_default().to_string(),
         groups: strings(spec, "groups"),
         extra,
+        ..Default::default()
     }
 }
 

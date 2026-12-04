@@ -64,17 +64,16 @@ pub(super) struct WatchGuard {
 }
 
 impl WatchGuard {
-    pub(super) fn open(api: &ApiState, node: &str, auth: &str, password: &str) -> Result<Self, ApiError> {
+    pub(super) fn open(api: &ApiState, node: &str, proof: Option<&(String, u64)>) -> Result<Self, ApiError> {
         let key = ObjectKey::new("", "nodes", "", node);
         let inactive = || ApiError::new(hyper::StatusCode::FORBIDDEN, "Forbidden", "the Node is no longer active");
         let object = api.store().get(&key).filter(|node| !util::is_deleting(node)).ok_or_else(inactive)?;
         let uid = util::uid(&object);
-        let credential = if join::is_worker_password_authorization(api, auth) {
-            let (authenticated, rev) = join::authorize_connection(api, auth, node, password)?;
-            if authenticated != uid {
+        let credential = if let Some((authenticated, rev)) = proof {
+            if *authenticated != uid {
                 return Err(inactive());
             }
-            Some((join::worker_credential_key(node), rev))
+            Some((join::worker_credential_key(node), *rev))
         } else {
             None
         };
