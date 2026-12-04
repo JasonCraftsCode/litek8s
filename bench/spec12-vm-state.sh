@@ -20,6 +20,17 @@ spec12_owns() {
     [[ -f "$marker" && ! -L "$marker" && "$(cat "$marker")" == "$2" ]]
 }
 
+spec12_litek8s_profile() {
+    local profile
+    for profile in bundled etcd containerd csi delegated; do
+        if spec12_owns "$1" "$profile"; then
+            printf '%s\n' "$profile"
+            return 0
+        fi
+    done
+    return 1
+}
+
 spec12_cluster_uid() {
     kubectl --kubeconfig "$1" --request-timeout=5s get namespace kube-system -o 'jsonpath={.metadata.uid}'
 }

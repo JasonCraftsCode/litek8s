@@ -23,13 +23,16 @@ shift
 # shellcheck source=SCRIPTDIR/spec12-vm-state.sh
 source "$here/spec12-vm-state.sh"
 runner_defaults=()
-if spec12_owns "$BENCH_WORK" bundled; then
+if profile=$(spec12_litek8s_profile "$BENCH_WORK"); then
     api_ip=192.168.77.81
-    runner_defaults=(--nodes 1 --target bundled --runtime crun --network-profile bundled-wireguard)
+    runner_defaults=(--nodes 1 --target "$profile" --runtime crun --network-profile bundled-wireguard)
+    if [[ $profile == containerd || $profile == delegated ]]; then
+        runner_defaults=(--nodes 1 --target "$profile" --runtime containerd --network-profile runtime-cni-no-policy)
+    fi
 elif spec12_owns "$BENCH_WORK" reference-v1.37.3 || spec12_owns "$BENCH_WORK" reference; then
     api_ip=192.168.77.11
 else
-    echo "A bundled or reference Spec 12 fixture must own BENCH_WORK" >&2
+    echo "A litek8s or reference Spec 12 fixture must own BENCH_WORK" >&2
     exit 1
 fi
 spec12_check_uid "$BENCH_WORK" "$fixture_config"
@@ -40,6 +43,11 @@ fi
 
 mkdir -- "$output"
 output=$(cd "$output" && pwd)
+cp "$BENCH_WORK/spec12-profile" "$output/fixture-profile.txt"
+if [[ -n $profile && $profile != bundled ]]; then
+    kubectl --kubeconfig "$fixture_config" get --raw /litek8s/v1/integrations >"$output/integrations.json"
+    kubectl --kubeconfig "$fixture_config" get storageclass -o json >"$output/storage-classes.json"
+fi
 scratch=$(mktemp -d)
 driver_started=0
 # shellcheck disable=SC2329 # Invoked by the EXIT trap.

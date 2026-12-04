@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Provision a disposable three-node bundled litek8s cluster for Spec 12.
+# Provision a disposable three-node litek8s cluster for Spec 12 and 13.
 # BENCH_WORK is dedicated to this cluster. Only the restart hook uses KUBECONFIG.
 set -euo pipefail
 umask 077
@@ -19,10 +19,13 @@ export BENCH_LAN_PORT=${BENCH_LAN_PORT:-47860}
 config="$work/spec12.kubeconfig"
 tunnel_state="$work/spec12-tunnel-dir"
 guest=/var/lib/spec12
+profile=${SPEC12_PROFILE:-bundled}
 
 r() { "$vm" ssh "$@"; }
 node_ip() { echo "192.168.77.$((80 + $1))"; }
 server_ip=$(node_ip 1)
+pod_cidr() { echo "10.42.$(($1 - 1)).0/24"; }
+uses_csi() { [[ $profile == csi || $profile == delegated ]]; }
 
 for name in lk1 lk2 lk3; do
     attached="BENCH_HOST_$name"
@@ -33,9 +36,12 @@ for name in lk1 lk2 lk3; do
 done
 
 boot() {
-    BENCH_DISK="${BENCH_DISK:-$BUNDLED_VM_DISK}" BENCH_DATA_DISK="${BENCH_DATA_DISK:-$BUNDLED_VM_DATA_DISK}" \
-        "$vm" up "lk$1" "$((ssh_base + $1))" "${SPEC12_VM_MEM:-$BUNDLED_VM_MEM_MIB}" \
-        "${SPEC12_VM_CPUS:-$BUNDLED_VM_CPUS}" "$(node_ip "$1")"
+    local data_disk=${BENCH_DATA_DISK:-$BUNDLED_VM_DATA_DISK}
+    local mem=$BUNDLED_VM_MEM_MIB cpus=$BUNDLED_VM_CPUS
+    if [[ $profile != bundled ]]; then mem=4096 cpus=2; fi
+    BENCH_DISK="${BENCH_DISK:-$BUNDLED_VM_DISK}" BENCH_DATA_DISK="$data_disk" \
+        "$vm" up "lk$1" "$((ssh_base + $1))" "${SPEC12_VM_MEM:-$mem}" \
+        "${SPEC12_VM_CPUS:-$cpus}" "$(node_ip "$1")"
     r "lk$1" "bash -s -- '$(node_ip "$1")'" <<'SH'
 set -euo pipefail
 ip=$1
@@ -52,20 +58,53 @@ sudo ip address replace "$ip/24" dev "$iface"
 SH
 }
 
+prepare_containerd() {
+    local i=$1 peer name=lk$1 manifest="$here/integrations-network-node.sh"
+    r "$name" 'if mountpoint -q /var/lib/litek8s; then
+        sudo install -d -m 0755 /var/lib/litek8s/spec12/containerd-fixture &&
+        sudo ln -sT /var/lib/litek8s/spec12/containerd-fixture /var/lib/litek8s-external-network-fixture
+    fi'
+    r "$name" "sudo bash -se -- cri '$(pod_cidr "$i")'" < "$manifest"
+    for peer in 1 2 3; do
+        if [[ $peer != "$i" ]]; then
+            r "$name" "sudo ip route replace '$(pod_cidr "$peer")' via '$(node_ip "$peer")'"
+        fi
+    done
+}
+
 start_node() {
-    local i=$1 name="lk$1" ip unit args kubeconfig token_path
+    local i=$1 name="lk$1" ip unit args kubeconfig token_path token_file=join-token
     ip=$(node_ip "$i")
     unit=spec12-kube
-    r "$name" 'command -v crun >/dev/null && command -v iptables >/dev/null ||
-        { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables; }'
+    if [[ $profile == containerd || $profile == delegated ]]; then
+        prepare_containerd "$i"
+    else
+        r "$name" 'command -v crun >/dev/null && command -v iptables >/dev/null ||
+            { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables; }'
+    fi
     kubeconfig="$guest/kubeconfig"
-    token_path="$guest/api/join-token"
+    if [[ $profile == etcd || $profile == delegated ]]; then token_file=agent-token; fi
+    token_path="$guest/api/$token_file"
     if [[ "$i" == 1 ]]; then
         args="apiserver --listen=0.0.0.0:6443 --cluster-dns=$ip:53 --data-dir=$guest/api --kubeconfig=$kubeconfig ${SPEC12_BUNDLED_OPTIONS:-}"
+        if [[ $profile == etcd || $profile == delegated ]]; then
+            args+=" --storage-backend=etcd --etcd-prefix=/spec12 --etcd-endpoints=https://$(node_ip 1):2379,https://$(node_ip 2):2379,https://$(node_ip 3):2379"
+            args+=" --etcd-ca-file=$guest/etcd/ca.crt --etcd-cert-file=$guest/etcd/client.crt --etcd-key-file=$guest/etcd/client.key"
+        fi
     else
         args="agent --join=https://$server_ip:6443 ${SPEC12_BUNDLED_AGENT_OPTIONS:-}"
     fi
-    args+=" --runtime=crun --node-name=$name --node-ip=$ip --node-dir=$guest/node"
+    if [[ $profile == containerd || $profile == delegated ]]; then
+        args+=" --runtime=cri --pod-network=runtime --policy-provider=none"
+        args+=" --cri-endpoint=unix:///run/litek8s-external-network-fixture/containerd.sock"
+    else
+        args+=" --runtime=crun"
+    fi
+    if uses_csi; then
+        args+=" --enable-csi"
+    fi
+    if [[ $profile == delegated && $i == 1 ]]; then args+=" --enable-rollout-policy"; fi
+    args+=" --node-name=$name --node-ip=$ip --node-dir=$guest/node"
     if [[ "${SPEC12_ENABLE_DRA:-0}" == 1 ]]; then args+=" --enable-dra"; fi
 
     "$vm" scp "$name" "$LITEK8S_BIN" /tmp/spec12-kube
@@ -118,7 +157,12 @@ rollback_up() {
 
 up() {
     [[ -x "${LITEK8S_BIN:-}" ]] || { echo "set LITEK8S_BIN to the Linux binary" >&2; return 2; }
-    spec12_claim "$work" bundled
+    case "$profile" in
+        bundled|etcd|containerd|csi|delegated) ;;
+        *) echo 'SPEC12_PROFILE must be bundled, etcd, containerd, csi, or delegated' >&2; return 2 ;;
+    esac
+    if uses_csi; then command -v jq >/dev/null; fi
+    spec12_claim "$work" "$profile"
     trap rollback_up EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -128,12 +172,23 @@ up() {
     for name in lk2 lk3; do
         r "$name" "ping -q -c 3 -W 1 '$server_ip' >/dev/null"
     done
+    if [[ $profile == etcd || $profile == delegated ]]; then
+        bash "$here/spec12-etcd.sh"
+    fi
     for i in 1 2 3; do start_node "$i"; done
     local nodes
     for _ in $(seq 1 120); do
         nodes=$(kubectl --kubeconfig "$config" --request-timeout=3s get nodes --no-headers 2>/dev/null |
             awk '$2 == "Ready" { print $1 }') || true
         if [[ $(wc -w <<<"$nodes" | tr -d ' ') == 3 ]]; then
+            if uses_csi; then
+                CSI_DRIVER_NODE=lk2 CSI_DRIVER_DATA="$guest/csi-data" \
+                    "$here/csi-integration-e2e.sh" "$config" --setup-only
+                if [[ ${SPEC12_CSI_DEFAULT:-0} == 1 ]]; then
+                    kubectl --kubeconfig "$config" annotate storageclass local-path storageclass.kubernetes.io/is-default-class=false --overwrite
+                    kubectl --kubeconfig "$config" annotate storageclass spec11-csi-delete storageclass.kubernetes.io/is-default-class=true --overwrite
+                fi
+            fi
             spec12_save_uid "$work" "$config"
             kubectl --kubeconfig "$config" get nodes -o wide
             trap - EXIT INT TERM
@@ -146,7 +201,7 @@ up() {
 }
 
 restart() {
-    if ! spec12_owns "$work" bundled || [[ ! -f "${KUBECONFIG:-}" ]] ||
+    if ! spec12_litek8s_profile "$work" >/dev/null || [[ ! -f "${KUBECONFIG:-}" ]] ||
         ! spec12_check_uid "$work" "$KUBECONFIG"; then
         echo "restart requires this cluster's kubeconfig and BENCH_WORK" >&2; return 2;
     fi
@@ -167,7 +222,7 @@ restart() {
 }
 
 down() {
-    spec12_owns "$work" bundled || return 0
+    spec12_litek8s_profile "$work" >/dev/null || return 0
     local i failed=0
     spec12_stop_tunnel "$tunnel_state" || failed=1
     for i in 1 2 3; do "$vm" down "lk$i" || failed=1; done

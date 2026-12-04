@@ -66,6 +66,18 @@ class FixtureOwnership(unittest.TestCase):
             capture_output=True, timeout=10,
         )
 
+    def test_litek8s_teardown_uses_the_saved_backend_profile(self):
+        marker = self.work / "spec12-profile"
+        marker.write_text("delegated\n")
+        stub = self.root / "vm.sh"
+        stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$VM_TRACE"\n')
+        self.assertEqual(self.call("reference", "down").returncode, 0)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.call("bundled", "down").returncode, 0)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.trace.read_text().splitlines(),
+                         ["down lk1", "down lk2", "down lk3", "lanhub-stop"])
+
     def test_up_rejects_unclaimed_guest_state(self):
         guest = self.work / "vms/lk1"
         guest.mkdir(parents=True)

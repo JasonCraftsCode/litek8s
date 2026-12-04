@@ -30,7 +30,8 @@ fi
 lifecycle_arg=
 if [[ -n "$mode" ]]; then lifecycle_arg=', "--check-volume-lifecycle=true"'; fi
 driver_endpoint=/csi/csi.sock
-driver_data=/var/lib/litek8s-spec11-csi-data
+driver_data=${CSI_DRIVER_DATA:-/var/lib/litek8s-spec11-csi-data}
+[[ $driver_data =~ ^/[a-zA-Z0-9_./-]+$ ]]
 resizer=
 sidecars=(external-provisioner:v5.2.0 external-attacher:v4.8.0)
 if [[ ${CSI_EXPANSION_FIXTURE:-0} == 1 ]]; then
