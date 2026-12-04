@@ -5,12 +5,13 @@
 //! cascades down (Deployment → ReplicaSet → Pod).
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 
 use serde_json::Value;
 
-use super::util;
+use super::{Kind, Requeue, WorkKey, util};
 use crate::kube::server::{ApiState, EventGcOwner};
-use crate::kube::store::{ObjectKey, resource_version};
+use crate::kube::store::{ObjectKey, StoreError, resource_version};
 
 /// The cluster scope and every namespace.
 fn all_namespaces(api: &ApiState) -> HashSet<String> {
@@ -20,50 +21,74 @@ fn all_namespaces(api: &ApiState) -> HashSet<String> {
 }
 
 /// Process a batch of deletions, keyed by the namespace they happened in.
-pub(crate) fn collect(api: &ApiState, deleted: &BTreeMap<String, HashSet<String>>) {
+pub(crate) fn collect(api: &ApiState, deleted: &BTreeMap<String, HashSet<String>>) -> Vec<WorkKey> {
     let all_deleted: HashSet<&str> = deleted.values().flatten().map(String::as_str).collect();
     // A cluster-scoped owner went away: dependents may live anywhere.
     let namespaces = if deleted.contains_key("") { all_namespaces(api) } else { deleted.keys().cloned().collect() };
-    sweep(api, &namespaces, |uid| !all_deleted.contains(uid));
+    let mut retry = Vec::new();
+    for (key, info) in api.store().owner_infos(&namespaces) {
+        if info.owners.iter().any(|uid| all_deleted.contains(uid.as_str()))
+            && reconcile_owner_refs(api, &key, |reference| {
+                reference.get("uid").and_then(Value::as_str).is_some_and(|uid| !all_deleted.contains(uid))
+            }).is_some()
+        {
+            retry.push(work_key(Kind::GarbageCollect, &key));
+        }
+    }
+    retry
 }
 
 /// Startup and resync, in one pass over the objects' metadata: delete
 /// objects whose owners no longer exist at all, and return the ones waiting
-/// for foreground or orphan finalization (namespace, `group|resource|name`).
-pub(crate) fn resync_scan(api: &ApiState) -> Vec<(String, String)> {
+/// for deletion retries or foreground or orphan finalization.
+pub(crate) fn resync_scan(api: &ApiState) -> Vec<WorkKey> {
     let infos = api.store().owner_infos(&all_namespaces(api));
     let live: HashSet<&str> = infos.iter().map(|(_, i)| i.uid.as_str()).collect();
     let mut pending = Vec::new();
     for (key, info) in &infos {
         if info.deleting && info.finalizers.iter().any(|f| f == FOREGROUND || f == ORPHAN) {
-            pending.push((key.namespace.clone(), format!("{}|{}|{}", key.group, key.resource, key.name)));
+            pending.push(work_key(Kind::Foreground, key));
         }
-        if !info.owners.is_empty() && info.owners.iter().all(|u| !live.contains(u.as_str())) {
-            delete_key(api, key);
+        if !info.owners.is_empty() && info.owners.iter().all(|u| !live.contains(u.as_str()))
+            && reconcile_owner_refs(api, key, |reference| owner_object(api, &key.namespace, reference).is_some()).is_some()
+        {
+            pending.push(work_key(Kind::GarbageCollect, key));
         }
     }
     pending
 }
 
-/// Look at every object in `namespaces` that has owners; `alive(uid)` says
-/// whether an owner still counts. Only the objects it changes are read whole.
-fn sweep(api: &ApiState, namespaces: &HashSet<String>, alive: impl Fn(&str) -> bool) {
-    for (key, info) in api.store().owner_infos(namespaces) {
-        if info.owners.is_empty() || info.owners.iter().all(|u| alive(u)) {
-            continue;
-        }
-        if info.owners.iter().any(|u| alive(u)) {
-            // Some owners remain: drop only the dangling references.
-            let Some(mut obj) = api.store().get(&key) else { continue };
-            if let Some(refs) = obj.pointer_mut("/metadata/ownerReferences").and_then(Value::as_array_mut) {
-                refs.retain(|r| r.get("uid").and_then(Value::as_str).is_some_and(&alive));
-            }
-            let rv = resource_version(&obj);
-            let _ = api.store().update(key, obj, rv);
-            continue;
-        }
-        delete_key(api, &key);
+/// A status write can advance a dependent while a background delete is being
+/// committed. Retry using its current references, including any new owner.
+pub(crate) fn retry_dependent(api: &ApiState, ns: &str, encoded: &str) -> Requeue {
+    reconcile_owner_refs(api, &object_key(ns, encoded), |reference| owner_object(api, ns, reference).is_some())
+}
+
+fn reconcile_owner_refs(api: &ApiState, key: &ObjectKey, keep: impl Fn(&Value) -> bool) -> Requeue {
+    let mut obj = api.store().get(key)?;
+    let refs = obj.pointer("/metadata/ownerReferences")?.as_array()?;
+    let retained: Vec<_> = refs.iter().filter(|reference| keep(reference)).cloned().collect();
+    if retained.len() == refs.len() {
+        return None;
     }
+    let conflict = if retained.is_empty() {
+        api.delete_current(&key.group, &key.resource, &obj).is_err_and(|error| error.is_conflict())
+    } else {
+        let rv = resource_version(&obj);
+        obj["metadata"]["ownerReferences"] = Value::Array(retained);
+        matches!(api.store().update(key.clone(), obj, rv), Err(StoreError::Conflict))
+    };
+    conflict.then_some(Duration::from_millis(50))
+}
+
+fn work_key(kind: Kind, key: &ObjectKey) -> WorkKey {
+    WorkKey::new(kind, &key.namespace, &format!("{}|{}|{}", key.group, key.resource, key.name))
+}
+
+fn object_key(ns: &str, encoded: &str) -> ObjectKey {
+    let mut parts = encoded.splitn(3, '|');
+    let (group, resource, name) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    ObjectKey::new(group, resource, ns, name)
 }
 
 fn delete_key(api: &ApiState, key: &ObjectKey) {
@@ -78,9 +103,7 @@ const ORPHAN: &str = "orphan";
 /// owner), then let it go by removing the `foregroundDeletion` finalizer once
 /// no blocking dependent is left.
 pub(crate) fn foreground(api: &ApiState, ns: &str, encoded: &str) -> Result<super::Requeue, crate::kube::server::ApiError> {
-    let mut parts = encoded.splitn(3, '|');
-    let (group, resource, name) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
-    let key = ObjectKey::new(group, resource, ns, name);
+    let key = object_key(ns, encoded);
     let observed = if let Some(peer) = crate::kube::events::peer(&key) {
         let Some(owner) = api.event_gc_owner(key.clone(), peer)? else { return Ok(None) };
         PropagationOwner::Event(Box::new(owner))
@@ -191,20 +214,91 @@ fn finish_propagation(
 
 /// Whether the owner an ownerReference names exists and is not being deleted.
 fn owner_alive(api: &ApiState, ns: &str, r: &Value) -> bool {
+    owner_object(api, ns, r).is_some_and(|owner| !util::is_deleting(&owner))
+}
+
+fn owner_object(api: &ApiState, ns: &str, r: &Value) -> Option<Value> {
+    let uid = r.get("uid")?.as_str()?;
     let api_version = r.get("apiVersion").and_then(Value::as_str).unwrap_or_default();
     let group = api_version.rsplit_once('/').map(|(g, _)| g).unwrap_or("");
     let kind = r.get("kind").and_then(Value::as_str).unwrap_or_default();
-    let Some(rt) = api.resource_for_kind(group, kind) else { return false };
+    let rt = api.resource_for_kind(group, kind)?;
     let ons = if rt.namespaced { ns } else { "" };
     let name = r.get("name").and_then(Value::as_str).unwrap_or_default();
     api.get_logical_object(&ObjectKey::new(&rt.group, &rt.plural, ons, name))
-        .is_some_and(|o| util::uid(&o) == r.get("uid").and_then(Value::as_str).unwrap_or_default() && !util::is_deleting(&o))
+        .filter(|owner| owner.pointer("/metadata/uid").and_then(Value::as_str) == Some(uid))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kube::store::{Mutation, MutationKind, Replicator};
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Weak};
+
+    #[tokio::test]
+    async fn background_gc_retries_a_pod_status_conflict() -> anyhow::Result<()> {
+        struct AdvancePodStatus {
+            api: Weak<ApiState>,
+            pod: ObjectKey,
+            advanced: AtomicBool,
+            new_owner: Option<Value>,
+        }
+        impl Replicator for AdvancePodStatus {
+            fn replicate(&self, mutation: Mutation) -> Result<Value, StoreError> {
+                let api = self.api.upgrade().unwrap();
+                let store = api.store();
+                if mutation.key == self.pod && !self.advanced.swap(true, Ordering::SeqCst) {
+                    let mut pod = store.get(&self.pod).unwrap();
+                    let expected = resource_version(&pod);
+                    pod["status"]["phase"] = json!("Running");
+                    if let Some(owner) = &self.new_owner {
+                        pod["metadata"]["ownerReferences"].as_array_mut().unwrap().push(owner.clone());
+                    }
+                    let status = Mutation::new(MutationKind::Update, self.pod.clone(), Some(pod), expected)?;
+                    store.apply(&status)?;
+                }
+                store.apply(&mutation)
+            }
+        }
+
+        for add_owner in [false, true] {
+            let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+            let pod = ObjectKey::new("", "pods", "default", "dependent");
+            let new_owner = if add_owner {
+                let owner = api.create_object("", "configmaps", Some("default"), json!({"metadata":{"name":"live"}}))?;
+                Some(util::owner_ref(&owner))
+            } else {
+                None
+            };
+            api.store().create(pod.clone(), json!({
+                "apiVersion":"v1", "kind":"Pod",
+                "metadata":{"name":"dependent", "namespace":"default", "uid":"dependent-uid", "ownerReferences":[
+                    {"apiVersion":"v1", "kind":"Pod", "name":"owner", "uid":"deleted-owner", "blockOwnerDeletion":true}
+                ]},
+                "spec":{"nodeName":"worker", "terminationGracePeriodSeconds":0,
+                    "containers":[{"name":"web", "image":"nginx"}]},
+                "status":{"phase":"Pending"}
+            })).unwrap();
+            let writer = Arc::new(AdvancePodStatus {
+                api: Arc::downgrade(&api), pod: pod.clone(), advanced: AtomicBool::new(false), new_owner: new_owner.clone(),
+            });
+            api.store().set_replicator(writer.clone());
+            let mut manager = super::super::Manager::new(api.clone());
+            manager.deleted.insert("default".into(), HashSet::from(["deleted-owner".into()]));
+            manager.process().await;
+            assert!(writer.advanced.load(Ordering::SeqCst));
+            if let Some(owner) = new_owner {
+                let remaining = api.store().get(&pod).expect("newly owned Pod survives GC");
+                assert_eq!(remaining["status"]["phase"], "Running");
+                assert_eq!(remaining["metadata"]["ownerReferences"], json!([owner]));
+            } else {
+                assert!(api.store().get(&pod).is_none(), "GC lost the deletion after a status update");
+            }
+        }
+        Ok(())
+    }
 
     fn dependent(api: &ApiState, name: &str, version: &str, uid: &str) -> ObjectKey {
         let key = ObjectKey::new("", "configmaps", "default", name);

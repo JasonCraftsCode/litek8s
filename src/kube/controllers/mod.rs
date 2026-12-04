@@ -77,6 +77,8 @@ pub(crate) enum Kind {
     Pdb,
     /// Evict pods a node's NoExecute taints no longer let run.
     Taints,
+    /// Retry a conflicted background delete or owner reference update.
+    GarbageCollect,
     /// Foreground deletion (`group|resource|name`).
     Foreground,
 }
@@ -156,7 +158,7 @@ pub(crate) struct Manager {
     /// The resync's garbage collection pass, on a blocking thread: over a
     /// big store it takes long enough that the loop would fall behind the
     /// change feed again (and hold a runtime worker) if it ran inline.
-    gc_scan: Option<tokio::task::JoinHandle<Vec<(String, String)>>>,
+    gc_scan: Option<tokio::task::JoinHandle<Vec<WorkKey>>>,
     /// Another resync came while it ran: scan again when it is done.
     gc_rescan: bool,
     hpa: hpa::Controller,
@@ -255,7 +257,7 @@ fn note_feed_idle(completed_rv: &mut u64, pending_rv: &mut u64, skip_through: &m
     *skip_through = (*skip_through).max(rv);
 }
 
-async fn gc_scan_done(scan: &mut Option<tokio::task::JoinHandle<Vec<(String, String)>>>) -> Vec<(String, String)> {
+async fn gc_scan_done(scan: &mut Option<tokio::task::JoinHandle<Vec<WorkKey>>>) -> Vec<WorkKey> {
     match scan {
         Some(scan) => scan.await.unwrap_or_default(),
         None => std::future::pending().await,
@@ -431,11 +433,9 @@ impl Manager {
         self.gc_scan = Some(tokio::task::spawn_blocking(move || gc::resync_scan(&api)));
     }
 
-    fn gc_scanned(&mut self, pending: Vec<(String, String)>) {
+    fn gc_scanned(&mut self, pending: Vec<WorkKey>) {
         self.gc_scan = None;
-        for (ns, encoded) in pending {
-            self.enqueue(Kind::Foreground, &ns, &encoded);
-        }
+        self.queue.extend(pending);
         if std::mem::take(&mut self.gc_rescan) {
             self.start_gc_scan();
         }
@@ -842,7 +842,7 @@ impl Manager {
         }
         if !self.deleted.is_empty() {
             let deleted = std::mem::take(&mut self.deleted);
-            gc::collect(&self.api, &deleted);
+            self.queue.extend(gc::collect(&self.api, &deleted));
         }
         while let Some(key) = self.queue.pop_first() {
             let requeue = self.reconcile(&key).await;
@@ -917,6 +917,7 @@ impl Manager {
             Kind::Quota => misc::reconcile_quota(&api, ns, name),
             Kind::Pdb => misc::reconcile_pdb(&api, ns, name),
             Kind::Taints => scheduler::evict_for_taints(&api, name),
+            Kind::GarbageCollect => Ok(gc::retry_dependent(&api, ns, name)),
             Kind::Foreground => gc::foreground(&api, ns, name),
         };
         match result {
