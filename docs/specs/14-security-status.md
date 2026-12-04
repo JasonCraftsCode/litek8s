@@ -136,6 +136,12 @@ and qualification gates.
   Median write-to-watch p99 was 0.161 and 0.181 ms. The runner reported
   high host load and marked the checkout dirty. The log is
   `/tmp/litek8s-spec14-api-perf-8d986f01.log`.
+- The repeat API benchmark used a clean checkout at `fe1b0305`, with the
+  same application code, and the same base. No scenario exceeded the 20%
+  threshold in every pair. Write-to-watch p99 was 0.169 and 0.158 ms and
+  selective LIST p99 was 10.428 and 10.612 ms. The runner still reported
+  host load warnings, with lower load than the first run. See the
+  [paired report](../../bench/results/2026-12-03-spec14-arm64/api/clean/report.md).
 - The same revisions ran three pairs of the single-node PGO workload on
   the standard 2 GiB, two-vCPU VM. Both plain-release binaries were stripped
   static musl builds. Idle PSS was 33.137 and 33.914 MiB, idle CPU was
