@@ -672,6 +672,16 @@ impl Store {
         self.inner.lock().unwrap().objects.get(key).map(|s| s.rv)
     }
 
+    /// Oldest retained revision known to belong to this key's current
+    /// incarnation. A snapshot or history eviction raises the lower bound.
+    pub(super) fn incarnation_floor(&self, key: &ObjectKey) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        inner.objects.get(key)?;
+        Some(inner.history.iter().rev()
+            .find(|entry| entry.key == *key && entry.event == EventType::Added)
+            .map_or(inner.history_floor, |entry| entry.rv.max(inner.history_floor)))
+    }
+
     pub(crate) fn deletion_revision(&self, key: &ObjectKey, after: u64, through: u64) -> Option<u64> {
         self.inner.lock().unwrap().history.iter()
             .rev()

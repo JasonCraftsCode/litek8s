@@ -4040,6 +4040,19 @@ fn finish_pod_update(rt: &ResourceType, name: &str, old: &Value, new: &mut Value
 }
 
 impl ApiState {
+    fn node_collection_guard(
+        &self, rt: &ResourceType, fields: &FieldSelector, req: &Req,
+    ) -> Result<Option<super::node_authz::WatchGuard>, ApiError> {
+        let node = req.user.as_ref().filter(|user| !user.is_master()).and_then(super::node_authz::node_name);
+        if let Some(node) = node && rt.group.is_empty()
+            && (rt.plural == "nodes" && fields.exact_name() == Some(node)
+                || rt.plural == "pods" && fields.exact_pod_node() == Some(node))
+        {
+            return super::node_authz::WatchGuard::open(self, node, req.header("authorization"), req.header(join::PASSWORD_HEADER)).map(Some);
+        }
+        Ok(None)
+    }
+
     async fn list(&self, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
         let labels = LabelSelector::parse(req.q("labelSelector").unwrap_or_default())
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -4055,6 +4068,13 @@ impl ApiState {
             }
             None => None,
         };
+        let guard = exact.map(|rv| {
+            let guard = self.node_collection_guard(rt, &fields, req)?;
+            if guard.as_ref().is_some_and(|guard| !guard.includes_revision(rv)) {
+                return Err(ApiError::from_store(StoreError::Gone, rt, ""));
+            }
+            Ok::<_, ApiError>(guard)
+        }).transpose()?.flatten();
         let historical = self.etcd.as_ref().zip(exact);
         let event_group = event_mirror_group(&rt.group, &rt.plural);
         // PersistentVolumeClaims project a legacy snapshot source on read, so
@@ -4081,6 +4101,9 @@ impl ApiState {
         } else {
             self.store.list(&rt.group, &rt.plural, if rt.namespaced { ns } else { None })
         };
+        if guard.as_ref().is_some_and(|guard| !guard.valid(self)) {
+            return Err(ApiError::from_store(StoreError::Gone, rt, ""));
+        }
         // Custom resources are selected as the requested version.
         let mut items = if rt.custom { self.served_as(rt, items).await? } else { items };
         items.retain(|o| labels.matches(o) && fields.matches_with_pod_defaults(o, is_pods(rt)));
@@ -8115,15 +8138,7 @@ impl ApiState {
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let fields = FieldSelector::parse(req.q("fieldSelector").unwrap_or_default())
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        let guard = if let Some(node) = req.user.as_ref().filter(|user| !user.is_master()).and_then(super::node_authz::node_name)
-            && rt.group.is_empty()
-            && (rt.plural == "nodes" && fields.exact_name() == Some(node)
-                || rt.plural == "pods" && fields.exact_pod_node() == Some(node))
-        {
-            Some(super::node_authz::WatchGuard::open(self, node, req.header("authorization"), req.header(join::PASSWORD_HEADER))?)
-        } else {
-            None
-        };
+        let guard = self.node_collection_guard(rt, &fields, req)?;
         let send_initial = req.q("sendInitialEvents") == Some("true");
         let since = match req.q("resourceVersion") {
             None | Some("0") => None,
@@ -8180,7 +8195,11 @@ impl ApiState {
         };
         let mut initial: VecDeque<Value> = VecDeque::new();
         let (subscription, floor) = match since {
-            Some(rv) => match self.store.subscribe_for(Some(rv), &wanted) {
+            Some(rv) => match if guard.as_ref().is_some_and(|guard| !guard.includes_revision(rv)) {
+                Err(StoreError::Gone)
+            } else {
+                self.store.subscribe_for(Some(rv), &wanted)
+            } {
                 Ok(sub) => (sub, rv),
                 // Like kube-apiserver: a resourceVersion older than the
                 // history fails as an ERROR event on a 200 stream, not as a
@@ -8332,8 +8351,10 @@ impl ApiState {
                 if let Some(kind) = classify(e, seen) {
                     // A scoped kubelet watch never returns the new object of
                     // an assignment that has stopped matching its selector.
-                    if guard.is_some() && pod_defaults && !sel_fields.matches_with_pod_defaults(&e.object, true) {
-                        return true;
+                    if pod_defaults && guard.as_ref().is_some_and(|guard| !guard.owns_pod(&e.object)) {
+                        let status = watch_expired("Pod assignment changed. Relist to resume.".into());
+                        let _ = tx.send(encode(status)).await;
+                        return false;
                     }
                     let event = json!({"type": kind, "object": e.object});
                     return tx.send(encode(event)).await.is_ok();
@@ -13093,6 +13114,7 @@ mod tests {
             api.store().create(ObjectKey::new("", "pods", "default", name), pod(name, node))
                 .map_err(|err| anyhow::anyhow!("{err:?}"))?;
         }
+        let before_replacement = api.store().current_rv();
         let path = "/api/v1/pods";
         for (query, allowed) in [("fieldSelector=spec.nodeName%3Dworker", true),
             ("fieldSelector=spec.nodeName%3Dworker&watch=true", true),
@@ -13110,9 +13132,19 @@ mod tests {
             assert_eq!(rbac::review_access(&api, rbac::Mode::Rbac, &user, &spec, None)["allowed"], true);
         }
 
+        for spec in [json!({"resourceAttributes": {"resource": "pods", "verb": "watch", "name": "other",
+            "fieldSelector": {"rawSelector": "spec.nodeName=worker"}}}),
+            json!({"resourceAttributes": {"resource": "pods", "verb": "watch",
+                "fieldSelector": {"requirements": [
+                    {"key": "spec.nodeName", "operator": "In", "values": ["worker"]},
+                    {"key": "metadata.name", "operator": "invalid", "values": ["other"]}
+                ]}}})] {
+            assert_eq!(rbac::review_access(&api, rbac::Mode::Rbac, &user, &spec, None)["allowed"], false);
+        }
+
         let mut req = Req::for_test(Method::GET,
             "fieldSelector=spec.nodeName%3Dworker&watch=true&sendInitialEvents=true", "", b"");
-        req.user = Some(user);
+        req.user = Some(user.clone());
         let pods = api.resource("", "pods").unwrap();
         let mut watch = api.watch(&pods, None, &req, None).await.map_err(|err| anyhow::anyhow!(err.message))?.into_body();
         let initial = watch.frame().await.unwrap()?.into_data().unwrap();
@@ -13121,12 +13153,43 @@ mod tests {
         let bookmark = watch.frame().await.unwrap()?.into_data().unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&bookmark)?["type"], "BOOKMARK");
 
+        let mut phase = Req::for_test(Method::GET,
+            "fieldSelector=spec.nodeName%3Dworker,status.phase%3DPending&watch=true", "", b"");
+        phase.user = Some(user.clone());
+        let own = ObjectKey::new("", "pods", "default", "own");
+        let mut owner_pod = api.store().get(&own).unwrap();
+        owner_pod["status"]["phase"] = json!("Pending");
+        api.store().update(own.clone(), owner_pod.clone(), None).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let mut phase_watch = api.watch(&pods, None, &phase, None).await.map_err(|err| anyhow::anyhow!(err.message))?.into_body();
+        let first = phase_watch.frame().await.unwrap()?.into_data().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&first)?["type"], "ADDED");
+        owner_pod["status"]["phase"] = json!("Running");
+        api.store().update(own, owner_pod, None).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let departed = tokio::time::timeout(Duration::from_secs(2), phase_watch.frame()).await?.unwrap()?.into_data().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&departed)?["type"], "DELETED");
+        // Drain the earlier live Pod changes before evaluating the old watch.
+        for _ in 0..2 {
+            let _ = tokio::time::timeout(Duration::from_secs(2), watch.frame()).await?.unwrap()?;
+        }
+
         api.store().delete(&worker, None).map_err(|err| anyhow::anyhow!("{err:?}"))?;
         api.store().create(worker, json!({"metadata": {"name": "worker", "uid": "replacement"}}))
             .map_err(|err| anyhow::anyhow!("{err:?}"))?;
         api.store().create(ObjectKey::new("", "pods", "default", "next"), pod("next", "worker"))
             .map_err(|err| anyhow::anyhow!("{err:?}"))?;
         assert!(tokio::time::timeout(Duration::from_secs(2), watch.frame()).await?.is_none());
+        let mut old = Req::for_test(Method::GET,
+            &format!("fieldSelector=spec.nodeName%3Dworker&watch=true&resourceVersion={before_replacement}"), "", b"");
+        old.user = Some(user.clone());
+        let response = api.watch(&pods, None, &old, None).await.map_err(|err| anyhow::anyhow!(err.message))?.into_body();
+        let message: Value = serde_json::from_slice(&response.collect().await?.to_bytes())?;
+        assert_eq!(message["object"]["code"], 410);
+
+        let mut list = Req::for_test(Method::GET,
+            &format!("fieldSelector=spec.nodeName%3Dworker&resourceVersionMatch=Exact&resourceVersion={before_replacement}"), "", b"");
+        list.user = Some(user);
+        assert!(api.list(&pods, None, &list).await.is_err_and(|error| error.code == StatusCode::GONE));
+
         Ok(())
     }
 

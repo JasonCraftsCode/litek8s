@@ -617,14 +617,29 @@ fn reviewed_pod_node(spec: &Value) -> Option<String> {
         }
         return super::selector::FieldSelector::parse(raw).ok()?.exact_pod_node().map(str::to_owned);
     }
+    let mut node = None;
     for requirement in selector.get("requirements")?.as_array()? {
-        if requirement["key"] == "spec.nodeName" && requirement["operator"] == "In"
-            && let [value] = requirement["values"].as_array()?.as_slice()
+        let key = requirement.get("key")?.as_str()?;
+        let operator = requirement.get("operator")?.as_str()?;
+        let values = match requirement.get("values") {
+            Some(values) => values.as_array()?.as_slice(),
+            None => &[],
+        };
+        if key.is_empty() || key.contains(|c: char| c.is_whitespace() || matches!(c, '=' | '!' | ',' | '\\'))
+            || values.iter().any(|value| !value.is_string())
         {
-            return value.as_str().map(str::to_owned);
+            return None;
+        }
+        match operator {
+            "In" | "NotIn" if !values.is_empty() => {}
+            "Exists" | "DoesNotExist" if values.is_empty() => {}
+            _ => return None,
+        }
+        if key == "spec.nodeName" && operator == "In" && let [value] = values {
+            node = value.as_str().map(str::to_owned);
         }
     }
-    None
+    node
 }
 
 /// `status` of a SubjectAccessReview-like `spec`, for `user`.
@@ -642,7 +657,7 @@ pub fn review_access(state: &Arc<ApiState>, mode: Mode, user: &UserInfo, spec: &
             resource: s("/resourceAttributes/resource"),
             subresource: s("/resourceAttributes/subresource"),
             name: s("/resourceAttributes/name"),
-            pod_node: reviewed_pod_node(spec),
+            pod_node: if s("/resourceAttributes/name").is_empty() { reviewed_pod_node(spec) } else { None },
             path: String::new(),
         }
     };

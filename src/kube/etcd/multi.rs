@@ -398,29 +398,46 @@ impl Multi {
 
     pub(crate) async fn security_reports(&self, backend: &Backend) -> Result<(Vec<Value>, bool)> {
         let prefix = &backend.keys.frontend_security;
-        let range = wire::Range { key: prefix.clone(), range_end: super::prefix_end(prefix), limit: 128, ..Default::default() };
-        let response = backend.client.range(range).await?;
-        backend.revision(response.header)?;
-        let mut complete = !response.more;
+        let mut range = super::object_range(prefix.clone(), 0);
+        let mut complete = true;
         let now = chrono::Utc::now().timestamp();
-        let mut reports = Vec::with_capacity(response.kvs.len());
-        for kv in response.kvs {
-            let record: FrontendSecurity = serde_json::from_slice(&kv.value).context("invalid etcd frontend security status")?;
-            ensure!(kv.key.strip_prefix(prefix.as_slice()) == Some(record.address.as_bytes()), "invalid etcd frontend security address");
-            if record.address == self.address {
-                continue;
+        let mut reports = Vec::new();
+        loop {
+            let (page, more) = backend.object_page(&mut range).await?;
+            let mut retired = Vec::new();
+            for kv in page {
+                let record: FrontendSecurity = serde_json::from_slice(&kv.value).context("invalid etcd frontend security status")?;
+                ensure!(kv.key.strip_prefix(prefix.as_slice()) == Some(record.address.as_bytes()), "invalid etcd frontend security address");
+                if record.address == self.address {
+                    continue;
+                }
+                let age = now.saturating_sub(record.reported);
+                if age >= SECURITY_RETAIN_SECONDS {
+                    if self.term().is_some() && retired.len() < 32 {
+                        retired.push((kv.key, kv.mod_revision));
+                    }
+                    continue;
+                }
+                let available = (-SECURITY_AVAILABLE_SECONDS..SECURITY_AVAILABLE_SECONDS).contains(&age);
+                complete &= available;
+                reports.push(serde_json::json!({
+                    "name": record.address,
+                    "available": available,
+                    "status": available.then_some(record.status)
+                }));
             }
-            let age = now.saturating_sub(record.reported);
-            if age >= SECURITY_RETAIN_SECONDS {
-                continue;
+            if !retired.is_empty() {
+                let compares = retired.iter().map(|(key, revision)| modification(key, *revision)).collect();
+                let deletes = retired.into_iter().map(|(key, _)| wire::Op {
+                    request: Some(wire::op::Request::Delete(wire::Delete { key })),
+                }).collect();
+                // A returning frontend refreshes mod_revision before publishing.
+                // A CAS conflict leaves the group intact for the next scan.
+                let _ = backend.client.txn(compares, deletes).await;
             }
-            let available = (-SECURITY_AVAILABLE_SECONDS..SECURITY_AVAILABLE_SECONDS).contains(&age);
-            complete &= available;
-            reports.push(serde_json::json!({
-                "name": record.address,
-                "available": available,
-                "status": available.then_some(record.status)
-            }));
+            if !more {
+                break;
+            }
         }
         Ok((reports, complete))
     }

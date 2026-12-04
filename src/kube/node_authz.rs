@@ -59,19 +59,37 @@ pub(super) fn decide(api: &ApiState, user: &UserInfo, attrs: &Attributes) -> Opt
 pub(super) struct WatchGuard {
     key: ObjectKey,
     uid: String,
+    floor: u64,
     credential: Option<(ObjectKey, u64)>,
 }
 
 impl WatchGuard {
     pub(super) fn open(api: &ApiState, node: &str, auth: &str, password: &str) -> Result<Self, ApiError> {
         let key = ObjectKey::new("", "nodes", "", node);
-        if join::is_worker_password_authorization(api, auth) {
-            let (uid, rev) = join::authorize_connection(api, auth, node, password)?;
-            return Ok(Self { key, uid, credential: Some((join::worker_credential_key(node), rev)) });
-        }
-        let object = api.store().get(&key).filter(|node| !util::is_deleting(node))
-            .ok_or_else(|| ApiError::new(hyper::StatusCode::FORBIDDEN, "Forbidden", "the Node is no longer active"))?;
-        Ok(Self { key, uid: util::uid(&object), credential: None })
+        let inactive = || ApiError::new(hyper::StatusCode::FORBIDDEN, "Forbidden", "the Node is no longer active");
+        let object = api.store().get(&key).filter(|node| !util::is_deleting(node)).ok_or_else(inactive)?;
+        let uid = util::uid(&object);
+        let credential = if join::is_worker_password_authorization(api, auth) {
+            let (authenticated, rev) = join::authorize_connection(api, auth, node, password)?;
+            if authenticated != uid {
+                return Err(inactive());
+            }
+            Some((join::worker_credential_key(node), rev))
+        } else {
+            None
+        };
+        let floor = api.store().incarnation_floor(&key).ok_or_else(inactive)?;
+        let floor = credential.as_ref().map_or(floor, |(_, rev)| (*rev).max(floor));
+        let guard = Self { key, uid, floor, credential };
+        guard.valid(api).then_some(guard).ok_or_else(inactive)
+    }
+
+    pub(super) fn includes_revision(&self, revision: u64) -> bool {
+        revision >= self.floor
+    }
+
+    pub(super) fn owns_pod(&self, pod: &Value) -> bool {
+        s(pod, "/spec/nodeName") == self.key.name
     }
 
     pub(super) fn valid(&self, api: &ApiState) -> bool {

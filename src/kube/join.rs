@@ -293,11 +293,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn bearer(req_auth: &str) -> &str {
-    req_auth.strip_prefix("Bearer ").or_else(|| req_auth.strip_prefix("bearer ")).unwrap_or_default().trim()
+    req_auth.strip_prefix("Bearer ").or_else(|| req_auth.strip_prefix("bearer "))
+        .map(str::trim).or_else(|| super::authn::bearer_token(req_auth)).unwrap_or_default()
 }
 
 pub(super) fn is_worker_password_authorization(api: &ApiState, authorization: &str) -> bool {
-    token_kind(api, bearer(authorization)) == Some(TokenKind::WorkerPassword)
+    super::authn::bearer_token(authorization).is_some_and(|token| token_kind(api, token) == Some(TokenKind::WorkerPassword))
 }
 
 #[derive(Debug)]
@@ -350,7 +351,11 @@ fn authorize(api: &ApiState, authorization: &str, node: &str, password: &str) ->
 /// Connections use the credential of an enrolled Node and retain its UID.
 pub(crate) fn authorize_connection(api: &ApiState, authorization: &str, node: &str, password: &str) -> Result<(String, u64), ApiError> {
     use hyper::StatusCode;
-    let kind = token_kind(api, bearer(authorization));
+    let kind = if is_worker_password_authorization(api, authorization) {
+        Some(TokenKind::WorkerPassword)
+    } else {
+        token_kind(api, bearer(authorization))
+    };
     if kind.is_none() {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "invalid agent credential"));
     }
