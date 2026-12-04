@@ -135,10 +135,14 @@ pub(crate) fn protect_pod(pod: &mut Value) {
     add_finalizer(pod, POD_PROTECTION);
 }
 
+pub(crate) fn claim_protected(claim: &Value) -> bool {
+    has_finalizer(claim, CLAIM_PROTECTION)
+}
+
 pub(crate) fn protected_child(key: &ObjectKey, object: &Value) -> bool {
     match (key.group.as_str(), key.resource.as_str()) {
         ("", "pods") => pod_protected(object),
-        (GROUP, CLAIMS) => has_finalizer(object, CLAIM_PROTECTION) || has_reservations(object),
+        (GROUP, CLAIMS) => claim_protected(object) || has_reservations(object),
         _ => false,
     }
 }
@@ -148,7 +152,7 @@ pub(crate) fn verify_disabled(store: &Store) -> anyhow::Result<()> {
     // is disabled. The built-in allocator adds cleanup protection before it
     // reserves a claim, and the agent protects a Pod before preparing devices.
     let protected_claim = store.keys_of_resource(GROUP, CLAIMS).iter().any(|key| {
-        store.get(key).is_some_and(|claim| has_finalizer(&claim, CLAIM_PROTECTION))
+        store.get(key).as_ref().is_some_and(claim_protected)
     });
     let protected_pod = store.keys_of_resource("", "pods").iter().any(|key| {
         store.get(key).as_ref().is_some_and(pod_protected)

@@ -6343,8 +6343,8 @@ impl ApiState {
         {
             return Err(ApiError::invalid(a.rt, a.name, "spec is immutable"));
         }
-        if claim && self.integrations.enable_dra {
-            // A regular write cannot remove protection while consumers remain.
+        if claim && (self.integrations.enable_dra || a.old.is_some_and(dra::claim_protected)) {
+            // Keep existing protection while consumers remain, including on legacy claims.
             dra::protect_reserved_claim(obj);
         }
         let mut errors = dra_api::validate_spec(a.rt, obj, a.old);
