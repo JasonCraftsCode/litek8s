@@ -2,21 +2,20 @@
 
 The fixed comparison revision is the final accepted Spec 12 `main` at `5e3332fc440edd86df1f4e0ffa89d8fee2098add`. On Linux arm64 with crun and built-in networking, storage and observability, it passed 419/419 Kubernetes v1.33.13 conformance cases and 85/85 core compatibility cases. The bundled workflow score was 92/100 with all required workflows passing. [Spec 12 qualification](../../target/spec12/final-qualification/release/5e3332fc440edd86df1f4e0ffa89d8fee2098add/qualification.md)
 
-## Status by piece
+## Implementation coverage
 
-| Piece | Status | Next evidence |
-| --- | --- | --- |
-| Runner and first baseline | With the pinned Linux client, unchanged litek8s passed 436/462 and stock Kubernetes passed 462/462 on matched arm64 VMs. [Matched baseline](../../bench/results/2026-12-03-spec13-arm64/conformance/matched-baseline/README.md) | Qualify the bundled amd64 build after ARM64. |
-| API schemas and discovery | The v1.37.3 schemas passed focused protobuf and legacy WAL checks, both conformance runs, and compatibility checks with both kubectl releases. | Compare performance with the fixed base. |
-| Existing controllers and Pod semantics | Both full ARM64 runs passed after `1e80735` fixed concurrent namespace deletion. The same build passed all 28 concurrent deletes in the direct regression. | Repeat on amd64 after ARM64 qualification. |
-| In-place container resize | All three upstream cases passed on ARM64. The live fixture verified effective cgroup settings, deferred memory reduction, and restart continuity. | Repeat on amd64 after ARM64 qualification. |
-| MutatingAdmissionPolicy | Both ARM64 runs passed all four upstream cases. The training workload also verified admission mutated a live Deployment. | Repeat on amd64 after ARM64 qualification. |
-| Trust bundles and Pod certificates | Both ARM64 runs passed the CRUD, projection and mTLS cases. The Spec 09 and Substrate regressions passed. | Repeat on amd64 after ARM64 qualification. |
-| Image-backed volumes | Both ARM64 runs passed the upstream `Always` pull policy case. The privileged bind and overlay mount lifecycle passed. | Repeat on amd64 after ARM64 qualification. |
-| Additional stable API resources | Both ARM64 runs passed all five stable DRA CRUD cases, plus `VolumeAttributesClass` and `StorageVersionMigration`. The separate pinned driver workflow passed with `--enable-dra`. | Repeat on amd64 after ARM64 qualification. |
-| Live upgrade | The standard ARM64 candidate `1e80735` preserved the workload process, CRD, PVC and checksum through upgrade, restarts, and Pod replacement. Its Raft check also preserved an acknowledged write and resumed the watch after failover. | Repeat with the selected release configuration if it changes. |
-| Bundled Linux footprint | ARM64 discovery and the initial candidate smoke test passed both 512 MiB shapes. | The shared workload benchmarks record resource usage. The historical amd64/KVM comparison awaits native hardware. |
-| Final PGO and release qualification | The standard ARM64 build `1e80735` reports `v1.37.3+litek8s` and passed the full suite twice. The benchmark branch now uses the five-role fixture from `main`. | The matched PGO build passed 462/462 twice and completed the 30 real-Pod trials. Qualify the updated release build from merged main, then run amd64 and the requested reviews. |
+| Piece | Verification |
+| --- | --- |
+| Runner and reference | The pinned Linux suite passed 462/462 on stock Kubernetes and 436/462 on unchanged litek8s. [Matched baseline](../../bench/results/2026-12-03-spec13-arm64/conformance/matched-baseline/README.md) |
+| API schemas and discovery | Upstream v1.37.3 OpenAPI definitions and protobuf, legacy WAL reads, and compatibility with kubectl v1.33.13 and v1.37.3. |
+| Controllers and Pod semantics | Concurrent namespace deletion and garbage collection with concurrent Pod status updates. |
+| In-place container resize | Three upstream cases, effective cgroup settings, deferred memory reduction, and restart continuity. |
+| MutatingAdmissionPolicy | Four upstream cases and live Deployment mutation during PGO training. |
+| Trust bundles and Pod certificates | Stable CRUD, projection, application mTLS, and Spec 09 and Substrate regressions. |
+| Image-backed volumes | Upstream `Always` pull policy and privileged bind and overlay mount lifecycle. |
+| Additional stable APIs | All five stable DRA CRUD cases, `VolumeAttributesClass`, and `StorageVersionMigration`. The separate pinned-driver workflow passed with `--enable-dra`. |
+| Live upgrade | Pre-Spec 13 workload process, CRD, and PVC continuity through upgrade and restart. HA recovery verified an acknowledged write and resumed a watch after failover. |
+| Bundled footprint | Matched ARM64 PGO API and real-Pod benchmarks. The 1-GiB benchmark with native amd64/KVM remains conditional on hardware availability. [Matched results](../../bench/results/2026-12-03-spec13-arm64/pgo-spec13-release/README.md) |
 
 ## ARM64 standard candidate
 
@@ -92,6 +91,42 @@ executable. The same binary passed the compatibility, upgrade, macOS
 guest and integration checks. The paired real-Pod and in-process API
 benchmarks isolate the Spec 13 change before merging Spec 14.
 [Full ARM64 PGO results](../../bench/results/2026-12-03-spec13-arm64/conformance/spec13-pgo/README.md) · [Matched PGO comparisons](../../bench/results/2026-12-03-spec13-arm64/pgo-spec13-release/README.md)
+
+## Release candidate after review
+
+Source revision `0489493bb0c95c02f4c873862f5eea6c5361286b` includes Spec 14
+and all seven Astra review fixes. API-only DRA claims survive restart
+while legacy reservations retain deletion protection. Pod admission
+checks apply to the effective mutated object. Ordinary container restarts
+continue while a resize is pending, and a dependent memory increase
+waits for the necessary decreases. EndpointSlice relabeling refreshes
+the previous Service after WAL replay. The conformance driver requires
+complete reports, and the release job checks the ARM64 profile and the
+qualified executable's SHA-256 before packaging.
+
+The combined candidate passed 1,522 macOS Rust tests with nine skips,
+1,529 native Linux Rust tests with eleven ignored tests, and 48 offline
+fixture tests. The release bundle contains the 46,359,488-byte ARM64
+PGO executable with SHA-256 `f42ca3ac17da8d8be2da8db9fee0111d9746e6e13dd55a2a98209c6f25b93962`.
+Its same-link companion with symbols is 67,906,472 bytes. The five
+training roles exercised live resize and mutating admission policy.
+[macOS tests](../../target/spec13/final-combined-host.c51zAk/nextest.log) · [Linux tests](../../target/spec13/final-combined-linux.43NESG/tests.log) · [Fixture tests](../../target/spec13/final-combined-host.c51zAk/fixtures.log) · [Executable sizes and digests](../../bench/results/2026-12-03-spec13-arm64/conformance/final-release/arm64-release-sizes.txt)
+
+An independent rebuild with the pinned release image and checked-in PGO
+inputs reproduced the executable checksum, including the copy extracted
+from the package. The exact PGO build passed 91 modern compatibility
+cases, 57 legacy cases, all
+required bundled workflows at 92/100, the pinned DRA driver workflow,
+CSI, CRI, CNI, and APF checks, the pre-Spec 13 live upgrade, and the
+signed macOS guest smoke test. The two optional HPA workflow cases
+require `--hpa-controller=builtin`.
+[Release replay](../../target/spec13/final-release-replay-arm64.WWTWp4/build.log) · [Compatibility and workflows](../../target/spec13/workflow-arm64.fgtEya/diagnostics.txt) · [Qualification stages](../../target/spec13/combined-qualification-arm64.PRBX9M/stages.txt)
+
+The combined release completed three matched PGO workload pairs against
+the fixed pre-Spec 13 baseline. Median idle PSS rose by 2.30 MiB and
+sampled peak PSS rose by 2.05 MiB. Median idle CPU and Pod LIST p99 were
+within the baseline ranges, and all 924 steady Service probes passed.
+[Combined release benchmarks](../../bench/results/2026-12-03-spec13-arm64/pgo-final-release/README.md)
 
 ## Initial baseline checks
 

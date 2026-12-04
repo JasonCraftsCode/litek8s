@@ -31,6 +31,7 @@ executables. The static musl trials ran the stripped builds. The
 | Spec 13 five-role PGO (`1e807359`) | Static musl | 44,655,416 bytes (42.59 MiB) | 65,818,400 bytes (62.77 MiB) |
 | Spec 13 merged release PGO (`393af29`) | Static musl | 44,524,344 bytes (42.46 MiB) | 65,659,408 bytes (62.62 MiB) |
 | Spec 13 release candidate PGO (`ba5fb2c5`) | Static musl | 44,852,016 bytes (42.77 MiB) | 66,028,608 bytes (62.97 MiB) |
+| Spec 13 and 14 release PGO (`0489493b`) | Static musl | 46,359,488 bytes (44.21 MiB) | 67,906,472 bytes (64.76 MiB) |
 
 The five-role benchmark build `1e807359` added 589,856 bytes (1.34%) stripped
 and 676,376 bytes (1.04%) with symbols. The refreshed release candidate adds
