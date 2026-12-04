@@ -11,7 +11,7 @@ and qualification gates.
 
 | Piece | Candidate behavior | Work and evidence still needed |
 | --- | --- | --- |
-| 1. Private agent authorization | Worker lookups are scoped to the current Node and assigned Pod UID. Projected tokens use the declared ServiceAccount, audience and lifetime. Legacy lookups derive scope from an active workload. Denial audits are bounded metadata. | Extend mixed-version qualification to worker replacement during failover and complete persistent CSI workflows. |
+| 1. Private agent authorization | Worker lookups are scoped to the current Node and assigned Pod UID. Projected tokens use the declared ServiceAccount, audience and lifetime. Legacy lookups derive scope from an active workload. Denial audits are bounded metadata. | Extend mixed-version qualification to worker replacement during failover. |
 | 2. Configurable API transport and authenticated dev | Verified HTTPS is the default. The explicit HTTP override emits a Kubernetes Warning. Both dev profiles boot a two-node cluster and keep the data across profile switches. | Qualify forwarded and upgraded request paths against external frontends. |
 | 3. Untrusted workloads and Pod Security | Scheduler and agent require the built-in IPv4 crun guard. Pod Security supports warn, audit and version labels. Default baseline is opt-in. | Qualify enforcement loss on running Pods and NodePort behavior. Complete upstream policy parity and the external runtime, CNI and dual-stack matrix. |
 | 4. Security warnings | An authenticated status endpoint, startup logs, Kubernetes Warning Events and a TUI indication expose active settings. Embedded Raft members and external-etcd frontends have status entries. | Check the rendered Headlamp view and warning expiry and rediscovery after restart. |
@@ -174,6 +174,10 @@ and qualification gates.
   read-only publication, recovery across a worker restart, and ordinary
   teardown with recreation under the same Pod name. See
   `/tmp/litek8s-spec14-csi-inline-8d986f01.log`.
+- The stock hostpath provider at `8d986f01` also passed persistent CSI
+  registration, topology, attach recovery, static rebinding, Retain and
+  Delete reclaim behavior, and `ReadWriteOncePod` handoff. See
+  `/tmp/litek8s-spec14-csi-persistent-8d986f01.log`.
 - The three-node upgrade fixture rolled an existing WAL deployment from
   `48377ee3` to `8d986f01` and back. It deployed fresh Pods on both workers
   after each stage, including while the API server and workers ran different
