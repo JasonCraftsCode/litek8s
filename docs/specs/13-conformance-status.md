@@ -104,6 +104,12 @@ the previous Service after WAL replay. The conformance driver requires
 complete reports, and the release job checks the ARM64 profile and the
 qualified executable's SHA-256 before packaging.
 
+Both fresh ARM64 PGO clusters passed **462/462** with zero failures,
+skips, or missing cases. The suites took 48m 07s and 47m 54s. Each used
+three nodes, direct crun, and litek8s's built-in networking, DNS, policy,
+and local storage with the default feature settings.
+[First run](../../bench/results/2026-12-03-spec13-arm64/conformance/final-release/arm64-first/summary.md) · [Repeat](../../bench/results/2026-12-03-spec13-arm64/conformance/final-release/arm64-repeat/summary.md)
+
 The combined candidate passed 1,522 macOS Rust tests with nine skips,
 1,529 native Linux Rust tests with eleven ignored tests, and 48 offline
 fixture tests. The release bundle contains the 46,359,488-byte ARM64
