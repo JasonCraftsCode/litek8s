@@ -11,14 +11,14 @@ and qualification gates.
 
 | Piece | Candidate behavior | Work and evidence still needed |
 | --- | --- | --- |
-| 1. Private agent authorization | Worker lookups are scoped to the current Node and assigned Pod UID. Projected tokens use the declared ServiceAccount, audience and lifetime. Legacy lookups derive scope from an active workload. Denial audits are bounded metadata. | Extend mixed-version qualification to worker replacement during failover and exercise CRI, persistent CSI and DRA workflows. |
+| 1. Private agent authorization | Worker lookups are scoped to the current Node and assigned Pod UID. Projected tokens use the declared ServiceAccount, audience and lifetime. Legacy lookups derive scope from an active workload. Denial audits are bounded metadata. | Extend mixed-version qualification to worker replacement during failover and complete CRI and persistent CSI workflows. |
 | 2. Configurable API transport and authenticated dev | Verified HTTPS is the default. The explicit HTTP override emits a Kubernetes Warning. Both dev profiles boot a two-node cluster and keep the data across profile switches. | Rehearse a rolling upgrade of an existing HTTP installation. Qualify forwarded and upgraded request paths against external frontends. |
 | 3. Untrusted workloads and Pod Security | Scheduler and agent require the built-in IPv4 crun guard. Pod Security supports warn, audit and version labels. Default baseline is opt-in. | Qualify enforcement loss on running Pods and NodePort behavior. Complete upstream policy parity and the external runtime, CNI and dual-stack matrix. |
 | 4. Security warnings | An authenticated status endpoint, startup logs, Kubernetes Warning Events and a TUI indication expose active settings. Embedded Raft members and external-etcd frontends have status entries. | Check the rendered Headlamp view and warning expiry and rediscovery after restart. |
 | 5. Kubernetes-facing authentication and authorization | Node HTTP access covers assigned objects, Pod collections scoped to the current Node, its own Lease, delegated token and subject reviews, and guarded status writes. Structured JWT issuer configuration includes CEL mapping, audience checks and atomic reload. | Compare the broader Node and NodeRestriction behavior and list/watch cases against the pinned upstream reference. Rehearse aggregation during CA rotation. |
 | 6. Enrollment, peer and administrator credentials | Routine admin certificates last seven days. Local recovery lasts one hour. Fresh clusters use a separate human client CA. Operators can overlap external client CAs and revoke individual client certificates through a shared ConfigMap. Workers can enroll with a short-lived token scoped to their name and reconnect with a revocable per-node password that they renew automatically. Embedded Raft has staged mTLS, scoped certificate-bound server invitations, and authenticated membership removal. Built-in administrator CA rotation stages overlapping trust before switching issuers. | Exercise worker renewal and revocation across frontends. |
 | 7. Metrics and Docker socket access | Kubelet serving certificates and endpoint-specific RBAC protect metrics and pod reads. The explicit Docker socket is published with owner or trusted-group access. A distinct summary socket exposes read-only container and engine information. | Qualify automatic serving certificate renewal over its full lifetime. |
-| 8. Audit defaults and encryption status | Fresh systemd installs use bounded metadata auditing. Security status exposes sink health and the effective Secret write policy. | Exercise live sink failures and retention, and different Secret write policies during a permitted HA rollout. |
+| 8. Audit defaults and encryption status | Fresh systemd installs use bounded metadata auditing. Security status exposes sink health and the effective Secret write policy. | Exercise different Secret write policies during a permitted HA rollout. |
 | 9. macOS signing and notarization | Release workflow supports Developer ID signing, notarizing and stapling a signed installer, then hashing and attesting the final artifacts. | Provision release credentials. Verify Gatekeeper and run `dev up` from a notarized installer. |
 
 ## Qualification evidence
@@ -183,6 +183,23 @@ and qualification gates.
   encrypted writes permitting plaintext reads, and encrypted-only reads.
   The original Secret remained readable after each restart. See
   `/tmp/litek8s-spec14-audit-wal-8d986f01-2.log`.
+- On the same build and PGO VM, a custom metadata policy with a 1 MiB
+  rotation limit retained two backups, with all files at mode `0600`.
+  When the fixture prevented rotation, the status endpoint reported
+  `AuditSinkUnhealthy` and authorized requests continued to work. See
+  `/tmp/litek8s-spec14-audit-rotation-8d986f01-2.log`.
+- The bundled DRA fixture at `8d986f01` passed inventory publication,
+  allocation, contention, per-container CDI visibility, agent, server and
+  driver restarts, and claim cleanup. It used the unmodified upstream
+  v0.1.0 source compiled for Linux ARM64 using the documented Go version,
+  then served as a digest-pinned image from a verified local registry.
+  See `/tmp/litek8s-spec14-dra-native-build.log` and
+  `/tmp/litek8s-spec14-dra-8d986f01.log`.
+- Rust 1.99 Clippy completed for both `84fa782a` and the integrated code.
+  The candidate has additional warnings about argument counts, redundant
+  borrows and small collection idioms. Logs are
+  `/tmp/litek8s-spec14-clippy-main-84fa782a.log` and
+  `/tmp/litek8s-spec14-clippy-8d986f01.log`.
 
 ## Release gates
 
