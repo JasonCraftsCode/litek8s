@@ -426,7 +426,13 @@ impl ApiState {
         } else {
             self.register_stored_crds();
         }
-        self.bootstrap_pod_security()?;
+        let seed_baseline = self.etcd_multi().map_or_else(
+            || self.pod_security_baseline_on_install && self.pod_security_bootstrap_is_fresh(),
+            |multi| multi.pod_security_baseline_on_install,
+        );
+        if seed_baseline {
+            self.record_installed_pod_security()?;
+        }
         self.verify_service_network()?;
         if self.integrations().enable_rollout_policy {
             self.ensure(
@@ -560,19 +566,21 @@ impl ApiState {
         Ok(())
     }
 
-    fn bootstrap_pod_security(&self) -> Result<()> {
-        // The first installed server records the choice before creating the
-        // built-in namespaces. Every frontend then uses the shared policy.
-        if !self.pod_security_baseline_on_install
-            || self.store.get(&join::service_network_profile_key()).is_some()
-            || self.store.get(&ObjectKey::new("networking.k8s.io", "servicecidrs", "", "kubernetes")).is_some()
-            || self.store.get(&ObjectKey::new("", "namespaces", "", "default")).is_some()
-            || self.store.get(&ObjectKey::new("", "namespaces", "", "kube-system")).is_some()
-        {
+    fn pod_security_bootstrap_is_fresh(&self) -> bool {
+        self.store.get(&pod_security_default_key()).is_none()
+            && self.store.get(&join::service_network_profile_key()).is_none()
+            && self.store.get(&ObjectKey::new("networking.k8s.io", "servicecidrs", "", "kubernetes")).is_none()
+            && self.store.get(&ObjectKey::new("", "namespaces", "", "default")).is_none()
+            && self.store.get(&ObjectKey::new("", "namespaces", "", "kube-system")).is_none()
+    }
+
+    fn record_installed_pod_security(&self) -> Result<()> {
+        let key = pod_security_default_key();
+        if self.store.get(&key).is_some() {
             return Ok(());
         }
         let record = json!({"metadata": {"name": "pod-security-default", "uid": random_uid()}, "policy": "baseline"});
-        match self.store.create(pod_security_default_key(), record) {
+        match self.store.create(key, record) {
             Ok(_) | Err(StoreError::AlreadyExists) => Ok(()),
             Err(error) => anyhow::bail!("could not set the installed Pod Security default: {error:?}"),
         }
@@ -782,6 +790,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             loadbalancer_owner: config.integrations.loadbalancer_owner,
             cloud_provider: config.integrations.cloud_provider,
             pod_routes_owner: config.integrations.pod_routes_owner,
+            pod_security_baseline_on_install: config.pod_security_baseline_on_install,
             settings,
         }
     });
@@ -838,7 +847,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     }
     state.etcd = etcd;
     state.pod_security_baseline = config.pod_security_baseline;
-    state.pod_security_baseline_on_install = config.pod_security_baseline_on_install;
+    state.pod_security_baseline_on_install = !ha_mode && config.pod_security_baseline_on_install;
     if let Some(roots) = extra_client_trust {
         state.tls.as_mut().context("required API TLS is missing")?.add_client_trust(roots)?;
     }
@@ -936,6 +945,22 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         state.attach_ha(cluster.clone());
         raft_listener.set_nonblocking(true)?;
         cluster.runtime().spawn(serve_raft_listener(state.clone(), raft_listener));
+        if opts.cluster_init && config.pod_security_baseline_on_install && state.pod_security_bootstrap_is_fresh() {
+            // On the initializing member, publish the policy on the Raft lane
+            // before accepting any Kubernetes writes on the API listener.
+            loop {
+                let result = match cluster.read_barrier().await {
+                    Ok(()) if state.pod_security_bootstrap_is_fresh() => state.record_installed_pod_security(),
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(anyhow::anyhow!(error)),
+                };
+                match result {
+                    Ok(()) => break,
+                    Err(error) => eprintln!("apiserver: waiting to initialize Pod Security: {error:#}"),
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
         // Serve before asking to join: the leader adds us through the API.
         serving = Some(tokio::spawn(serve_listener_filtered(state.clone(), main_listener.take().unwrap(), false, config.allow_http)));
         if let Some(server) = &opts.join {

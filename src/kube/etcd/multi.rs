@@ -54,12 +54,14 @@ pub(crate) struct Options {
     pub cloud_provider: CloudProvider,
     pub pod_routes_owner: PodRoutesOwner,
     pub token: Option<String>,
+    pub pod_security_baseline_on_install: bool,
 }
 
 pub(crate) struct Multi {
     pub address: String,
     pub endpoint: SocketAddr,
     pub peers: Peers,
+    pub pod_security_baseline_on_install: bool,
     pub(super) record: Vec<u8>,
     active: watch::Sender<Option<i64>>,
     bootstrapped: AtomicI64,
@@ -79,6 +81,8 @@ struct Identity {
     cloud_provider: CloudProvider,
     #[serde(default)]
     pod_routes_owner: PodRoutesOwner,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pod_security_baseline_on_install: bool,
 }
 
 fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
@@ -125,6 +129,7 @@ impl Identity {
             loadbalancer_owner: opts.loadbalancer_owner,
             cloud_provider: opts.cloud_provider,
             pod_routes_owner: opts.pod_routes_owner,
+            pod_security_baseline_on_install: opts.pod_security_baseline_on_install && !has_objects,
         };
         identity.check_options(opts, &serving)?;
         Ok(identity)
@@ -367,6 +372,7 @@ impl Multi {
             address: opts.address,
             endpoint: opts.endpoint,
             peers,
+            pod_security_baseline_on_install: identity.pod_security_baseline_on_install,
             record,
             active: watch::Sender::new(None),
             bootstrapped: AtomicI64::new(0),
@@ -619,6 +625,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_etcd_identity_keeps_the_installer_policy_across_frontends() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let options = |pod_security_baseline_on_install| Options {
+            address: "127.0.0.1:6443".into(),
+            endpoint: ([192, 0, 2, 1], 6443).into(),
+            settings: json!({}),
+            loadbalancer_owner: LoadBalancerOwner::Bundled,
+            cloud_provider: CloudProvider::None,
+            pod_routes_owner: PodRoutesOwner::Bundled,
+            token: None,
+            pod_security_baseline_on_install,
+        };
+        let fresh = Identity::candidate(root.path(), &options(true), false)?;
+        let stored = serde_json::to_vec(&fresh)?;
+        let shared: Identity = serde_json::from_slice(&stored)?;
+        let frontend = root.path().join("direct-frontend");
+        let multi = Multi::install(&shared, &frontend, Options {
+            address: "127.0.0.1:7443".into(),
+            ..options(false)
+        })?;
+        assert!(multi.pod_security_baseline_on_install);
+        assert!(!Identity::candidate(&frontend, &options(true), true)?.pod_security_baseline_on_install);
+        Ok(())
+    }
+
+    #[test]
     fn multi_server_identity_agrees_on_cloud_and_network_ownership() -> Result<()> {
         let root = tempfile::tempdir()?;
         let options = |loadbalancer_owner| Options {
@@ -629,6 +661,7 @@ mod tests {
             cloud_provider: CloudProvider::None,
             pod_routes_owner: PodRoutesOwner::Bundled,
             token: None,
+            pod_security_baseline_on_install: false,
         };
         let external = options(LoadBalancerOwner::External);
         let stored = serde_json::to_value(Identity::candidate(root.path(), &external, false)?)?;
